@@ -28,6 +28,9 @@ Ui.window({ startup: { position: Centered, state: Maximized } }, content)
   and `Maximized` uses the normal Windows title bar and taskbar work area.
   `Fullscreen` opens borderless at monitor size. Use `At` to choose a
   specific monitor for fullscreen and Alt+F4 to request close.
+* `size` defaults to `SystemSize`. `Size({ width, height })` sets the
+  client area in DIP, from 1 to 16384 each, before centering. A window
+  shows its vertical scrollbar only while content overflows.
 
 Placement is applied when each independent window mounts. Scenario and
 recording windows use the spec's scripted geometry and visibility.
@@ -371,9 +374,28 @@ in the secondary tone. It mirrors right to left and uses system colors in
 contrast themes. Narrators read a check box with the Toggle pattern, and
 specs find it with `toggle-switch`.
 
+Set `emphasis: Accent` on `Ui.button` for the primary action. It stays a
+native push button, so focus, Enter and narrators behave as before, but
+draws a 4 DIP rounded accent fill with black or white text at 4.5:1, and
+lighter hover and pressed fills. `emphasis` defaults to `Standard`.
+
+Lists, list boxes, trees, grids and dropdowns select rows in the accent
+when the app sets an accent or palette. A focused list fills selected
+rows with the accent at 3:1 against the field, and an unfocused list uses
+a muted mix. Other windows keep the system selection.
+
+Sliders and progress bars draw a Fluent track, an accent fill and a round
+slider thumb unless the window uses the light system palette. Progress
+marquees sweep an accent segment. Column headers, disabled buttons and
+disabled date and time fields use palette colors when dark or custom.
+
+Contrast themes keep native drawing for all of these. Custom drawing
+follows the window DPI, right to left layout, disabled state and focus
+cues.
+
 In dark windows, stock controls use the Windows dark control themes.
-Progress bars, sliders, date picker calendars and toolbar icons keep their
-light drawing, and other controls may differ from the native dark style.
+Date picker calendars and toolbar icons keep their light drawing, and
+other controls may differ from the native dark style.
 
 `Ui.text_with` defaults to `Body` style, `PrimaryText` tone and `Start`
 alignment. Other styles are `Caption`, `Heading`, `Title`, `Display` and
@@ -426,9 +448,9 @@ heading = Win.Ui.text_with("Reading list", page_title)
 `Ui.PackagedFontProps` defaults to `Regular` and also accepts `Bold`,
 `Italic`, or `BoldItalic`. Use a separate asset for each face. The GDI
 family name can differ from the filename and has a maximum of 31 UTF-16
-code units. The file's weight must match the face exactly, 400 for
-`Regular` and 700 for `Bold`, so a SemiBold or Medium file cannot be
-selected. The text style supplies the size and fallback role. Windows
+code units. The host selects the weight the file declares. `Bold` needs
+the bold style bit or at least SemiBold (600); `Regular` accepts any file
+without the bold bit, such as a Medium or SemiBold family. The text style supplies the size and fallback role. Windows
 registers the font privately for the app process. The host verifies the
 selected face against the file and uses the system role when the face
 cannot be loaded or selected, or when the text needs complex shaping or

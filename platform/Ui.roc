@@ -24,9 +24,11 @@ Ui := [].{
 	}
 
 	## Apply placement once when a top-level window opens. At uses virtual-screen pixels.
+	## Size sets the client area in device-independent pixels, from 1 to 16384.
 	WindowStartup := {
 		position : [SystemPosition, Centered, At({ x : I32, y : I32 })] ?? SystemPosition,
 		state : [Normal, Minimized, Maximized, Fullscreen] ?? Normal,
+		size : [SystemSize, Size({ width : U32, height : U32 })] ?? SystemSize,
 	}
 
 	Rgb := { red : U8, green : U8, blue : U8 }
@@ -85,6 +87,13 @@ Ui := [].{
 					Minimized => "minimized"
 					Maximized => "maximized"
 					Fullscreen => "fullscreen"
+				},
+			),
+			Engine.attr(
+				"startup-size",
+				match props.startup.size {
+					SystemSize => "system"
+					Size({ width, height }) => "${width.to_str()},${height.to_str()}"
 				},
 			),
 		]
@@ -199,9 +208,11 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		enter_action : [Standard, WindowDefault] ?? Standard,
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : [Standard, Accent] ?? Standard,
 	}
 
-	## A push button.
+	## A push button. Accent emphasis fills it with the window accent as the
+	## primary action; contrast themes draw it natively.
 	button : Signal(ctx, Str), ButtonProps(ctx) -> Elem(ctx)
 	button = |title, props|
 		Engine.element(
@@ -209,6 +220,7 @@ Ui := [].{
 			[
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr("window-default", bool_word(props.enter_action == WindowDefault)),
+				Engine.attr("emphasis", if (props.emphasis == Accent) "accent" else "standard"),
 				Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
 				Engine.on_click(props.on_press),
 			],

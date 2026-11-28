@@ -26,6 +26,18 @@
   generates, has a warm paper theme with an oxblood accent and a Crimson
   Text title. Todos has a cool indigo theme. Both color the title bar and
   follow light and dark mode.
+* `Ui.button` takes `emphasis : [Standard, Accent]`. An accent button
+  stays a native button with a rounded accent fill. Appearance's Save
+  button uses it.
+* Selected rows in lists, list boxes, trees, grids and dropdowns use the
+  app's accent when it sets an accent or palette.
+* Sliders and progress bars draw an accent fill on a Fluent track in dark
+  and custom palettes. Column headers, disabled buttons and disabled date
+  and time fields follow the palette.
+* `WindowStartup` takes `size : [SystemSize, Size({ width, height })]`
+  for the initial client area in DIP.
+* Packaged fonts take the weight their file declares, so static Medium
+  and SemiBold files load.
 * The new Appearance example is a theme gallery. Its mode, theme and
   toggle switches drive one appearance signal, and a preview of every
   control, text style and surface restyles live.
@@ -37,3 +49,17 @@
 
 * Resizing a window now keeps styled text and panel borders intact.
   This fixes clipped headings and streaks in apps such as Reading List.
+
+* Dragging a slider no longer makes the window flicker. Appearance
+  changes repaint only the controls whose colors change, title bar colors
+  are written only when they change, unchanged controls are not moved
+  and custom painters draw off screen first.
+
+* Dark text areas, list boxes and dropdowns use dark scrollbars, and dark
+  list views no longer rule every column. Dark toolbar text is readable.
+
+* The main window shows its vertical scrollbar only when content
+  overflows.
+
+* Spec screenshots and recordings now include radio buttons in groups,
+  list view headers and flat field borders, as on screen.

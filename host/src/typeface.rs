@@ -41,30 +41,29 @@ impl Typeface {
         {
             return Err("font family must be 1 to 31 UTF-16 units".into());
         }
-        let (weight, italic) = match self.face.as_str() {
-            "regular" => (FW_NORMAL, false),
-            "bold" => (FW_BOLD, false),
-            "italic" => (FW_NORMAL, true),
-            "bold-italic" => (FW_BOLD, true),
+        let (bold, italic) = match self.face.as_str() {
+            "regular" => (false, false),
+            "bold" => (true, false),
+            "italic" => (false, true),
+            "bold-italic" => (true, true),
             _ => return Err("unknown packaged face".into()),
         };
-        Ok(Selection {
-            name,
-            weight: weight as i32,
-            italic,
-        })
+        Ok(Selection { name, bold, italic })
     }
 }
 
 struct Selection {
     name: Vec<u16>,
-    weight: i32,
+    bold: bool,
     italic: bool,
 }
 
+/// The lightest declared weight a bold face may use: semibold.
+const BOLD_WEIGHT: u16 = 600;
+
 impl Selection {
-    fn metrics(&self, mut base: LOGFONTW) -> LOGFONTW {
-        base.lfWeight = self.weight;
+    fn metrics(&self, mut base: LOGFONTW, weight: i32) -> LOGFONTW {
+        base.lfWeight = weight;
         base.lfItalic = u8::from(self.italic);
         base.lfCharSet = DEFAULT_CHARSET;
         base.lfPitchAndFamily = DEFAULT_PITCH;
@@ -74,26 +73,31 @@ impl Selection {
         base
     }
 
-    fn check(&self, bytes: &[u8]) -> Result<()> {
+    /// Accept the weight the file declares. A regular face is any static
+    /// file without the bold style bit, such as a Medium or SemiBold family;
+    /// a bold face sets the bit or declares at least semibold.
+    fn check(&self, bytes: &[u8]) -> Result<i32> {
         let os2 = table(bytes, b"OS/2").ok_or("font has no OS/2 metrics")?;
         let weight = u16_at(os2, 4).ok_or("font has invalid OS/2 weight")?;
         let flags = u16_at(os2, 62).ok_or("font has invalid OS/2 style")?;
-        if i32::from(weight) != self.weight
+        let bold = flags & 0x0020 != 0;
+        if !(1..=1000).contains(&weight)
             || (flags & 0x0001 != 0) != self.italic
-            || (flags & 0x0020 != 0) != (self.weight == FW_BOLD as i32)
+            || (self.bold && !bold && weight < BOLD_WEIGHT)
+            || (!self.bold && bold)
         {
             return Err("file does not contain the requested weight and slant".into());
         }
-        Ok(())
+        Ok(i32::from(weight))
     }
 
-    fn matches(&self, dc: HDC, bytes: &[u8]) -> bool {
+    fn matches(&self, dc: HDC, bytes: &[u8], weight: i32) -> bool {
         let mut metrics = TEXTMETRICW::default();
         let mut family = [0_u16; LF_FACESIZE as usize];
         // SAFETY: The selected HFONT is live and both buffers are valid.
         unsafe {
             GetTextMetricsW(dc, &mut metrics) != 0
-                && metrics.tmWeight == self.weight
+                && metrics.tmWeight == weight
                 && (metrics.tmItalic != 0) == self.italic
                 && GetTextFaceW(dc, family.len() as i32, family.as_mut_ptr()) > 0
                 && CompareStringOrdinal(family.as_ptr(), -1, self.name.as_ptr(), -1, 1)
@@ -154,13 +158,13 @@ impl Registrations {
             return Err("another app asset already supplied this family and face".into());
         }
         let registration = if let Some(registered) = self.files.get(&asset) {
-            selection.check(&registered.bytes)?;
             Rc::clone(registered)
         } else {
             Rc::new(Registration::open(file, &selection)?)
         };
+        let weight = selection.check(&registration.bytes)?;
         // SAFETY: A complete initialized LOGFONTW is read synchronously.
-        let handle = unsafe { CreateFontIndirectW(&selection.metrics(base)) };
+        let handle = unsafe { CreateFontIndirectW(&selection.metrics(base, weight)) };
         if handle.is_null() {
             return Err("Windows could not create the logical font".into());
         }
@@ -169,7 +173,7 @@ impl Registrations {
             _registration: Rc::clone(&registration),
         };
         if !with_font(window, handle, |dc| {
-            selection.matches(dc, &registration.bytes)
+            selection.matches(dc, &registration.bytes, weight)
         })
         .unwrap_or(false)
         {
@@ -349,7 +353,7 @@ mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
-    const SANS: &[u8] = include_bytes!("../../examples/counter/assets/fonts/IBMPlexSans-Bold.ttf");
+    const SANS: &[u8] = include_bytes!("../tests/fixtures/fonts/IBMPlexSans-Bold.ttf");
     const MONO: &[u8] = include_bytes!("../../examples/http/assets/fonts/IBMPlexMono-Regular.ttf");
 
     fn request(asset: &str, family: &str, face: &str) -> Typeface {
@@ -364,6 +368,54 @@ mod tests {
         LOGFONTW {
             lfHeight: height,
             ..LOGFONTW::default()
+        }
+    }
+
+    /// A table directory holding only an OS/2 table with the given weight
+    /// class and fsSelection flags.
+    fn os2_only(weight: u16, flags: u16) -> Vec<u8> {
+        let mut bytes = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        bytes.extend_from_slice(b"OS/2");
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&28_u32.to_be_bytes());
+        bytes.extend_from_slice(&64_u32.to_be_bytes());
+        let mut os2 = [0_u8; 64];
+        os2[4..6].copy_from_slice(&weight.to_be_bytes());
+        os2[62..64].copy_from_slice(&flags.to_be_bytes());
+        bytes.extend_from_slice(&os2);
+        bytes
+    }
+
+    #[test]
+    fn faces_take_the_weight_their_file_declares() {
+        let face = |face| request("x.ttf", "Family", face).selection().unwrap();
+        let (regular, bold, italic) = (0x0040, 0x0020, 0x0001);
+        // Medium and SemiBold families are regular in their own name.
+        for weight in [300, 400, 500, 600] {
+            assert_eq!(
+                face("regular").check(&os2_only(weight, regular)),
+                Ok(i32::from(weight))
+            );
+        }
+        assert_eq!(face("bold").check(&os2_only(600, regular)), Ok(600));
+        assert_eq!(face("bold").check(&os2_only(700, bold)), Ok(700));
+        assert_eq!(
+            face("bold-italic").check(&os2_only(800, bold | italic)),
+            Ok(800)
+        );
+        assert_eq!(face("italic").check(&os2_only(500, italic)), Ok(500));
+        for (requested, weight, flags) in [
+            ("regular", 700, bold),
+            ("bold", 500, regular),
+            ("italic", 400, regular),
+            ("regular", 400, italic),
+            ("regular", 0, regular),
+            ("regular", 1001, regular),
+        ] {
+            assert!(
+                face(requested).check(&os2_only(weight, flags)).is_err(),
+                "{requested} {weight}"
+            );
         }
     }
 

@@ -1389,6 +1389,21 @@ pub(crate) unsafe extern "system" fn window_proc(
         if message == WM_ERASEBKGND && crate::theme::erase(hwnd, wparam as HDC) {
             return 1;
         }
+        if message == WM_DRAWITEM
+            && lparam != 0
+            && let Some(result) = crate::theme::draw_item(lparam)
+        {
+            return result;
+        }
+        if message == WM_MEASUREITEM {
+            // Owner-drawn lists keep the default height until their font
+            // arrives, which then sets native heights.
+            return 1;
+        }
+        if message == WM_HSCROLL && lparam != 0 {
+            // A custom slider thumb is wider than the native thumb rectangle.
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(lparam as HWND, null(), 0);
+        }
         let theme_change = matches!(
             message,
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED

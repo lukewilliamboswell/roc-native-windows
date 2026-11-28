@@ -135,10 +135,13 @@ impl Control {
 
     fn theme(self) -> ControlTheme {
         match self {
-            Self::Edit | Self::TextArea | Self::DatePicker | Self::TimePicker | Self::ComboBox => {
+            Self::Edit | Self::DatePicker | Self::TimePicker | Self::ComboBox => {
                 ControlTheme::Field
             }
-            Self::Button
+            // The explorer class also darkens the text area's scrollbar.
+            Self::TextArea
+            | Self::ListBox
+            | Self::Button
             | Self::FileButton
             | Self::FolderButton
             | Self::Checkbox
@@ -147,7 +150,6 @@ impl Control {
             | Self::ListView
             | Self::DataGrid
             | Self::TreeView => ControlTheme::Explorer,
-            Self::ListBox => ControlTheme::ListBox,
             _ => ControlTheme::None,
         }
     }
@@ -229,12 +231,17 @@ impl Control {
             Self::ComboBox => (
                 0,
                 w!("COMBOBOX"),
-                WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
             ),
             Self::ListBox => (
                 WS_EX_CLIENTEDGE,
                 w!("LISTBOX"),
-                WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS)
+                        as u32,
             ),
             Self::RadioGroup => (WS_EX_CONTROLPARENT, w!("BUTTON"), BS_GROUPBOX as u32),
             Self::Slider => (0, w!("msctls_trackbar32"), WS_TABSTOP),
@@ -301,6 +308,7 @@ struct Props {
     enabled: bool,
     check_state: u32,
     window_default: bool,
+    accent: bool,
     command_icon: String,
     editable: bool,
     ellipsize: bool,
@@ -332,6 +340,7 @@ impl View {
         }
         if kind == Control::ProgressBar {
             ProgressBar::initialize(handle);
+            theme::attach_progress(handle);
         }
         if matches!(kind, Control::ListView | Control::DataGrid) {
             ListView::initialize(handle);
@@ -434,6 +443,9 @@ impl View {
         // SAFETY: Both child windows, when present, are owned by this view.
         unsafe {
             SendMessageW(self.handle, WM_SETFONT, font as usize, 0);
+            if matches!(self.kind, Control::ListBox | Control::ComboBox) {
+                theme::owner_draw_heights(self.handle, font, self.kind == Control::ComboBox);
+            }
             if !self.label.is_null() {
                 SendMessageW(self.label, WM_SETFONT, font as usize, 0);
             }
@@ -1536,11 +1548,58 @@ impl Surface {
             if view.kind == Control::ToggleSwitch {
                 theme::set_switch(view.handle, &self.palette, background);
             }
+            self.decorate(key, fill, background);
         }
         for &child in &node.children {
             self.style_node(tree, child, background)?;
         }
         Ok(())
+    }
+
+    /// Record the custom-drawn parts a control paints with: accent
+    /// selection, column headers, accent and disabled buttons, and slider
+    /// and progress fills. Each falls back to native drawing when `None`.
+    fn decorate(&self, key: Key, fill: u32, background: u32) {
+        let Some(view) = self.views.get(&key) else {
+            return;
+        };
+        let palette = &self.palette;
+        // SAFETY: GetSysColor has no preconditions.
+        let custom_text =
+            palette.dark() || palette.foreground() != unsafe { GetSysColor(COLOR_WINDOWTEXT) };
+        match view.kind {
+            Control::ListView
+            | Control::DataGrid
+            | Control::TreeView
+            | Control::ListBox
+            | Control::ComboBox => {
+                theme::set_selection(view.handle, palette.selection(fill));
+                if matches!(view.kind, Control::ListView | Control::DataGrid) {
+                    // SAFETY: The report view is live on this thread.
+                    let header = unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND;
+                    theme::set_header(
+                        header,
+                        custom_text.then(|| palette.header(fill)),
+                        palette.rtl(),
+                    );
+                }
+            }
+            Control::Button | Control::FileButton | Control::FolderButton => {
+                let accent = view
+                    .props
+                    .accent
+                    .then(|| palette.accent_button(background))
+                    .flatten();
+                let disabled = (accent.is_some() || custom_text)
+                    .then(|| palette.disabled_button(background))
+                    .flatten();
+                theme::set_button(view.handle, accent, disabled, palette.rtl());
+            }
+            Control::Slider | Control::ProgressBar => {
+                theme::set_range(view.handle, palette.range(background));
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn sync(
@@ -1555,9 +1614,10 @@ impl Surface {
         let focus = self.snapshot_focus();
         self.content = wrapper.content;
         if self.appearance != appearance {
+            // Restyling repaints only the controls whose colors change; a
+            // scheme switch repaints the whole frame in theme::frame.
             self.appearance = appearance;
             self.palette = Palette::new(&appearance, self.window);
-            self.repaint = true;
         }
         self.taskbar_progress = wrapper.taskbar_progress;
         if let Some(declaration) = wrapper.status {
@@ -1845,6 +1905,7 @@ impl Surface {
                             u32::from(node.attr("checked").is_some_and(enabled_flag))
                         },
                         window_default: node.attr("window-default").is_some_and(enabled_flag),
+                        accent: node.attr("emphasis") == Some("accent"),
                         command_icon: node.attr("command-icon").unwrap_or("").into(),
                         editable: node.attr("editable").is_some_and(enabled_flag),
                         ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
@@ -1977,58 +2038,76 @@ impl Surface {
     }
 
     pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
+        // The scrollbar shows only while content overflows. Showing or
+        // hiding it changes the client width, so lay out again at the new
+        // width. Narrower content is never shorter, so this settles.
         let mut placement = Vec::new();
-        let mut client = RECT::default();
-        // SAFETY: The client rectangle and app HWND are live.
-        unsafe { GetClientRect(self.window, &mut client) };
-        let reserved = match &mut self.status {
-            Some(status) => status.arrange(
-                client.right,
-                client.bottom,
-                self.dpi,
-                self.preferences.text_scale,
-            )?,
-            None => 0,
-        };
-        let content_height = client.bottom - reserved;
-        // SAFETY: The window owns the device context until ReleaseDC below.
-        let dc = unsafe { GetDC(self.window) };
-        if dc.is_null() {
-            return Ok(());
-        }
-        // SAFETY: Re-select the original font before returning the DC.
-        let previous = unsafe { SelectObject(dc, self.font) };
-        let height = self
-            .layout(
-                tree,
-                self.content,
-                dc,
-                client.right.max(1),
-                0,
-                0,
-                &mut placement,
-            )
-            .1;
-        unsafe {
-            SelectObject(dc, previous);
-            ReleaseDC(self.window, dc);
-        }
+        for _ in 0..3 {
+            placement.clear();
+            let mut client = RECT::default();
+            // SAFETY: The client rectangle and app HWND are live.
+            unsafe { GetClientRect(self.window, &mut client) };
+            let reserved = match &mut self.status {
+                Some(status) => status.arrange(
+                    client.right,
+                    client.bottom,
+                    self.dpi,
+                    self.preferences.text_scale,
+                )?,
+                None => 0,
+            };
+            let content_height = client.bottom - reserved;
+            // SAFETY: The window owns the device context until ReleaseDC below.
+            let dc = unsafe { GetDC(self.window) };
+            if dc.is_null() {
+                return Ok(());
+            }
+            // SAFETY: Re-select the original font before returning the DC.
+            let previous = unsafe { SelectObject(dc, self.font) };
+            let height = self
+                .layout(
+                    tree,
+                    self.content,
+                    dc,
+                    client.right.max(1),
+                    0,
+                    0,
+                    &mut placement,
+                )
+                .1;
+            unsafe {
+                SelectObject(dc, previous);
+                ReleaseDC(self.window, dc);
+            }
 
-        let height = height.max(1);
-        self.scroll_position = self
-            .scroll_position
-            .clamp(0, (height - content_height).max(0));
-        let scroll = SCROLLINFO {
-            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
-            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
-            nMin: 0,
-            nMax: height - 1,
-            nPage: content_height.max(0) as u32,
-            nPos: self.scroll_position,
-            ..SCROLLINFO::default()
-        };
-        // SAFETY: The window owns its standard scrollbar.
-        unsafe { SetScrollInfo(self.window, SB_VERT, &scroll, 1) };
+            let height = height.max(1);
+            self.scroll_position = self
+                .scroll_position
+                .clamp(0, (height - content_height).max(0));
+            let scroll = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                nMin: 0,
+                nMax: height - 1,
+                nPage: content_height.max(0) as u32,
+                nPos: self.scroll_position,
+                ..SCROLLINFO::default()
+            };
+            let current = self.scroll_info(SIF_RANGE | SIF_PAGE | SIF_POS);
+            let mut after = client;
+            if (current.nMin, current.nMax, current.nPage, current.nPos)
+                != (scroll.nMin, scroll.nMax, scroll.nPage, scroll.nPos)
+            {
+                // SAFETY: The window owns its standard scrollbar.
+                unsafe {
+                    SetScrollInfo(self.window, SB_VERT, &scroll, 1);
+                    GetClientRect(self.window, &mut after);
+                }
+            }
+            if after.right == client.right && after.bottom == client.bottom {
+                break;
+            }
+        }
         let mut after = self
             .status
             .as_ref()
@@ -2707,7 +2786,7 @@ fn apply_colors(
             theme::control(chooser, ControlTheme::Explorer, dark);
         }
         if let Some(combo) = &combo {
-            theme::control(combo.hwndList, ControlTheme::ListBox, dark);
+            theme::control(combo.hwndList, ControlTheme::Explorer, dark);
         }
         if matches!(view.kind, Control::ListView | Control::DataGrid) {
             // SAFETY: The report view is live on this thread.
@@ -2730,6 +2809,16 @@ fn apply_colors(
                 SendMessageW(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
             }
             _ => {}
+        }
+        if view.kind == Control::Slider {
+            // Trackbars keep the background brush they last asked for until
+            // their enabled state is reapplied.
+            SendMessageW(
+                view.handle,
+                WM_ENABLE,
+                usize::from(IsWindowEnabled(view.handle) != 0),
+                0,
+            );
         }
         InvalidateRect(view.handle, null(), 1);
         for &radio in view.choices.radios() {
@@ -2787,6 +2876,33 @@ fn position_visible(
     };
     // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
     unsafe {
+        // Every sync arranges the whole window. A control that keeps its
+        // place, order and visibility is left alone so nothing repaints.
+        let mut bounds = RECT::default();
+        GetWindowRect(hwnd, &mut bounds);
+        MapWindowPoints(
+            null_mut(),
+            GetParent(hwnd),
+            (&mut bounds as *mut RECT).cast(),
+            2,
+        );
+        let previous = GetWindow(hwnd, GW_HWNDPREV);
+        let ordered = if after == HWND_TOP {
+            previous.is_null()
+        } else {
+            previous == after
+        };
+        if ordered
+            && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible
+            && (
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+            ) == (x, y, width, height)
+        {
+            return;
+        }
         SetWindowPos(
             hwnd,
             after,

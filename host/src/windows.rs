@@ -30,10 +30,29 @@ enum StartupState {
 struct Startup {
     position: StartupPosition,
     state: StartupState,
+    /// The client width and height in DIP, or the system's default size.
+    size: Option<(u32, u32)>,
 }
 
+/// The largest startup client side in DIP.
+const MAX_STARTUP_SIDE: u32 = 16_384;
+
 impl Startup {
-    fn read(position: Option<&str>, state: Option<&str>) -> Result<Self> {
+    fn read(position: Option<&str>, state: Option<&str>, size: Option<&str>) -> Result<Self> {
+        let size = match size {
+            None | Some("system") => None,
+            Some(value) => {
+                let invalid = || "invalid startup window size".to_owned();
+                let (width, height) = value.split_once(',').ok_or_else(invalid)?;
+                let side = |text: &str| {
+                    text.parse::<u32>()
+                        .ok()
+                        .filter(|side| (1..=MAX_STARTUP_SIDE).contains(side))
+                        .ok_or_else(invalid)
+                };
+                Some((side(width)?, side(height)?))
+            }
+        };
         let position = match position {
             None | Some("system") => StartupPosition::System,
             Some("centered") => StartupPosition::Centered,
@@ -53,7 +72,11 @@ impl Startup {
             Some("fullscreen") => StartupState::Fullscreen,
             Some(_) => return Err("invalid startup window state".into()),
         };
-        Ok(Self { position, state })
+        Ok(Self {
+            position,
+            state,
+            size,
+        })
     }
 }
 
@@ -139,6 +162,7 @@ impl WindowPlan {
         let startup = Startup::read(
             wrapper.and_then(|key| tree.node(key).attr("startup-position")),
             wrapper.and_then(|key| tree.node(key).attr("startup-state")),
+            wrapper.and_then(|key| tree.node(key).attr("startup-size")),
         )?;
         self.declarations.push(Declaration {
             id,
@@ -232,17 +256,24 @@ mod native {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ops::{Deref, DerefMut};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
+    use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, GA_ROOT, GWL_STYLE, GetAncestor, GetWindowLongPtrW, GetWindowRect, IsWindow,
-        SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetWindowLongPtrW,
+        GetWindowRect, IsWindow, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
     };
 
     fn place_startup(hwnd: HWND, startup: Startup) -> Result<()> {
+        if let Some((width, height)) = startup.size
+            && startup.state != StartupState::Fullscreen
+        {
+            size_client(hwnd, width, height)?;
+        }
         if startup.position == StartupPosition::System && startup.state != StartupState::Fullscreen
         {
             return Ok(());
@@ -312,11 +343,43 @@ mod native {
         Ok(())
     }
 
+    /// Give a window a client area of `width` by `height` DIP at its DPI.
+    fn size_client(hwnd: HWND, width: u32, height: u32) -> Result<()> {
+        // SAFETY: The validated HWND belongs to this thread and has yet to be shown.
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let scale = |value: u32| crate::view::scale(dpi, value as i32);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: scale(width),
+                bottom: scale(height),
+            };
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if AdjustWindowRectExForDpi(&mut rect, style & !WS_VSCROLL, 0, extended, dpi) == 0
+                || SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                ) == 0
+            {
+                return Err("could not size the startup window".into());
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     #[test]
     fn startup_placement_respects_work_area_and_fullscreen_bounds() {
-        use windows_sys::Win32::Foundation::RECT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, IsWindowVisible};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, GetClientRect, IsWindowVisible,
+        };
         use windows_sys::core::w;
 
         // SAFETY: The test creates and checks a hidden HWND on this thread.
@@ -367,6 +430,28 @@ mod native {
             let x = work.left + (work.right - work.left - width) / 2;
             let y = work.top + (work.bottom - work.top - height) / 2;
             assert_eq!(rect(), (x, y, x + width, y + height));
+
+            place_startup(
+                hwnd,
+                Startup {
+                    size: Some((300, 200)),
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            let scale = |value| crate::view::scale(GetDpiForWindow(hwnd).max(96), value);
+            assert_eq!((client.right, client.bottom), (scale(300), scale(200)));
+            place_startup(
+                hwnd,
+                Startup {
+                    size: None,
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            SetWindowPos(hwnd, null_mut(), 0, 0, 360, 280, SWP_NOMOVE | SWP_NOZORDER);
 
             place_startup(
                 hwnd,
@@ -983,13 +1068,22 @@ mod tests {
 
         attr(&mut tree, 1, "startup-position", "-720,18");
         attr(&mut tree, 1, "startup-state", "maximized");
+        attr(&mut tree, 1, "startup-size", "720,480");
         assert_eq!(
             read(&tree),
             Startup {
                 position: StartupPosition::At(-720, 18),
-                state: StartupState::Maximized
+                state: StartupState::Maximized,
+                size: Some((720, 480)),
             }
         );
+        attr(&mut tree, 1, "startup-size", "system");
+        assert_eq!(read(&tree).size, None);
+        for invalid in ["0,480", "720", "720,16385", "-1,2", "a,b"] {
+            attr(&mut tree, 1, "startup-size", invalid);
+            assert!(WindowPlan::read(&tree, None).is_err(), "{invalid}");
+        }
+        attr(&mut tree, 1, "startup-size", "system");
 
         attr(&mut tree, 1, "startup-position", "2147483648,18");
         assert!(WindowPlan::read(&tree, None).is_err());

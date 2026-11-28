@@ -227,7 +227,7 @@ preview = || {
 		Win.Ui.hstack(
 			design.row,
 			[
-				Win.Ui.button("Save", { on_press: Engine.handle(|_| []), enter_action: WindowDefault }),
+				Win.Ui.button("Save", { on_press: Engine.handle(|_| []), enter_action: WindowDefault, emphasis: Accent }),
 				Win.Ui.button("Cancel", { on_press: Engine.handle(|_| []) }),
 				Win.Ui.button("Unavailable", { on_press: Engine.handle(|_| []), enabled: Engine.const(Bool.False) }),
 			],
