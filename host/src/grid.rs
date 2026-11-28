@@ -4,7 +4,7 @@ use crate::accessibility_grid::{
     self as automation, Action, Geometry, Operation, Projection, Snapshot, Table,
 };
 use crate::grid_clipboard::ClipboardText;
-use crate::list_view::{ListView, Report};
+use crate::list_view::{Delta, ListView};
 use crate::view::{child, position, set_text, window_text};
 use crate::wire::{Key, Listener, Tree};
 use std::cell::Cell as Slot;
@@ -33,7 +33,10 @@ struct Cell {
 
 #[derive(PartialEq, Eq)]
 struct Metadata {
-    position: (usize, usize),
+    /// The cell's row element and column. The row's index follows from
+    /// the report, so a row moving does not touch its cells.
+    row: Key,
+    column: usize,
     commit: Option<(u32, Listener)>,
     feedback: String,
 }
@@ -96,12 +99,9 @@ struct Grid {
     enabled: bool,
     automation: Option<Projection>,
     automation_name: String,
-    /// The subtree stamp and enabled state the last sync read.
-    stamp: Option<(u64, bool)>,
-    /// Bumped whenever rows, cells, values or feedback change.
-    structure: u64,
-    /// The automation table for a `structure`, and the last geometry.
-    table: Option<(u64, Arc<Table>)>,
+    /// The automation table of the mounted rows, patched by each sync with
+    /// only the rows and cells it changed, and the last geometry.
+    table: Option<Arc<Table>>,
     geometry: Option<Arc<Geometry>>,
 }
 
@@ -111,17 +111,18 @@ impl Grid {
             return None;
         }
         let meta = self.cells.get(&key)?;
+        let (row, column) = self.place(meta);
         Some(Cell {
             key,
             listener: meta.commit?,
-            value: self.text(meta.position.0, meta.position.1).into(),
+            value: self.text(row, column).into(),
         })
     }
 
     fn range(&self) -> Option<automation::Range> {
         let (anchor, end) = self.selection?;
-        let (row, column) = self.cells[&end].position;
-        let (anchor_row, anchor_column) = self.cells[&anchor].position;
+        let (row, column) = self.place(&self.cells[&end]);
+        let (anchor_row, anchor_column) = self.place(&self.cells[&anchor]);
         Some((
             row.min(anchor_row),
             column.min(anchor_column),
@@ -168,6 +169,12 @@ impl Grid {
         self.report.select(hwnd, Some(&record.key))?;
         reveal_cell(hwnd, row, column);
         Ok(())
+    }
+
+    /// The row and column of a mounted cell.
+    fn place(&self, meta: &Metadata) -> (usize, usize) {
+        let row = self.report.row_index(meta.row).expect("a mounted grid row");
+        (row, meta.column)
     }
 
     fn interaction_enabled(&self, hwnd: HWND) -> bool {
@@ -237,6 +244,7 @@ impl Grid {
 pub(crate) trait MountedGrid {
     fn report(&self) -> &ListView;
     fn report_mut(&mut self) -> &mut ListView;
+    #[allow(clippy::too_many_arguments)] // The subtree, its native list, the surface font and state.
     fn sync(
         &mut self,
         tree: &Tree,
@@ -245,6 +253,7 @@ pub(crate) trait MountedGrid {
         font: HFONT,
         dpi: u32,
         enabled: bool,
+        delta: Option<&Delta>,
     ) -> Result<()>;
     fn resolve(&self, intent: Intent) -> Option<(u32, Listener, String)>;
     fn accepts_paste(&self) -> bool;
@@ -288,6 +297,10 @@ pub(crate) trait MountedGrid {
     /// The in-place editor while a cell is being edited.
     fn editor(&self) -> Option<HWND>;
     fn draw(&self, hwnd: HWND, details: &NMCUSTOMDRAW) -> isize;
+    /// Check that the patched automation table holds exactly what a table
+    /// built from every mounted cell would.
+    #[cfg(test)]
+    fn check_automation(&self) -> std::result::Result<(), String>;
 }
 
 type GridFactory = fn() -> Box<dyn MountedGrid>;
@@ -332,58 +345,115 @@ impl MountedGrid for Grid {
         font: HFONT,
         dpi: u32,
         enabled: bool,
+        delta: Option<&Delta>,
     ) -> Result<()> {
-        let stamp = (
-            crate::list_view::stamp(tree, key, &["grid-commit", "grid-paste"], None),
-            enabled,
-        );
-        if self.stamp == Some(stamp) {
-            return Ok(());
-        }
-        self.stamp = None;
-        let desired = Report::read_grid(tree, key)?;
-        let mut cells = BTreeMap::new();
+        let update = self.report.read(tree, key, true, delta)?;
         let paste = tree.mounted_event(key, "grid-paste");
-        for (row, data) in desired.rows.iter().enumerate() {
-            for (column, &cell) in data.mounted.iter().enumerate() {
+        let old = &self.report.projection().rows;
+        let full = update.columns.is_some();
+        // The rows read again, and the rows they replace.
+        let replaced = &old[update.start..update.start + update.removed];
+        let rewritten_old = update.rewritten.iter().map(|(index, row)| {
+            let at = if *index < update.start {
+                *index
+            } else {
+                *index + update.removed - update.rows.len()
+            };
+            (&old[at], row)
+        });
+        let rows_moved = replaced.len() != update.rows.len()
+            || replaced
+                .iter()
+                .zip(&update.rows)
+                .chain(rewritten_old.clone())
+                .any(|(before, after)| {
+                    before.mount != after.mount || before.mounted != after.mounted
+                });
+        let gone: Vec<Key> = replaced
+            .iter()
+            .chain(rewritten_old.map(|(before, _)| before))
+            .flat_map(|row| row.mounted.iter().copied())
+            .collect();
+        let mut fresh = Vec::new();
+        let read = update
+            .rows
+            .iter()
+            .chain(update.rewritten.iter().map(|(_, row)| row));
+        for row in read {
+            for (column, &cell) in row.mounted.iter().enumerate() {
                 let feedback = tree.node(cell).attr("feedback").unwrap_or("");
                 if feedback.contains('\0') {
                     return Err("grid feedback contains a NUL".into());
                 }
-                cells.insert(
+                fresh.push((
                     cell,
                     Metadata {
-                        position: (row, column),
+                        row: row.mount,
+                        column,
                         commit: tree.mounted_event(cell, "grid-commit"),
                         feedback: feedback.into(),
                     },
-                );
+                ));
             }
         }
-        let restructured = self.report.projection() != &desired || self.cells != cells;
-        if restructured {
-            self.structure = self.structure.wrapping_add(1);
-        }
-        if restructured || self.paste != paste || self.enabled != enabled {
-            self.revision = self.revision.wrapping_add(1);
-        }
+        // The first row once the update applies, for a default active cell.
+        let first = update
+            .rewritten
+            .iter()
+            .find(|(index, _)| *index == 0)
+            .map(|(_, row)| row)
+            .or_else(|| match update.start {
+                0 => update.rows.first().or_else(|| old.get(update.removed)),
+                _ => old.first(),
+            })
+            .and_then(|row| row.mounted.first().copied());
+
         let painted = self.range_rect(hwnd);
-        self.cells = cells;
-        self.paste = paste;
+        let mut left: BTreeMap<Key, Metadata> = gone
+            .iter()
+            .filter_map(|cell| Some((*cell, self.cells.remove(cell)?)))
+            .collect();
+        let mut meta_changed = false;
+        let mut read_cells = Vec::with_capacity(fresh.len());
+        for (cell, meta) in fresh {
+            meta_changed |= left.remove(&cell).as_ref() != Some(&meta);
+            self.cells.insert(cell, meta);
+            read_cells.push(cell);
+        }
+        meta_changed |= !left.is_empty();
         self.active = self
             .active
             .filter(|key| self.cells.contains_key(key))
-            .or_else(|| desired.rows.first()?.mounted.first().copied());
+            .or(first);
         self.selection = self
             .selection
             .filter(|(anchor, end)| self.cells.contains_key(anchor) && self.cells.contains_key(end))
             .or_else(|| self.active.map(|active| (active, active)));
+        // A grid row's key is its element's key.
         let selected = self
             .active
             .and_then(|key| self.cells.get(&key))
-            .map(|meta| desired.rows[meta.position.0].key.clone());
-        self.report
-            .sync(hwnd, font, dpi, desired, selected.as_deref())?;
+            .map(|meta| meta.row.to_string());
+        let native_changed = self
+            .report
+            .apply(hwnd, font, dpi, update, selected.as_deref())?;
+        let restructured = native_changed || meta_changed || rows_moved;
+        if restructured || self.paste != paste || self.enabled != enabled {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.paste = paste;
+        // A full read may have changed the headers, so the table is built
+        // again; otherwise only the rows and cells read are patched in.
+        if full {
+            if restructured {
+                self.table = None;
+            }
+        } else if let Some(table) = &self.table
+            && let Some(patched) =
+                self.patch_table(table, rows_moved, &read_cells, left.into_keys())
+        {
+            self.table = Some(patched);
+        }
         if restructured {
             self.repaint_range(hwnd, painted);
         }
@@ -393,7 +463,6 @@ impl MountedGrid for Grid {
         {
             self.cancel(hwnd, true);
         }
-        self.stamp = Some(stamp);
         Ok(())
     }
 
@@ -548,7 +617,7 @@ impl MountedGrid for Grid {
         else {
             return Ok(None);
         };
-        let (row, column) = cell.position;
+        let (row, column) = self.place(cell);
         match action.operation {
             Operation::SetValue(text) => {
                 return Ok(self
@@ -612,12 +681,13 @@ impl MountedGrid for Grid {
             return;
         }
         // The table changes only with the grid's rows, cells, values and
-        // feedback. Geometry is a handful of queries per column.
+        // feedback, and each sync patches it with only what changed.
+        // Geometry is a handful of queries per column.
         let table = match &self.table {
-            Some((structure, table)) if *structure == self.structure => table.clone(),
-            _ => {
+            Some(table) => table.clone(),
+            None => {
                 let table = Arc::new(self.automation_table());
-                self.table = Some((self.structure, table.clone()));
+                self.table = Some(table.clone());
                 table
             }
         };
@@ -671,7 +741,8 @@ impl MountedGrid for Grid {
         let Some(meta) = self.active.and_then(|id| self.cells.get(&id)) else {
             return Ok(());
         };
-        let (row, column) = meta.position;
+        let position = self.place(meta);
+        let (row, column) = position;
         let (row, column) = match key {
             VK_LEFT => (row, column.saturating_sub(1)),
             VK_RIGHT => (row, (column + 1).min(report.columns.len() - 1)),
@@ -681,7 +752,7 @@ impl MountedGrid for Grid {
         };
         let start = if extend {
             self.selection
-                .map_or(meta.position, |(anchor, _)| self.cells[&anchor].position)
+                .map_or(position, |(anchor, _)| self.place(&self.cells[&anchor]))
         } else {
             (row, column)
         };
@@ -722,7 +793,7 @@ impl MountedGrid for Grid {
             SendMessageW(handle, EM_LIMITTEXT, TEXT_LIMIT, 0);
             SendMessageW(handle, EM_SETSEL, 0, -1);
         }
-        let (_, column) = self.cells[&cell.key].position;
+        let column = self.cells[&cell.key].column;
         let mut name = None;
         NativeName::annotate(
             handle,
@@ -833,7 +904,7 @@ impl MountedGrid for Grid {
 
     fn status_text(&self) -> String {
         let mut status = if let Some(meta) = self.active.and_then(|key| self.cells.get(&key)) {
-            let (row, column) = meta.position;
+            let (row, column) = self.place(meta);
             let heading = &self.report.projection().columns[column].heading;
             if meta.feedback.is_empty() {
                 format!("Row {} · {heading}", row + 1)
@@ -892,10 +963,10 @@ impl MountedGrid for Grid {
         let Some(editing) = &self.editing else {
             return;
         };
-        let rect = self
-            .cells
-            .get(&editing.cell.key)
-            .and_then(|meta| visible_rect(hwnd, meta.position.0, meta.position.1));
+        let rect = self.cells.get(&editing.cell.key).and_then(|meta| {
+            let (row, column) = self.place(meta);
+            visible_rect(hwnd, row, column)
+        });
         let Some(mut rect) = rect else {
             self.cancel(hwnd, true);
             return;
@@ -939,6 +1010,42 @@ impl MountedGrid for Grid {
             _ => CDRF_DODEFAULT as isize,
         }
     }
+
+    #[cfg(test)]
+    fn check_automation(&self) -> std::result::Result<(), String> {
+        let Some(table) = &self.table else {
+            return Ok(());
+        };
+        let fresh = self.automation_table();
+        if table.headers != fresh.headers {
+            return Err("the patched table's headers differ".into());
+        }
+        if table.rows != fresh.rows {
+            return Err(format!(
+                "patched rows {:?}, fresh rows {:?}",
+                table.rows, fresh.rows
+            ));
+        }
+        let cells = |table: &Table| -> Vec<(Key, automation::Cell)> {
+            table
+                .cells
+                .iter()
+                .map(|(key, cell)| (key, cell.clone()))
+                .collect()
+        };
+        let (patched, fresh) = (cells(table), cells(&fresh));
+        if patched != fresh {
+            return Err(format!("patched cells {patched:?}, fresh cells {fresh:?}"));
+        }
+        for (row, data) in table.rows.iter().enumerate() {
+            for &cell in data.cells.iter() {
+                if table.row_of(&table.cells[&cell]) != row {
+                    return Err(format!("cell {cell} is not in row {row}"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Grid {
@@ -961,27 +1068,66 @@ impl Grid {
             .collect();
         let mut rows = Vec::with_capacity(report.rows.len());
         let mut cells = BTreeMap::new();
-        for (row, rendered) in report.rows.iter().enumerate() {
+        for rendered in &report.rows {
             rows.push(automation::Row {
                 key: rendered.mount,
-                cells: rendered.mounted.clone(),
+                cells: rendered.mounted.as_slice().into(),
             });
-            for (column, &key) in rendered.mounted.iter().enumerate() {
+            for &key in &rendered.mounted {
                 crate::work::count(crate::work::Op::UiaSnapshot);
-                let meta = &self.cells[&key];
-                cells.insert(
-                    key,
-                    automation::Cell {
-                        row,
-                        column,
-                        value: rendered.cells[column].clone(),
-                        feedback: meta.feedback.clone(),
-                        read_only: meta.commit.is_none(),
-                    },
-                );
+                cells.insert(key, self.automation_cell(key));
             }
         }
         Table::new(headers, rows, cells)
+    }
+
+    /// The automation cell of a mounted cell.
+    fn automation_cell(&self, key: Key) -> automation::Cell {
+        let meta = &self.cells[&key];
+        let (row, column) = self.place(meta);
+        automation::Cell {
+            row_key: meta.row,
+            column,
+            value: self.text(row, column).into(),
+            feedback: meta.feedback.clone(),
+            read_only: meta.commit.is_none(),
+        }
+    }
+
+    /// The automation table with the cells a sync read again, the cells
+    /// that left and, when rows moved, the new row order. Only cells whose
+    /// value, feedback or editability changed are copied (data-3). None
+    /// when nothing the table holds changed.
+    fn patch_table(
+        &self,
+        table: &Table,
+        rows_moved: bool,
+        read: &[Key],
+        left: impl Iterator<Item = Key>,
+    ) -> Option<Arc<Table>> {
+        let rows = rows_moved.then(|| {
+            self.report
+                .projection()
+                .rows
+                .iter()
+                .map(|row| automation::Row {
+                    key: row.mount,
+                    cells: table
+                        .row_cells(row.mount)
+                        .filter(|cells| cells[..] == row.mounted[..])
+                        .cloned()
+                        .unwrap_or_else(|| row.mounted.as_slice().into()),
+                })
+                .collect()
+        });
+        let mut edits: Vec<_> = left.map(|key| (key, None)).collect();
+        for &key in read {
+            let cell = self.automation_cell(key);
+            if table.cells.get(&key) != Some(&cell) {
+                edits.push((key, Some(cell)));
+            }
+        }
+        (rows.is_some() || !edits.is_empty()).then(|| Arc::new(table.patch(rows, edits)))
     }
 }
 

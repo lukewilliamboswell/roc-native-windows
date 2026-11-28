@@ -1,10 +1,11 @@
 //! Native projection of stable choice keys onto control-local indexes.
 
 use crate::Result;
+use crate::list_view::Delta;
 use crate::view::{Control, wide};
 use crate::wire::{Key, Kind, Tree};
 use crate::work::Op;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{
@@ -27,8 +28,13 @@ pub(crate) struct Choices {
     radios: Vec<HWND>,
     selected: Option<usize>,
     dropdown_open: bool,
-    /// The subtree stamp `items` and `selected` were read from.
-    stamp: Option<u64>,
+    /// The option elements in wire order, each element's index, and each
+    /// option key's index, so a change reads only the options it touched.
+    flat: Vec<Key>,
+    at: HashMap<Key, usize>,
+    positions: HashMap<String, usize>,
+    /// Whether `items` are the tree's as of the last sync.
+    current: bool,
 }
 
 struct Messages {
@@ -67,7 +73,47 @@ impl Messages {
     }
 }
 
+/// An option change ready to apply: the options that replace a range of
+/// the mounted ones, and options read again where they stand.
+struct OptionUpdate {
+    start: usize,
+    removed: usize,
+    /// The option elements and their options now at `start..`.
+    flat: Vec<Key>,
+    items: Vec<Choice>,
+    /// Options outside the replaced range read again, by new index.
+    rewritten: Vec<(usize, Choice)>,
+}
+
+impl OptionUpdate {
+    /// The index a mounted option moves to, unless it was replaced.
+    fn moved(&self, index: usize) -> Option<usize> {
+        if index < self.start {
+            Some(index)
+        } else if index >= self.start + self.removed {
+            Some(index - self.removed + self.items.len())
+        } else {
+            None
+        }
+    }
+
+    /// The old index of an option outside the replaced range.
+    fn old_index(&self, index: usize) -> usize {
+        if index < self.start {
+            index
+        } else {
+            index + self.removed - self.items.len()
+        }
+    }
+
+    fn whole(&self, old_len: usize) -> bool {
+        self.start == 0 && self.removed == old_len && self.rewritten.is_empty()
+    }
+}
+
 impl Choices {
+    /// Project the options under `owner`, reading only the options `delta`
+    /// names when the last sync left them current (data-7).
     pub(crate) fn sync(
         &mut self,
         hwnd: HWND,
@@ -75,36 +121,71 @@ impl Choices {
         kind: Control,
         tree: &Tree,
         owner: Key,
+        delta: Option<&Delta>,
     ) -> Result<()> {
-        // A tab strip's page content is synced as its own subtree.
-        let skip = (kind == Control::Tabs).then_some("ui-tab-panel");
-        let stamp = crate::list_view::stamp(tree, owner, &[], skip);
-        if self.stamp == Some(stamp) {
-            return Ok(());
-        }
-        self.stamp = None;
-        let items = options(tree, owner, kind)?;
+        let current = std::mem::take(&mut self.current);
+        let update = match delta.filter(|_| current && kind != Control::RadioGroup) {
+            Some(delta) => self.read_changes(tree, owner, kind, delta)?,
+            None => {
+                let (flat, items) = options(tree, owner, kind)?;
+                OptionUpdate {
+                    start: 0,
+                    removed: self.items.len(),
+                    flat,
+                    items,
+                    rewritten: Vec::new(),
+                }
+            }
+        };
+        self.check_keys(&update)?;
+        let edits = self.plan(kind, &update);
+        let whole = update.whole(self.items.len());
+        let old_top = match kind {
+            Control::ComboBox | Control::ListBox if !edits.is_empty() => {
+                usize::try_from(send(hwnd, Messages::of(kind).get_top, 0, 0)).ok()
+            }
+            _ => None,
+        };
+        let (start, removed, inserted) = (update.start, update.removed, update.items.len());
+        let old = self.splice(update);
         let requested = tree.node(owner).attr("selected").unwrap_or("");
-        let selected = items.iter().position(|item| item.key == requested);
+        let selected = self.positions.get(requested).copied();
+        let changed = !edits.is_empty();
+        let controlled_changed = changed || self.selected != selected;
         let mut top = None;
-        let controlled_changed = self.items != items || self.selected != selected;
         match kind {
             Control::RadioGroup => {
                 if selected.is_none() {
                     return Err("a radio group needs a selected key from its options".into());
                 }
-                self.sync_radios(hwnd, font, &items)?;
+                self.sync_radios(hwnd, font, changed)?;
             }
             Control::Tabs => {
-                required_tab_selection(&items, selected)?;
-                if self.items != items {
-                    self.sync_tabs(hwnd, &items)?;
-                }
+                required_tab_selection(&self.items, selected)?;
+                self.sync_tabs(hwnd, &edits)?;
             }
-            _ if self.items != items => top = self.sync_options(hwnd, kind, &items)?,
+            _ if changed => {
+                self.sync_options(hwnd, kind, &edits)?;
+                // The first old option from the top that is still listed.
+                top = old_top.and_then(|top| {
+                    if whole || (start..start + removed).contains(&top) {
+                        let skip = top - start;
+                        old.iter()
+                            .skip(skip)
+                            .find_map(|item| self.positions.get(&item.key).copied())
+                            .or_else(|| {
+                                (!whole && start + inserted < self.items.len())
+                                    .then_some(start + inserted)
+                            })
+                    } else if top < start {
+                        Some(top)
+                    } else {
+                        Some(top - removed + inserted)
+                    }
+                });
+            }
             _ => {}
         }
-        self.items = items;
         self.selected = selected;
         if controlled_changed || !self.dropdown_open {
             self.restore(hwnd, kind);
@@ -112,31 +193,160 @@ impl Choices {
         if let Some(top) = top {
             send(hwnd, Messages::of(kind).set_top, top, 0);
         }
-        self.stamp = Some(stamp);
+        self.current = true;
         Ok(())
     }
 
-    fn sync_options(
-        &mut self,
-        hwnd: HWND,
+    /// Read the options a change touched: options whose attributes
+    /// changed, and, when a child list changed, the options between those
+    /// that kept their place at either end.
+    fn read_changes(
+        &self,
+        tree: &Tree,
+        owner: Key,
         kind: Control,
-        items: &[Choice],
-    ) -> Result<Option<usize>> {
-        let messages = Messages::of(kind);
-        let old_top = usize::try_from(send(hwnd, messages.get_top, 0, 0)).ok();
-        let positions: HashMap<_, _> = items
+        delta: &Delta,
+    ) -> Result<OptionUpdate> {
+        let dirty: BTreeSet<usize> = delta
+            .changed
             .iter()
-            .enumerate()
-            .map(|(index, item)| (item.key.as_str(), index))
+            .filter_map(|key| self.at.get(key).copied())
             .collect();
-        let anchor = old_top.and_then(|top| {
-            self.items
-                .get(top..)?
+        let mut update = OptionUpdate {
+            start: self.items.len(),
+            removed: 0,
+            flat: Vec::new(),
+            items: Vec::new(),
+            rewritten: Vec::new(),
+        };
+        if !delta.structure.is_empty() {
+            let flat = flatten(tree, owner, kind)?;
+            let old = &self.flat;
+            let (prefix, suffix) = crate::list_view::common_ends(old.len(), |at| old[at], &flat);
+            update.start = prefix;
+            update.removed = old.len() - prefix - suffix;
+            update.flat = flat[prefix..flat.len() - suffix].to_vec();
+            update.items = update
+                .flat
                 .iter()
-                .find_map(|old| positions.get(old.key.as_str()).copied())
-        });
+                .map(|&key| read_choice(tree, key))
+                .collect::<Result<_>>()?;
+        }
+        for index in dirty {
+            if let Some(at) = update.moved(index) {
+                let item = read_choice(tree, self.flat[index])?;
+                update.rewritten.push((at, item));
+            }
+        }
+        Ok(update)
+    }
+
+    /// Refuse an update that would hold two options with one key.
+    fn check_keys(&self, update: &OptionUpdate) -> Result<()> {
+        let old = &self.items[update.start..update.start + update.removed];
+        let mut leaving: HashSet<&str> = old.iter().map(|item| item.key.as_str()).collect();
+        for (index, _) in &update.rewritten {
+            leaving.insert(&self.items[update.old_index(*index)].key);
+        }
+        let mut arriving = HashSet::new();
+        let new = update
+            .items
+            .iter()
+            .chain(update.rewritten.iter().map(|(_, item)| item));
+        for item in new {
+            let key = item.key.as_str();
+            if !arriving.insert(key) || (self.positions.contains_key(key) && !leaving.contains(key))
+            {
+                return Err(format!("duplicate choice key {key:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The native edits for an update, at live indices. Only the replaced
+    /// range is diffed, and an option read again in place is relabelled
+    /// (tabs) or replaced. Clearing and inserting everything wins when it
+    /// sends fewer messages.
+    fn plan(&self, kind: Control, update: &OptionUpdate) -> Vec<Edit> {
+        let relabel = kind == Control::Tabs;
+        let old = &self.items[update.start..update.start + update.removed];
+        if update.whole(self.items.len()) {
+            return edits(old, &update.items, relabel);
+        }
+        let mut plan: Vec<Edit> = edits_within(old, &update.items, relabel)
+            .into_iter()
+            .map(|edit| match edit {
+                Edit::Clear => Edit::Clear,
+                Edit::Delete(index) => Edit::Delete(update.start + index),
+                Edit::Insert(index) => Edit::Insert(update.start + index),
+                Edit::Relabel(index) => Edit::Relabel(update.start + index),
+            })
+            .collect();
+        for (index, item) in &update.rewritten {
+            let before = &self.items[update.old_index(*index)];
+            if before == item {
+                continue;
+            }
+            if relabel && before.key == item.key {
+                plan.push(Edit::Relabel(*index));
+            } else {
+                plan.extend([Edit::Delete(*index), Edit::Insert(*index)]);
+            }
+        }
+        let new_len = self.items.len() - update.removed + update.items.len();
+        let rebuild = usize::from(!self.items.is_empty()) + new_len;
+        if plan.len() > rebuild {
+            let clear = (!self.items.is_empty()).then_some(Edit::Clear);
+            return clear
+                .into_iter()
+                .chain((0..new_len).map(Edit::Insert))
+                .collect();
+        }
+        plan
+    }
+
+    /// Apply an update to the options and their indices, and return the
+    /// options its range replaced.
+    fn splice(&mut self, update: OptionUpdate) -> Vec<Choice> {
+        let OptionUpdate {
+            start,
+            removed,
+            flat,
+            items,
+            rewritten,
+        } = update;
+        let inserted = items.len();
+        let old: Vec<Choice> = self.items.splice(start..start + removed, items).collect();
+        for key in self.flat.splice(start..start + removed, flat) {
+            self.at.remove(&key);
+        }
+        for item in &old {
+            self.positions.remove(&item.key);
+        }
+        let mut renamed = Vec::new();
+        for (index, item) in rewritten {
+            let before = std::mem::replace(&mut self.items[index], item);
+            self.positions.remove(&before.key);
+            renamed.push(index);
+        }
+        let shifted = if inserted == removed {
+            start..start + inserted
+        } else {
+            start..self.items.len()
+        };
+        for index in shifted.chain(renamed) {
+            self.at.insert(self.flat[index], index);
+            self.positions.insert(self.items[index].key.clone(), index);
+        }
+        old
+    }
+}
+
+impl Choices {
+    fn sync_options(&mut self, hwnd: HWND, kind: Control, edits: &[Edit]) -> Result<()> {
+        let messages = Messages::of(kind);
         // Option lists cannot relabel an item in place.
-        for edit in edits(&self.items, items, false) {
+        for &edit in edits {
             match edit {
                 Edit::Delete(index) => {
                     if send(hwnd, messages.delete, index, 0) < 0 {
@@ -144,7 +354,7 @@ impl Choices {
                     }
                 }
                 Edit::Insert(index) => {
-                    let label = wide(&items[index].label);
+                    let label = wide(&self.items[index].label);
                     // The option list copies this UTF-16 string synchronously.
                     if send(hwnd, messages.insert, index, label.as_ptr() as isize) < 0 {
                         return Err("could not add a native choice".into());
@@ -156,11 +366,11 @@ impl Choices {
                 Edit::Relabel(_) => unreachable!("option lists replace relabelled items"),
             }
         }
-        Ok(anchor)
+        Ok(())
     }
 
-    fn sync_tabs(&self, hwnd: HWND, items: &[Choice]) -> Result<()> {
-        for edit in edits(&self.items, items, true) {
+    fn sync_tabs(&self, hwnd: HWND, edits: &[Edit]) -> Result<()> {
+        for &edit in edits {
             let (message, index) = match edit {
                 Edit::Clear => {
                     if send(hwnd, TCM_DELETEALLITEMS, 0, 0) == 0 {
@@ -177,7 +387,7 @@ impl Choices {
                 Edit::Insert(index) => (TCM_INSERTITEMW, index),
                 Edit::Relabel(index) => (TCM_SETITEMW, index),
             };
-            let mut title = wide(&items[index].label);
+            let mut title = wide(&self.items[index].label);
             let native = TCITEMW {
                 mask: TCIF_TEXT,
                 pszText: title.as_mut_ptr(),
@@ -194,7 +404,7 @@ impl Choices {
         Ok(())
     }
 
-    fn sync_radios(&mut self, group: HWND, font: HFONT, items: &[Choice]) -> Result<()> {
+    fn sync_radios(&mut self, group: HWND, font: HFONT, changed: bool) -> Result<()> {
         if self.radios.is_empty() {
             // The group owns its radio children. Forward the command while
             // retaining the originating child HWND.
@@ -202,7 +412,7 @@ impl Choices {
             if unsafe { SetWindowSubclass(group, Some(forward_radio_command), 1, 0) } == 0 {
                 return Err("could not attach the radio group adapter".into());
             }
-            for (index, item) in items.iter().enumerate() {
+            for (index, item) in self.items.iter().enumerate() {
                 let style = BS_AUTORADIOBUTTON as u32 | if index == 0 { WS_GROUP } else { 0 };
                 let radio = crate::view::child(group, font, 0, w!("BUTTON"), style)?;
                 let label = wide(&item.label);
@@ -210,7 +420,7 @@ impl Choices {
                 crate::native::set_text(radio, &label);
                 self.radios.push(radio);
             }
-        } else if self.items != items {
+        } else if changed {
             return Err("radio choices are static for the lifetime of their group".into());
         }
         Ok(())
@@ -411,6 +621,21 @@ enum Edit {
 /// their relative order stay; everything else is deleted from the end and
 /// inserted in order. Clearing and inserting everything wins when fewer.
 fn edits(old: &[Choice], new: &[Choice], relabel: bool) -> Vec<Edit> {
+    let edits = edits_within(old, new, relabel);
+    let rebuild = usize::from(!old.is_empty()) + new.len();
+    if edits.len() > rebuild {
+        let clear = (!old.is_empty()).then_some(Edit::Clear);
+        return clear
+            .into_iter()
+            .chain((0..new.len()).map(Edit::Insert))
+            .collect();
+    }
+    edits
+}
+
+/// The edits that keep a longest ordered run of items and replace the
+/// rest, without clearing, so they also serve a range of a longer list.
+fn edits_within(old: &[Choice], new: &[Choice], relabel: bool) -> Vec<Edit> {
     let positions: HashMap<_, _> = new
         .iter()
         .enumerate()
@@ -438,45 +663,57 @@ fn edits(old: &[Choice], new: &[Choice], relabel: bool) -> Vec<Edit> {
             None => edits.push(Edit::Insert(index)),
         }
     }
-    let rebuild = usize::from(!old.is_empty()) + new.len();
-    if edits.len() > rebuild {
-        let clear = (!old.is_empty()).then_some(Edit::Clear);
-        return clear
-            .into_iter()
-            .chain((0..new.len()).map(Edit::Insert))
-            .collect();
-    }
     edits
 }
 
-fn options(tree: &Tree, owner: Key, kind: Control) -> Result<Vec<Choice>> {
-    let mut items = Vec::new();
+/// The option elements under `owner` and their options, in order. Each
+/// node visited counts as a `collection-scan`, and each option read as a
+/// `choice-read`.
+fn options(tree: &Tree, owner: Key, kind: Control) -> Result<(Vec<Key>, Vec<Choice>)> {
+    let flat = flatten(tree, owner, kind)?;
     let mut keys = BTreeSet::new();
+    let mut items = Vec::with_capacity(flat.len());
+    for &key in &flat {
+        let item = read_choice(tree, key)?;
+        if !keys.insert(item.key.clone()) {
+            return Err(format!("duplicate choice key {:?}", item.key));
+        }
+        items.push(item);
+    }
+    Ok((flat, items))
+}
+
+/// The option elements under `owner`, in order, past the containers
+/// around them and, in a tab strip, its page.
+fn flatten(tree: &Tree, owner: Key, kind: Control) -> Result<Vec<Key>> {
+    let mut keys = Vec::new();
     let mut pending: Vec<_> = tree.node(owner).children.iter().rev().copied().collect();
     while let Some(child) = pending.pop() {
+        crate::work::count(Op::CollectionScan);
         let node = tree.node(child);
         match &node.kind {
-            Kind::Element(tag) if tag == "ui-choice" => {
-                crate::work::count(Op::ChoiceRead);
-                let key = node
-                    .attr("key")
-                    .filter(|key| !key.is_empty())
-                    .ok_or("choice key must not be empty")?;
-                if !keys.insert(key) {
-                    return Err(format!("duplicate choice key {key:?}"));
-                }
-                items.push(Choice {
-                    key: key.into(),
-                    label: node.attr("label").unwrap_or("").into(),
-                });
-            }
+            Kind::Element(tag) if tag == "ui-choice" => keys.push(child),
             Kind::Element(tag) if kind == Control::Tabs && tag == "ui-tab-panel" => {}
             Kind::Element(tag) if tag.is_empty() => pending.extend(node.children.iter().rev()),
             Kind::Element(tag) => return Err(format!("unexpected {tag:?} under a choice control")),
             _ => pending.extend(node.children.iter().rev()),
         }
     }
-    Ok(items)
+    Ok(keys)
+}
+
+/// Read one option element.
+fn read_choice(tree: &Tree, key: Key) -> Result<Choice> {
+    crate::work::count(Op::ChoiceRead);
+    let node = tree.node(key);
+    let key = node
+        .attr("key")
+        .filter(|key| !key.is_empty())
+        .ok_or("choice key must not be empty")?;
+    Ok(Choice {
+        key: key.into(),
+        label: node.attr("label").unwrap_or("").into(),
+    })
 }
 
 unsafe extern "system" fn forward_radio_command(

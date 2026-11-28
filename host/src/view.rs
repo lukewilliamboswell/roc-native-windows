@@ -14,7 +14,7 @@ use crate::layout::{
     Cached, Change, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Source,
     TextCache, TextId,
 };
-use crate::list_view::ListView;
+use crate::list_view::{Delta, ListView};
 use crate::native;
 use crate::picture::{Picture, Resize};
 use crate::progress::{Progress, native::ProgressBar};
@@ -341,6 +341,15 @@ struct Props {
 }
 
 impl View {
+    /// Whether the view reads its rows from its subtree and can sync only
+    /// the rows a batch changed.
+    fn is_collection(&self) -> bool {
+        self.kind == Control::TreeView
+            || self.kind.is_choice()
+            || self.grid.is_some()
+            || self.list_view.is_some()
+    }
+
     fn new(window: HWND, font: HFONT, kind: Control) -> Result<Self> {
         let (ex, class, style) = kind.class();
         let handle = child(window, font, ex, class, style)?;
@@ -1992,11 +2001,28 @@ impl Surface {
         }
 
         let mut targets = BTreeMap::new();
-        for key in changes.changed.iter().chain(&changes.structure) {
+        // What changed below each mounted collection, so it reads only the
+        // rows those nodes belong to (data-1).
+        let mut deltas: BTreeMap<Key, Delta> = BTreeMap::new();
+        let parents = changes.structure.iter().map(|key| (key, true));
+        for (key, restructured) in changes
+            .changed
+            .iter()
+            .map(|key| (key, false))
+            .chain(parents)
+        {
             if owns(key)
                 && let Some((target, tab_owner)) = self.sync_target(tree, *key)
             {
                 targets.insert(target, tab_owner);
+                if self.views.get(&target).is_some_and(View::is_collection) {
+                    let delta = deltas.entry(target).or_default();
+                    if restructured {
+                        delta.structure.push(*key);
+                    } else {
+                        delta.changed.push(*key);
+                    }
+                }
             }
         }
         // A raster shows in its image, or is a shader's input.
@@ -2031,7 +2057,7 @@ impl Surface {
         let mut moved = Vec::new();
         let mut default_button = false;
         for &(target, tab_owner) in &targets {
-            let (_, collection) = self.sync_view(tree, target, tab_owner)?;
+            let (_, collection) = self.sync_view(tree, target, tab_owner, deltas.get(&target))?;
             let Some(view) = self.views.get(&target) else {
                 if self.remember_print(tree, target) {
                     moved.push(target);
@@ -2493,7 +2519,7 @@ impl Surface {
     /// The full walk: sync `key` and everything below it that the content
     /// shows, recording each node's layout fingerprint.
     fn sync_node(&mut self, tree: &Tree, key: Key, tab_owner: Option<Key>) -> Result<()> {
-        let (below, _) = self.sync_view(tree, key, tab_owner)?;
+        let (below, _) = self.sync_view(tree, key, tab_owner, None)?;
         if matches!(tree.node(key).kind, Kind::Element(_)) {
             self.remember_print(tree, key);
         }
@@ -2512,12 +2538,14 @@ impl Surface {
     /// Bring one node's view up to date, and say how far the walk goes
     /// below it and whether a collection read its rows again. A collection
     /// whose subtree, font, DPI and enabled state are unchanged since it
-    /// last read them skips its rows (data-1).
+    /// last read them skips its rows (data-1). Given `delta`, what changed
+    /// below it since its last sync, it reads only the rows that holds.
     fn sync_view(
         &mut self,
         tree: &Tree,
         key: Key,
         tab_owner: Option<Key>,
+        delta: Option<&Delta>,
     ) -> Result<(Below, bool)> {
         work::count(Op::SyncVisit);
         let node = tree.node(key);
@@ -2678,10 +2706,15 @@ impl Surface {
                 if view.collection_synced == Some(stamp) {
                     return Ok((below, false));
                 }
+                // A delta holds every change since the last sync, so it
+                // serves only a collection that synced before.
+                let delta = delta.filter(|_| view.collection_synced.is_some());
+                view.collection_synced = None;
                 if kind == Control::TreeView {
-                    view.tree.sync(view.handle, tree, key)?;
+                    view.tree.sync(view.handle, tree, key, delta)?;
                 } else if kind.is_choice() {
-                    view.choices.sync(view.handle, self.font, kind, tree, key)?;
+                    view.choices
+                        .sync(view.handle, self.font, kind, tree, key, delta)?;
                 } else if let Some(toolbar) = &mut view.toolbar {
                     toolbar.sync(view.handle, tree, key, &self.assets, self.dpi)?;
                 } else if let Some(grid) = &mut view.grid {
@@ -2692,9 +2725,10 @@ impl Surface {
                         self.font,
                         self.dpi,
                         view.props.enabled,
+                        delta,
                     )?;
                 } else if let Some(report) = &mut view.list_view {
-                    report.sync_tree(view.handle, self.font, self.dpi, tree, key)?;
+                    report.sync_tree(view.handle, self.font, self.dpi, tree, key, delta)?;
                 }
                 view.collection_synced = Some(stamp);
                 return Ok((below, true));

@@ -23,26 +23,31 @@ pub(crate) struct Row {
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct Report {
     pub(crate) columns: Vec<Column>,
+    /// The column elements, in order, so a change can tell that the
+    /// columns kept their place.
+    pub(crate) column_mounts: Vec<Key>,
     pub(crate) rows: Vec<Row>,
 }
 
+/// The row and cell tags of a list view or a data grid.
+fn tags(grid: bool) -> (&'static str, &'static str) {
+    if grid {
+        ("ui-grid-row", "ui-grid-cell")
+    } else {
+        ("ui-list-row", "ui-list-cell")
+    }
+}
+
 impl Report {
+    #[cfg(test)]
     pub(crate) fn read(tree: &Tree, root: Key) -> Result<Self> {
         Self::read_projection(tree, root, false)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn read_grid(tree: &Tree, root: Key) -> Result<Self> {
-        Self::read_projection(tree, root, true)
-    }
-
-    fn read_projection(tree: &Tree, root: Key, grid: bool) -> Result<Self> {
-        let (row_tag, cell_tag) = if grid {
-            ("ui-grid-row", "ui-grid-cell")
-        } else {
-            ("ui-list-row", "ui-list-cell")
-        };
+    pub(crate) fn read_projection(tree: &Tree, root: Key, grid: bool) -> Result<Self> {
+        let (row_tag, _) = tags(grid);
         let mut columns = Vec::new();
+        let mut column_mounts = Vec::new();
         let mut by_key = BTreeMap::new();
         let mut keys = BTreeSet::new();
         let mut rows = Vec::new();
@@ -67,50 +72,16 @@ impl Report {
                         heading: caption(tree, key)?,
                         fixed_width,
                     });
+                    column_mounts.push(key);
                 }
                 tag if tag == row_tag && !columns.is_empty() => {
-                    let key_value = if grid {
-                        key.to_string()
-                    } else {
-                        item_key(node)?.into()
-                    };
-                    if !keys.insert(key_value.clone()) {
-                        return Err(format!("duplicate report row {key_value:?}"));
-                    }
-                    let mut cells = vec![None; columns.len()];
-                    for (cell, tag) in elements(tree, key) {
-                        if tag != cell_tag {
-                            return Err(format!("report row {key_value:?} contains {tag}"));
-                        }
-                        let column = item_key(tree.node(cell))?;
-                        let &index = by_key.get(column).ok_or_else(|| {
-                            format!("report row {key_value:?} names unknown column {column:?}")
-                        })?;
-                        if cells[index].replace((caption(tree, cell)?, cell)).is_some() {
-                            return Err(format!(
-                                "report row {key_value:?} repeats column {column:?}"
-                            ));
+                    if !grid {
+                        let key_value = item_key(node)?;
+                        if !keys.insert(key_value) {
+                            return Err(format!("duplicate report row {key_value:?}"));
                         }
                     }
-                    let cells = cells
-                        .into_iter()
-                        .zip(&columns)
-                        .map(|(value, column)| {
-                            value.ok_or_else(|| {
-                                format!(
-                                    "report row {key_value:?} is missing column {:?}",
-                                    column.key
-                                )
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let (cells, mounted) = cells.into_iter().unzip();
-                    rows.push(Row {
-                        key: key_value,
-                        mount: key,
-                        cells,
-                        mounted,
-                    });
+                    rows.push(read_row(tree, key, grid, &columns, &by_key)?);
                 }
                 _ => return Err(format!("unexpected {tag} in the report")),
             }
@@ -118,17 +89,76 @@ impl Report {
         if columns.is_empty() {
             return Err("a report requires at least one column".into());
         }
-        if grid && (rows.len() > 1024 || columns.len() > 64) {
-            return Err(
-                "the mounted data grid allows at most 1024 rows and 64 columns; use a table window"
-                    .into(),
-            );
-        }
-        if rows.len() > i32::MAX as usize || columns.len() > i32::MAX as usize {
-            return Err("the report exceeds Win32 index limits".into());
-        }
-        Ok(Self { columns, rows })
+        check_size(grid, rows.len(), columns.len())?;
+        Ok(Self {
+            columns,
+            column_mounts,
+            rows,
+        })
     }
+}
+
+fn check_size(grid: bool, rows: usize, columns: usize) -> Result<()> {
+    if grid && (rows > 1024 || columns > 64) {
+        return Err(
+            "the mounted data grid allows at most 1024 rows and 64 columns; use a table window"
+                .into(),
+        );
+    }
+    if rows > i32::MAX as usize || columns > i32::MAX as usize {
+        return Err("the report exceeds Win32 index limits".into());
+    }
+    Ok(())
+}
+
+/// Read one row element and its cells, in column order.
+fn read_row(
+    tree: &Tree,
+    key: Key,
+    grid: bool,
+    columns: &[Column],
+    by_key: &BTreeMap<&str, usize>,
+) -> Result<Row> {
+    let (_, cell_tag) = tags(grid);
+    let key_value: String = if grid {
+        key.to_string()
+    } else {
+        item_key(tree.node(key))?.into()
+    };
+    let mut cells = vec![None; columns.len()];
+    for (cell, tag) in elements(tree, key) {
+        if tag != cell_tag {
+            return Err(format!("report row {key_value:?} contains {tag}"));
+        }
+        let column = item_key(tree.node(cell))?;
+        let &index = by_key
+            .get(column)
+            .ok_or_else(|| format!("report row {key_value:?} names unknown column {column:?}"))?;
+        if cells[index].replace((caption(tree, cell)?, cell)).is_some() {
+            return Err(format!(
+                "report row {key_value:?} repeats column {column:?}"
+            ));
+        }
+    }
+    let cells = cells
+        .into_iter()
+        .zip(columns)
+        .map(|(value, column)| {
+            value.ok_or_else(|| {
+                format!(
+                    "report row {key_value:?} is missing column {:?}",
+                    column.key
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (cells, mounted) = cells.into_iter().unzip();
+    Ok(Row {
+        key: key_value,
+        mount: key,
+        cells,
+        mounted,
+    })
 }
 
 fn elements(tree: &Tree, parent: Key) -> impl Iterator<Item = (Key, &str)> {
@@ -160,50 +190,6 @@ fn caption(tree: &Tree, key: Key) -> Result<String> {
         return Err("report text contains a NUL".into());
     }
     Ok(text)
-}
-
-/// A hash of everything a collection projects from its subtree: node
-/// identity, tags, text, attributes and the listeners named in `events`.
-/// Elements tagged `skip` count, but not their descendants. An unchanged
-/// stamp means the projection would read the same data.
-///
-/// This visits the whole subtree. Once the wire records which nodes a
-/// batch changed (audit finding wire-2), a subtree generation replaces it.
-pub(crate) fn stamp(tree: &Tree, root: Key, events: &[&str], skip: Option<&str>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let mut pending = vec![root];
-    while let Some(key) = pending.pop() {
-        #[cfg(windows)]
-        crate::work::count(crate::work::Op::CollectionScan);
-        let node = tree.node(key);
-        key.hash(&mut hasher);
-        match &node.kind {
-            Kind::Element(tag) => {
-                0u8.hash(&mut hasher);
-                tag.hash(&mut hasher);
-            }
-            Kind::Text => 1u8.hash(&mut hasher),
-            Kind::Comment => 2u8.hash(&mut hasher),
-        }
-        node.text.hash(&mut hasher);
-        node.attrs.hash(&mut hasher);
-        for event in events {
-            if let Some((route, listener)) = tree.mounted_event(key, event) {
-                (route, listener.handler, listener.kind, listener.policies).hash(&mut hasher);
-            } else {
-                u32::MAX.hash(&mut hasher);
-            }
-        }
-        let skipped = matches!((&node.kind, skip), (Kind::Element(tag), Some(skip)) if tag == skip);
-        if skipped {
-            usize::MAX.hash(&mut hasher);
-        } else {
-            node.children.len().hash(&mut hasher);
-            pending.extend(node.children.iter().rev());
-        }
-    }
-    hasher.finish()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -260,6 +246,36 @@ fn worth_pairing(old: &Row, new: &Row) -> bool {
 /// When neither beats clearing the list and inserting every row, it does
 /// that.
 fn changes(old: &[Row], new: &[Row]) -> Vec<Change> {
+    let plan = changes_within(old, new);
+    let rebuild = usize::from(!old.is_empty()) + new.iter().map(insert_cost).sum::<usize>();
+    if rebuild < plan_cost(new, &plan) {
+        return rebuild_plan(old.len(), new);
+    }
+    plan
+}
+
+/// Clear the list, if it holds rows, and insert every new row.
+fn rebuild_plan(old_len: usize, new: &[Row]) -> Vec<Change> {
+    let clear = (old_len > 0).then_some(Change::Clear);
+    clear
+        .into_iter()
+        .chain((0..new.len()).map(Change::Insert))
+        .collect()
+}
+
+/// Native messages a plan sends, given the rows its inserts read.
+fn plan_cost(new: &[Row], plan: &[Change]) -> usize {
+    plan.iter()
+        .map(|change| match *change {
+            Change::Insert(index) => insert_cost(&new[index]),
+            _ => 1,
+        })
+        .sum()
+}
+
+/// The cheaper of the keyed and positional plans from `old` to `new`,
+/// without clearing, so it also serves a range within a longer list.
+fn changes_within(old: &[Row], new: &[Row]) -> Vec<Change> {
     if old == new {
         return Vec::new();
     }
@@ -269,14 +285,6 @@ fn changes(old: &[Row], new: &[Row]) -> Vec<Change> {
         .map(|index| (index, index))
         .collect();
     let (keyed_cost, positional_cost) = (cost(old, new, &keyed), cost(old, new, &positional));
-    let rebuild = usize::from(!old.is_empty()) + new.iter().map(insert_cost).sum::<usize>();
-    if rebuild < keyed_cost.min(positional_cost) {
-        let clear = (!old.is_empty()).then_some(Change::Clear);
-        return clear
-            .into_iter()
-            .chain((0..new.len()).map(Change::Insert))
-            .collect();
-    }
     let pairs = if positional_cost < keyed_cost {
         positional
     } else {
@@ -326,6 +334,59 @@ fn plan(old: &[Row], new: &[Row], pairs: &[(usize, usize)]) -> Vec<Change> {
             if before != after {
                 plan.push(Change::Cell { row: index, column });
             }
+        }
+    }
+    plan
+}
+
+/// The plan for a change that replaced `old_mid`, the rows from `start`
+/// of a list of `old_len` rows, with the rows of `new` from `start`, and
+/// read the rows of `rewritten` again where they stand: each new index
+/// with its old row. `new` is the whole list after the change. Only the
+/// replaced range is diffed, so a change to one row plans one row, and the
+/// plan still never sends more than clearing the list and inserting every
+/// row (data-1).
+fn plan_update(
+    old_len: usize,
+    start: usize,
+    old_mid: &[Row],
+    rewritten: &[(usize, Row)],
+    new: &[Row],
+) -> Vec<Change> {
+    let inserted = new.len() + old_mid.len() - old_len;
+    if start == 0 && old_mid.len() == old_len && rewritten.is_empty() {
+        return changes(old_mid, new);
+    }
+    let mut plan: Vec<Change> = changes_within(old_mid, &new[start..start + inserted])
+        .into_iter()
+        .map(|change| match change {
+            Change::Clear => Change::Clear,
+            Change::Delete(index) => Change::Delete(start + index),
+            Change::Insert(index) => Change::Insert(start + index),
+            Change::Cell { row, column } => Change::Cell {
+                row: start + row,
+                column,
+            },
+        })
+        .collect();
+    for (index, old) in rewritten {
+        let row = &new[*index];
+        for (column, (before, after)) in old.cells.iter().zip(&row.cells).enumerate() {
+            if before != after {
+                plan.push(Change::Cell {
+                    row: *index,
+                    column,
+                });
+            }
+        }
+    }
+    // A rebuild sends at least one message per row, so only a plan that
+    // sends more can lose to it.
+    let cost = plan_cost(new, &plan);
+    if cost > new.len() {
+        let rebuild = usize::from(old_len > 0) + new.iter().map(insert_cost).sum::<usize>();
+        if rebuild < cost {
+            return rebuild_plan(old_len, new);
         }
     }
     plan
@@ -388,10 +449,13 @@ pub(crate) fn increasing(pairs: impl Iterator<Item = (usize, usize)>) -> Vec<(us
 
 #[cfg(windows)]
 mod native {
-    use super::{Change, Column, Key, Report, Result, Row, Tree, changes, stamp};
+    use super::{
+        Change, Column, Key, Kind, Report, Result, Row, Tree, check_size, plan_update, read_row,
+        tags,
+    };
     use crate::view::{scale, text_width, wide};
     use crate::work::Op;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{GetDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SelectObject};
@@ -403,14 +467,93 @@ mod native {
     pub(crate) const AUTO_CAP_DIP: i32 = 360;
     const MIN_COLUMN_DIP: i32 = 48;
 
+    /// The nodes in one collection's subtree that changed since it last
+    /// synced, as `Tree::changes` names them. `Surface::sync_changed`
+    /// groups each batch's changes by the collection that reads them, so a
+    /// collection reads again only the rows those nodes belong to.
+    #[derive(Debug, Default)]
+    pub(crate) struct Delta {
+        /// Nodes created, or whose text, attributes or listeners changed.
+        pub(crate) changed: Vec<Key>,
+        /// Nodes whose children changed.
+        pub(crate) structure: Vec<Key>,
+    }
+
+    /// The child of `root` whose subtree holds `key`: None for `root`
+    /// itself or a node outside it. O(depth).
+    pub(crate) fn child_of(tree: &Tree, root: Key, mut key: Key) -> Option<Key> {
+        loop {
+            let parent = tree.parent(key)?;
+            if parent == root {
+                return Some(key);
+            }
+            key = parent;
+        }
+    }
+
+    /// How many leading and trailing items `old` and `new` share by key,
+    /// without overlapping. A structural change replaced the items between.
+    /// Each comparison counts as a `collection-scan`.
+    pub(crate) fn common_ends(
+        old_len: usize,
+        old: impl Fn(usize) -> Key,
+        new: &[Key],
+    ) -> (usize, usize) {
+        let limit = old_len.min(new.len());
+        let mut prefix = 0;
+        while prefix < limit && old(prefix) == new[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < limit - prefix && old(old_len - 1 - suffix) == new[new.len() - 1 - suffix] {
+            suffix += 1;
+        }
+        crate::work::add(Op::CollectionScan, (prefix + suffix + 1) as u64);
+        (prefix, suffix)
+    }
+
+    /// A report change ready to apply: the rows that replace a range of the
+    /// mounted rows, and rows read again where they stand.
+    pub(crate) struct Update {
+        /// The columns, read again with every row by a full read.
+        pub(crate) columns: Option<(Vec<Column>, Vec<Key>)>,
+        /// The first replaced row and how many rows were replaced.
+        pub(crate) start: usize,
+        pub(crate) removed: usize,
+        /// The rows now at `start..`.
+        pub(crate) rows: Vec<Row>,
+        /// Rows outside the replaced range read again, by new index.
+        pub(crate) rewritten: Vec<(usize, Row)>,
+    }
+
+    impl Update {
+        /// The index a mounted row moves to, unless it was replaced.
+        pub(crate) fn moved(&self, index: usize) -> Option<usize> {
+            if index < self.start {
+                Some(index)
+            } else if index >= self.start + self.removed {
+                Some(index - self.removed + self.rows.len())
+            } else {
+                None
+            }
+        }
+    }
+
     #[derive(Default)]
     pub(crate) struct ListView {
         items: Report,
         controlled: Option<String>,
+        /// Where the controlled row was, as a hint for finding it again.
+        controlled_at: Option<usize>,
         widths: Vec<i32>,
         measured: Measured,
-        /// The subtree stamp `items` was read from.
-        stamp: Option<u64>,
+        /// Each mounted row's index by its element.
+        rows_at: HashMap<Key, usize>,
+        /// The mounted row keys, so a change refuses a duplicate.
+        keys: HashSet<String>,
+        /// Whether `items` is the projection of the tree as of the last
+        /// sync, so the next sync can read only what changed since.
+        current: bool,
     }
 
     /// Text widths kept in step with the mounted rows, so a change measures
@@ -523,8 +666,9 @@ mod native {
             );
         }
 
-        /// Read and project the report under `key`, unless nothing it
-        /// projects has changed since the last sync.
+        /// Read the report under `key` and project it, reading only the
+        /// rows `delta` names when the last sync left the projection
+        /// current.
         pub(crate) fn sync_tree(
             &mut self,
             hwnd: HWND,
@@ -532,34 +676,194 @@ mod native {
             dpi: u32,
             tree: &Tree,
             key: Key,
+            delta: Option<&Delta>,
         ) -> Result<()> {
-            let stamp = stamp(tree, key, &[], None);
-            if self.stamp == Some(stamp) {
-                return Ok(());
-            }
-            self.stamp = None;
-            let desired = Report::read(tree, key)?;
-            self.sync(hwnd, font, dpi, desired, tree.node(key).attr("selected"))?;
-            self.stamp = Some(stamp);
+            let update = self.read(tree, key, false, delta)?;
+            self.apply(hwnd, font, dpi, update, tree.node(key).attr("selected"))?;
             Ok(())
         }
 
-        pub(crate) fn sync(
+        /// What changed in the report under `root`: only the rows `delta`
+        /// touches, or everything when there is no delta, the projection
+        /// is not current, or the columns changed.
+        pub(crate) fn read(
+            &mut self,
+            tree: &Tree,
+            root: Key,
+            grid: bool,
+            delta: Option<&Delta>,
+        ) -> Result<Update> {
+            // Not current again until the update applies.
+            let current = std::mem::take(&mut self.current);
+            if current
+                && let Some(delta) = delta
+                && let Some(update) = self.read_changes(tree, root, grid, delta)?
+            {
+                return Ok(update);
+            }
+            let report = Report::read_projection(tree, root, grid)?;
+            Ok(Update {
+                columns: Some((report.columns, report.column_mounts)),
+                start: 0,
+                removed: self.items.rows.len(),
+                rows: report.rows,
+                rewritten: Vec::new(),
+            })
+        }
+
+        /// Read the rows `delta` touches: rows whose cells changed, read
+        /// where they stand, and, when the report's children changed, the
+        /// range between the rows that kept their place at either end.
+        /// None asks for a full read: a column changed, or the report holds
+        /// something a full read must report.
+        fn read_changes(
+            &self,
+            tree: &Tree,
+            root: Key,
+            grid: bool,
+            delta: &Delta,
+        ) -> Result<Option<Update>> {
+            let (row_tag, _) = tags(grid);
+            let mut dirty = BTreeSet::new();
+            let mut restructured = false;
+            let keys = delta
+                .structure
+                .iter()
+                .map(|&key| (key, true))
+                .chain(delta.changed.iter().map(|&key| (key, false)));
+            for (key, structure) in keys {
+                if key == root {
+                    restructured |= structure;
+                    continue;
+                }
+                let Some(top) = child_of(tree, root, key) else {
+                    return Ok(None);
+                };
+                if self.items.column_mounts.contains(&top) {
+                    return Ok(None);
+                }
+                dirty.insert(top);
+            }
+            let old = &self.items.rows;
+            let (start, removed, keys) = if restructured {
+                let children = &tree.node(root).children;
+                crate::work::add(Op::CollectionScan, children.len() as u64);
+                let elements: Vec<Key> = children
+                    .iter()
+                    .copied()
+                    .filter(|&key| matches!(tree.node(key).kind, Kind::Element(_)))
+                    .collect();
+                let columns = self.items.column_mounts.len();
+                if elements.get(..columns) != Some(&self.items.column_mounts[..]) {
+                    return Ok(None);
+                }
+                let new = &elements[columns..];
+                let (prefix, suffix) = common_ends(old.len(), |index| old[index].mount, new);
+                (
+                    prefix,
+                    old.len() - prefix - suffix,
+                    new[prefix..new.len() - suffix].to_vec(),
+                )
+            } else {
+                (old.len(), 0, Vec::new())
+            };
+            let by_key: BTreeMap<&str, usize> = self
+                .items
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| (column.key.as_str(), index))
+                .collect();
+            let columns = &self.items.columns;
+            let mut rows = Vec::with_capacity(keys.len());
+            for key in keys {
+                if !matches!(&tree.node(key).kind, Kind::Element(tag) if tag == row_tag) {
+                    return Ok(None);
+                }
+                rows.push(read_row(tree, key, grid, columns, &by_key)?);
+            }
+            let mut update = Update {
+                columns: None,
+                start,
+                removed,
+                rows,
+                rewritten: Vec::new(),
+            };
+            // A row that is not mounted is new, so it is in the range, or
+            // is not an element and reads nothing.
+            for top in dirty {
+                if let Some(index) = self.rows_at.get(&top).and_then(|&at| update.moved(at)) {
+                    let row = read_row(tree, top, grid, columns, &by_key)?;
+                    update.rewritten.push((index, row));
+                }
+            }
+            check_size(
+                grid,
+                old.len() - removed + update.rows.len(),
+                self.items.columns.len(),
+            )?;
+            if !grid {
+                self.check_keys(&update)?;
+            }
+            Ok(Some(update))
+        }
+
+        /// Refuse an update that would mount two rows with one key.
+        fn check_keys(&self, update: &Update) -> Result<()> {
+            let old = &self.items.rows;
+            let mut leaving: HashSet<&str> = old[update.start..update.start + update.removed]
+                .iter()
+                .map(|row| row.key.as_str())
+                .collect();
+            for (index, _) in &update.rewritten {
+                let at = if *index < update.start {
+                    *index
+                } else {
+                    *index + update.removed - update.rows.len()
+                };
+                leaving.insert(&old[at].key);
+            }
+            let mut arriving = HashSet::new();
+            let new = update
+                .rows
+                .iter()
+                .chain(update.rewritten.iter().map(|(_, row)| row));
+            for row in new {
+                let key = row.key.as_str();
+                if !arriving.insert(key) || (self.keys.contains(key) && !leaving.contains(key)) {
+                    return Err(format!("duplicate report row {key:?}"));
+                }
+            }
+            Ok(())
+        }
+
+        /// Apply an update to the native list and the projection, and say
+        /// whether any native row or column changed.
+        pub(crate) fn apply(
             &mut self,
             hwnd: HWND,
             font: HFONT,
             dpi: u32,
-            desired: Report,
+            update: Update,
             selection: Option<&str>,
-        ) -> Result<()> {
-            let replaced_columns = self.items.columns != desired.columns;
+        ) -> Result<bool> {
+            let Update {
+                columns,
+                mut start,
+                mut removed,
+                rows,
+                rewritten,
+            } = update;
+            let replaced_columns = columns
+                .as_ref()
+                .is_some_and(|(columns, _)| *columns != self.items.columns);
             let top_index = send(hwnd, LVM_GETTOPINDEX, 0, 0) as i32;
+            let focused_index = next(hwnd, LVNI_FOCUSED);
             let top = self.row_at(top_index).map(str::to_owned);
-            let focused = self.row_at(next(hwnd, LVNI_FOCUSED)).map(str::to_owned);
-            let selected = selection.filter(|key| desired.rows.iter().any(|r| r.key == *key));
-            let scroll_to_selection = selected.is_some() && self.controlled.as_deref() != selected;
+            let focused = self.row_at(focused_index).map(str::to_owned);
+            let controlled_at = self.controlled_at;
 
-            if replaced_columns {
+            if let Some((desired, _)) = columns.as_ref().filter(|_| replaced_columns) {
                 send(hwnd, LVM_DELETEALLITEMS, 0, 0);
                 for index in (0..self.items.columns.len()).rev() {
                     native_ok(
@@ -567,7 +871,7 @@ mod native {
                         "delete a report column",
                     )?;
                 }
-                for (index, column) in desired.columns.iter().enumerate() {
+                for (index, column) in desired.iter().enumerate() {
                     let mut heading = wide(&column.heading);
                     let mut native = LVCOLUMNW {
                         mask: LVCF_TEXT,
@@ -579,15 +883,48 @@ mod native {
                     }
                 }
                 self.items.rows.clear();
+                self.rows_at.clear();
+                self.keys.clear();
                 self.widths.clear();
                 self.measured = Measured::default();
+                (start, removed) = (0, 0);
             }
+            if let Some((columns, mounts)) = columns {
+                self.items.columns = columns;
+                self.items.column_mounts = mounts;
+            }
+
+            // Splice the new rows in, then plan from the rows they replaced,
+            // so the plan's inserts and rewrites read the final text.
+            let old_len = self.items.rows.len();
+            let inserted = rows.len();
+            let old_mid: Vec<Row> = self
+                .items
+                .rows
+                .splice(start..start + removed, rows)
+                .collect();
+            let rewritten: Vec<(usize, Row)> = rewritten
+                .into_iter()
+                .map(|(index, row)| (index, std::mem::replace(&mut self.items.rows[index], row)))
+                .collect();
+            let plan = plan_update(old_len, start, &old_mid, &rewritten, &self.items.rows);
+            self.index_rows(start, inserted, &old_mid, &rewritten);
+            let moved = |index: i32| -> Option<usize> {
+                let index = usize::try_from(index).ok()?;
+                if index < start {
+                    Some(index)
+                } else if index >= start + removed {
+                    Some(index - removed + inserted)
+                } else {
+                    None
+                }
+            };
 
             // Keep the measured widths in step with each native change, so
             // only written cells are measured again.
             let incremental = self.measured.font == Some((font as usize, dpi));
             let mut measure = Measure::new(hwnd, font);
-            let plan = changes(&self.items.rows, &desired.rows);
+            let desired = &self.items;
             for change in &plan {
                 match *change {
                     Change::Clear => {
@@ -630,14 +967,23 @@ mod native {
             }
             drop(measure);
 
-            let anchor = top
-                .as_deref()
-                .and_then(|key| desired.rows.iter().position(|row| row.key == key));
+            let rows = &self.items.rows;
+            let find = |key: &str, hint: Option<usize>| {
+                hint.filter(|&at| rows.get(at).is_some_and(|row| row.key == key))
+                    .or_else(|| rows.iter().position(|row| row.key == key))
+            };
+            let anchor = top.as_deref().and_then(|key| find(key, moved(top_index)));
             let focused = focused
                 .as_deref()
-                .and_then(|key| desired.rows.iter().position(|row| row.key == key));
+                .and_then(|key| find(key, moved(focused_index)));
+            let hint = controlled_at
+                .filter(|_| self.controlled.as_deref() == selection)
+                .and_then(|at| moved(at as i32));
+            let selected_at = selection.and_then(|key| find(key, hint));
+            let selected = selection.filter(|_| selected_at.is_some());
+            let scroll_to_selection = selected.is_some() && self.controlled.as_deref() != selected;
             self.controlled = selected.map(str::to_owned);
-            self.items = desired;
+            self.controlled_at = selected_at;
             self.restore(hwnd)?;
             if let Some(index) = focused
                 && !scroll_to_selection
@@ -653,7 +999,7 @@ mod native {
                 }
             }
             if scroll_to_selection {
-                if let Some(index) = self.controlled.as_deref().and_then(|key| self.index(key)) {
+                if let Some(index) = self.controlled_at {
                     send(hwnd, LVM_ENSUREVISIBLE, index, 0);
                 }
             } else if let Some(anchor) = anchor
@@ -663,9 +1009,46 @@ mod native {
             {
                 scroll_to(hwnd, anchor, dpi);
             }
-            Ok(())
+            self.current = true;
+            Ok(replaced_columns || !plan.is_empty())
         }
 
+        /// Keep the row index and key set in step with a splice of
+        /// `inserted` rows at `start` in place of `old_mid`, and with the
+        /// rows rewritten in place (given with their old rows).
+        fn index_rows(
+            &mut self,
+            start: usize,
+            inserted: usize,
+            old_mid: &[Row],
+            rewritten: &[(usize, Row)],
+        ) {
+            for row in old_mid {
+                self.rows_at.remove(&row.mount);
+                self.keys.remove(&row.key);
+            }
+            for (_, row) in rewritten {
+                self.keys.remove(&row.key);
+            }
+            let rows = &self.items.rows;
+            for (index, row) in rows.iter().enumerate().skip(start).take(inserted) {
+                self.rows_at.insert(row.mount, index);
+                self.keys.insert(row.key.clone());
+            }
+            for (index, _) in rewritten {
+                self.keys.insert(rows[*index].key.clone());
+            }
+            if inserted != old_mid.len() {
+                for (index, row) in rows.iter().enumerate().skip(start + inserted) {
+                    self.rows_at.insert(row.mount, index);
+                }
+            }
+        }
+
+        /// The index of the mounted row element `mount`.
+        pub(crate) fn row_index(&self, mount: Key) -> Option<usize> {
+            self.rows_at.get(&mount).copied()
+        }
         /// Measure every heading and cell again, as after a font change.
         pub(crate) fn measure(&mut self, hwnd: HWND, font: HFONT, dpi: u32) -> Result<()> {
             let columns = &self.items.columns;
@@ -813,7 +1196,9 @@ mod native {
         }
 
         fn index(&self, key: &str) -> Option<usize> {
-            self.items.rows.iter().position(|row| row.key == key)
+            self.controlled_at
+                .filter(|&at| self.items.rows.get(at).is_some_and(|row| row.key == key))
+                .or_else(|| self.items.rows.iter().position(|row| row.key == key))
         }
     }
 
@@ -911,7 +1296,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::ListView;
+pub(crate) use native::{Delta, ListView, common_ends};
 
 #[cfg(test)]
 mod tests {
@@ -1159,5 +1544,83 @@ mod tests {
              {cheaper} plans cheaper than the keyed plan, saving {saved} messages"
         );
         assert!(permutations > 5000 && structural > 10_000 && cheaper > 2000);
+    }
+
+    // The model test for data-1's incremental plans: replacing a random
+    // range of a random report and rewriting rows outside it, as a sync
+    // that read only those rows plans it, reaches the new rows with live
+    // indices, never sends more than a rebuild, and plans only the range
+    // and the rewritten rows.
+    #[test]
+    fn range_plans_match_a_rebuild_and_touch_only_the_range() {
+        let mut random = Random(0x6A09_E667_F3BC_C908);
+        let mut ranged = 0;
+        for _ in 0..20_000 {
+            let columns = 1 + random.below(4);
+            let old = rows(&mut random, columns, &[]);
+            let start = random.below(old.len() + 1);
+            let removed = random.below(old.len() - start + 1);
+            // New rows for the range, with keys no other row uses.
+            let mut middle = rows(&mut random, columns, &old[start..start + removed]);
+            for row in &mut middle {
+                if old[..start]
+                    .iter()
+                    .chain(&old[start + removed..])
+                    .any(|other| other.key == row.key)
+                {
+                    row.key.insert(0, 'm');
+                }
+            }
+            let mut new: Vec<Row> = old[..start]
+                .iter()
+                .chain(&middle)
+                .chain(&old[start + removed..])
+                .cloned()
+                .collect();
+            let inserted = middle.len();
+            let mut rewritten = Vec::new();
+            for index in (0..new.len()).filter(|&index| !(start..start + inserted).contains(&index))
+            {
+                if random.below(4) == 0 {
+                    rewritten.push((index, new[index].clone()));
+                    let column = random.below(columns);
+                    new[index].cells[column] = TEXTS[random.below(TEXTS.len())].into();
+                }
+            }
+            let whole = start == 0 && removed == old.len() && rewritten.is_empty();
+            let plan = plan_update(
+                old.len(),
+                start,
+                &old[start..start + removed],
+                &rewritten,
+                &new,
+            );
+            let (native, messages) = apply(&old, &new, &plan);
+            assert_eq!(native, cells(&new), "{old:?} -> {new:?}: {plan:?}");
+            assert!(
+                messages <= rebuild(&old, &new),
+                "{old:?} -> {new:?}: {plan:?}"
+            );
+            if !whole && !plan.contains(&Change::Clear) {
+                ranged += 1;
+                for change in &plan {
+                    let row = match *change {
+                        Change::Delete(index) => {
+                            assert!((start..start + removed).contains(&index), "{plan:?}");
+                            continue;
+                        }
+                        Change::Insert(row) | Change::Cell { row, .. } => row,
+                        Change::Clear => unreachable!(),
+                    };
+                    assert!(
+                        (start..start + inserted).contains(&row)
+                            || rewritten.iter().any(|(index, _)| *index == row),
+                        "{plan:?} touches row {row} outside {start}..{}",
+                        start + inserted
+                    );
+                }
+            }
+        }
+        assert!(ranged > 10_000, "{ranged}");
     }
 }

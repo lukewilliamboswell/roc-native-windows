@@ -191,8 +191,9 @@ helper picks the counter from the message:
 |Counter |Counts
 
 |`collection-scan`
-|Nodes a list view, data grid, tree view, option list or tab strip hashes
-to decide whether its subtree changed since the last sync.
+|Nodes a list view, data grid, tree view, option list or tab strip visits
+or compares to find which of its items a change to its child lists
+replaced. A change that only edits items scans nothing.
 
 |`list-read`
 |Headings and cells a report projection reads from the wire tree.
@@ -222,7 +223,7 @@ column width change, or a scroll.
 renames, expansion and selection.
 
 |`uia-snapshot`
-|Cells copied into a new data grid UI Automation table.
+|Cells copied into a new version of a data grid's UI Automation table.
 
 |`uia-lookup`
 |Row lookups, hit-test probes and announcement cell comparisons in the
@@ -490,6 +491,18 @@ to what it already is records nothing. `Tree::revision` and
 `Node::subtree_revision` lets a collection skip an unchanged subtree.
 The host takes the changes once per sync, so coalesced turns sync with
 their union.
++
+`Surface::sync_changed` groups the changes by the list view, data grid,
+tree view or option list that reads them and hands each its share as a
+`list_view::Delta`. The collection reads again only the rows, cells,
+nodes or options the delta names. When one of its child lists changed,
+it compares its mounted items with the new ones from both ends and reads
+only the range between, then plans that range with the same minimal
+reorder plans as a full read. A data grid patches its UI Automation table
+with only the cells whose value, feedback or editability changed, and
+announces only those. The full walk, `Surface::sync`, gives a collection
+no delta, so it reads everything, which is what the incremental path must
+match.
 
 Incremental sync::
 `Surface::sync_changed` syncs only what `Tree::changes` names, and

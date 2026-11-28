@@ -1,11 +1,12 @@
 //! Project controlled tree state into the Win32 common control.
 
 use crate::Result;
+use crate::list_view::Delta;
 use crate::tree_model::{MAX_NODES, TreeItem, TreeModel};
 use crate::view::wide;
 use crate::wire::{Key, Kind, Tree};
 use crate::work::Op;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Controls::*;
 
@@ -31,18 +32,155 @@ pub(crate) struct TreeProjection {
     selected: String,
     collapsing: bool,
     pending: VecDeque<TreeIntent>,
-    /// The subtree stamp `model` and `selected` were read from.
-    stamp: Option<u64>,
+    /// The tree node elements in wire order, the items read from them, and
+    /// each element's index, so a change reads only the nodes it touched.
+    flat: Vec<Key>,
+    items: Vec<TreeItem>,
+    at: HashMap<Key, usize>,
+    /// Whether the model is the tree's as of the last sync.
+    current: bool,
+}
+
+/// What a change below a tree view did to its items.
+enum TreeChange {
+    /// Labels or expansion changed in place: (index, item) pairs.
+    Values(Vec<(usize, TreeItem)>),
+    /// Items came, went, moved or changed key or parent.
+    Items(Vec<Key>, Vec<TreeItem>),
 }
 
 impl TreeProjection {
-    pub(crate) fn sync(&mut self, hwnd: HWND, tree: &Tree, owner: Key) -> Result<()> {
-        let stamp = crate::list_view::stamp(tree, owner, &[], None);
-        if self.stamp == Some(stamp) {
-            return Ok(());
+    /// Project the tree view under `owner`, reading only the nodes `delta`
+    /// names when the last sync left the model current (data-8).
+    pub(crate) fn sync(
+        &mut self,
+        hwnd: HWND,
+        tree: &Tree,
+        owner: Key,
+        delta: Option<&Delta>,
+    ) -> Result<()> {
+        let current = std::mem::take(&mut self.current);
+        let change = match delta.filter(|_| current) {
+            Some(delta) => self.read_changes(tree, owner, delta)?,
+            None => {
+                let flat = flatten(tree, owner)?;
+                let items = flat
+                    .iter()
+                    .map(|&key| read_item(tree, key))
+                    .collect::<Result<_>>()?;
+                TreeChange::Items(flat, items)
+            }
+        };
+        let selected = tree.node(owner).attr("selected").unwrap_or("");
+        match change {
+            TreeChange::Values(values) => self.update_values(hwnd, values, selected)?,
+            TreeChange::Items(flat, items) => self.restructure(hwnd, flat, items, selected)?,
         }
-        self.stamp = None;
-        let model = TreeModel::read(metadata(tree, owner)?)?;
+        self.current = true;
+        Ok(())
+    }
+
+    /// Read the nodes a change touched: items whose attributes changed and,
+    /// when a child list changed, the items between those that kept their
+    /// place at either end.
+    fn read_changes(&self, tree: &Tree, owner: Key, delta: &Delta) -> Result<TreeChange> {
+        let mut dirty = BTreeSet::new();
+        for key in &delta.changed {
+            if let Some(&index) = self.at.get(key) {
+                dirty.insert(index);
+            }
+        }
+        if delta.structure.is_empty() {
+            let mut values = Vec::with_capacity(dirty.len());
+            let mut moved = false;
+            for index in dirty {
+                let item = read_item(tree, self.flat[index])?;
+                let old = &self.items[index];
+                moved |= item.key != old.key || item.parent != old.parent;
+                values.push((index, item));
+            }
+            if !moved {
+                return Ok(TreeChange::Values(values));
+            }
+            let mut items = self.items.clone();
+            for (index, item) in values {
+                items[index] = item;
+            }
+            return Ok(TreeChange::Items(self.flat.clone(), items));
+        }
+        let flat = flatten(tree, owner)?;
+        let old = &self.flat;
+        let (prefix, suffix) = crate::list_view::common_ends(old.len(), |at| old[at], &flat);
+        let mut items = Vec::with_capacity(flat.len());
+        for index in 0..prefix {
+            items.push(self.item_at(tree, &dirty, index)?);
+        }
+        for &key in &flat[prefix..flat.len() - suffix] {
+            items.push(read_item(tree, key)?);
+        }
+        for index in old.len() - suffix..old.len() {
+            items.push(self.item_at(tree, &dirty, index)?);
+        }
+        Ok(TreeChange::Items(flat, items))
+    }
+
+    /// The item of the mounted node at `index`, read again if it changed.
+    fn item_at(&self, tree: &Tree, dirty: &BTreeSet<usize>, index: usize) -> Result<TreeItem> {
+        if dirty.contains(&index) {
+            read_item(tree, self.flat[index])
+        } else {
+            Ok(self.items[index].clone())
+        }
+    }
+
+    /// Relabel items and restore the expansion of the branches whose
+    /// `expanded` changed, touching nothing else.
+    fn update_values(
+        &mut self,
+        hwnd: HWND,
+        values: Vec<(usize, TreeItem)>,
+        selected: &str,
+    ) -> Result<()> {
+        let mut changed = Vec::new();
+        for (index, item) in values {
+            item.check()?;
+            self.items[index] = item.clone();
+            let key = item.key.clone();
+            let old = self.model.update(item);
+            let node = &self.model.nodes[&key].item;
+            if old.label != node.label {
+                let mut title = wide(&node.label);
+                let mut native = text_item(self.handles[&key], &mut title);
+                // The tree copies this temporary UTF-16 string synchronously.
+                if send(hwnd, TVM_SETITEMW, 0, &mut native as *mut _ as LPARAM) == 0 {
+                    return Err("could not rename a native tree item".into());
+                }
+            }
+            if old.expanded != node.expanded && self.model.is_branch(&key) {
+                changed.push(key);
+            }
+        }
+        self.selected = selected.into();
+        // Ancestors before descendants, as the full restore walks them.
+        changed.sort_by_cached_key(|key| self.model.depth(key));
+        self.restore_branches(hwnd, &changed)
+    }
+
+    fn restructure(
+        &mut self,
+        hwnd: HWND,
+        flat: Vec<Key>,
+        items: Vec<TreeItem>,
+        selected: &str,
+    ) -> Result<()> {
+        let model = TreeModel::read(items.clone())?;
+        self.at = flat
+            .iter()
+            .enumerate()
+            .map(|(index, &key)| (key, index))
+            .collect();
+        self.flat = flat;
+        self.items = items;
         let retained = model.retained_from(&self.model);
         let structure_changed =
             retained.len() != self.model.nodes.len() || retained.len() != model.nodes.len();
@@ -117,7 +255,7 @@ impl TreeProjection {
             .cloned()
             .collect();
         self.model = model;
-        self.selected = tree.node(owner).attr("selected").unwrap_or("").into();
+        self.selected = selected.into();
         self.restore_where(hwnd, |key| changed.contains(key))?;
         if let Some(key) = first.filter(|key| self.visible(key)) {
             // This key names a live visible item in this tree.
@@ -128,7 +266,6 @@ impl TreeProjection {
                 self.handles[&key],
             );
         }
-        self.stamp = Some(stamp);
         Ok(())
     }
 
@@ -140,8 +277,21 @@ impl TreeProjection {
     /// Make the native expansion of the branches `check` names, and the
     /// caret, match the model.
     fn restore_where(&self, hwnd: HWND, check: impl Fn(&str) -> bool) -> Result<()> {
-        let branches = |key: &&String| self.model.is_branch(key) && check(key);
-        for key in self.model.order.iter().filter(branches) {
+        let branches: Vec<&str> = self
+            .model
+            .order
+            .iter()
+            .map(String::as_str)
+            .filter(|key| self.model.is_branch(key) && check(key))
+            .collect();
+        self.restore_branches(hwnd, &branches)
+    }
+
+    /// Make the native expansion of `branches`, given ancestors first, and
+    /// the caret match the model.
+    fn restore_branches(&self, hwnd: HWND, branches: &[impl AsRef<str>]) -> Result<()> {
+        let branches = || branches.iter().map(AsRef::as_ref);
+        for key in branches() {
             if self.model.nodes[key].item.expanded {
                 let item = self.handles[key];
                 if !is_expanded(hwnd, item) {
@@ -160,7 +310,7 @@ impl TreeProjection {
             // Zero clears selection, otherwise caret is a visible live item.
             send(hwnd, TVM_SELECTITEM, TVGN_CARET as usize, caret);
         }
-        for key in self.model.order.iter().rev().filter(branches) {
+        for key in branches().rev() {
             if !self.model.nodes[key].item.expanded {
                 let item = self.handles[key];
                 if is_expanded(hwnd, item) {
@@ -274,32 +424,20 @@ impl TreeProjection {
     }
 }
 
-fn metadata(tree: &Tree, owner: Key) -> Result<Vec<TreeItem>> {
-    let mut items = Vec::new();
+/// The tree node elements under `owner`, in order. Each node visited,
+/// with the containers around them, counts as a `collection-scan`.
+fn flatten(tree: &Tree, owner: Key) -> Result<Vec<Key>> {
+    let mut keys = Vec::new();
     let mut pending: Vec<_> = tree.node(owner).children.iter().rev().copied().collect();
     while let Some(key) = pending.pop() {
+        crate::work::count(Op::CollectionScan);
         let node = tree.node(key);
         match &node.kind {
             Kind::Element(tag) if tag == "ui-tree-node" => {
-                crate::work::count(Op::TreeRead);
-                if items.len() == MAX_NODES {
+                if keys.len() == MAX_NODES {
                     return Err(format!("a tree can have at most {MAX_NODES} nodes"));
                 }
-                let parent = match node.attr("parent") {
-                    None | Some("") => None,
-                    Some(value) => Some(
-                        value
-                            .strip_prefix('1')
-                            .ok_or("invalid tree parent encoding")?
-                            .into(),
-                    ),
-                };
-                items.push(TreeItem {
-                    key: node.attr("key").unwrap_or("").into(),
-                    label: node.attr("label").unwrap_or("").into(),
-                    parent,
-                    expanded: node.attr("expanded") == Some("true"),
-                });
+                keys.push(key);
             }
             Kind::Element(tag) if !tag.is_empty() => {
                 return Err(format!("unexpected {tag:?} under a tree view"));
@@ -307,7 +445,28 @@ fn metadata(tree: &Tree, owner: Key) -> Result<Vec<TreeItem>> {
             _ => pending.extend(node.children.iter().rev().copied()),
         }
     }
-    Ok(items)
+    Ok(keys)
+}
+
+/// Read one tree node element's item.
+fn read_item(tree: &Tree, key: Key) -> Result<TreeItem> {
+    crate::work::count(Op::TreeRead);
+    let node = tree.node(key);
+    let parent = match node.attr("parent") {
+        None | Some("") => None,
+        Some(value) => Some(
+            value
+                .strip_prefix('1')
+                .ok_or("invalid tree parent encoding")?
+                .into(),
+        ),
+    };
+    Ok(TreeItem {
+        key: node.attr("key").unwrap_or("").into(),
+        label: node.attr("label").unwrap_or("").into(),
+        parent,
+        expanded: node.attr("expanded") == Some("true"),
+    })
 }
 
 /// Send a tree message, counting queries apart from edits. Callers pass

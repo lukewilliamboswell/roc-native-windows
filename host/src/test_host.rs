@@ -2069,4 +2069,545 @@ mod collections {
         // A full arrange agrees and moves nothing.
         host.arrange().at_most(&[(Op::SetWindowPos, 0)]);
     }
+
+    // data-1 / data-3: one cell change re-read and re-scanned the whole
+    // collection. Measured with the bench's 100k-row list: collection-scan
+    // 500,006 and list-read 200,002 for one changed row, and a grid's
+    // uia-snapshot grew with its rows (512 at 128 rows, 4096 at 1024).
+    // Now a cell change reads its row, scans nothing and copies one cell
+    // into the grid's automation table, at every size.
+    #[test]
+    fn one_cell_change_does_constant_collection_work() {
+        let ops = [Op::ListRead, Op::CollectionScan, Op::UiaSnapshot];
+        let columns = 3;
+        // A list of n rows beside a grid of n / 4, up to the grid's limit.
+        let measure = |n: usize| {
+            let (mut list, mut grid) = (Report::default(), Report::default());
+            let grid_rows = (n / 4).min(1024);
+            let mut host = mount(|c, ids| {
+                list = report(c, ids, "ui-list-view", n, columns);
+                grid = report(c, ids, "ui-data-grid", grid_rows, columns);
+            });
+            host.apply(|c| {
+                c.set_text(list.texts[n / 2][1], "Changed")
+                    .set_text(grid.texts[grid_rows / 2][1], "Changed");
+            })
+        };
+        let works: BTreeMap<usize, Work> = [1000, 2000, 4000]
+            .into_iter()
+            .map(|n| (n, measure(n)))
+            .collect();
+        for op in ops {
+            crate::oracle::scale::assert_scales(
+                &format!("one cell change: {}", op.name()),
+                1000,
+                crate::oracle::scale::CONSTANT,
+                |n| works[&n].get(op),
+            );
+        }
+        // A 10k-row list and a full grid: two rows read, one cell copied.
+        let work = measure(10_000);
+        work.at_most(&[
+            (Op::ListRead, 2 * columns as u64),
+            (Op::CollectionScan, 0),
+            (Op::UiaSnapshot, 1),
+            (Op::ListSetText, 2),
+            (Op::ListInsert, 0),
+            (Op::ListDelete, 0),
+        ]);
+    }
+
+    /// One mounted row of a random report: its element, key, cell and
+    /// text elements, texts and feedback.
+    #[derive(Clone)]
+    struct ModelRow {
+        id: u32,
+        key: String,
+        cells: Vec<u32>,
+        texts: Vec<u32>,
+        values: Vec<&'static str>,
+        feedback: Vec<&'static str>,
+    }
+
+    /// Add a report row before `before` (0 for the end).
+    fn add_row(c: &mut Commands, ids: &mut Ids, parent: u32, before: u32, row: &mut ModelRow) {
+        let grid_row = row.key.is_empty();
+        let (row_tag, cell_tag) = if grid_row {
+            ("ui-grid-row", "ui-grid-cell")
+        } else {
+            ("ui-list-row", "ui-list-cell")
+        };
+        row.id = ids.next();
+        c.element(row.id, parent, before, row_tag);
+        if !grid_row {
+            c.attr(row.id, "list-key", Some(&row.key));
+        }
+        row.cells.clear();
+        row.texts.clear();
+        for (column, value) in row.values.iter().enumerate() {
+            let cell = ids.next();
+            c.element(cell, row.id, 0, cell_tag).attr(
+                cell,
+                "list-key",
+                Some(&format!("c{column}")),
+            );
+            if grid_row {
+                c.listen(cell, 7, "grid-commit");
+                if !row.feedback[column].is_empty() {
+                    c.attr(cell, "feedback", Some(row.feedback[column]));
+                }
+            }
+            let text = ids.next();
+            c.text(text, cell, 0, value);
+            row.cells.push(cell);
+            row.texts.push(text);
+        }
+    }
+
+    // data-1: batches that edit cells, keys and feedback in place and
+    // insert, remove and move a few rows read only the rows they touch,
+    // and leave the same native rows, selection and grid automation table
+    // as a fresh mount of the same report.
+    #[test]
+    fn random_row_edits_match_a_fresh_mount() {
+        let columns = 3;
+        for tag in ["ui-list-view", "ui-data-grid"] {
+            let grid = tag == "ui-data-grid";
+            let mut random = Random(0x2F7B_1C3D_5E6F_7A8B);
+            let mut list = Report::default();
+            let mut ids = Ids::default();
+            let mut host = mount(|c, more| {
+                list = report(c, more, tag, 0, columns);
+                ids = Ids(more.0 + 100_000);
+            });
+            let hwnd = host.handle(list.id);
+            let key = host.tree.key(list.id).unwrap();
+            let mut rows: Vec<ModelRow> = Vec::new();
+            let mut next_key = 0;
+            let fresh_row = |random: &mut Random, next_key: &mut usize| {
+                *next_key += 1;
+                ModelRow {
+                    id: 0,
+                    key: if grid {
+                        String::new()
+                    } else {
+                        format!("r{next_key}")
+                    },
+                    cells: Vec::new(),
+                    texts: Vec::new(),
+                    values: (0..columns)
+                        .map(|_| TEXTS[random.below(TEXTS.len())])
+                        .collect(),
+                    feedback: (0..columns)
+                        .map(|_| ["", "", "Too long"][random.below(3)])
+                        .collect(),
+                }
+            };
+            let mut selected: Option<String> = None;
+            for step in 0..240 {
+                let mut in_place = true;
+                let work = host.apply(|c| {
+                    if step == 0 {
+                        for _ in 0..10 {
+                            let mut row = fresh_row(&mut random, &mut next_key);
+                            add_row(c, &mut ids, list.id, 0, &mut row);
+                            rows.push(row);
+                        }
+                        in_place = false;
+                    }
+                    for _ in 0..1 + random.below(3) {
+                        let operation = random.below(8);
+                        if rows.is_empty() && operation >= 1 {
+                            continue;
+                        }
+                        match operation {
+                            0 => {
+                                let at = random.below(rows.len() + 1);
+                                let before = rows.get(at).map_or(0, |row| row.id);
+                                let mut row = fresh_row(&mut random, &mut next_key);
+                                add_row(c, &mut ids, list.id, before, &mut row);
+                                rows.insert(at, row);
+                                in_place = false;
+                            }
+                            1 => {
+                                let row = rows.remove(random.below(rows.len()));
+                                c.remove(row.id);
+                                in_place = false;
+                            }
+                            2 => {
+                                let row = rows.remove(random.below(rows.len()));
+                                let at = random.below(rows.len() + 1);
+                                c.move_before(row.id, rows.get(at).map_or(0, |row| row.id));
+                                rows.insert(at, row);
+                                in_place = false;
+                            }
+                            3 if !grid => {
+                                next_key += 1;
+                                let row = random.below(rows.len());
+                                rows[row].key = format!("r{next_key}");
+                                c.attr(rows[row].id, "list-key", Some(&rows[row].key));
+                            }
+                            3 | 4 if grid => {
+                                let at = random.below(rows.len());
+                                let row = &mut rows[at];
+                                let column = random.below(columns);
+                                row.feedback[column] = ["", "Invalid", "Too long"][random.below(3)];
+                                let value = Some(row.feedback[column]).filter(|f| !f.is_empty());
+                                c.attr(row.cells[column], "feedback", value);
+                            }
+                            5 if !grid => {
+                                selected = (random.below(3) != 0)
+                                    .then(|| rows[random.below(rows.len())].key.clone());
+                                c.attr(list.id, "selected", selected.as_deref());
+                            }
+                            _ => {
+                                let at = random.below(rows.len());
+                                let row = &mut rows[at];
+                                let column = random.below(columns);
+                                row.values[column] = TEXTS[random.below(TEXTS.len())];
+                                c.set_text(row.texts[column], row.values[column]);
+                            }
+                        }
+                    }
+                });
+                if in_place {
+                    // At most three rows, each read once.
+                    assert!(
+                        work.get(Op::ListRead) <= 3 * columns as u64,
+                        "{tag} step {step}: {work}"
+                    );
+                    assert_eq!(work.get(Op::CollectionScan), 0, "{tag} step {step}");
+                }
+                if selected
+                    .as_ref()
+                    .is_some_and(|key| !rows.iter().any(|row| row.key == *key))
+                {
+                    selected = None;
+                }
+                let expected: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|row| row.values.iter().map(|text| (*text).to_owned()).collect())
+                    .collect();
+                let native = native_rows(hwnd, columns);
+                assert_eq!(native, expected, "{tag} step {step}");
+                if grid {
+                    let (_, mounted) = host.surface_mut().grid_mut(key).unwrap();
+                    mounted
+                        .check_automation()
+                        .unwrap_or_else(|error| panic!("{tag} step {step}: {error}"));
+                } else {
+                    let selection = selected
+                        .as_ref()
+                        .and_then(|key| rows.iter().position(|row| row.key == *key))
+                        .map_or(-1, |index| index as isize);
+                    assert_eq!(native_selection(hwnd), selection, "{tag} step {step}");
+                }
+                if step % 20 == 19 {
+                    let mut fresh_list = Report::default();
+                    let fresh = mount(|c, more| {
+                        fresh_list = report(c, more, tag, 0, columns);
+                        for row in &rows {
+                            add_row(c, more, fresh_list.id, 0, &mut row.clone());
+                        }
+                        if !grid {
+                            c.attr(fresh_list.id, "selected", selected.as_deref());
+                        }
+                    });
+                    let fresh_hwnd = fresh.handle(fresh_list.id);
+                    assert_eq!(
+                        native_rows(fresh_hwnd, columns),
+                        native,
+                        "{tag} step {step}"
+                    );
+                    // A grid keeps its active cell; a fresh one starts at
+                    // the first row.
+                    if !grid {
+                        assert_eq!(
+                            native_selection(fresh_hwnd),
+                            native_selection(hwnd),
+                            "{tag} step {step}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// One node of a random tree: its element, key, label, parent key and
+    /// expansion.
+    #[derive(Clone)]
+    struct ModelNode {
+        id: u32,
+        key: String,
+        label: String,
+        parent: Option<String>,
+        expanded: bool,
+    }
+
+    fn add_node(c: &mut Commands, ids: &mut Ids, owner: u32, before: u32, node: &mut ModelNode) {
+        node.id = ids.next();
+        let parent = node
+            .parent
+            .as_ref()
+            .map_or(String::new(), |key| format!("1{key}"));
+        c.element(node.id, owner, before, "ui-tree-node")
+            .attr(node.id, "key", Some(&node.key))
+            .attr(node.id, "label", Some(&node.label))
+            .attr(node.id, "parent", Some(&parent))
+            .attr(
+                node.id,
+                "expanded",
+                Some(if node.expanded { "true" } else { "false" }),
+            );
+    }
+
+    // data-8: batches that relabel, expand and collapse nodes in place,
+    // and insert, remove, move and reparent a few, leave the same native
+    // tree as a fresh mount. The in-place batches read only the nodes
+    // they touch.
+    #[test]
+    fn random_tree_edits_match_a_fresh_mount() {
+        let mut random = Random(0x7C15_9E37_79B9_4A7F);
+        let mut owner = 0;
+        let mut ids = Ids::default();
+        let mut host = mount(|c, more| {
+            owner = tree(c, more, 0).0;
+            ids = Ids(more.0 + 100_000);
+        });
+        let hwnd = host.handle(owner);
+        let mut nodes: Vec<ModelNode> = Vec::new();
+        let mut next_key = 0;
+        let mut selected: Option<String> = None;
+        for step in 0..200 {
+            let mut in_place = step > 0;
+            let work = host.apply(|c| {
+                if step == 0 {
+                    for _ in 0..12 {
+                        next_key += 1;
+                        let parent = (!nodes.is_empty() && random.below(3) != 0)
+                            .then(|| nodes[random.below(nodes.len())].key.clone());
+                        let mut node = ModelNode {
+                            id: 0,
+                            key: format!("n{next_key}"),
+                            label: format!("Node {next_key}"),
+                            parent,
+                            expanded: random.below(2) == 0,
+                        };
+                        add_node(c, &mut ids, owner, 0, &mut node);
+                        nodes.push(node);
+                    }
+                }
+                for _ in 0..1 + random.below(3) {
+                    if nodes.is_empty() {
+                        break;
+                    }
+                    let at = random.below(nodes.len());
+                    match random.below(9) {
+                        0 => {
+                            next_key += 1;
+                            let parent = (random.below(3) != 0)
+                                .then(|| nodes[random.below(nodes.len())].key.clone());
+                            let mut node = ModelNode {
+                                id: 0,
+                                key: format!("n{next_key}"),
+                                label: format!("New {next_key}"),
+                                parent,
+                                expanded: random.below(2) == 0,
+                            };
+                            let before = nodes.get(at).map_or(0, |node| node.id);
+                            add_node(c, &mut ids, owner, before, &mut node);
+                            nodes.insert(at, node);
+                            in_place = false;
+                        }
+                        1 => {
+                            // Only a leaf can go without orphaning a child.
+                            let key = nodes[at].key.clone();
+                            if !nodes.iter().any(|node| node.parent.as_ref() == Some(&key)) {
+                                c.remove(nodes.remove(at).id);
+                                in_place = false;
+                            }
+                        }
+                        2 => {
+                            let node = nodes.remove(at);
+                            let to = random.below(nodes.len() + 1);
+                            c.move_before(node.id, nodes.get(to).map_or(0, |node| node.id));
+                            nodes.insert(to, node);
+                            in_place = false;
+                        }
+                        3 => {
+                            // Reparent onto a node outside its own subtree.
+                            let key = nodes[at].key.clone();
+                            let target = nodes[random.below(nodes.len())].key.clone();
+                            let mut inside = false;
+                            let mut candidate = Some(target.clone());
+                            while let Some(ancestor) = candidate {
+                                if ancestor == key {
+                                    inside = true;
+                                    break;
+                                }
+                                candidate = nodes
+                                    .iter()
+                                    .find(|node| node.key == ancestor)
+                                    .and_then(|node| node.parent.clone());
+                            }
+                            let parent = (random.below(3) != 0 && !inside).then_some(target);
+                            nodes[at].parent = parent.clone();
+                            let value = parent.map_or(String::new(), |key| format!("1{key}"));
+                            c.attr(nodes[at].id, "parent", Some(&value));
+                            in_place = false;
+                        }
+                        4 | 5 => {
+                            let node = &mut nodes[at];
+                            node.expanded = !node.expanded;
+                            let value = if node.expanded { "true" } else { "false" };
+                            c.attr(node.id, "expanded", Some(value));
+                        }
+                        6 => {
+                            selected = (random.below(3) != 0).then(|| nodes[at].key.clone());
+                            c.attr(owner, "selected", selected.as_deref());
+                        }
+                        _ => {
+                            let node = &mut nodes[at];
+                            node.label = format!("Renamed {step} {}", random.below(5));
+                            c.attr(node.id, "label", Some(&node.label));
+                        }
+                    }
+                }
+            });
+            if in_place {
+                assert!(work.get(Op::TreeRead) <= 3, "step {step}: {work}");
+                assert_eq!(work.get(Op::CollectionScan), 0, "step {step}: {work}");
+            }
+            let native = native_tree(hwnd);
+            let mut fresh_owner = 0;
+            let fresh = mount(|c, more| {
+                fresh_owner = tree(c, more, 0).0;
+                for node in &nodes {
+                    add_node(c, more, fresh_owner, 0, &mut node.clone());
+                }
+                c.attr(fresh_owner, "selected", selected.as_deref());
+            });
+            assert_eq!(
+                native,
+                native_tree(fresh.handle(fresh_owner)),
+                "step {step}"
+            );
+            assert_eq!(native.0.len(), nodes.len(), "step {step}");
+        }
+    }
+
+    // data-7: batches that relabel and rekey options in place, and
+    // insert, remove and move a few, leave the same native options and
+    // selection as a fresh mount, reading only the options they touch.
+    #[test]
+    fn random_option_edits_match_a_fresh_mount() {
+        let labels = ["Alpha", "Beta", "", "Été", "Option"];
+        for tag in ["ui-list-box", "ui-combo-box", "ui-tabs"] {
+            let mut random = Random(0x1B87_3593_9E37_79B9);
+            let mut owner = (0, Vec::new());
+            let mut ids = Ids::default();
+            let mut host = mount(|c, more| {
+                owner = choices(c, more, tag, 8);
+                ids = Ids(more.0 + 100_000);
+            });
+            let hwnd = host.handle(owner.0);
+            // (element, key, label), as `choices` mounted them.
+            let mut options: Vec<(u32, String, String)> = (owner.1.iter().enumerate())
+                .map(|(index, &id)| (id, format!("k{index}"), format!("Option {index}")))
+                .collect();
+            let mut next_key = 100;
+            let mut selected = Some("k0".to_owned());
+            for step in 0..200 {
+                let mut in_place = true;
+                let work = host.apply(|c| {
+                    for _ in 0..1 + random.below(3) {
+                        let at = random.below(options.len());
+                        match random.below(7) {
+                            0 => {
+                                next_key += 1;
+                                let id = ids.next();
+                                let key = format!("k{next_key}");
+                                let label = labels[random.below(labels.len())];
+                                let before = options[at].0;
+                                c.element(id, owner.0, before, "ui-choice")
+                                    .attr(id, "key", Some(&key))
+                                    .attr(id, "label", Some(label));
+                                options.insert(at, (id, key, label.to_owned()));
+                                in_place = false;
+                            }
+                            1 if options.len() > 1 => {
+                                c.remove(options.remove(at).0);
+                                in_place = false;
+                            }
+                            2 => {
+                                let option = options.remove(at);
+                                let to = random.below(options.len() + 1);
+                                c.move_before(option.0, options.get(to).map_or(0, |o| o.0));
+                                options.insert(to, option);
+                                in_place = false;
+                            }
+                            3 => {
+                                next_key += 1;
+                                options[at].1 = format!("k{next_key}");
+                                c.attr(options[at].0, "key", Some(&options[at].1));
+                            }
+                            4 => {
+                                selected = Some(options[random.below(options.len())].1.clone());
+                                c.attr(owner.0, "selected", selected.as_deref());
+                            }
+                            _ => {
+                                options[at].2 = labels[random.below(labels.len())].to_owned();
+                                c.attr(options[at].0, "label", Some(&options[at].2));
+                            }
+                        }
+                    }
+                    // A tab strip needs a selected key from its tabs.
+                    if tag == "ui-tabs"
+                        && !selected
+                            .as_ref()
+                            .is_some_and(|key| options.iter().any(|o| o.1 == *key))
+                    {
+                        selected = Some(options[0].1.clone());
+                        c.attr(owner.0, "selected", selected.as_deref());
+                    }
+                });
+                if in_place {
+                    assert!(work.get(Op::ChoiceRead) <= 3, "{tag} step {step}: {work}");
+                    assert_eq!(work.get(Op::CollectionScan), 0, "{tag} step {step}");
+                }
+                let expected: Vec<String> = options.iter().map(|o| o.2.clone()).collect();
+                let selection = selected
+                    .as_ref()
+                    .and_then(|key| options.iter().position(|o| o.1 == *key))
+                    .map_or(-1, |index| index as isize);
+                let native = native_choices(hwnd, tag);
+                assert_eq!(native, (expected, selection), "{tag} step {step}");
+                if step % 20 == 0 {
+                    let mut fresh_owner = 0;
+                    let fresh = mount(|c, more| {
+                        let id = more.next();
+                        c.element(id, STACK, 0, tag)
+                            .attr(id, "label", Some("Pick"))
+                            .attr(id, "selected", selected.as_deref());
+                        for (_, key, label) in &options {
+                            let node = more.next();
+                            c.element(node, id, 0, "ui-choice")
+                                .attr(node, "key", Some(key.as_str()))
+                                .attr(node, "label", Some(label.as_str()));
+                        }
+                        if tag == "ui-tabs" {
+                            let panel = more.next();
+                            c.element(panel, id, 0, "ui-tab-panel");
+                        }
+                        fresh_owner = id;
+                    });
+                    assert_eq!(
+                        native_choices(fresh.handle(fresh_owner), tag),
+                        native,
+                        "{tag} step {step}"
+                    );
+                }
+            }
+        }
+    }
 }

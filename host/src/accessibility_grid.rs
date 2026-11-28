@@ -5,7 +5,7 @@
 use crate::accessibility::{Mount, boolean, integer, string, text_changed, unavailable};
 use crate::accessibility_abi::{FragmentAbi, FragmentRootAbi, HwndOverrideAbi, SimpleAbi};
 use crate::wire::Key;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, HWND};
@@ -19,52 +19,189 @@ use windows_sys::Win32::Foundation::HWND as RawHwnd;
 const MAX_ACTIONS: usize = 64;
 const MAX_DRAFT: usize = 4096;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cell {
-    pub(crate) row: usize,
+    /// The mount key of the cell's row, so a row moving moves its cells.
+    pub(crate) row_key: Key,
     pub(crate) column: usize,
     pub(crate) value: String,
     pub(crate) feedback: String,
     pub(crate) read_only: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
     pub(crate) key: Key,
-    pub(crate) cells: Vec<Key>,
+    pub(crate) cells: Arc<[Key]>,
 }
 
-/// The rows, cells, values and feedback of the grid. The grid rebuilds it
-/// only when these change, and snapshots share it, so an arrange or a
-/// scroll copies nothing and `announce` compares cells only after an edit.
+/// The cells of a table: a shared base and the cells changed since it was
+/// built, so a new table version copies only what changed (data-3).
+#[derive(Clone, Default)]
+pub(crate) struct Cells {
+    base: Arc<BTreeMap<Key, Cell>>,
+    /// Cells added or changed since `base`, and `None` for a removed one.
+    overlay: BTreeMap<Key, Option<Cell>>,
+}
+
+impl Cells {
+    pub(crate) fn get(&self, key: &Key) -> Option<&Cell> {
+        match self.overlay.get(key) {
+            Some(cell) => cell.as_ref(),
+            None => self.base.get(key),
+        }
+    }
+
+    pub(crate) fn contains_key(&self, key: &Key) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Every cell in key order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Key, &Cell)> + '_ {
+        let mut base = self.base.iter().peekable();
+        let mut overlay = self.overlay.iter().peekable();
+        std::iter::from_fn(move || {
+            loop {
+                let (key, cell) = match (base.peek(), overlay.peek()) {
+                    (None, None) => return None,
+                    (Some(_), None) => base.next().map(|(key, cell)| (key, Some(cell)))?,
+                    (Some((before, _)), Some((after, _))) if before < after => {
+                        base.next().map(|(key, cell)| (key, Some(cell)))?
+                    }
+                    (Some((before, _)), Some((after, _))) if before == after => {
+                        base.next();
+                        overlay.next().map(|(key, cell)| (key, cell.as_ref()))?
+                    }
+                    _ => overlay.next().map(|(key, cell)| (key, cell.as_ref()))?,
+                };
+                if let Some(cell) = cell {
+                    return Some((*key, cell));
+                }
+            }
+        })
+    }
+
+    /// The keys whose cell can differ between two versions of a table:
+    /// those changed since the shared base, or None when the bases differ.
+    fn changed_between<'a>(&'a self, other: &'a Self) -> Option<BTreeSet<Key>> {
+        Arc::ptr_eq(&self.base, &other.base).then(|| {
+            self.overlay
+                .keys()
+                .chain(other.overlay.keys())
+                .copied()
+                .collect()
+        })
+    }
+}
+
+impl std::ops::Index<&Key> for Cells {
+    type Output = Cell;
+
+    fn index(&self, key: &Key) -> &Cell {
+        self.get(key).expect("a live grid cell")
+    }
+}
+
+/// The rows, cells, values and feedback of the grid. The grid patches it
+/// with only the rows and cells a sync changed, and snapshots share it, so
+/// an arrange or a scroll copies nothing and `announce` compares only the
+/// cells changed since the last announced version.
 #[derive(Clone, Default)]
 pub(crate) struct Table {
-    pub(crate) headers: Vec<String>,
-    pub(crate) rows: Vec<Row>,
-    pub(crate) cells: BTreeMap<Key, Cell>,
+    pub(crate) headers: Arc<Vec<String>>,
+    pub(crate) rows: Arc<Vec<Row>>,
+    pub(crate) cells: Cells,
     /// Each row's index, by its mount key.
-    row_index: HashMap<Key, usize>,
+    row_index: Arc<HashMap<Key, usize>>,
 }
 
 impl Table {
+    /// A table built from every cell. The caller counts the cells copied.
     pub(crate) fn new(headers: Vec<String>, rows: Vec<Row>, cells: BTreeMap<Key, Cell>) -> Self {
-        let row_index = rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| (row.key, index))
-            .collect();
         Self {
-            headers,
-            rows,
-            cells,
-            row_index,
+            headers: Arc::new(headers),
+            row_index: Arc::new(index_rows(&rows)),
+            rows: Arc::new(rows),
+            cells: Cells {
+                base: Arc::new(cells),
+                overlay: BTreeMap::new(),
+            },
         }
+    }
+
+    /// A new version with `rows` in place of the rows, if given, and each
+    /// cell of `cells` added, replaced or (for `None`) removed. It shares
+    /// the cell base, copying only the cells changed since the base was
+    /// built, and folds them into a new base once they outnumber about the
+    /// square root of the cells or would be half of them, so each change
+    /// copies O(√cells) amortized and never more than a rebuild.
+    pub(crate) fn patch(
+        &self,
+        rows: Option<Vec<Row>>,
+        cells: impl IntoIterator<Item = (Key, Option<Cell>)>,
+    ) -> Self {
+        let cells: Vec<_> = cells.into_iter().collect();
+        let mut next = self.clone();
+        if let Some(rows) = rows {
+            next.row_index = Arc::new(index_rows(&rows));
+            next.rows = Arc::new(rows);
+        }
+        let base = next.cells.base.len();
+        let overlay = next.cells.overlay.len();
+        if overlay > 32 + base.isqrt() || 2 * (overlay + cells.len()) >= base {
+            // Fold every change into a new base, copying each live cell
+            // once: no more than building the table again. Folding once
+            // the changes outnumber about √cells keeps a run of small
+            // edits at O(√cells) copies each, amortized, and a large
+            // change folds at once.
+            let mut merged = (*next.cells.base).clone();
+            let overlay = std::mem::take(&mut next.cells.overlay);
+            for (key, cell) in overlay.into_iter().chain(cells) {
+                match cell {
+                    Some(cell) => merged.insert(key, cell),
+                    None => merged.remove(&key),
+                };
+            }
+            crate::work::add(crate::work::Op::UiaSnapshot, merged.len() as u64);
+            next.cells.base = Arc::new(merged);
+            return next;
+        }
+        crate::work::add(
+            crate::work::Op::UiaSnapshot,
+            (next.cells.overlay.len() + cells.len()) as u64,
+        );
+        for (key, cell) in cells {
+            if cell.is_none() && !next.cells.base.contains_key(&key) {
+                next.cells.overlay.remove(&key);
+            } else {
+                next.cells.overlay.insert(key, cell);
+            }
+        }
+        next
     }
 
     fn row_position(&self, key: Key) -> Option<usize> {
         lookup(true);
         self.row_index.get(&key).copied()
     }
+
+    /// The row index of a live cell: its row's position, by mount key.
+    pub(crate) fn row_of(&self, cell: &Cell) -> usize {
+        self.row_index[&cell.row_key]
+    }
+
+    /// The cells of the row mounted at `key`, to share with a new version.
+    pub(crate) fn row_cells(&self, key: Key) -> Option<&Arc<[Key]>> {
+        let &index = self.row_index.get(&key)?;
+        Some(&self.rows[index].cells)
+    }
+}
+
+fn index_rows(rows: &[Row]) -> HashMap<Key, usize> {
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| (row.key, index))
+        .collect()
 }
 
 /// Where the grid's cells and headers are, in a form cheap to read on
@@ -251,7 +388,7 @@ impl Snapshot {
 
     fn selected(&self, cell: &Cell) -> bool {
         self.range
-            .is_some_and(|range| contains_cell(range, cell.row, cell.column))
+            .is_some_and(|range| contains_cell(range, self.table.row_of(cell), cell.column))
     }
 
     fn grid_child(&self, index: usize) -> Option<Item> {
@@ -309,7 +446,7 @@ impl Snapshot {
 
     fn cell_bounds(&self, key: &Key) -> UiaRect {
         let cell = &self.table.cells[key];
-        self.geometry.cell(cell.row, cell.column)
+        self.geometry.cell(self.table.row_of(cell), cell.column)
     }
 
     /// The item under a screen point: a visible cell (or its editor), a
@@ -337,7 +474,7 @@ impl Snapshot {
             (Item::Feedback(cell), NavigateDirection_PreviousSibling) => self.editor_item(cell),
             (Item::Editor { .. } | Item::Feedback(_), _) => None,
             (Item::Cell(key), NavigateDirection_Parent) => {
-                Some(Item::Row(self.table.rows[self.table.cells[&key].row].key))
+                Some(Item::Row(self.table.cells[&key].row_key))
             }
             (_, NavigateDirection_Parent) => Some(Item::Grid),
             (Item::Row(key), NavigateDirection_FirstChild) => {
@@ -354,7 +491,7 @@ impl Snapshot {
             }
             (Item::Cell(key), NavigateDirection_NextSibling) => {
                 let cell = &self.table.cells[&key];
-                self.table.rows[cell.row]
+                self.table.rows[self.table.row_of(cell)]
                     .cells
                     .get(cell.column + 1)
                     .copied()
@@ -362,7 +499,7 @@ impl Snapshot {
             }
             (Item::Cell(key), NavigateDirection_PreviousSibling) => {
                 let cell = &self.table.cells[&key];
-                self.table.rows[cell.row]
+                self.table.rows[self.table.row_of(cell)]
                     .cells
                     .get(cell.column.checked_sub(1)?)
                     .copied()
@@ -514,7 +651,7 @@ impl State {
         }
         if let Operation::ChangeSelection(change) = operation
             && change
-                .updated(snapshot.range, cell.row, cell.column)?
+                .updated(snapshot.range, snapshot.table.row_of(cell), cell.column)?
                 .is_none()
         {
             return Ok(());
@@ -667,14 +804,16 @@ enum Event<'a> {
 }
 
 /// The events that announce the change from `prior` to `current`. Cells
-/// are compared only when the grid rebuilt its table, so a scroll, a
-/// resize or a selection move compares none.
+/// are compared only when the grid changed its table, so a scroll, a
+/// resize or a selection move compares none, and only the cells changed
+/// since the two versions' shared base, so one edit compares a few.
 fn events<'a>(prior: &'a Snapshot, current: &'a Snapshot) -> Vec<Event<'a>> {
     let mut events = Vec::new();
-    let table_changed = !Arc::ptr_eq(&prior.table, &current.table);
+    let (before, after) = (&prior.table, &current.table);
+    let table_changed = !Arc::ptr_eq(before, after);
     if (table_changed
-        && (prior.table.rows != current.table.rows
-            || prior.table.headers.len() != current.table.headers.len()))
+        && ((!Arc::ptr_eq(&before.rows, &after.rows) && before.rows != after.rows)
+            || before.headers.len() != after.headers.len()))
         || prior.editor.map(Editor::item) != current.editor.map(Editor::item)
     {
         events.push(Event::Structure);
@@ -693,9 +832,17 @@ fn events<'a>(prior: &'a Snapshot, current: &'a Snapshot) -> Vec<Event<'a>> {
     if !table_changed {
         return events;
     }
-    for (&key, cell) in &current.table.cells {
+    let changed: Box<dyn Iterator<Item = (Key, &Cell)>> =
+        match after.cells.changed_between(&before.cells) {
+            Some(keys) => Box::new(
+                keys.into_iter()
+                    .filter_map(|key| Some((key, after.cells.get(&key)?))),
+            ),
+            None => Box::new(after.cells.iter()),
+        };
+    for (key, cell) in changed {
         lookup(true);
-        let Some(old) = prior.table.cells.get(&key) else {
+        let Some(old) = before.cells.get(&key) else {
             continue;
         };
         if old.value != cell.value {
@@ -707,7 +854,7 @@ fn events<'a>(prior: &'a Snapshot, current: &'a Snapshot) -> Vec<Event<'a>> {
             });
             if cell.column == 0 {
                 events.push(Event::Text {
-                    item: Item::Row(current.table.rows[cell.row].key),
+                    item: Item::Row(cell.row_key),
                     property: UIA_NamePropertyId,
                     old: &old.value,
                     new: &cell.value,
@@ -1093,7 +1240,7 @@ impl IGridProvider_Impl for Provider_Impl {
 
 impl IGridItemProvider_Impl for Provider_Impl {
     fn Row(&self) -> windows::core::Result<i32> {
-        self.with(|s| Ok(s.table.cells[&self.cell()?].row as i32))
+        self.with(|s| Ok(s.table.row_of(&s.table.cells[&self.cell()?]) as i32))
     }
     fn Column(&self) -> windows::core::Result<i32> {
         self.with(|s| Ok(s.table.cells[&self.cell()?].column as i32))
@@ -1143,7 +1290,7 @@ impl ISelectionProvider_Impl for Provider_Impl {
                 s.table
                     .rows
                     .iter()
-                    .flat_map(|row| &row.cells)
+                    .flat_map(|row| row.cells.iter())
                     .filter(|key| s.selected(&s.table.cells[key]))
                     .map(|&key| self.other(Item::Cell(key)).into()),
             )
@@ -1315,9 +1462,9 @@ mod tests {
     use super::*;
     use crate::work::{Op, measure};
 
-    fn cell(row: usize, column: usize, value: &str) -> Cell {
+    fn cell(row_key: Key, column: usize, value: &str) -> Cell {
         Cell {
-            row,
+            row_key,
             column,
             value: value.into(),
             feedback: String::new(),
@@ -1330,18 +1477,18 @@ mod tests {
         let rows = vec![
             Row {
                 key: 10,
-                cells: vec![11],
+                cells: vec![11].into(),
             },
             Row {
                 key: 20,
-                cells: vec![21],
+                cells: vec![21].into(),
             },
         ];
         let mut snapshot = Snapshot {
             table: Arc::new(Table::new(
                 vec!["Name".into()],
                 rows.clone(),
-                BTreeMap::from([(11, cell(0, 0, "")), (21, cell(1, 0, ""))]),
+                BTreeMap::from([(11, cell(10, 0, "")), (21, cell(20, 0, ""))]),
             )),
             ..Snapshot::default()
         };
@@ -1360,7 +1507,7 @@ mod tests {
         snapshot.table = Arc::new(Table::new(
             vec!["Name".into()],
             vec![rows[1].clone(), rows[0].clone()],
-            BTreeMap::from([(11, cell(1, 0, "")), (21, cell(0, 0, ""))]),
+            BTreeMap::from([(11, cell(10, 0, "")), (21, cell(20, 0, ""))]),
         ));
         assert_eq!(
             snapshot.navigation(Item::Header(0), NavigateDirection_NextSibling),
@@ -1373,7 +1520,7 @@ mod tests {
         snapshot.table = Arc::new(Table::new(
             vec!["Name".into()],
             vec![rows[1].clone()],
-            BTreeMap::from([(21, cell(0, 0, ""))]),
+            BTreeMap::from([(21, cell(20, 0, ""))]),
         ));
         assert!(!snapshot.contains(Item::Row(10)));
         assert!(!snapshot.contains(Item::Cell(11)));
@@ -1390,7 +1537,7 @@ mod tests {
                 for column in 0..columns {
                     cells.insert(
                         key + column + 1,
-                        cell(row, column, &format!("{row}:{column}")),
+                        cell(key, column, &format!("{row}:{column}")),
                     );
                 }
                 Row { key, cells: keys }
@@ -1425,9 +1572,9 @@ mod tests {
     /// the provider did before data-5. Returns the item and the probes.
     fn linear_hit(s: &Snapshot, x: f64, y: f64) -> (Item, u64) {
         let mut probes = 0;
-        for (&key, cell) in &s.table.cells {
+        for (key, cell) in s.table.cells.iter() {
             probes += 1;
-            if contains(s.geometry.cell(cell.row, cell.column), x, y) {
+            if contains(s.geometry.cell(s.table.row_of(cell), cell.column), x, y) {
                 return (s.editor_item(key).unwrap_or(Item::Cell(key)), probes);
             }
         }
@@ -1523,9 +1670,12 @@ mod tests {
         assert_eq!(events(&prior, &selected), [Event::Selection]);
 
         let edit = |row: usize, column: usize, value: &str| {
-            let mut table = (*prior.table).clone();
-            let key = table.rows[row].cells[column];
-            table.cells.get_mut(&key).unwrap().value = value.into();
+            let key = prior.table.rows[row].cells[column];
+            let cell = Cell {
+                value: value.into(),
+                ..prior.table.cells[&key].clone()
+            };
+            let table = prior.table.patch(None, [(key, Some(cell))]);
             Snapshot {
                 table: Arc::new(table),
                 ..prior.clone()
@@ -1547,6 +1697,99 @@ mod tests {
             ..prior.clone()
         };
         assert!(events(&prior, &rebuilt).is_empty());
+    }
+
+    /// The table a grid would build from scratch for these cells.
+    fn rebuilt(table: &Table) -> Table {
+        let cells = table
+            .cells
+            .iter()
+            .map(|(key, cell)| (key, cell.clone()))
+            .collect();
+        Table::new((*table.headers).clone(), (*table.rows).clone(), cells)
+    }
+
+    // data-3: a grid patches its automation table with only the cells a
+    // sync changed. After random edits, removals and row moves, a patched
+    // table holds what a rebuilt one does, an edit copies O(√cells) cells
+    // amortized, and announcing the change between two versions raises
+    // exactly the events a full comparison would.
+    #[test]
+    fn patched_tables_match_a_rebuild_and_announce_the_same_events() {
+        let mut random = 0x3C6E_F372_FE94_F82Bu64;
+        let mut below = |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random % n as u64) as usize
+        };
+        let (rows, columns) = (64, 4);
+        let mut current = grid(rows, columns);
+        let (mut copied, mut edits) = (0, 0);
+        for step in 0..3000 {
+            let prior = current.clone();
+            let table = &prior.table;
+            let mut changes = Vec::new();
+            let mut moved = None;
+            for _ in 0..1 + below(3) {
+                let row = &table.rows[below(rows)];
+                let key = row.cells[below(columns)];
+                let cell = &table.cells[&key];
+                changes.push((
+                    key,
+                    Some(Cell {
+                        value: format!("{step}"),
+                        feedback: ["", "Invalid"][below(2)].into(),
+                        read_only: below(2) == 0,
+                        ..cell.clone()
+                    }),
+                ));
+            }
+            if below(10) == 0 {
+                let mut order = (*table.rows).clone();
+                let row = order.remove(below(rows));
+                order.insert(below(rows), row);
+                moved = Some(order);
+            }
+            edits += changes.len();
+            let (patched, work) = measure(|| table.patch(moved, changes));
+            copied += work.get(Op::UiaSnapshot);
+            current = Snapshot {
+                table: Arc::new(patched),
+                ..prior.clone()
+            };
+            let fresh = rebuilt(&current.table);
+            assert!(current.table.rows == fresh.rows, "step {step}");
+            let cells = |table: &Table| -> Vec<(Key, Cell)> {
+                table.cells.iter().map(|(k, c)| (k, c.clone())).collect()
+            };
+            assert_eq!(cells(&current.table), cells(&fresh), "step {step}");
+            for (index, row) in current.table.rows.iter().enumerate() {
+                for key in row.cells.iter() {
+                    assert_eq!(current.table.row_of(&current.table.cells[key]), index);
+                }
+            }
+            // Announcing from the shared base compares only the changed
+            // cells, and finds what comparing every cell finds.
+            let full = Snapshot {
+                table: Arc::new(fresh),
+                ..current.clone()
+            };
+            let rebuilt_prior = Snapshot {
+                table: Arc::new(rebuilt(&prior.table)),
+                ..prior.clone()
+            };
+            assert_eq!(
+                events(&prior, &current),
+                events(&rebuilt_prior, &full),
+                "step {step}"
+            );
+        }
+        let cells = (rows * columns) as f64;
+        assert!(
+            (copied as f64) < edits as f64 * 3.0 * cells.sqrt(),
+            "{copied} cells copied for {edits} edits"
+        );
     }
 
     #[test]
@@ -1581,15 +1824,15 @@ mod tests {
                 vec!["Name".into(), "Count".into()],
                 vec![Row {
                     key: 21,
-                    cells: vec![10, 11],
+                    cells: vec![10, 11].into(),
                 }],
                 BTreeMap::from([
-                    (10, cell(0, 0, "Paper")),
+                    (10, cell(21, 0, "Paper")),
                     (
                         11,
                         Cell {
                             read_only: false,
-                            ..cell(0, 1, "4")
+                            ..cell(21, 1, "4")
                         },
                     ),
                 ]),
@@ -1634,11 +1877,11 @@ mod tests {
                 snapshot.active = Some(11);
                 snapshot.focused = true;
                 snapshot.editor = Some(before);
-                Arc::make_mut(&mut snapshot.table)
-                    .cells
-                    .get_mut(&11)
-                    .unwrap()
-                    .feedback = "Invalid count".into();
+                let invalid = Cell {
+                    feedback: "Invalid count".into(),
+                    ..snapshot.table.cells[&11].clone()
+                };
+                snapshot.table = Arc::new(snapshot.table.patch(None, [(11, Some(invalid))]));
                 assert_eq!(snapshot.focus(), Some(before.item()));
                 assert_eq!(
                     snapshot.navigation(Item::Cell(11), NavigateDirection_FirstChild),
