@@ -111,6 +111,7 @@ impl TreeModel {
     /// Give an existing item a new label and expansion in place, as a
     /// change that keeps every key and parent does (data-8), and return the
     /// item it replaced.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn update(&mut self, item: TreeItem) -> TreeItem {
         let node = self.nodes.get_mut(&item.key).expect("a mounted tree item");
         debug_assert_eq!(node.item.parent, item.parent);
@@ -118,6 +119,7 @@ impl TreeModel {
     }
 
     /// How many ancestors an item has.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn depth(&self, key: &str) -> usize {
         std::iter::successors(self.nodes[key].item.parent.as_deref(), |key| {
             self.nodes[*key].item.parent.as_deref()

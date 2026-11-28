@@ -187,7 +187,7 @@ The collection controls send every message through `native::send`,
 which counts it as the `Op` the caller names. Each control's own `send`
 helper picks the counter from the message:
 
-[cols="1,3"]
+[cols="1,3",options="header"]
 |===
 |Counter |Counts
 
@@ -269,7 +269,7 @@ open findings with
 
 Some counters measure host work beyond Win32 calls:
 
-[cols="1,3"]
+[cols="1,3",options="header"]
 |===
 |Counter |Counts
 
@@ -317,7 +317,7 @@ Hold a guard for the phase, `let _span = work::span(Span::Sync);`, and
 its elapsed ticks and one entry are added to a per-thread total when it
 drops. The spans are:
 
-[cols="1,3"]
+[cols="1,3",options="header"]
 |===
 |Span |Times
 

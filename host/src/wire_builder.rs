@@ -27,6 +27,7 @@ pub(crate) enum TemplateNode {
         children: Vec<TemplateNode>,
     },
     Text(String),
+    #[cfg_attr(not(windows), allow(dead_code))]
     Comment(String),
 }
 
@@ -289,6 +290,7 @@ impl Commands {
     }
 
     /// Append another batch's commands.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn extend(&mut self, other: &Commands) -> &mut Self {
         self.0.extend_from_slice(&other.0);
         self
