@@ -734,7 +734,8 @@ Ui := [].{
 				Engine.attr_s("selected", props.selected),
 				Engine.on("change", props.on_select),
 			],
-			items.map(
+			fresh_elements(
+				items,
 				|item| Engine.element(
 					"ui-choice",
 					[Engine.attr("key", item.key), Engine.attr_s("label", item.label), Engine.attr_s("enabled", item.enabled.map(bool_word))],
@@ -880,8 +881,7 @@ Ui := [].{
 				Engine.attr_s("selected", props.selected),
 				Engine.on("change", props.on_select),
 			],
-			items
-				.map(|item| Engine.element("ui-choice", [Engine.attr("key", item.key), Engine.attr_s("label", item.label)], []))
+			fresh_elements(items, |item| Engine.element("ui-choice", [Engine.attr("key", item.key), Engine.attr_s("label", item.label)], []))
 				.append(Engine.element("ui-tab-panel", [], [page])),
 		)
 
@@ -1265,6 +1265,16 @@ selection_key = |selection| match selection {
 
 selection_from_key : Str -> Ui.Selection
 selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
+
+## One element per item, built into a new list. Radio groups and tab strips
+## use this instead of `List.map`: with Roc nightly-2026-11-26-890d6c8's
+## LLVM backend and lambda-set specialization (`--opt=speed`, and `size`
+## with `--specialize=yes`), `List.map` over a uniquely owned list of
+## `Radio` (160 bytes) to `Elem` (240 bytes) takes the in-place reuse path,
+## so the third element is written past the list's allocation and the app
+## dies at mount with a heap corruption. The fold never reuses the input.
+fresh_elements : List(item), (item -> Elem(ctx)) -> List(Elem(ctx))
+fresh_elements = |items, element| items.fold(List.with_capacity(items.len()), |built, item| built.append(element(item)))
 
 choice_control : Engine.Tag, Signal(ctx, Str), Elem(ctx), Signal(ctx, Ui.Selection), HandlerOf(ctx, Ui.Selection), Signal(ctx, Bool), U32 -> Elem(ctx)
 choice_control = |tag, label, choices, selected, on_select, enabled, rows|
