@@ -182,6 +182,60 @@ call, add a wrapper to `native.rs`, add a line to the `ops!` list in
 without a CLI change. Send a repaint-causing message through
 `native::send_repaint`. Plain queries keep using `SendMessageW`.
 
+The collection controls send every message through `native::send`,
+which counts it as the `Op` the caller names. Each control's own `send`
+helper picks the counter from the message:
+
+[cols="1,3"]
+|===
+|Counter |Counts
+
+|`collection-scan`
+|Nodes a list view, data grid, tree view, option list or tab strip hashes
+to decide whether its subtree changed since the last sync.
+
+|`list-read`
+|Headings and cells a report projection reads from the wire tree.
+
+|`list-insert`, `list-delete`, `list-set-text`
+|`LVM_INSERTITEMW`, `LVM_DELETEITEM` or `LVM_DELETEALLITEMS`, and
+`LVM_SETITEMTEXTW` sent to a list view or data grid.
+
+|`list-message`
+|Any other list view or header message, such as a query, a state or
+column width change, or a scroll.
+
+|`choice-read`
+|Options a combo box, list box, radio group or tab strip reads.
+
+|`choice-insert`, `choice-delete`, `choice-set`
+|Option and tab inserts, deletes and clears, and `TCM_SETITEMW` relabels.
+
+|`choice-message`
+|Any other option list or tab strip message, such as a selection query.
+
+|`tree-read`
+|Tree nodes a tree view reads from the wire tree.
+
+|`tree-query`, `tree-edit`
+|`TVM_GET*` queries, and every other tree view message: inserts, deletes,
+renames, expansion and selection.
+
+|`uia-snapshot`
+|Cells copied into a new data grid UI Automation table.
+
+|`uia-lookup`
+|Row lookups, hit-test probes and announcement cell comparisons in the
+data grid's UI Automation provider.
+
+|`uia-event`
+|UI Automation events the data grid raises.
+
+|`invalidate-rect`
+|Partial invalidations through `native::invalidate_rect`. While tracing,
+tests read the rectangles back with `native::take_invalidated`.
+|===
+
 Budget tests live in `host/src/test_host.rs`. `TestHost::mount` builds
 a tree with `wire_builder::Commands` and mounts it in a hidden native
 window. `apply` runs one batch and sync the way `App::apply` does and

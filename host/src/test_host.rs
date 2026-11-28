@@ -105,6 +105,18 @@ impl TestHost {
         self.surfaces.at(self.window_key()).unwrap()
     }
 
+    pub(crate) fn surface_mut(&mut self) -> &mut Surface {
+        let key = self.window_key();
+        self.surfaces.at_mut(key).unwrap()
+    }
+
+    /// Run `f` and return the work it did, as `apply` does for a batch.
+    pub(crate) fn measure(&mut self, f: impl FnOnce(&mut Self)) -> Work {
+        work::take_trace();
+        let ((), work) = work::measure(|| f(self));
+        self.finish(work)
+    }
+
     /// The native control mounted for a wire id.
     pub(crate) fn handle(&self, id: u32) -> HWND {
         let key = self.tree.key(id).unwrap();
@@ -477,6 +489,915 @@ mod tests {
                 (Op::Invalidate, 0),
                 (Op::SetProp, 0),
             ]);
+        }
+    }
+}
+
+/// Budgets for the list view, data grid, tree view, option lists and tab
+/// strips: audit findings data-1 to data-10.
+#[cfg(test)]
+mod collections {
+    use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT;
+
+    const LIGHT: &str = "light;0,120,215;system;system";
+    const STACK: u32 = 3;
+    const SLIDER: u32 = 4;
+
+    /// Wire ids handed out in order, above the fixed ones.
+    #[derive(Default)]
+    struct Ids(u32);
+
+    impl Ids {
+        fn next(&mut self) -> u32 {
+            self.0 += 1;
+            self.0
+        }
+    }
+
+    /// A mounted list view or data grid and the wire ids of its parts.
+    #[derive(Default)]
+    struct Report {
+        id: u32,
+        rows: Vec<u32>,
+        /// The text node of each cell, by row then column.
+        texts: Vec<Vec<u32>>,
+    }
+
+    fn report(c: &mut Commands, ids: &mut Ids, tag: &str, rows: usize, columns: usize) -> Report {
+        let grid = tag == "ui-data-grid";
+        let id = ids.next();
+        c.element(id, STACK, 0, tag)
+            .attr(id, "label", Some("Items"));
+        for column in 0..columns {
+            let node = ids.next();
+            c.element(node, id, 0, "ui-list-column")
+                .attr(node, "list-key", Some(&format!("c{column}")))
+                .text(ids.next(), node, 0, &format!("Column {column}"));
+        }
+        let mut mounted = Report {
+            id,
+            ..Report::default()
+        };
+        for row in 0..rows {
+            let (node, texts) = report_row(c, ids, id, grid, row, columns);
+            if !grid {
+                c.attr(node, "list-key", Some(&format!("r{row}")));
+            }
+            mounted.rows.push(node);
+            mounted.texts.push(texts);
+        }
+        mounted
+    }
+
+    fn report_row(
+        c: &mut Commands,
+        ids: &mut Ids,
+        parent: u32,
+        grid: bool,
+        row: usize,
+        columns: usize,
+    ) -> (u32, Vec<u32>) {
+        let (row_tag, cell_tag) = if grid {
+            ("ui-grid-row", "ui-grid-cell")
+        } else {
+            ("ui-list-row", "ui-list-cell")
+        };
+        let node = ids.next();
+        c.element(node, parent, 0, row_tag);
+        let texts = (0..columns)
+            .map(|column| {
+                let cell = ids.next();
+                c.element(cell, node, 0, cell_tag).attr(
+                    cell,
+                    "list-key",
+                    Some(&format!("c{column}")),
+                );
+                if grid {
+                    c.listen(cell, 7, "grid-commit");
+                }
+                let text = ids.next();
+                let value = format!("Item {row} {}", "w".repeat(column + row % 7));
+                c.text(text, cell, 0, &value);
+                text
+            })
+            .collect();
+        (node, texts)
+    }
+
+    /// `branches` collapsed branches, each with one leaf. Returns the
+    /// branch ids.
+    fn tree(c: &mut Commands, ids: &mut Ids, branches: usize) -> (u32, Vec<u32>) {
+        let id = ids.next();
+        c.element(id, STACK, 0, "ui-tree-view")
+            .attr(id, "label", Some("Folders"));
+        let mut nodes = Vec::new();
+        for branch in 0..branches {
+            for (key, parent) in [
+                (format!("b{branch}"), String::new()),
+                (format!("l{branch}"), format!("1b{branch}")),
+            ] {
+                let node = ids.next();
+                c.element(node, id, 0, "ui-tree-node")
+                    .attr(node, "key", Some(&key))
+                    .attr(node, "label", Some(&format!("Node {key}")))
+                    .attr(node, "parent", Some(&parent))
+                    .attr(node, "expanded", Some("false"));
+                if parent.is_empty() {
+                    nodes.push(node);
+                }
+            }
+        }
+        (id, nodes)
+    }
+
+    /// An option list or tab strip with `n` choices. Returns the choice ids.
+    fn choices(c: &mut Commands, ids: &mut Ids, tag: &str, n: usize) -> (u32, Vec<u32>) {
+        let id = ids.next();
+        c.element(id, STACK, 0, tag)
+            .attr(id, "label", Some("Pick"))
+            .attr(id, "selected", Some("k0"));
+        let choices = (0..n)
+            .map(|index| {
+                let node = ids.next();
+                c.element(node, id, 0, "ui-choice")
+                    .attr(node, "key", Some(&format!("k{index}")))
+                    .attr(node, "label", Some(&format!("Option {index}")));
+                node
+            })
+            .collect();
+        if tag == "ui-tabs" {
+            let panel = ids.next();
+            c.element(panel, id, 0, "ui-tab-panel");
+        }
+        (id, choices)
+    }
+
+    /// Mount a slider and whatever `build` adds below it, and sync once more.
+    fn mount(build: impl FnOnce(&mut Commands, &mut Ids)) -> TestHost {
+        crate::grid::enable_for_tests();
+        let mut ids = Ids(100);
+        let mut host = TestHost::mount(LIGHT, |c| {
+            c.element(STACK, CONTENT, 0, "ui-vstack")
+                .element(SLIDER, STACK, 0, "ui-slider")
+                .attr(SLIDER, "label", Some("Hue"))
+                .attr(SLIDER, "value", Some("10"));
+            build(c, &mut ids);
+        });
+        host.resync();
+        host
+    }
+
+    /// Every counter of list, option list, tree and grid automation work.
+    const COLLECTION_WORK: [Op; 15] = [
+        Op::ListRead,
+        Op::ListInsert,
+        Op::ListDelete,
+        Op::ListSetText,
+        Op::ChoiceRead,
+        Op::ChoiceInsert,
+        Op::ChoiceDelete,
+        Op::ChoiceSet,
+        Op::ChoiceMessage,
+        Op::TreeRead,
+        Op::TreeQuery,
+        Op::TreeEdit,
+        Op::UiaSnapshot,
+        Op::UiaEvent,
+        Op::InvalidateRect,
+    ];
+
+    fn none(ops: &[Op]) -> Vec<(Op, u64)> {
+        ops.iter().map(|&op| (op, 0)).collect()
+    }
+
+    fn messages_to(host: &TestHost, op: Op, id: u32) -> u64 {
+        let hwnd = host.handle(id) as usize;
+        host.trace
+            .iter()
+            .filter(|&&(traced, at)| traced == op && at == hwnd)
+            .count() as u64
+    }
+
+    // data-1 / data-8: a slider tick re-read and re-diffed every
+    // collection. Measured (1000x3 list, 100x4 grid, 200-branch tree, two
+    // 50-option lists, 5 tabs): list-read=3407 choice-read=105
+    // choice-message=3 tree-read=400 tree-query=201 uia-snapshot=400, and
+    // 5 messages to the list view. Budget: none.
+    #[test]
+    fn unrelated_change_does_no_collection_work() {
+        let mut list = Report::default();
+        let mut host = mount(|c, ids| {
+            list = report(c, ids, "ui-list-view", 1000, 3);
+            report(c, ids, "ui-data-grid", 100, 4);
+            tree(c, ids, 200);
+            choices(c, ids, "ui-combo-box", 50);
+            choices(c, ids, "ui-list-box", 50);
+            choices(c, ids, "ui-tabs", 5);
+        });
+        let work = host.apply(|c| {
+            c.attr(SLIDER, "value", Some("11"));
+        });
+        work.at_most(&none(&COLLECTION_WORK));
+        // Layout still asks the list for its row and header height
+        // (LVM_GETITEMRECT, LVM_GETHEADER); the sync itself sends nothing.
+        let messages = messages_to(&host, Op::ListMessage, list.id);
+        assert!(
+            messages <= 2,
+            "the list view was sent {messages} messages\n{work}"
+        );
+    }
+
+    // data-1: deciding that nothing changed still hashes every node of each
+    // collection, because the wire records no changed nodes (wire-2).
+    // Measured with a 1000x3 list: collection-scan=7007.
+    #[test]
+    #[ignore = "data-1/wire-2: collections stamp their subtree until the wire reports changed nodes"]
+    fn unrelated_change_scans_no_collection() {
+        let mut host = mount(|c, ids| {
+            report(c, ids, "ui-list-view", 1000, 3);
+        });
+        host.apply(|c| {
+            c.attr(SLIDER, "value", Some("11"));
+        })
+        .at_most(&[(Op::CollectionScan, 0)]);
+    }
+
+    // data-2: one changed cell re-measured every cell of every auto column.
+    // Measured with 400x3: 1203 texts beyond a re-sync. Budget: one.
+    #[test]
+    fn one_cell_change_measures_one_cell() {
+        let mut list = Report::default();
+        let mut host = mount(|c, ids| list = report(c, ids, "ui-list-view", 400, 3));
+        let base = host.resync().get(Op::MeasureText);
+        let work = host.apply(|c| {
+            c.set_text(list.texts[7][1], "Item 7 changed");
+        });
+        let extra = work.get(Op::MeasureText).saturating_sub(base);
+        assert!(
+            extra <= 1,
+            "measured {extra} texts beyond a re-sync\n{work}"
+        );
+        work.at_most(&[
+            (Op::ListSetText, 1),
+            (Op::ListInsert, 0),
+            (Op::ListDelete, 0),
+        ]);
+    }
+
+    // data-2: remounting a row with the same key and text re-measured
+    // everything, because row equality included the wire mount keys.
+    // Measured with 400x3: 1203 texts beyond a re-sync. Budget: none.
+    #[test]
+    fn remounted_row_with_the_same_text_measures_nothing() {
+        let mut list = Report::default();
+        let mut ids = Ids::default();
+        let mut host = mount(|c, more| {
+            list = report(c, more, "ui-list-view", 400, 3);
+            ids = Ids(more.0);
+        });
+        let base = host.resync().get(Op::MeasureText);
+        let work = host.apply(|c| {
+            c.remove(list.rows[5]);
+            let (row, _) = report_row(c, &mut ids, list.id, false, 5, 3);
+            c.attr(row, "list-key", Some("r5"))
+                .move_before(row, list.rows[6]);
+        });
+        let extra = work.get(Op::MeasureText).saturating_sub(base);
+        assert_eq!(extra, 0, "{work}");
+        work.at_most(&[
+            (Op::ListSetText, 0),
+            (Op::ListInsert, 0),
+            (Op::ListDelete, 0),
+        ]);
+    }
+
+    // data-6: a reorder deleted and re-inserted every row it moved.
+    // Measured reversing 120x3: list-insert=119 list-delete=119
+    // list-set-text=238. Budget: no inserts or deletes, at most one text
+    // per cell.
+    #[test]
+    fn reversing_rows_inserts_and_deletes_nothing() {
+        let (n, columns) = (120, 3);
+        let mut list = Report::default();
+        let mut host = mount(|c, ids| list = report(c, ids, "ui-list-view", n, columns));
+        let work = host.apply(|c| {
+            for pair in list.rows.windows(2) {
+                c.move_before(pair[1], pair[0]);
+            }
+        });
+        work.at_most(&[
+            (Op::ListInsert, 0),
+            (Op::ListDelete, 0),
+            (Op::ListSetText, (n * columns) as u64),
+        ]);
+    }
+
+    // data-6: an insert at the top stays one insert.
+    #[test]
+    fn inserting_one_row_inserts_one_row() {
+        let mut list = Report::default();
+        let mut ids = Ids::default();
+        let mut host = mount(|c, more| {
+            list = report(c, more, "ui-list-view", 120, 3);
+            ids = Ids(more.0);
+        });
+        let work = host.apply(|c| {
+            let (row, _) = report_row(c, &mut ids, list.id, false, 999, 3);
+            c.attr(row, "list-key", Some("new"))
+                .move_before(row, list.rows[0]);
+        });
+        work.at_most(&[
+            (Op::ListInsert, 1),
+            (Op::ListDelete, 0),
+            (Op::ListSetText, 2),
+        ]);
+    }
+
+    // data-7: moving the first option to the end deleted and re-inserted
+    // every option. Measured with 100: choice-insert=99 choice-delete=99.
+    // Budget: one move.
+    #[test]
+    fn rotating_options_moves_one_option() {
+        for tag in ["ui-list-box", "ui-combo-box"] {
+            let mut options = (0, Vec::new());
+            let mut host = mount(|c, ids| options = choices(c, ids, tag, 100));
+            let work = host.apply(|c| {
+                c.move_before(options.1[0], 0);
+            });
+            work.at_most(&[(Op::ChoiceInsert, 1), (Op::ChoiceDelete, 1)]);
+        }
+    }
+
+    #[test]
+    fn renaming_one_option_replaces_one_option() {
+        for tag in ["ui-list-box", "ui-combo-box"] {
+            let mut options = (0, Vec::new());
+            let mut host = mount(|c, ids| options = choices(c, ids, tag, 100));
+            let work = host.apply(|c| {
+                c.attr(options.1[40], "label", Some("Renamed"));
+            });
+            work.at_most(&[(Op::ChoiceInsert, 1), (Op::ChoiceDelete, 1)]);
+        }
+    }
+
+    // data-7: one tab label change cleared and rebuilt the strip.
+    // Measured with 6 tabs: choice-delete=1 (all) choice-insert=6. Budget:
+    // one TCM_SETITEM.
+    #[test]
+    fn renaming_one_tab_sets_one_tab() {
+        let mut tabs = (0, Vec::new());
+        let mut host = mount(|c, ids| tabs = choices(c, ids, "ui-tabs", 6));
+        let work = host.apply(|c| {
+            c.attr(tabs.1[3], "label", Some("Renamed *"));
+        });
+        work.at_most(&[
+            (Op::ChoiceSet, 1),
+            (Op::ChoiceInsert, 0),
+            (Op::ChoiceDelete, 0),
+        ]);
+    }
+
+    // data-8: expanding one branch queried every branch's native state.
+    // Measured with 100 branches: tree-query=102. Budget: that branch
+    // before and after TVM_EXPAND, and the caret.
+    #[test]
+    fn expanding_one_branch_queries_one_branch() {
+        let mut branches = (0, Vec::new());
+        let mut host = mount(|c, ids| branches = tree(c, ids, 100));
+        let work = host.apply(|c| {
+            c.attr(branches.1[50], "expanded", Some("true"));
+        });
+        work.at_most(&[(Op::TreeQuery, 3), (Op::TreeEdit, 1)]);
+    }
+
+    // data-3: an arrange with no grid change copied every cell into a new
+    // automation snapshot and queried each visible cell's rectangle.
+    // Measured with 200x5: uia-snapshot=1000 list-message=113. Budget: no
+    // copies, two queries per column and five for the whole grid.
+    #[test]
+    fn unchanged_grid_arrange_rebuilds_no_automation_snapshot() {
+        let columns = 5;
+        let mut grid = Report::default();
+        let mut host = mount(|c, ids| grid = report(c, ids, "ui-data-grid", 200, columns));
+        let work = host.resync();
+        let messages = messages_to(&host, Op::ListMessage, grid.id);
+        work.at_most(&[(Op::UiaSnapshot, 0)]);
+        assert!(
+            messages <= 2 * columns as u64 + 5,
+            "{messages} grid messages for an unchanged arrange\n{work}"
+        );
+    }
+
+    // data-10: moving one cell invalidated the whole grid. Measured:
+    // invalidate=1. Budget: the old and the new focus rectangle.
+    #[test]
+    fn moving_one_cell_invalidates_two_focus_rects() {
+        let mut grid = Report::default();
+        let mut host = mount(|c, ids| grid = report(c, ids, "ui-data-grid", 20, 4));
+        let key = host.tree.key(grid.id).unwrap();
+        crate::native::take_invalidated();
+        let work = host.measure(|host| {
+            let (hwnd, grid) = host.surface_mut().grid_mut(key).unwrap();
+            grid.navigate(hwnd, VK_RIGHT, false).unwrap();
+        });
+        work.at_most(&[
+            (Op::Invalidate, 0),
+            (Op::InvalidateErase, 0),
+            (Op::InvalidateRect, 2),
+        ]);
+        let rects = crate::native::take_invalidated();
+        assert!(!rects.is_empty(), "the focus rectangle was not repainted");
+        for (_, rect) in rects {
+            let height = rect.bottom - rect.top;
+            assert!(
+                height <= 40,
+                "a {height} px invalidation is taller than one row"
+            );
+        }
+    }
+
+    /// xorshift64, enough to vary the native differential tests.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    // data-3: automation bounds now follow from one geometry read per
+    // arrange. After random scrolls and resizes, every cell's derived
+    // rectangle equals the one the grid used to query cell by cell.
+    #[test]
+    fn derived_grid_bounds_match_per_cell_queries() {
+        use windows_sys::Win32::UI::Controls::{LVM_ENSUREVISIBLE, LVM_SCROLL};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+        };
+        let (rows, columns) = (60, 6);
+        let mut grid = Report::default();
+        let host = mount(|c, ids| grid = report(c, ids, "ui-data-grid", rows, columns));
+        let hwnd = host.handle(grid.id);
+        let mut random = Random(0x5DEE_CE66_D1CE_4E5B);
+        let mut seen = 0;
+        for step in 0..300 {
+            // SAFETY: The list view is live on this thread and takes scalar arguments.
+            unsafe {
+                match random.below(4) {
+                    0 => {
+                        let (dx, dy) = (
+                            random.below(400) as isize - 200,
+                            random.below(600) as isize - 300,
+                        );
+                        SendMessageW(hwnd, LVM_SCROLL, dx as usize, dy);
+                    }
+                    1 => {
+                        SendMessageW(hwnd, LVM_ENSUREVISIBLE, random.below(rows), 0);
+                    }
+                    _ => {
+                        let (width, height) = (60 + random.below(500), 40 + random.below(400));
+                        crate::native::set_window_pos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            width as i32,
+                            height as i32,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            seen += crate::grid::derived_bounds_match_queried(hwnd, rows, columns)
+                .unwrap_or_else(|error| panic!("step {step}: {error}"));
+        }
+        assert!(seen > 1000, "only {seen} visible cells were compared");
+    }
+
+    const TEXTS: [&str; 5] = ["", "a", "bb", "Été 東京", "a longer cell"];
+
+    /// Distinct keys from a pool of 16 in a random order, each with a
+    /// random text per column.
+    fn random_rows(random: &mut Random, columns: usize) -> Vec<(String, Vec<&'static str>)> {
+        let mut keys: Vec<usize> = (0..16).filter(|_| random.below(3) != 0).collect();
+        for index in (1..keys.len()).rev() {
+            keys.swap(index, random.below(index + 1));
+        }
+        keys.into_iter()
+            .map(|key| {
+                let texts = (0..columns)
+                    .map(|_| TEXTS[random.below(TEXTS.len())])
+                    .collect();
+                (format!("r{key}"), texts)
+            })
+            .collect()
+    }
+
+    /// Every cell text the native list view holds, row by row.
+    fn native_rows(hwnd: HWND, columns: usize) -> Vec<Vec<String>> {
+        use windows_sys::Win32::UI::Controls::{LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        // SAFETY: The list view is live on this thread and writes within
+        // the buffer each LVITEMW describes.
+        unsafe {
+            let count = SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0) as usize;
+            (0..count)
+                .map(|row| {
+                    (0..columns)
+                        .map(|column| {
+                            let mut buffer = [0u16; 128];
+                            let mut item = LVITEMW {
+                                iSubItem: column as i32,
+                                pszText: buffer.as_mut_ptr(),
+                                cchTextMax: buffer.len() as i32,
+                                ..LVITEMW::default()
+                            };
+                            let length = SendMessageW(
+                                hwnd,
+                                LVM_GETITEMTEXTW,
+                                row,
+                                &mut item as *mut _ as isize,
+                            ) as usize;
+                            String::from_utf16_lossy(&buffer[..length])
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+    }
+
+    fn native_selection(hwnd: HWND) -> isize {
+        use windows_sys::Win32::UI::Controls::{LVM_GETNEXTITEM, LVNI_SELECTED};
+        // SAFETY: A plain query of the live list view.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_SELECTED as isize,
+            )
+        }
+    }
+
+    fn list_messages(work: &Work) -> u64 {
+        work.get(Op::ListInsert) + work.get(Op::ListDelete) + work.get(Op::ListSetText)
+    }
+
+    // The native model test for data-6: random reports synced one after
+    // another hold the same native rows and selection as a fresh mount of
+    // each, and never send more insert, delete and text messages than
+    // clearing the list and inserting every row.
+    #[test]
+    fn random_list_changes_match_a_fresh_mount() {
+        let columns = 3;
+        let mut random = Random(0x0123_4567_89AB_CDEF);
+        let mut list = Report::default();
+        let mut ids = Ids::default();
+        let mut host = mount(|c, more| {
+            list = report(c, more, "ui-list-view", 0, columns);
+            ids = Ids(more.0 + 100_000);
+        });
+        let hwnd = host.handle(list.id);
+        let mut mounted: Vec<u32> = Vec::new();
+        let mut old_len = 0;
+        let (mut saved, mut steps) = (0, 0);
+        for step in 0..150 {
+            let rows = random_rows(&mut random, columns);
+            let selected = (!rows.is_empty() && random.below(3) != 0)
+                .then(|| rows[random.below(rows.len())].0.clone());
+            let build = |c: &mut Commands, ids: &mut Ids, parent: u32| {
+                rows.iter()
+                    .map(|(key, texts)| {
+                        let row = ids.next();
+                        c.element(row, parent, 0, "ui-list-row")
+                            .attr(row, "list-key", Some(key));
+                        for (column, text) in texts.iter().enumerate() {
+                            let cell = ids.next();
+                            c.element(cell, row, 0, "ui-list-cell")
+                                .attr(cell, "list-key", Some(&format!("c{column}")))
+                                .text(ids.next(), cell, 0, text);
+                        }
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let work = host.apply(|c| {
+                for &row in &mounted {
+                    c.remove(row);
+                }
+                mounted = build(c, &mut ids, list.id);
+                c.attr(list.id, "selected", selected.as_deref());
+            });
+            let expected: Vec<Vec<String>> = rows
+                .iter()
+                .map(|(_, texts)| texts.iter().map(|text| (*text).to_owned()).collect())
+                .collect();
+            let native = native_rows(hwnd, columns);
+            assert_eq!(native, expected, "step {step}");
+            let selection = selected
+                .as_ref()
+                .and_then(|key| rows.iter().position(|(row, _)| row == key))
+                .map_or(-1, |index| index as isize);
+            assert_eq!(native_selection(hwnd), selection, "step {step}");
+            let rebuild = u64::from(old_len > 0)
+                + rows
+                    .iter()
+                    .map(|(_, texts)| {
+                        1 + texts[1..].iter().filter(|text| !text.is_empty()).count() as u64
+                    })
+                    .sum::<u64>();
+            let messages = list_messages(&work);
+            assert!(
+                messages <= rebuild,
+                "step {step}: {messages} > {rebuild}\n{work}"
+            );
+            saved += rebuild - messages;
+            old_len = rows.len();
+            if step % 15 == 0 {
+                let mut fresh_list = Report::default();
+                let mut fresh_ids = Ids::default();
+                let fresh = mount(|c, more| {
+                    fresh_list = report(c, more, "ui-list-view", 0, columns);
+                    fresh_ids = Ids(more.0);
+                    build(c, &mut fresh_ids, fresh_list.id);
+                    c.attr(fresh_list.id, "selected", selected.as_deref());
+                });
+                let fresh_hwnd = fresh.handle(fresh_list.id);
+                assert_eq!(native_rows(fresh_hwnd, columns), native, "step {step}");
+                assert_eq!(native_selection(fresh_hwnd), selection, "step {step}");
+            }
+            steps += 1;
+        }
+        assert!(steps == 150 && saved > 0);
+    }
+
+    /// The labels and selected index a native option list or tab strip holds.
+    fn native_choices(hwnd: HWND, tag: &str) -> (Vec<String>, isize) {
+        use windows_sys::Win32::UI::Controls::{
+            TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        // SAFETY: The control is live on this thread and writes within the
+        // buffers it is given.
+        unsafe {
+            let (count, cursel) = match tag {
+                "ui-list-box" => (LB_GETCOUNT, LB_GETCURSEL),
+                "ui-combo-box" => (CB_GETCOUNT, CB_GETCURSEL),
+                _ => (TCM_GETITEMCOUNT, TCM_GETCURSEL),
+            };
+            let labels = (0..SendMessageW(hwnd, count, 0, 0) as usize)
+                .map(|index| {
+                    let mut buffer = [0u16; 128];
+                    let length = match tag {
+                        "ui-list-box" => {
+                            SendMessageW(hwnd, LB_GETTEXT, index, buffer.as_mut_ptr() as isize)
+                        }
+                        "ui-combo-box" => {
+                            SendMessageW(hwnd, CB_GETLBTEXT, index, buffer.as_mut_ptr() as isize)
+                        }
+                        _ => {
+                            let mut item = TCITEMW {
+                                mask: TCIF_TEXT,
+                                pszText: buffer.as_mut_ptr(),
+                                cchTextMax: buffer.len() as i32,
+                                ..TCITEMW::default()
+                            };
+                            SendMessageW(hwnd, TCM_GETITEMW, index, &mut item as *mut _ as isize);
+                            buffer.iter().position(|&unit| unit == 0).unwrap() as isize
+                        }
+                    };
+                    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+                })
+                .collect();
+            (labels, SendMessageW(hwnd, cursel, 0, 0))
+        }
+    }
+
+    // The native model test for data-7: random option lists and tab
+    // strips synced one after another hold the same labels and selection
+    // as a fresh mount, with no more messages than clearing and inserting.
+    #[test]
+    fn random_choice_changes_match_a_fresh_mount() {
+        let labels = ["Alpha", "Beta", "", "Été", "Option"];
+        for tag in ["ui-list-box", "ui-combo-box", "ui-tabs"] {
+            let mut random = Random(0xA076_1D64_78BD_642F);
+            let mut owner = (0, Vec::new());
+            let mut ids = Ids::default();
+            let mut host = mount(|c, more| {
+                owner = choices(c, more, tag, 1);
+                ids = Ids(more.0 + 100_000);
+            });
+            let hwnd = host.handle(owner.0);
+            let mut mounted = owner.1.clone();
+            let mut old_len = 1;
+            for step in 0..120 {
+                let mut keys: Vec<usize> = (0..12).filter(|_| random.below(3) != 0).collect();
+                for index in (1..keys.len()).rev() {
+                    keys.swap(index, random.below(index + 1));
+                }
+                if keys.is_empty() {
+                    keys.push(0);
+                }
+                let options: Vec<_> = keys
+                    .iter()
+                    .map(|key| (format!("k{key}"), labels[random.below(labels.len())]))
+                    .collect();
+                let selected = if tag == "ui-tabs" || random.below(3) != 0 {
+                    Some(options[random.below(options.len())].0.clone())
+                } else {
+                    None
+                };
+                let build = |c: &mut Commands, ids: &mut Ids, parent: u32| {
+                    options
+                        .iter()
+                        .map(|(key, label)| {
+                            let node = ids.next();
+                            c.element(node, parent, 0, "ui-choice")
+                                .attr(node, "key", Some(key))
+                                .attr(node, "label", Some(label));
+                            node
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let work = host.apply(|c| {
+                    for &node in &mounted {
+                        c.remove(node);
+                    }
+                    mounted = build(c, &mut ids, owner.0);
+                    c.attr(owner.0, "selected", selected.as_deref());
+                });
+                let expected: Vec<String> = options
+                    .iter()
+                    .map(|(_, label)| (*label).to_owned())
+                    .collect();
+                let selection = selected
+                    .as_ref()
+                    .and_then(|key| options.iter().position(|(option, _)| option == key))
+                    .map_or(-1, |index| index as isize);
+                let native = native_choices(hwnd, tag);
+                assert_eq!(native, (expected, selection), "{tag} step {step}");
+                let rebuild = u64::from(old_len > 0) + options.len() as u64;
+                let messages = work.get(Op::ChoiceInsert)
+                    + work.get(Op::ChoiceDelete)
+                    + work.get(Op::ChoiceSet);
+                assert!(
+                    messages <= rebuild,
+                    "{tag} step {step}: {messages} > {rebuild}\n{work}"
+                );
+                old_len = options.len();
+                if step % 20 == 0 {
+                    let mut fresh_owner = 0;
+                    let fresh = mount(|c, more| {
+                        let id = more.next();
+                        c.element(id, STACK, 0, tag)
+                            .attr(id, "label", Some("Pick"))
+                            .attr(id, "selected", selected.as_deref());
+                        build(c, more, id);
+                        if tag == "ui-tabs" {
+                            let panel = more.next();
+                            c.element(panel, id, 0, "ui-tab-panel");
+                        }
+                        fresh_owner = id;
+                    });
+                    assert_eq!(
+                        native_choices(fresh.handle(fresh_owner), tag),
+                        native,
+                        "{tag} step {step}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One native tree item: its depth, label, and expansion if a branch.
+    type NativeTreeItem = (usize, String, Option<bool>);
+
+    /// The native tree as (depth, label, expanded) in display order, with
+    /// expansion reported for branches only, and the caret's label.
+    fn native_tree(hwnd: HWND) -> (Vec<NativeTreeItem>, Option<String>) {
+        use windows_sys::Win32::UI::Controls::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let next = |relation: u32, item: isize| {
+            // SAFETY: A plain query of the live tree.
+            unsafe { SendMessageW(hwnd, TVM_GETNEXTITEM, relation as usize, item) }
+        };
+        let label = |item: isize| {
+            let mut buffer = [0u16; 128];
+            let mut native = TVITEMW {
+                mask: TVIF_TEXT | TVIF_STATE,
+                hItem: item,
+                stateMask: TVIS_EXPANDED,
+                pszText: buffer.as_mut_ptr(),
+                cchTextMax: buffer.len() as i32,
+                ..TVITEMW::default()
+            };
+            // SAFETY: The tree writes within the buffer the item describes.
+            unsafe { SendMessageW(hwnd, TVM_GETITEMW, 0, &mut native as *mut _ as isize) };
+            let length = buffer.iter().position(|&unit| unit == 0).unwrap();
+            (
+                String::from_utf16_lossy(&buffer[..length]),
+                native.state & TVIS_EXPANDED != 0,
+            )
+        };
+        let mut items = Vec::new();
+        let mut pending = vec![(0, next(TVGN_ROOT, 0))];
+        while let Some((depth, item)) = pending.pop() {
+            if item == 0 {
+                continue;
+            }
+            let (text, expanded) = label(item);
+            let child = next(TVGN_CHILD, item);
+            items.push((depth, text, (child != 0).then_some(expanded)));
+            pending.push((depth, next(TVGN_NEXT, item)));
+            pending.push((depth + 1, child));
+        }
+        let caret = next(TVGN_CARET, 0);
+        (items, (caret != 0).then(|| label(caret).0))
+    }
+
+    // data-8: the tree now restores only branches whose expansion could
+    // differ. After random trees, expansions and selections, the native
+    // tree's structure, labels, branch expansion and caret equal a fresh
+    // mount of the same tree.
+    #[test]
+    fn random_tree_changes_match_a_fresh_mount() {
+        let mut random = Random(0x94D0_49BB_1331_11EB);
+        let mut owner = 0;
+        let mut ids = Ids::default();
+        let mut host = mount(|c, more| {
+            owner = tree(c, more, 0).0;
+            ids = Ids(more.0 + 100_000);
+        });
+        let hwnd = host.handle(owner);
+        let mut mounted: Vec<u32> = Vec::new();
+        let mut expanded = [false; 10];
+        for step in 0..200 {
+            // Keep most of the shape between steps so handles are retained.
+            let count = 1 + random.below(10);
+            let nodes: Vec<(usize, Option<usize>)> = (0..count)
+                .map(|node| {
+                    (
+                        node,
+                        (node > 0 && random.below(3) != 0).then(|| random.below(node)),
+                    )
+                })
+                .collect();
+            for flag in &mut expanded {
+                if random.below(3) == 0 {
+                    *flag = !*flag;
+                }
+            }
+            let selected = (random.below(3) != 0).then(|| format!("n{}", random.below(count)));
+            let build = |c: &mut Commands, ids: &mut Ids, parent: u32| {
+                nodes
+                    .iter()
+                    .map(|&(node, of)| {
+                        let id = ids.next();
+                        c.element(id, parent, 0, "ui-tree-node")
+                            .attr(id, "key", Some(&format!("n{node}")))
+                            .attr(id, "label", Some(&format!("Node {node} {}", step % 3)))
+                            .attr(
+                                id,
+                                "parent",
+                                Some(&of.map_or(String::new(), |of| format!("1n{of}"))),
+                            )
+                            .attr(
+                                id,
+                                "expanded",
+                                Some(if expanded[node] { "true" } else { "false" }),
+                            );
+                        id
+                    })
+                    .collect::<Vec<_>>()
+            };
+            host.apply(|c| {
+                for &node in &mounted {
+                    c.remove(node);
+                }
+                mounted = build(c, &mut ids, owner);
+                c.attr(owner, "selected", selected.as_deref());
+            });
+            let native = native_tree(hwnd);
+            let mut fresh_owner = 0;
+            let fresh = mount(|c, more| {
+                fresh_owner = tree(c, more, 0).0;
+                build(c, more, fresh_owner);
+                c.attr(fresh_owner, "selected", selected.as_deref());
+            });
+            assert_eq!(
+                native,
+                native_tree(fresh.handle(fresh_owner)),
+                "step {step}"
+            );
+            assert_eq!(native.0.len(), count, "step {step}");
         }
     }
 }

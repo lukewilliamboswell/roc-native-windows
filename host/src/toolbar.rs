@@ -1,5 +1,6 @@
 use crate::Result;
 use crate::wire::Key;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Item {
@@ -18,38 +19,66 @@ struct Entry {
 
 #[derive(Default)]
 struct Commands {
+    /// The last id handed out. The next search starts after it, so a
+    /// retired id comes back only after every other free id has been used,
+    /// and a late WM_COMMAND for it cannot reach a new button first.
     last: u16,
     mounted: Vec<Entry>,
+    /// Each mounted command's index in `mounted`, by id.
+    by_id: HashMap<u16, usize>,
+}
+
+/// The next free id after `last`, wrapping and skipping 0.
+fn allocate(last: &mut u16, taken: &mut HashSet<u16>) -> Result<u16> {
+    let mut id = *last;
+    for _ in 0..u16::MAX {
+        id = id.checked_add(1).unwrap_or(1);
+        if taken.insert(id) {
+            *last = id;
+            return Ok(id);
+        }
+    }
+    Err("a toolbar can hold at most 65535 commands".into())
 }
 
 impl Commands {
     fn project(&mut self, items: Vec<Item>) -> Result<Vec<Entry>> {
-        items
-            .into_iter()
-            .map(|item| {
-                let id = if let Some(entry) = self
-                    .mounted
-                    .iter()
-                    .find(|entry| entry.item.node == item.node && entry.item.key == item.key)
-                {
-                    entry.id
-                } else {
-                    self.last = self
-                        .last
-                        .checked_add(1)
-                        .ok_or("toolbar command IDs exhausted")?;
-                    self.last
-                };
-                Ok(Entry { id, item })
-            })
-            .collect()
+        let current: HashMap<_, _> = self
+            .mounted
+            .iter()
+            .map(|entry| ((entry.item.node, entry.item.key.as_deref()), entry.id))
+            .collect();
+        // Ids of buttons still on the native toolbar stay taken until it
+        // has deleted them.
+        let mut taken: HashSet<u16> = self.by_id.keys().copied().collect();
+        let mut entries = Vec::with_capacity(items.len());
+        for item in items {
+            let id = match current.get(&(item.node, item.key.as_deref())) {
+                Some(&id) => id,
+                None => allocate(&mut self.last, &mut taken)?,
+            };
+            entries.push(Entry { id, item });
+        }
+        Ok(entries)
+    }
+
+    fn mount(&mut self, entries: Vec<Entry>) {
+        self.by_id = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.id, index))
+            .collect();
+        self.mounted = entries;
+    }
+
+    fn entry(&self, id: u16) -> Option<&Entry> {
+        self.mounted.get(*self.by_id.get(&id)?)
     }
 
     fn dispatch(&self, id: u16) -> Option<Key> {
-        self.mounted.iter().find_map(|entry| {
-            (entry.id == id && entry.item.enabled && entry.item.key.is_some())
-                .then_some(entry.item.node)
-        })
+        self.entry(id)
+            .filter(|entry| entry.item.enabled && entry.item.key.is_some())
+            .map(|entry| entry.item.node)
     }
 }
 
@@ -60,7 +89,7 @@ mod native {
     use crate::view::{scale, wide};
     use crate::window::enabled_flag;
     use crate::wire::{Kind, Tree};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::path::Path;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
@@ -154,8 +183,9 @@ mod native {
                 .map(|entry| entry.id);
             let images_changed = self.icons.sync(hwnd, &desired, assets, dpi);
             let mut changed = images_changed;
+            let kept: HashSet<u16> = desired.iter().map(|entry| entry.id).collect();
             for index in (0..live.len()).rev() {
-                if !desired.iter().any(|entry| entry.id == live[index]) {
+                if !kept.contains(&live[index]) {
                     checked(
                         send(hwnd, TB_DELETEBUTTON, index, 0),
                         "delete a toolbar item",
@@ -175,12 +205,7 @@ mod native {
                         live.insert(index, entry.id);
                         changed = true;
                     }
-                    let old = self
-                        .commands
-                        .mounted
-                        .iter()
-                        .find(|old| old.id == entry.id)
-                        .unwrap();
+                    let old = self.commands.entry(entry.id).unwrap();
                     if old.item.title != entry.item.title {
                         title(hwnd, entry.id, &entry.item.title)?;
                         changed = true;
@@ -220,7 +245,7 @@ mod native {
                     send(hwnd, TB_SETHOTITEM, index, 0);
                 }
             }
-            self.commands.mounted = desired;
+            self.commands.mount(desired);
             Ok(())
         }
 
@@ -401,19 +426,67 @@ mod tests {
     #[test]
     fn only_current_enabled_toolbar_ids_dispatch() {
         let mut state = Commands::default();
-        state.mounted = state.project(vec![command(1, "Mark read", true)]).unwrap();
+        let entries = state.project(vec![command(1, "Mark read", true)]).unwrap();
+        state.mount(entries);
         let first = state.mounted[0].id;
         assert_eq!(state.dispatch(first), Some(1));
 
-        state.mounted = state
+        let entries = state
             .project(vec![command(1, "Mark unread", false)])
             .unwrap();
+        state.mount(entries);
         assert_eq!(state.mounted[0].id, first);
         assert_eq!(state.dispatch(first), None);
 
-        state.mounted = state.project(vec![command(2, "Mark read", true)]).unwrap();
+        let entries = state.project(vec![command(2, "Mark read", true)]).unwrap();
+        state.mount(entries);
         assert_ne!(state.mounted[0].id, first);
         assert_eq!(state.dispatch(first), None);
         assert_eq!(state.dispatch(state.mounted[0].id), Some(2));
+    }
+
+    // data-9: every remount took a new id and none came back, so the
+    // 65,536th remount failed with "toolbar command IDs exhausted".
+    // Budget: 100,000 remounts beside four fixed buttons never fail, live
+    // ids stay unique and nonzero, and a retired id is not handed out again
+    // for at least 60,000 remounts.
+    #[test]
+    fn remounting_buttons_reuses_ids_without_exhausting_them() {
+        let mut state = Commands::default();
+        let fixed: Vec<_> = (0..4)
+            .map(|node| Item {
+                key: Some(format!("fixed {node}")),
+                ..command(node, "Fixed", true)
+            })
+            .collect();
+        let mut retired: HashMap<u16, usize> = HashMap::new();
+        let mut previous = None;
+        for generation in 0..100_000 {
+            let mut items = fixed.clone();
+            items.insert(2, command(10 + generation, "Remounted", true));
+            let entries = state.project(items).unwrap();
+            let ids: HashSet<u16> = entries.iter().map(|entry| entry.id).collect();
+            assert_eq!(ids.len(), entries.len());
+            assert!(!ids.contains(&0));
+            let fresh = entries[2].id;
+            if let Some(retired_at) = retired.get(&fresh) {
+                assert!(
+                    generation - retired_at >= 60_000,
+                    "id {fresh} came back after {} remounts",
+                    generation - retired_at
+                );
+            }
+            if let Some(old) = previous.replace(fresh) {
+                retired.insert(old, generation);
+            }
+            state.mount(entries);
+            assert_eq!(state.dispatch(fresh), Some(10 + generation));
+        }
+        // A toolbar fails only when it really holds 65,535 commands.
+        let mut full = Commands::default();
+        let many = |n: usize| (0..n).map(|node| command(node, "Many", true)).collect();
+        let entries = full.project(many(65_535)).unwrap();
+        full.mount(entries);
+        assert!(full.project(many(65_536)).is_err());
     }
 }

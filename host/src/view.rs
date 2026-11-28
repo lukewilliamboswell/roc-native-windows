@@ -7,7 +7,7 @@ use crate::civil_edit::{CivilEdit, Commit as CivilCommit};
 use crate::command_icon::ButtonIcon;
 use crate::display_preferences::DisplayPreferences;
 use crate::grid::{self, MountedGrid};
-use crate::list_view::{ListView, Report};
+use crate::list_view::ListView;
 use crate::native;
 use crate::picture::{Picture, Resize};
 use crate::progress::{Progress, native::ProgressBar};
@@ -1987,13 +1987,7 @@ impl Surface {
                     );
                 }
                 if let Some(report) = &mut view.list_view {
-                    return report.sync(
-                        view.handle,
-                        self.font,
-                        self.dpi,
-                        Report::read(tree, key)?,
-                        node.attr("selected"),
-                    );
+                    return report.sync_tree(view.handle, self.font, self.dpi, tree, key);
                 }
             }
             for &child in &node.children {

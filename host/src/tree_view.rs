@@ -4,10 +4,10 @@ use crate::Result;
 use crate::tree_model::{MAX_NODES, TreeItem, TreeModel};
 use crate::view::wide;
 use crate::wire::{Key, Kind, Tree};
-use std::collections::{BTreeMap, VecDeque};
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use crate::work::Op;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 
 pub(crate) enum TreeIntent {
     Select(String),
@@ -31,10 +31,17 @@ pub(crate) struct TreeProjection {
     selected: String,
     collapsing: bool,
     pending: VecDeque<TreeIntent>,
+    /// The subtree stamp `model` and `selected` were read from.
+    stamp: Option<u64>,
 }
 
 impl TreeProjection {
     pub(crate) fn sync(&mut self, hwnd: HWND, tree: &Tree, owner: Key) -> Result<()> {
+        let stamp = crate::list_view::stamp(tree, owner, &[], None);
+        if self.stamp == Some(stamp) {
+            return Ok(());
+        }
+        self.stamp = None;
         let model = TreeModel::read(metadata(tree, owner)?)?;
         let retained = model.retained_from(&self.model);
         let structure_changed =
@@ -48,9 +55,8 @@ impl TreeProjection {
             if !retained.contains(key.as_str())
                 && parent.is_none_or(|parent| retained.contains(parent))
             {
-                let item = self.handles[key];
-                // SAFETY: The item is a live subtree root in the owning native control.
-                if unsafe { SendMessageW(hwnd, TVM_DELETEITEM, 0, item) } == 0 {
+                // The item is a live subtree root in the owning native control.
+                if send(hwnd, TVM_DELETEITEM, 0, self.handles[key]) == 0 {
                     return Err("could not remove a native tree item".into());
                 }
             }
@@ -65,11 +71,8 @@ impl TreeProjection {
                 if self.model.nodes[key].item.label != node.label {
                     let mut title = wide(&node.label);
                     let mut native = text_item(item, &mut title);
-                    // SAFETY: The tree copies this temporary UTF-16 string synchronously.
-                    if unsafe {
-                        SendMessageW(hwnd, TVM_SETITEMW, 0, &mut native as *mut _ as LPARAM)
-                    } == 0
-                    {
+                    // The tree copies this temporary UTF-16 string synchronously.
+                    if send(hwnd, TVM_SETITEMW, 0, &mut native as *mut _ as LPARAM) == 0 {
                         return Err("could not rename a native tree item".into());
                     }
                 }
@@ -90,9 +93,8 @@ impl TreeProjection {
                     item: text_item(0, &mut title),
                 },
             };
-            // SAFETY: The parent and predecessor are live, and text is copied synchronously.
-            let item =
-                unsafe { SendMessageW(hwnd, TVM_INSERTITEMW, 0, &mut native as *mut _ as LPARAM) };
+            // The parent and predecessor are live, and text is copied synchronously.
+            let item = send(hwnd, TVM_INSERTITEMW, 0, &mut native as *mut _ as LPARAM);
             if item == 0 {
                 return Err("could not insert a native tree item".into());
             }
@@ -100,26 +102,47 @@ impl TreeProjection {
             self.keys.insert(item, key.clone());
         }
 
+        // Only branches that are new, newly branches, or whose expansion
+        // changed can differ from the native tree. A rejected native
+        // expansion is restored by `restore`, after its event.
+        let changed: BTreeSet<String> = model
+            .order
+            .iter()
+            .filter(|key| {
+                model.is_branch(key)
+                    && (!retained.contains(key.as_str())
+                        || !self.model.is_branch(key)
+                        || self.model.nodes[*key].item.expanded != model.nodes[*key].item.expanded)
+            })
+            .cloned()
+            .collect();
         self.model = model;
         self.selected = tree.node(owner).attr("selected").unwrap_or("").into();
-        self.restore(hwnd)?;
+        self.restore_where(hwnd, |key| changed.contains(key))?;
         if let Some(key) = first.filter(|key| self.visible(key)) {
-            // SAFETY: This key names a live visible item in this tree.
-            unsafe {
-                SendMessageW(
-                    hwnd,
-                    TVM_SELECTITEM,
-                    TVGN_FIRSTVISIBLE as usize,
-                    self.handles[&key],
-                )
-            };
+            // This key names a live visible item in this tree.
+            send(
+                hwnd,
+                TVM_SELECTITEM,
+                TVGN_FIRSTVISIBLE as usize,
+                self.handles[&key],
+            );
         }
+        self.stamp = Some(stamp);
         Ok(())
     }
 
+    /// Make every branch's native expansion and the caret match the model.
     pub(crate) fn restore(&self, hwnd: HWND) -> Result<()> {
-        for key in &self.model.order {
-            if self.model.is_branch(key) && self.model.nodes[key].item.expanded {
+        self.restore_where(hwnd, |_| true)
+    }
+
+    /// Make the native expansion of the branches `check` names, and the
+    /// caret, match the model.
+    fn restore_where(&self, hwnd: HWND, check: impl Fn(&str) -> bool) -> Result<()> {
+        let branches = |key: &&String| self.model.is_branch(key) && check(key);
+        for key in self.model.order.iter().filter(branches) {
+            if self.model.nodes[key].item.expanded {
                 let item = self.handles[key];
                 if !is_expanded(hwnd, item) {
                     expand(hwnd, item, true, key)?;
@@ -134,11 +157,11 @@ impl TreeProjection {
             .visible_ancestor(&self.selected)
             .map_or(0, |key| self.handles[key]);
         if get_item(hwnd, TVGN_CARET) != caret {
-            // SAFETY: Zero clears selection, otherwise caret is a visible live item.
-            unsafe { SendMessageW(hwnd, TVM_SELECTITEM, TVGN_CARET as usize, caret) };
+            // Zero clears selection, otherwise caret is a visible live item.
+            send(hwnd, TVM_SELECTITEM, TVGN_CARET as usize, caret);
         }
-        for key in self.model.order.iter().rev() {
-            if self.model.is_branch(key) && !self.model.nodes[key].item.expanded {
+        for key in self.model.order.iter().rev().filter(branches) {
+            if !self.model.nodes[key].item.expanded {
                 let item = self.handles[key];
                 if is_expanded(hwnd, item) {
                     expand(hwnd, item, false, key)?;
@@ -209,8 +232,8 @@ impl TreeProjection {
         if get_item(hwnd, TVGN_CARET) == item {
             return Ok(None);
         }
-        // SAFETY: This is a live visible item, or zero to clear selection.
-        unsafe { SendMessageW(hwnd, TVM_SELECTITEM, TVGN_CARET as usize, item) };
+        // This is a live visible item, or zero to clear selection.
+        send(hwnd, TVM_SELECTITEM, TVGN_CARET as usize, item);
         Ok(Some(TreeIntent::Select(key.into())))
     }
 
@@ -258,6 +281,7 @@ fn metadata(tree: &Tree, owner: Key) -> Result<Vec<TreeItem>> {
         let node = tree.node(key);
         match &node.kind {
             Kind::Element(tag) if tag == "ui-tree-node" => {
+                crate::work::count(Op::TreeRead);
                 if items.len() == MAX_NODES {
                     return Err(format!("a tree can have at most {MAX_NODES} nodes"));
                 }
@@ -286,6 +310,17 @@ fn metadata(tree: &Tree, owner: Key) -> Result<Vec<TreeItem>> {
     Ok(items)
 }
 
+/// Send a tree message, counting queries apart from edits. Callers pass
+/// live items of the tree on its own thread, and any payload outlives the
+/// synchronous call.
+fn send(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let op = match message {
+        TVM_GETITEMSTATE | TVM_GETNEXTITEM | TVM_GETITEMW | TVM_GETCOUNT => Op::TreeQuery,
+        _ => Op::TreeEdit,
+    };
+    crate::native::send(op, hwnd, message, wparam, lparam)
+}
+
 fn text_item(handle: HTREEITEM, utf16: &mut [u16]) -> TVITEMW {
     TVITEMW {
         mask: TVIF_TEXT,
@@ -296,27 +331,24 @@ fn text_item(handle: HTREEITEM, utf16: &mut [u16]) -> TVITEMW {
 }
 
 fn get_item(hwnd: HWND, relation: u32) -> HTREEITEM {
-    // SAFETY: The tree HWND and relationship belong to this UI thread.
-    unsafe { SendMessageW(hwnd, TVM_GETNEXTITEM, relation as usize, 0) }
+    send(hwnd, TVM_GETNEXTITEM, relation as usize, 0)
 }
 
 fn is_expanded(hwnd: HWND, item: HTREEITEM) -> bool {
-    // SAFETY: The item belongs to the live system tree control.
-    let state = unsafe {
-        SendMessageW(
-            hwnd,
-            TVM_GETITEMSTATE,
-            item as usize,
-            TVIS_EXPANDED as LPARAM,
-        )
-    };
+    // The item belongs to the live system tree control.
+    let state = send(
+        hwnd,
+        TVM_GETITEMSTATE,
+        item as usize,
+        TVIS_EXPANDED as LPARAM,
+    );
     state as u32 & TVIS_EXPANDED != 0
 }
 
 fn expand(hwnd: HWND, item: HTREEITEM, expanded: bool, key: &str) -> Result<()> {
     let action = if expanded { TVE_EXPAND } else { TVE_COLLAPSE };
-    // SAFETY: The item belongs to the live system tree control.
-    let result = unsafe { SendMessageW(hwnd, TVM_EXPAND, action as usize, item) };
+    // The item belongs to the live system tree control.
+    let result = send(hwnd, TVM_EXPAND, action as usize, item);
     if is_expanded(hwnd, item) != expanded {
         return Err(format!(
             "native tree item {key:?} did not reach expanded={expanded} (TVM_EXPAND returned {result})"

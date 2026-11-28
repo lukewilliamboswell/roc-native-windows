@@ -3,18 +3,19 @@
 use crate::Result;
 use crate::view::{Control, wide};
 use crate::wire::{Key, Kind, Tree};
-use std::collections::BTreeSet;
+use crate::work::Op;
+use std::collections::{BTreeSet, HashMap};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL,
-    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+    BST_CHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_DELETEITEM,
+    TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Choice {
     key: String,
     label: String,
@@ -26,11 +27,14 @@ pub(crate) struct Choices {
     radios: Vec<HWND>,
     selected: Option<usize>,
     dropdown_open: bool,
+    /// The subtree stamp `items` and `selected` were read from.
+    stamp: Option<u64>,
 }
 
 struct Messages {
     insert: u32,
     delete: u32,
+    clear: u32,
     get_selected: u32,
     set_selected: u32,
     get_top: u32,
@@ -43,6 +47,7 @@ impl Messages {
             Control::ComboBox => Self {
                 insert: CB_INSERTSTRING,
                 delete: CB_DELETESTRING,
+                clear: CB_RESETCONTENT,
                 get_selected: CB_GETCURSEL,
                 set_selected: CB_SETCURSEL,
                 get_top: CB_GETTOPINDEX,
@@ -51,6 +56,7 @@ impl Messages {
             Control::ListBox => Self {
                 insert: LB_INSERTSTRING,
                 delete: LB_DELETESTRING,
+                clear: LB_RESETCONTENT,
                 get_selected: LB_GETCURSEL,
                 set_selected: LB_SETCURSEL,
                 get_top: LB_GETTOPINDEX,
@@ -70,6 +76,13 @@ impl Choices {
         tree: &Tree,
         owner: Key,
     ) -> Result<()> {
+        // A tab strip's page content is synced as its own subtree.
+        let skip = (kind == Control::Tabs).then_some("ui-tab-panel");
+        let stamp = crate::list_view::stamp(tree, owner, &[], skip);
+        if self.stamp == Some(stamp) {
+            return Ok(());
+        }
+        self.stamp = None;
         let items = options(tree, owner, kind)?;
         let requested = tree.node(owner).attr("selected").unwrap_or("");
         let selected = items.iter().position(|item| item.key == requested);
@@ -85,7 +98,7 @@ impl Choices {
             Control::Tabs => {
                 required_tab_selection(&items, selected)?;
                 if self.items != items {
-                    Self::sync_tabs(hwnd, &items)?;
+                    self.sync_tabs(hwnd, &items)?;
                 }
             }
             _ if self.items != items => top = self.sync_options(hwnd, kind, &items)?,
@@ -97,9 +110,9 @@ impl Choices {
             self.restore(hwnd, kind);
         }
         if let Some(top) = top {
-            // SAFETY: hwnd is the option list and top is a mounted index.
-            unsafe { SendMessageW(hwnd, Messages::of(kind).set_top, top, 0) };
+            send(hwnd, Messages::of(kind).set_top, top, 0);
         }
+        self.stamp = Some(stamp);
         Ok(())
     }
 
@@ -110,70 +123,72 @@ impl Choices {
         items: &[Choice],
     ) -> Result<Option<usize>> {
         let messages = Messages::of(kind);
-        // SAFETY: hwnd is the option list owned by this view on the UI thread.
-        let top = unsafe { SendMessageW(hwnd, messages.get_top, 0, 0) };
-        let old_top = usize::try_from(top).ok();
+        let old_top = usize::try_from(send(hwnd, messages.get_top, 0, 0)).ok();
+        let positions: HashMap<_, _> = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.key.as_str(), index))
+            .collect();
         let anchor = old_top.and_then(|top| {
             self.items
                 .get(top..)?
                 .iter()
-                .find_map(|old| items.iter().position(|new| new.key == old.key))
+                .find_map(|old| positions.get(old.key.as_str()).copied())
         });
-
-        // Delete removed options before inserting so native indexes remain valid.
-        let retained: BTreeSet<_> = items.iter().map(|item| item.key.as_str()).collect();
-        for index in (0..self.items.len()).rev() {
-            if !retained.contains(self.items[index].key.as_str()) {
-                // SAFETY: This index exists in the current native list.
-                if unsafe { SendMessageW(hwnd, messages.delete, index, 0) } < 0 {
-                    return Err("could not remove a native choice".into());
+        // Option lists cannot relabel an item in place.
+        for edit in edits(&self.items, items, false) {
+            match edit {
+                Edit::Delete(index) => {
+                    if send(hwnd, messages.delete, index, 0) < 0 {
+                        return Err("could not remove a native choice".into());
+                    }
                 }
-                self.items.remove(index);
+                Edit::Insert(index) => {
+                    let label = wide(&items[index].label);
+                    // The option list copies this UTF-16 string synchronously.
+                    if send(hwnd, messages.insert, index, label.as_ptr() as isize) < 0 {
+                        return Err("could not add a native choice".into());
+                    }
+                }
+                Edit::Clear => {
+                    send(hwnd, messages.clear, 0, 0);
+                }
+                Edit::Relabel(_) => unreachable!("option lists replace relabelled items"),
             }
         }
-        for (index, item) in items.iter().enumerate() {
-            if self.items.get(index) == Some(item) {
-                continue;
-            }
-            if let Some(relative) = self.items[index..]
-                .iter()
-                .position(|old| old.key == item.key)
-            {
-                let old = index + relative;
-                // SAFETY: This index exists in the current native list.
-                if unsafe { SendMessageW(hwnd, messages.delete, old, 0) } < 0 {
-                    return Err("could not move or rename a native choice".into());
-                }
-                self.items.remove(old);
-            }
-            let label = wide(&item.label);
-            // SAFETY: The option list copies this UTF-16 string synchronously.
-            if unsafe { SendMessageW(hwnd, messages.insert, index, label.as_ptr() as isize) } < 0 {
-                return Err("could not add a native choice".into());
-            }
-            self.items.insert(index, item.clone());
-        }
-
         Ok(anchor)
     }
 
-    fn sync_tabs(hwnd: HWND, items: &[Choice]) -> Result<()> {
-        // SAFETY: The HWND is the live tab strip on this thread. Insertions
-        // copy the item text synchronously.
-        unsafe {
-            if SendMessageW(hwnd, TCM_DELETEALLITEMS, 0, 0) == 0 {
-                return Err("could not clear the native tabs".into());
-            }
-            for (index, item) in items.iter().enumerate() {
-                let mut title = wide(&item.label);
-                let native = TCITEMW {
-                    mask: TCIF_TEXT,
-                    pszText: title.as_mut_ptr(),
-                    ..TCITEMW::default()
-                };
-                if SendMessageW(hwnd, TCM_INSERTITEMW, index, &native as *const _ as LPARAM) < 0 {
-                    return Err("could not insert a native tab".into());
+    fn sync_tabs(&self, hwnd: HWND, items: &[Choice]) -> Result<()> {
+        for edit in edits(&self.items, items, true) {
+            let (message, index) = match edit {
+                Edit::Clear => {
+                    if send(hwnd, TCM_DELETEALLITEMS, 0, 0) == 0 {
+                        return Err("could not clear the native tabs".into());
+                    }
+                    continue;
                 }
+                Edit::Delete(index) => {
+                    if send(hwnd, TCM_DELETEITEM, index, 0) == 0 {
+                        return Err("could not remove a native tab".into());
+                    }
+                    continue;
+                }
+                Edit::Insert(index) => (TCM_INSERTITEMW, index),
+                Edit::Relabel(index) => (TCM_SETITEMW, index),
+            };
+            let mut title = wide(&items[index].label);
+            let native = TCITEMW {
+                mask: TCIF_TEXT,
+                pszText: title.as_mut_ptr(),
+                ..TCITEMW::default()
+            };
+            // The tab strip copies the item text synchronously.
+            let result = send(hwnd, message, index, &native as *const _ as LPARAM);
+            if (message == TCM_INSERTITEMW && result < 0)
+                || (message == TCM_SETITEMW && result == 0)
+            {
+                return Err("could not update a native tab".into());
             }
         }
         Ok(())
@@ -256,11 +271,8 @@ impl Choices {
         } else {
             let (get_selected, set_selected) = selection_messages(kind);
             let selected = self.selected.unwrap_or(usize::MAX);
-            // SAFETY: The HWND and current index belong to this control.
-            unsafe {
-                if SendMessageW(hwnd, get_selected, 0, 0) as usize != selected {
-                    SendMessageW(hwnd, set_selected, selected, 0);
-                }
+            if send(hwnd, get_selected, 0, 0) as usize != selected {
+                send(hwnd, set_selected, selected, 0);
             }
         }
     }
@@ -314,8 +326,7 @@ impl Choices {
                 unsafe { SendMessageW(radio, BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
             });
         }
-        // SAFETY: hwnd is the option list owned by the view.
-        let index = unsafe { SendMessageW(hwnd, selection_messages(kind).0, 0, 0) };
+        let index = send(hwnd, selection_messages(kind).0, 0, 0);
         usize::try_from(index)
             .ok()
             .filter(|&index| index < self.items.len())
@@ -335,15 +346,13 @@ impl Choices {
         if kind == Control::RadioGroup {
             return Ok((self.radios[selected.unwrap()], BN_CLICKED));
         }
-        // SAFETY: The HWND belongs to the selected list; -1 removes its selection.
-        unsafe {
-            SendMessageW(
-                hwnd,
-                selection_messages(kind).1,
-                selected.unwrap_or(usize::MAX),
-                0,
-            )
-        };
+        // -1 removes the list's selection.
+        send(
+            hwnd,
+            selection_messages(kind).1,
+            selected.unwrap_or(usize::MAX),
+            0,
+        );
         let code = match kind {
             Control::ComboBox => CBN_SELCHANGE,
             Control::ListBox => LBN_SELCHANGE,
@@ -352,6 +361,19 @@ impl Choices {
         };
         Ok((hwnd, code))
     }
+}
+
+/// Send a message to an option list or tab strip, counting item edits
+/// apart from queries.
+fn send(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let op = match message {
+        CB_INSERTSTRING | LB_INSERTSTRING | TCM_INSERTITEMW => Op::ChoiceInsert,
+        CB_DELETESTRING | LB_DELETESTRING | CB_RESETCONTENT | LB_RESETCONTENT | TCM_DELETEITEM
+        | TCM_DELETEALLITEMS => Op::ChoiceDelete,
+        TCM_SETITEMW => Op::ChoiceSet,
+        _ => Op::ChoiceMessage,
+    };
+    crate::native::send(op, hwnd, message, wparam, lparam)
 }
 
 fn selection_messages(kind: Control) -> (u32, u32) {
@@ -372,6 +394,61 @@ fn required_tab_selection(items: &[Choice], selected: Option<usize>) -> Result<(
     Ok(())
 }
 
+/// One native change to an option list or tab strip, at the live index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    /// Remove every item.
+    Clear,
+    Delete(usize),
+    /// Insert the new item at this index.
+    Insert(usize),
+    /// Give the item at this index the new item's label (tabs only).
+    Relabel(usize),
+}
+
+/// The fewest native edits, one message each, that turn `old` into `new`.
+/// Items that kept their key (and, unless `relabel`, their label) and
+/// their relative order stay; everything else is deleted from the end and
+/// inserted in order. Clearing and inserting everything wins when fewer.
+fn edits(old: &[Choice], new: &[Choice], relabel: bool) -> Vec<Edit> {
+    let positions: HashMap<_, _> = new
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.key.as_str(), index))
+        .collect();
+    let kept = crate::list_view::increasing(old.iter().enumerate().filter_map(|(index, item)| {
+        let &at = positions.get(item.key.as_str())?;
+        (relabel || new[at].label == item.label).then_some((index, at))
+    }));
+    let mut source = vec![None; new.len()];
+    let mut stays = vec![false; old.len()];
+    for &(before, after) in &kept {
+        source[after] = Some(before);
+        stays[before] = true;
+    }
+    let mut edits: Vec<_> = (0..old.len())
+        .rev()
+        .filter(|&index| !stays[index])
+        .map(Edit::Delete)
+        .collect();
+    for (index, item) in new.iter().enumerate() {
+        match source[index] {
+            Some(before) if old[before].label != item.label => edits.push(Edit::Relabel(index)),
+            Some(_) => {}
+            None => edits.push(Edit::Insert(index)),
+        }
+    }
+    let rebuild = usize::from(!old.is_empty()) + new.len();
+    if edits.len() > rebuild {
+        let clear = (!old.is_empty()).then_some(Edit::Clear);
+        return clear
+            .into_iter()
+            .chain((0..new.len()).map(Edit::Insert))
+            .collect();
+    }
+    edits
+}
+
 fn options(tree: &Tree, owner: Key, kind: Control) -> Result<Vec<Choice>> {
     let mut items = Vec::new();
     let mut keys = BTreeSet::new();
@@ -380,6 +457,7 @@ fn options(tree: &Tree, owner: Key, kind: Control) -> Result<Vec<Choice>> {
         let node = tree.node(child);
         match &node.kind {
             Kind::Element(tag) if tag == "ui-choice" => {
+                crate::work::count(Op::ChoiceRead);
                 let key = node
                     .attr("key")
                     .filter(|key| !key.is_empty())
@@ -430,8 +508,11 @@ unsafe extern "system" fn forward_radio_command(
 
 #[cfg(test)]
 mod tests {
-    use super::{Choice, Choices, Control, TCN_SELCHANGE, options, required_tab_selection};
+    use super::{
+        Choice, Choices, Control, Edit, TCN_SELCHANGE, edits, options, required_tab_selection,
+    };
     use crate::wire::{ROOT, Reader, Tree, put_str};
+    use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::ptr::{dangling_mut, null_mut};
 
@@ -492,5 +573,162 @@ mod tests {
         bytes.push(0);
         put_str(bytes, "");
         put_str(bytes, name);
+    }
+
+    fn choice(key: usize, label: &str) -> Choice {
+        Choice {
+            key: key.to_string(),
+            label: label.into(),
+        }
+    }
+
+    /// Apply edits to a model of the native list, checking each index.
+    fn apply(old: &[Choice], new: &[Choice], edits: &[Edit]) -> Vec<Choice> {
+        let mut native = old.to_vec();
+        for &edit in edits {
+            match edit {
+                Edit::Clear => native.clear(),
+                Edit::Delete(index) => {
+                    assert!(index < native.len());
+                    native.remove(index);
+                }
+                Edit::Insert(index) => {
+                    assert!(index <= native.len());
+                    native.insert(index, new[index].clone());
+                }
+                Edit::Relabel(index) => {
+                    assert_eq!(native[index].key, new[index].key);
+                    native[index].label = new[index].label.clone();
+                }
+            }
+        }
+        native
+    }
+
+    /// The messages the option list sync sent before data-7.
+    fn previous_messages(old: &[Choice], new: &[Choice]) -> usize {
+        let mut items = old.to_vec();
+        let mut messages = 0;
+        let retained: BTreeSet<_> = new.iter().map(|item| item.key.as_str()).collect();
+        for index in (0..items.len()).rev() {
+            if !retained.contains(items[index].key.as_str()) {
+                items.remove(index);
+                messages += 1;
+            }
+        }
+        for (index, item) in new.iter().enumerate() {
+            if items.get(index) == Some(item) {
+                continue;
+            }
+            if let Some(relative) = items[index..].iter().position(|old| old.key == item.key) {
+                items.remove(index + relative);
+                messages += 1;
+            }
+            items.insert(index, item.clone());
+            messages += 1;
+        }
+        messages
+    }
+
+    #[test]
+    fn moves_and_renames_edit_only_what_changed() {
+        let old: Vec<_> = (0..100)
+            .map(|key| choice(key, &format!("Option {key}")))
+            .collect();
+        let mut rotated = old.clone();
+        rotated.rotate_left(1);
+        assert_eq!(
+            edits(&old, &rotated, false),
+            [Edit::Delete(0), Edit::Insert(99)]
+        );
+        assert_eq!(previous_messages(&old, &rotated), 198);
+        let mut renamed = old.clone();
+        renamed[40].label = "Renamed".into();
+        assert_eq!(
+            edits(&old, &renamed, false),
+            [Edit::Delete(40), Edit::Insert(40)]
+        );
+        assert_eq!(edits(&old, &renamed, true), [Edit::Relabel(40)]);
+        let replaced: Vec<_> = (100..200).map(|key| choice(key, "New")).collect();
+        assert_eq!(edits(&old, &replaced, false)[0], Edit::Clear);
+        assert!(edits(&old, &old, true).is_empty());
+    }
+
+    /// xorshift64*, enough to vary the model test cases reproducibly.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const LABELS: [&str; 4] = ["Alpha", "Beta", "", "Été"];
+
+    /// Distinct keys from a small pool in a random order. Keys found in
+    /// `keep` mostly keep their label.
+    fn options_from(random: &mut Random, keep: &[Choice]) -> Vec<Choice> {
+        let pool = 1 + random.below(20);
+        let mut keys: Vec<usize> = (0..pool).filter(|_| random.below(4) != 0).collect();
+        match random.below(4) {
+            0 => {
+                for index in (1..keys.len()).rev() {
+                    keys.swap(index, random.below(index + 1));
+                }
+            }
+            1 => keys.reverse(),
+            2 if !keys.is_empty() => {
+                let key = keys.remove(random.below(keys.len()));
+                keys.insert(random.below(keys.len() + 1), key);
+            }
+            _ => {}
+        }
+        keys.into_iter()
+            .map(|key| {
+                let old = keep.iter().find(|item| item.key == key.to_string());
+                match old {
+                    Some(old) if random.below(4) != 0 => old.clone(),
+                    _ => choice(key, LABELS[random.below(LABELS.len())]),
+                }
+            })
+            .collect()
+    }
+
+    // The model test for data-7: any old -> new option list reaches the
+    // same native items as a rebuild (clear, then insert every option),
+    // never with more messages than that rebuild or the sync it replaced.
+    #[test]
+    fn random_option_changes_match_a_rebuild_with_fewer_messages() {
+        let mut random = Random(0xD1B5_4A32_D192_ED03);
+        let (mut cleared, mut relabelled, mut cheaper) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let old = options_from(&mut random, &[]);
+            let new = options_from(&mut random, &old);
+            for relabel in [false, true] {
+                let plan = edits(&old, &new, relabel);
+                assert_eq!(apply(&old, &new, &plan), new, "{plan:?}");
+                let rebuild = usize::from(!old.is_empty()) + new.len();
+                assert!(plan.len() <= rebuild, "{plan:?}");
+                // The old option list sync, and the old tab strip rebuild.
+                let before = if relabel {
+                    if old == new { 0 } else { rebuild }
+                } else {
+                    previous_messages(&old, &new)
+                };
+                assert!(plan.len() <= before, "{plan:?}");
+                cheaper += usize::from(plan.len() < before);
+                cleared += usize::from(plan.first() == Some(&Edit::Clear));
+                relabelled += usize::from(plan.iter().any(|edit| matches!(edit, Edit::Relabel(_))));
+            }
+        }
+        eprintln!("{cleared} cleared, {relabelled} relabelled tabs, {cheaper} cheaper than before");
+        assert!(cleared > 1000 && relabelled > 1000 && cheaper > 5000);
     }
 }

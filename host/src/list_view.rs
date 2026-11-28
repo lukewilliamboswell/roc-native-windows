@@ -2,7 +2,7 @@
 
 use crate::Result;
 use crate::wire::{Key, Kind, Node, Tree};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Column {
@@ -150,6 +150,8 @@ fn item_key(node: &Node) -> Result<&str> {
 }
 
 fn caption(tree: &Tree, key: Key) -> Result<String> {
+    #[cfg(windows)]
+    crate::work::count(crate::work::Op::ListRead);
     if elements(tree, key).next().is_some() {
         return Err("report headings and cells hold text only".into());
     }
@@ -160,79 +162,241 @@ fn caption(tree: &Tree, key: Key) -> Result<String> {
     Ok(text)
 }
 
+/// A hash of everything a collection projects from its subtree: node
+/// identity, tags, text, attributes and the listeners named in `events`.
+/// Elements tagged `skip` count, but not their descendants. An unchanged
+/// stamp means the projection would read the same data.
+///
+/// This visits the whole subtree. Once the wire records which nodes a
+/// batch changed (audit finding wire-2), a subtree generation replaces it.
+pub(crate) fn stamp(tree: &Tree, root: Key, events: &[&str], skip: Option<&str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut pending = vec![root];
+    while let Some(key) = pending.pop() {
+        #[cfg(windows)]
+        crate::work::count(crate::work::Op::CollectionScan);
+        let node = tree.node(key);
+        key.hash(&mut hasher);
+        match &node.kind {
+            Kind::Element(tag) => {
+                0u8.hash(&mut hasher);
+                tag.hash(&mut hasher);
+            }
+            Kind::Text => 1u8.hash(&mut hasher),
+            Kind::Comment => 2u8.hash(&mut hasher),
+        }
+        node.text.hash(&mut hasher);
+        node.attrs.hash(&mut hasher);
+        for event in events {
+            if let Some((route, listener)) = tree.mounted_event(key, event) {
+                (route, listener.handler, listener.kind, listener.policies).hash(&mut hasher);
+            } else {
+                u32::MAX.hash(&mut hasher);
+            }
+        }
+        let skipped = matches!((&node.kind, skip), (Kind::Element(tag), Some(skip)) if tag == skip);
+        if skipped {
+            usize::MAX.hash(&mut hasher);
+        } else {
+            node.children.len().hash(&mut hasher);
+            pending.extend(node.children.iter().rev());
+        }
+    }
+    hasher.finish()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Change {
+    /// Remove every row.
+    Clear,
     Delete(usize),
     Insert(usize),
-    Cell { row: usize, column: usize },
+    Cell {
+        row: usize,
+        column: usize,
+    },
+}
+
+/// Native messages to insert a row: the item, then each nonempty subitem.
+fn insert_cost(row: &Row) -> usize {
+    1 + row
+        .cells
+        .iter()
+        .skip(1)
+        .filter(|cell| !cell.is_empty())
+        .count()
+}
+
+/// Native messages to turn `old` into `new` in place.
+fn edit_cost(old: &Row, new: &Row) -> usize {
+    old.cells
+        .iter()
+        .zip(&new.cells)
+        .filter(|(before, after)| before != after)
+        .count()
+}
+
+/// Pair an old row with a new one only when rewriting its cells costs less
+/// than deleting it and inserting the new row.
+fn worth_pairing(old: &Row, new: &Row) -> bool {
+    edit_cost(old, new) < 1 + insert_cost(new)
 }
 
 /// The indices in the plan address the live list at the time of each change.
+///
+/// Native rows hold only text, and sync restores selection, focus and the
+/// top row by key, so a row's native identity does not matter. The plan
+/// pairs old rows with new rows in order on both sides and rewrites the
+/// changed cells of each pair in place. It tries two pairings and keeps the
+/// one that sends fewer native messages:
+///
+/// - by key: a longest run of rows that kept their order, with the rows
+///   between two kept rows paired by position, so a delete next to an
+///   insert becomes a rewrite;
+/// - by position: row i with row i, so any permutation costs at most one
+///   text per cell and no insert or delete.
+///
+/// When neither beats clearing the list and inserting every row, it does
+/// that.
 fn changes(old: &[Row], new: &[Row]) -> Vec<Change> {
     if old == new {
         return Vec::new();
     }
-    let retained = retained_rows(old, new);
-    let mut plan = Vec::new();
-    for (index, row) in old.iter().enumerate().rev() {
-        if !retained.contains_key(row.key.as_str()) {
-            plan.push(Change::Delete(index));
-        }
+    let keyed = keyed_pairs(old, new);
+    let positional: Vec<_> = (0..old.len().min(new.len()))
+        .filter(|&index| worth_pairing(&old[index], &new[index]))
+        .map(|index| (index, index))
+        .collect();
+    let (keyed_cost, positional_cost) = (cost(old, new, &keyed), cost(old, new, &positional));
+    let rebuild = usize::from(!old.is_empty()) + new.iter().map(insert_cost).sum::<usize>();
+    if rebuild < keyed_cost.min(positional_cost) {
+        let clear = (!old.is_empty()).then_some(Change::Clear);
+        return clear
+            .into_iter()
+            .chain((0..new.len()).map(Change::Insert))
+            .collect();
     }
+    let pairs = if positional_cost < keyed_cost {
+        positional
+    } else {
+        keyed
+    };
+    plan(old, new, &pairs)
+}
+
+/// Native messages for the plan that `pairs` describes.
+fn cost(old: &[Row], new: &[Row], pairs: &[(usize, usize)]) -> usize {
+    let mut paired = vec![false; new.len()];
+    let mut total = old.len() - pairs.len();
+    for &(before, after) in pairs {
+        paired[after] = true;
+        total += edit_cost(&old[before], &new[after]);
+    }
+    total
+        + new
+            .iter()
+            .zip(paired)
+            .filter(|(_, paired)| !paired)
+            .map(|(row, _)| insert_cost(row))
+            .sum::<usize>()
+}
+
+/// Delete unpaired old rows from the end, then walk the new rows in order.
+/// A paired row is already at its index, so rewrite its changed cells; an
+/// unpaired row is inserted there.
+fn plan(old: &[Row], new: &[Row], pairs: &[(usize, usize)]) -> Vec<Change> {
+    let mut source = vec![None; new.len()];
+    let mut kept = vec![false; old.len()];
+    for &(before, after) in pairs {
+        source[after] = Some(before);
+        kept[before] = true;
+    }
+    let mut plan: Vec<_> = (0..old.len())
+        .rev()
+        .filter(|&index| !kept[index])
+        .map(Change::Delete)
+        .collect();
     for (index, row) in new.iter().enumerate() {
-        if let Some(old) = retained.get(row.key.as_str()) {
-            for (column, (before, after)) in old.cells.iter().zip(&row.cells).enumerate() {
-                if before != after {
-                    plan.push(Change::Cell { row: index, column });
-                }
-            }
-        } else {
+        let Some(before) = source[index] else {
             plan.push(Change::Insert(index));
+            continue;
+        };
+        for (column, (before, after)) in old[before].cells.iter().zip(&row.cells).enumerate() {
+            if before != after {
+                plan.push(Change::Cell { row: index, column });
+            }
         }
     }
     plan
 }
 
-/// Rows whose old order already matches the new order can stay mounted.
-/// Keep a longest increasing subsequence of the surviving new indices.
-fn retained_rows<'a>(old: &'a [Row], new: &[Row]) -> BTreeMap<&'a str, &'a Row> {
-    let positions: BTreeMap<_, _> = new
+/// Rows that kept their relative order stay paired by key, and the rows
+/// between two kept rows are paired by position where that is cheaper.
+fn keyed_pairs(old: &[Row], new: &[Row]) -> Vec<(usize, usize)> {
+    let positions: HashMap<_, _> = new
         .iter()
         .enumerate()
         .map(|(index, row)| (row.key.as_str(), index))
         .collect();
-    let mut tails: Vec<(usize, usize)> = Vec::new();
-    let mut predecessors = vec![None; old.len()];
-    for (old_index, row) in old.iter().enumerate() {
-        let Some(&new_index) = positions.get(row.key.as_str()) else {
-            continue;
-        };
-        let length = tails.partition_point(|&(_, tail)| tail < new_index);
-        predecessors[old_index] = length.checked_sub(1).map(|prior| tails[prior].0);
+    let kept = increasing(
+        old.iter()
+            .enumerate()
+            .filter_map(|(index, row)| Some((index, *positions.get(row.key.as_str())?))),
+    );
+    let mut pairs = Vec::with_capacity(new.len().min(old.len()));
+    let (mut old_start, mut new_start) = (0, 0);
+    for &(old_end, new_end) in kept.iter().chain([&(old.len(), new.len())]) {
+        pairs.extend(
+            (old_start..old_end)
+                .zip(new_start..new_end)
+                .filter(|&(before, after)| worth_pairing(&old[before], &new[after])),
+        );
+        if old_end < old.len() && worth_pairing(&old[old_end], &new[new_end]) {
+            pairs.push((old_end, new_end));
+        }
+        (old_start, new_start) = (old_end + 1, new_end + 1);
+    }
+    pairs
+}
+
+/// A longest subsequence of `(old, new)` index pairs, given in increasing
+/// old order, whose new indices also increase: the items that can stay put
+/// while everything else moves around them.
+pub(crate) fn increasing(pairs: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+    let pairs: Vec<_> = pairs.collect();
+    let mut tails: Vec<usize> = Vec::new();
+    let mut predecessors = vec![None; pairs.len()];
+    for (at, &(_, new)) in pairs.iter().enumerate() {
+        let length = tails.partition_point(|&tail| pairs[tail].1 < new);
+        predecessors[at] = length.checked_sub(1).map(|prior| tails[prior]);
         if let Some(tail) = tails.get_mut(length) {
-            *tail = (old_index, new_index);
+            *tail = at;
         } else {
-            tails.push((old_index, new_index));
+            tails.push(at);
         }
     }
-    let mut retained = BTreeMap::new();
-    let mut current = tails.last().map(|&(old_index, _)| old_index);
-    while let Some(index) = current {
-        let row = &old[index];
-        retained.insert(row.key.as_str(), row);
-        current = predecessors[index];
+    let mut kept = Vec::with_capacity(tails.len());
+    let mut current = tails.last().copied();
+    while let Some(at) = current {
+        kept.push(pairs[at]);
+        current = predecessors[at];
     }
-    retained
+    kept.reverse();
+    kept
 }
 
 #[cfg(windows)]
 mod native {
-    use super::{Change, Report, Result, Row, changes};
+    use super::{Change, Column, Key, Report, Result, Row, Tree, changes, stamp};
     use crate::view::{scale, text_width, wide};
+    use crate::work::Op;
+    use std::collections::BTreeMap;
+    use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{GetDC, HFONT, ReleaseDC, SelectObject};
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SelectObject};
     use windows_sys::Win32::UI::Controls::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SendMessageW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
     pub(crate) const ROW_DIP: i32 = 24;
     pub(crate) const HEADER_DIP: i32 = 26;
@@ -244,6 +408,108 @@ mod native {
         items: Report,
         controlled: Option<String>,
         widths: Vec<i32>,
+        measured: Measured,
+        /// The subtree stamp `items` was read from.
+        stamp: Option<u64>,
+    }
+
+    /// Text widths kept in step with the mounted rows, so a change measures
+    /// only the cells it writes.
+    #[derive(Default)]
+    struct Measured {
+        /// The font and DPI the widths were measured with.
+        font: Option<(usize, u32)>,
+        /// Each auto column's heading width; 0 for fixed columns.
+        headings: Vec<i32>,
+        /// Each row's auto column cell widths, in native order; 0 for fixed
+        /// columns.
+        rows: Vec<Vec<i32>>,
+        /// For each column, how many cells have each width.
+        columns: Vec<BTreeMap<i32, usize>>,
+    }
+
+    impl Measured {
+        fn count(&mut self, widths: &[i32]) {
+            for (column, &width) in widths.iter().enumerate() {
+                *self.columns[column].entry(width).or_default() += 1;
+            }
+        }
+
+        fn forget(&mut self, column: usize, width: i32) {
+            let counts = &mut self.columns[column];
+            if let Some(count) = counts.get_mut(&width) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&width);
+                }
+            }
+        }
+
+        fn widest(&self, column: usize) -> i32 {
+            let cells = self.columns[column]
+                .last_key_value()
+                .map_or(0, |(&width, _)| width);
+            self.headings[column].max(cells)
+        }
+    }
+
+    /// The list's DC with its font selected, acquired on the first
+    /// measurement and released on drop.
+    struct Measure {
+        hwnd: HWND,
+        font: HFONT,
+        dc: HDC,
+        original: HGDIOBJ,
+    }
+
+    impl Measure {
+        fn new(hwnd: HWND, font: HFONT) -> Self {
+            Self {
+                hwnd,
+                font,
+                dc: null_mut(),
+                original: null_mut(),
+            }
+        }
+
+        fn width(&mut self, text: &str) -> Result<i32> {
+            if self.dc.is_null() {
+                // SAFETY: This window lives on the calling thread. The font
+                // outlives the measurement and drop restores the original.
+                unsafe {
+                    self.dc = GetDC(self.hwnd);
+                    if self.dc.is_null() {
+                        return Err("could not measure report column text".into());
+                    }
+                    self.original = SelectObject(self.dc, self.font);
+                }
+            }
+            Ok(text_width(self.dc, text))
+        }
+
+        /// Each auto column's cell width in `row`, and 0 for fixed columns.
+        fn row(&mut self, columns: &[Column], row: &Row) -> Result<Vec<i32>> {
+            columns
+                .iter()
+                .zip(&row.cells)
+                .map(|(column, text)| match column.fixed_width {
+                    Some(_) => Ok(0),
+                    None => self.width(text),
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Measure {
+        fn drop(&mut self) {
+            if !self.dc.is_null() {
+                // SAFETY: The DC was acquired from this window on this thread.
+                unsafe {
+                    SelectObject(self.dc, self.original);
+                    ReleaseDC(self.hwnd, self.dc);
+                }
+            }
+        }
     }
 
     impl ListView {
@@ -257,6 +523,27 @@ mod native {
             );
         }
 
+        /// Read and project the report under `key`, unless nothing it
+        /// projects has changed since the last sync.
+        pub(crate) fn sync_tree(
+            &mut self,
+            hwnd: HWND,
+            font: HFONT,
+            dpi: u32,
+            tree: &Tree,
+            key: Key,
+        ) -> Result<()> {
+            let stamp = stamp(tree, key, &[], None);
+            if self.stamp == Some(stamp) {
+                return Ok(());
+            }
+            self.stamp = None;
+            let desired = Report::read(tree, key)?;
+            self.sync(hwnd, font, dpi, desired, tree.node(key).attr("selected"))?;
+            self.stamp = Some(stamp);
+            Ok(())
+        }
+
         pub(crate) fn sync(
             &mut self,
             hwnd: HWND,
@@ -266,13 +553,11 @@ mod native {
             selection: Option<&str>,
         ) -> Result<()> {
             let replaced_columns = self.items.columns != desired.columns;
-            let top = self
-                .row_at(send(hwnd, LVM_GETTOPINDEX, 0, 0) as i32)
-                .map(str::to_owned);
+            let top_index = send(hwnd, LVM_GETTOPINDEX, 0, 0) as i32;
+            let top = self.row_at(top_index).map(str::to_owned);
             let focused = self.row_at(next(hwnd, LVNI_FOCUSED)).map(str::to_owned);
             let selected = selection.filter(|key| desired.rows.iter().any(|r| r.key == *key));
             let scroll_to_selection = selected.is_some() && self.controlled.as_deref() != selected;
-            let resize_columns = self.items != desired;
 
             if replaced_columns {
                 send(hwnd, LVM_DELETEALLITEMS, 0, 0);
@@ -295,20 +580,55 @@ mod native {
                 }
                 self.items.rows.clear();
                 self.widths.clear();
+                self.measured = Measured::default();
             }
 
+            // Keep the measured widths in step with each native change, so
+            // only written cells are measured again.
+            let incremental = self.measured.font == Some((font as usize, dpi));
+            let mut measure = Measure::new(hwnd, font);
             let plan = changes(&self.items.rows, &desired.rows);
             for change in &plan {
                 match *change {
+                    Change::Clear => {
+                        native_ok(send(hwnd, LVM_DELETEALLITEMS, 0, 0), "clear the report")?;
+                        self.measured.rows.clear();
+                        for counts in &mut self.measured.columns {
+                            counts.clear();
+                        }
+                    }
                     Change::Delete(index) => {
                         native_ok(send(hwnd, LVM_DELETEITEM, index, 0), "delete a report row")?;
+                        if incremental {
+                            let widths = self.measured.rows.remove(index);
+                            for (column, width) in widths.into_iter().enumerate() {
+                                self.measured.forget(column, width);
+                            }
+                        }
                     }
-                    Change::Insert(index) => insert(hwnd, index, &desired.rows[index])?,
+                    Change::Insert(index) => {
+                        let row = &desired.rows[index];
+                        insert(hwnd, index, row)?;
+                        if incremental {
+                            let widths = measure.row(&desired.columns, row)?;
+                            self.measured.count(&widths);
+                            self.measured.rows.insert(index, widths);
+                        }
+                    }
                     Change::Cell { row, column } => {
-                        set_cell(hwnd, row, column, &desired.rows[row].cells[column])?;
+                        let text = &desired.rows[row].cells[column];
+                        set_cell(hwnd, row, column, text)?;
+                        if incremental && desired.columns[column].fixed_width.is_none() {
+                            let width = measure.width(text)?;
+                            let old =
+                                std::mem::replace(&mut self.measured.rows[row][column], width);
+                            self.measured.forget(column, old);
+                            *self.measured.columns[column].entry(width).or_default() += 1;
+                        }
                     }
                 }
             }
+            drop(measure);
 
             let anchor = top
                 .as_deref()
@@ -325,52 +645,69 @@ mod native {
             {
                 state(hwnd, index, LVIS_FOCUSED, LVIS_FOCUSED)?;
             }
-            if resize_columns {
-                self.measure(hwnd, font, dpi)?;
+            if replaced_columns || !plan.is_empty() {
+                if incremental {
+                    self.apply_widths(hwnd, dpi)?;
+                } else {
+                    self.measure(hwnd, font, dpi)?;
+                }
             }
             if scroll_to_selection {
                 if let Some(index) = self.controlled.as_deref().and_then(|key| self.index(key)) {
                     send(hwnd, LVM_ENSUREVISIBLE, index, 0);
                 }
             } else if let Some(anchor) = anchor
-                && (replaced_columns || plan.iter().any(|op| !matches!(op, Change::Cell { .. })))
+                && (replaced_columns
+                    || anchor as i32 != top_index
+                    || plan.iter().any(|op| !matches!(op, Change::Cell { .. })))
             {
                 scroll_to(hwnd, anchor, dpi);
             }
             Ok(())
         }
 
+        /// Measure every heading and cell again, as after a font change.
         pub(crate) fn measure(&mut self, hwnd: HWND, font: HFONT, dpi: u32) -> Result<()> {
-            // SAFETY: This window lives on the calling thread. The font outlives
-            // the synchronous measurement and the original font is restored.
-            let widths = unsafe {
-                let dc = GetDC(hwnd);
-                if dc.is_null() {
-                    return Err("could not measure report column text".into());
-                }
-                let original = SelectObject(dc, font);
-                let widths = self
-                    .items
-                    .columns
+            let columns = &self.items.columns;
+            let mut measure = Measure::new(hwnd, font);
+            let mut measured = Measured {
+                font: Some((font as usize, dpi)),
+                headings: columns
                     .iter()
-                    .enumerate()
-                    .map(|(index, column)| {
-                        if let Some(dip) = column.fixed_width {
-                            return scale(dpi, dip.min(32767) as i32);
-                        }
-                        self.items
-                            .rows
-                            .iter()
-                            .map(|row| text_width(dc, &row.cells[index]))
-                            .fold(text_width(dc, &column.heading), i32::max)
-                            .saturating_add(scale(dpi, 24))
-                            .clamp(scale(dpi, MIN_COLUMN_DIP), scale(dpi, AUTO_CAP_DIP))
+                    .map(|column| match column.fixed_width {
+                        Some(_) => Ok(0),
+                        None => measure.width(&column.heading),
                     })
-                    .collect::<Vec<_>>();
-                SelectObject(dc, original);
-                ReleaseDC(hwnd, dc);
-                widths
+                    .collect::<Result<_>>()?,
+                rows: Vec::with_capacity(self.items.rows.len()),
+                columns: vec![BTreeMap::new(); columns.len()],
             };
+            for row in &self.items.rows {
+                let widths = measure.row(columns, row)?;
+                measured.count(&widths);
+                measured.rows.push(widths);
+            }
+            drop(measure);
+            self.measured = measured;
+            self.apply_widths(hwnd, dpi)
+        }
+
+        fn apply_widths(&mut self, hwnd: HWND, dpi: u32) -> Result<()> {
+            let widths = self
+                .items
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    if let Some(dip) = column.fixed_width {
+                        return scale(dpi, dip.min(32767) as i32);
+                    }
+                    self.measured
+                        .widest(index)
+                        .saturating_add(scale(dpi, 24))
+                        .clamp(scale(dpi, MIN_COLUMN_DIP), scale(dpi, AUTO_CAP_DIP))
+                })
+                .collect::<Vec<_>>();
             for (index, &width) in widths.iter().enumerate() {
                 if self.widths.get(index) != Some(&width) {
                     native_ok(
@@ -491,8 +828,11 @@ mod native {
         if send(hwnd, LVM_INSERTITEMW, 0, addr_of(&mut item)) != index as isize {
             return Err("could not insert a report row at the requested index".into());
         }
+        // A new item's subitems start empty.
         for (column, text) in row.cells.iter().enumerate().skip(1) {
-            set_cell(hwnd, index, column, text)?;
+            if !text.is_empty() {
+                set_cell(hwnd, index, column, text)?;
+            }
         }
         Ok(())
     }
@@ -550,9 +890,15 @@ mod native {
     }
 
     fn send(hwnd: HWND, message: u32, w_param: usize, l_param: isize) -> isize {
-        // SAFETY: Callers use the window on its owning thread. Any pointed-to
+        let op = match message {
+            LVM_INSERTITEMW => Op::ListInsert,
+            LVM_DELETEITEM | LVM_DELETEALLITEMS => Op::ListDelete,
+            LVM_SETITEMTEXTW => Op::ListSetText,
+            _ => Op::ListMessage,
+        };
+        // Callers use the window on its owning thread. Any pointed-to
         // message data remains live until the synchronous message returns.
-        unsafe { SendMessageW(hwnd, message, w_param, l_param) }
+        crate::native::send(op, hwnd, message, w_param, l_param)
     }
 
     fn native_ok(value: isize, operation: &str) -> Result<()> {
@@ -580,6 +926,62 @@ mod tests {
         }
     }
 
+    /// Apply a plan to a model of the native list, checking each index is
+    /// live, and return the native messages it sends.
+    fn apply(old: &[Row], new: &[Row], plan: &[Change]) -> (Vec<Vec<String>>, usize) {
+        let mut native: Vec<_> = old.iter().map(|row| row.cells.clone()).collect();
+        let mut messages = 0;
+        for change in plan {
+            match *change {
+                Change::Clear => {
+                    native.clear();
+                    messages += 1;
+                }
+                Change::Delete(index) => {
+                    assert!(index < native.len(), "delete {index} of {}", native.len());
+                    native.remove(index);
+                    messages += 1;
+                }
+                Change::Insert(index) => {
+                    assert!(index <= native.len(), "insert {index} of {}", native.len());
+                    native.insert(index, new[index].cells.clone());
+                    messages += insert_cost(&new[index]);
+                }
+                Change::Cell { row, column } => {
+                    assert!(row < native.len(), "cell row {row} of {}", native.len());
+                    native[row][column] = new[row].cells[column].clone();
+                    messages += 1;
+                }
+            }
+        }
+        (native, messages)
+    }
+
+    /// Rebuilding from scratch: clear the list, insert every new row.
+    fn rebuild(old: &[Row], new: &[Row]) -> usize {
+        usize::from(!old.is_empty()) + new.iter().map(insert_cost).sum::<usize>()
+    }
+
+    /// The plan before data-6: keep a longest ordered run by key, delete
+    /// and insert everything else.
+    fn by_key_only(old: &[Row], new: &[Row]) -> usize {
+        let positions: HashMap<_, _> = new
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.key.as_str(), index))
+            .collect();
+        let kept = increasing(
+            old.iter()
+                .enumerate()
+                .filter_map(|(index, row)| Some((index, *positions.get(row.key.as_str())?))),
+        );
+        cost(old, new, &kept)
+    }
+
+    fn cells(rows: &[Row]) -> Vec<Vec<String>> {
+        rows.iter().map(|row| row.cells.clone()).collect()
+    }
+
     #[test]
     fn report_changes_preserve_unrelated_cells_and_use_live_indices() {
         let old = [
@@ -594,15 +996,10 @@ mod tests {
             row("c", &["C", "3"]),
             row("new", &["N", "4"]),
         ];
-        assert_eq!(
-            changes(&old, &new),
-            [
-                Change::Delete(1),
-                Change::Delete(0),
-                Change::Insert(1),
-                Change::Insert(3),
-            ]
-        );
+        let plan = changes(&old, &new);
+        let (native, messages) = apply(&old, &new, &plan);
+        assert_eq!(native, cells(&new));
+        assert!(messages <= by_key_only(&old, &new), "{plan:?}");
         assert!(changes(&new, &new).is_empty());
         let updated = [
             row("a", &["A", "9"]),
@@ -618,5 +1015,149 @@ mod tests {
                 Change::Insert(3),
             ]
         );
+    }
+
+    #[test]
+    fn permutations_rewrite_cells_without_inserting_or_deleting() {
+        let old: Vec<_> = (0..50)
+            .map(|index| row(&index.to_string(), &[&format!("name {index}"), "x"]))
+            .collect();
+        let mut new = old.clone();
+        new.reverse();
+        let plan = changes(&old, &new);
+        assert!(
+            plan.iter()
+                .all(|change| matches!(change, Change::Cell { .. }))
+        );
+        assert_eq!(apply(&old, &new, &plan).0, cells(&new));
+        // A remount with the same keys and text changes nothing.
+        let remounted: Vec<_> = old
+            .iter()
+            .map(|row| Row {
+                mount: 9,
+                ..row.clone()
+            })
+            .collect();
+        assert!(changes(&old, &remounted).is_empty());
+    }
+
+    /// xorshift64*, enough to vary the model test cases reproducibly.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn shuffle<T>(&mut self, items: &mut [T]) {
+            for index in (1..items.len()).rev() {
+                items.swap(index, self.below(index + 1));
+            }
+        }
+    }
+
+    const TEXTS: [&str; 5] = ["", "a", "b", "longer text", "Été 東京"];
+
+    /// A random list of distinct keys from a small pool, so old and new
+    /// share many rows; `keep` reuses an old row's cells for most of them.
+    fn rows(random: &mut Random, columns: usize, keep: &[Row]) -> Vec<Row> {
+        let pool = 1 + random.below(24);
+        let mut keys: Vec<usize> = (0..pool).filter(|_| random.below(4) != 0).collect();
+        match random.below(4) {
+            0 => random.shuffle(&mut keys),
+            1 => keys.reverse(),
+            2 if keys.len() > 1 => {
+                let at = random.below(keys.len());
+                let key = keys.remove(at);
+                keys.insert(random.below(keys.len() + 1), key);
+            }
+            _ => {}
+        }
+        keys.into_iter()
+            .map(|key| {
+                let key = key.to_string();
+                if let Some(old) = keep.iter().find(|row| row.key == key)
+                    && random.below(3) != 0
+                {
+                    let mut row = old.clone();
+                    if random.below(3) == 0 {
+                        row.cells[random.below(columns)] = TEXTS[random.below(TEXTS.len())].into();
+                    }
+                    return row;
+                }
+                Row {
+                    key,
+                    mount: 0,
+                    cells: (0..columns)
+                        .map(|_| TEXTS[random.below(TEXTS.len())].into())
+                        .collect(),
+                    mounted: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    // The model test for data-6: any old -> new report reaches the same
+    // native rows as a rebuild, with live indices, and never sends more
+    // messages than a rebuild or than the keyed plan it replaced. A third
+    // of the cases permute the old rows (sorting), and those must not
+    // insert or delete at all.
+    #[test]
+    fn random_report_changes_match_a_rebuild_with_fewer_messages() {
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let (mut permutations, mut structural, mut cheaper, mut saved) = (0, 0, 0, 0);
+        for _ in 0..20_000 {
+            let columns = 1 + random.below(4);
+            let old = rows(&mut random, columns, &[]);
+            let permuted = random.below(3) == 0;
+            let new = if permuted {
+                let mut new = old.clone();
+                random.shuffle(&mut new);
+                if let Some(row) = new.first_mut()
+                    && random.below(2) == 0
+                {
+                    row.cells[random.below(columns)] = "edited".into();
+                }
+                new
+            } else {
+                rows(&mut random, columns, &old)
+            };
+            let plan = changes(&old, &new);
+            let (native, messages) = apply(&old, &new, &plan);
+            assert_eq!(native, cells(&new), "{old:?} -> {new:?}: {plan:?}");
+            let before = by_key_only(&old, &new);
+            assert!(
+                messages <= rebuild(&old, &new),
+                "{old:?} -> {new:?}: {plan:?}"
+            );
+            assert!(messages <= before, "{old:?} -> {new:?}: {plan:?}");
+            if permuted {
+                permutations += 1;
+                assert!(
+                    plan.iter()
+                        .all(|change| matches!(change, Change::Cell { .. }))
+                        || messages <= old.len() * columns,
+                    "{old:?} -> {new:?}: {plan:?}"
+                );
+            } else {
+                structural += 1;
+            }
+            if messages < before {
+                cheaper += 1;
+                saved += before - messages;
+            }
+        }
+        eprintln!(
+            "{permutations} permutations, {structural} structural changes; \
+             {cheaper} plans cheaper than the keyed plan, saving {saved} messages"
+        );
+        assert!(permutations > 5000 && structural > 10_000 && cheaper > 2000);
     }
 }
