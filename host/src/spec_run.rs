@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 use windows_sys::Win32::UI::Controls::{TCN_SELCHANGE, WM_MOUSEHOVER, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const SAMPLE_RATE: u32 = 10;
@@ -59,6 +59,7 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         .filter(|file| !file.is_empty())
         .unwrap_or_else(|| plan.name.to_owned());
     capture.ledger.test = plan.name.to_owned();
+    hide_initial_scrollbar(window.0);
     size_window(window.0, size)?;
     mount(window, Some(options))?;
     let visible = plan.mode == Mode::Demo
@@ -207,26 +208,46 @@ fn read_setup(
     Ok((options, size))
 }
 
+/// A new WS_VSCROLL window shows its scrollbar until a range is set. Give
+/// the unmounted spec window an empty range, so its first layout sees the
+/// size the spec asked for and shows the scrollbar only if content
+/// overflows.
+fn hide_initial_scrollbar(window: HWND) {
+    let empty = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        ..SCROLLINFO::default()
+    };
+    crate::native::set_scroll_info(window, SB_VERT, &empty, false);
+}
+
 fn size_window(window: HWND, (width, height): (i32, i32)) -> Result<()> {
-    // Measure the real frame, including the standard vertical scrollbar.
-    // SAFETY: The HWND is owned by the UI thread and both rectangles are writable.
+    // Size the frame from the window's style, leaving out the standard
+    // vertical scrollbar. Measuring the live frame would count the
+    // scrollbar whenever it happened to be showing, and the client area
+    // would widen as soon as a later layout hid it.
+    // SAFETY: The HWND is owned by the UI thread and the rectangle is writable.
     unsafe {
         let dpi = GetDpiForWindow(window).max(96);
         let dip = |value: i32| ((i64::from(value) * i64::from(dpi) + 48) / 96) as i32;
-        let mut outer = RECT::default();
-        let mut client = RECT::default();
-        if GetWindowRect(window, &mut outer) == 0 || GetClientRect(window, &mut client) == 0 {
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: dip(width),
+            bottom: dip(height),
+        };
+        let style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
+        let extended = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+        if AdjustWindowRectExForDpi(&mut frame, style & !WS_VSCROLL, 0, extended, dpi) == 0 {
             return Err(last_error("measure the spec window frame"));
         }
-        let frame_width = outer.right - outer.left - client.right;
-        let frame_height = outer.bottom - outer.top - client.bottom;
         if !crate::native::set_window_pos(
             window,
             std::ptr::null_mut(),
             0,
             0,
-            dip(width) + frame_width,
-            dip(height) + frame_height,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         ) {
             return Err(last_error("size the spec window"));
