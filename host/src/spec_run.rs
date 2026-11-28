@@ -54,6 +54,11 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         }
     };
     let mut capture = Capture::new(&recording, &plan.mode, output)?;
+    capture.ledger.spec = std::env::var("ROC_WINDOWS_SPEC_FILE")
+        .ok()
+        .filter(|file| !file.is_empty())
+        .unwrap_or_else(|| plan.name.to_owned());
+    capture.ledger.test = plan.name.to_owned();
     size_window(window.0, size)?;
     mount(window, Some(options))?;
     let visible = plan.mode == Mode::Demo
@@ -85,11 +90,17 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         // step began: its input, sync and the pump that followed.
         if step.command != "expect-work" {
             crate::work::mark();
+            capture.ledger.mark(step);
         }
         let result = perform(&mut windows, step, &mut capture, started)
             .and_then(|()| pump(&mut windows, &mut capture, started))
             .and_then(|()| match verify {
-                true => verify_fresh(&windows),
+                true => {
+                    let spans = crate::work::Spans::now();
+                    let verified = verify_fresh(&windows);
+                    capture.ledger.exclude(spans);
+                    verified
+                }
                 false => Ok(()),
             })
             .and_then(|()| match windows.recording_window() {
@@ -450,9 +461,10 @@ impl Windows {
                 // Spec steps deliver input directly. Keep system and app
                 // messages flowing without applying queued desktop input.
                 if !desktop_input(message.message) {
-                    if message.message == WM_PAINT {
+                    let _paint = (message.message == WM_PAINT).then(|| {
                         crate::work::touch(Op::Paint, message.hwnd as usize);
-                    }
+                        crate::work::span(crate::work::Span::Paint)
+                    });
                     DispatchMessageW(&message);
                 }
             }
@@ -564,11 +576,12 @@ fn perform(
             // goes next to the step's other artifacts.
             if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
                 use std::io::Write;
+                let line = capture.ledger.line(&work);
                 let report = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(capture.output.join("work.txt"))
-                    .and_then(|mut file| writeln!(file, "{work}"));
+                    .and_then(|mut file| writeln!(file, "{line}"));
                 if let Err(error) = report {
                     eprintln!("could not write the work report: {error}");
                 }
@@ -594,6 +607,118 @@ struct Capture {
     output: PathBuf,
     recorder: Option<Recorder>,
     png_sequence: bool,
+    ledger: Ledger,
+}
+
+/// What a `work.txt` line needs beyond the counters: the step being
+/// measured, and the handles and spans as that step began.
+struct Ledger {
+    spec: String,
+    test: String,
+    /// Line, column, command and arguments of the step since the mark.
+    step: Option<(usize, usize, String, Vec<String>)>,
+    handles: (u32, u32),
+    spans: crate::work::Spans,
+    /// Spans the verify mode spent since the mark.
+    excluded: crate::work::Spans,
+}
+
+impl Ledger {
+    fn new() -> Self {
+        Self {
+            spec: String::new(),
+            test: String::new(),
+            step: None,
+            // The mount's report counts from before the app started.
+            handles: crate::native::gui_handles(),
+            spans: crate::work::Spans::default(),
+            excluded: crate::work::Spans::default(),
+        }
+    }
+
+    fn mark(&mut self, step: &Step<'_>) {
+        self.step = Some((
+            step.line,
+            step.column,
+            step.command.to_owned(),
+            step.args.iter().map(|arg| (*arg).to_owned()).collect(),
+        ));
+        self.handles = crate::native::gui_handles();
+        self.spans = crate::work::Spans::now();
+        self.excluded = crate::work::Spans::default();
+    }
+
+    fn exclude(&mut self, start: crate::work::Spans) {
+        self.excluded = self.excluded.plus(&crate::work::Spans::since(start));
+    }
+
+    /// One JSON object for `work.txt`. See docs/spec-runner.adoc#work-report.
+    fn line(&self, work: &crate::work::Work) -> String {
+        use crate::work::{Op, Span};
+        use std::fmt::Write;
+        let spans = crate::work::Spans::since(self.spans).minus(&self.excluded);
+        let (gdi, user) = crate::native::gui_handles();
+        let mut line = String::from("{\"v\": 1, \"work\": {");
+        for (index, &op) in Op::ALL.iter().enumerate() {
+            let comma = if index == 0 { "" } else { ", " };
+            let _ = write!(line, "{comma}\"{}\": {}", op.name(), work.get(op));
+        }
+        line.push_str("}, \"spans_us\": {");
+        for (index, &span) in Span::ALL.iter().enumerate() {
+            let comma = if index == 0 { "" } else { ", " };
+            let _ = write!(line, "{comma}\"{}\": {}", span.name(), spans.micros(span));
+        }
+        line.push_str("}, \"span_calls\": {");
+        for (index, &span) in Span::ALL.iter().enumerate() {
+            let comma = if index == 0 { "" } else { ", " };
+            let _ = write!(line, "{comma}\"{}\": {}", span.name(), spans.calls(span));
+        }
+        let _ = write!(
+            line,
+            "}}, \"gdi_before\": {}, \"gdi_after\": {gdi}, \"user_before\": {}, \"user_after\": {user}, \"peak_working_set\": {}, \"roc_turns\": {}, \"command_bytes\": {}, \"raster_queued\": {}, \"raster_dropped\": {}",
+            self.handles.0,
+            self.handles.1,
+            crate::native::peak_working_set(),
+            work.get(Op::RocTurn),
+            work.get(Op::CommandBytes),
+            work.get(Op::RasterQueued),
+            work.get(Op::RasterDropped),
+        );
+        let (at, column, name, args) = match &self.step {
+            Some((at, column, name, args)) => (*at, *column, name.as_str(), args.as_slice()),
+            None => (0, 0, "mount", &[][..]),
+        };
+        let _ = write!(
+            line,
+            ", \"line\": {at}, \"column\": {column}, \"spec\": {}, \"test\": {}, \"step\": {}, \"args\": [{}]}}",
+            json_str(&self.spec),
+            json_str(&self.test),
+            json_str(name),
+            args.iter()
+                .map(|arg| json_str(arg))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        line
+    }
+}
+
+fn json_str(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 impl Capture {
@@ -611,6 +736,7 @@ impl Capture {
             output,
             recorder,
             png_sequence,
+            ledger: Ledger::new(),
         })
     }
 
@@ -725,6 +851,20 @@ impl App {
                     self.poll()?;
                 }
                 Ok(())
+            }
+            // Deliver every live interval's tick, then pump once, as
+            // production does when completions queue between ticks.
+            ("tick-interval", [ms, "coalesced"]) => {
+                let effects = self.effects.simulated.timers(number(ms)?, true);
+                if effects.is_empty() {
+                    return Err(format!("no {ms} ms interval is live"));
+                }
+                for number in effects {
+                    if let Some(response) = self.effects.simulated.tick_interval(number) {
+                        self.effects.send_simulated(response);
+                    }
+                }
+                self.poll()
             }
             ("tick-interval", [ms]) => {
                 let effects = self.effects.simulated.timers(number(ms)?, true);

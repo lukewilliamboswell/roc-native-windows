@@ -275,6 +275,9 @@ Some counters measure host work beyond Win32 calls:
 |`icon-decode` |`.ico` asset reads and decodes for buttons and toolbars
 |`class-name` |window class names read by the paint and notify paths
 |`system-query` |reads of high contrast, the DWM colour, the locale layout and dark mode
+|`roc-turn` |Roc turns: the mount and each delivered event
+|`command-bytes` |bytes of view commands the turns returned
+|`raster-queued`, `raster-dropped` |image jobs queued for the image worker, and jobs a newer one superseded (the raster bridge does not count them yet)
 |===
 
 Native tests that need an app use `window::turn_tests`. They build an
@@ -285,10 +288,13 @@ In a spec, `(expect-work ...)` asserts the previous step's work. See
 xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
 that hold now and would fail on the regression they guard. Check that
 by reverting the fix locally. With `ROC_HOST_WORK_REPORT=1`, each
-`expect-work` step also appends its work to `work.txt` in the spec's
+`expect-work` step also appends a JSON line to `work.txt` in the spec's
 artifacts directory, since the CLI keeps a passing spec's output to
-itself. Set `ROC_WINDOWS_FULL_SYNC=1` as well to measure the same steps
-with the full reference walk.
+itself. The line names the step and holds every counter, the span
+times, the GDI and USER handle counts before and after the step and the
+peak working set. See xref:spec-runner.adoc#work-report[Read the work report]
+for the fields. Set `ROC_WINDOWS_FULL_SYNC=1` as well to measure the
+same steps with the full reference walk.
 
 Sync work is bounded by the change, not the window, so a budget can
 name visits. `sync-visit` and `style-visit` count the nodes a sync
@@ -297,6 +303,77 @@ placed. An unchanged batch visits nothing. A one-leaf change visits one
 node, and lays the window out only when the leaf's size can change.
 `one_leaf_change_does_constant_work` checks that with `assert_scales` at
 100, 200 and 400 controls. Only a new palette restyles every control.
+
+[#time-the-host]
+=== Time the host's phases
+
+`work.rs` also times the host's phases with `QueryPerformanceCounter`.
+Hold a guard for the phase, `let _span = work::span(Span::Sync);`, and
+its elapsed ticks and one entry are added to a per-thread total when it
+drops. The spans are:
+
+[cols="1,3"]
+|===
+|Span |Times
+
+|`turn` |the Roc engine's mount and each event, in `App::start` and `App::deliver`
+|`apply` |`App::apply`, which reads the turn's commands and, unless the turn is coalesced, syncs
+|`sync` |`App::flush`, one native sync of one or more turns
+|`layout` |`Layout::place_root` and `measure_root` (not yet guarded, so 0 until `layout.rs` holds the span)
+|`arrange` |`Surface::place`, which lays a window out and moves its controls (not yet guarded, so 0 until `view.rs` holds the span)
+|`paint` |dispatching a `WM_PAINT`, in the message loop and the spec runner
+|`pump` |`App::poll`, one pump tick
+|===
+
+Spans nest and each total is inclusive: `pump` holds the tick's turns,
+applies and syncs, `sync` holds layout and arrange, and `arrange` holds
+its layout. A span that re-enters itself is timed once. Like the
+counters, the totals are thread-local, allocate nothing and stay on in
+release builds. `QueryPerformanceCounter` reads the invariant TSC in user
+mode, so a span is two reads and a few adds: `spans_cost_little`
+measures about 30 ns a span in a release test build, against a step's
+handful of spans and the microseconds each Win32 call costs. Spec runs
+report span times in `work.txt`. They are machine-dependent, so the
+benchmark reports them and never gates on them.
+
+[#budget-sentry]
+=== Watch a running app's budget
+
+The budget sentry watches every native sync of a running app and logs
+any whose work is out of proportion to its change. It is on in dev
+builds (`windows.roc dev`, whose executable carries the development
+marker) and in `windows.roc run`, which sets `ROC_HOST_BUDGET_SENTRY=1`
+for the app. A shipped app never runs it, and spec runs leave it off
+because specs assert their own budgets. Set `ROC_HOST_BUDGET_SENTRY=0`
+to silence it, or `=1` to turn it on for any build. Off, it costs one
+branch per sync. On, it copies the counters before and after each sync.
+
+It uses the sync's change set from `Tree::take_changes`, the nodes
+created or changed and the parents whose children changed, and names a
+sync when one of these holds:
+
+* A counter of native or tree work exceeds 16 per changed node and 256
+  in all (`work::sentry::PER_NODE` and `FLOOR`). Polls, system queries,
+  paints, Roc turns and command bytes are not judged.
+* `RedrawWindow` with `RDW_ALLCHILDREN` (`redraw-all`) ran on a sync that
+  changed no window's `appearance` and opened or closed no window.
+* The sync took longer than a 60 Hz frame, 16 ms.
+
+The mount is never judged. The log goes to standard error, at most one
+line a second. The next line says how many it held back. A line names
+the turns and command bytes since the last sync, the findings, up to six
+changed nodes by tag and child-index path, the time in the sync and in
+its layout, arrange and paint, and the sync's work:
+
+----
+roc-native-windows: budget: a sync after 1 turn (10 command bytes) changed 1 node and took 42.3 ms: set-window-pos=420 (420 per changed node), plan-visit=842 (842 per changed node), sync took 42.3 ms (frame budget 16 ms); changed: ui-vstack [0, 0, 0]; timing: turns 0.0 ms, sync 42.3 ms (layout 0.0 ms, arrange 0.0 ms, paint 0.0 ms); work: set-window-pos=420 sync-visit=1 layout-visit=2 arrange=1 surface-sync=1 plan-visit=842
+----
+
+That line comes from `budget_sentry_names_a_disproportionate_turn_only`
+in `window.rs`, which moves one text to the front of a 420-row column.
+The test also checks that a one-text change logs nothing. A line is a
+lead, not a failure. Reproduce the turn in a spec or a `test_host`
+budget test, and fix the host or record the budget there.
 
 [#property-tests]
 == Check layout against its reference model
@@ -522,7 +599,7 @@ blueprint run bench -- --only list --sizes 1000,2000,4000
 ----
 
 The quick default runs every scenario at three small sizes, three times
-each, and then samples the examples. It takes about a minute. `--large`
+each, and then samples the examples. It takes under two minutes. `--large`
 runs once at sizes up to 100,000 list rows and takes much longer.
 `--repeat N` sets the repeats, `--no-examples` skips the examples and
 `--examples-only` skips the sweep.
@@ -535,15 +612,24 @@ remount, switch the appearance and advance a shader. Each
 ordinary spec. The harness rewrites the spec's `bench-size` setup and
 drops its assertions. It adds an `(expect-work (sync-visit >= 0))` probe
 after every step and runs the plan with `ROC_HOST_WORK_REPORT=1`, so each
-probe appends that step's counters to `work.txt`. A step followed by
-`await-work` shares its probe with the wait. `mount` is the work from
-startup to the first step.
+probe appends a JSON line for that step to `work.txt`
+(xref:spec-runner.adoc#work-report[Read the work report]). Each line
+names the step it measured by line, column and command, so the harness
+matches a line to its step by that identity, not by its position, and a
+missing line cannot shift the rest onto the wrong steps. A step followed
+by `await-work` shares its probe with the wait. `mount` is the work from
+startup to the first step. The harness still reads the counter-only
+lines of an older host by position.
 
 The harness writes three reports to `build/bench/`:
 
-`results.json`:: every counter of every step at every size, the run
-times, the fits and the example samples.
-`summary.md`:: regressions, flagged growth, run times and every fit.
+`results.json`:: every counter of every step at every size, each step's
+span times (`spans_us`), GDI and USER handles before and after (`gdi`,
+`user`) and peak working set, the run times, the fits and the example
+samples.
+`summary.md`:: regressions and handle leaks, flagged growth, run times,
+the time per span and the handle deltas at each scenario's largest size,
+and every fit.
 `examples.md`:: each example spec step ranked by its total work, and the
 three most expensive steps for each counter.
 
@@ -552,7 +638,16 @@ for one scenario, step and counter. A slope near 0 is constant work and
 near 1 is linear work. Above 1.15 is flagged `superlinear`. A step whose
 change has a fixed size, such as `click Change one`, is flagged
 `nonconstant` above 0.15. Pump ticks count timed polls and are never
-flagged or gated. Wall time is advisory.
+flagged or gated. Wall time and span times are advisory: they keep the
+fastest of the repeats and never gate.
+
+Handle leaks gate at every size, quick or large, without a baseline. A
+round trip in `round_trips`, such as `click Toggle` then `click Toggle #2`
+in churn, must end with the GDI and USER handle counts it started with.
+A steady step in `steady_steps`, one that changes only text and values
+such as `click Change one`, must end with the counts it began with. Both
+allow 2 handles plus 1% for a caret or a tooltip. Add a pair to
+`round_trips` when a scenario gains a step that undoes another.
 
 To add a scenario, add a case to `Bench.Scenario` and its view in
 `examples/bench/src/main.roc`, and add `tests/specs/NAME.scm` with
@@ -571,7 +666,22 @@ known-bad growth.
 
 Change the baseline only on purpose, in the commit that changes the work.
 Run `blueprint run bench -- --update-baseline`, which repeats each
-scenario six times, and review the diff. One fit is one line.
+scenario six times, and review the diff. One fit is one line. A counter
+the baseline has never recorded, such as a newly added `Op`, prints
+`NEW COUNTER` and is not gated until an update records it, so a new
+counter needs no baseline change in the commit that adds it. The
+baseline format is unchanged by the JSON report.
+
+CI runs the quick sweep, without the example samples, on every pull
+request in the `Windows x64 benchmark` job of `.github/workflows/ci.yml`.
+It gates on the baseline and on handle leaks, and posts `summary.md` to
+the job summary and `build/bench/` as the `bench-quick` artifact. It
+takes about 12 minutes on `windows-2025`, most of it building the
+platform. `.github/workflows/bench-nightly.yml` runs `--large` with the
+example samples every night and on demand, optionally for one scenario,
+and uploads `build/bench/` as `bench-large` for 30 days. It takes 60 to
+90 minutes, within a 150-minute timeout. Large runs gate only on handle
+leaks.
 
 `test --stage-native` also writes demo plans to `demo-plans/` beside
 `plans/`, so the harness can sample demos. Demos run without their `wait`

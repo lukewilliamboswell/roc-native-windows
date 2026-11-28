@@ -301,3 +301,39 @@ pub(crate) fn text_extent(dc: HDC, text: &[u16]) -> SIZE {
     unsafe { GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size) };
     size
 }
+
+/// The GDI and USER objects this process holds, from `GetGuiResources`.
+/// A Windows process can hold at most 10,000 of each, so the spec
+/// runner's work report records them before and after every step.
+pub(crate) fn gui_handles() -> (u32, u32) {
+    use windows_sys::Win32::System::Threading::{
+        GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+    };
+    // SAFETY: The pseudo-handle names this process and needs no closing.
+    unsafe {
+        let process = GetCurrentProcess();
+        (
+            GetGuiResources(process, GR_GDIOBJECTS),
+            GetGuiResources(process, GR_USEROBJECTS),
+        )
+    }
+}
+
+/// The process's peak working set in bytes, or 0 when Windows will not say.
+pub(crate) fn peak_working_set() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The record is writable and its size is passed with it.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if ok != 0 {
+        counters.PeakWorkingSetSize as u64
+    } else {
+        0
+    }
+}

@@ -56,6 +56,12 @@
   Appearance gallery, a Volume slider tick visits 2 nodes instead of 90
   and lays nothing out, and an accent hue tick lays nothing out.
   `ROC_WINDOWS_FULL_SYNC=1` restores the full sync for comparison.
+* `windows.roc run` and `windows.roc dev` log any sync whose native work
+  is out of proportion to its change, naming the counters, the changed
+  nodes and the time. Set `ROC_HOST_BUDGET_SENTRY=0` to silence it.
+  `(tick-interval MS coalesced)` lets specs budget the one sync that
+  queued completions share, and the spec work report is now JSON lines
+  with span timings and GDI and USER handle counts.
 
 == Fixes
 

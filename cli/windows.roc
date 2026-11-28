@@ -302,9 +302,14 @@ run! = |options| {
 	check_exit(status, "run")
 }
 
+## Run and dev launch the app with the host's budget sentry on, which logs
+## any sync whose native work is out of proportion to its change. Set
+## ROC_HOST_BUDGET_SENTRY=0 to silence it. See docs/contributing.adoc.
 launch! = |{ dir, name, .. }| {
 	program = Path.absolute!(Path.utf8("${dir}/${name}.exe"))?
-	ran = Cmd.new(program.to_os_str()).cwd(Path.utf8(dir)).inherit_stdio().run!()?
+	chosen = env!("ROC_HOST_BUDGET_SENTRY")
+	sentry = if (chosen.is_empty()) "1" else chosen
+	ran = Cmd.new(program.to_os_str()).cwd(Path.utf8(dir)).env("ROC_HOST_BUDGET_SENTRY", OsStr.from_str(sentry)).inherit_stdio().run!()?
 	Ok(ran.status)
 }
 
@@ -499,6 +504,7 @@ run_scenario! = |program, scenario, record_format, failure_screenshot| {
 	result = Cmd.new(program.to_os_str())
 		.env("ROC_WINDOWS_SPEC", plan.to_os_str())
 		.env("ROC_WINDOWS_SPEC_OUT", absolute.to_os_str())
+		.env("ROC_WINDOWS_SPEC_FILE", OsStr.from_str(scenario.path))
 		.env("ROC_WINDOWS_SPEC_RECORD", OsStr.from_str(record_format))
 		.env("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT", OsStr.from_str(if (failure_screenshot) "1" else ""))
 		.stdin(Null)
@@ -902,6 +908,8 @@ spec_step = |expr| {
 			spec_number(value, "effect number", 1, 4294967295).map_ok(|number| [number])
 		("tick-interval", [value]) | ("fire-timer", [value]) =>
 			spec_number(value, "period in milliseconds", 1, 4294967295).map_ok(|number| [number])
+		("tick-interval", [value, Word("coalesced", _)]) =>
+			spec_number(value, "period in milliseconds", 1, 4294967295).map_ok(|number| [number, "coalesced"])
 		("set-wall-time", [value]) =>
 			spec_number(value, "wall clock time", -9223372036854775808, 9223372036854775807).map_ok(|number| [number])
 		("random-bytes", [value, Quoted(path, _)]) =>
@@ -2121,6 +2129,11 @@ expect {
 	expected = fields.fold([], |bytes, field| bytes.concat(field.to_utf8()).append(0))
 	scenario.map_ok(spec_encode) == Ok(expected)
 }
+
+expect spec_parse("ticks.scm", "(test \"a\" (steps (tick-interval 1000 coalesced) (tick-interval 5)))").map_ok(|scenario| scenario.steps.map(|step| (step.op, step.fields))) ==
+	Ok([("tick-interval", ["1000", "coalesced"]), ("tick-interval", ["5"])])
+
+expect spec_parse("ticks.scm", "(test \"a\" (steps (tick-interval 1000 batched)))").is_err()
 
 expect spec_parse("broken.scm", "(test \"a\"\n  (steps\n    (clik (button \"Add\"))))") ==
 	Err({ pos: { line: 3, column: 5 }, message: "Unknown or malformed step clik" })

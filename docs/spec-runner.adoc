@@ -193,6 +193,20 @@ Use `fail-http` to stage a failure. Advance virtual time with
 matching interval with `fire-timer` or `tick-interval`. Inspect a period
 with `expect-interval`.
 
+`(tick-interval 1000)` delivers each live 1000 ms interval's tick and
+pumps after each one, so every tick is its own turn and its own native
+sync. `(tick-interval 1000 coalesced)` queues every tick first and then
+pumps once, as a running app does when completions arrive between two
+pump ticks. The tick's turns still run one by one, in order, but turns
+that change no structure share one native sync. Budget that with
+`expect-work`:
+
+[source,scheme]
+----
+(tick-interval 1000 coalesced)
+(expect-work (roc-turn = 6) (surface-sync = 1))
+----
+
 `(files "tests/fixtures/hello.txt")` supplies a file as a picker result.
 Pass several paths to simulate a multi-file picker. The app reads or
 hashes files through the production file adapter.
@@ -257,7 +271,9 @@ native calls. Use
 `sync-visit`, `style-visit`, `layout-visit` and `arrange` for the host's
 tree walks. Use `tree-scan` and `tree-shift` for the wire tree's own
 child-list searches and moves, `plan-visit` for window plan rebuilds and
-`bridge-visit` for the nodes the raster bridge checks. Use
+`bridge-visit` for the nodes the raster bridge checks. Use `roc-turn` for
+Roc turns, `command-bytes` for the view command bytes they returned, and
+`raster-queued` and `raster-dropped` for image jobs. Use
 `invalidate-rect` for partial invalidations, and the `list-*`,
 `choice-*`, `tree-*`, `uia-*` and `collection-scan` counters for list
 views, data grids, option lists, tab strips and tree views. The
@@ -270,9 +286,37 @@ instead. See xref:contributing.adoc#work-budgets[Budget native work].
 
 A sync visits only what the step changed, so `sync-visit`, `style-visit`
 and `layout-visit` make tight budgets: `(sync-visit <= 2)` holds however
-large the window grows. Set `ROC_HOST_WORK_REPORT=1` to append each
-`expect-work` step's work to `work.txt` in the spec's artifacts
-directory.
+large the window grows.
+
+[#work-report]
+=== Read the work report
+
+Set `ROC_HOST_WORK_REPORT=1` and each `expect-work` step appends one JSON
+object, on one line, to `work.txt` in the spec's artifacts directory. The
+line describes the step the `expect-work` checks:
+
+[source,json]
+----
+{"v": 1, "work": {"set-window-pos": 0, "set-text": 6, ...}, "spans_us": {"turn": 234, "apply": 3, "sync": 181, "layout": 0, "arrange": 0, "paint": 0, "pump": 421}, "span_calls": {"turn": 6, ...}, "gdi_before": 10, "gdi_after": 10, "user_before": 21, "user_after": 21, "peak_working_set": 17211392, "roc_turns": 6, "command_bytes": 120, "raster_queued": 0, "raster_dropped": 0, "line": 11, "column": 5, "spec": "tests/specs/effects.scm", "test": "effects", "step": "tick-interval", "args": ["1000", "coalesced"]}
+----
+
+[cols="1,3"]
+|===
+|Field |Holds
+
+|`v` |The format version, 1. A new field keeps the version; a changed one bumps it.
+|`work` |Every counter, including those at zero, by its `expect-work` name.
+|`spans_us`, `span_calls` |Microseconds in, and entries into, each timed span. See xref:contributing.adoc#time-the-host[Time the host's phases].
+|`gdi_before`, `gdi_after`, `user_before`, `user_after` |The process's GDI and USER handle counts from `GetGuiResources` as the step began and at the `expect-work`.
+|`peak_working_set` |The process's peak working set in bytes so far.
+|`roc_turns`, `command_bytes`, `raster_queued`, `raster_dropped` |Copies of the `roc-turn`, `command-bytes`, `raster-queued` and `raster-dropped` counters.
+|`line`, `column`, `step`, `args` |The measured step's source position, command and plan arguments. The mount, before the first step, is `"step": "mount"` at line 0.
+|`spec`, `test` |The spec file (`ROC_WINDOWS_SPEC_FILE`, which `windows.roc test` sets) and the test's name.
+|===
+
+Identity fields come last, so a reader can take the numbers without a
+JSON parser. The verify mode's work and time are left out, as they are
+from `expect-work`.
 
 Set `ROC_WINDOWS_SPEC_VERIFY=fresh` to compare every step's windows with a
 fresh mount of the same tree. See

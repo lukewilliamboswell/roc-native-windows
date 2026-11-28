@@ -18,8 +18,8 @@ import cli.System
 # examples/bench/tests/specs is a template: the harness rewrites its
 # `bench-size` setup, adds a passing `expect-work` probe after each step and
 # runs it once with ROC_HOST_WORK_REPORT, which makes every probe append
-# the step's counters to work.txt. See
-# docs/contributing.adoc#benchmark-the-host.
+# a JSON line to work.txt: the measured step's identity, its counters, span
+# timings and handle counts. See docs/contributing.adoc#benchmark-the-host.
 
 usage = "Usage: scripts/bench.roc -- [--large] [--repeat N] [--sizes N,N,...] [--only SCENARIO] [--no-examples | --examples-only] [--update-baseline] [--target x64mingw|arm64mingw]"
 
@@ -129,7 +129,10 @@ run! = |args| {
 	elapsed = Monotonic.now!().since(started).to_millis()
 	fits = sweeps.join_map(fit_scenario)
 	baseline = read_baseline!()?
-	comparison = if (options.large) { regressions: [], notes: ["Large runs are not gated: the baseline holds quick sizes."] } else compare(fits, baseline)
+	counts = if (options.large) { regressions: [], notes: ["Large runs are not gated on counts: the baseline holds quick sizes."] } else compare(fits, baseline)
+	# Handle leaks need no baseline, so they gate at every size.
+	leaks = handle_leaks(sweeps)
+	comparison = { ..counts, regressions: counts.regressions.concat(leaks) }
 	mode = if (options.large) "large" else "quick"
 	write!("${out_dir}/results.json", results_json({ revision, mode, elapsed, sweeps, fits, comparison, sampled }))?
 	if options.sweep {
@@ -146,7 +149,11 @@ run! = |args| {
 		mkdir!("bench")?
 		write!(baseline_path, baseline_json(mode, fits))?
 		say!("Updated ${baseline_path} from this ${mode} run. Commit it with the change that moved it.")
-		return Ok(0)
+		# A baseline cannot accept a leak.
+		for line in leaks {
+			warn!("REGRESSION ${line}")
+		}
+		return Ok(if (leaks.is_empty()) 0 else 1)
 	}
 	for line in comparison.notes {
 		say!(line)
@@ -157,7 +164,7 @@ run! = |args| {
 		for line in comparison.regressions {
 			warn!("REGRESSION ${line}")
 		}
-		warn!("${comparison.regressions.len().to_str()} regressions against ${baseline_path}. Fix them, or run with --update-baseline in the commit that accepts them.")
+		warn!("${comparison.regressions.len().to_str()} regressions (${leaks.len().to_str()} handle leaks). Fix them, or for counts run with --update-baseline in the commit that accepts them.")
 		Ok(1)
 	}
 }
@@ -166,7 +173,8 @@ run! = |args| {
 
 Step : { line : Str, column : Str, command : Str, args : List(Str) }
 
-Plan : { mode : Str, name : Str, setup : List(Step), steps : List(Step) }
+## `source` is the spec file the plan came from, or "" when unknown.
+Plan : { mode : Str, name : Str, source : Str, setup : List(Step), steps : List(Step) }
 
 ## The CLI's plan framing (cli/windows.roc `spec_encode`): NUL-terminated
 ## fields, then per step its line, column, field count and fields.
@@ -176,7 +184,7 @@ decode_plan = |bytes| {
 	match fields {
 		["roc-windows-spec 1", mode, name, .. as rest] => {
 			steps = decode_steps(rest, [])?
-			Ok({ mode, name, setup: steps.keep_if(is_setup), steps: steps.drop_if(is_setup) })
+			Ok({ mode, name, source: "", setup: steps.keep_if(is_setup), steps: steps.drop_if(is_setup) })
 		}
 		_ => Err("not a roc-windows-spec 1 plan")
 	}
@@ -252,7 +260,19 @@ unique_labels = |labels|
 
 Work : List((Str, U64))
 
-Measure : { label : Str, run_ms : U64, work : Try(Work, Str) }
+## GDI and USER handles as a step began and after it.
+Handles : { gdi_before : U64, gdi_after : U64, user_before : U64, user_after : U64 }
+
+no_handles : Handles
+no_handles = { gdi_before: 0, gdi_after: 0, user_before: 0, user_after: 0 }
+
+## One work.txt line. `line` and `column` name the measured step in the
+## plan, 0 for the mount.
+Report : { line : U64, column : U64, step : Str, work : Work, spans : Work, handles : Handles, peak : U64 }
+
+## `spans` holds each span's elapsed microseconds; see
+## docs/spec-runner.adoc#work-report.
+Measure : { label : Str, run_ms : U64, work : Try(Work, Str), spans : Work, handles : Handles, peak : U64 }
 
 ## Build the scenario executable and write its plans with the CLI itself.
 stage! = |roc, dir, target| {
@@ -276,14 +296,15 @@ read_plans! = |dir| {
 	for file in files.map(Path.display).keep_if(|name| name.ends_with(".plan")).sort_with(compare_text) {
 		bytes = Path.read_bytes!(Path.utf8(file)) ? |error| "Could not read ${file}: ${Str.inspect(error)}"
 		plan = decode_plan(bytes) ? |problem| "${file}: ${problem}"
-		$plans = $plans.append(plan)
+		source = (Path.utf8(file).filename().map_ok(Path.display) ?? file).drop_suffix(".plan")
+		$plans = $plans.append({ ..plan, source })
 	}
 	Ok($plans)
 }
 
 ## Run the plan's setup and `steps` once in a fresh workspace. With
 ## ROC_HOST_WORK_REPORT set, every `expect-work` step appends the work of
-## the step before it to work.txt there, one line each.
+## the step before it to work.txt there, one JSON line each.
 run_plan! = |exe, app_dir, plan, steps| {
 	work_dir = "${out_dir}/run"
 	Path.delete_all!(Path.utf8(work_dir)) ?? {}
@@ -296,6 +317,7 @@ run_plan! = |exe, app_dir, plan, steps| {
 		.cwd(Path.utf8(app_dir))
 		.env(OsStr.from_str("ROC_WINDOWS_SPEC"), plan_file.to_os_str())
 		.env(OsStr.from_str("ROC_WINDOWS_SPEC_OUT"), workspace.to_os_str())
+		.env(OsStr.from_str("ROC_WINDOWS_SPEC_FILE"), OsStr.from_str(if (plan.source.is_empty()) plan.name else plan.source))
 		.env(OsStr.from_str("ROC_WINDOWS_SPEC_RECORD"), OsStr.from_str(""))
 		.env(OsStr.from_str("ROC_WINDOWS_SPEC_VERIFY"), OsStr.from_str(""))
 		.env(OsStr.from_str("ROC_HOST_WORK_REPORT"), OsStr.from_str("1"))
@@ -312,10 +334,43 @@ run_plan! = |exe, app_dir, plan, steps| {
 		Err(error) => Err("the run did not complete: ${Str.inspect(error)}")
 	}
 	report = Path.read_utf8!(workspace.join("work.txt")) ?? ""
-	Ok({ ms, outcome, reports: report.split_on("\n").map(Str.trim).drop_if(Str.is_empty).map(read_work) })
+	lines = report.split_on("\n").map(Str.trim).drop_if(Str.is_empty)
+	Ok({ ms, outcome, reports: lines.map_with_index(read_report) })
 }
 
-## One work.txt line: `set-window-pos=3 sync-visit=40`, or `none`.
+## One work.txt line. A JSON line names its step; a line from a host
+## before the JSON report (`set-window-pos=3 sync-visit=40`, or `none`)
+## has only counters, so it keeps its position as its identity.
+read_report : Str, U64 -> Report
+read_report = |line, index| {
+	if (!line.starts_with("{")) return { line: 0, column: index, step: "", work: read_work(line), spans: [], handles: no_handles, peak: 0 }
+	num = |name| U64.from_str(json_raw(line, name) ?? "0") ?? 0
+	{
+		line: num("line"),
+		column: num("column"),
+		step: json_text(line, "step") ?? "",
+		# Zero counters are left out, as the text report did.
+		work: json_counts(line, "work").drop_if(|(_, count)| count == 0),
+		spans: json_counts(line, "spans_us"),
+		handles: { gdi_before: num("gdi_before"), gdi_after: num("gdi_after"), user_before: num("user_before"), user_after: num("user_after") },
+		peak: num("peak_working_set"),
+	}
+}
+
+## The `"name": 1` pairs of a flat JSON object field.
+json_counts : Str, Str -> Work
+json_counts = |line, name| match line.split_on("\"${name}\": {") {
+	[_, rest, ..] =>
+		(rest.split_on("}").first() ?? "").split_on(",").keep_oks(
+			|pair| match pair.split_on(":") {
+				[key, value] => U64.from_str(value.trim()).map_ok(|count| (key.trim().drop_prefix("\"").drop_suffix("\""), count))
+				_ => Err(NotACounter)
+			},
+		)
+	_ => []
+}
+
+## A pre-JSON work.txt line: `set-window-pos=3 sync-visit=40`, or `none`.
 read_work : Str -> Work
 read_work = |line|
 	line.split_on(" ").keep_oks(
@@ -339,6 +394,8 @@ probe = { line: "1", column: "1", command: "expect-work", args: ["sync-visit", "
 ## `await-work` shares its probe with the wait, so work that finishes on a
 ## worker counts once whichever side of the wait it lands. A step just
 ## before `expect-exit` keeps no probe, because the exit must follow it.
+## Each report names the step it measured, so a report lands on its step
+## even when an earlier one is missing.
 measure_plan! = |exe, app_dir, plan, steps, measured| {
 	labels = unique_labels(steps.map(step_label))
 	indexed = steps.map_with_index(|step, index| (step, index))
@@ -358,7 +415,27 @@ measure_plan! = |exe, app_dir, plan, steps, measured| {
 		Ok({}) => "the step did not report"
 		Err(problem) => problem
 	}
-	Ok(names.map_with_index(|label, index| { label, run_ms: run.ms, work: run.reports.get(index).map_err(|_| failure) }))
+	label_of = |report|
+		if report.step.is_empty() {
+			# A text report: its position is its identity.
+			names.get(report.column) ?? ""
+		} else if report.line == 0 {
+			"mount"
+		} else {
+			match indexed.find_first(|(step, _)| step.line == report.line.to_str() and step.column == report.column.to_str() and step.command == report.step) {
+				Ok((step, index)) => label_at(index, step)
+				Err(_) => ""
+			}
+		}
+	labelled = run.reports.map(|report| (label_of(report), report))
+	Ok(
+		names.map(
+			|label| match labelled.find_first(|(name, _)| name == label) {
+				Ok((_, report)) => { label, run_ms: run.ms, work: Ok(report.work), spans: report.spans, handles: report.handles, peak: report.peak }
+				Err(_) => { label, run_ms: run.ms, work: Err(failure), spans: [], handles: no_handles, peak: 0 }
+			},
+		),
+	)
 }
 
 # ── Sweeps ─────────────────────────────────────────────────────────────
@@ -394,7 +471,7 @@ sweep! = |roc, options| {
 					Ok(m) => "FAILED at ${m.label}: ${problem_of(m.work)}"
 					Err(_) => "ok"
 				}
-				run_ms = (measures.first() ?? { label: "", run_ms: 0, work: Ok([]) }).run_ms
+				run_ms = measures.first().map_ok(|m| m.run_ms) ?? 0
 				say!("  ${name} n=${size.to_str()}: run ${run_ms.to_str()} ms, ${line}")
 				$points = $points.append({ size, steps: measures, highs: combine($runs, U64.max) })
 				$stopped = failure.is_ok()
@@ -408,6 +485,8 @@ sweep! = |roc, options| {
 ## Per step and counter, the least or greatest count over repeated runs.
 ## Work that depends on when a worker finishes varies between runs, so the
 ## gate compares this run's least count with the baseline's greatest.
+## Span times keep the fastest run, which has the least noise, and handle
+## counts the first run's.
 combine : List(List(Measure)), (U64, U64 -> U64) -> List(Measure)
 combine = |runs, pick| {
 	first = runs.first() ?? []
@@ -416,7 +495,8 @@ combine = |runs, pick| {
 			others = runs.drop_first(1).keep_oks(|run| run.get(index))
 			names = others.fold((m.work ?? []).map(|(name, _)| name), |all, other| (other.work ?? []).fold(all, |seen, (name, _)| if (seen.contains(name)) seen else seen.append(name)))
 			work = m.work.map_ok(|_| names.map(|name| (name, others.fold(counter_of(m, name), |kept, other| if (other.work.is_ok()) pick(kept, counter_of(other, name)) else kept))))
-			{ ..m, work, run_ms: others.fold(m.run_ms, |low, other| low.min(other.run_ms)) }
+			spans = m.spans.map(|(name, us)| (name, others.fold(us, |low, other| if (other.work.is_ok()) low.min(count_in(other.spans, name)) else low)))
+			{ ..m, work, spans, run_ms: others.fold(m.run_ms, |low, other| low.min(other.run_ms)) }
 		},
 	)
 }
@@ -603,8 +683,14 @@ compare : List(Fit), Baseline -> Comparison
 compare = |fits, baseline| {
 	if (baseline.is_empty()) return { regressions: [], notes: ["No ${baseline_path} yet: run with --update-baseline to record one."] }
 	known = |scenario, step| baseline.any(|entry| entry.scenario == scenario and entry.step == step)
+	# A counter the baseline has never seen is new to the host. It gates
+	# from the --update-baseline that records it, so an older baseline
+	# still passes.
+	recorded = baseline.fold([], |seen, entry| if (seen.contains(entry.counter)) seen else seen.append(entry.counter))
+	fresh = fits.fold([], |seen, fit| if (recorded.contains(fit.counter) or seen.contains(fit.counter)) seen else seen.append(fit.counter))
+	start = { regressions: [], notes: fresh.map(|counter| "NEW COUNTER ${counter}: not in ${baseline_path} yet, so not gated") }
 	fits.fold(
-		{ regressions: [], notes: [] },
+		start,
 		|acc, fit| {
 			if (fit.counter == "pump-tick") return acc
 			name = "${fit.scenario} / ${fit.step} / ${fit.counter}"
@@ -624,13 +710,57 @@ compare = |fits, baseline| {
 						notes: if (better) acc.notes.append("IMPROVED ${name}: growth ${order_name(fit.slope)} (was ${order_name(entry.slope)})") else acc.notes,
 					}
 				}
-				Err(_) if known(fit.scenario, fit.step) and fit.counts.any(|count| count > 2) =>
+				Err(_) if known(fit.scenario, fit.step) and recorded.contains(fit.counter) and fit.counts.any(|count| count > 2) =>
 					{ ..acc, regressions: acc.regressions.append("${name}: new work ${json_nums(fit.counts)} at ${json_nums(fit.sizes)}") }
 				Err(_) => acc
 			}
 		},
 	)
 }
+
+## Steps that return the UI to the state before an earlier step, as
+## (scenario, first step, last step). The handles after the last must
+## match the handles before the first.
+round_trips = [("churn", "click Toggle", "click Toggle #2"), ("appearance", "click Switch appearance", "click Switch appearance #2")]
+
+## Steps that change only text and values, so they create no windows and
+## keep no new GDI objects.
+steady_steps = ["click Change one", "click Change all", "tick-interval"]
+
+## Handle counts may drift this far, for a caret or a tooltip.
+handle_slack : U64 -> U64
+handle_slack = |before| 2 + before // 100
+
+## A handle count that does not come back: a USER window or a GDI object
+## that a round trip or a steady step leaves behind. Gated at every size.
+handle_leaks : List(Sweep) -> List(Str)
+handle_leaks = |sweeps|
+	sweeps.join_map(
+		|sweep| sweep.points.join_map(
+			|point| {
+				find = |label| point.steps.find_first(|m| m.label == label and m.work.is_ok())
+				trips = round_trips.keep_if(|(scenario, _, _)| scenario == sweep.scenario).keep_oks(
+					|(_, from, to)| match (find(from), find(to)) {
+						(Ok(first), Ok(last)) => Ok(("${from} .. ${to}", { gdi_before: first.handles.gdi_before, gdi_after: last.handles.gdi_after, user_before: first.handles.user_before, user_after: last.handles.user_after }))
+						_ => Err(Missing)
+					},
+				)
+				steady = point.steps.keep_if(|m| m.work.is_ok() and steady_steps.any(|step| m.label.starts_with(step))).map(|m| (m.label, m.handles))
+				trips.concat(steady).keep_oks(
+					|(label, h)| {
+						problems = [("GDI", h.gdi_before, h.gdi_after), ("USER", h.user_before, h.user_after)].keep_if(|(_, before, after)| distance(before, after) > handle_slack(before)).map(|(kind, before, after)| "${kind} ${before.to_str()} -> ${after.to_str()}")
+						if (problems.is_empty()) Err(Fine) else Ok("${sweep.scenario} / ${label} n=${point.size.to_str()}: handles leak: ${Str.join_with(problems, ", ")}")
+					},
+				)
+			},
+		),
+	)
+
+distance : U64, U64 -> U64
+distance = |a, b| if (a > b) a - b else b - a
+
+signed : U64, U64 -> Str
+signed = |before, after| if (after >= before) "+${(after - before).to_str()}" else "-${(before - after).to_str()}"
 
 index_of : List(U64), U64 -> U64
 index_of = |list, value| list.map_with_index(|item, index| (item, index)).find_first(|(item, _)| item == value).map_ok(|(_, index)| index) ?? 0
@@ -727,7 +857,7 @@ summary_md = |report| {
 			"",
 			"Host ${report.revision}, ${report.mode} sizes, ${(report.elapsed // 1000).to_str()} s. Slopes fit log(count + 1) against log(size). Flags: `superlinear` above 1.15; `nonconstant` above 0.15 for a step whose change has a fixed size.",
 			"",
-			"## Regressions against bench/baseline.json",
+			"## Regressions against bench/baseline.json and handle leaks",
 			"",
 		]
 			.concat(if (report.comparison.regressions.is_empty()) ["None."] else report.comparison.regressions.map(|line| "* ${md(line)}"))
@@ -736,6 +866,10 @@ summary_md = |report| {
 			.concat(flagged.map(fit_row))
 			.concat(["", "## Wall time (advisory)", "", "| Scenario | Size | Run ms |", "|---|---:|---:|"])
 			.concat(timing)
+			.concat(["", "## Time per span (advisory)", "", "Milliseconds at each scenario's largest size, fastest of the repeats. Spans nest: `pump` holds a tick's turns, applies and syncs, and `sync` holds layout and arrange.", "", "| Scenario | Size | Step | ${Str.join_with(span_names, " | ")} |", "|---|---:|---|${Str.join_with(span_names.map(|_| "---:"), "|")}|"])
+			.concat(span_rows(report.sweeps))
+			.concat(["", "## Handle deltas (advisory)", "", "GDI and USER handles a step left behind at each scenario's largest size, and the peak working set after it. Steps that change no handles are left out. Round trips and steady steps gate as handle leaks above.", "", "| Scenario | Size | Step | GDI | USER | Peak MB |", "|---|---:|---|---:|---:|---:|"])
+			.concat(handle_rows(report.sweeps))
 			.concat(["", "## Every fit", "", "| Scenario | Step | Counter | Slope | Order | Counts | Flag |", "|---|---|---|---:|---|---|---|"])
 			.concat(report.fits.map(fit_row))
 			.concat([""]),
@@ -743,13 +877,43 @@ summary_md = |report| {
 	)
 }
 
+## The host's spans, in report order.
+span_names = ["turn", "apply", "sync", "layout", "arrange", "paint", "pump"]
+
+## Each scenario's last (largest) point.
+largest : List(Sweep) -> List((Str, Point))
+largest = |sweeps| sweeps.keep_oks(|sweep| sweep.points.last().map_ok(|point| (sweep.scenario, point)))
+
+span_rows : List(Sweep) -> List(Str)
+span_rows = |sweeps|
+	largest(sweeps).join_map(
+		|(scenario, point)| point.steps.keep_if(|m| m.work.is_ok() and !m.spans.is_empty()).map(
+			|m| "| ${scenario} | ${point.size.to_str()} | ${md(m.label)} | ${Str.join_with(span_names.map(|name| tenths_ms(count_in(m.spans, name))), " | ")} |",
+		),
+	)
+
+handle_rows : List(Sweep) -> List(Str)
+handle_rows = |sweeps|
+	largest(sweeps).join_map(
+		|(scenario, point)| point.steps.keep_if(|m| m.work.is_ok() and (m.handles.gdi_before != m.handles.gdi_after or m.handles.user_before != m.handles.user_after)).map(
+			|m| "| ${scenario} | ${point.size.to_str()} | ${md(m.label)} | ${signed(m.handles.gdi_before, m.handles.gdi_after)} | ${signed(m.handles.user_before, m.handles.user_after)} | ${(m.peak // 1_048_576).to_str()} |",
+		),
+	)
+
+## Microseconds as milliseconds with one decimal.
+tenths_ms : U64 -> Str
+tenths_ms = |us| "${(us // 1000).to_str()}.${(us % 1000 // 100).to_str()}"
+
 results_json = |report| {
 	measure_json = |m| {
 		work = match m.work {
 			Ok(counters) => json_field("work", "{${Str.join_with(counters.map(|(name, count)| json_field(name, count.to_str())), ", ")}}")
 			Err(problem) => json_field("error", json_str(problem))
 		}
-		"{${json_field("step", json_str(m.label))}, ${work}}"
+		spans = json_field("spans_us", "{${Str.join_with(m.spans.map(|(name, us)| json_field(name, us.to_str())), ", ")}}")
+		h = m.handles
+		handles = "${json_field("gdi", json_nums([h.gdi_before, h.gdi_after]))}, ${json_field("user", json_nums([h.user_before, h.user_after]))}, ${json_field("peak_working_set", m.peak.to_str())}"
+		"{${json_field("step", json_str(m.label))}, ${work}, ${spans}, ${handles}}"
 	}
 	sweeps = report.sweeps.map(
 		|sweep| {
@@ -834,8 +998,8 @@ write! = |path, text| write_bytes!(Path.utf8(path), text.to_utf8())
 
 write_bytes! = |path, bytes| Path.write_bytes!(path, bytes).map_err(|error| "Could not write ${path.display()}: ${Str.inspect(error)}")
 
-expect decode_plan(encode_plan({ mode: "test", name: "a", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, [probe])) == Ok({ mode: "test", name: "a", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [probe] })
-expect with_size({ mode: "test", name: "a", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, 64).setup.first().map_ok(|step| step.args) == Ok(["bench-size", "64"])
+expect decode_plan(encode_plan({ mode: "test", name: "a", source: "", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, [probe])) == Ok({ mode: "test", name: "a", source: "", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [probe] })
+expect with_size({ mode: "test", name: "a", source: "", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, 64).setup.first().map_ok(|step| step.args) == Ok(["bench-size", "64"])
 expect step_label({ line: "1", column: "1", command: "click", args: ["1", "button", "Change one"] }) == "click Change one"
 expect step_label({ line: "1", column: "1", command: "tick-interval", args: ["100"] }) == "tick-interval 100"
 expect step_label({ line: "1", column: "1", command: "select", args: ["2", "window", "Main", "tabs", "Pages", "about"] }) == "select Pages about"
@@ -852,3 +1016,17 @@ expect hundredths(-1.25) == "-1.25"
 expect parse_baseline(baseline_json("quick", [{ scenario: "list", step: "click Change one", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 5], slope: 0.25, flag: "" }])) == [{ scenario: "list", step: "click Change one", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 5], slope: 0.25 }]
 expect compare([{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 40], highs: [3, 40], slope: 3, flag: "" }], [{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 4], slope: 0.25 }]).regressions.len() == 1
 expect parse_options(["--large", "--sizes", "1,2"], defaults).map_ok(|options| (options.large, options.sizes)) == Ok((Bool.True, [1, 2]))
+expect {
+	line = "{\"v\": 1, \"work\": {\"set-text\": 6, \"invalidate\": 0, \"roc-turn\": 6}, \"spans_us\": {\"turn\": 234, \"sync\": 181}, \"span_calls\": {\"turn\": 6}, \"gdi_before\": 10, \"gdi_after\": 12, \"user_before\": 21, \"user_after\": 21, \"peak_working_set\": 17211392, \"roc_turns\": 6, \"line\": 11, \"column\": 5, \"spec\": \"tests/specs\\\\effects.scm\", \"test\": \"effects\", \"step\": \"tick-interval\", \"args\": [\"1000\", \"coalesced\"]}"
+	read_report(line, 0) == { line: 11, column: 5, step: "tick-interval", work: [("set-text", 6), ("roc-turn", 6)], spans: [("turn", 234), ("sync", 181)], handles: { gdi_before: 10, gdi_after: 12, user_before: 21, user_after: 21 }, peak: 17211392 }
+}
+expect read_report("invalidate=2", 3) == { line: 0, column: 3, step: "", work: [("invalidate", 2)], spans: [], handles: no_handles, peak: 0 }
+expect {
+	m = |label, handles| { label, run_ms: 0, work: Ok([]), spans: [], handles, peak: 0 }
+	back = { gdi_before: 40, gdi_after: 40, user_before: 100, user_after: 100 }
+	sweep = |handles| { scenario: "churn", points: [{ size: 8, steps: [m("click Toggle", { ..back, user_after: 60 }), m("click Toggle #2", handles), m("click Change one", back)], highs: [] }] }
+	ok = handle_leaks([sweep({ ..back, user_before: 60 })])
+	leaked = handle_leaks([sweep({ ..back, user_before: 60, user_after: 110 })])
+	ok.is_empty() and leaked == ["churn / click Toggle .. click Toggle #2 n=8: handles leak: USER 100 -> 110"]
+}
+expect compare([{ scenario: "list", step: "mount", counter: "roc-turn", sizes: [1, 2], counts: [3, 4], highs: [3, 4], slope: 0.4, flag: "" }], [{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 4], slope: 0.25 }]).regressions.is_empty()

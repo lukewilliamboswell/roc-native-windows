@@ -100,6 +100,8 @@ struct App {
     unsynced: bool,
     pump_armed: bool,
     idle_ticks: u8,
+    /// Names disproportionate syncs in a running app; see `sentry_enabled`.
+    sentry: Option<Sentry>,
     /// Test turns replace the Roc engine.
     #[cfg(test)]
     script: Option<Script>,
@@ -139,6 +141,7 @@ impl App {
             unsynced: false,
             pump_armed: true,
             idle_ticks: 0,
+            sentry: sentry_enabled(driven).then(Sentry::default),
             #[cfg(test)]
             script: None,
         };
@@ -149,19 +152,30 @@ impl App {
         let facts = app.effects.snapshot(true)?;
         let boot =
             declarations.boot(&facts, |session, key| app.effects.boot_value(session, key))?;
-        let output = app.engine.mount(&boot);
+        let output = {
+            let _span = crate::work::span(crate::work::Span::Turn);
+            crate::work::count(crate::work::Op::RocTurn);
+            app.engine.mount(&boot)
+        };
         app.apply(&output)?;
         app.drain_private()?;
         Ok(app)
     }
 
     fn deliver(&mut self, event: Event) -> Result<()> {
+        crate::work::count(crate::work::Op::RocTurn);
         #[cfg(test)]
         if let Some(script) = &mut self.script {
-            let output = script(&event);
+            let output = {
+                let _span = crate::work::span(crate::work::Span::Turn);
+                script(&event)
+            };
             return self.apply(&output);
         }
-        let output = self.engine.event(event)?;
+        let output = {
+            let _span = crate::work::span(crate::work::Span::Turn);
+            self.engine.event(event)?
+        };
         self.apply(&output)
     }
 
@@ -175,6 +189,7 @@ impl App {
     }
 
     fn poll(&mut self) -> Result<()> {
+        let _span = crate::work::span(crate::work::Span::Pump);
         crate::work::count(crate::work::Op::PumpTick);
         crate::accessibility::disconnect_retired();
         if self.exited() {
@@ -281,6 +296,8 @@ impl App {
         if bytes.is_empty() {
             return Ok(());
         }
+        let _span = crate::work::span(crate::work::Span::Apply);
+        crate::work::add(crate::work::Op::CommandBytes, bytes.len() as u64);
         let mut reader = Reader::new(bytes);
         let flags = reader.u8()?;
         if flags > 1 {
@@ -381,6 +398,15 @@ impl App {
     /// Bring native windows, calendars, input and rasters up to date with
     /// the tree, then run the references the last turn asked for.
     fn flush(&mut self, references: Vec<(u8, u32)>, attachments: Vec<Attachment>) -> Result<()> {
+        let _span = crate::work::span(crate::work::Span::Sync);
+        let watch = self.sentry.is_some().then(|| {
+            (
+                crate::work::Work::now(),
+                crate::work::Spans::now(),
+                crate::work::ticks(),
+                self.surface.all().len(),
+            )
+        });
         self.unsynced = false;
         crate::work::count(crate::work::Op::SurfaceSync);
         self.reconcile_calendars()?;
@@ -412,8 +438,109 @@ impl App {
                 surface.reference(&self.tree, op, key)?;
             }
         }
+        if let Some((work, spans, began, windows)) = watch {
+            self.watch_sync(work, spans, began, windows, &changes);
+        }
         self.finish_exit();
         Ok(())
+    }
+
+    /// Log a sync whose work is out of proportion to its change. See
+    /// docs/contributing.adoc#budget-sentry.
+    fn watch_sync(
+        &mut self,
+        start: crate::work::Work,
+        spans: crate::work::Spans,
+        began: u64,
+        windows: usize,
+        changes: &crate::wire::Changes,
+    ) {
+        use crate::work::{Op, Span, Spans, Work, micros, sentry, ticks};
+        let elapsed = ticks().wrapping_sub(began);
+        let work = Work::since(start);
+        // Spans close as they end, so the turns before this sync are in
+        // the spans before it, and its layout, arrange and paint since.
+        let inside = Spans::since(spans);
+        let opened = windows != self.surface.all().len();
+        let Some(watch) = &mut self.sentry else {
+            return;
+        };
+        let turns = Work::since(watch.work);
+        let before = spans.minus(&watch.spans);
+        watch.work = Work::now();
+        watch.spans = Spans::now();
+        // A window's appearance changing restyles and redraws it whole.
+        let mut restyle = opened;
+        for &key in &changes.changed {
+            if let Some(appearance) = self.tree.node(key).attr("appearance") {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                appearance.hash(&mut hasher);
+                let hash = hasher.finish();
+                restyle |= watch.appearance.insert(key, hash) != Some(hash);
+            }
+        }
+        watch.syncs += 1;
+        // The mount builds every window and is expected to be big.
+        if watch.syncs == 1 {
+            return;
+        }
+        let changed: BTreeSet<Key> = changes
+            .changed
+            .iter()
+            .chain(&changes.structure)
+            .copied()
+            .collect();
+        let findings = sentry::judge(&work, changed.len(), elapsed, restyle);
+        if findings.is_empty() {
+            return;
+        }
+        let Some(held) = watch.limit.allow(micros(ticks())) else {
+            return;
+        };
+        let shown: Vec<String> = changed
+            .iter()
+            .take(6)
+            .map(|&key| describe_node(&self.tree, key))
+            .collect();
+        let more = changed.len() - shown.len();
+        let plural = |n: u64| if n == 1 { "" } else { "s" };
+        let (turn_count, nodes, us) = (
+            turns.get(Op::RocTurn),
+            changed.len() as u64,
+            micros(elapsed),
+        );
+        let mut line = format!(
+            "roc-native-windows: budget: a sync after {turn_count} turn{} ({} command bytes) changed {nodes} node{} and took {}.{} ms: {}; changed: {}",
+            plural(turn_count),
+            turns.get(Op::CommandBytes),
+            plural(nodes),
+            us / 1000,
+            us % 1000 / 100,
+            sentry::describe(&findings, changed.len()),
+            if shown.is_empty() {
+                "nothing".to_owned()
+            } else {
+                shown.join(", ")
+            },
+        );
+        if more > 0 {
+            line.push_str(&format!(" and {more} more"));
+        }
+        let ms = |us: u64| format!("{}.{} ms", us / 1000, us % 1000 / 100);
+        line.push_str(&format!(
+            "; timing: turns {}, sync {} (layout {}, arrange {}, paint {}); work: {work}",
+            ms(before.micros(Span::Turn)),
+            ms(us),
+            ms(inside.micros(Span::Layout)),
+            ms(inside.micros(Span::Arrange)),
+            ms(inside.micros(Span::Paint)),
+        ));
+        if held > 0 {
+            line.push_str(&format!("; {held} more such syncs were not logged"));
+        }
+        eprintln!("{line}");
+        watch.last = Some(line);
     }
 
     fn spec_surfaces(&self) -> Vec<SpecSurface> {
@@ -1099,6 +1226,58 @@ fn read_reference(op: u8, reader: &mut Reader<'_>) -> Result<()> {
 /// `ROC_WINDOWS_FULL_SYNC=1` syncs every batch with the full reference
 /// walk instead of only what changed, to tell an incremental sync bug from
 /// an app bug, or to measure what incremental sync saves.
+/// What the budget sentry remembers between syncs.
+#[derive(Default)]
+struct Sentry {
+    limit: crate::work::sentry::RateLimit,
+    /// The appearance of each window node as of the last sync, by hash.
+    appearance: BTreeMap<Key, u64>,
+    /// Counters and spans at the end of the last sync.
+    work: crate::work::Work,
+    spans: crate::work::Spans,
+    syncs: u64,
+    /// The last line logged, for tests.
+    last: Option<String>,
+}
+
+/// The budget sentry watches real apps, never specs, which assert their
+/// own budgets. It is on in dev builds (`windows.roc dev`) and in
+/// `windows.roc run`, which sets `ROC_HOST_BUDGET_SENTRY=1`, and off in
+/// a shipped app. `ROC_HOST_BUDGET_SENTRY=0` turns it off and `=1` on.
+fn sentry_enabled(driven: bool) -> bool {
+    if driven {
+        return false;
+    }
+    match std::env::var("ROC_HOST_BUDGET_SENTRY").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => execution_mode() == Ok(ExecutionMode::Development),
+    }
+}
+
+/// A node's tag and child-index path from the root: `ui-text [0, 2, 7]`.
+fn describe_node(tree: &Tree, key: Key) -> String {
+    let node = tree.node(key);
+    let tag = match &node.kind {
+        crate::wire::Kind::Element(tag) => tag.as_str(),
+        crate::wire::Kind::Text => "#text",
+        crate::wire::Kind::Comment => "#comment",
+    };
+    let mut path = Vec::new();
+    let mut at = key;
+    while let Some(parent) = tree.parent(at) {
+        let index = tree
+            .node(parent)
+            .children
+            .iter()
+            .position(|&child| child == at);
+        path.push(index.unwrap_or(usize::MAX));
+        at = parent;
+    }
+    path.reverse();
+    format!("{tag} {path:?}")
+}
+
 fn full_sync() -> bool {
     static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FULL
@@ -1369,9 +1548,10 @@ fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
                 continue;
             }
             if owner.is_null() || native || IsDialogMessageW(owner, &message) == 0 {
-                if message.message == WM_PAINT {
+                let _paint = (message.message == WM_PAINT).then(|| {
                     crate::work::touch(crate::work::Op::Paint, message.hwnd as usize);
-                }
+                    crate::work::span(crate::work::Span::Paint)
+                });
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -1920,6 +2100,7 @@ mod turn_tests {
             unsynced: false,
             pump_armed: true,
             idle_ticks: 0,
+            sentry: None,
             script: Some(Box::new(|event| {
                 let mut out = vec![0];
                 if let Event::Turn {
@@ -2250,5 +2431,68 @@ mod turn_tests {
         app.poll().unwrap();
         assert!(app.pump_armed);
         assert_eq!(texts(&app)[0], "Done 0");
+    }
+
+    /// The budget sentry names a turn whose work is out of proportion to
+    /// its change, here moving one text to the front of a long column so
+    /// every row moves, and stays quiet for a one-text change.
+    #[test]
+    fn budget_sentry_names_a_disproportionate_turn_only() {
+        use crate::wire_builder::Commands;
+        const EXTRA: u32 = 400;
+        let (mut app, send) = scripted_app();
+        let mut rows = Commands::new();
+        for i in 0..EXTRA {
+            rows.element(1000 + i, 3, 0, "ui-text")
+                .text(5000 + i, 1000 + i, 0, "Row");
+        }
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(rows.bytes());
+        app.apply(&bytes).unwrap();
+        app.sentry = Some(Sentry {
+            syncs: 1,
+            ..Sentry::default()
+        });
+
+        // One text changes: proportionate.
+        completions_for(&send, &[3]);
+        app.poll().unwrap();
+        let sentry = app.sentry.as_ref().unwrap();
+        assert_eq!(sentry.last, None, "a one-text change was flagged");
+        assert_eq!(sentry.syncs, 2);
+
+        // Handler 99 moves the last row to the front.
+        app.script = Some(Box::new(|event| {
+            let mut out = vec![0];
+            if let Event::Turn { handler: 99, .. } = event {
+                let mut batch = Commands::new();
+                batch.move_before(1000 + EXTRA - 1, 100);
+                out.extend_from_slice(batch.bytes());
+            }
+            out
+        }));
+        completions_for(&send, &[99]);
+        app.poll().unwrap();
+        let line = app.sentry.as_ref().unwrap().last.clone();
+        let line = line.expect("moving one row to the front was not flagged");
+        assert!(
+            line.starts_with("roc-native-windows: budget: a sync after 1 turn"),
+            "{line}"
+        );
+        assert!(line.contains("set-window-pos="), "{line}");
+        assert!(line.contains("per changed node"), "{line}");
+        assert!(line.contains("changed: ui-vstack [0, 0, 0]"), "{line}");
+        assert!(line.contains("; timing: turns "), "{line}");
+    }
+
+    fn completions_for(send: &Sender<Event>, handlers: &[u32]) {
+        for &handler in handlers {
+            send.send(Event::Turn {
+                node: EFFECT_NODE,
+                handler,
+                payload: b"Done".to_vec(),
+            })
+            .unwrap();
+        }
     }
 }
