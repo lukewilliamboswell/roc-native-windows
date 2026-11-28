@@ -1,0 +1,128 @@
+name: Release MSI packager
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release-msi.yml
+      - packaging/**
+      - scripts/release.roc
+      - scripts/release_evidence.py
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Packager version without a v prefix. It must match packaging/Cargo.toml.
+        type: string
+        required: true
+      publish:
+        description: Publish the verified assets from main as msi-VERSION
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msi-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  stage:
+    name: Stage the six packagers
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+        with:
+          version: nightly
+          nightly-tag: nightly-2026-11-26-890d6c8
+          cache: 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Select the packager version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' packaging/Cargo.toml | head -n 1)
+          version=${REQUESTED_VERSION:-$crate}
+          test "$version" = "$crate" || { echo "packaging/Cargo.toml is at $crate, not $version" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "MSI_VERSION=$version" >> "$GITHUB_ENV"
+          echo "MSI_BASE_URL=https://github.com/$GITHUB_REPOSITORY/releases/download/msi-$version" >> "$GITHUB_ENV"
+      - name: Build the packagers
+        run: |
+          rustup target add x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          roc scripts/release.roc -- packager "$MSI_VERSION" dist/msi
+      - name: Run the native macOS packager
+        run: |
+          # With no arguments the packager prints its usage and fails.
+          set +e
+          "dist/msi/roc-windows-msi-$MSI_VERSION-macos-arm64" > usage.txt 2>&1
+          status=$?
+          set -e
+          cat usage.txt
+          test "$status" -eq 1
+          grep -q '^roc-windows-msi: usage: roc-windows-msi ' usage.txt
+      - name: Collect license notices, SBOMs, and asset checksums
+        run: python3 scripts/release_evidence.py --packager dist/msi "$MSI_VERSION" "$MSI_BASE_URL"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: msi-release
+          path: dist/msi/
+          if-no-files-found: error
+
+  publish:
+    name: Publish the packager release
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'lukewilliamboswell/roc-native-windows'
+    needs: stage
+    runs-on: ubuntu-24.04
+    env:
+      MSI_VERSION: ${{ needs.stage.outputs.version }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: msi-release
+          path: release/
+      - name: Verify staged assets after transfer
+        working-directory: release
+        run: sha256sum --strict --check SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: release/*
+      - name: Write the release notes
+        run: |
+          {
+            echo "MSI packager \`roc-windows-msi\` $MSI_VERSION for roc-native-windows platform releases."
+            echo
+            echo "Each binary runs on the named build machine and produces Windows x64 or ARM64 installers."
+            echo "Platform releases pin these files by SHA-256 in \`packaging/msi-release.sha256\`,"
+            echo "and \`windows.roc -- package\` downloads and checks the right one automatically."
+            echo
+            echo '```'
+            grep -E '  roc-windows-msi-[^ ]+$' release/SHA256SUMS | grep -v '\.spdx\.json$'
+            echo '```'
+          } > notes.md
+          cat notes.md
+      - name: Publish the complete draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="msi-$MSI_VERSION"
+          gh release create "$tag" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "roc-windows-msi $MSI_VERSION" --notes-file notes.md --draft --latest=false
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/verified"
+          diff --recursive release "$RUNNER_TEMP/verified"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
