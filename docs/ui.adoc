@@ -389,8 +389,9 @@ surface, `Outline` for a border, and `Fill` for the width available after
 fixed-width siblings and gaps. A panel uses a single element as its
 content. Use a stack inside it to group several controls.
 
-See Counter for a centered display value and Reading List for a title and
-an accent that carries across the app.
+Counter keeps the default Windows look with a `Display` value in an
+`Inset` card. Reading List and Todos each define a palette, accent and
+caption in an app-owned style record, and tint only their entry panel.
 
 [#packaged-fonts]
 === Packaged fonts
@@ -400,26 +401,31 @@ single static TrueType face under `assets/`, declare it in
 xref:apps.adoc#packaged-assets[the asset catalog] and define a text style
 your views can share.
 
+Reading List declares `"title-font": "fonts/CrimsonText-Bold.ttf"` and
+uses it for its page title.
+
 [source,roc]
 ----
-count_style : Win.Ui.TextProps
-count_style = {
+page_title : Win.Ui.TextProps
+page_title = {
 	style: Display,
-	align: Center,
+	tone: AccentText,
 	font: PackagedFont({
-		asset: Win.asset("display-font"),
-		family: "IBM Plex Sans",
+		asset: Win.asset("title-font"),
+		family: "Crimson Text",
 		face: Bold,
 	}),
 }
 
-readout = |count| Win.Ui.text_with(count, count_style)
+heading = Win.Ui.text_with("Reading list", page_title)
 ----
 
 `Ui.PackagedFontProps` defaults to `Regular` and also accepts `Bold`,
 `Italic`, or `BoldItalic`. Use a separate asset for each face. The GDI
 family name can differ from the filename and has a maximum of 31 UTF-16
-code units. The text style supplies the size and fallback role. Windows
+code units. The file's weight must match the face exactly, 400 for
+`Regular` and 700 for `Bold`, so a SemiBold or Medium file cannot be
+selected. The text style supplies the size and fallback role. Windows
 registers the font privately for the app process. The host verifies the
 selected face against the file and uses the system role when the face
 cannot be loaded or selected, or when the text needs complex shaping or
@@ -430,9 +436,9 @@ their system fonts.
 
 The ordinary build, ZIP, and MSI asset flow carries the font. Check that
 its license permits redistribution and keep the license text alongside
-the file. Counter bundles IBM Plex Sans Bold and HTTP bundles IBM Plex
-Mono Regular. Reading List and Workers show how to collect typography
-and layout choices in app-owned theme records with system fonts.
+the file. Reading List bundles Crimson Text Bold and HTTP bundles IBM
+Plex Mono Regular. Reading List, Todos and Workers collect colors,
+typography and layout choices in app-owned style records.
 
 [#raster-images]
 == Raster images

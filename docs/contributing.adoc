@@ -133,7 +133,7 @@ exception details to trace the failure if it recurs.
 
 |33–34
 |Private packaged fonts and app-owned themes. Standalone init carries
-the Reading List design and assets.
+the Reading List theme, its Crimson Text title font and its assets.
 |Verify the selected faces, glyph fallback, Text size and DPI across
 multiple windows. Check a generated app and an installed app with
 clean OS font settings.

@@ -244,7 +244,7 @@ Paths are relative to `assets/`.
 ----
 {
   "logo": "images/logo.png",
-  "display-font": "fonts/IBMPlexSans-Bold.ttf"
+  "title-font": "fonts/CrimsonText-Bold.ttf"
 }
 ----
 

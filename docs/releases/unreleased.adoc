@@ -22,6 +22,10 @@
 * `Ui.toggle_switch` adds an on/off switch. It takes the same title,
   `checked` and `on_change` as `Ui.checkbox` and reads as a check box
   to assistive technology.
+* Counter now uses the default Windows look. Reading List, which `init`
+  generates, has a warm paper theme with an oxblood accent and a Crimson
+  Text title. Todos has a cool indigo theme. Both color the title bar and
+  follow light and dark mode.
 
 == Fixes
 
