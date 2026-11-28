@@ -166,7 +166,8 @@ check_glue! = |roc| {
 build! = |roc| {
 	hosts!()?
 	for target in windows_targets {
-		for example in examples {
+		# The benchmark runs only locally on x64, so it is not built for ARM64.
+		for example in examples.drop_if(|name| name == "bench" and target.roc != "x64mingw") {
 			app_tool!(roc, "examples/${example}", ["build", "--target", target.roc])?
 			check_linked_features!("examples/${example}/build/${target.roc}/${example}.exe", example)?
 		}

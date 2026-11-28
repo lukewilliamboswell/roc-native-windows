@@ -30,7 +30,8 @@ jobs:
   check:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.runner == 'windows-2025' && 30 || 45 }}
+    # macOS and Linux build every example for both Windows targets.
+    timeout-minutes: ${{ matrix.runner == 'windows-2025' && 30 || 75 }}
     strategy:
       fail-fast: false
       matrix:
