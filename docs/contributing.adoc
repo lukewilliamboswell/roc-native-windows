@@ -122,7 +122,7 @@ capture, zoom and mixed DPI, contrast themes, and recording on desktop.
 |28–32
 |Control and grid semantics, keyboard focus, an external UI Automation
 probe, accessible graphics and slider, and polite status feedback.
-|Establish the desktop baseline for all six examples. Inspect civil
+|Establish the desktop baseline for all seven examples. Inspect civil
 field label and validation relationships, the focused grid EDIT and
 its native text interface, decorative graphic visibility, and
 announcements during completion and cancellation. Check Narrator,

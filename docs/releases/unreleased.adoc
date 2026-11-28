@@ -26,6 +26,9 @@
   generates, has a warm paper theme with an oxblood accent and a Crimson
   Text title. Todos has a cool indigo theme. Both color the title bar and
   follow light and dark mode.
+* The new Appearance example is a theme gallery. Its mode, theme and
+  toggle switches drive one appearance signal, and a preview of every
+  control, text style and surface restyles live.
 
 == Fixes
 

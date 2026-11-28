@@ -34,7 +34,8 @@ public static class RocWindowsAccessibility
                 ? element : null;
         });
 
-        if (example == "starter" || example == "todos" || example == "http" || example == "workers")
+        if (example == "starter" || example == "todos" || example == "http" || example == "workers"
+            || example == "appearance")
             EnsureForeground(window);
 
         switch (example)
@@ -46,6 +47,7 @@ public static class RocWindowsAccessibility
             case "http": Http(window); break;
             case "progress": Progress(window); break;
             case "workers": Workers(window); break;
+            case "appearance": Appearance(window); break;
             default: throw new ArgumentOutOfRangeException("example");
         }
     }
@@ -121,6 +123,43 @@ public static class RocWindowsAccessibility
         Find(root, "Reset", ControlType.Button);
         Invoke(Find(root, "Increase", ControlType.Button));
         Find(root, "Count: 1", ControlType.Text);
+    }
+
+    private static void Appearance(AutomationElement root)
+    {
+        var dark = Find(root, "Dark", ControlType.RadioButton);
+        var mode = Pattern<SelectionItemPattern>(dark, SelectionItemPattern.Pattern);
+        Require(!mode.Current.IsSelected, "Dark mode is selected before the probe chooses it.");
+        mode.Select();
+        WaitFor("Dark mode is selected", () => mode.Current.IsSelected ? dark : null);
+        var theme = Find(root, "Theme", ControlType.ComboBox);
+        Require(theme.Current.IsEnabled, "The Theme combo box is disabled.");
+        var hue = Find(root, "Accent hue", ControlType.Slider);
+        Require(!hue.Current.IsEnabled, "Accent hue is enabled before Custom accent is on.");
+        ToggleSwitch(root, "Accent title bar");
+        ToggleSwitch(root, "Custom palette");
+        Find(root, "Notifications", ControlType.CheckBox);
+        Find(root, "Sample pages", ControlType.Tab);
+    }
+
+    // A toggle switch is a native check box: UIA reads its name and state
+    // through the Toggle pattern, and Space toggles it.
+    private static void ToggleSwitch(AutomationElement root, string name)
+    {
+        var control = Find(root, name, ControlType.CheckBox);
+        var toggle = Pattern<TogglePattern>(control, TogglePattern.Pattern);
+        var initial = toggle.Current.ToggleState;
+        Require(initial != ToggleState.Indeterminate, name + " reports a mixed state.");
+        toggle.Toggle();
+        WaitFor(name + " toggles through UI Automation", () =>
+            toggle.Current.ToggleState != initial ? control : null);
+        FocusControl(control);
+        var hwnd = new IntPtr(control.Current.NativeWindowHandle);
+        Require(PostMessage(hwnd, 0x100, new UIntPtr(0x20), new IntPtr(1))
+                && PostMessage(hwnd, 0x101, new UIntPtr(0x20), new IntPtr(unchecked((int)0xC0000001))),
+                "Could not post Space to " + name + ".");
+        WaitFor(name + " toggles back with Space", () =>
+            toggle.Current.ToggleState == initial ? control : null);
     }
 
     private static void Starter(AutomationElement root)

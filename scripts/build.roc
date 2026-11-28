@@ -19,7 +19,7 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "todos", "workers", "files", "http"]
+examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance"]
 
 windows_targets = [
 	{ roc: "x64mingw", rust: "x86_64-pc-windows-gnullvm", zig: "x86_64-windows-gnu" },

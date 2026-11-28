@@ -60,6 +60,15 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       Reconcile stock counts in a background worker.
     </td>
   </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="examples/appearance/"><img src="docs/images/appearance.gif" width="100%" alt="Appearance switches between light and dark mode and the example themes"></a><br>
+      <a href="examples/appearance/"><strong>Appearance</strong></a><br>
+      Switch mode and theme and watch the window restyle.
+    </td>
+    <td width="33%" valign="top"></td>
+    <td width="33%" valign="top"></td>
+  </tr>
 </table>
 
 [Report an issue](https://github.com/lukewilliamboswell/roc-native-windows/issues) · [License](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES.md)

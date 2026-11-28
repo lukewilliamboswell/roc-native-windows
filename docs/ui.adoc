@@ -392,6 +392,9 @@ content. Use a stack inside it to group several controls.
 Counter keeps the default Windows look with a `Display` value in an
 `Inset` card. Reading List and Todos each define a palette, accent and
 caption in an app-owned style record, and tint only their entry panel.
+See Appearance for live theme switching. It derives one appearance signal
+from a mode, a theme preset and toggle switches, and its `Themes` module
+collects the example palettes for reuse.
 
 [#packaged-fonts]
 === Packaged fonts
