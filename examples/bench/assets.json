@@ -1,0 +1,4 @@
+{
+  "bench-font": "fonts/IBMPlexMono-Regular.ttf",
+  "bench-shader": "bench-shader.cso"
+}

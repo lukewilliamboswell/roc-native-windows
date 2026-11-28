@@ -19,7 +19,9 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance"]
+# `bench` is the host benchmark app (scripts/bench.roc). It is checked and
+# built with the examples but not shipped or listed in the README.
+examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "bench"]
 
 windows_targets = [
 	{ roc: "x64mingw", rust: "x86_64-pc-windows-gnullvm", zig: "x86_64-windows-gnu" },
@@ -87,7 +89,7 @@ check! = |roc| {
 	step!("roc-stable", ["fmt", "--check", "scripts"])?
 	step!(roc, ["fmt", "--check", "platform", "examples", "cli"])?
 	step!(roc, ["fmt", "--check", "tests/native-input/src"])?
-	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/release.roc", "scripts/serve.roc"] {
+	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/release.roc", "scripts/serve.roc", "scripts/bench.roc"] {
 		step!("roc-stable", ["test", file])?
 	}
 	check_glue!(roc)?
@@ -184,7 +186,7 @@ check_linked_features! = |path, example| {
 	if dlls.contains("winhttp.dll") != (example == "http") {
 		return Err("Unexpected WinHTTP import configuration: ${path}")
 	}
-	if dlls.contains("d3d11.dll") != ["files", "workers"].contains(example) {
+	if dlls.contains("d3d11.dll") != ["files", "workers", "bench"].contains(example) {
 		return Err("Unexpected Direct3D import configuration: ${path}")
 	}
 	Ok({})

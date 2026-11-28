@@ -506,6 +506,77 @@ the tree does not hold. The snapshot leaves that state out:
 If a difference is state like this, add it to that list in
 `native_snapshot.rs`. Otherwise fix the incremental path.
 
+[#benchmark-the-host]
+== Benchmark the host
+
+`blueprint run bench` measures how the host's work grows as an app gets
+bigger. It runs real apps through the spec runner and counts work, so its
+results do not depend on the machine. It needs a Windows desktop session
+and the x64 host in `platform/targets/x64mingw`.
+
+[source,powershell]
+----
+blueprint run bench
+blueprint run bench -- --large --no-examples
+blueprint run bench -- --only list --sizes 1000,2000,4000
+----
+
+The quick default runs every scenario at three small sizes, three times
+each, and then samples the examples. It takes about a minute. `--large`
+runs once at sizes up to 100,000 list rows and takes much longer.
+`--repeat N` sets the repeats, `--no-examples` skips the examples and
+`--examples-only` skips the sweep.
+
+`examples/bench` is one app with a scenario per dimension. Its boot
+storage picks the scenario and the size, and shared buttons change one
+row, a tenth of the rows or every row, reorder, filter, unmount and
+remount, switch the appearance and advance a shader. Each
+`tests/specs/*.scm` file is a scenario at a small size and passes as an
+ordinary spec. The harness rewrites the spec's `bench-size` setup and
+drops its assertions. It adds an `(expect-work (sync-visit >= 0))` probe
+after every step and runs the plan with `ROC_HOST_WORK_REPORT=1`, so each
+probe appends that step's counters to `work.txt`. A step followed by
+`await-work` shares its probe with the wait. `mount` is the work from
+startup to the first step.
+
+The harness writes three reports to `build/bench/`:
+
+`results.json`:: every counter of every step at every size, the run
+times, the fits and the example samples.
+`summary.md`:: regressions, flagged growth, run times and every fit.
+`examples.md`:: each example spec step ranked by its total work, and the
+three most expensive steps for each counter.
+
+Each fit is the least-squares slope of log(count + 1) against log(size)
+for one scenario, step and counter. A slope near 0 is constant work and
+near 1 is linear work. Above 1.15 is flagged `superlinear`. A step whose
+change has a fixed size, such as `click Change one`, is flagged
+`nonconstant` above 0.15. Pump ticks count timed polls and are never
+flagged or gated. Wall time is advisory.
+
+To add a scenario, add a case to `Bench.Scenario` and its view in
+`examples/bench/src/main.roc`, and add `tests/specs/NAME.scm` with
+`(setup (local-storage "bench-scenario" "NAME") (local-storage "bench-size" "N"))`.
+Add its quick and large sizes to `sizes_for` in `scripts/bench.roc`, and
+add a step to `constant_steps` if its change has a fixed size. Keep a
+process under 10,000 USER handles: every control is its own window.
+
+`bench/baseline.json` holds the fits of a quick run. Each run gates on
+it. A count that rises more than 10% plus two at any size fails, and so
+does a whole growth order that rises. Work on a step that had none also
+fails. A run reports the least count of its repeats, and the baseline
+keeps the greatest it saw, so worker timing does not fail the gate. A
+fall in growth order prints `IMPROVED`. Flags in the baseline record
+known-bad growth.
+
+Change the baseline only on purpose, in the commit that changes the work.
+Run `blueprint run bench -- --update-baseline`, which repeats each
+scenario six times, and review the diff. One fit is one line.
+
+`test --stage-native` also writes demo plans to `demo-plans/` beside
+`plans/`, so the harness can sample demos. Demos run without their `wait`
+steps.
+
 [#windows-diagnostics]
 == Diagnose a local Windows build
 

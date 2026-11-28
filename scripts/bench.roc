@@ -1,0 +1,854 @@
+#!/usr/bin/env roc-stable
+app [main!] {
+	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
+	roc: "nightly-2026-11-26-890d6c8",
+}
+
+import cli.Cmd
+import cli.Duration
+import cli.Env
+import cli.Monotonic
+import cli.OsStr
+import cli.Path
+import cli.Stderr
+import cli.Stdout
+import cli.System
+
+# Sweep the host's work counters as apps grow. Each scenario spec in
+# examples/bench/tests/specs is a template: the harness rewrites its
+# `bench-size` setup, adds a passing `expect-work` probe after each step and
+# runs it once with ROC_HOST_WORK_REPORT, which makes every probe append
+# the step's counters to work.txt. See
+# docs/contributing.adoc#benchmark-the-host.
+
+usage = "Usage: scripts/bench.roc -- [--large] [--repeat N] [--sizes N,N,...] [--only SCENARIO] [--no-examples | --examples-only] [--update-baseline] [--target x64mingw|arm64mingw]"
+
+examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance"]
+
+baseline_path = "bench/baseline.json"
+
+out_dir = "build/bench"
+
+Options : {
+	large : Bool,
+	repeats : U64,
+	sizes : List(U64),
+	only : Str,
+	sweep : Bool,
+	samples : Bool,
+	update : Bool,
+	target : Str,
+}
+
+defaults : Options
+defaults = { large: Bool.False, repeats: 3, sizes: [], only: "", sweep: Bool.True, samples: Bool.True, update: Bool.False, target: "x64mingw" }
+
+parse_options : List(Str), Options -> Try(Options, Str)
+parse_options = |args, options| match args {
+	[] => Ok(options)
+	["--large", .. as rest] => parse_options(rest, { ..options, large: Bool.True, repeats: 1 })
+	["--repeat", text, .. as rest] => match U64.from_str(text) {
+		Ok(count) if count > 0 => parse_options(rest, { ..options, repeats: count })
+		_ => Err("--repeat needs a positive count")
+	}
+	["--update-baseline", .. as rest] => parse_options(rest, { ..options, update: Bool.True })
+	["--no-examples", .. as rest] => parse_options(rest, { ..options, samples: Bool.False })
+	["--examples-only", .. as rest] => parse_options(rest, { ..options, sweep: Bool.False })
+	["--only", name, .. as rest] => parse_options(rest, { ..options, only: name, samples: Bool.False })
+	["--target", target, .. as rest] if ["x64mingw", "arm64mingw"].contains(target) => parse_options(rest, { ..options, target })
+	["--sizes", text, .. as rest] => {
+		sizes = text.split_on(",").map(|part| U64.from_str(part.trim()) ?? 0)
+		if sizes.len() < 2 or sizes.contains(0) {
+			Err("--sizes needs two or more positive sizes, such as 100,200,400")
+		} else {
+			parse_options(rest, { ..options, sizes })
+		}
+	}
+	_ => Err(usage)
+}
+
+## Sizes for each scenario: quick runs stay small enough for every pull
+## request, large runs reach the sizes real apps hit. One process holds at
+## most 10,000 USER handles, so scenarios with several windows per row stop
+## below that. A data grid mounts at most 1,024 rows, a tree holds at most
+## 4,096 nodes, and one batch can queue at most 64 image updates.
+sizes_for : Options, Str -> List(U64)
+sizes_for = |options, scenario| {
+	if (!options.sizes.is_empty()) return options.sizes
+	(quick, large) = match scenario {
+		"breadth" => ([64, 128, 256], [1000, 2000, 4000])
+		"depth" => ([8, 16, 32], [12, 24, 48, 96])
+		"list" => ([100, 200, 400], [12500, 25000, 50000, 100000])
+		"grid" => ([50, 100, 200], [128, 256, 512, 1024])
+		"tree" => ([100, 200, 400], [512, 1024, 2048, 4096])
+		"combo" => ([100, 200, 400], [2500, 5000, 10000])
+		"churn" => ([32, 64, 128], [300, 600, 1200, 2400])
+		"rate" => ([64, 128, 256], [1000, 2000, 4000])
+		"appearance" => ([32, 64, 128], [500, 1000, 2000])
+		"long-text" => ([500, 1000, 2000], [10000, 20000, 40000])
+		"packaged-font" => ([16, 32, 64], [250, 500, 1000])
+		"mixed-script" => ([32, 64, 128], [500, 1000, 2000])
+		"images" => ([16, 32, 64], [16, 32, 64])
+		"shader" => ([32, 64, 128], [500, 1000, 2000])
+		"effects" => ([16, 32, 64], [250, 500, 1000])
+		"windows" => ([4, 8, 16], [16, 32, 64])
+		_ => ([16, 32, 64], [256, 512, 1024])
+	}
+	if (options.large) large else quick
+}
+
+## Steps whose change does not grow with the app. Any growth in their
+## counters is flagged even when it is linear.
+constant_steps = ["click Change one", "click Advance shader", "tick-interval 100"]
+
+main! = |args| {
+	values = args.map(OsStr.display).drop_if(|arg| arg == "--")
+	match run!(values) {
+		Ok(code) => if (code == 0) Ok({}) else Err(Exit(code))
+		Err(message) => {
+			warn!(message)
+			Err(Exit(2))
+		}
+	}
+}
+
+run! = |args| {
+	parsed = parse_options(args, defaults)?
+	# A baseline keeps the greatest count it saw, so it takes more repeats.
+	options = if (parsed.update) { ..parsed, repeats: parsed.repeats.max(6) } else parsed
+	match System.target!().os() {
+		Windows(_) => {}
+		_ => return Err("Run the bench task on Windows: it drives the native spec runner.")
+	}
+	roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
+	mkdir!(out_dir)?
+	revision = git_revision!()
+	started = Monotonic.now!()
+	sweeps = if (options.sweep) sweep!(roc, options)? else []
+	sampled = if (options.samples) sample_examples!(roc, options)? else []
+	elapsed = Monotonic.now!().since(started).to_millis()
+	fits = sweeps.join_map(fit_scenario)
+	baseline = read_baseline!()?
+	comparison = if (options.large) { regressions: [], notes: ["Large runs are not gated: the baseline holds quick sizes."] } else compare(fits, baseline)
+	mode = if (options.large) "large" else "quick"
+	write!("${out_dir}/results.json", results_json({ revision, mode, elapsed, sweeps, fits, comparison, sampled }))?
+	if options.sweep {
+		write!("${out_dir}/summary.md", summary_md({ revision, mode, elapsed, sweeps, fits, comparison }))?
+		say!("Wrote ${out_dir}/results.json and ${out_dir}/summary.md.")
+	}
+	if options.samples {
+		write!("${out_dir}/examples.md", examples_md(revision, sampled))?
+		say!("Wrote ${out_dir}/examples.md.")
+	}
+	say!("Finished in ${(elapsed // 1000).to_str()} s.")
+	if options.update {
+		if (options.large or !options.sweep or !options.only.is_empty() or !options.sizes.is_empty()) return Err("--update-baseline needs a full quick sweep with the default sizes")
+		mkdir!("bench")?
+		write!(baseline_path, baseline_json(mode, fits))?
+		say!("Updated ${baseline_path} from this ${mode} run. Commit it with the change that moved it.")
+		return Ok(0)
+	}
+	for line in comparison.notes {
+		say!(line)
+	}
+	if comparison.regressions.is_empty() {
+		Ok(0)
+	} else {
+		for line in comparison.regressions {
+			warn!("REGRESSION ${line}")
+		}
+		warn!("${comparison.regressions.len().to_str()} regressions against ${baseline_path}. Fix them, or run with --update-baseline in the commit that accepts them.")
+		Ok(1)
+	}
+}
+
+# ── Plans ──────────────────────────────────────────────────────────────
+
+Step : { line : Str, column : Str, command : Str, args : List(Str) }
+
+Plan : { mode : Str, name : Str, setup : List(Step), steps : List(Step) }
+
+## The CLI's plan framing (cli/windows.roc `spec_encode`): NUL-terminated
+## fields, then per step its line, column, field count and fields.
+decode_plan : List(U8) -> Try(Plan, Str)
+decode_plan = |bytes| {
+	fields = bytes.split_on(0).map(Str.from_utf8_lossy).drop_last(1)
+	match fields {
+		["roc-windows-spec 1", mode, name, .. as rest] => {
+			steps = decode_steps(rest, [])?
+			Ok({ mode, name, setup: steps.keep_if(is_setup), steps: steps.drop_if(is_setup) })
+		}
+		_ => Err("not a roc-windows-spec 1 plan")
+	}
+}
+
+decode_steps : List(Str), List(Step) -> Try(List(Step), Str)
+decode_steps = |fields, steps| match fields {
+	[] => Ok(steps)
+	[line, column, count, command, .. as rest] => {
+		width = (U64.from_str(count) ?? 0).minus_saturated(1)
+		if (rest.len() < width) return Err("truncated plan step at line ${line}")
+		decode_steps(rest.drop_first(width), steps.append({ line, column, command, args: rest.take_first(width) }))
+	}
+	_ => Err("truncated plan")
+}
+
+encode_plan : Plan, List(Step) -> List(U8)
+encode_plan = |plan, steps| {
+	header = ["roc-windows-spec 1", plan.mode, plan.name]
+	fields = plan.setup.concat(steps).fold(
+		header,
+		|out, step| out.concat([step.line, step.column, (step.args.len() + 1).to_str(), step.command]).concat(step.args),
+	)
+	fields.fold([], |bytes, field| bytes.concat(field.to_utf8()).append(0))
+}
+
+is_setup = |step| step.command.starts_with("setup-")
+
+with_size : Plan, U64 -> Plan
+with_size = |plan, size| {
+	..plan,
+	setup: plan.setup.map(
+		|step| match step.args {
+			["bench-size", _] if step.command == "setup-local-storage" => { ..step, args: ["bench-size", size.to_str()] }
+			_ => step
+		},
+	),
+}
+
+scenario_name : Plan -> Str
+scenario_name = |plan|
+	plan.setup.find_first(|step| step.command == "setup-local-storage" and step.args.first() == Ok("bench-scenario")).map_ok(|step| step.args.last() ?? plan.name) ?? plan.name
+
+## A short name for a step: its command and the last label of its locator.
+step_label : Step -> Str
+step_label = |step| {
+	locator = match step.args {
+		[count, .. as rest] => {
+			pairs = U64.from_str(count) ?? 0
+			if (pairs > 0 and rest.len() >= 2 * pairs) Ok((rest.get(2 * pairs - 1) ?? "", rest.drop_first(2 * pairs))) else Err(NoLocator)
+		}
+		[] => Err(NoLocator)
+	}
+	detail = match locator {
+		Ok((label, rest)) => Str.join_with([label].concat(rest), " ")
+		Err(NoLocator) => Str.join_with(step.args, " ")
+	}
+	short = if (detail.count_utf8_bytes() > 48) "${Str.from_utf8_lossy(detail.to_utf8().take_first(45))}..." else detail
+	if (short.is_empty()) step.command else "${step.command} ${short}"
+}
+
+## Repeated labels get a counter, so each step keeps its own series.
+unique_labels : List(Str) -> List(Str)
+unique_labels = |labels|
+	labels.map_with_index(
+		|label, index| {
+			seen = labels.take_first(index).keep_if(|earlier| earlier == label).len()
+			if (seen == 0) label else "${label} #${(seen + 1).to_str()}"
+		},
+	)
+
+# ── Running the native host ────────────────────────────────────────────
+
+Work : List((Str, U64))
+
+Measure : { label : Str, run_ms : U64, work : Try(Work, Str) }
+
+## Build the scenario executable and write its plans with the CLI itself.
+stage! = |roc, dir, target| {
+	cmd = command(roc, ["../../cli/windows.roc", "--", "test", "--stage-native", "--skip-expects", "--target", target])
+		.cwd(Path.utf8(dir))
+		.env(OsStr.from_str("ROC_WINDOWS_ROC"), OsStr.from_str(roc))
+		.stdout(Capture)
+		.stderr(Capture)
+		.output_limit(MaxBytes(4_000_000))
+	outcome = cmd.run!() ? |error| "${dir}: could not stage scenarios: ${Str.inspect(error)}"
+	if (outcome.status != Exited(0)) return Err("${dir}: staging failed: ${Str.from_utf8_lossy(outcome.stderr_bytes)}${Str.from_utf8_lossy(outcome.stdout_bytes)}")
+	name = Path.utf8(dir).filename().map_ok(Path.display) ?? dir
+	exe = Path.absolute!(Path.utf8("${dir}/build/spec-executables/${target}/${name}.exe")) ? |error| "${dir}: ${Str.inspect(error)}"
+	Ok(exe)
+}
+
+read_plans! = |dir| {
+	if (!(Path.is_dir!(Path.utf8(dir)) ?? Bool.False)) return Ok([])
+	files = Path.list!(Path.utf8(dir)) ? |error| "Could not list ${dir}: ${Str.inspect(error)}"
+	var $plans = []
+	for file in files.map(Path.display).keep_if(|name| name.ends_with(".plan")).sort_with(compare_text) {
+		bytes = Path.read_bytes!(Path.utf8(file)) ? |error| "Could not read ${file}: ${Str.inspect(error)}"
+		plan = decode_plan(bytes) ? |problem| "${file}: ${problem}"
+		$plans = $plans.append(plan)
+	}
+	Ok($plans)
+}
+
+## Run the plan's setup and `steps` once in a fresh workspace. With
+## ROC_HOST_WORK_REPORT set, every `expect-work` step appends the work of
+## the step before it to work.txt there, one line each.
+run_plan! = |exe, app_dir, plan, steps| {
+	work_dir = "${out_dir}/run"
+	Path.delete_all!(Path.utf8(work_dir)) ?? {}
+	mkdir!(work_dir)?
+	workspace = Path.absolute!(Path.utf8(work_dir)) ? |error| Str.inspect(error)
+	plan_file = workspace.join("plan.bin")
+	write_bytes!(plan_file, encode_plan(plan, steps))?
+	started = Monotonic.now!()
+	result = Cmd.new(exe.to_os_str())
+		.cwd(Path.utf8(app_dir))
+		.env(OsStr.from_str("ROC_WINDOWS_SPEC"), plan_file.to_os_str())
+		.env(OsStr.from_str("ROC_WINDOWS_SPEC_OUT"), workspace.to_os_str())
+		.env(OsStr.from_str("ROC_WINDOWS_SPEC_RECORD"), OsStr.from_str(""))
+		.env(OsStr.from_str("ROC_WINDOWS_SPEC_VERIFY"), OsStr.from_str(""))
+		.env(OsStr.from_str("ROC_HOST_WORK_REPORT"), OsStr.from_str("1"))
+		.stdin(Null)
+		.stdout(Capture)
+		.stderr(Capture)
+		.timeout(Duration.seconds(1800))
+		.output_limit(MaxBytes(1_000_000))
+		.run!()
+	ms = Monotonic.now!().since(started).to_millis()
+	outcome = match result {
+		Ok(output) if Str.from_utf8_lossy(output.stdout_bytes).contains("roc-windows-spec 1 done") => Ok({})
+		Ok(output) => Err(first_line(Str.from_utf8_lossy(output.stderr_bytes)))
+		Err(error) => Err("the run did not complete: ${Str.inspect(error)}")
+	}
+	report = Path.read_utf8!(workspace.join("work.txt")) ?? ""
+	Ok({ ms, outcome, reports: report.split_on("\n").map(Str.trim).drop_if(Str.is_empty).map(read_work) })
+}
+
+## One work.txt line: `set-window-pos=3 sync-visit=40`, or `none`.
+read_work : Str -> Work
+read_work = |line|
+	line.split_on(" ").keep_oks(
+		|pair| match pair.split_on("=") {
+			[name, value] => U64.from_str(value).map_ok(|count| (name, count))
+			_ => Err(NotACounter)
+		},
+	)
+
+first_line = |text| {
+	line = (text.trim().split_on("\n").first() ?? "").trim()
+	if (line.is_empty()) "the run ended without completing" else line.drop_prefix("roc-native-windows: ")
+}
+
+## A passing work check: it records the work of the step before it.
+probe : Step
+probe = { line: "1", column: "1", command: "expect-work", args: ["sync-visit", ">=", "0"] }
+
+## Measure the mount and each step `measured` accepts in one run, with a
+## probe at the start and after each of those steps. A step just before
+## `await-work` shares its probe with the wait, so work that finishes on a
+## worker counts once whichever side of the wait it lands. A step just
+## before `expect-exit` keeps no probe, because the exit must follow it.
+measure_plan! = |exe, app_dir, plan, steps, measured| {
+	labels = unique_labels(steps.map(step_label))
+	indexed = steps.map_with_index(|step, index| (step, index))
+	next = |index| (steps.get(index + 1) ?? probe).command
+	probed = |index, step| measured(step) and next(index) != "expect-exit" and next(index) != "await-work"
+	with_probes = indexed.fold([probe], |out, (step, index)| if (probed(index, step)) out.append(step).append(probe) else out.append(step))
+	# A wait that closes a measured step reports under that step's name.
+	label_at = |index, step|
+		if step.command == "await-work" and index > 0 and measured(steps.get(index - 1) ?? probe) {
+			labels.get(index - 1) ?? step.command
+		} else {
+			labels.get(index) ?? step.command
+		}
+	names = ["mount"].concat(indexed.keep_oks(|(step, index)| if (probed(index, step)) Ok(label_at(index, step)) else Err(Skipped)))
+	run = run_plan!(exe, app_dir, plan, with_probes)?
+	failure = match run.outcome {
+		Ok({}) => "the step did not report"
+		Err(problem) => problem
+	}
+	Ok(names.map_with_index(|label, index| { label, run_ms: run.ms, work: run.reports.get(index).map_err(|_| failure) }))
+}
+
+# ── Sweeps ─────────────────────────────────────────────────────────────
+
+## `steps` holds the least count of each counter over the repeats and
+## `highs` the greatest.
+Point : { size : U64, steps : List(Measure), highs : List(Measure) }
+
+Sweep : { scenario : Str, points : List(Point) }
+
+sweep! = |roc, options| {
+	say!("+ stage examples/bench")
+	exe = stage!(roc, "examples/bench", options.target)?
+	plans = read_plans!("examples/bench/build/spec-executables/${options.target}/plans")?
+	selected = plans.keep_if(|plan| options.only.is_empty() or scenario_name(plan) == options.only)
+	if (selected.is_empty()) return Err("No bench scenario matches ${options.only}")
+	var $sweeps = []
+	for plan in selected {
+		name = scenario_name(plan)
+		# Assertions are written for the template's size, so sweeps drop them.
+		steps = plan.steps.drop_if(|step| step.command.starts_with("expect-"))
+		var $points = []
+		var $stopped = Bool.False
+		for size in sizes_for(options, name) {
+			if !$stopped {
+				var $runs = []
+				for _ in (0.U64).until(options.repeats) {
+					$runs = $runs.append(measure_plan!(exe, "examples/bench", with_size(plan, size), steps, |_| Bool.True)?)
+				}
+				measures = combine($runs, U64.min)
+				failure = measures.find_first(|m| m.work.is_err())
+				line = match failure {
+					Ok(m) => "FAILED at ${m.label}: ${problem_of(m.work)}"
+					Err(_) => "ok"
+				}
+				run_ms = (measures.first() ?? { label: "", run_ms: 0, work: Ok([]) }).run_ms
+				say!("  ${name} n=${size.to_str()}: run ${run_ms.to_str()} ms, ${line}")
+				$points = $points.append({ size, steps: measures, highs: combine($runs, U64.max) })
+				$stopped = failure.is_ok()
+			}
+		}
+		$sweeps = $sweeps.append({ scenario: name, points: $points })
+	}
+	Ok($sweeps)
+}
+
+## Per step and counter, the least or greatest count over repeated runs.
+## Work that depends on when a worker finishes varies between runs, so the
+## gate compares this run's least count with the baseline's greatest.
+combine : List(List(Measure)), (U64, U64 -> U64) -> List(Measure)
+combine = |runs, pick| {
+	first = runs.first() ?? []
+	first.map_with_index(
+		|m, index| {
+			others = runs.drop_first(1).keep_oks(|run| run.get(index))
+			names = others.fold((m.work ?? []).map(|(name, _)| name), |all, other| (other.work ?? []).fold(all, |seen, (name, _)| if (seen.contains(name)) seen else seen.append(name)))
+			work = m.work.map_ok(|_| names.map(|name| (name, others.fold(counter_of(m, name), |kept, other| if (other.work.is_ok()) pick(kept, counter_of(other, name)) else kept))))
+			{ ..m, work, run_ms: others.fold(m.run_ms, |low, other| low.min(other.run_ms)) }
+		},
+	)
+}
+
+# ── Growth fits ────────────────────────────────────────────────────────
+
+Fit : {
+	scenario : Str,
+	step : Str,
+	counter : Str,
+	sizes : List(U64),
+	counts : List(U64),
+	highs : List(U64),
+	slope : F64,
+	flag : Str,
+}
+
+counter_of : Measure, Str -> U64
+counter_of = |m, name| match m.work {
+	Ok(work) => work.find_first(|(counter, _)| counter == name).map_ok(|(_, count)| count) ?? 0
+	Err(_) => 0
+}
+
+fit_scenario : Sweep -> List(Fit)
+fit_scenario = |sweep| {
+	labels = (sweep.points.first() ?? { size: 0, steps: [], highs: [] }).steps.map(|m| m.label)
+	labels.join_map(
+		|label| {
+			# Only sizes where this step produced a report count.
+			series = sweep.points.keep_oks(
+				|point| match point.steps.find_first(|m| m.label == label) {
+					Ok(m) if m.work.is_ok() => Ok((point.size, m, point.highs.find_first(|high| high.label == label) ?? m))
+					_ => Err(Missing)
+				},
+			)
+			names = series.fold([], |all, (_, _, m)| (m.work ?? []).fold(all, |seen, (name, _)| if (seen.contains(name)) seen else seen.append(name)))
+			if (series.len() < 2) return []
+			names.map(
+				|name| {
+					sizes = series.map(|(size, _, _)| size)
+					counts = series.map(|(_, m, _)| counter_of(m, name))
+					highs = series.map(|(_, _, m)| counter_of(m, name))
+					s = slope(sizes, counts)
+					{ scenario: sweep.scenario, step: label, counter: name, sizes, counts, highs, slope: s, flag: flag_for(label, name, s) }
+				},
+			)
+		},
+	)
+}
+
+## Pump ticks count timed polls, so their growth says more about the
+## machine's scheduling than the host and is never flagged.
+flag_for : Str, Str, F64 -> Str
+flag_for = |label, counter, s|
+	if counter == "pump-tick" {
+		""
+	} else if s > 1.15 {
+		"superlinear"
+	} else if s > 0.15 and constant_steps.any(|step| label.starts_with(step)) {
+		"nonconstant"
+	} else {
+		""
+	}
+
+## The least-squares slope of log(count + 1) against log(size). Counts that
+## do not move give exactly zero.
+slope : List(U64), List(U64) -> F64
+slope = |sizes, counts| {
+	if (counts.all(|count| count == (counts.first() ?? 0))) return 0
+	xs = sizes.map(|size| ln(U64.to_f64(size)))
+	ys = counts.map(|count| ln(U64.to_f64(count) + 1))
+	n = U64.to_f64(xs.len())
+	mx = xs.fold(0, |sum, x| sum + x) / n
+	my = ys.fold(0, |sum, y| sum + y) / n
+	pairs = xs.map_with_index(|x, index| (x - mx, (ys.get(index) ?? my) - my))
+	num = pairs.fold(0, |sum, (dx, dy)| sum + dx * dy)
+	den = pairs.fold(0, |sum, (dx, _)| sum + dx * dx)
+	if (den == 0) 0 else num / den
+}
+
+## Natural log for positive values: halve into [1, 2), then sum the atanh series.
+ln : F64 -> F64
+ln = |x| {
+	if (x <= 0) return 0
+	var $m = x
+	var $k = 0.F64
+	while $m >= 2 {
+		$m = $m / 2
+		$k = $k + 1
+	}
+	while $m < 1 {
+		$m = $m * 2
+		$k = $k - 1
+	}
+	t = ($m - 1) / ($m + 1)
+	var $term = t
+	var $sum = 0.F64
+	var $odd = 1.F64
+	while $odd < 60 {
+		$sum = $sum + $term / $odd
+		$term = $term * t * t
+		$odd = $odd + 2
+	}
+	2 * $sum + $k * 0.6931471805599453
+}
+
+## The nearest whole growth order, for gating: 0 constant, 1 linear, 2 quadratic.
+order : F64 -> U64
+order = |s| (s + 0.5).floor_to_u64_try() ?? 0
+
+hundredths : F64 -> Str
+hundredths = |value| {
+	scaled = ((if (value < 0) -value else value) * 100 + 0.5).floor_to_u64_try() ?? 0
+	part = scaled % 100
+	sign = if (value < 0 and scaled > 0) "-" else ""
+	"${sign}${(scaled // 100).to_str()}.${if (part < 10) "0" else ""}${part.to_str()}"
+}
+
+order_name : F64 -> Str
+order_name = |s| "~n^${order(s).to_str()}"
+
+# ── Baseline ───────────────────────────────────────────────────────────
+
+Baseline : List({ scenario : Str, step : Str, counter : Str, sizes : List(U64), counts : List(U64), highs : List(U64), slope : F64 })
+
+## One fit per line, so a diff of the baseline reads as a list of changes.
+baseline_json : Str, List(Fit) -> Str
+baseline_json = |mode, fits| {
+	lines = fits.map(
+		|fit| "    {${json_field("scenario", json_str(fit.scenario))}, ${json_field("step", json_str(fit.step))}, ${json_field("counter", json_str(fit.counter))}, ${json_field("sizes", json_nums(fit.sizes))}, ${json_field("counts", json_nums(fit.counts))}, ${json_field("highs", json_nums(fit.highs))}, ${json_field("slope", hundredths(fit.slope))}, ${json_field("flag", json_str(fit.flag))}}",
+	)
+	"{\n  \"mode\": ${json_str(mode)},\n  \"fits\": [\n${Str.join_with(lines, ",\n")}\n  ]\n}\n"
+}
+
+read_baseline! = || {
+	if (!(Path.is_file!(Path.utf8(baseline_path)) ?? Bool.False)) return Ok([])
+	text = Path.read_utf8!(Path.utf8(baseline_path)) ? |error| "Could not read ${baseline_path}: ${Str.inspect(error)}"
+	Ok(parse_baseline(text))
+}
+
+parse_baseline : Str -> Baseline
+parse_baseline = |text|
+	text.split_on("\n").keep_oks(
+		|line| {
+			scenario = json_text(line, "scenario")?
+			Ok({
+				scenario,
+				step: json_text(line, "step")?,
+				counter: json_text(line, "counter")?,
+				sizes: json_list(line, "sizes"),
+				counts: json_list(line, "counts"),
+				highs: json_list(line, "highs"),
+				slope: F64.from_str(json_raw(line, "slope") ?? "0") ?? 0,
+			})
+		},
+	)
+
+## Read a field written by baseline_json. Names and labels hold no quotes.
+json_raw : Str, Str -> Try(Str, [Missing])
+json_raw = |line, name| match line.split_on("\"${name}\": ") {
+	[_, rest, ..] => Ok((rest.split_on(",").first() ?? "").split_on("}").first() ?? "")
+	_ => Err(Missing)
+}
+
+json_text : Str, Str -> Try(Str, [Missing])
+json_text = |line, name| match line.split_on("\"${name}\": \"") {
+	[_, rest, ..] => Ok(rest.split_on("\"").first() ?? "")
+	_ => Err(Missing)
+}
+
+json_list : Str, Str -> List(U64)
+json_list = |line, name| match line.split_on("\"${name}\": [") {
+	[_, rest, ..] => (rest.split_on("]").first() ?? "").split_on(",").keep_oks(|part| U64.from_str(part.trim()))
+	_ => []
+}
+
+Comparison : { regressions : List(Str), notes : List(Str) }
+
+## Counts and growth orders gate; timings and pump ticks, which count
+## timed polls, never do. A count may rise by 10%
+## plus two before it counts as a regression, which absorbs pump ticks that
+## depend on scheduling.
+compare : List(Fit), Baseline -> Comparison
+compare = |fits, baseline| {
+	if (baseline.is_empty()) return { regressions: [], notes: ["No ${baseline_path} yet: run with --update-baseline to record one."] }
+	known = |scenario, step| baseline.any(|entry| entry.scenario == scenario and entry.step == step)
+	fits.fold(
+		{ regressions: [], notes: [] },
+		|acc, fit| {
+			if (fit.counter == "pump-tick") return acc
+			name = "${fit.scenario} / ${fit.step} / ${fit.counter}"
+			match baseline.find_first(|entry| entry.scenario == fit.scenario and entry.step == fit.step and entry.counter == fit.counter) {
+				Ok(entry) => {
+					rising = fit.sizes.map_with_index(|size, index| (size, fit.counts.get(index) ?? 0)).keep_oks(
+						|(size, count)| {
+							before = if (entry.sizes.contains(size)) entry.highs.get(index_of(entry.sizes, size)) ?? (entry.counts.get(index_of(entry.sizes, size)) ?? count) else count
+							if (count > before + before // 10 + 2) Ok("${count.to_str()} at n=${size.to_str()} (was ${before.to_str()})") else Err(Fine)
+						},
+					)
+					steeper = entry.sizes == fit.sizes and order(fit.slope) > order(entry.slope)
+					problems = rising.concat(if (steeper) ["growth ${order_name(fit.slope)} (slope ${hundredths(fit.slope)}, was ${hundredths(entry.slope)})"] else [])
+					better = entry.sizes == fit.sizes and order(fit.slope) < order(entry.slope)
+					{
+						regressions: if (problems.is_empty()) acc.regressions else acc.regressions.append("${name}: ${Str.join_with(problems, ", ")}"),
+						notes: if (better) acc.notes.append("IMPROVED ${name}: growth ${order_name(fit.slope)} (was ${order_name(entry.slope)})") else acc.notes,
+					}
+				}
+				Err(_) if known(fit.scenario, fit.step) and fit.counts.any(|count| count > 2) =>
+					{ ..acc, regressions: acc.regressions.append("${name}: new work ${json_nums(fit.counts)} at ${json_nums(fit.sizes)}") }
+				Err(_) => acc
+			}
+		},
+	)
+}
+
+index_of : List(U64), U64 -> U64
+index_of = |list, value| list.map_with_index(|item, index| (item, index)).find_first(|(item, _)| item == value).map_ok(|(_, index)| index) ?? 0
+
+# ── Example samples ────────────────────────────────────────────────────
+
+Sample : { example : Str, spec : Str, mode : Str, steps : List(Measure) }
+
+## Run every example's tests and demos once and record each step's work.
+## Demos run without their `wait` pauses, which only pace a recording, and
+## the specs' own `expect-work` budgets give way to the probes.
+sample_examples! = |roc, options| {
+	var $samples = []
+	for example in examples {
+		dir = "examples/${example}"
+		say!("+ stage ${dir}")
+		exe = stage!(roc, dir, options.target)?
+		staged = "${dir}/build/spec-executables/${options.target}"
+		plans = read_plans!("${staged}/plans")?.concat(read_plans!("${staged}/demo-plans")?)
+		for plan in plans {
+			steps = plan.steps.drop_if(|step| step.command == "expect-work" or (plan.mode == "demo" and step.command == "wait"))
+			measures = measure_plan!(exe, dir, plan, steps, |step| !step.command.starts_with("expect-"))?
+			failed = measures.keep_if(|m| m.work.is_err()).len()
+			say!("  ${example}: ${plan.name}: ${measures.len().to_str()} steps${if (failed > 0) ", stopped at a failure" else ""}")
+			$samples = $samples.append({ example, spec: plan.name, mode: plan.mode, steps: measures })
+		}
+	}
+	Ok($samples)
+}
+
+## Counters that each stand for real native or tree work, used to rank steps.
+weight : Work -> U64
+weight = |work| work.fold(0, |sum, (name, count)| if (["pump-tick", "class-name", "system-query"].contains(name)) sum else sum + count)
+
+examples_md : Str, List(Sample) -> Str
+examples_md = |revision, samples| {
+	rows = samples.join_map(|sample| sample.steps.keep_oks(|m| m.work.map_ok(|work| { sample, m, work })))
+	ranked = rows.sort_with(|a, b| compare_u64(weight(b.work), weight(a.work)))
+	top = |work| {
+		sorted = work.sort_with(|(_, a), (_, b)| compare_u64(b, a)).take_first(4)
+		Str.join_with(sorted.map(|(name, count)| "${name} ${count.to_str()}"), ", ")
+	}
+	table = ranked.take_first(60).map(
+		|row| "| ${row.sample.example} | ${md(row.sample.spec)} | ${md(row.m.label)} | ${weight(row.work).to_str()} | ${top(row.work)} |",
+	)
+	counters = rows.fold([], |all, row| row.work.fold(all, |seen, (name, _)| if (seen.contains(name)) seen else seen.append(name))).sort_with(compare_text)
+	leaders = counters.map(
+		|name| {
+			best = rows.sort_with(|a, b| compare_u64(count_in(b.work, name), count_in(a.work, name))).take_first(3)
+			cells = best.map(|row| "${row.sample.example}: ${md(row.m.label)} (${count_in(row.work, name).to_str()})")
+			"| `${name}` | ${Str.join_with(cells, "; ")} |"
+		},
+	)
+	failures = samples.join_map(|sample| sample.steps.keep_if(|m| m.work.is_err()).map(|m| "* ${sample.example} / ${md(sample.spec)} / ${md(m.label)}: ${md(problem_of(m.work))}"))
+	Str.join_with(
+		[
+			"# Example step costs",
+			"",
+			"Host ${revision}. Each row is one spec step's work: its input, the sync it caused and the pump after it. `mount` is the startup to the first step. Weight is the sum of every counter except pump ticks, class names and system queries. Every step of a spec is measured in one run, so the report has no per-step time.",
+			"",
+			"## Most expensive steps",
+			"",
+			"| Example | Spec | Step | Weight | Top counters |",
+			"|---|---|---|---:|---|",
+		]
+			.concat(table)
+			.concat(["", "## Top steps per counter", "", "| Counter | Steps |", "|---|---|"])
+			.concat(leaders)
+			.concat(if (failures.is_empty()) [] else ["", "## Steps that did not report", ""].concat(failures))
+			.concat([""]),
+		"\n",
+	)
+}
+
+count_in : Work, Str -> U64
+count_in = |work, name| work.find_first(|(counter, _)| counter == name).map_ok(|(_, count)| count) ?? 0
+
+# ── Reports ────────────────────────────────────────────────────────────
+
+summary_md = |report| {
+	flagged = report.fits.keep_if(|fit| !fit.flag.is_empty() and fit.counts.any(|count| count > 2)).sort_with(|a, b| compare_f64(b.slope, a.slope))
+	fit_row = |fit| "| ${fit.scenario} | ${md(fit.step)} | `${fit.counter}` | ${hundredths(fit.slope)} | ${order_name(fit.slope)} | ${Str.join_with(fit.counts.map(U64.to_str), ", ")} | ${fit.flag} |"
+	timing = report.sweeps.join_map(
+		|sweep| sweep.points.map(
+			|point| {
+				run = point.steps.first().map_ok(|m| m.run_ms.to_str()) ?? "-"
+				"| ${sweep.scenario} | ${point.size.to_str()} | ${run} |"
+			},
+		),
+	)
+	Str.join_with(
+		[
+			"# Host benchmark",
+			"",
+			"Host ${report.revision}, ${report.mode} sizes, ${(report.elapsed // 1000).to_str()} s. Slopes fit log(count + 1) against log(size). Flags: `superlinear` above 1.15; `nonconstant` above 0.15 for a step whose change has a fixed size.",
+			"",
+			"## Regressions against bench/baseline.json",
+			"",
+		]
+			.concat(if (report.comparison.regressions.is_empty()) ["None."] else report.comparison.regressions.map(|line| "* ${md(line)}"))
+			.concat(report.comparison.notes.map(|line| "* ${md(line)}"))
+			.concat(["", "## Flagged growth", "", "| Scenario | Step | Counter | Slope | Order | Counts | Flag |", "|---|---|---|---:|---|---|---|"])
+			.concat(flagged.map(fit_row))
+			.concat(["", "## Wall time (advisory)", "", "| Scenario | Size | Run ms |", "|---|---:|---:|"])
+			.concat(timing)
+			.concat(["", "## Every fit", "", "| Scenario | Step | Counter | Slope | Order | Counts | Flag |", "|---|---|---|---:|---|---|---|"])
+			.concat(report.fits.map(fit_row))
+			.concat([""]),
+		"\n",
+	)
+}
+
+results_json = |report| {
+	measure_json = |m| {
+		work = match m.work {
+			Ok(counters) => json_field("work", "{${Str.join_with(counters.map(|(name, count)| json_field(name, count.to_str())), ", ")}}")
+			Err(problem) => json_field("error", json_str(problem))
+		}
+		"{${json_field("step", json_str(m.label))}, ${work}}"
+	}
+	sweeps = report.sweeps.map(
+		|sweep| {
+			points = sweep.points.map(|point| "{${json_field("size", point.size.to_str())}, ${json_field("run_ms", (point.steps.first().map_ok(|m| m.run_ms) ?? 0).to_str())}, ${json_field("steps", "[${Str.join_with(point.steps.map(measure_json), ", ")}]")}}")
+			"    {${json_field("scenario", json_str(sweep.scenario))}, ${json_field("points", "[\n      ${Str.join_with(points, ",\n      ")}]")}}"
+		},
+	)
+	fits = report.fits.map(
+		|fit| "    {${json_field("scenario", json_str(fit.scenario))}, ${json_field("step", json_str(fit.step))}, ${json_field("counter", json_str(fit.counter))}, ${json_field("sizes", json_nums(fit.sizes))}, ${json_field("counts", json_nums(fit.counts))}, ${json_field("slope", hundredths(fit.slope))}, ${json_field("order", order(fit.slope).to_str())}, ${json_field("flag", json_str(fit.flag))}}",
+	)
+	samples = report.sampled.map(
+		|sample| "    {${json_field("example", json_str(sample.example))}, ${json_field("spec", json_str(sample.spec))}, ${json_field("mode", json_str(sample.mode))}, ${json_field("steps", "[${Str.join_with(sample.steps.map(measure_json), ", ")}]")}}",
+	)
+	list = |items| if (items.is_empty()) "[]" else "[\n${Str.join_with(items, ",\n")}\n  ]"
+	strings = |items| "[${Str.join_with(items.map(json_str), ", ")}]"
+	Str.join_with(
+		[
+			"{",
+			"  ${json_field("host", json_str(report.revision))},",
+			"  ${json_field("mode", json_str(report.mode))},",
+			"  ${json_field("elapsed_ms", report.elapsed.to_str())},",
+			"  ${json_field("regressions", strings(report.comparison.regressions))},",
+			"  ${json_field("sweeps", list(sweeps))},",
+			"  ${json_field("fits", list(fits))},",
+			"  ${json_field("examples", list(samples))}",
+			"}",
+			"",
+		],
+		"\n",
+	)
+}
+
+json_field = |name, value| "${json_str(name)}: ${value}"
+
+json_nums = |values| "[${Str.join_with(values.map(U64.to_str), ", ")}]"
+
+json_str : Str -> Str
+json_str = |text| "\"${text.replace_each("\\", "\\\\").replace_each("\"", "\\\"").replace_each("\n", "\\n").replace_each("\r", "\\r").replace_each("\t", "\\t")}\""
+
+md = |text| text.replace_each("|", "\\|").replace_each("\n", " ")
+
+# ── Helpers ────────────────────────────────────────────────────────────
+
+compare_u64 = |a, b| if (a < b) Before else if (a > b) After else Same
+
+compare_f64 : F64, F64 -> [Before, After, Same]
+compare_f64 = |a, b| if (a < b) Before else if (a > b) After else Same
+
+compare_text = |a, b| compare_bytes(a.to_utf8(), b.to_utf8())
+
+compare_bytes : List(U8), List(U8) -> [Before, After, Same]
+compare_bytes = |a, b| match (a, b) {
+	([], []) => Same
+	([], _) => Before
+	(_, []) => After
+	([x, .. as xs], [y, .. as ys]) => if (x < y) Before else if (x > y) After else compare_bytes(xs, ys)
+}
+
+git_revision! = || {
+	outcome = command("git", ["rev-parse", "--short", "HEAD"]).stdout(Capture).stderr(Capture).run!()
+	match outcome {
+		Ok(output) if output.status == Exited(0) => Str.from_utf8_lossy(output.stdout_bytes).trim()
+		_ => "unknown"
+	}
+}
+
+problem_of : Try(a, Str) -> Str
+problem_of = |result| match result {
+	Ok(_) => ""
+	Err(problem) => problem
+}
+
+say! = |text| Stdout.line!(text) ?? {}
+
+warn! = |text| Stderr.line!(text) ?? {}
+
+command = |program, args| Cmd.new(OsStr.from_str(program)).args(args.map(OsStr.from_str))
+
+mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| "Could not create ${dir}: ${Str.inspect(error)}")
+
+write! = |path, text| write_bytes!(Path.utf8(path), text.to_utf8())
+
+write_bytes! = |path, bytes| Path.write_bytes!(path, bytes).map_err(|error| "Could not write ${path.display()}: ${Str.inspect(error)}")
+
+expect decode_plan(encode_plan({ mode: "test", name: "a", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, [probe])) == Ok({ mode: "test", name: "a", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [probe] })
+expect with_size({ mode: "test", name: "a", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, 64).setup.first().map_ok(|step| step.args) == Ok(["bench-size", "64"])
+expect step_label({ line: "1", column: "1", command: "click", args: ["1", "button", "Change one"] }) == "click Change one"
+expect step_label({ line: "1", column: "1", command: "tick-interval", args: ["100"] }) == "tick-interval 100"
+expect step_label({ line: "1", column: "1", command: "select", args: ["2", "window", "Main", "tabs", "Pages", "about"] }) == "select Pages about"
+expect unique_labels(["a", "b", "a"]) == ["a", "b", "a #2"]
+expect read_work("invalidate=2 sync-visit=7") == [("invalidate", 2), ("sync-visit", 7)]
+expect read_work("none") == []
+expect first_line("roc-native-windows: 3:5: click: no button matches\n") == "3:5: click: no button matches"
+expect hundredths(slope([100, 200, 400], [100, 200, 400])) == "0.99"
+expect hundredths(slope([100, 200, 400], [7, 7, 7])) == "0.00"
+expect order(slope([10, 20, 40], [100, 400, 1600])) == 2
+expect hundredths(ln(8)) == "2.08"
+expect hundredths(-0.004) == "0.00"
+expect hundredths(-1.25) == "-1.25"
+expect parse_baseline(baseline_json("quick", [{ scenario: "list", step: "click Change one", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 5], slope: 0.25, flag: "" }])) == [{ scenario: "list", step: "click Change one", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 5], slope: 0.25 }]
+expect compare([{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 40], highs: [3, 40], slope: 3, flag: "" }], [{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 4], slope: 0.25 }]).regressions.len() == 1
+expect parse_options(["--large", "--sizes", "1,2"], defaults).map_ok(|options| (options.large, options.sizes)) == Ok((Bool.True, [1, 2]))

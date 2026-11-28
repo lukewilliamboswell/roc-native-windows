@@ -411,19 +411,17 @@ test! = |options| {
 	Stdout.line!("Validated ${paths.len().to_str()} spec files.")?
 
 	tests = $scenarios.keep_if(|scenario| scenario.mode == TestMode)
+	demos = $scenarios.keep_if(|scenario| scenario.mode == DemoMode)
 	own = windows_target!()
-	if (tests.is_empty()) return Ok({})
 	if options.stage_native {
+		if (tests.is_empty() and demos.is_empty()) return Ok({})
 		built = build_with_metadata!(options.target, settings, ScenarioRunner)?
-		plans = Path.utf8("${built.dir}/plans")
-		Path.create_all!(plans)?
-		for scenario in tests {
-			name = scenario_filename(scenario.path)
-			if (!valid_asset_name(name)) return Err(SpecProblem(scenario.path, "Expected a Windows-safe scenario file name"))
-			Path.write_bytes!(plans.join("${name}.plan"), spec_encode(scenario))?
-		}
-		return Stdout.line!("Staged ${tests.len().to_str()} Win32 scenarios in ${built.dir}.")
+		# Demos go to their own directory, so a runner of `plans` stays on tests.
+		stage_plans!("${built.dir}/plans", tests)?
+		stage_plans!("${built.dir}/demo-plans", demos)?
+		return Stdout.line!("Staged ${tests.len().to_str()} Win32 scenarios and ${demos.len().to_str()} demos in ${built.dir}.")
 	}
+	if (tests.is_empty()) return Ok({})
 	if options.check or own.is_empty() {
 		return Stdout.line!("${tests.len().to_str()} Win32 scenarios require a native test run on Windows.")
 	}
@@ -447,6 +445,18 @@ test! = |options| {
 	}
 	Stdout.line!("Executed ${tests.len().to_str()} Win32 scenarios. ${$failed.to_str()} failed.")?
 	if ($failed == 0) Ok({}) else Err(SpecSuiteFailed($failed))
+}
+
+stage_plans! = |dir, scenarios| {
+	if (scenarios.is_empty()) return Ok({})
+	plans = Path.utf8(dir)
+	Path.create_all!(plans)?
+	for scenario in scenarios {
+		name = scenario_filename(scenario.path)
+		if (!valid_asset_name(name)) return Err(SpecProblem(scenario.path, "Expected a Windows-safe scenario file name"))
+		Path.write_bytes!(plans.join("${name}.plan"), spec_encode(scenario))?
+	}
+	Ok({})
 }
 
 record! : Str, RecordFormat, Str => Try({}, _)

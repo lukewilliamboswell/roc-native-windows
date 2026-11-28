@@ -1,0 +1,15 @@
+(test "breadth"
+  (setup (local-storage "bench-scenario" "breadth") (local-storage "bench-size" "12"))
+  (steps
+    (expect-visible (text "breadth: 12"))
+    (expect-visible (button "Press Item 11: 0"))
+    (click (button "Change one"))
+    (expect-visible (text "Item 0: 1"))
+    (click (button "Change tenth"))
+    (expect-visible (text "Item 10: 1"))
+    (click (button "Change all"))
+    (expect-visible (text "Item 11: 1"))
+    (click (button "Reorder"))
+    (click (button "Filter"))
+    (expect-absent (text "Item 11: 1"))
+    (expect-visible (text "Item 10: 2"))))
