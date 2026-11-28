@@ -559,7 +559,21 @@ fn perform(
         ("expect-work", triples) => {
             // Let the previous step's work settle before reading it.
             pump(windows, capture, started)?;
-            crate::work::check(&crate::work::since_mark(), triples)
+            let work = crate::work::since_mark();
+            // The CLI keeps a passing spec's output to itself, so the report
+            // goes next to the step's other artifacts.
+            if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+                use std::io::Write;
+                let report = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(capture.output.join("work.txt"))
+                    .and_then(|mut file| writeln!(file, "{work}"));
+                if let Err(error) = report {
+                    eprintln!("could not write the work report: {error}");
+                }
+            }
+            crate::work::check(&work, triples)
         }
         ("screenshot", [stem]) => {
             capture.screenshot(windows.default.ok_or("no live window to capture")?, stem)

@@ -389,7 +389,7 @@ impl Node {
 }
 
 /// What view commands changed since the last `Tree::take_changes`. Every
-/// key here is live. Sync does not consume this yet (Stage 4).
+/// key here is live. `Surface::sync_changed` syncs exactly these.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Changes {
     /// Nodes created, or whose text, attributes or listeners changed value.

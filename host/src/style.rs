@@ -1102,7 +1102,7 @@ pub(crate) mod native {
         }
     }
 
-    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Paint {
         pub(crate) background: COLORREF,
         foreground: COLORREF,
@@ -1117,6 +1117,11 @@ pub(crate) mod native {
     }
 
     impl StyledWindow {
+        /// What the window paints with now.
+        pub(crate) fn paint(&self) -> Paint {
+            *self.paint
+        }
+
         pub(crate) fn new(hwnd: HWND, paint: Paint) -> Result<Self> {
             let mut paint = Box::new(paint);
             // SAFETY: The Box address stays live until the subclass is detached.

@@ -268,6 +268,12 @@ value. Test windows stay hidden unless the spec takes a screenshot, so
 `paint` is usually zero there. Budget the calls that cause painting
 instead. See xref:contributing.adoc#work-budgets[Budget native work].
 
+A sync visits only what the step changed, so `sync-visit`, `style-visit`
+and `layout-visit` make tight budgets: `(sync-visit <= 2)` holds however
+large the window grows. Set `ROC_HOST_WORK_REPORT=1` to append each
+`expect-work` step's work to `work.txt` in the spec's artifacts
+directory.
+
 Set `ROC_WINDOWS_SPEC_VERIFY=fresh` to compare every step's windows with a
 fresh mount of the same tree. See
 xref:contributing.adoc#host-oracles[Check the host against oracles].

@@ -37,6 +37,17 @@ thread_local! {
     static SHADOW: RefCell<BTreeMap<usize, Shadow>> = const { RefCell::new(BTreeMap::new()) };
     static INVALIDATED: RefCell<Vec<(usize, RECT)>> = const { RefCell::new(Vec::new()) };
     static FONT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static COVERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with whole-window invalidations skipped when `covered`: the
+/// caller has redrawn, or is about to redraw, the window and every child,
+/// and no paint can run before that redraw does.
+pub(crate) fn covered<R>(covered: bool, f: impl FnOnce() -> R) -> R {
+    let outer = COVERED.with(|cell| cell.replace(covered));
+    let result = f();
+    COVERED.with(|cell| cell.set(outer));
+    result
 }
 
 fn shadow(hwnd: HWND, update: impl FnOnce(&mut Shadow)) {
@@ -79,6 +90,9 @@ pub(crate) fn set_window_pos(
 
 /// Invalidate the whole client area, erasing first when `erase` is set.
 pub(crate) fn invalidate(hwnd: HWND, erase: bool) -> bool {
+    if COVERED.with(std::cell::Cell::get) {
+        return true;
+    }
     touch(
         if erase {
             Op::InvalidateErase

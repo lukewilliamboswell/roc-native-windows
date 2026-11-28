@@ -6,9 +6,10 @@
     (toggle (toggle-switch "Notifications"))
     (expect-checked (toggle-switch "Notifications") false)
     (set-slider (slider "Volume") 80)
-    ; A volume change repaints the slider and its progress bar only. The
-    ; arrange that follows reuses every text measurement and measures each
-    ; subtree once (it measured 219 texts in 164 layout visits before).
+    ; A volume change syncs and restyles the slider and its progress bar
+    ; only, and lays nothing out: neither changes size. Before incremental
+    ; sync every tick visited the whole window: sync-visit=90
+    ; style-visit=105 layout-visit=65 arrange=1 collection-scan=20.
     (expect-work
       (invalidate <= 1)
       (invalidate-erase = 0)
@@ -18,7 +19,11 @@
       (dwm-set = 0)
       (repaint-message <= 5)
       (measure-text = 0)
-      (layout-visit <= 65))
+      (sync-visit <= 2)
+      (style-visit <= 2)
+      (layout-visit = 0)
+      (arrange = 0)
+      (collection-scan = 0))
     (expect-progress (progress-bar "Volume level") (determinate 80 100))
     (expect-selection (list-box "Recent files") "report")
     (select (list-box "Recent files") "budget")

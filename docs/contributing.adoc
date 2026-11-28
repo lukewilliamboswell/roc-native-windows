@@ -238,8 +238,11 @@ tests read the rectangles back with `native::take_invalidated`.
 
 Budget tests live in `host/src/test_host.rs`. `TestHost::mount` builds
 a tree with `wire_builder::Commands` and mounts it in a hidden native
-window. `apply` runs one batch and sync the way `App::apply` does and
-returns its `Work`. Assert the work with `work.at_most(&[(Op::SetWindowPos, 0)])`,
+window. `apply` runs one batch and its incremental sync
+(`SurfaceRegistry::sync_changed`) the way `App::apply` does and returns
+its `Work`. `TestHost::reference` mounts a host that syncs every batch
+with the full reference walk instead, to measure what a change cost
+before incremental sync. Assert the work with `work.at_most(&[(Op::SetWindowPos, 0)])`,
 or check which windows the batch touched with `touched(Op::Invalidate)`.
 Set `ROC_HOST_WORK_REPORT=1` to print each batch's work.
 
@@ -266,7 +269,7 @@ Some counters measure host work beyond Win32 calls:
 |===
 |Counter |Counts
 
-|`surface-sync` |native syncs of the whole tree after one or more turns
+|`surface-sync` |native syncs after one or more turns, incremental or full
 |`pump-tick` |pump polls; an idle app makes none
 |`font-verify` |full-file checks of a packaged font against the selected face
 |`icon-decode` |`.ico` asset reads and decodes for buttons and toolbars
@@ -281,7 +284,19 @@ effect answers and measure one pump tick.
 In a spec, `(expect-work ...)` asserts the previous step's work. See
 xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
 that hold now and would fail on the regression they guard. Check that
-by reverting the fix locally.
+by reverting the fix locally. With `ROC_HOST_WORK_REPORT=1`, each
+`expect-work` step also appends its work to `work.txt` in the spec's
+artifacts directory, since the CLI keeps a passing spec's output to
+itself. Set `ROC_WINDOWS_FULL_SYNC=1` as well to measure the same steps
+with the full reference walk.
+
+Sync work is bounded by the change, not the window, so a budget can
+name visits. `sync-visit` and `style-visit` count the nodes a sync
+visited and restyled, and `layout-visit` the nodes layout measured or
+placed. An unchanged batch visits nothing. A one-leaf change visits one
+node, and lays the window out only when the leaf's size can change.
+`one_leaf_change_does_constant_work` checks that with `assert_scales` at
+100, 200 and 400 controls. Only a new palette restyles every control.
 
 [#property-tests]
 == Check layout against its reference model
@@ -292,7 +307,9 @@ each node (a stack, panel, tabs, drop target or leaf control) and
 with a fixed-pitch fake measurer on any OS. `view.rs` implements both
 over the wire tree, the mounted controls and an HDC. Layout memoises each
 node's measurement for the whole arrange, and `TextCache` keeps text
-measurements across arranges, keyed by node, text, font and width.
+measurements across arranges, keyed by node, text, font and width. After
+an incremental sync, `layout::Memo` keeps node measurements across
+arranges too, less those of the changed nodes and their ancestors.
 
 `host/src/layout/reference.rs` keeps the original naive algorithm as the
 specification. The property test in `host/src/layout/tests.rs` builds
@@ -385,8 +402,36 @@ Change recording::
 `Tree::changes` (taken with `take_changes`) records the nodes created or
 changed in value, and the parents whose children changed. Setting a value
 to what it already is records nothing. `Tree::revision` and
-`structure_revision` let callers cache what they read. Sync does not
-consume the change set yet.
+`structure_revision` let callers cache what they read, and
+`Node::subtree_revision` lets a collection skip an unchanged subtree.
+The host takes the changes once per sync, so coalesced turns sync with
+their union.
+
+Incremental sync::
+`Surface::sync_changed` syncs only what `Tree::changes` names, and
+`Surface::sync` is the full walk it must match (see
+xref:architecture.adoc#incremental-sync[Incremental sync]).
+`host/src/sync_differential.rs` checks them against each other. It
+mounts the same random UI in two hidden windows, one synced
+incrementally and one with the full walk, and applies random batches of
+edits to both: inserted subtrees of stacks, panels, tab pages, texts,
+buttons, checkboxes, switches, sliders, fields, progress bars, option
+lists and list views; removals and moves; attributes that change
+content, size, enabled state and colour; texts; and appearance changes.
+After every batch the two windows' `NativeSnapshot`s and the placements
+of their last arrange must be equal. A batch that fails must fail in
+both, which ends the case as it would end the app. A failure shrinks
+with ddmin and prints its seed and case. `ROC_HOST_ITERS` sets the
+number of batches (default 300). `ROC_WINDOWS_FULL_SYNC=1` makes a real
+app use the full walk, to tell an incremental sync bug from an app bug.
++
+When you change what a control reads during sync, keep the two in step:
+anything `Nodes::item` or `flex` reads is part of a node's layout
+fingerprint, and state that changes outside a sync must drop that
+node's fingerprint, as `refresh_grid` and the civil field commit do.
+`resumed_memo_matches_a_fresh_layout` in `host/src/layout/tests.rs`
+checks that a layout memo kept across arranges, with the changed node
+and its ancestors invalidated, places exactly as a fresh layout.
 
 Fuzz smoke::
 `oracle/smoke.rs` feeds real, generated and mutated command streams
@@ -418,8 +463,8 @@ Every random test prints `ROC_HOST_SEED=0x...` and the case number when it
 fails. Replay a failure with that seed, for example
 `ROC_HOST_SEED=0x1234 cargo test --manifest-path host/Cargo.toml tree_matches`, with the printed seed in place of `0x1234`.
 `ROC_HOST_ITERS` sets the number of cases. The defaults are 300 model and
-plan cases and 2,000 fuzz inputs. Before a change to `wire.rs` or
-`windows.rs`, run once with `ROC_HOST_ITERS=20000`. Set
+plan cases and 2,000 fuzz inputs. Before a change to `wire.rs`, `windows.rs`
+or the sync in `view.rs`, run once with `ROC_HOST_ITERS=20000`. Set
 `ROC_HOST_WORK_REPORT=1` to print the scaling points and the generators'
 statistics.
 
@@ -432,7 +477,7 @@ size and the same decoded images. The runner then compares a
 `NativeSnapshot` of each synced window with its twin
 (`host/src/native_snapshot.rs`). Per view, the snapshot holds the class,
 text, rect in the parent's client area, visibility, enabled state, button
-check state and slider position. Per parent, it holds the z-order of the
+check state, slider position and the colours the view was styled with. Per parent, it holds the z-order of the
 mounted children. Views are keyed by tree key. The verify work is left out
 of `expect-work` counts, and the twin leaves the synced window's text
 measurement cache intact, so a step after it measures what it would have.

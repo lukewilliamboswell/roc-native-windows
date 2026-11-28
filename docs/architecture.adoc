@@ -21,6 +21,47 @@ worker retains textures and coalesces pending changes for each view.
 It reads back the committed frame for compositing in the native child
 window. Screenshots and recordings use that same frame.
 
+[#incremental-sync]
+=== Incremental sync
+
+The wire tree records what each batch of commands changed
+(`Tree::changes`): the nodes created or changed in value, and the parents
+whose children changed. Every node also carries the newest revision of
+any change below it. After a batch, `SurfaceRegistry::sync_changed`
+skips every window whose declaration has no newer change, so editing one
+window leaves the others alone. In a window it changes, `Surface::sync_changed`
+does work in proportion to the change:
+
+* It syncs only the changed and created nodes and the parents whose
+  children changed. A text change syncs the control that shows the text.
+  A change inside a list, grid, tree, option list, toolbar or shader
+  syncs that control, which reads its own rows. A collection whose
+  subtree revision is unchanged since its last read skips its rows.
+* It restyles every control only when the palette changes. Otherwise it
+  restyles the synced controls. A panel whose background changes
+  restyles its subtree too, since its children sit on that colour.
+* It lays the window out again only when a synced node's layout
+  description changes: its text, label, children, visibility, size
+  attributes, font or native metrics. The layout then reuses every
+  measurement except those of the changed nodes and their ancestors. A
+  resize, a DPI or font change, or a change made outside a sync, such as a
+  data grid's status line, lays the window out from scratch.
+* It saves and restores focus only when a node's children change or the
+  focused control or one of its ancestors changes.
+
+Raster updates land before the batch's one sync. An image whose pixels
+arrive shows them at its laid-out size, and the sync visits nothing else
+in the window.
+
+The full walk, `Surface::sync`, is the reference. It visits every node,
+restyles every control and lays the window out again. A surface's first
+sync uses it, and so do the spec verify mode's fresh twins.
+`ROC_WINDOWS_FULL_SYNC=1` makes every batch use it, to tell an
+incremental sync bug from an app bug or to measure what incremental sync
+saves. The differential test in `host/src/sync_differential.rs` and the
+spec verify mode check that both give the same native state. See
+xref:contributing.adoc#host-oracles[Check the host against oracles].
+
 [#event-pump]
 === The event pump
 

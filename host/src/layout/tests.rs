@@ -812,3 +812,73 @@ fn planted(specs: &[Spec]) -> bool {
             })
     })
 }
+
+/// One change to a generated tree for the memo test: a node's shape
+/// replaced, or a node and its subtree removed.
+fn mutate(rng: &mut Rng, specs: &mut Vec<Spec>) -> Key {
+    let index = rng.index(specs.len());
+    let key = specs[index].key;
+    match &mut specs[index].shape {
+        Shape::Leaf { .. } => specs[index].shape = leaf(rng),
+        Shape::Stack {
+            padding, spacing, ..
+        } => {
+            *padding = rng.range(0, 16);
+            *spacing = rng.range(0, 12);
+        }
+        Shape::Panel { padding, fill } => {
+            *padding = rng.range(0, 16);
+            *fill = rng.chance(30);
+        }
+        _ if index > 0 => {
+            let parent = specs[index].parent.unwrap();
+            specs.remove(index);
+            return parent;
+        }
+        _ => {}
+    }
+    key
+}
+
+// The memo a sync keeps across arranges must give exactly a fresh
+// layout's placements once the changed node and its ancestors are
+// invalidated, at the same width or a new one, as Surface::arrange relies
+// on after an incremental sync.
+#[test]
+fn resumed_memo_matches_a_fresh_layout() {
+    let seed = rng::seed() ^ 0x3e30;
+    let mut rng = Rng::new(seed);
+    for iteration in 0..rng::iterations(2000) / 4 {
+        let (mut specs, case) = case(&mut rng);
+        let mut memo = Memo::default();
+        let mut width = case.width;
+        for step in 0..6 {
+            let tree = Tree::build(&specs);
+            let Some(root) = tree.root else { break };
+            let mut fake = Fake::default();
+            let mut out = Vec::new();
+            let mut layout = Layout::resume(&tree, &mut fake, case.dpi, memo);
+            let size = layout.place_root(root, width, &mut out);
+            memo = layout.into_memo();
+            memo.sweep();
+            let (fresh_size, fresh, _, _) = optimised(&tree, Case { width, ..case });
+            assert_eq!(
+                (size, &out),
+                (fresh_size, &fresh),
+                "iteration {iteration} step {step} (ROC_HOST_SEED={:#x}): a resumed memo placed differently",
+                seed ^ 0x3e30
+            );
+            // Change one node and invalidate it and its ancestors.
+            let parents: BTreeMap<Key, Option<Key>> =
+                specs.iter().map(|spec| (spec.key, spec.parent)).collect();
+            let mut at = Some(mutate(&mut rng, &mut specs));
+            while let Some(key) = at {
+                memo.invalidate(key);
+                at = parents.get(&key).copied().flatten();
+            }
+            if rng.chance(25) {
+                width = (width + rng.range(-40, 40)).max(1);
+            }
+        }
+    }
+}

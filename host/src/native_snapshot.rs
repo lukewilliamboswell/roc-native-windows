@@ -3,7 +3,8 @@
 //!
 //! Per mounted view it records the control class, its text, its rect in
 //! the parent's client area, `WS_VISIBLE` and `WS_DISABLED`, the check
-//! state of buttons and the position of sliders, and per parent the
+//! state of buttons, the position of sliders and the colours the view was
+//! styled with, and per parent the
 //! z-order of its mounted children. Views are keyed by tree `Key`, which a
 //! twin synced from the same tree shares, never by HWND.
 //!
@@ -35,6 +36,8 @@ pub(crate) struct ViewState {
     visible: bool,
     enabled: bool,
     state: Option<isize>,
+    /// The colours the view was styled with.
+    style: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -149,6 +152,7 @@ impl NativeSnapshot {
                     visible,
                     enabled: style & WS_DISABLED == 0,
                     state,
+                    style: surface.spec_style(key),
                 },
             );
             if !parents.contains(&parent) {

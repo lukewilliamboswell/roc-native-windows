@@ -148,9 +148,13 @@ pub(crate) mod native {
             })
         }
 
-        pub(crate) fn update(&mut self, declaration: StatusDeclaration<'_>) {
+        /// Take the declared texts and widths, and say whether any changed.
+        /// They reach the native bar at the next `arrange`.
+        pub(crate) fn update(&mut self, declaration: StatusDeclaration<'_>) -> bool {
+            let mut changed = false;
             if self.primary != declaration.primary {
                 self.primary = declaration.primary.into();
+                changed = true;
             }
             if !self
                 .trailing
@@ -163,7 +167,9 @@ pub(crate) mod native {
                     .into_iter()
                     .map(|(text, width)| (text.into(), width))
                     .collect();
+                changed = true;
             }
+            changed
         }
 
         pub(crate) fn font(&self, font: HFONT) {

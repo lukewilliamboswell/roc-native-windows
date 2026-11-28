@@ -11,7 +11,7 @@ use crate::style::native::{
     buffered, progress_fill, slider_fill, switch_layout, switch_pixels,
 };
 use crate::view::{wide, window_text};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -197,7 +197,14 @@ const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: i32 = 19;
 
 /// Apply the title bar, scrollbar theme and erase brush of a top-level
 /// window or owned dialog.
-pub(crate) fn frame(window: HWND, palette: &Palette, brush: HBRUSH, previous: Option<bool>) {
+/// Colour the frame for the palette. Returns whether it redrew the frame
+/// and every child, as a switch between light and dark does.
+pub(crate) fn frame(
+    window: HWND,
+    palette: &Palette,
+    brush: HBRUSH,
+    previous: Option<bool>,
+) -> bool {
     let dark = palette.dark();
     set_colors(
         window,
@@ -237,11 +244,31 @@ pub(crate) fn frame(window: HWND, palette: &Palette, brush: HBRUSH, previous: Op
     // DWMWA_COLOR_DEFAULT does not fit 24 bits, so the flag marks it.
     let default =
         u32::from(caption == DWMWA_COLOR_DEFAULT) | u32::from(text == DWMWA_COLOR_DEFAULT) << 1;
+    let old = pair(window, CAPTION).map(|(caption, text, flags)| {
+        (
+            if flags & 1 != 0 {
+                DWMWA_COLOR_DEFAULT
+            } else {
+                caption
+            },
+            if flags & 2 != 0 {
+                DWMWA_COLOR_DEFAULT
+            } else {
+                text
+            },
+        )
+    });
     if set_pair(window, CAPTION, Some((caption, text)), default as usize) {
-        set_dword(window, DWMWA_CAPTION_COLOR, caption);
-        set_dword(window, DWMWA_TEXT_COLOR, text);
+        // Write only the colour that changed (paint-9).
+        if old.is_none_or(|(old, _)| old != caption) {
+            set_dword(window, DWMWA_CAPTION_COLOR, caption);
+        }
+        if old.is_none_or(|(_, old)| old != text) {
+            set_dword(window, DWMWA_TEXT_COLOR, text);
+        }
     }
-    if previous.is_some_and(|previous| previous != dark) {
+    let redraw = previous.is_some_and(|previous| previous != dark);
+    if redraw {
         // The caption only repaints with dark mode after a frame change.
         crate::native::set_window_pos(
             window,
@@ -257,6 +284,7 @@ pub(crate) fn frame(window: HWND, palette: &Palette, brush: HBRUSH, previous: Op
             RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
         );
     }
+    redraw
 }
 
 /// The native theme class a stock control should use for the scheme.
@@ -2239,12 +2267,19 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line: HB
 #[derive(Default)]
 pub(crate) struct Brushes {
     brushes: BTreeMap<COLORREF, HBRUSH>,
-    used: Vec<COLORREF>,
+    /// The colours asked for since `begin`.
+    used: BTreeSet<COLORREF>,
 }
 
 impl Brushes {
+    /// Start a full restyle, after which `sweep` keeps only the brushes it
+    /// asked for. Restyling one control between sweeps keeps every brush.
+    pub(crate) fn begin(&mut self) {
+        self.used.clear();
+    }
+
     pub(crate) fn get(&mut self, color: COLORREF) -> HBRUSH {
-        self.used.push(color);
+        self.used.insert(color);
         // SAFETY: GDI owns the brush until Brushes deletes it.
         *self
             .brushes

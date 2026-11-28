@@ -288,8 +288,6 @@ impl App {
         }
         let mut references = Vec::new();
         let mut attachments = Vec::new();
-        // Sync does not read the change set yet (Stage 4); keep it per batch.
-        self.tree.take_changes();
         // The tree records whether any child list changed, including an
         // element's text replacing its children (opcode 12).
         let structure = self.tree.structure_revision();
@@ -395,7 +393,14 @@ impl App {
             }
         }
         self.publish_rasters(images);
-        self.surface.sync(&self.tree)?;
+        // The changes of every turn since the last flush, so coalesced
+        // turns sync once with their union.
+        let changes = self.tree.take_changes();
+        if full_sync() {
+            self.surface.sync(&self.tree)?;
+        } else {
+            self.surface.sync_changed(&self.tree, &changes)?;
+        }
         self.reconcile_input();
         self.private.extend(bindings);
         for (op, id) in references {
@@ -1089,6 +1094,15 @@ fn read_reference(op: u8, reader: &mut Reader<'_>) -> Result<()> {
         _ => return Err(format!("unknown reference operation {op}")),
     }
     Ok(())
+}
+
+/// `ROC_WINDOWS_FULL_SYNC=1` syncs every batch with the full reference
+/// walk instead of only what changed, to tell an incremental sync bug from
+/// an app bug, or to measure what incremental sync saves.
+fn full_sync() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL
+        .get_or_init(|| std::env::var_os("ROC_WINDOWS_FULL_SYNC").is_some_and(|value| value == "1"))
 }
 
 pub(crate) fn enabled_flag(value: &str) -> bool {

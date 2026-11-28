@@ -112,32 +112,63 @@ struct CachedPlan {
     previous_mode: Option<bool>,
     structure: u64,
     revision: u64,
+    /// What the plan read from each of `plan.dependencies`, in order.
+    signatures: Vec<u64>,
+}
+
+/// What a window plan reads from a declaration node: every attribute but
+/// the appearance, which only the window's own sync reads, and its
+/// close-request listener. Tags and children are covered by the
+/// structure revision.
+fn signature(tree: &Tree, key: Key) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let node = tree.node(key);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (name, value) in &node.attrs {
+        if name != "appearance" {
+            (name, value).hash(&mut hasher);
+        }
+    }
+    format!("{:?}", tree.mounted_event(key, "close-request")).hash(&mut hasher);
+    hasher.finish()
 }
 
 impl PlanCache {
     /// Make the cached plan current for `tree`, reading it again only when
-    /// something it depends on changed. On error the old plan stays.
+    /// something it depends on changed. A dependency newer than the plan
+    /// still counts as unchanged while what the plan reads from it is, so
+    /// an appearance change reads no plan. On error the old plan stays.
     fn refresh(&mut self, tree: &Tree, previous_mode: Option<bool>) -> Result<()> {
-        let fresh = self.0.as_ref().is_some_and(|cached| {
+        if let Some(cached) = &mut self.0 {
             // A plan read as the first one is stricter than a later read.
             let mode = cached.previous_mode == previous_mode
                 || (cached.previous_mode.is_none() && previous_mode == Some(cached.plan.managed));
-            mode && cached.structure == tree.structure_revision()
-                && cached
-                    .plan
-                    .dependencies
-                    .iter()
-                    .all(|&key| tree.node(key).revision() <= cached.revision)
-        });
-        if !fresh {
-            let plan = WindowPlan::read(tree, previous_mode)?;
-            self.0 = Some(CachedPlan {
-                plan,
-                previous_mode,
-                structure: tree.structure_revision(),
-                revision: tree.revision(),
-            });
+            let fresh =
+                mode && cached.structure == tree.structure_revision()
+                    && cached.plan.dependencies.iter().zip(&cached.signatures).all(
+                        |(&key, &read)| {
+                            tree.node(key).revision() <= cached.revision
+                                || signature(tree, key) == read
+                        },
+                    );
+            if fresh {
+                cached.revision = tree.revision();
+                return Ok(());
+            }
         }
+        let plan = WindowPlan::read(tree, previous_mode)?;
+        let signatures = plan
+            .dependencies
+            .iter()
+            .map(|&key| signature(tree, key))
+            .collect();
+        self.0 = Some(CachedPlan {
+            plan,
+            previous_mode,
+            structure: tree.structure_revision(),
+            revision: tree.revision(),
+            signatures,
+        });
         Ok(())
     }
 
@@ -322,7 +353,7 @@ mod native {
     use crate::window::{create_window, window_proc};
     use crate::window_chrome::WindowDeclaration;
     use crate::window_icons::WindowIcons;
-    use crate::wire::{Key, ROOT, Tree};
+    use crate::wire::{Changes, Key, ROOT, Tree};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ops::{Deref, DerefMut};
     use std::ptr::null_mut;
@@ -592,6 +623,9 @@ mod native {
         modal: Option<Modal>,
         title: String,
         window: OwnedWindow,
+        /// The tree revision this window last synced at. While its
+        /// declaration's subtree is no newer, nothing it shows changed.
+        synced: u64,
     }
 
     impl Drop for Mounted {
@@ -682,7 +716,21 @@ mod native {
                 .collect())
         }
 
+        /// Sync every window with the whole tree: the reference for
+        /// `sync_changed`, and what a fresh mount does.
         pub(crate) fn sync(&mut self, tree: &Tree) -> Result<()> {
+            self.sync_with(tree, None)
+        }
+
+        /// Sync the windows `changes` touch, each with only what changed in
+        /// it. A window whose declaration's subtree did not change since its
+        /// last sync, and whose appearance and rasters did not either, is
+        /// not visited at all (reconcile-9).
+        pub(crate) fn sync_changed(&mut self, tree: &Tree, changes: &Changes) -> Result<()> {
+            self.sync_with(tree, Some(changes))
+        }
+
+        fn sync_with(&mut self, tree: &Tree, changes: Option<&Changes>) -> Result<()> {
             if self.exited {
                 return Ok(());
             }
@@ -767,6 +815,7 @@ mod native {
                             modal: None,
                             title: String::new(),
                             window,
+                            synced: 0,
                         },
                     );
                     opened.push(id);
@@ -776,26 +825,50 @@ mod native {
                     window.surface.title(&title);
                     window.title = title;
                 }
+                let redeclared = window.declaration != wanted;
                 window.declaration = wanted;
+                let scope = window
+                    .declaration
+                    .wrapper
+                    .unwrap_or(window.declaration.content);
+                let stale = changes.is_none()
+                    || redeclared
+                    || opened.contains(&id)
+                    || tree.node(id).subtree_revision() > window.synced
+                    || window.surface.rasters_pending()
+                    || inherited_appearance
+                        .is_some_and(|appearance| appearance != window.surface.appearance());
+                if !stale {
+                    self.order.push(id);
+                    continue;
+                }
                 let chrome = WindowDeclaration::read(
                     tree,
                     window.declaration.wrapper,
                     window.declaration.content,
                 )?;
                 let appearance = inherited_appearance.unwrap_or(chrome.appearance);
-                window
-                    .surface
-                    .sync(tree, chrome, self.plans.scopes().unwrap(), id, appearance)?;
+                let scopes = self.plans.scopes().unwrap();
+                let views_changed = match changes {
+                    Some(changes) => window
+                        .surface
+                        .sync_changed(tree, chrome, scopes, id, appearance, changes)?,
+                    None => {
+                        window.surface.sync(tree, chrome, scopes, id, appearance)?;
+                        true
+                    }
+                };
+                window.synced = tree.revision();
                 if let Some(taskbar) = &mut window.taskbar {
                     taskbar.update(window.surface.taskbar_progress());
                 }
-                let scope = window
-                    .declaration
-                    .wrapper
-                    .unwrap_or(window.declaration.content);
-                window
-                    .surface
-                    .register_file_drop(tree.event(scope, "drop").is_some());
+                if views_changed || changes.is_some_and(|changes| changes.changed.contains(&scope))
+                {
+                    window
+                        .surface
+                        .register_file_drop(tree.event(scope, "drop").is_some());
+                }
+                window.surface.refresh_automation_interaction();
                 self.order.push(id);
             }
             if self.order.is_empty() {
@@ -834,7 +907,6 @@ mod native {
                     }
                 }
             }
-            self.refresh_automation_interaction();
             Ok(())
         }
 
