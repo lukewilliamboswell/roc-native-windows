@@ -1064,7 +1064,7 @@ spec_screenshot_name = |name, pos|
 
 spec_locator_parts : SpecExpr -> Try(List(Str), SpecIssue)
 spec_locator_parts = |expr| {
-	kinds = ["button", "checkbox", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "toolbar", "toolbar-button", "tree-view", "slider", "shader-view"]
+	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "toolbar", "toolbar-button", "tree-view", "slider", "shader-view"]
 	match expr {
 		Form([Word("within", _), outer, inner], _) => {
 			left = spec_locator_parts(outer)?

@@ -83,6 +83,7 @@ for state, stores, and worker tasks.
 | `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder` and `enabled`
 | `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `enabled`, `mode` and `reference`
 | `Ui.checkbox` | Check box | Title, `checked`, `on_change`, optional `enabled`
+| `Ui.toggle_switch` | On/off switch (a check box to assistive technology) | Title, `checked`, `on_change`, optional `enabled`
 | `Ui.combo_box` | Selection-only drop-down | `label`, `choices`, `selected`, `on_select`, optional `enabled`
 | `Ui.list_box` | Single-selection list | `label`, `choices`, `selected`, `on_select`, optional `enabled` and `visible_rows` (default 6)
 | `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`
@@ -363,6 +364,12 @@ colors. Text keeps at least 4.5:1 contrast and outlines 3:1, whatever
 colors the app supplies. Owned dialogs inherit their window's appearance.
 Windows contrast themes use the system colors and ignore the scheme,
 palette and caption.
+
+`Ui.toggle_switch` draws a 40×20 DIP switch. When on, its track fills with
+the accent at 3:1 or better against the background. When off, it is outlined
+in the secondary tone. It mirrors right to left and uses system colors in
+contrast themes. Narrators read a check box with the Toggle pattern, and
+specs find it with `toggle-switch`.
 
 In dark windows, stock controls use the Windows dark control themes.
 Progress bars, sliders, date picker calendars and toolbar icons keep their

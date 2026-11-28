@@ -15,7 +15,7 @@ use crate::shader::{self, Inputs as ShaderInputs, ShaderView};
 use crate::slider::native::Slider;
 use crate::style::{
     Appearance,
-    native::{FontRole, Fonts, Paint, Palette, StyledWindow},
+    native::{FontRole, Fonts, Paint, Palette, StyledWindow, switch_width},
 };
 use crate::surface_input::native as surface_input;
 use crate::theme::{self, Brushes, ControlTheme};
@@ -61,6 +61,7 @@ pub(crate) enum Control {
     FileDropTarget,
     FolderButton,
     Checkbox,
+    ToggleSwitch,
     AggregateCheckbox,
     Edit,
     TextArea,
@@ -95,6 +96,7 @@ impl Control {
             "ui-file-drop-target" => Self::FileDropTarget,
             "ui-folder-button" => Self::FolderButton,
             "ui-checkbox" => Self::Checkbox,
+            "ui-toggle-switch" => Self::ToggleSwitch,
             "ui-aggregate-checkbox" => Self::AggregateCheckbox,
             "ui-text-field" => Self::Edit,
             "textarea" => Self::TextArea,
@@ -118,7 +120,10 @@ impl Control {
     }
 
     pub(crate) fn is_checkbox(self) -> bool {
-        matches!(self, Self::Checkbox | Self::AggregateCheckbox)
+        matches!(
+            self,
+            Self::Checkbox | Self::ToggleSwitch | Self::AggregateCheckbox
+        )
     }
 
     pub(crate) fn is_choice(self) -> bool {
@@ -137,6 +142,7 @@ impl Control {
             | Self::FileButton
             | Self::FolderButton
             | Self::Checkbox
+            | Self::ToggleSwitch
             | Self::AggregateCheckbox
             | Self::ListView
             | Self::DataGrid
@@ -203,7 +209,9 @@ impl Control {
                 (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
             }
             Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
-            Self::Checkbox => (0, w!("BUTTON"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
+            Self::Checkbox | Self::ToggleSwitch => {
+                (0, w!("BUTTON"), WS_TABSTOP | BS_AUTOCHECKBOX as u32)
+            }
             Self::AggregateCheckbox => (0, w!("BUTTON"), WS_TABSTOP | BS_3STATE as u32),
             Self::Edit | Self::DatePicker | Self::TimePicker => (
                 WS_EX_CLIENTEDGE,
@@ -1134,7 +1142,7 @@ impl Surface {
             .get(&key)
             .filter(|view| view.kind.is_checkbox())
             .ok_or("toggle requires a checkbox")?;
-        if view.kind == Control::Checkbox {
+        if matches!(view.kind, Control::Checkbox | Control::ToggleSwitch) {
             let checked = self.check_state(key) == "true";
             // SAFETY: Simulate the native auto-checkbox style before BN_CLICKED.
             unsafe { SendMessageW(view.handle, BM_SETCHECK, usize::from(!checked), 0) };
@@ -1208,7 +1216,7 @@ impl Surface {
             Control::TextArea if !edit_is_active(view.handle) => {
                 view.write_edit(&view.props.caption);
             }
-            Control::Checkbox | Control::AggregateCheckbox => {
+            Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
                 // SAFETY: The handle is a live check box owned by this thread.
                 let actual = unsafe { SendMessageW(view.handle, BM_GETCHECK, 0, 0) } as u32;
                 if actual != view.props.check_state {
@@ -1525,6 +1533,9 @@ impl Surface {
             let brush = self.brushes.get(fill);
             let chrome_brush = self.brushes.get(background);
             apply_colors(view, colors, brush, chrome_brush, background);
+            if view.kind == Control::ToggleSwitch {
+                theme::set_switch(view.handle, &self.palette, background);
+            }
         }
         for &child in &node.children {
             self.style_node(tree, child, background)?;
@@ -1772,7 +1783,7 @@ impl Surface {
                 }
                 let caption = match kind {
                     Control::Panel => String::new(),
-                    Control::Checkbox | Control::AggregateCheckbox => {
+                    Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
                         node.attr("title").unwrap_or("").into()
                     }
                     Control::Edit => node.attr("value").unwrap_or("").into(),
@@ -2530,6 +2541,10 @@ fn natural(
         Control::Checkbox | Control::AggregateCheckbox => {
             (text_width(dc, &view.props.caption) + dip(26), single_line)
         }
+        Control::ToggleSwitch => (
+            switch_width(dpi, text_width(dc, &view.props.caption)),
+            single_line,
+        ),
         Control::Edit | Control::DatePicker | Control::TimePicker | Control::ComboBox => {
             (max_width, single_line)
         }

@@ -361,6 +361,27 @@ Ui := [].{
 			[],
 		)
 
+	## A toggle switch sends its new on state as a Bool.
+	ToggleSwitchProps(ctx) := {
+		checked : Signal(ctx, Bool),
+		on_change : HandlerOf(ctx, Bool),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## An on/off switch with a text label. Assistive technology sees a check box.
+	toggle_switch : Signal(ctx, Str), ToggleSwitchProps(ctx) -> Elem(ctx)
+	toggle_switch = |title, props|
+		Engine.element(
+			"ui-toggle-switch",
+			[
+				Engine.attr_s("title", title),
+				Engine.attr_s("checked", props.checked.map(bool_word)),
+				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.on_checked(props.on_change),
+			],
+			[],
+		)
+
 	## The rendered state of an aggregate check box.
 	CheckState : [Unchecked, Checked, Mixed]
 

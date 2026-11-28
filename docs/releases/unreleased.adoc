@@ -16,6 +16,9 @@
 * `palette` sets app window, surface and text colors for each scheme, and
   `caption` colors the title bar. Derived colors keep readable contrast.
 * Appearance changes restyle a running window, including its dialogs.
+* `Ui.toggle_switch` adds an on/off switch. It takes the same title,
+  `checked` and `on_change` as `Ui.checkbox` and reads as a check box
+  to assistive technology.
 
 == Fixes
 
