@@ -35,7 +35,7 @@ pub(super) struct Entry {
 
 impl Entry {
     fn new(path: PathBuf) -> io::Result<Self> {
-        Self::from_path(&path, File::open(&path)?)
+        Self::open_picked(&path)
     }
 
     pub(super) fn open_picked(path: &Path) -> io::Result<Self> {
@@ -197,21 +197,29 @@ static HANDLES: std::sync::LazyLock<Mutex<Handles>> = std::sync::LazyLock::new(|
     })
 });
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+static LIVE_BOXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(super) fn next_token() -> u64 {
     NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(crate) fn register_handle_box(base: *mut c_void, token: u64) {
-    HANDLES.lock().unwrap().boxes.insert(base as usize, token);
+    let mut handles = HANDLES.lock().unwrap();
+    if handles.boxes.insert(base as usize, token).is_none() {
+        LIVE_BOXES.fetch_add(1, Ordering::Release);
+    }
 }
 
 pub(crate) fn released_box(base: *mut c_void) {
+    if LIVE_BOXES.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut handles = HANDLES.lock().unwrap();
-    if let Some(token) = handles.boxes.remove(&(base as usize))
-        && handles.files.contains_key(&token)
-    {
-        handles.released.push(token);
+    if let Some(token) = handles.boxes.remove(&(base as usize)) {
+        LIVE_BOXES.fetch_sub(1, Ordering::AcqRel);
+        if handles.files.contains_key(&token) {
+            handles.released.push(token);
+        }
     }
 }
 

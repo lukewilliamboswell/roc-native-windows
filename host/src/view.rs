@@ -669,10 +669,12 @@ impl Drop for View {
         // SAFETY: Children are owned by this surface and were created on
         // this thread. DestroyWindow also tolerates an already closed HWND.
         unsafe {
+            theme::clear_props(self.handle);
             DestroyWindow(self.handle);
             native::forget(self.handle);
             forget_far(self.handle);
             if !self.label.is_null() {
+                theme::clear_props(self.label);
                 DestroyWindow(self.label);
                 native::forget(self.label);
                 forget_far(self.label);
@@ -3182,12 +3184,15 @@ impl Surface {
             _ => None,
         }
     }
+    pub(crate) fn clear_children(&mut self) {
+        self.views.clear();
+        self.status = None;
+    }
 }
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        self.views.clear();
-        self.status = None;
+        self.clear_children();
     }
 }
 

@@ -91,6 +91,9 @@ impl<'a> Reader<'a> {
 /// a `OnceLock`.
 #[cfg(windows)]
 pub(crate) fn record_command(command: &[u8]) {
+    if !crate::window::allow_corpus_recording() {
+        return;
+    }
     use std::io::Write;
     use std::sync::{Mutex, OnceLock};
     static SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();

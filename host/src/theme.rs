@@ -47,7 +47,36 @@ const RANGE_THUMB: PCWSTR = w!("RocWindows.RangeThumb");
 const HEADER: PCWSTR = w!("RocWindows.Header");
 const HEADER_LINE: PCWSTR = w!("RocWindows.HeaderLine");
 const CAPTION: PCWSTR = w!("RocWindows.Caption");
+const ALL_PROPS: [PCWSTR; 14] = [
+    BRUSH,
+    COLORS,
+    SWITCH,
+    SELECTION,
+    SELECTION_MUTED,
+    ACCENT,
+    ACCENT_STATES,
+    FACE,
+    FACE_BORDER,
+    RANGE,
+    RANGE_THUMB,
+    HEADER,
+    HEADER_LINE,
+    CAPTION,
+];
 const RTL_FLAG: usize = 1;
+
+/// Remove every window property installed by `theme` before HWND destruction.
+pub(crate) fn clear_props(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: RemovePropW tolerates absent properties on live HWNDs.
+    unsafe {
+        for prop in ALL_PROPS {
+            RemovePropW(hwnd, prop);
+        }
+    }
+}
 const _: () = assert!(
     usize::BITS == 64,
     "theme colors pack into a 64-bit property"
@@ -1317,14 +1346,20 @@ fn selected_colors(control: HWND, selection: Selection) -> (COLORREF, COLORREF) 
 }
 
 fn fill_rect(dc: HDC, rect: &RECT, color: COLORREF) {
-    // SAFETY: The DC belongs to the current paint cycle; the brush is
-    // deleted before returning.
+    // SAFETY: The DC belongs to the current paint cycle; DC_BRUSH is a stock object.
     unsafe {
-        let brush = crate::native::create_solid_brush(color);
-        if !brush.is_null() {
-            FillRect(dc, rect, brush);
-            crate::native::delete_object(brush);
-        }
+        let previous = SetDCBrushColor(dc, color);
+        FillRect(dc, rect, GetStockObject(DC_BRUSH) as HBRUSH);
+        SetDCBrushColor(dc, previous);
+    }
+}
+
+fn frame_rect(dc: HDC, rect: &RECT, color: COLORREF) {
+    // SAFETY: The DC belongs to the current paint cycle; DC_BRUSH is a stock object.
+    unsafe {
+        let previous = SetDCBrushColor(dc, color);
+        FrameRect(dc, rect, GetStockObject(DC_BRUSH) as HBRUSH);
+        SetDCBrushColor(dc, previous);
     }
 }
 
@@ -1576,6 +1611,7 @@ unsafe extern "system" fn progress_proc(
     // SAFETY: Windows invokes this on the UI thread with valid payloads.
     unsafe {
         if message == WM_NCDESTROY {
+            clear_props(hwnd);
             RemoveWindowSubclass(hwnd, Some(progress_proc), id);
         } else if let Some(range) = range(hwnd) {
             match message {
@@ -1765,8 +1801,8 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
                     } else {
                         (top + height, top)
                     };
-                    let pen = CreatePen(PS_SOLID, 1, colors.text);
-                    let previous = SelectObject(dc, pen);
+                    let previous = SelectObject(dc, GetStockObject(DC_PEN));
+                    let previous_color = SetDCPenColor(dc, colors.text);
                     let points = [
                         POINT {
                             x: center - width,
@@ -1779,8 +1815,8 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
                         },
                     ];
                     Polyline(dc, points.as_ptr(), points.len() as i32);
+                    SetDCPenColor(dc, previous_color);
                     SelectObject(dc, previous);
-                    crate::native::delete_object(pen);
                 }
                 RestoreDC(dc, saved);
                 Some(CDRF_SKIPDEFAULT as LRESULT)
@@ -1928,6 +1964,7 @@ unsafe extern "system" fn painter(
     // SAFETY: Windows invokes this on the UI thread with valid payloads.
     unsafe {
         if message == WM_NCDESTROY {
+            clear_props(hwnd);
             RemoveWindowSubclass(hwnd, Some(painter), id);
         } else if !matches!(
             message,
@@ -2047,17 +2084,17 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
         SetTextColor(dc, colors.foreground);
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client);
-        let line = crate::native::create_solid_brush(mix(colors.background, colors.foreground, 35));
+        let line_color = mix(colors.background, colors.foreground, 35);
         let class = class_of(hwnd);
         if class == Class::Tab {
-            paint_tabs(hwnd, dc, colors, client, line);
+            paint_tabs(hwnd, dc, colors, client, line_color);
         } else if class == Class::Status {
             FillRect(dc, &client, colors.brush);
             let top = RECT {
                 bottom: client.top + 1,
                 ..client
             };
-            FillRect(dc, &top, line);
+            fill_rect(dc, &top, line_color);
             let parts = SendMessageW(hwnd, SB_GETPARTS, 0, 0).clamp(0, 255) as usize;
             for index in 0..parts {
                 let mut rect = RECT::default();
@@ -2074,7 +2111,7 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
                         top: rect.top + 3,
                         bottom: rect.bottom - 3,
                     };
-                    FillRect(dc, &divider, line);
+                    fill_rect(dc, &divider, line_color);
                 }
                 rect.left += 6;
                 rect.right -= 4;
@@ -2103,7 +2140,7 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
                 top: client.top + height / 2,
                 ..client
             };
-            FrameRect(dc, &frame, line);
+            frame_rect(dc, &frame, line_color);
             if caption.len() > 1 {
                 let inset = height / 2;
                 let mut label = RECT {
@@ -2123,7 +2160,6 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
                 );
             }
         }
-        crate::native::delete_object(line);
         RestoreDC(dc, saved);
     }
 }
@@ -2135,7 +2171,7 @@ const BUTTON_CLASS: &str = "Button";
 /// Replace the light sunken client edge with a flat outline, on a DC
 /// whose origin is the window's top-left corner.
 unsafe fn paint_edge(hwnd: HWND, dc: HDC, colors: Colors) {
-    // SAFETY: The brush is deleted before returning.
+    // SAFETY: The DC is live for this paint cycle; DC_BRUSH is a stock object.
     unsafe {
         if dc.is_null() || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_CLIENTEDGE == 0 {
             return;
@@ -2143,11 +2179,9 @@ unsafe fn paint_edge(hwnd: HWND, dc: HDC, colors: Colors) {
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect);
         OffsetRect(&mut rect, -rect.left, -rect.top);
-        let line = crate::native::create_solid_brush(mix(colors.background, colors.foreground, 35));
-        FrameRect(dc, &rect, line);
+        frame_rect(dc, &rect, mix(colors.background, colors.foreground, 35));
         InflateRect(&mut rect, -1, -1);
         FrameRect(dc, &rect, colors.brush);
-        crate::native::delete_object(line);
     }
 }
 
@@ -2204,13 +2238,13 @@ fn colors_of_root(hwnd: HWND) -> Option<Colors> {
     colors(unsafe { GetAncestor(hwnd, GA_ROOT) })
 }
 
-unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line: HBRUSH) {
+unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_color: COLORREF) {
     // SAFETY: The tab control is live and fills the supplied buffers.
     unsafe {
         FillRect(dc, &client, colors.brush);
         let count = SendMessageW(hwnd, TCM_GETITEMCOUNT, 0, 0).max(0) as usize;
         let selected = SendMessageW(hwnd, TCM_GETCURSEL, 0, 0);
-        let fill = crate::native::create_solid_brush(mix(colors.background, colors.foreground, 12));
+        let fill_color = mix(colors.background, colors.foreground, 12);
         let mut bottom = client.top;
         for index in 0..count {
             let mut rect = RECT::default();
@@ -2238,8 +2272,8 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line: HB
                 (&mut item as *mut TCITEMW) as isize,
             );
             if index as isize == selected {
-                FillRect(dc, &rect, fill);
-                FrameRect(dc, &rect, line);
+                fill_rect(dc, &rect, fill_color);
+                frame_rect(dc, &rect, line_color);
             }
             crate::native::draw_text(
                 dc,
@@ -2258,8 +2292,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line: HB
             bottom,
             ..client
         };
-        FillRect(dc, &rule, line);
-        crate::native::delete_object(fill);
+        fill_rect(dc, &rule, line_color);
     }
 }
 

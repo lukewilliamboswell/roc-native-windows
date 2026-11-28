@@ -165,6 +165,116 @@ fn file_operations() -> Result<FileOperations> {
         .ok_or("file operations require Win.Features.files!".into())
 }
 
+pub(crate) fn require_file_operations() -> Result<()> {
+    file_operations().map(|_| ())
+}
+
+pub(crate) enum ModalDialog {
+    Open {
+        owner: HWND,
+        node: u32,
+        handler: u32,
+        multiple: bool,
+    },
+    Folder {
+        owner: HWND,
+        node: u32,
+        handler: u32,
+    },
+    Save {
+        owner: HWND,
+        token: u64,
+        start: u64,
+        len: u64,
+        name: String,
+    },
+}
+
+pub(crate) struct FileHandles(Vec<u64>);
+
+impl FileHandles {
+    fn take(mut self) -> Vec<u64> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for FileHandles {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            files::discard_entries(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+pub(crate) enum ModalOutcome {
+    Files {
+        node: u32,
+        handler: u32,
+        record: Vec<u8>,
+        handles: FileHandles,
+    },
+    Save {
+        owner: HWND,
+        job: files::SaveJob,
+    },
+    Canceled,
+}
+
+impl ModalDialog {
+    /// Run a modal shell dialog on the UI thread with no `App` borrow held,
+    /// so paint, resize, timer, and sibling-window messages stay responsive.
+    pub(crate) fn run(self) -> Result<ModalOutcome> {
+        let operations = file_operations()?;
+        match self {
+            Self::Open {
+                owner,
+                node,
+                handler,
+                multiple,
+            } => {
+                let selection = (operations.open)(owner, multiple)?;
+                Ok(match selection.and_then(files::selection_record) {
+                    Some((record, handles)) => ModalOutcome::Files {
+                        node,
+                        handler,
+                        record,
+                        handles: FileHandles(handles),
+                    },
+                    None => ModalOutcome::Canceled,
+                })
+            }
+            Self::Folder {
+                owner,
+                node,
+                handler,
+            } => {
+                let entry = match (operations.folder)(owner) {
+                    pickers::FolderChoice::Chosen(entry) => Some(entry),
+                    pickers::FolderChoice::Refused => None,
+                    pickers::FolderChoice::Canceled => return Ok(ModalOutcome::Canceled),
+                };
+                let (record, handles) = files::folder_record(entry);
+                Ok(ModalOutcome::Files {
+                    node,
+                    handler,
+                    record,
+                    handles: FileHandles(handles),
+                })
+            }
+            Self::Save {
+                owner,
+                token,
+                start,
+                len,
+                name,
+            } => Ok(match (operations.save)(owner, token, start, len, &name)? {
+                Some(job) => ModalOutcome::Save { owner, job },
+                None => ModalOutcome::Canceled,
+            }),
+        }
+    }
+}
+
 pub(crate) fn take_drop(drop: HDROP) -> Option<DroppedPaths> {
     FILES.get().map(|files| (files.take_drop)(drop))
 }
@@ -966,28 +1076,17 @@ impl Effects {
         Ok(())
     }
 
-    pub(crate) fn pick(
-        &mut self,
-        owner: HWND,
-        node: u32,
-        handler: u32,
-        multiple: bool,
-    ) -> Result<()> {
-        let selection = (file_operations()?.open)(owner, multiple)?;
-        if let Some((record, handles)) = selection.and_then(files::selection_record) {
-            self.send_files(node, handler, record, handles)?;
+    pub(crate) fn finish_modal(&mut self, outcome: ModalOutcome) -> Result<()> {
+        match outcome {
+            ModalOutcome::Files {
+                node,
+                handler,
+                record,
+                handles,
+            } => self.send_files(node, handler, record, handles.take()),
+            ModalOutcome::Save { owner, job } => self.spawn_save_job(owner, job),
+            ModalOutcome::Canceled => Ok(()),
         }
-        Ok(())
-    }
-
-    pub(crate) fn pick_folder(&mut self, owner: HWND, node: u32, handler: u32) -> Result<()> {
-        let entry = match (file_operations()?.folder)(owner) {
-            pickers::FolderChoice::Chosen(entry) => Some(entry),
-            pickers::FolderChoice::Refused => None,
-            pickers::FolderChoice::Canceled => return Ok(()),
-        };
-        let (record, handles) = files::folder_record(entry);
-        self.send_files(node, handler, record, handles)
     }
 
     pub(crate) fn deliver_folder(
@@ -1033,29 +1132,37 @@ impl Effects {
         Ok(())
     }
 
-    pub(crate) fn save(
+    /// Run a Save As in spec mode immediately, or return a deferred modal
+    /// dialog for interactive mode so `App` is not borrowed during the dialog.
+    pub(crate) fn prepare_save(
         &mut self,
         owner: HWND,
         token: u64,
         start: u64,
         len: u64,
-        name: &str,
-    ) -> Result<()> {
-        let operations = file_operations()?;
-        let job = if let Some(spec) = &self.spec {
-            if !valid_file_name(name) {
+        name: String,
+    ) -> Result<Option<ModalDialog>> {
+        file_operations()?;
+        if let Some(spec) = &self.spec {
+            if !valid_file_name(&name) {
                 return Err("spec save needs an ordinary file name without a path".into());
             }
             let saved = spec.output.join("saved");
             std::fs::create_dir_all(&saved).map_err(storage_error)?;
-            files::save_to(token, start, len, saved.join(name))?
-        } else {
-            // The picker stays on the UI thread; the copy does not.
-            match (operations.save)(owner, token, start, len, name)? {
-                Some(job) => job,
-                None => return Ok(()),
-            }
-        };
+            let job = files::save_to(token, start, len, saved.join(&name))?;
+            self.spawn_save_job(owner, job)?;
+            return Ok(None);
+        }
+        Ok(Some(ModalDialog::Save {
+            owner,
+            token,
+            start,
+            len,
+            name,
+        }))
+    }
+
+    fn spawn_save_job(&mut self, owner: HWND, job: files::SaveJob) -> Result<()> {
         self.saving.fetch_add(1, Ordering::AcqRel);
         let saving = Arc::clone(&self.saving);
         let failed = self.saved.0.clone();

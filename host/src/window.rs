@@ -52,6 +52,8 @@ const GRID_EVENTS: u32 = WM_APP + 2;
 const CLOSE_EVENTS: u32 = WM_APP + 6;
 /// Posted to the pump by threads that queue UI work, to rearm its timer.
 const WAKE_PUMP: u32 = WM_APP + 7;
+/// Posted to the pump to run a modal shell dialog outside `APP.borrow_mut()`.
+const DIALOG_EVENTS: u32 = WM_APP + 8;
 /// The pump's tick while there is work to poll.
 const PUMP_MS: u32 = 15;
 /// Idle ticks before the pump stops its timer. Any message, turn or
@@ -80,6 +82,8 @@ struct App {
     surface: SurfaceRegistry,
     pump: OwnedWindow,
     close_requests: VecDeque<(Key, usize)>,
+    dialogs: VecDeque<crate::effects::ModalDialog>,
+    dialog_active: bool,
     input: InputState,
     quit_posted: bool,
     effects: Effects,
@@ -124,6 +128,8 @@ impl App {
             surface: SurfaceRegistry::new(window, title, driven, display_settings.read()),
             pump,
             close_requests: VecDeque::new(),
+            dialogs: VecDeque::new(),
+            dialog_active: false,
             input: InputState::default(),
             quit_posted: false,
             effects,
@@ -369,8 +375,15 @@ impl App {
                         .surface
                         .legacy_handle()
                         .ok_or("Save As needs an explicit owner in a managed window collection")?;
-                    self.effects
-                        .save(owner, token, start, length, reader.string()?)?;
+                    if let Some(dialog) = self.effects.prepare_save(
+                        owner,
+                        token,
+                        start,
+                        length,
+                        reader.string()?.to_owned(),
+                    )? {
+                        self.queue_dialog(dialog);
+                    }
                 }
                 24 => {
                     for _ in 0..reader.u32()? {
@@ -740,26 +753,45 @@ impl App {
             }
             (Control::FileButton, BN_CLICKED) => {
                 if let Some((node, listener)) = self.tree.event(key, "change") {
+                    crate::effects::require_file_operations()?;
                     let multiple = self
                         .tree
                         .node(key)
                         .attr("multiple")
                         .is_some_and(enabled_flag);
                     let (owner, _) = self.surface.grid_coordinates();
-                    self.effects.pick(owner, node, listener.handler, multiple)?;
+                    self.queue_dialog(crate::effects::ModalDialog::Open {
+                        owner,
+                        node,
+                        handler: listener.handler,
+                        multiple,
+                    });
                 }
                 return Ok(());
             }
             (Control::FolderButton, BN_CLICKED) => {
                 if let Some((node, listener)) = self.tree.event(key, "change") {
+                    crate::effects::require_file_operations()?;
                     let (owner, _) = self.surface.grid_coordinates();
-                    self.effects.pick_folder(owner, node, listener.handler)?;
+                    self.queue_dialog(crate::effects::ModalDialog::Folder {
+                        owner,
+                        node,
+                        handler: listener.handler,
+                    });
                 }
                 return Ok(());
             }
             _ => return Ok(()),
         };
         self.control_event(key, event_name, value)
+    }
+
+    fn queue_dialog(&mut self, dialog: crate::effects::ModalDialog) {
+        self.dialogs.push_back(dialog);
+        if !self.dialog_active {
+            // SAFETY: The pump HWND is live for the lifetime of `App`.
+            unsafe { PostMessageW(self.pump.0, DIALOG_EVENTS, 0, 0) };
+        }
     }
 
     fn reconcile_calendars(&mut self) -> Result<()> {
@@ -1362,6 +1394,13 @@ enum ExecutionMode {
     Development,
 }
 
+pub(crate) fn allow_corpus_recording() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    execution_mode() != Ok(ExecutionMode::Shipping)
+}
+
 fn execution_mode() -> Result<ExecutionMode> {
     const DEVELOPMENT: &[u8] = b"roc-windows-development-1";
     match embedded_app_data(504, DEVELOPMENT.len())? {
@@ -1818,6 +1857,10 @@ pub(crate) unsafe extern "system" fn window_proc(
                 }
             }
         }
+        if message == DIALOG_EVENTS {
+            run_queued_dialogs(hwnd);
+            return 0;
+        }
         match message {
             WM_CLOSE
             | WM_COMMAND
@@ -2008,6 +2051,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                 }
             }
             WM_NCDESTROY => {
+                crate::theme::clear_props(hwnd);
                 let unexpected = APP.with(|state| {
                     state
                         .try_borrow_mut()
@@ -2027,6 +2071,58 @@ pub(crate) unsafe extern "system" fn window_proc(
         }
         modal::dialog_default(hwnd, message, wparam, lparam)
             .unwrap_or_else(|| DefWindowProcW(hwnd, message, wparam, lparam))
+    }
+}
+
+fn run_queued_dialogs(hwnd: HWND) {
+    loop {
+        let dialog = APP.with(|state| {
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return None;
+            };
+            let app = state.as_mut()?;
+            if app.pump.0 != hwnd {
+                return None;
+            }
+            if let Some(dialog) = app.dialogs.pop_front() {
+                app.dialog_active = true;
+                Some(dialog)
+            } else {
+                app.dialog_active = false;
+                None
+            }
+        });
+        let Some(dialog) = dialog else {
+            break;
+        };
+        let result = dialog.run();
+        let delivered = APP.with(|state| {
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return Ok(());
+            };
+            let Some(app) = state.as_mut() else {
+                return Ok(());
+            };
+            match result {
+                Ok(outcome) => {
+                    app.effects.finish_modal(outcome)?;
+                    app.wake();
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        });
+        if let Err(error) = delivered {
+            APP.with(|state| {
+                if let Ok(mut state) = state.try_borrow_mut()
+                    && let Some(app) = state.as_mut()
+                {
+                    app.dialog_active = false;
+                }
+            });
+            fail_thread(error);
+            break;
+        }
     }
 }
 
@@ -2093,6 +2189,8 @@ mod turn_tests {
             ),
             pump,
             close_requests: VecDeque::new(),
+            dialogs: VecDeque::new(),
+            dialog_active: false,
             input: InputState::default(),
             quit_posted: false,
             effects: Effects::new(send.clone(), Declarations::default()).unwrap(),

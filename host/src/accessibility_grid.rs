@@ -13,7 +13,9 @@ use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_I4, VT_UNKNOWN};
 use windows::Win32::UI::Accessibility::*;
-use windows::core::{BOOL, BSTR, Error, HRESULT, IUnknown, Interface, PCWSTR, implement};
+use windows::core::{
+    BOOL, BSTR, ComObjectInterface, Error, HRESULT, IUnknown, Interface, PCWSTR, implement,
+};
 use windows_sys::Win32::Foundation::HWND as RawHwnd;
 
 const MAX_ACTIONS: usize = 64;
@@ -931,6 +933,13 @@ impl Provider_Impl {
         }
     }
 
+    fn grid(&self) -> windows::core::Result<()> {
+        match self.item {
+            Item::Grid => Ok(()),
+            _ => Err(unsupported()),
+        }
+    }
+
     fn action(&self, operation: Operation) -> windows::core::Result<()> {
         self.state.lock().unwrap().action(self.item, operation)
     }
@@ -970,7 +979,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 _ => false,
             };
             if available {
-                self.other(self.item).cast()
+                Ok(ComObjectInterface::<IUnknown>::as_interface_ref(self).to_owned())
             } else {
                 Err(absent())
             }
@@ -1217,6 +1226,7 @@ impl IRawElementProviderHwndOverride_Impl for Provider_Impl {
 
 impl IGridProvider_Impl for Provider_Impl {
     fn GetItem(&self, row: i32, column: i32) -> windows::core::Result<IRawElementProviderSimple> {
+        self.grid()?;
         self.with(|s| {
             let col = usize::try_from(column)
                 .ok()
@@ -1231,9 +1241,11 @@ impl IGridProvider_Impl for Provider_Impl {
         })
     }
     fn RowCount(&self) -> windows::core::Result<i32> {
+        self.grid()?;
         self.with(|s| Ok(s.table.rows.len() as i32))
     }
     fn ColumnCount(&self) -> windows::core::Result<i32> {
+        self.grid()?;
         self.with(|s| Ok(s.table.headers.len() as i32))
     }
 }
@@ -1258,14 +1270,17 @@ impl IGridItemProvider_Impl for Provider_Impl {
 
 impl ITableProvider_Impl for Provider_Impl {
     fn GetRowHeaders(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        self.grid()?;
         self.with(|_| Ok(null_mut()))
     }
     fn GetColumnHeaders(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        self.grid()?;
         self.with(|s| {
             array_for((0..s.table.headers.len()).map(|at| self.other(Item::Header(at)).into()))
         })
     }
     fn RowOrColumnMajor(&self) -> windows::core::Result<RowOrColumnMajor> {
+        self.grid()?;
         self.with(|_| Ok(RowOrColumnMajor_RowMajor))
     }
 }
@@ -1285,6 +1300,7 @@ impl ITableItemProvider_Impl for Provider_Impl {
 
 impl ISelectionProvider_Impl for Provider_Impl {
     fn GetSelection(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        self.grid()?;
         self.with(|s| {
             array_for(
                 s.table
@@ -1297,9 +1313,11 @@ impl ISelectionProvider_Impl for Provider_Impl {
         })
     }
     fn CanSelectMultiple(&self) -> windows::core::Result<BOOL> {
+        self.grid()?;
         self.with(|_| Ok(true.into()))
     }
     fn IsSelectionRequired(&self) -> windows::core::Result<BOOL> {
+        self.grid()?;
         self.with(|s| Ok((!s.table.rows.is_empty()).into()))
     }
 }
@@ -1334,6 +1352,7 @@ impl IScrollProvider_Impl for Provider_Impl {
         horizontal: ScrollAmount,
         vertical: ScrollAmount,
     ) -> windows::core::Result<()> {
+        self.grid()?;
         let target = self.with(|s| {
             let mut target = [0; 2];
             for (index, amount) in [horizontal, vertical].into_iter().enumerate() {
@@ -1357,6 +1376,7 @@ impl IScrollProvider_Impl for Provider_Impl {
     }
 
     fn SetScrollPercent(&self, horizontal: f64, vertical: f64) -> windows::core::Result<()> {
+        self.grid()?;
         let target = self.with(|s| {
             let mut target = [0; 2];
             for (index, percent) in [horizontal, vertical].into_iter().enumerate() {
@@ -1378,21 +1398,27 @@ impl IScrollProvider_Impl for Provider_Impl {
     }
 
     fn HorizontalScrollPercent(&self) -> windows::core::Result<f64> {
+        self.grid()?;
         self.with(|s| Ok(s.scroll[0].percent()))
     }
     fn VerticalScrollPercent(&self) -> windows::core::Result<f64> {
+        self.grid()?;
         self.with(|s| Ok(s.scroll[1].percent()))
     }
     fn HorizontalViewSize(&self) -> windows::core::Result<f64> {
+        self.grid()?;
         self.with(|s| Ok(s.scroll[0].view_size()))
     }
     fn VerticalViewSize(&self) -> windows::core::Result<f64> {
+        self.grid()?;
         self.with(|s| Ok(s.scroll[1].view_size()))
     }
     fn HorizontallyScrollable(&self) -> windows::core::Result<BOOL> {
+        self.grid()?;
         self.with(|s| Ok((s.scroll[0].travel() > 0).into()))
     }
     fn VerticallyScrollable(&self) -> windows::core::Result<BOOL> {
+        self.grid()?;
         self.with(|s| Ok((s.scroll[1].travel() > 0).into()))
     }
 }

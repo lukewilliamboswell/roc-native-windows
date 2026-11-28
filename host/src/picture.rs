@@ -231,11 +231,9 @@ unsafe fn paint_image(hwnd: HWND, dc: HDC, state: &Paint, fill: bool) {
         GetClientRect(hwnd, &mut bounds);
         if fill {
             if let Some(background) = state.background {
-                let brush = crate::native::create_solid_brush(background);
-                if !brush.is_null() {
-                    FillRect(dc, &bounds, brush);
-                    crate::native::delete_object(brush);
-                }
+                let previous = SetDCBrushColor(dc, background);
+                FillRect(dc, &bounds, GetStockObject(DC_BRUSH) as HBRUSH);
+                SetDCBrushColor(dc, previous);
             } else {
                 FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));
             }

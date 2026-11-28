@@ -679,12 +679,18 @@ mod native {
     }
 
     pub(crate) struct OwnedWindow(pub(crate) HWND);
+    impl OwnedWindow {
+        pub(crate) fn destroy(&mut self) {
+            if !self.0.is_null() {
+                let hwnd = std::mem::replace(&mut self.0, null_mut());
+                // SAFETY: This owner belongs to the UI thread.
+                unsafe { DestroyWindow(hwnd) };
+            }
+        }
+    }
     impl Drop for OwnedWindow {
         fn drop(&mut self) {
-            // SAFETY: This owner belongs to the UI thread.
-            if !self.0.is_null() {
-                unsafe { DestroyWindow(self.0) };
-            }
+            self.destroy();
         }
     }
 
@@ -716,6 +722,10 @@ mod native {
             if let Some(taskbar) = &mut self.taskbar {
                 taskbar.clear();
             }
+            // Destroy children and then the top-level HWND while Surface still
+            // owns the HBRUSHes and HFONTs referenced by window properties.
+            self.surface.clear_children();
+            self.window.destroy();
         }
     }
 

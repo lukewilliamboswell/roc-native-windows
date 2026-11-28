@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::Controls::{
     TCM_DELETEITEM, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
@@ -804,11 +804,15 @@ unsafe extern "system" fn forward_radio_command(
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
-    _: usize,
+    id: usize,
     _: usize,
 ) -> LRESULT {
     // SAFETY: Comctl32 dispatches this callback for the installed group only.
     unsafe {
+        if message == WM_NCDESTROY {
+            RemoveWindowSubclass(group, Some(forward_radio_command), id);
+            return DefSubclassProc(group, message, wparam, lparam);
+        }
         if message == WM_COMMAND && lparam != 0 {
             return SendMessageW(GetParent(group), message, wparam, lparam);
         }
