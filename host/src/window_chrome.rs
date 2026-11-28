@@ -295,7 +295,7 @@ mod tests {
         add_element(&mut tree, 3, 1, "ui-status-bar");
         add_element(&mut tree, 4, 3, "ui-status-part");
         let window = WindowDeclaration::read(&tree, Some(1), ROOT).unwrap();
-        assert_eq!(window.content, tree.node(1).children[0]);
+        assert_eq!(window.content, *tree.node(1).children.first().unwrap());
         assert_eq!(window.appearance, Appearance::default());
         let status = window.status.unwrap();
         assert_eq!(status.primary, "");

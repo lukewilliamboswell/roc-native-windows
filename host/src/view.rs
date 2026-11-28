@@ -3040,7 +3040,7 @@ impl Source for Nodes<'_> {
                 padding: number(node, "padding", 0),
                 spacing: number(node, "spacing", default_spacing),
                 stack_below: number(node, "stack-below", 0),
-                children: &node.children,
+                children: node.children.as_slice(),
             };
         };
         let label = || {
@@ -3058,7 +3058,7 @@ impl Source for Nodes<'_> {
             Control::FileDropTarget => {
                 return Item::DropTarget {
                     font: surface,
-                    children: &node.children,
+                    children: node.children.as_slice(),
                 };
             }
             Control::Tabs => {

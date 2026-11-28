@@ -1,6 +1,6 @@
 //! Complexity oracles for the wire tree. Each test counts the tree's own
-//! bookkeeping (`tree-scan`: anchor searches and ref sweeps, `tree-shift`:
-//! children moved by a `Vec` insert or remove) at n, 2n and 4n.
+//! bookkeeping (`tree-scan`: child lookups and ref sweeps, `tree-shift`:
+//! siblings moved by an insert or remove) at n, 2n and 4n.
 //! `ROC_HOST_WORK_REPORT=1` prints the measured points.
 
 use super::scale::{CONSTANT, LINEAR, assert_scales};
@@ -66,28 +66,55 @@ fn mounting_rows_before_an_anchor_is_linear() {
 // child removes each row with its own opcode 5, first row first.
 #[test]
 fn removing_rows_one_by_one_is_linear() {
-    let points = assert_scales("remove n rows in order (tree-scan)", 1000, LINEAR, |n| {
-        let mut tree = list();
-        mount_rows(&mut tree, n);
-        let mut batch = Commands::new();
-        for i in 0..n as u32 {
-            batch.remove(ROW + i);
-        }
-        counted(Op::TreeScan, || batch.apply(&mut tree).unwrap())
-    });
-    report("remove rows, tree-scan", &points);
-    // The documented ceiling: `Vec::remove` still shifts the rows after
-    // each one: n^2/2 word moves, done by memmove (5x10^7 at 10k rows).
-    let shifts = super::scale::measure(1000, |n| {
-        let mut tree = list();
-        mount_rows(&mut tree, n);
-        let mut batch = Commands::new();
-        for i in 0..n as u32 {
-            batch.remove(ROW + i);
-        }
-        counted(Op::TreeShift, || batch.apply(&mut tree).unwrap())
-    });
-    report("remove rows, tree-shift (ceiling, not asserted)", &shifts);
+    for op in [Op::TreeScan, Op::TreeShift] {
+        let points = assert_scales(
+            &format!("remove n rows in order ({})", op.name()),
+            1000,
+            LINEAR,
+            |n| {
+                let mut tree = list();
+                mount_rows(&mut tree, n);
+                let mut batch = Commands::new();
+                for i in 0..n as u32 {
+                    batch.remove(ROW + i);
+                }
+                counted(op, || batch.apply(&mut tree).unwrap())
+            },
+        );
+        report(&format!("remove rows, {}", op.name()), &points);
+    }
+}
+
+// wire-3 / reconcile-12: a keyed reorder moves each row with opcode 4.
+// Reversing the rows moves each one from the middle of the list.
+#[test]
+fn reversing_rows_is_linear() {
+    for op in [Op::TreeScan, Op::TreeShift] {
+        let points = assert_scales(
+            &format!("reverse n rows ({})", op.name()),
+            1000,
+            LINEAR,
+            |n| {
+                let mut tree = list();
+                mount_rows(&mut tree, n);
+                let mut batch = Commands::new();
+                for i in 1..n as u32 {
+                    batch.move_before(ROW + i, ROW + i - 1);
+                }
+                let work = counted(op, || batch.apply(&mut tree).unwrap());
+                let order: Vec<_> = tree
+                    .node(tree.key(LIST).unwrap())
+                    .children
+                    .iter()
+                    .map(|&child| tree.node(child).text.clone())
+                    .collect();
+                assert_eq!(order.first().map(String::as_str), Some("Header"));
+                tree.check_invariants().unwrap();
+                work
+            },
+        );
+        report(&format!("reverse rows, {}", op.name()), &points);
+    }
 }
 
 /// A row template whose root carries a ref, as a text field row with

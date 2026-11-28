@@ -527,13 +527,13 @@ Scaling::
 `oracle/scale.rs` provides `assert_scales(what, n, max_exponent, work)`.
 It counts operations at n, 2n and 4n, never time, and fails when the
 log-log slope exceeds the limit: `LINEAR` (1.15) or `CONSTANT` (0.1). The
-wire tree counts `tree-scan` (child searches and ref sweeps) and
-`tree-shift` (children moved by a `Vec` insert or remove).
+wire tree counts `tree-scan` (child lookups and ref sweeps) and
+`tree-shift` (siblings moved to make or close a gap). A node's children
+are a linked list, so a child lookup is one step and inserting, moving
+and removing a child moves no siblings: `tree-shift` stays 0.
 `WindowPlan::visit` counts `plan-visit`, and the raster bridge counts
 `bridge-visit`. Write a scaling test before a complexity fix, watch it
-fail, then fix. One ceiling is documented rather than fixed. Removing rows
-one by one, in order, still shifts the rows after each one in its `Vec`,
-which is quadratic memmove.
+fail, then fix.
 
 Seeds and iterations::
 Every random test prints `ROC_HOST_SEED=0x...` and the case number when it

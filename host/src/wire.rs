@@ -301,14 +301,290 @@ pub(crate) struct Listener {
     pub(crate) policies: u32,
 }
 
+/// No slot: the end of a sibling chain or of the free list.
+const NIL: u32 = u32::MAX;
+/// The key a free slot holds.
+const FREE: Key = Key::MAX;
+
+#[derive(Clone, Copy)]
+struct Slot {
+    key: Key,
+    prev: u32,
+    next: u32,
+}
+
+/// A node's children in order: a doubly linked list threaded through a
+/// slab the parent owns, so inserting before a sibling, removing and
+/// moving are O(1) and walking stays inside one allocation (wire-3,
+/// reconcile-12). Each child records its slot (`Node::slot`), so the tree
+/// finds a child without a scan. Removed slots are reused, so the slab is
+/// as large as the most children the node has held at once. Indexing is
+/// O(index); `as_slice` builds a flat copy once per change for callers
+/// that need a slice.
+#[derive(Clone)]
+pub(crate) struct Children {
+    slots: Vec<Slot>,
+    head: u32,
+    tail: u32,
+    free: u32,
+    len: usize,
+    flat: std::cell::OnceCell<Box<[Key]>>,
+}
+
+impl Default for Children {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            head: NIL,
+            tail: NIL,
+            free: NIL,
+            len: 0,
+            flat: std::cell::OnceCell::new(),
+        }
+    }
+}
+
+impl Children {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn iter(&self) -> ChildIter<'_> {
+        ChildIter {
+            slots: &self.slots,
+            front: self.head,
+            back: self.tail,
+            left: self.len,
+        }
+    }
+
+    pub(crate) fn first(&self) -> Option<&Key> {
+        self.iter().next()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn last(&self) -> Option<&Key> {
+        self.iter().next_back()
+    }
+
+    /// The child at `index`, walking from the nearer end.
+    pub(crate) fn get(&self, index: usize) -> Option<&Key> {
+        if index >= self.len {
+            None
+        } else if index <= self.len / 2 {
+            self.iter().nth(index)
+        } else {
+            self.iter().nth_back(self.len - 1 - index)
+        }
+    }
+
+    /// The children as a slice, built once after each change.
+    pub(crate) fn as_slice(&self) -> &[Key] {
+        self.flat.get_or_init(|| self.iter().copied().collect())
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn to_vec(&self) -> Vec<Key> {
+        self.iter().copied().collect()
+    }
+
+    /// Whether slot `at` holds `key`.
+    fn holds(&self, at: u32, key: Key) -> bool {
+        key != FREE
+            && self
+                .slots
+                .get(at as usize)
+                .is_some_and(|slot| slot.key == key)
+    }
+
+    /// The child after the one in slot `at`.
+    fn next_after(&self, at: u32) -> Option<Key> {
+        let next = self.slots[at as usize].next;
+        (next != NIL).then(|| self.slots[next as usize].key)
+    }
+
+    /// Link `key` in before the child in slot `before`, or last, and
+    /// return its slot.
+    fn link(&mut self, key: Key, before: Option<u32>) -> u32 {
+        self.flat.take();
+        let (prev, next) = match before {
+            Some(at) => (self.slots[at as usize].prev, at),
+            None => (self.tail, NIL),
+        };
+        let slot = Slot { key, prev, next };
+        let at = if self.free != NIL {
+            let at = self.free;
+            self.free = self.slots[at as usize].next;
+            self.slots[at as usize] = slot;
+            at
+        } else {
+            self.slots.push(slot);
+            u32::try_from(self.slots.len() - 1).expect("fewer than 2^32 children")
+        };
+        match prev {
+            NIL => self.head = at,
+            prev => self.slots[prev as usize].next = at,
+        }
+        match next {
+            NIL => self.tail = at,
+            next => self.slots[next as usize].prev = at,
+        }
+        self.len += 1;
+        at
+    }
+
+    /// Unlink the child in slot `at`, a live slot, and free the slot.
+    fn unlink(&mut self, at: u32) {
+        self.flat.take();
+        let Slot { prev, next, .. } = self.slots[at as usize];
+        match prev {
+            NIL => self.head = next,
+            prev => self.slots[prev as usize].next = next,
+        }
+        match next {
+            NIL => self.tail = prev,
+            next => self.slots[next as usize].prev = prev,
+        }
+        self.slots[at as usize] = Slot {
+            key: FREE,
+            prev: NIL,
+            next: self.free,
+        };
+        self.free = at;
+        self.len -= 1;
+    }
+
+    /// Check the links: the chain from `head` visits `len` live slots
+    /// with matching back links and ends at `tail`, the free list holds
+    /// every other slot, and the flat copy, if built, matches.
+    #[cfg(test)]
+    fn check(&self) -> std::result::Result<(), String> {
+        let mut seen = vec![false; self.slots.len()];
+        let (mut at, mut prev, mut count) = (self.head, NIL, 0);
+        while at != NIL {
+            let slot = self
+                .slots
+                .get(at as usize)
+                .ok_or(format!("child link to missing slot {at}"))?;
+            if std::mem::replace(&mut seen[at as usize], true) {
+                return Err(format!("child slot {at} is linked twice"));
+            }
+            if slot.key == FREE || slot.prev != prev {
+                return Err(format!("child slot {at} has a bad back link or is free"));
+            }
+            (prev, at, count) = (at, slot.next, count + 1);
+        }
+        if prev != self.tail || count != self.len {
+            return Err(format!(
+                "child chain ends at {prev} after {count} slots; tail {} len {}",
+                self.tail, self.len
+            ));
+        }
+        let mut at = self.free;
+        while at != NIL {
+            let slot = self
+                .slots
+                .get(at as usize)
+                .ok_or(format!("free link to missing slot {at}"))?;
+            if std::mem::replace(&mut seen[at as usize], true) || slot.key != FREE {
+                return Err(format!("free slot {at} is linked twice or live"));
+            }
+            at = slot.next;
+        }
+        if seen.contains(&false) {
+            return Err("a child slot is neither linked nor free".into());
+        }
+        if let Some(flat) = self.flat.get()
+            && !flat.iter().eq(self.iter())
+        {
+            return Err("the flat child list is stale".into());
+        }
+        Ok(())
+    }
+}
+
+/// The children in order, from either end.
+#[derive(Clone)]
+pub(crate) struct ChildIter<'a> {
+    slots: &'a [Slot],
+    front: u32,
+    back: u32,
+    left: usize,
+}
+
+impl<'a> Iterator for ChildIter<'a> {
+    type Item = &'a Key;
+
+    fn next(&mut self) -> Option<&'a Key> {
+        if self.left == 0 {
+            return None;
+        }
+        let slot = &self.slots[self.front as usize];
+        self.front = slot.next;
+        self.left -= 1;
+        Some(&slot.key)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl DoubleEndedIterator for ChildIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            return None;
+        }
+        let slot = &self.slots[self.back as usize];
+        self.back = slot.prev;
+        self.left -= 1;
+        Some(&slot.key)
+    }
+}
+
+impl ExactSizeIterator for ChildIter<'_> {}
+
+impl<'a> IntoIterator for &'a Children {
+    type Item = &'a Key;
+    type IntoIter = ChildIter<'a>;
+
+    fn into_iter(self) -> ChildIter<'a> {
+        self.iter()
+    }
+}
+
+impl std::fmt::Debug for Children {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq<[Key]> for Children {
+    fn eq(&self, other: &[Key]) -> bool {
+        self.iter().eq(other)
+    }
+}
+
+impl<const N: usize> PartialEq<[Key; N]> for Children {
+    fn eq(&self, other: &[Key; N]) -> bool {
+        self.iter().eq(other)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Node {
     pub(crate) kind: Kind,
     pub(crate) text: String,
-    pub(crate) children: Vec<Key>,
+    pub(crate) children: Children,
     pub(crate) attrs: BTreeMap<String, String>,
     listeners: BTreeMap<String, Listener>,
     parent: Option<Key>,
+    /// This node's slot in its parent's `children`.
+    slot: u32,
     id: Option<u32>,
     holes: Vec<(Key, HoleKind)>,
     /// The ref ids that point here, so forgetting the node drops exactly
@@ -326,10 +602,11 @@ impl Node {
         Self {
             kind,
             text,
-            children: Vec::new(),
+            children: Children::default(),
             attrs: BTreeMap::new(),
             listeners: BTreeMap::new(),
             parent: None,
+            slot: NIL,
             id: None,
             holes: Vec::new(),
             refs: Vec::new(),
@@ -518,32 +795,6 @@ pub(crate) struct Tree {
     changes: Changes,
     tagged: BTreeMap<&'static str, BTreeSet<Key>>,
     listening: BTreeMap<&'static str, BTreeSet<Key>>,
-}
-
-/// Find `key` in `children`, from both ends at once, so the common cases
-/// (a trailing anchor, the first or last row) take a step or two (wire-3).
-fn find(children: &[Key], key: Key) -> Option<usize> {
-    let (mut low, mut high) = (0, children.len());
-    let mut steps = 0;
-    let mut found = None;
-    while low < high {
-        steps += 1;
-        if children[low] == key {
-            found = Some(low);
-            break;
-        }
-        low += 1;
-        if low < high {
-            high -= 1;
-            steps += 1;
-            if children[high] == key {
-                found = Some(high);
-                break;
-            }
-        }
-    }
-    crate::work::add(crate::work::Op::TreeScan, steps);
-    found
 }
 
 impl Tree {
@@ -786,33 +1037,43 @@ impl Tree {
         Ok((parent, before))
     }
 
-    /// Insert a detached `key` into `parent` before `before`, a child of
-    /// `parent`, and return its index.
-    fn adopt(&mut self, key: Key, parent: Key, before: Option<Key>) -> Result<usize> {
-        let children = &mut self.node_mut(parent).children;
-        let index = match before {
-            Some(before) => find(children, before).ok_or("anchor is outside parent")?,
-            None => children.len(),
-        };
-        crate::work::add(crate::work::Op::TreeShift, (children.len() - index) as u64);
-        children.insert(index, key);
-        self.node_mut(key).parent = Some(parent);
-        Ok(index)
+    /// The slot of `child` in `parent`'s children: one lookup, counted as
+    /// one `tree-scan` step.
+    fn slot_in(&self, parent: Key, child: Key) -> Option<u32> {
+        crate::work::add(crate::work::Op::TreeScan, 1);
+        let node = self.nodes.get(&child)?;
+        (node.parent == Some(parent) && self.node(parent).children.holds(node.slot, child))
+            .then_some(node.slot)
     }
 
-    /// Take `key` out of its parent, returning the parent and the index it
-    /// had there.
-    fn detach(&mut self, key: Key) -> Result<(Key, usize)> {
+    /// Insert a detached `key` into `parent` before `before`, a child of
+    /// `parent`, in O(1).
+    fn adopt(&mut self, key: Key, parent: Key, before: Option<Key>) -> Result<()> {
+        let anchor = match before {
+            Some(before) => Some(
+                self.slot_in(parent, before)
+                    .ok_or("anchor is outside parent")?,
+            ),
+            None => None,
+        };
+        let slot = self.node_mut(parent).children.link(key, anchor);
+        let node = self.node_mut(key);
+        node.parent = Some(parent);
+        node.slot = slot;
+        Ok(())
+    }
+
+    /// Take `key` out of its parent in O(1), returning the parent.
+    fn detach(&mut self, key: Key) -> Result<Key> {
         let parent = self.node(key).parent.ok_or("cannot detach root node")?;
-        let children = &mut self.node_mut(parent).children;
-        let index = find(children, key).ok_or("node is missing from its parent")?;
-        crate::work::add(
-            crate::work::Op::TreeShift,
-            (children.len() - index - 1) as u64,
-        );
-        children.remove(index);
-        self.node_mut(key).parent = None;
-        Ok((parent, index))
+        let slot = self
+            .slot_in(parent, key)
+            .ok_or("node is missing from its parent")?;
+        self.node_mut(parent).children.unlink(slot);
+        let node = self.node_mut(key);
+        node.parent = None;
+        node.slot = NIL;
+        Ok(parent)
     }
 
     /// Drop a detached subtree with its ids, refs and index entries.
@@ -841,7 +1102,7 @@ impl Tree {
             }
             self.changes.changed.remove(&key);
             self.changes.structure.remove(&key);
-            pending.extend(node.children);
+            pending.extend(&node.children);
         }
     }
 
@@ -850,7 +1111,7 @@ impl Tree {
         if children.is_empty() {
             return;
         }
-        for child in children {
+        for &child in &children {
             self.forget(child);
         }
         self.restructure(parent);
@@ -866,12 +1127,11 @@ impl Tree {
         node.parent = parent;
         let key = self.allocate(node);
         created.push(key);
-        let children = template
-            .children
-            .iter()
-            .map(|child| self.clone_row(child, Some(key), created))
-            .collect();
-        self.node_mut(key).children = children;
+        for child in &template.children {
+            let child = self.clone_row(child, Some(key), created);
+            let slot = self.node_mut(key).children.link(child, None);
+            self.node_mut(child).slot = slot;
+        }
         key
     }
 
@@ -1004,15 +1264,20 @@ impl Tree {
                         return Err("anchor is outside parent".into());
                     }
                     self.admit(parent, Some(key))?;
-                    let (_, from) = self.detach(key)?;
-                    if self.adopt(key, parent, before)? != from {
+                    let slot = self
+                        .slot_in(parent, key)
+                        .ok_or("node is missing from its parent")?;
+                    // Moving a node before its own next sibling changes nothing.
+                    if self.node(parent).children.next_after(slot) != before {
+                        self.detach(key)?;
+                        self.adopt(key, parent, before)?;
                         self.restructure(parent);
                     }
                 }
             }
             5 => {
                 let key = self.get(reader.u32()?)?;
-                let (parent, _) = self.detach(key)?;
+                let parent = self.detach(key)?;
                 self.forget(key);
                 self.restructure(parent);
             }
@@ -1185,6 +1450,8 @@ impl Tree {
     /// - the root is live, has wire id 0 and no parent;
     /// - each child's parent points back, and each parent lists each of its
     ///   children exactly once;
+    /// - each child list's links are consistent (`Children::check`), and
+    ///   each child's slot holds it in its parent's list;
     /// - every node is reachable from the root exactly once (no cycles, no
     ///   shared children, no orphaned keys), and every key is below `next`;
     /// - `ids` and the nodes carrying ids are a bijection;
@@ -1229,6 +1496,14 @@ impl Tree {
                 }
             } else if key != ROOT {
                 return Err(format!("{key} is orphaned: it has no parent"));
+            }
+            node.children
+                .check()
+                .map_err(|error| format!("children of {key}: {error}"))?;
+            if let Some(parent) = node.parent
+                && !self.nodes[&parent].children.holds(node.slot, key)
+            {
+                return Err(format!("{key}'s slot {} in {parent} is stale", node.slot));
             }
             if node.revision > self.revision || node.subtree_revision > self.revision {
                 return Err(format!("{key} is at a future revision"));
@@ -1527,6 +1802,39 @@ mod tests {
                 .unwrap_err()
                 .contains("duplicate report row")
         );
+    }
+
+    #[test]
+    fn child_lists_link_reuse_slots_and_index_from_either_end() {
+        let mut children = Children::default();
+        let a = children.link(10, None);
+        let c = children.link(30, None);
+        let b = children.link(20, Some(c));
+        children.link(5, Some(a));
+        assert_eq!(children, [5, 10, 20, 30]);
+        assert_eq!(children.as_slice(), [5, 10, 20, 30]);
+        children.check().unwrap();
+        children.unlink(b);
+        assert_eq!(children.next_after(a), Some(30));
+        assert!(!children.holds(b, 20));
+        // The freed slot is reused, and the flat copy follows the change.
+        assert_eq!(children.link(25, None), b);
+        assert_eq!(children.as_slice(), [5, 10, 30, 25]);
+        assert_eq!(
+            children.iter().rev().copied().collect::<Vec<_>>(),
+            [25, 30, 10, 5]
+        );
+        assert_eq!(
+            (0..5).map(|i| children.get(i).copied()).collect::<Vec<_>>(),
+            [Some(5), Some(10), Some(30), Some(25), None]
+        );
+        assert_eq!((children.first(), children.last()), (Some(&5), Some(&25)));
+        children.check().unwrap();
+        for at in [a, c, b] {
+            children.unlink(at);
+        }
+        assert_eq!(children, [5]);
+        children.check().unwrap();
     }
 
     #[test]

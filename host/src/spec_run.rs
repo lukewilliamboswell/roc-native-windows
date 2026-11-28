@@ -1472,7 +1472,7 @@ impl App {
             let mut walk = if index == 0 {
                 vec![origin]
             } else {
-                self.tree.node(origin).children.clone()
+                self.tree.node(origin).children.to_vec()
             };
             found.clear();
             while let Some(key) = walk.pop() {
