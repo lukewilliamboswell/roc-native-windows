@@ -277,7 +277,8 @@ Some counters measure host work beyond Win32 calls:
 |`system-query` |reads of high contrast, the DWM colour, the locale layout and dark mode
 |`roc-turn` |Roc turns: the mount and each delivered event
 |`command-bytes` |bytes of view commands the turns returned
-|`raster-queued`, `raster-dropped` |image jobs queued for the image worker, and jobs a newer one superseded (the raster bridge does not count them yet)
+|`raster-queued`, `raster-dropped` |image jobs queued for the image worker, and pending jobs a newer input for the same image replaced
+|`raster-backlog` |image jobs queued while 64 jobs or 64 MiB were already pending
 |===
 
 Native tests that need an app use `window::turn_tests`. They build an

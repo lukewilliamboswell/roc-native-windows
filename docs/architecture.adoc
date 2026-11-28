@@ -88,6 +88,19 @@ request handle, so its thread stops instead of waiting out the timeout.
 A raster update keeps the current picture until the replacement is
 ready, and a shader keeps its last frame while a new texture renders.
 
+The image queue never refuses work, so no number of images can fail an
+app. Each image has at most one pending source and one pending resize.
+A newer input for an image replaces its older one before the worker
+shows it, so the queue holds only the latest input of each mounted
+image. The worker takes jobs oldest first. The jobs one native sync
+queues form a batch, and the pump publishes a batch once the worker has
+finished all of it. Each image then shows once, and the whole batch
+lands in one native sync however the worker's timing falls. A batch
+still running after 100 ms shows what is ready, so a very large batch
+still makes progress. The bind turns of newly mounted images share one
+sync, like queued answers do, so mounting R images costs a fixed number
+of syncs and O(R) bridge work.
+
 [#local-storage]
 === Local storage and Save As
 

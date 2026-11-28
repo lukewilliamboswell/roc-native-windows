@@ -252,7 +252,11 @@ The native caps on timestamps and entropy also apply under simulation.
 
 `(expect-work (COUNTER BOUND N) ...)` checks the native work that the
 previous step caused. That covers the step's input, the sync it
-triggered, and the message pump until the queue is empty. `BOUND` is
+triggered, and the message pump until the queue is empty. It also waits
+for the images the step queued, since when the image worker finishes
+is timing but what it does is not. An `(await-work)` right after a
+step extends that step, so an `expect-work` after the wait reads the
+input and all the work it started. `BOUND` is
 `<=`, `=` or `>=`. A failure lists every counter the step moved.
 
 [source,scheme]
@@ -273,7 +277,8 @@ tree walks. Use `tree-scan` and `tree-shift` for the wire tree's own
 child-list searches and moves, `plan-visit` for window plan rebuilds and
 `bridge-visit` for the nodes the raster bridge checks. Use `roc-turn` for
 Roc turns, `command-bytes` for the view command bytes they returned, and
-`raster-queued` and `raster-dropped` for image jobs. Use
+`raster-queued`, `raster-dropped` and `raster-backlog` for image jobs and
+queue pressure. Use
 `invalidate-rect` for partial invalidations, and the `list-*`,
 `choice-*`, `tree-*`, `uia-*` and `collection-scan` counters for list
 views, data grids, option lists, tab strips and tree views. The

@@ -94,6 +94,7 @@ ops! {
     CommandBytes = "command-bytes",
     RasterQueued = "raster-queued",
     RasterDropped = "raster-dropped",
+    RasterBacklog = "raster-backlog",
 }
 
 const N: usize = Op::ALL.len();
@@ -493,6 +494,7 @@ pub(crate) mod sentry {
                 | Op::CommandBytes
                 | Op::RasterQueued
                 | Op::RasterDropped
+                | Op::RasterBacklog
                 | Op::Paint
                 | Op::Erase
                 | Op::NcPaint

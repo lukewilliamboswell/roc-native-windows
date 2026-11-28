@@ -179,13 +179,29 @@ impl App {
         self.apply(&output)
     }
 
+    /// Deliver the private turns, such as raster bindings. Like queued
+    /// answers, those that change no structure share one native sync, so
+    /// binding R images costs one sync instead of R (effects-4).
     fn drain_private(&mut self) -> Result<()> {
-        while !self.exited()
-            && let Some(event) = self.private.pop_front()
-        {
-            self.deliver(event)?;
+        let outer = std::mem::replace(&mut self.coalescing, true);
+        let result = self.deliver_private(outer);
+        self.coalescing = outer;
+        result
+    }
+
+    fn deliver_private(&mut self, outer: bool) -> Result<()> {
+        loop {
+            while !self.exited()
+                && let Some(event) = self.private.pop_front()
+            {
+                self.deliver(event)?;
+            }
+            // The flush can bind more images, which queues more turns.
+            if outer || !self.unsynced {
+                return Ok(());
+            }
+            self.flush(Vec::new())?;
         }
-        Ok(())
     }
 
     fn poll(&mut self) -> Result<()> {
@@ -235,7 +251,7 @@ impl App {
         self.coalescing = false;
         delivered?;
         if self.unsynced {
-            self.flush(Vec::new(), Vec::new())?;
+            self.flush(Vec::new())?;
         }
         self.settle_pump();
         Ok(())
@@ -304,7 +320,6 @@ impl App {
             return Err(format!("unknown command flags {flags}"));
         }
         let mut references = Vec::new();
-        let mut attachments = Vec::new();
         // The tree records whether any child list changed, including an
         // element's text replacing its children (opcode 12).
         let structure = self.tree.structure_revision();
@@ -345,7 +360,7 @@ impl App {
                     read_reference(op, &mut reader)?;
                     references.push((op, id));
                 }
-                19 => attachments.push(Attachment::read(&mut reader)?),
+                19 => self.rasters.defer(Attachment::read(&mut reader)?),
                 20 => {
                     let token = reader.u64()?;
                     let start = reader.u64()?;
@@ -388,16 +403,16 @@ impl App {
         }
         self.wake();
         let structural = self.tree.structure_changed_since(structure) || listeners;
-        if self.coalescing && !structural && references.is_empty() && attachments.is_empty() {
+        if self.coalescing && !structural && references.is_empty() {
             self.unsynced = true;
             return Ok(());
         }
-        self.flush(references, attachments)
+        self.flush(references)
     }
 
     /// Bring native windows, calendars, input and rasters up to date with
     /// the tree, then run the references the last turn asked for.
-    fn flush(&mut self, references: Vec<(u8, u32)>, attachments: Vec<Attachment>) -> Result<()> {
+    fn flush(&mut self, references: Vec<(u8, u32)>) -> Result<()> {
         let _span = crate::work::span(crate::work::Span::Sync);
         let watch = self.sentry.is_some().then(|| {
             (
@@ -410,14 +425,10 @@ impl App {
         self.unsynced = false;
         crate::work::count(crate::work::Op::SurfaceSync);
         self.reconcile_calendars()?;
-        // Rasters read only the tree, so their inputs land before the one
-        // native sync instead of forcing a second one after it.
-        let (bindings, mut images) = self.rasters.sync(&self.tree)?;
-        for attachment in attachments {
-            if let Some(update) = self.rasters.attach(&self.tree, attachment)? {
-                images.push(update);
-            }
-        }
+        // Rasters read only the tree, so their inputs, including the
+        // attachments of every turn since the last flush, land before the
+        // one native sync instead of forcing a second one after it.
+        let (bindings, images) = self.rasters.sync(&self.tree)?;
         self.publish_rasters(images);
         // The changes of every turn since the last flush, so coalesced
         // turns sync once with their union.
@@ -2401,6 +2412,213 @@ mod turn_tests {
             raster(app).is_some_and(|now| !std::sync::Arc::ptr_eq(&now, &first))
         });
         arrived.at_most(&[(Op::Arrange, 1)]);
+    }
+
+    /// The raster child of gallery image `i`.
+    fn gallery_raster(i: u32) -> u32 {
+        10_001 + 2 * i
+    }
+
+    /// The scripted column plus `n` raster images. Each image's bind turn
+    /// attaches a red raster, and turn 901 attaches a new colour to all of
+    /// them at once, as a Roc `update_all` does.
+    fn gallery_app(n: u32) -> (App, Sender<Event>) {
+        let (mut app, send) = scripted_app();
+        let bindings = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let mut round = 0u8;
+        app.script = Some(Box::new(move |event| {
+            let mut out = vec![0];
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                if *handler == 900 {
+                    let binding = String::from_utf8(payload.clone()).unwrap();
+                    attach_raster(&mut out, &binding, [255, 0, 0, 255]);
+                    bindings.borrow_mut().push(binding);
+                } else {
+                    round = round.wrapping_add(1);
+                    for binding in bindings.borrow().iter() {
+                        attach_raster(&mut out, binding, [0, round, 255, 255]);
+                    }
+                }
+            }
+            out
+        }));
+        let mut mount = vec![0];
+        for i in 0..n {
+            element(&mut mount, gallery_raster(i) - 1, 3, "ui-image");
+            element(
+                &mut mount,
+                gallery_raster(i),
+                gallery_raster(i) - 1,
+                "ui-image-raster",
+            );
+            mount.push(11);
+            mount.extend(gallery_raster(i).to_le_bytes());
+            mount.extend(900u32.to_le_bytes());
+            crate::wire::put_str(&mut mount, crate::wire::RASTER_BIND_EVENT);
+            mount.push(0);
+            mount.extend(0u32.to_le_bytes());
+        }
+        app.apply(&mount).unwrap();
+        app.drain_private().unwrap();
+        (app, send)
+    }
+
+    fn gallery_rasters(app: &App, n: u32) -> Vec<Option<std::sync::Arc<crate::raster::Pixels>>> {
+        let surface = app.surface.at(crate::wire::ROOT).unwrap();
+        (0..n)
+            .map(|i| surface.raster(app.tree.key(gallery_raster(i)).unwrap()))
+            .collect()
+    }
+
+    /// Poll until every gallery image shows a raster other than `before`'s.
+    fn poll_gallery(
+        app: &mut App,
+        n: u32,
+        before: &[Option<std::sync::Arc<crate::raster::Pixels>>],
+    ) -> crate::work::Work {
+        let start = crate::work::Work::now();
+        let begin = std::time::Instant::now();
+        loop {
+            app.poll().unwrap();
+            let now = gallery_rasters(app, n);
+            if now
+                .iter()
+                .zip(before)
+                .all(|(now, before)| match (now, before) {
+                    (Some(now), Some(before)) => !std::sync::Arc::ptr_eq(now, before),
+                    (Some(_), None) => true,
+                    _ => false,
+                })
+            {
+                assert!(app.rasters.ready());
+                return crate::work::Work::since(start);
+            }
+            assert!(begin.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    // effects-4 / wire-5: each image's bind turn synced the window and
+    // walked every bound image. Before: mounting R images cost R + 2
+    // surface syncs and (R + 2) * R bridge visits (288, 1088 and 4224 at
+    // 16, 32 and 64 in the images bench). Now the bind turns share one
+    // sync and the bridge visits each image once.
+    #[test]
+    fn mounting_images_binds_them_in_linear_work_and_constant_syncs() {
+        let mut syncs = Vec::new();
+        let visits = crate::oracle::scale::assert_scales(
+            "bridge visits to mount images",
+            16,
+            crate::oracle::scale::LINEAR,
+            |n| {
+                let n = n as u32;
+                let start = crate::work::Work::now();
+                let (mut app, _send) = gallery_app(n);
+                poll_gallery(&mut app, n, &vec![None; n as usize]);
+                let total = crate::work::Work::since(start);
+                syncs.push((n as usize, total.get(Op::SurfaceSync)));
+                total.get(Op::BridgeVisit)
+            },
+        );
+        crate::oracle::scale::check(
+            "surface syncs to mount images",
+            &syncs,
+            crate::oracle::scale::CONSTANT,
+        )
+        .unwrap();
+        // The scripted column, the images, the bind turns' one sync and the
+        // images' one publish.
+        assert!(syncs.iter().all(|&(_, syncs)| syncs == 4), "{syncs:?}");
+        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+            eprintln!("mount: bridge visits {visits:?}, surface syncs {syncs:?}");
+        }
+    }
+
+    // A batch that updated more than 64 rasters failed the app with "too
+    // much pending image work". Now the queue keeps the latest input of
+    // each image, so 1000 images update in one turn, each once, and the
+    // finished batch lands in one sync.
+    #[test]
+    fn a_thousand_images_update_in_one_batch() {
+        const N: u32 = 1000;
+        let (mut app, _send) = gallery_app(N);
+        poll_gallery(&mut app, N, &vec![None; N as usize]);
+        let first = gallery_rasters(&app, N);
+        let ((), turn) = measure(|| {
+            app.deliver(Event::Turn {
+                node: EFFECT_NODE,
+                handler: 901,
+                payload: Vec::new(),
+            })
+            .unwrap()
+        });
+        let n = u64::from(N);
+        assert_eq!(turn.get(Op::RasterQueued), n, "{turn}");
+        assert_eq!(turn.get(Op::RasterDropped), 0, "{turn}");
+        assert_eq!(turn.get(Op::RasterBacklog), n - 64, "{turn}");
+        let shown = poll_gallery(&mut app, N, &first);
+        // Every image was published once: one new bitmap each.
+        assert_eq!(shown.get(Op::DeleteObject), u64::from(N), "{shown}");
+        assert_eq!(shown.get(Op::SurfaceSync), 1, "{shown}");
+        assert_eq!(turn.get(Op::BridgeVisit) + shown.get(Op::BridgeVisit), 0);
+
+        // Two batches before a poll: the second drops the first's jobs, and
+        // each image still publishes once, with the newer input.
+        let first = gallery_rasters(&app, N);
+        let start = crate::work::Work::now();
+        for _ in 0..2 {
+            app.deliver(Event::Turn {
+                node: EFFECT_NODE,
+                handler: 901,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        }
+        let turns = crate::work::Work::since(start);
+        assert_eq!(turns.get(Op::RasterQueued), 2 * n, "{turns}");
+        assert_eq!(turns.get(Op::RasterDropped), n, "{turns}");
+        let shown = poll_gallery(&mut app, N, &first);
+        assert_eq!(shown.get(Op::DeleteObject), n, "{shown}");
+        assert_eq!(shown.get(Op::SurfaceSync), 1, "{shown}");
+    }
+
+    // Raster completions were published by timing, so "Change all" cost
+    // one to several syncs and 16 to 32 bridge visits per image from run
+    // to run. Now a batch publishes once, so its work is the same every
+    // run and constant in syncs.
+    #[test]
+    fn an_image_batch_publishes_once_whatever_its_size() {
+        crate::oracle::scale::assert_scales(
+            "surface syncs to update every image",
+            16,
+            crate::oracle::scale::CONSTANT,
+            |n| {
+                let n = n as u32;
+                let (mut app, _send) = gallery_app(n);
+                poll_gallery(&mut app, n, &vec![None; n as usize]);
+                let mut syncs = Vec::new();
+                for _ in 0..3 {
+                    let before = gallery_rasters(&app, n);
+                    let start = crate::work::Work::now();
+                    app.deliver(Event::Turn {
+                        node: EFFECT_NODE,
+                        handler: 901,
+                        payload: Vec::new(),
+                    })
+                    .unwrap();
+                    poll_gallery(&mut app, n, &before);
+                    let total = crate::work::Work::since(start);
+                    assert_eq!(total.get(Op::DeleteObject), u64::from(n), "{total}");
+                    assert_eq!(total.get(Op::Invalidate), 2 * u64::from(n), "{total}");
+                    syncs.push(total.get(Op::SurfaceSync));
+                }
+                assert!(syncs.iter().all(|&syncs| syncs == 2), "{syncs:?}");
+                syncs.iter().sum()
+            },
+        );
     }
 
     // effects-6 / paint-11: the 15 ms pump timer ran forever. Before: an

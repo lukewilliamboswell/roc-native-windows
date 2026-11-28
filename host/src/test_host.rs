@@ -89,11 +89,28 @@ impl TestHost {
     /// Apply a batch of raw commands, failing instead of panicking when
     /// the tree refuses one.
     pub(crate) fn try_apply(&mut self, batch: &Commands) -> crate::Result<Work> {
+        self.try_apply_rasters(batch, &[])
+    }
+
+    /// Apply a batch and hand its raster inputs, by wire id, to the
+    /// window before the sync, as `App::flush` does with the batch's
+    /// attachments and finished images. Ids no longer in the tree are
+    /// skipped.
+    pub(crate) fn try_apply_rasters(
+        &mut self,
+        batch: &Commands,
+        rasters: &[(u32, Option<std::sync::Arc<crate::raster::Pixels>>)],
+    ) -> crate::Result<Work> {
         work::take_trace();
         let start = Work::now();
         let applied = batch.apply(&mut self.tree);
         let changes = self.tree.take_changes();
         applied?;
+        for (id, pixels) in rasters {
+            if let Some(key) = self.tree.key(*id) {
+                self.surface_mut().set_raster(key, pixels.clone());
+            }
+        }
         if self.full {
             self.surfaces.sync(&self.tree)?;
         } else {

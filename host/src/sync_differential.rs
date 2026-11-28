@@ -5,10 +5,10 @@
 //!
 //! The generator works at UI level. It builds columns, rows, panels and
 //! tab pages of texts, buttons, checkboxes, toggle switches, sliders, text
-//! fields, progress bars and option lists, then edits them: attributes
-//! that change content, layout, enabled state and colour, text, inserted
-//! subtrees, removals, moves, a text that replaces an element's children,
-//! and appearance changes. After each batch it compares the two windows'
+//! fields, progress bars, option lists and images, then edits them:
+//! attributes that change content, layout, enabled state and colour, text,
+//! inserted subtrees, removals, moves, a text that replaces an element's
+//! children, new or cleared image rasters, and appearance changes. After each batch it compares the two windows'
 //! `NativeSnapshot`s (class, text, rect, visibility, enabled and check
 //! state, slider position, colours, z-order) and the placements of their
 //! last arrange. A failure shrinks with ddmin over the edits and prints
@@ -45,6 +45,7 @@ const LEAVES: &[&str] = &[
     "ui-list-box",
     "ui-radio-group",
     "ui-list-view",
+    "ui-image",
 ];
 const WORDS: &[&str] = &[
     "",
@@ -81,6 +82,12 @@ enum Edit {
         text: String,
     },
     Appearance(&'static str),
+    /// New pixels for an image's raster child, or none (shade 0), as an
+    /// attachment or a finished image hands them to the window.
+    Raster {
+        id: u32,
+        shade: u8,
+    },
 }
 
 /// A subtree to insert, with its own wire ids.
@@ -176,6 +183,23 @@ impl Gen {
                 let word = self.word();
                 shape.children.push((id, Child::Text(word)));
             }
+            "ui-image" => {
+                let size = |rng: &mut Rng| rng.range(0, 48).to_string();
+                shape.attrs.push(("width", size(&mut self.rng)));
+                shape.attrs.push(("height", size(&mut self.rng)));
+                if self.rng.chance(50) {
+                    shape.attrs.push(("fit", "contain".into()));
+                }
+                let id = self.id();
+                shape.children.push((
+                    id,
+                    Child::Element(Shape {
+                        tag: "ui-image-raster",
+                        attrs: Vec::new(),
+                        children: Vec::new(),
+                    }),
+                ));
+            }
             "ui-list-box" | "ui-radio-group" | "ui-tabs" => {
                 for index in 0..1 + self.rng.below(3) {
                     let id = self.id();
@@ -248,6 +272,8 @@ impl Gen {
             ("ui-list-box" | "ui-radio-group" | "ui-tabs", 0) => {
                 ("selected", pick(rng, &["k0", "k1", "k2"]))
             }
+            ("ui-image", 0) => ("width", number(rng, 0, 48)),
+            ("ui-image", 1) => ("fit", pick(rng, &["", "contain", "stretch"])),
             (_, 3) => ("enabled", flag(rng)),
             (_, 2) => ("fill", flag(rng)),
             _ => return None,
@@ -355,6 +381,12 @@ fn generate(maker: &mut Gen, live: &mut Live) -> Edit {
                 return Edit::Text {
                     id,
                     text: maker.word(),
+                };
+            }
+            14 | 15 if tag == Some("ui-image-raster") => {
+                return Edit::Raster {
+                    id,
+                    shade: maker.rng.below(4) as u8,
                 };
             }
             13 if maker.rng.chance(25) => {
@@ -467,8 +499,19 @@ fn encode(tree: &Tree, edit: &Edit, c: &mut Commands) -> bool {
         Edit::Appearance(appearance) => {
             c.attr(WINDOW, "appearance", Some(appearance));
         }
+        Edit::Raster { .. } => return false,
     }
     true
+}
+
+/// A small solid raster of `shade`, or no raster for shade 0.
+fn raster(shade: u8) -> Option<std::sync::Arc<crate::raster::Pixels>> {
+    (shade != 0).then(|| {
+        let rgba = [shade * 60, 90, 255 - shade * 60, 255].repeat(4 * usize::from(shade));
+        std::sync::Arc::new(
+            crate::raster::Pixels::from_rgba(2, 2 * u32::from(shade), rgba).unwrap(),
+        )
+    })
 }
 
 thread_local! {
@@ -504,7 +547,18 @@ fn replay(batches: &[(usize, Edit)]) -> Option<String> {
         .unwrap();
     for (batch, edits) in grouped {
         let mut commands = Commands::new();
+        // Raster inputs land after the batch's commands and before its
+        // sync, as App::flush hands them over.
+        let mut rasters = Vec::new();
         for edit in edits {
+            if let Edit::Raster { id, shade } = edit {
+                if scratch.key(*id).is_some() {
+                    rasters.push((*id, raster(*shade)));
+                } else {
+                    count(0, 0, 1);
+                }
+                continue;
+            }
             let mut one = Commands::new();
             if encode(&scratch, edit, &mut one) && one.apply(&mut scratch).is_ok() {
                 commands.extend(&one);
@@ -512,8 +566,8 @@ fn replay(batches: &[(usize, Edit)]) -> Option<String> {
                 count(0, 0, 1);
             }
         }
-        let ours = incremental.try_apply(&commands);
-        let theirs = reference.try_apply(&commands);
+        let ours = incremental.try_apply_rasters(&commands, &rasters);
+        let theirs = reference.try_apply_rasters(&commands, &rasters);
         match (ours, theirs) {
             (Ok(_), Ok(_)) => {}
             // An error ends the app, so both must fail on the same batch. Which

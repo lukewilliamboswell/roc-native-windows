@@ -78,6 +78,7 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         .filter(|step| !step.command.starts_with("setup-"))
         .peekable();
     let mut index = 0;
+    let mut measuring = false;
     while let Some(step) = steps.next() {
         index += 1;
         // The close request in the preceding step can post WM_QUIT before
@@ -87,11 +88,16 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
                 .peek()
                 .is_some_and(|next| next.command == "expect-exit");
         // An expect-work step reads the work done since the previous
-        // step began: its input, sync and the pump that followed.
-        if step.command != "expect-work" {
+        // step began: its input, sync and the pump that followed. An
+        // await-work right after another step extends that step, so the
+        // reading covers the input and all the work it started, however
+        // worker timing splits it between the two steps.
+        let extends = step.command == "await-work" && measuring;
+        if step.command != "expect-work" && !extends {
             crate::work::mark();
             capture.ledger.mark(step);
         }
+        measuring = step.command != "expect-work";
         let result = perform(&mut windows, step, &mut capture, started)
             .and_then(|()| pump(&mut windows, &mut capture, started))
             .and_then(|()| match verify {
@@ -569,8 +575,18 @@ fn perform(
             Ok(())
         }
         ("expect-work", triples) => {
-            // Let the previous step's work settle before reading it.
+            // Let the previous step's work settle before reading it. Images
+            // the step queued count as its work, so wait for them: when the
+            // worker finishes is timing, what it does is not.
             pump(windows, capture, started)?;
+            let begin = Instant::now();
+            while !windows.exited
+                && !with_app(|app| Ok(app.rasters.ready()))?
+                && begin.elapsed() < WORK_LIMIT
+            {
+                settle();
+                pump(windows, capture, started)?;
+            }
             let work = crate::work::since_mark();
             // The CLI keeps a passing spec's output to itself, so the report
             // goes next to the step's other artifacts.
