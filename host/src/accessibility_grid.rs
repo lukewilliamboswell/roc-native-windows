@@ -5,7 +5,7 @@
 use crate::accessibility::{Mount, boolean, integer, string, text_changed, unavailable};
 use crate::accessibility_abi::{FragmentAbi, FragmentRootAbi, HwndOverrideAbi, SimpleAbi};
 use crate::wire::Key;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, HWND};
@@ -19,14 +19,13 @@ use windows_sys::Win32::Foundation::HWND as RawHwnd;
 const MAX_ACTIONS: usize = 64;
 const MAX_DRAFT: usize = 4096;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Cell {
     pub(crate) row: usize,
     pub(crate) column: usize,
     pub(crate) value: String,
     pub(crate) feedback: String,
     pub(crate) read_only: bool,
-    pub(crate) bounds: UiaRect,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -35,12 +34,139 @@ pub(crate) struct Row {
     pub(crate) cells: Vec<Key>,
 }
 
+/// The rows, cells, values and feedback of the grid. The grid rebuilds it
+/// only when these change, and snapshots share it, so an arrange or a
+/// scroll copies nothing and `announce` compares cells only after an edit.
+#[derive(Clone, Default)]
+pub(crate) struct Table {
+    pub(crate) headers: Vec<String>,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) cells: BTreeMap<Key, Cell>,
+    /// Each row's index, by its mount key.
+    row_index: HashMap<Key, usize>,
+}
+
+impl Table {
+    pub(crate) fn new(headers: Vec<String>, rows: Vec<Row>, cells: BTreeMap<Key, Cell>) -> Self {
+        let row_index = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.key, index))
+            .collect();
+        Self {
+            headers,
+            rows,
+            cells,
+            row_index,
+        }
+    }
+
+    fn row_position(&self, key: Key) -> Option<usize> {
+        lookup(true);
+        self.row_index.get(&key).copied()
+    }
+}
+
+/// Where the grid's cells and headers are, in a form cheap to read on
+/// every arrange and scroll. Cell rectangles follow from it on demand:
+/// report rows share one height and columns share one horizontal span.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Geometry {
+    /// The screen position of the list's client origin, and the screen
+    /// x direction: -1 in a mirrored window.
+    pub(crate) origin: (i32, i32, i32),
+    /// The client area's left, right and bottom.
+    pub(crate) client: (i32, i32, i32),
+    /// The header's height. Rows that start above it are hidden.
+    pub(crate) header: i32,
+    /// The top visible row, its client top, and the row height.
+    pub(crate) first: usize,
+    pub(crate) top: i32,
+    pub(crate) height: i32,
+    /// Each column's client left and right.
+    pub(crate) columns: Vec<(i32, i32)>,
+    /// Each header item's screen left, top, right and bottom.
+    pub(crate) headers: Vec<(i32, i32, i32, i32)>,
+}
+
+impl Geometry {
+    /// The screen rectangle of a fully visible cell, or an empty one.
+    pub(crate) fn cell(&self, row: usize, column: usize) -> UiaRect {
+        let Some(&(left, right)) = self.columns.get(column) else {
+            return UiaRect::default();
+        };
+        let (client_left, client_right, client_bottom) = self.client;
+        let offset = (row as i64 - self.first as i64) * i64::from(self.height);
+        let top = i64::from(self.top) + offset;
+        let bottom = top + i64::from(self.height);
+        let (left, right) = (left.max(client_left), right.min(client_right));
+        if self.height <= 0
+            || top < i64::from(self.header)
+            || bottom > i64::from(client_bottom)
+            || right <= left
+        {
+            return UiaRect::default();
+        }
+        let (x, y, direction) = self.origin;
+        let (mut left, mut right) = (x + direction * left, x + direction * right);
+        if left > right {
+            std::mem::swap(&mut left, &mut right);
+        }
+        screen_rect((left, y + top as i32, right, y + bottom as i32))
+    }
+
+    pub(crate) fn header(&self, index: usize) -> UiaRect {
+        self.headers
+            .get(index)
+            .copied()
+            .map_or_else(UiaRect::default, screen_rect)
+    }
+
+    /// The row and column under a screen point, if a visible cell is
+    /// there: arithmetic on the row height and a binary search of the
+    /// column spans, then an exact check against the cell rectangle.
+    fn hit(&self, rows: usize, x: f64, y: f64) -> Option<(usize, usize)> {
+        if self.height <= 0 || self.columns.is_empty() {
+            return None;
+        }
+        let (origin_x, origin_y, direction) = self.origin;
+        let from_top = y - f64::from(origin_y) - f64::from(self.top);
+        let row = self.first as f64 + (from_top / f64::from(self.height)).floor();
+        if !(0.0..rows as f64).contains(&row) {
+            return None;
+        }
+        let row = row as usize;
+        let client_x = (x - f64::from(origin_x)) * f64::from(direction);
+        let after = self
+            .columns
+            .partition_point(|&(left, _)| f64::from(left) <= client_x);
+        // A mirrored window can put the point on either side of an edge.
+        [after.wrapping_sub(1), after, after.wrapping_sub(2)]
+            .into_iter()
+            .filter(|&column| column < self.columns.len())
+            .find(|&column| lookup(contains(self.cell(row, column), x, y)))
+            .map(|column| (row, column))
+    }
+}
+
+fn screen_rect((left, top, right, bottom): (i32, i32, i32, i32)) -> UiaRect {
+    UiaRect {
+        left: f64::from(left),
+        top: f64::from(top),
+        width: f64::from((right - left).max(0)),
+        height: f64::from((bottom - top).max(0)),
+    }
+}
+
+fn contains(rect: UiaRect, x: f64, y: f64) -> bool {
+    x >= rect.left && x < rect.left + rect.width && y >= rect.top && y < rect.top + rect.height
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
     pub(crate) name: String,
-    pub(crate) headers: Vec<(String, UiaRect)>,
-    pub(crate) rows: Vec<Row>,
-    pub(crate) cells: BTreeMap<Key, Cell>,
+    pub(crate) table: Arc<Table>,
+    pub(crate) geometry: Arc<Geometry>,
     pub(crate) bounds: UiaRect,
     pub(crate) active: Option<Key>,
     pub(crate) range: Option<Range>,
@@ -100,11 +226,12 @@ impl Snapshot {
     fn contains(&self, node: Item) -> bool {
         match node {
             Item::Grid => true,
-            Item::Header(index) => self.headers.get(index).is_some(),
-            Item::Row(key) => self.rows.iter().any(|row| row.key == key),
-            Item::Cell(key) => self.cells.contains_key(&key),
+            Item::Header(index) => self.table.headers.get(index).is_some(),
+            Item::Row(key) => self.table.row_position(key).is_some(),
+            Item::Cell(key) => self.table.cells.contains_key(&key),
             Item::Editor { .. } => self.editor.is_some_and(|editor| editor.item() == node),
             Item::Feedback(key) => self
+                .table
                 .cells
                 .get(&key)
                 .is_some_and(|cell| !cell.feedback.is_empty()),
@@ -128,11 +255,12 @@ impl Snapshot {
     }
 
     fn grid_child(&self, index: usize) -> Option<Item> {
-        if index < self.headers.len() {
+        if index < self.table.headers.len() {
             Some(Item::Header(index))
         } else {
-            self.rows
-                .get(index - self.headers.len())
+            self.table
+                .rows
+                .get(index - self.table.headers.len())
                 .map(|row| Item::Row(row.key))
         }
     }
@@ -141,27 +269,26 @@ impl Snapshot {
         match node {
             Item::Header(index) => Some(index),
             Item::Row(key) => self
-                .rows
-                .iter()
-                .position(|row| row.key == key)
-                .map(|index| self.headers.len() + index),
+                .table
+                .row_position(key)
+                .map(|index| self.table.headers.len() + index),
             _ => None,
         }
     }
 
     fn row(&self, key: Key) -> &Row {
-        self.rows.iter().find(|row| row.key == key).unwrap()
+        &self.table.rows[self.table.row_position(key).unwrap()]
     }
 
     fn rectangle(&self, node: Item) -> UiaRect {
         match node {
             Item::Grid => self.bounds,
-            Item::Header(index) => self.headers[index].1,
+            Item::Header(index) => self.geometry.header(index),
             Item::Row(key) => self
                 .row(key)
                 .cells
                 .iter()
-                .map(|key| self.cells[key].bounds)
+                .map(|key| self.cell_bounds(key))
                 .filter(|bounds| bounds.width > 0.0 && bounds.height > 0.0)
                 .reduce(|left, right| {
                     let x = left.left.min(right.left);
@@ -174,17 +301,34 @@ impl Snapshot {
                     }
                 })
                 .unwrap_or_default(),
-            Item::Cell(key) => self.cells[&key].bounds,
+            Item::Cell(key) => self.cell_bounds(&key),
             Item::Feedback(_) => UiaRect::default(),
-            Item::Editor { cell, .. } => self.cells[&cell].bounds,
+            Item::Editor { cell, .. } => self.cell_bounds(&cell),
         }
+    }
+
+    fn cell_bounds(&self, key: &Key) -> UiaRect {
+        let cell = &self.table.cells[key];
+        self.geometry.cell(cell.row, cell.column)
+    }
+
+    /// The item under a screen point: a visible cell (or its editor), a
+    /// header, or the grid itself.
+    fn hit(&self, x: f64, y: f64) -> Item {
+        if let Some((row, column)) = self.geometry.hit(self.table.rows.len(), x, y) {
+            let key = self.table.rows[row].cells[column];
+            return self.editor_item(key).unwrap_or(Item::Cell(key));
+        }
+        (0..self.geometry.headers.len())
+            .find(|&index| lookup(contains(self.geometry.header(index), x, y)))
+            .map_or(Item::Grid, Item::Header)
     }
 
     fn navigation(&self, from: Item, direction: NavigateDirection) -> Option<Item> {
         match (from, direction) {
             (Item::Grid, NavigateDirection_FirstChild) => self.grid_child(0),
             (Item::Grid, NavigateDirection_LastChild) => {
-                self.grid_child((self.headers.len() + self.rows.len()).checked_sub(1)?)
+                self.grid_child((self.table.headers.len() + self.table.rows.len()).checked_sub(1)?)
             }
             (Item::Grid, _) => None,
             (Item::Editor { cell, .. }, NavigateDirection_Parent)
@@ -193,7 +337,7 @@ impl Snapshot {
             (Item::Feedback(cell), NavigateDirection_PreviousSibling) => self.editor_item(cell),
             (Item::Editor { .. } | Item::Feedback(_), _) => None,
             (Item::Cell(key), NavigateDirection_Parent) => {
-                Some(Item::Row(self.rows[self.cells[&key].row].key))
+                Some(Item::Row(self.table.rows[self.table.cells[&key].row].key))
             }
             (_, NavigateDirection_Parent) => Some(Item::Grid),
             (Item::Row(key), NavigateDirection_FirstChild) => {
@@ -209,16 +353,16 @@ impl Snapshot {
                 self.feedback(key).or_else(|| self.editor_item(key))
             }
             (Item::Cell(key), NavigateDirection_NextSibling) => {
-                let cell = &self.cells[&key];
-                self.rows[cell.row]
+                let cell = &self.table.cells[&key];
+                self.table.rows[cell.row]
                     .cells
                     .get(cell.column + 1)
                     .copied()
                     .map(Item::Cell)
             }
             (Item::Cell(key), NavigateDirection_PreviousSibling) => {
-                let cell = &self.cells[&key];
-                self.rows[cell.row]
+                let cell = &self.table.cells[&key];
+                self.table.rows[cell.row]
                     .cells
                     .get(cell.column.checked_sub(1)?)
                     .copied()
@@ -242,6 +386,12 @@ impl Snapshot {
         self.contains(Item::Feedback(cell))
             .then_some(Item::Feedback(cell))
     }
+}
+
+/// Count one key comparison or index probe made to find a row or cell.
+fn lookup(found: bool) -> bool {
+    crate::work::count(crate::work::Op::UiaLookup);
+    found
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,7 +503,7 @@ impl State {
             Item::Cell(key) | Item::Editor { cell: key, .. } => key,
             _ => return Err(unsupported()),
         };
-        let cell = snapshot.cells.get(&key).ok_or_else(unavailable)?;
+        let cell = snapshot.table.cells.get(&key).ok_or_else(unavailable)?;
         if !snapshot.enabled {
             return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
         }
@@ -452,61 +602,127 @@ impl Projection {
         if !self.mount.events_allowed() {
             return;
         }
-        let Some(prior) = prior else { return };
-        let current = self.reported.as_ref().unwrap();
-        if prior.rows != current.rows
-            || prior.headers.len() != current.headers.len()
-            || prior.editor.map(Editor::item) != current.editor.map(Editor::item)
-        {
-            // SAFETY: The retained fragment provider is live and null runtime ID names its root.
-            unsafe {
-                let _ = UiaRaiseStructureChangedEvent(
-                    self.mount.provider(),
-                    StructureChangeType_ChildrenInvalidated,
-                    null_mut(),
-                    0,
-                );
-            }
-        }
-        if let Some(item) = current.focus()
-            && Some(item) != prior.focus()
-            && !matches!(item, Item::Editor { .. })
-        {
-            // Windows raises focus for the native EDIT. The grid supplies its
-            // own event when focus returns to an internal cell.
-            let provider = Provider::element(self.hwnd, self.state.clone(), item);
-            // SAFETY: The focused item was read from the committed projection.
-            unsafe {
-                let _ = UiaRaiseAutomationEvent(&provider, UIA_AutomationFocusChangedEventId);
-            }
-        }
-        if prior.range != current.range {
-            // SAFETY: The selection changed in this provider's committed projection.
-            unsafe {
-                let _ = UiaRaiseAutomationEvent(
-                    self.mount.provider(),
-                    UIA_Selection_InvalidatedEventId,
-                );
-            }
-        }
-        for (&key, cell) in &current.cells {
-            if let Some(old) = prior.cells.get(&key) {
-                if old.value != cell.value {
-                    let item = Provider::element(self.hwnd, self.state.clone(), Item::Cell(key));
-                    text_changed(&item, UIA_ValueValuePropertyId, &old.value, &cell.value);
-                    if cell.column == 0 {
-                        let row = current.rows[cell.row].key;
-                        let item = Provider::element(self.hwnd, self.state.clone(), Item::Row(row));
-                        text_changed(&item, UIA_NamePropertyId, &old.value, &cell.value);
+        let (Some(prior), Some(current)) = (prior, &self.reported) else {
+            return;
+        };
+        for event in events(&prior, current) {
+            crate::work::count(crate::work::Op::UiaEvent);
+            match event {
+                Event::Structure => {
+                    // SAFETY: The retained fragment provider is live and null
+                    // runtime ID names its root.
+                    unsafe {
+                        let _ = UiaRaiseStructureChangedEvent(
+                            self.mount.provider(),
+                            StructureChangeType_ChildrenInvalidated,
+                            null_mut(),
+                            0,
+                        );
                     }
                 }
-                if old.feedback != cell.feedback {
-                    let item = Provider::element(self.hwnd, self.state.clone(), Item::Cell(key));
-                    text_changed(&item, UIA_HelpTextPropertyId, &old.feedback, &cell.feedback);
+                Event::Focus(item) => {
+                    let provider = Provider::element(self.hwnd, self.state.clone(), item);
+                    // SAFETY: The focused item was read from the committed projection.
+                    unsafe {
+                        let _ =
+                            UiaRaiseAutomationEvent(&provider, UIA_AutomationFocusChangedEventId);
+                    }
+                }
+                Event::Selection => {
+                    // SAFETY: The selection changed in this provider's committed projection.
+                    unsafe {
+                        let _ = UiaRaiseAutomationEvent(
+                            self.mount.provider(),
+                            UIA_Selection_InvalidatedEventId,
+                        );
+                    }
+                }
+                Event::Text {
+                    item,
+                    property,
+                    old,
+                    new,
+                } => {
+                    let provider = Provider::element(self.hwnd, self.state.clone(), item);
+                    text_changed(&provider, property, old, new);
                 }
             }
         }
     }
+}
+
+/// One UI Automation event the grid raises after a change.
+#[derive(Debug, PartialEq)]
+enum Event<'a> {
+    Structure,
+    Focus(Item),
+    Selection,
+    Text {
+        item: Item,
+        property: UIA_PROPERTY_ID,
+        old: &'a str,
+        new: &'a str,
+    },
+}
+
+/// The events that announce the change from `prior` to `current`. Cells
+/// are compared only when the grid rebuilt its table, so a scroll, a
+/// resize or a selection move compares none.
+fn events<'a>(prior: &'a Snapshot, current: &'a Snapshot) -> Vec<Event<'a>> {
+    let mut events = Vec::new();
+    let table_changed = !Arc::ptr_eq(&prior.table, &current.table);
+    if (table_changed
+        && (prior.table.rows != current.table.rows
+            || prior.table.headers.len() != current.table.headers.len()))
+        || prior.editor.map(Editor::item) != current.editor.map(Editor::item)
+    {
+        events.push(Event::Structure);
+    }
+    // Windows raises focus for the native EDIT. The grid supplies its own
+    // event when focus returns to an internal cell.
+    if let Some(item) = current.focus()
+        && Some(item) != prior.focus()
+        && !matches!(item, Item::Editor { .. })
+    {
+        events.push(Event::Focus(item));
+    }
+    if prior.range != current.range {
+        events.push(Event::Selection);
+    }
+    if !table_changed {
+        return events;
+    }
+    for (&key, cell) in &current.table.cells {
+        lookup(true);
+        let Some(old) = prior.table.cells.get(&key) else {
+            continue;
+        };
+        if old.value != cell.value {
+            events.push(Event::Text {
+                item: Item::Cell(key),
+                property: UIA_ValueValuePropertyId,
+                old: &old.value,
+                new: &cell.value,
+            });
+            if cell.column == 0 {
+                events.push(Event::Text {
+                    item: Item::Row(current.table.rows[cell.row].key),
+                    property: UIA_NamePropertyId,
+                    old: &old.value,
+                    new: &cell.value,
+                });
+            }
+        }
+        if old.feedback != cell.feedback {
+            events.push(Event::Text {
+                item: Item::Cell(key),
+                property: UIA_HelpTextPropertyId,
+                old: &old.feedback,
+                new: &cell.feedback,
+            });
+        }
+    }
+    events
 }
 
 impl Drop for Projection {
@@ -616,7 +832,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
         self.with(|s| {
             let cell = match self.item {
-                Item::Cell(key) => s.cells.get(&key),
+                Item::Cell(key) => s.table.cells.get(&key),
                 _ => None,
             };
             Ok(match id {
@@ -632,10 +848,10 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 ),
                 UIA_NamePropertyId => string(match self.item {
                     Item::Grid => &s.name,
-                    Item::Header(index) => &s.headers[index].0,
-                    Item::Row(key) => &s.cells[&s.row(key).cells[0]].value,
-                    Item::Cell(key) => &s.headers[s.cells[&key].column].0,
-                    Item::Feedback(key) => &s.cells[&key].feedback,
+                    Item::Header(index) => &s.table.headers[index],
+                    Item::Row(key) => &s.table.cells[&s.row(key).cells[0]].value,
+                    Item::Cell(key) => &s.table.headers[s.table.cells[&key].column],
+                    Item::Feedback(key) => &s.table.cells[&key].feedback,
                     Item::Editor { .. } => unreachable!("editor has its own provider"),
                 }),
                 UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => boolean(true),
@@ -723,25 +939,7 @@ impl IRawElementProviderFragmentRoot_Impl for Provider_Impl {
         x: f64,
         y: f64,
     ) -> windows::core::Result<IRawElementProviderFragment> {
-        self.with(|s| {
-            let hit = |r: UiaRect| {
-                x >= r.left && x < r.left + r.width && y >= r.top && y < r.top + r.height
-            };
-            let item = s
-                .cells
-                .iter()
-                .find_map(|(&key, cell)| {
-                    hit(cell.bounds).then(|| s.editor_item(key).unwrap_or(Item::Cell(key)))
-                })
-                .or_else(|| {
-                    s.headers
-                        .iter()
-                        .position(|(_, bounds)| hit(*bounds))
-                        .map(Item::Header)
-                })
-                .unwrap_or(Item::Grid);
-            self.other(item).cast()
-        })
+        self.with(|s| self.other(s.hit(x, y)).cast())
     }
 
     fn GetFocus(&self) -> windows::core::Result<IRawElementProviderFragment> {
@@ -783,9 +981,9 @@ impl IRawElementProviderSimple_Impl for EditorProvider_Impl {
 
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
         self.with(|s, editor| {
-            let cell = &s.cells[&editor.cell];
+            let cell = &s.table.cells[&editor.cell];
             Ok(match id {
-                UIA_NamePropertyId => string(&s.headers[cell.column].0),
+                UIA_NamePropertyId => string(&s.table.headers[cell.column]),
                 UIA_HelpTextPropertyId => string(&cell.feedback),
                 UIA_DescribedByPropertyId => description(s, self.hwnd, &self.state, editor.cell)?,
                 _ => VARIANT::default(),
@@ -874,30 +1072,30 @@ impl IGridProvider_Impl for Provider_Impl {
         self.with(|s| {
             let col = usize::try_from(column)
                 .ok()
-                .filter(|&i| i < s.headers.len())
+                .filter(|&i| i < s.table.headers.len())
                 .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
             let key = usize::try_from(row)
                 .ok()
-                .and_then(|index| s.rows.get(index))
+                .and_then(|index| s.table.rows.get(index))
                 .and_then(|row| row.cells.get(col))
                 .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
             Ok(self.other(Item::Cell(*key)))
         })
     }
     fn RowCount(&self) -> windows::core::Result<i32> {
-        self.with(|s| Ok(s.rows.len() as i32))
+        self.with(|s| Ok(s.table.rows.len() as i32))
     }
     fn ColumnCount(&self) -> windows::core::Result<i32> {
-        self.with(|s| Ok(s.headers.len() as i32))
+        self.with(|s| Ok(s.table.headers.len() as i32))
     }
 }
 
 impl IGridItemProvider_Impl for Provider_Impl {
     fn Row(&self) -> windows::core::Result<i32> {
-        self.with(|s| Ok(s.cells[&self.cell()?].row as i32))
+        self.with(|s| Ok(s.table.cells[&self.cell()?].row as i32))
     }
     fn Column(&self) -> windows::core::Result<i32> {
-        self.with(|s| Ok(s.cells[&self.cell()?].column as i32))
+        self.with(|s| Ok(s.table.cells[&self.cell()?].column as i32))
     }
     fn RowSpan(&self) -> windows::core::Result<i32> {
         self.with(|_| Ok(1))
@@ -915,7 +1113,9 @@ impl ITableProvider_Impl for Provider_Impl {
         self.with(|_| Ok(null_mut()))
     }
     fn GetColumnHeaders(&self) -> windows::core::Result<*mut SAFEARRAY> {
-        self.with(|s| array_for((0..s.headers.len()).map(|at| self.other(Item::Header(at)).into())))
+        self.with(|s| {
+            array_for((0..s.table.headers.len()).map(|at| self.other(Item::Header(at)).into()))
+        })
     }
     fn RowOrColumnMajor(&self) -> windows::core::Result<RowOrColumnMajor> {
         self.with(|_| Ok(RowOrColumnMajor_RowMajor))
@@ -929,7 +1129,7 @@ impl ITableItemProvider_Impl for Provider_Impl {
     fn GetColumnHeaderItems(&self) -> windows::core::Result<*mut SAFEARRAY> {
         self.with(|s| {
             array_for([self
-                .other(Item::Header(s.cells[&self.cell()?].column))
+                .other(Item::Header(s.table.cells[&self.cell()?].column))
                 .into()])
         })
     }
@@ -939,10 +1139,11 @@ impl ISelectionProvider_Impl for Provider_Impl {
     fn GetSelection(&self) -> windows::core::Result<*mut SAFEARRAY> {
         self.with(|s| {
             array_for(
-                s.rows
+                s.table
+                    .rows
                     .iter()
                     .flat_map(|row| &row.cells)
-                    .filter(|key| s.selected(&s.cells[key]))
+                    .filter(|key| s.selected(&s.table.cells[key]))
                     .map(|&key| self.other(Item::Cell(key)).into()),
             )
         })
@@ -951,7 +1152,7 @@ impl ISelectionProvider_Impl for Provider_Impl {
         self.with(|_| Ok(true.into()))
     }
     fn IsSelectionRequired(&self) -> windows::core::Result<BOOL> {
-        self.with(|s| Ok((!s.rows.is_empty()).into()))
+        self.with(|s| Ok((!s.table.rows.is_empty()).into()))
     }
 }
 
@@ -966,7 +1167,7 @@ impl ISelectionItemProvider_Impl for Provider_Impl {
         self.action(Operation::ChangeSelection(SelectionChange::Remove))
     }
     fn IsSelected(&self) -> windows::core::Result<BOOL> {
-        self.with(|s| Ok(s.selected(&s.cells[&self.cell()?]).into()))
+        self.with(|s| Ok(s.selected(&s.table.cells[&self.cell()?]).into()))
     }
     fn SelectionContainer(&self) -> windows::core::Result<IRawElementProviderSimple> {
         self.with(|_| Ok(self.other(Item::Grid)))
@@ -1063,10 +1264,10 @@ impl IValueProvider_Impl for Provider_Impl {
         self.action(Operation::SetValue(String::from_utf16_lossy(units)))
     }
     fn Value(&self) -> windows::core::Result<BSTR> {
-        self.with(|s| Ok(BSTR::from(s.cells[&self.cell()?].value.as_str())))
+        self.with(|s| Ok(BSTR::from(s.table.cells[&self.cell()?].value.as_str())))
     }
     fn IsReadOnly(&self) -> windows::core::Result<BOOL> {
-        self.with(|s| Ok((!s.enabled || s.cells[&self.cell()?].read_only).into()))
+        self.with(|s| Ok((!s.enabled || s.table.cells[&self.cell()?].read_only).into()))
     }
 }
 
@@ -1111,30 +1312,36 @@ fn provider_list(value: *mut SAFEARRAY) -> VARIANT {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::{Op, measure};
+
+    fn cell(row: usize, column: usize, value: &str) -> Cell {
+        Cell {
+            row,
+            column,
+            value: value.into(),
+            feedback: String::new(),
+            read_only: true,
+        }
+    }
 
     #[test]
     fn row_fragment_identity_follows_the_mount_when_rows_move() {
-        let cell = |row| Cell {
-            row,
-            column: 0,
-            value: String::new(),
-            feedback: String::new(),
-            read_only: true,
-            bounds: UiaRect::default(),
-        };
+        let rows = vec![
+            Row {
+                key: 10,
+                cells: vec![11],
+            },
+            Row {
+                key: 20,
+                cells: vec![21],
+            },
+        ];
         let mut snapshot = Snapshot {
-            headers: vec![("Name".into(), UiaRect::default())],
-            rows: vec![
-                Row {
-                    key: 10,
-                    cells: vec![11],
-                },
-                Row {
-                    key: 20,
-                    cells: vec![21],
-                },
-            ],
-            cells: BTreeMap::from([(11, cell(0)), (21, cell(1))]),
+            table: Arc::new(Table::new(
+                vec!["Name".into()],
+                rows.clone(),
+                BTreeMap::from([(11, cell(0, 0, "")), (21, cell(1, 0, ""))]),
+            )),
             ..Snapshot::default()
         };
         assert_eq!(
@@ -1149,9 +1356,11 @@ mod tests {
             snapshot.navigation(Item::Cell(11), NavigateDirection_NextSibling),
             None
         );
-        snapshot.rows.swap(0, 1);
-        snapshot.cells.get_mut(&11).unwrap().row = 1;
-        snapshot.cells.get_mut(&21).unwrap().row = 0;
+        snapshot.table = Arc::new(Table::new(
+            vec!["Name".into()],
+            vec![rows[1].clone(), rows[0].clone()],
+            BTreeMap::from([(11, cell(1, 0, "")), (21, cell(0, 0, ""))]),
+        ));
         assert_eq!(
             snapshot.navigation(Item::Header(0), NavigateDirection_NextSibling),
             Some(Item::Row(20))
@@ -1160,10 +1369,183 @@ mod tests {
             snapshot.navigation(Item::Cell(11), NavigateDirection_Parent),
             Some(Item::Row(10))
         );
-        snapshot.rows.pop();
-        snapshot.cells.remove(&11);
+        snapshot.table = Arc::new(Table::new(
+            vec!["Name".into()],
+            vec![rows[1].clone()],
+            BTreeMap::from([(21, cell(0, 0, ""))]),
+        ));
         assert!(!snapshot.contains(Item::Row(10)));
         assert!(!snapshot.contains(Item::Cell(11)));
+    }
+
+    /// A grid of `rows` x `columns` with every row on screen, keyed so row
+    /// r is `1000 * (r + 1)` and its cells follow it.
+    fn grid(rows: usize, columns: usize) -> Snapshot {
+        let mut cells = BTreeMap::new();
+        let rows = (0..rows)
+            .map(|row| {
+                let key = 1000 * (row + 1);
+                let keys = (0..columns).map(|column| key + column + 1).collect();
+                for column in 0..columns {
+                    cells.insert(
+                        key + column + 1,
+                        cell(row, column, &format!("{row}:{column}")),
+                    );
+                }
+                Row { key, cells: keys }
+            })
+            .collect::<Vec<_>>();
+        let height = 24;
+        let geometry = Geometry {
+            origin: (100, 200, 1),
+            client: (0, 80 * columns as i32, 26 + height * rows.len() as i32),
+            header: 26,
+            first: 0,
+            top: 26,
+            height,
+            columns: (0..columns as i32).map(|c| (80 * c, 80 * c + 80)).collect(),
+            headers: (0..columns as i32)
+                .map(|c| (100 + 80 * c, 200, 180 + 80 * c, 226))
+                .collect(),
+        };
+        Snapshot {
+            table: Arc::new(Table::new(
+                (0..columns).map(|c| format!("Column {c}")).collect(),
+                rows,
+                cells,
+            )),
+            geometry: Arc::new(geometry),
+            enabled: true,
+            ..Snapshot::default()
+        }
+    }
+
+    /// The item under a point by scanning every cell, then every header, as
+    /// the provider did before data-5. Returns the item and the probes.
+    fn linear_hit(s: &Snapshot, x: f64, y: f64) -> (Item, u64) {
+        let mut probes = 0;
+        for (&key, cell) in &s.table.cells {
+            probes += 1;
+            if contains(s.geometry.cell(cell.row, cell.column), x, y) {
+                return (s.editor_item(key).unwrap_or(Item::Cell(key)), probes);
+            }
+        }
+        for index in 0..s.table.headers.len() {
+            probes += 1;
+            if contains(s.geometry.header(index), x, y) {
+                return (Item::Header(index), probes);
+            }
+        }
+        (Item::Grid, probes)
+    }
+
+    /// Row comparisons the linear lookups made for one row query: its
+    /// position (`contains`, `row` and `grid_child_index` each scanned).
+    fn linear_row_cost(s: &Snapshot, key: Key) -> u64 {
+        3 * (s.table.rows.iter().position(|row| row.key == key).unwrap() as u64 + 1)
+    }
+
+    // data-5: walking every row with NextSibling, reading each row's
+    // bounds, was quadratic, and hit-testing scanned every cell. Measured
+    // by the linear reference: 1024 rows cost 1,574,400 row comparisons
+    // and the last cell's hit 4096 probes. Budget: a few lookups per row,
+    // and a constant number per hit, with the same answers.
+    #[test]
+    fn row_walks_and_hit_tests_are_indexed_and_match_a_linear_scan() {
+        for rows in [64, 256, 1024] {
+            let s = grid(rows, 4);
+            let mut linear = 0;
+            let ((), work) = measure(|| {
+                let mut item = Item::Header(3);
+                let mut visited = 0;
+                while let Some(next) = s.navigation(item, NavigateDirection_NextSibling) {
+                    assert!(s.contains(next));
+                    if let Item::Row(key) = next {
+                        linear += linear_row_cost(&s, key);
+                        assert!(s.rectangle(next).width > 0.0);
+                    }
+                    item = next;
+                    visited += 1;
+                }
+                assert_eq!(visited, rows);
+            });
+            let lookups = work.get(Op::UiaLookup);
+            assert!(
+                lookups <= 4 * rows as u64,
+                "{rows} rows: {lookups} lookups (linear scan: {linear})"
+            );
+            if rows == 1024 {
+                assert_eq!(linear, 1_574_400);
+            }
+
+            let mut random = 0x2545_F491_4F6C_DD1Du64;
+            for _ in 0..2000 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let x = 90.0 + (random % 360) as f64 + 0.5;
+                let y = 190.0 + ((random >> 20) % (40 + 24 * rows as u64)) as f64;
+                let (expected, _) = linear_hit(&s, x, y);
+                let (item, work) = measure(|| s.hit(x, y));
+                assert_eq!(item, expected, "hit at ({x}, {y})");
+                assert!(work.get(Op::UiaLookup) <= 3 + 4, "{work}");
+            }
+            let last = s.geometry.cell(rows - 1, 3);
+            let (x, y) = (last.left + 1.0, last.top + 1.0);
+            let (_, probes) = linear_hit(&s, x, y);
+            let (_, work) = measure(|| s.hit(x, y));
+            assert!(work.get(Op::UiaLookup) <= 3, "{work}");
+            if rows == 1024 {
+                assert_eq!(probes, 4096);
+            }
+        }
+    }
+
+    // data-3: a snapshot with a new geometry or selection but the same
+    // table compares no cells and raises only what changed; one edited
+    // cell raises one value event (two in the first column, which names
+    // the row).
+    #[test]
+    fn announcements_follow_the_table_and_are_not_repeated() {
+        let prior = grid(200, 4);
+        let mut scrolled = prior.clone();
+        scrolled.geometry = Arc::new(Geometry {
+            first: 3,
+            ..(*prior.geometry).clone()
+        });
+        let (raised, work) = measure(|| events(&prior, &scrolled).len());
+        assert_eq!(raised, 0);
+        assert_eq!(work.get(Op::UiaLookup), 0);
+
+        let mut selected = prior.clone();
+        selected.range = Some((1, 1, 1, 1));
+        assert_eq!(events(&prior, &selected), [Event::Selection]);
+
+        let edit = |row: usize, column: usize, value: &str| {
+            let mut table = (*prior.table).clone();
+            let key = table.rows[row].cells[column];
+            table.cells.get_mut(&key).unwrap().value = value.into();
+            Snapshot {
+                table: Arc::new(table),
+                ..prior.clone()
+            }
+        };
+        let changed = edit(7, 2, "new");
+        assert_eq!(
+            events(&prior, &changed),
+            [Event::Text {
+                item: Item::Cell(prior.table.rows[7].cells[2]),
+                property: UIA_ValueValuePropertyId,
+                old: "7:2",
+                new: "new",
+            }]
+        );
+        assert_eq!(events(&prior, &edit(7, 0, "named")).len(), 2);
+        let rebuilt = Snapshot {
+            table: Arc::new((*prior.table).clone()),
+            ..prior.clone()
+        };
+        assert!(events(&prior, &rebuilt).is_empty());
     }
 
     #[test]
@@ -1192,40 +1574,27 @@ mod tests {
 
     #[test]
     fn automation_targets_are_scoped_to_enabled_live_cells() {
-        let mut snapshot = Snapshot {
+        let snapshot = Snapshot {
             enabled: true,
-            rows: vec![Row {
-                key: 21,
-                cells: vec![10, 11],
-            }],
-            headers: vec![
-                ("Name".into(), UiaRect::default()),
-                ("Count".into(), UiaRect::default()),
-            ],
+            table: Arc::new(Table::new(
+                vec!["Name".into(), "Count".into()],
+                vec![Row {
+                    key: 21,
+                    cells: vec![10, 11],
+                }],
+                BTreeMap::from([
+                    (10, cell(0, 0, "Paper")),
+                    (
+                        11,
+                        Cell {
+                            read_only: false,
+                            ..cell(0, 1, "4")
+                        },
+                    ),
+                ]),
+            )),
             ..Snapshot::default()
         };
-        snapshot.cells.insert(
-            10,
-            Cell {
-                row: 0,
-                column: 0,
-                value: "Paper".into(),
-                feedback: String::new(),
-                read_only: true,
-                bounds: UiaRect::default(),
-            },
-        );
-        snapshot.cells.insert(
-            11,
-            Cell {
-                row: 0,
-                column: 1,
-                value: "4".into(),
-                feedback: String::new(),
-                read_only: false,
-                bounds: UiaRect::default(),
-            },
-        );
         let state = Arc::new(Mutex::new(State {
             snapshot: Some(Arc::new(snapshot)),
             ..State::default()
@@ -1264,7 +1633,11 @@ mod tests {
                 snapshot.active = Some(11);
                 snapshot.focused = true;
                 snapshot.editor = Some(before);
-                snapshot.cells.get_mut(&11).unwrap().feedback = "Invalid count".into();
+                Arc::make_mut(&mut snapshot.table)
+                    .cells
+                    .get_mut(&11)
+                    .unwrap()
+                    .feedback = "Invalid count".into();
                 assert_eq!(snapshot.focus(), Some(before.item()));
                 assert_eq!(
                     snapshot.navigation(Item::Cell(11), NavigateDirection_FirstChild),

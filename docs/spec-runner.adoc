@@ -254,8 +254,12 @@ The host names the counters. Use `set-window-pos`, `frame-changed`,
 `set-prop`, `set-scroll-info` and `measure-text` for native calls. Use
 `paint`, `erase` and `nc-paint` for messages the host handled. Use
 `sync-visit`, `style-visit`, `layout-visit` and `arrange` for the host's
-tree walks. The `set-window-pos-redundant`, `set-text-redundant` and
-`dwm-set-redundant` counters count writes that repeat the window's last
+tree walks. Use `invalidate-rect` for partial invalidations, and the
+`list-*`, `choice-*`, `tree-*`, `uia-*` and `collection-scan` counters for
+list views, data grids, option lists, tab strips and tree views. The
+contributing guide lists each one. The `set-window-pos-redundant`,
+`set-text-redundant` and `dwm-set-redundant` counters count writes that
+repeat the window's last
 value. Test windows stay hidden unless the spec takes a screenshot, so
 `paint` is usually zero there. Budget the calls that cause painting
 instead. See xref:contributing.adoc#work-budgets[Budget native work].

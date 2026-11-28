@@ -34,6 +34,7 @@ struct Shadow {
 
 thread_local! {
     static SHADOW: RefCell<BTreeMap<usize, Shadow>> = const { RefCell::new(BTreeMap::new()) };
+    static INVALIDATED: RefCell<Vec<(usize, RECT)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn shadow(hwnd: HWND, update: impl FnOnce(&mut Shadow)) {
@@ -86,6 +87,32 @@ pub(crate) fn invalidate(hwnd: HWND, erase: bool) -> bool {
     );
     // SAFETY: A null rectangle names the whole client area.
     unsafe { InvalidateRect(hwnd, null(), i32::from(erase)) != 0 }
+}
+
+/// Invalidate part of the client area. While tracing, tests can read the
+/// rectangles back with `take_invalidated`.
+pub(crate) fn invalidate_rect(hwnd: HWND, rect: &RECT, erase: bool) -> bool {
+    touch(Op::InvalidateRect, hwnd as usize);
+    if tracing() {
+        INVALIDATED.with(|rects| rects.borrow_mut().push((hwnd as usize, *rect)));
+    }
+    // SAFETY: The rectangle is read before the call returns.
+    unsafe { InvalidateRect(hwnd, rect, i32::from(erase)) != 0 }
+}
+
+/// The partial invalidations recorded since the last take.
+#[cfg(test)]
+pub(crate) fn take_invalidated() -> Vec<(usize, RECT)> {
+    INVALIDATED.with(|rects| std::mem::take(&mut *rects.borrow_mut()))
+}
+
+/// Send a collection control message, counted as `op`: an item insert,
+/// delete or text change, or a plain query.
+pub(crate) fn send(op: Op, hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    touch(op, hwnd as usize);
+    // SAFETY: The caller sends a documented message to a live HWND and keeps
+    // any pointed-to payload alive until the synchronous call returns.
+    unsafe { SendMessageW(hwnd, message, wparam, lparam) }
 }
 
 /// `RedrawWindow` over the whole window.
