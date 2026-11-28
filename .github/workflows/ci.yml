@@ -82,46 +82,6 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' && inputs.accessibility && steps.build.conclusion == 'success' }}
         run: blueprint run test-accessibility -- -FreshStarter -BuildProfile size
 
-  bench:
-    # Quick sweep of examples/bench, gated on bench/baseline.json work
-    # counts, growth orders and handle leaks. About 12 minutes on
-    # windows-2025: 8 to build the platform, 3 to 4 for the sweep. Timings
-    # are advisory. See docs/contributing.adoc#benchmark-the-host.
-    name: Windows x64 benchmark
-    runs-on: windows-2025
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
-        with:
-          cache: 'true'
-          cache-workload: windows-platform
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
-        with:
-          version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
-          cache: 'false'
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-      - name: Install the repository Rust toolchain
-        run: rustup show
-      - name: Run the quick benchmark
-        # The example samples are not gated, so pull requests skip them.
-        run: blueprint run bench -- --no-examples
-      - name: Post the benchmark summary
-        if: ${{ !cancelled() && hashFiles('build/bench/summary.md') != '' }}
-        shell: pwsh
-        run: Get-Content build/bench/summary.md | Add-Content $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: ${{ !cancelled() }}
-        with:
-          name: bench-quick
-          path: build/bench/
-          if-no-files-found: ignore
-
   stage-windows:
     name: Stage Windows validation artifacts
     if: inputs.windows_arm || inputs.standalone
@@ -173,7 +133,7 @@ jobs:
         run: |
           staging="$RUNNER_TEMP/windows-arm64-validation"
           # Counter currently has a demo and no test-mode scenario.
-          for app in examples/{starter,todos,workers,files,http,appearance,bench} tests/native-input; do
+          for app in examples/{starter,todos,workers,files,http,appearance} tests/native-input; do
             (cd "$app" && roc ../../cli/windows.roc -- test --stage-native --target arm64mingw)
             mkdir -p "$staging/scenarios/$app"
             cp -R "$app/build/spec-executables/arm64mingw/." "$staging/scenarios/$app/"

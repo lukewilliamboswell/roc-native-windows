@@ -672,16 +672,8 @@ the baseline has never recorded, such as a newly added `Op`, prints
 counter needs no baseline change in the commit that adds it. The
 baseline format is unchanged by the JSON report.
 
-CI runs the quick sweep, without the example samples, on every pull
-request in the `Windows x64 benchmark` job of `.github/workflows/ci.yml`.
-It gates on the baseline and on handle leaks, and posts `summary.md` to
-the job summary and `build/bench/` as the `bench-quick` artifact. It
-takes about 12 minutes on `windows-2025`, most of it building the
-platform. `.github/workflows/bench-nightly.yml` runs `--large` with the
-example samples every night and on demand, optionally for one scenario,
-and uploads `build/bench/` as `bench-large` for 30 days. It takes 60 to
-90 minutes, within a 150-minute timeout. Large runs gate only on handle
-leaks.
+The benchmark runs locally only. CI does not run it, and long fuzz
+or oracle campaigns such as `ROC_HOST_ITERS=20000` are local too.
 
 `test --stage-native` also writes demo plans to `demo-plans/` beside
 `plans/`, so the harness can sample demos. Demos run without their `wait`

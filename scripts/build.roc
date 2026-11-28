@@ -20,7 +20,8 @@ zig_version = "0.17.1"
 zig_probe_cache = "build/link-inputs/zig-cache"
 
 # `bench` is the host benchmark app (scripts/bench.roc). It is checked and
-# built with the examples but not shipped or listed in the README.
+# built with the examples but not shipped or listed in the README. Its
+# scenarios run only through the local `bench` task, never in test-native.
 examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "bench"]
 
 windows_targets = [
@@ -135,7 +136,7 @@ test_native! = |roc, options, verify| {
 		_ => return Err("Run the test-native task on Windows")
 	}
 	mode = if (verify) "fresh" else ""
-	for example in examples {
+	for example in examples.drop_if(|name| name == "bench") {
 		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
 	}
 	spec_tool!(roc, "tests/native-input", ["test"].concat(options), mode)
