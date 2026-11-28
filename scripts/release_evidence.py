@@ -16,6 +16,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PIN = "packaging/msi-release.sha256"
 REPO = "https://github.com/lukewilliamboswell/roc-native-windows"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 NOTICE = re.compile(r"^(?:licen[cs]e|copying|copyright|notice|authors)(?:$|[._-])", re.I)
@@ -279,32 +280,41 @@ def collect_packager(directory, version, base):
     finish(directory, version, base, commit, created, notices, [assets[name] for name in sorted(notice_names)], len(expected))
 
 
+def read_pin():
+    """The msi-VERSION packager release a platform release links to."""
+    files = {}
+    for line in (ROOT / PIN).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            sha256, name = line.split("  ")
+            files[name] = sha256
+    versions = {name.removeprefix("roc-windows-msi-").removesuffix("-macos-arm64") for name in files if name.endswith("-macos-arm64")}
+    if len(versions) != 1:
+        raise ValueError(f"{PIN} must pin one packager release")
+    version, = versions
+    if files.keys() != packager_names(version).keys():
+        raise ValueError(f"{PIN} must list exactly the six roc-windows-msi-{version} packagers")
+    return version, files
+
+
 def collect(directory, version, base):
-    assets = {file.name: file for file in directory.iterdir()}
-    packagers = packager_names(version)
     platform, = directory.glob(f"roc-native-windows-{version.replace('.', '_')}-*.tar.zst")
     tool, = directory.glob(f"windows-{version.replace('.', '_')}-*.tar.zst")
     launcher = f"windows-{version}.roc"
     notice_names = {f"LICENSE-{version}.txt", f"THIRD_PARTY_LICENSES-{version}.md"}
-    expected = {*packagers, platform.name, tool.name, launcher, *notice_names}
-    if assets.keys() != expected or any(not file.is_file() or file.is_symlink() for file in assets.values()):
-        raise ValueError("release directory must contain exactly the original staged assets")
-    commit, created = run("git", "show", "-s", "--format=%H%n%cI", "HEAD").splitlines()
-    created = datetime.fromisoformat(created).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expected = {platform.name, tool.name, launcher, *notice_names}
+    assets = staged(directory, expected)
+    if not base.endswith(f"/{version}"):
+        raise ValueError(f"the base URL must end with /{version}")
+    packager_version, pinned = read_pin()
+    packager_base = f"{base.removesuffix(version)}msi-{packager_version}"
+    packagers = [package(name, packager_version, f"{packager_base}/{name}", "UPL-1.0", sha=sha256,
+                         comment="Downloaded and checked by windows.roc -- package on the matching build machine.")
+                 for name, sha256 in sorted(pinned.items())]
+    commit, created = provenance()
     notices = {"roc/roc-glue/LICENSE": (ROOT / "host/glue/LICENSE").read_bytes()}
     roc, compiler = roc_components(notices)
     rust, zig = toolchain_notices(notices)
-    hosted_windows = package("Windows system DLLs", "Windows 10 and later", "https://learn.microsoft.com/windows/win32/", comment="Provided by the operating system.")
-
-    for filename, target in packagers.items():
-        root, components, edges = rust_graph("packaging/Cargo.toml", target, notices)
-        components.append(rust)
-        links = [(None, "CONTAINS", root, target), (root, "STATIC_LINK", rust, "Rust standard library for " + target)]
-        if "windows" in target:
-            components += [zig, hosted_windows]
-            links += [(root, "STATIC_LINK", zig, "Windows GNU runtime inputs"), (root, "DEPENDS_ON", hosted_windows, "Windows runtime dependencies")]
-        gap = f"Native MSI compiler for {target}. Cargo's resolved graph identifies component inputs. Native system libraries and post-optimization symbol coverage are incomplete. Contact {REPO}/issues."
-        spdx(assets[filename], version, base, commit, created, components, links + edges, gap)
+    hosted_windows = hosted_windows_package()
 
     components = [roc["roc-signals"], rust, zig, compiler, hosted_windows]
     links = [(None, "DEPENDS_ON", roc["roc-signals"], "Resolved when compiling an app"), (compiler, "BUILD_DEPENDENCY_OF", None, "Bundles the platform")]
@@ -330,18 +340,11 @@ def collect(directory, version, base):
         links = [(None, "CONTAINS", wrapper, "Embedded starter"), (None, "DEPENDS_ON", platform_dep, "Downloaded when building apps")]
         links += [(None, "DEPENDS_ON", dep, "Roc package dependency or dependency of the embedded scaffold") for dep in tool_deps]
         links += [(compiler, "BUILD_DEPENDENCY_OF", None, "Validates the source and bundles the release tool")]
-        spdx(cli, version, base, commit, created, [wrapper, platform_dep, compiler, *tool_deps], links,
+        links += [(None, "DEPENDS_ON", packager, "MSI packager from the pinned msi release") for packager in packagers]
+        spdx(cli, version, base, commit, created, [wrapper, platform_dep, compiler, *tool_deps, *packagers], links,
              f"Roc source and scaffold dependency inventory. Supplier native runtime and further transitive Roc package coverage are incomplete. Contact {REPO}/issues.")
 
-    archive = directory / f"DEPENDENCY-LICENSES-{version}.zip"
-    with ZipFile(archive, "x") as out:
-        for name, data in sorted(notices.items()):
-            out.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
-    for file in [archive, *(assets[name] for name in sorted(notice_names))]:
-        spdx(file, version, base, commit, created, [], [], "License and attribution material distributed alongside the software release.")
-    files = sorted(directory.iterdir())
-    (directory / "SHA256SUMS").write_text("".join(f"{digest(file)}  {file.name}\n" for file in files), encoding="utf-8", newline="\n")
-    print(f"Bound {len(expected) + 1} SPDX documents and recorded SHA-256 for {len(files)} release files.")
+    finish(directory, version, base, commit, created, notices, [assets[name] for name in sorted(notice_names)], len(expected))
 
 
 if __name__ == "__main__":

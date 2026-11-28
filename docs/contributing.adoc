@@ -924,28 +924,49 @@ draft assets, and publish. The final job bootstraps from the public URLs.
 Pull requests render the newest authored version's notes during the dry run.
 A manual run uses the version supplied to the workflow.
 
-On Apple Silicon macOS, add the Intel macOS and Linux musl Rust targets
-for the release packagers. Build the platform bundle and pass its
-generated path, the release version and the public asset base URL.
+A platform release does not build the MSI packagers. It links to the
+packager release pinned in `packaging/msi-release.sha256`, which lists the
+SHA-256 of each of the six `roc-windows-msi-<version>-<system>` files. The
+staged `windows.roc` embeds their `msi-<version>` download URLs and
+checksums, and `windows.roc -- package` downloads the one for the build
+machine and checks it. Releases that pin the same packager share its files.
+
+To move the platform to a new packager release, replace the pin with the
+packager lines from that release's `SHA256SUMS`.
 
 [source,sh]
 ----
-rustup target add x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+gh release download msi-0.1.0 --pattern SHA256SUMS --output - \
+  | grep -E '  roc-windows-msi-[^ ]+$' | grep -v '\.spdx\.json$' > packaging/msi-release.sha256
+----
+
+Download the pinned packagers and check them. Build the platform bundle
+and pass its generated path, the release version, the public asset base
+URL and the packager directory. The base URL must end with the release
+version, because the packager URLs point to `msi-<version>` beside it.
+
+[source,sh]
+----
+gh release download msi-0.1.0 --dir dist/msi --pattern 'roc-windows-msi-*'
+(cd dist/msi && sha256sum --check ../../packaging/msi-release.sha256)
 blueprint run bundle
-blueprint run release -- 0.1.0 dist/platform/HASH.tar.zst "$RELEASE_BASE_URL" dist/release
+blueprint run release -- --packagers dist/msi 0.1.1 dist/platform/HASH.tar.zst "$RELEASE_BASE_URL" dist/release
 ----
 
 The output directory must be new. Every attachment includes the version.
 The CLI and platform bundle use underscores in the version so Roc can
-read URLs containing a dotted release tag. The standalone launcher,
-the six packagers, and the two license files use the dotted version.
-The scaffold writes the fetched launcher as `windows.roc`.
+read URLs containing a dotted release tag. The standalone launcher and
+the two license files use the dotted version. The scaffold writes the
+fetched launcher as `windows.roc`.
 
-Stage and serve the files to test a local HTTP URL.
+Stage and serve the files to test a local HTTP URL. A preview copies the
+pinned packagers beside the platform and links to those copies. Without
+`--packagers`, a preview on macOS builds the packagers from source instead,
+which is how CI tests packager changes before their release.
 
 [source,sh]
 ----
-blueprint run release -- --local 0.1.0 dist/platform/HASH.tar.zst dist/release-preview
+blueprint run release -- --local --packagers dist/msi 0.1.1 dist/platform/HASH.tar.zst dist/release-preview
 blueprint run serve -- dist/release-preview
 ----
 
@@ -954,7 +975,7 @@ The preview server uses Basic CLI's TCP support and binds to
 pass the matching loopback URL to the release task when staging the files.
 
 In another terminal, set `TOOL_BUNDLE` to the generated
-`windows-0_1_0-HASH.tar.zst` filename and use a fresh directory and cache
+`windows-0_1_1-HASH.tar.zst` filename and use a fresh directory and cache
 to check the first-user path.
 
 [source,sh]
@@ -966,8 +987,6 @@ roc windows.roc -- package --target x64mingw
 roc windows.roc -- package --target arm64mingw
 ----
 
-On Linux, reuse the built platform archive and pass
-`--packagers DIR` with the six macOS-stage packagers for the same version.
 Before a public release, verify the exact bytes to be published, include
 license and provenance evidence, and produce validated SBOM sidecars.
 Use the https://github.com/lukewilliamboswell/roc-automation/blob/main/docs/platforms.adoc[roc-automation platform guide]
