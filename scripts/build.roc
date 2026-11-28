@@ -165,10 +165,17 @@ check_glue! = |roc| {
 
 build! = |roc| {
 	hosts!()?
+	system = System.target!()
+	files_profile = match system.os() {
+		# The pinned compiler can exhaust Linux runner memory specializing Files.
+		Linux(_) => ["--profile", "size"]
+		_ => []
+	}
 	for target in windows_targets {
 		# The benchmark runs only locally on x64, so it is not built for ARM64.
 		for example in examples.drop_if(|name| name == "bench" and target.roc != "x64mingw") {
-			app_tool!(roc, "examples/${example}", ["build", "--target", target.roc])?
+			args = ["build", "--target", target.roc]
+			app_tool!(roc, "examples/${example}", if (example == "files") args.concat(files_profile) else args)?
 			check_linked_features!("examples/${example}/build/${target.roc}/${example}.exe", example)?
 		}
 		app_tool!(roc, "tests/native-input", ["build", "--target", target.roc])?
