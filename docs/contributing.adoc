@@ -206,6 +206,24 @@ today. A fix removes the `#[ignore]`, and the test then guards it. Run the
 open findings with
 `cargo test --manifest-path host/Cargo.toml -- --ignored test_host`.
 
+Some counters measure host work beyond Win32 calls:
+
+[cols="1,3"]
+|===
+|Counter |Counts
+
+|`surface-sync` |native syncs of the whole tree after one or more turns
+|`pump-tick` |pump polls; an idle app makes none
+|`font-verify` |full-file checks of a packaged font against the selected face
+|`icon-decode` |`.ico` asset reads and decodes for buttons and toolbars
+|`class-name` |window class names read by the paint and notify paths
+|`system-query` |reads of high contrast, the DWM colour, the locale layout and dark mode
+|===
+
+Native tests that need an app use `window::turn_tests`. They build an
+`App` whose script answers each turn in place of Roc, so they can queue
+effect answers and measure one pump tick.
+
 In a spec, `(expect-work ...)` asserts the previous step's work. See
 xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
 that hold now and would fail on the regression they guard. Check that

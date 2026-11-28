@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{HWND, POINT};
@@ -34,11 +34,74 @@ const MAX_TIMEOUT: u32 = 600_000;
 // The pinned environment adapter maps any non-environment result to Refused.
 // Timeout is the supported empty wire result for an unsuccessful refresh.
 const REFRESH_FAILED: u8 = 7;
-type Completion = (u32, Arc<AtomicBool>, Outcome);
-type Job = Box<dyn FnOnce(&AtomicBool, &dyn Fn(Vec<u8>)) -> Outcome + Send>;
+/// The most jobs admitted at once, unless a spec sets its own pool size.
+const WORKER_LIMIT: usize = 32;
+/// The most effect threads alive at once. A cancelled job gives back its
+/// admission slot at once, but a native call that ignores its stop flag
+/// keeps its thread until it returns; this bounds those threads.
+const MAX_THREADS: usize = 128;
+const MAX_QUEUED: usize = 1024;
+type Completion = (u32, Arc<Stop>, Outcome);
+/// A Save As copy that failed: its owner window and the error to show.
+type SaveFailure = (usize, String);
+type Job = Box<dyn FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send>;
+
+/// A job's cancellation: the flag it polls, the blocking native request a
+/// cancel closes to wake it, and whether it still holds an admission slot.
+#[derive(Default)]
+pub(crate) struct Stop {
+    flag: AtomicBool,
+    abort: std::sync::Mutex<Option<Abort>>,
+    slot: AtomicBool,
+}
+
+/// A native handle that unblocks its owner's call when closed.
+type Abort = (usize, fn(usize));
+
+impl std::ops::Deref for Stop {
+    type Target = AtomicBool;
+
+    fn deref(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+impl Stop {
+    /// Stop the job: set its flag and close the native request it is
+    /// blocked in, so its thread returns instead of waiting out a timeout.
+    pub(crate) fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        if let Some((handle, close)) = self.abort.lock().unwrap().take() {
+            close(handle);
+        }
+    }
+
+    /// Let `cancel` close `handle`. Returns false when the job is already
+    /// cancelled, and then the caller still owns and closes the handle.
+    pub(crate) fn guard(&self, handle: usize, close: fn(usize)) -> bool {
+        let mut abort = self.abort.lock().unwrap();
+        if self.flag.load(Ordering::Acquire) {
+            return false;
+        }
+        *abort = Some((handle, close));
+        true
+    }
+
+    /// Take the guarded handle back. Returns false when `cancel` already
+    /// closed it, and then the caller must not touch it again.
+    pub(crate) fn unguard(&self) -> bool {
+        self.abort.lock().unwrap().take().is_some()
+    }
+
+    fn release(&self, admitted: &AtomicUsize) {
+        if self.slot.swap(false, Ordering::AcqRel) {
+            admitted.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
 
 type WorkerRun = fn(workers::Order, &AtomicBool) -> Outcome;
-type NativeSave = fn(HWND, u64, u64, u64, &str) -> Result<()>;
+type NativeSave = fn(HWND, u64, u64, u64, &str) -> Result<Option<files::SaveJob>>;
 type FolderList = fn(folders::Request, &AtomicBool) -> Outcome;
 type CopyText = fn(HWND, &str) -> bool;
 type DroppedPaths = (Option<POINT>, Vec<PathBuf>);
@@ -66,10 +129,10 @@ extern "C" fn roc_windows_register_files() -> u8 {
         open: pickers::open,
         folder: pickers::folder,
         save: |owner, token, start, len, name| {
-            if let Err(error) = files::save(owner, token, start, len, name) {
+            files::save(owner, token, start, len, name).or_else(|error| {
                 pickers::save_error(owner, &error);
-            }
-            Ok(())
+                Ok(None)
+            })
         },
         run: files::FileTask::run,
         list: |request, stop| match request.folder.list(request.limit, stop) {
@@ -120,7 +183,7 @@ struct WorkOptions {
 
 struct Queued {
     id: u32,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<Stop>,
     options: WorkOptions,
     run: Job,
 }
@@ -146,7 +209,7 @@ struct Timer {
 }
 
 struct Flight {
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<Stop>,
     deadline: Option<(Instant, u8)>,
     finish_on_cancel: bool,
     delivers: bool,
@@ -173,10 +236,17 @@ pub(crate) struct Effects {
     complete: mpsc::Sender<Completion>,
     completed: mpsc::Receiver<Completion>,
     flights: HashMap<u32, Flight>,
-    running: Arc<std::sync::atomic::AtomicUsize>,
+    /// Live effect threads, cancelled or not.
+    running: Arc<AtomicUsize>,
+    /// Jobs holding an admission slot: started and neither finished nor
+    /// cancelled.
+    admitted: Arc<AtomicUsize>,
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
-    local: Option<storage::Local>,
+    local: Option<storage::Store>,
+    /// Save As copies running off the UI thread, and their failures.
+    saving: Arc<AtomicUsize>,
+    saved: (mpsc::Sender<SaveFailure>, mpsc::Receiver<SaveFailure>),
     queued: VecDeque<Queued>,
     spec: Option<SpecOptions>,
     pub(crate) simulated: Simulated,
@@ -197,9 +267,12 @@ impl Effects {
             completed,
             flights: HashMap::new(),
             running: Arc::default(),
+            admitted: Arc::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
-            local: storage::Local::discover(),
+            local: storage::Local::discover().map(storage::Store::start),
+            saving: Arc::default(),
+            saved: mpsc::channel(),
             queued: VecDeque::new(),
             spec: None,
             simulated: Simulated::default(),
@@ -210,7 +283,7 @@ impl Effects {
     }
 
     pub(crate) fn configure_spec(&mut self, mut options: SpecOptions) -> Result<()> {
-        self.local = storage::Local::fixture(&options.storage);
+        self.local = storage::Local::fixture(&options.storage).map(storage::Store::start);
         self.simulated.now = options.initial_time;
         for (key, value) in std::mem::take(&mut options.local) {
             self.storage(1, &key, Some(value))?;
@@ -222,8 +295,17 @@ impl Effects {
         Ok(())
     }
 
+    /// Nothing for the pump to poll: no live thread, queued job, flight or
+    /// wall-clock timer.
+    pub(crate) fn idle(&self) -> bool {
+        self.work_done() && self.flights.is_empty() && self.timers.is_empty()
+    }
+
     pub(crate) fn work_done(&self) -> bool {
-        self.queued.is_empty() && self.running.load(Ordering::Acquire) == 0
+        self.queued.is_empty()
+            && self.running.load(Ordering::Acquire) == 0
+            && self.saving.load(Ordering::Acquire) == 0
+            && self.local.as_ref().is_none_or(storage::Store::idle)
     }
 
     pub(crate) fn pending(&self) -> usize {
@@ -312,7 +394,8 @@ impl Effects {
             if let Some((deadline, tag)) = flight.deadline
                 && now >= deadline
             {
-                flight.cancelled.store(true, Ordering::Relaxed);
+                flight.cancelled.cancel();
+                flight.cancelled.release(&self.admitted);
                 if flight.delivers {
                     answers.push((id, vec![tag]));
                 }
@@ -321,6 +404,13 @@ impl Effects {
             true
         });
         files::collect_released();
+        for (owner, error) in self.saved.1.try_iter() {
+            if self.spec.is_some() {
+                eprintln!("spec save failed: {error}");
+            } else {
+                pickers::save_error(owner as HWND, &error);
+            }
+        }
         for (id, token, outcome) in self.completed.try_iter() {
             let Some(flight) = self
                 .flights
@@ -402,16 +492,15 @@ impl Effects {
         &mut self,
         id: u32,
         options: WorkOptions,
-        run: impl FnOnce(&AtomicBool, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static,
+        run: impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static,
     ) {
-        // A cancelled job still occupies its thread until it returns.
-        if (self.spec.is_none() && self.running.load(Ordering::Acquire) >= 32)
-            || self.queued.len() >= 1024
-        {
+        // Production and specs admit the same way: jobs past the pool size
+        // wait in a bounded queue, and only a full queue refuses.
+        if self.queued.len() >= MAX_QUEUED {
             self.answer(id, options.unavailable);
             return;
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(Stop::default());
         let deadline = (options.timeout != 0).then(|| {
             (
                 Instant::now() + millis(options.timeout.min(MAX_TIMEOUT)),
@@ -437,8 +526,13 @@ impl Effects {
     }
 
     fn start_queued(&mut self) {
-        let limit = self.spec.as_ref().map_or(32, |spec| spec.worker_limit);
-        while self.running.load(Ordering::Acquire) < limit {
+        let limit = self
+            .spec
+            .as_ref()
+            .map_or(WORKER_LIMIT, |spec| spec.worker_limit);
+        while self.admitted.load(Ordering::Acquire) < limit
+            && self.running.load(Ordering::Acquire) < MAX_THREADS
+        {
             let Some(Queued {
                 id,
                 cancelled,
@@ -452,7 +546,10 @@ impl Effects {
                 continue;
             }
             self.running.fetch_add(1, Ordering::Relaxed);
+            self.admitted.fetch_add(1, Ordering::AcqRel);
+            cancelled.slot.store(true, Ordering::Release);
             let running = Arc::clone(&self.running);
+            let admitted = Arc::clone(&self.admitted);
             let token = Arc::clone(&cancelled);
             let sender = self.complete.clone();
             if std::thread::Builder::new()
@@ -467,15 +564,20 @@ impl Effects {
                                     Arc::clone(&token),
                                     Outcome::Progress(payload),
                                 ));
+                                crate::window::wake_pump();
                             }
                         });
-                        let _ = sender.send((id, token, outcome));
+                        let _ = sender.send((id, Arc::clone(&token), outcome));
                     }
+                    token.release(&admitted);
                     running.fetch_sub(1, Ordering::Release);
+                    // The pump may have stopped its timer while idle.
+                    crate::window::wake_pump();
                 })
                 .is_err()
             {
                 self.running.fetch_sub(1, Ordering::Relaxed);
+                cancelled.release(&self.admitted);
                 if self
                     .flights
                     .remove(&id)
@@ -497,8 +599,12 @@ impl Effects {
                     .deadline
                     .get_or_insert_with(|| (Instant::now() + millis(MAX_TIMEOUT), 7));
             } else {
+                // The slot frees now, even if the job's native call has not
+                // returned yet, so a queued job can start in its place.
                 let flight = self.flights.remove(&id).unwrap();
-                flight.cancelled.store(true, Ordering::Relaxed);
+                flight.cancelled.cancel();
+                flight.cancelled.release(&self.admitted);
+                self.start_queued();
             }
         }
     }
@@ -841,11 +947,9 @@ impl Effects {
                     .as_ref()
                     .ok_or("local app data directory is unavailable")?;
                 if op == 1 {
-                    local
-                        .write(key, value.as_deref().ok_or("missing local storage value")?)
-                        .map_err(storage_error)?;
+                    local.set(key, Some(value.ok_or("missing local storage value")?));
                 } else {
-                    local.remove(key).map_err(storage_error)?;
+                    local.set(key, None);
                 }
             }
             3 => {
@@ -938,23 +1042,45 @@ impl Effects {
         name: &str,
     ) -> Result<()> {
         let operations = file_operations()?;
-        if let Some(spec) = &self.spec {
+        let job = if let Some(spec) = &self.spec {
             if !valid_file_name(name) {
                 return Err("spec save needs an ordinary file name without a path".into());
             }
             let saved = spec.output.join("saved");
             std::fs::create_dir_all(&saved).map_err(storage_error)?;
-            files::save_to(token, start, len, saved.join(name))
+            files::save_to(token, start, len, saved.join(name))?
         } else {
-            (operations.save)(owner, token, start, len, name)
+            // The picker stays on the UI thread; the copy does not.
+            match (operations.save)(owner, token, start, len, name)? {
+                Some(job) => job,
+                None => return Ok(()),
+            }
+        };
+        self.saving.fetch_add(1, Ordering::AcqRel);
+        let saving = Arc::clone(&self.saving);
+        let failed = self.saved.0.clone();
+        let owner = owner as usize;
+        let spawned = std::thread::Builder::new()
+            .name("roc-save".into())
+            .spawn(move || {
+                if let Err(error) = job() {
+                    let _ = failed.send((owner, error));
+                }
+                saving.fetch_sub(1, Ordering::AcqRel);
+                crate::window::wake_pump();
+            });
+        if spawned.is_err() {
+            self.saving.fetch_sub(1, Ordering::AcqRel);
+            return Err("could not start the Save As copy".into());
         }
+        Ok(())
     }
 }
 
 impl Drop for Effects {
     fn drop(&mut self) {
         for flight in self.flights.values() {
-            flight.cancelled.store(true, Ordering::Relaxed);
+            flight.cancelled.cancel();
         }
         files::collect_released();
     }
@@ -997,6 +1123,134 @@ fn put_string(output: &mut Vec<u8>, string: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec_options(worker_limit: usize) -> SpecOptions {
+        SpecOptions {
+            storage: PathBuf::new(),
+            output: PathBuf::new(),
+            local: Vec::new(),
+            session: Vec::new(),
+            initial_time: 0,
+            live_time: false,
+            live_http: false,
+            live_entropy: false,
+            regional: Default::default(),
+            worker_limit,
+        }
+    }
+
+    fn work_options() -> WorkOptions {
+        WorkOptions {
+            timeout: 0,
+            timeout_tag: 7,
+            finish_on_cancel: false,
+            unavailable: vec![11, 6],
+        }
+    }
+
+    type Gate = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+    /// A job stuck in a native call that ignores its stop flag until the
+    /// gate opens, as a blocking WinHTTP or decode call does.
+    fn stalled(
+        gate: &Gate,
+        answer: u8,
+    ) -> impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static {
+        let gate = Arc::clone(gate);
+        move |_, _| {
+            let (open, opened) = &*gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = opened.wait(open).unwrap();
+            }
+            Outcome::Bytes(vec![answer])
+        }
+    }
+
+    fn open(gate: &Gate) {
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
+
+    /// Poll until `wanted` answers arrive or five seconds pass.
+    fn answers(
+        effects: &mut Effects,
+        receive: &mpsc::Receiver<Event>,
+        wanted: usize,
+    ) -> std::collections::BTreeMap<u32, Vec<u8>> {
+        let mut answers = std::collections::BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while answers.len() < wanted && Instant::now() < deadline {
+            effects.poll();
+            for event in receive.try_iter() {
+                if let Event::Turn {
+                    handler, payload, ..
+                } = event
+                {
+                    answers.insert(handler, payload);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        answers
+    }
+
+    // effects-1: before the fix a cancelled job kept its slot until its
+    // thread returned, so after 100 cancelled stalled requests the next
+    // effect answered "unavailable" (production) or never started (specs).
+    #[test]
+    fn cancelled_jobs_release_their_slots_in_production_and_specs() {
+        for spec in [false, true] {
+            let (send, receive) = mpsc::channel();
+            let mut effects = Effects::new(send, Declarations::default()).unwrap();
+            if spec {
+                effects.spec = Some(spec_options(32));
+            }
+            let gate: Gate = Arc::default();
+            for id in 1..=100 {
+                effects.spawn(id, work_options(), stalled(&gate, 1));
+            }
+            for id in 1..=100 {
+                effects.cancel(id);
+            }
+            effects.spawn(101, work_options(), |_, _| Outcome::Bytes(vec![42]));
+            let answers = answers(&mut effects, &receive, 1);
+            open(&gate);
+            assert_eq!(
+                answers.into_iter().collect::<Vec<_>>(),
+                vec![(101, vec![42])],
+                "spec mode {spec}"
+            );
+        }
+    }
+
+    // effects-2: before the fix production refused effects past 32 in
+    // flight while specs queued them, so the same script answered 8 of 40
+    // jobs "unavailable" only in production.
+    #[test]
+    fn production_and_specs_admit_the_same_burst() {
+        let run = |spec: bool| {
+            let (send, receive) = mpsc::channel();
+            let mut effects = Effects::new(send, Declarations::default()).unwrap();
+            if spec {
+                effects.spec = Some(spec_options(32));
+            }
+            let gate: Gate = Arc::default();
+            for id in 1..=40 {
+                effects.spawn(id, work_options(), stalled(&gate, id as u8));
+            }
+            open(&gate);
+            answers(&mut effects, &receive, 40)
+        };
+        let production = run(false);
+        assert_eq!(production.len(), 40);
+        assert!(
+            production
+                .iter()
+                .all(|(&id, answer)| *answer == vec![id as u8])
+        );
+        assert_eq!(production, run(true));
+    }
 
     #[test]
     fn raw_clipboard_denial_leaves_a_native_copy_and_its_fixture_available() {

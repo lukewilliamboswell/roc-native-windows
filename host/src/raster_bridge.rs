@@ -166,6 +166,7 @@ impl Bridge {
                 self.assets.insert(key, name.into());
                 if name.is_empty() {
                     self.cancel(key);
+                    updates.push((key, None));
                 } else {
                     let root = std::env::current_exe()
                         .map_err(|error| format!("cannot locate app assets: {error}"))?
@@ -178,7 +179,6 @@ impl Bridge {
                         },
                     )?;
                 }
-                updates.push((key, None));
             }
         }
         Ok((events, updates))
@@ -195,8 +195,10 @@ impl Bridge {
                 Ok(Some((key, pixels)))
             }
             _ => {
+                // Keep showing the current picture until the worker has the
+                // replacement ready; clearing it here blanked the image.
                 self.queue(Job::Source(key), source)?;
-                Ok(Some((key, None)))
+                Ok(None)
             }
         }
     }

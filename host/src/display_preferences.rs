@@ -73,6 +73,7 @@ impl Subscription {
                 // Windows can invoke this on a worker. The existing UI event pump
                 // reads and applies settings, even if a window was replaced.
                 changed.store(true, Ordering::Release);
+                crate::window::wake_pump();
                 Ok(())
             }))
             .ok();

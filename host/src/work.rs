@@ -61,6 +61,12 @@ ops! {
     StyleVisit = "style-visit",
     LayoutVisit = "layout-visit",
     Arrange = "arrange",
+    SurfaceSync = "surface-sync",
+    PumpTick = "pump-tick",
+    FontVerify = "font-verify",
+    IconDecode = "icon-decode",
+    ClassName = "class-name",
+    SystemQuery = "system-query",
 }
 
 const N: usize = Op::ALL.len();

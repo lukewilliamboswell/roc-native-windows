@@ -167,7 +167,7 @@ pub(crate) mod native {
     use super::{Appearance, Caption, Scheme};
     use crate::Result;
     use crate::view::{wide, window_text};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IREADINGLAYOUT};
     use windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor;
@@ -314,37 +314,17 @@ pub(crate) mod native {
 
     impl Palette {
         pub(crate) fn new(appearance: &Appearance, window: HWND) -> Self {
-            let mut contrast = HIGHCONTRASTW {
-                cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
-                ..HIGHCONTRASTW::default()
-            };
-            let mut argb = 0;
-            let mut opaque = 0;
-            let mut direction = [0; 2];
-            // SAFETY: The out pointers reference the documented writable structures.
+            let system = System::current();
+            let high_contrast = system.high_contrast;
+            // SAFETY: GetSysColor and GetWindowLongPtrW only read.
             unsafe {
-                let high_contrast = SystemParametersInfoW(
-                    SPI_GETHIGHCONTRAST,
-                    contrast.cbSize,
-                    (&mut contrast as *mut HIGHCONTRASTW).cast(),
-                    0,
-                ) != 0
-                    && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
-                let accent = appearance.accent.unwrap_or_else(|| {
-                    if DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
-                        let [blue, green, red, _] = argb.to_le_bytes();
-                        u32::from_le_bytes([red, green, blue, 0])
-                    } else {
-                        GetSysColor(COLOR_HIGHLIGHT)
-                    }
-                });
-                GetLocaleInfoEx(null(), LOCALE_IREADINGLAYOUT, direction.as_mut_ptr(), 2);
+                let accent = appearance.accent.unwrap_or(system.accent);
                 let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
                 let dark = !high_contrast
                     && match appearance.scheme {
                         Scheme::Light => false,
                         Scheme::Dark => true,
-                        Scheme::FollowSystem => crate::theme::system_dark(),
+                        Scheme::FollowSystem => system.dark,
                     };
                 let (background, foreground, surface) =
                     if let (false, Some(tokens)) = (high_contrast, appearance.palette) {
@@ -375,8 +355,7 @@ pub(crate) mod native {
                     },
                     high_contrast,
                     dark,
-                    rtl: direction[0] == b'1' as u16
-                        || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
+                    rtl: system.rtl || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
                     custom: appearance.accent.is_some() || appearance.palette.is_some(),
                 }
             }
@@ -1065,6 +1044,71 @@ pub(crate) mod native {
         }
     }
 
+    /// The system settings a palette derives from. Reading them costs a
+    /// registry read, SPI, DWM and locale calls, so they are read once and
+    /// again only after a theme, colour or settings broadcast.
+    #[derive(Clone, Copy)]
+    struct System {
+        high_contrast: bool,
+        accent: COLORREF,
+        dark: bool,
+        rtl: bool,
+    }
+
+    thread_local! {
+        static SYSTEM: std::cell::Cell<Option<System>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Forget the cached system settings; the next palette reads them.
+    pub(crate) fn system_changed() {
+        SYSTEM.set(None);
+    }
+
+    impl System {
+        fn current() -> Self {
+            if let Some(system) = SYSTEM.get() {
+                return system;
+            }
+            let system = Self::read();
+            SYSTEM.set(Some(system));
+            system
+        }
+
+        fn read() -> Self {
+            crate::work::count(crate::work::Op::SystemQuery);
+            let mut contrast = HIGHCONTRASTW {
+                cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+                ..HIGHCONTRASTW::default()
+            };
+            let mut argb = 0;
+            let mut opaque = 0;
+            let mut direction = [0; 2];
+            // SAFETY: The out pointers reference the documented writable structures.
+            unsafe {
+                let high_contrast = SystemParametersInfoW(
+                    SPI_GETHIGHCONTRAST,
+                    contrast.cbSize,
+                    (&mut contrast as *mut HIGHCONTRASTW).cast(),
+                    0,
+                ) != 0
+                    && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
+                let accent = if DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
+                    let [blue, green, red, _] = argb.to_le_bytes();
+                    u32::from_le_bytes([red, green, blue, 0])
+                } else {
+                    GetSysColor(COLOR_HIGHLIGHT)
+                };
+                GetLocaleInfoEx(null(), LOCALE_IREADINGLAYOUT, direction.as_mut_ptr(), 2);
+                Self {
+                    high_contrast,
+                    accent,
+                    dark: crate::theme::system_dark(),
+                    rtl: direction[0] == b'1' as u16,
+                }
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub(crate) struct Paint {
         pub(crate) background: COLORREF,
@@ -1157,36 +1201,104 @@ pub(crate) mod native {
 
     /// Paint a window's client area off screen and copy it in one blit, so
     /// a repaint never shows its background without its text.
+    /// One off-screen bitmap per UI thread, grown to the largest client
+    /// painted so far and kept selected in its memory DC between paints.
+    struct BackBuffer {
+        dc: HDC,
+        bitmap: HBITMAP,
+        previous: HGDIOBJ,
+        width: i32,
+        height: i32,
+    }
+
+    impl BackBuffer {
+        /// A buffer of at least this size, compatible with `target`.
+        fn ensure(slot: &mut Option<Self>, target: HDC, width: i32, height: i32) -> Option<HDC> {
+            if let Some(back) = slot.as_ref()
+                && back.width >= width
+                && back.height >= height
+            {
+                return Some(back.dc);
+            }
+            let (width, height) = slot.as_ref().map_or((width, height), |back| {
+                (back.width.max(width), back.height.max(height))
+            });
+            *slot = None;
+            // SAFETY: The DC and bitmap are owned by the buffer and freed on drop.
+            unsafe {
+                let dc = CreateCompatibleDC(target);
+                if dc.is_null() {
+                    return None;
+                }
+                let bitmap = CreateCompatibleBitmap(target, width, height);
+                if bitmap.is_null() {
+                    DeleteDC(dc);
+                    return None;
+                }
+                let previous = SelectObject(dc, bitmap);
+                *slot = Some(Self {
+                    dc,
+                    bitmap,
+                    previous,
+                    width,
+                    height,
+                });
+                Some(dc)
+            }
+        }
+    }
+
+    impl Drop for BackBuffer {
+        fn drop(&mut self) {
+            // SAFETY: The buffer owns both objects; deselect before deleting.
+            unsafe {
+                SelectObject(self.dc, self.previous);
+                crate::native::delete_object(self.bitmap);
+                DeleteDC(self.dc);
+            }
+        }
+    }
+
+    thread_local! {
+        static BACK_BUFFER: std::cell::RefCell<Option<BackBuffer>> =
+            const { std::cell::RefCell::new(None) };
+        /// The caption being painted, reused so a paint allocates nothing.
+        static CAPTION: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Paint a window's client area off screen and copy it in one blit, so
+    /// a repaint never shows its background without its text.
     pub(crate) unsafe fn buffered(hwnd: HWND, dc: HDC, paint: impl FnOnce(HDC)) {
         if dc.is_null() {
             return;
         }
-        // SAFETY: The memory DC and bitmap are released before returning;
-        // the target is this window's paint DC.
+        // SAFETY: The shared memory DC's state is saved and restored around
+        // each paint; the target is this window's paint DC.
         unsafe {
             let mut client = RECT::default();
             GetClientRect(hwnd, &mut client);
             let (width, height) = (client.right, client.bottom);
-            let memory = CreateCompatibleDC(dc);
-            let bitmap = if memory.is_null() || width <= 0 || height <= 0 {
-                null_mut()
-            } else {
-                CreateCompatibleBitmap(dc, width, height)
-            };
-            if bitmap.is_null() {
-                if !memory.is_null() {
-                    DeleteDC(memory);
+            let mut paint = Some(paint);
+            BACK_BUFFER.with(|back| {
+                // A nested paint draws directly rather than share the buffer.
+                let Ok(mut back) = back.try_borrow_mut() else {
+                    return;
+                };
+                if width <= 0 || height <= 0 {
+                    return;
                 }
+                let Some(memory) = BackBuffer::ensure(&mut back, dc, width, height) else {
+                    return;
+                };
+                let saved = SaveDC(memory);
+                SetLayout(memory, GetLayout(dc));
+                (paint.take().unwrap())(memory);
+                BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+                RestoreDC(memory, saved);
+            });
+            if let Some(paint) = paint {
                 paint(dc);
-                return;
             }
-            let previous = SelectObject(memory, bitmap);
-            SetLayout(memory, GetLayout(dc));
-            paint(memory);
-            BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
-            SelectObject(memory, previous);
-            crate::native::delete_object(bitmap);
-            DeleteDC(memory);
         }
     }
 
@@ -1198,18 +1310,15 @@ pub(crate) mod native {
         unsafe {
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
-            let brush = crate::native::create_solid_brush(paint.background);
-            if !brush.is_null() {
-                FillRect(dc, &rect, brush);
-                crate::native::delete_object(brush);
-            }
+            // The DC brush takes any colour without creating a GDI object.
+            let brush = GetStockObject(DC_BRUSH);
+            let prior_color = SetDCBrushColor(dc, paint.background);
+            FillRect(dc, &rect, brush);
             if let Some(border) = paint.border {
-                let brush = crate::native::create_solid_brush(border);
-                if !brush.is_null() {
-                    FrameRect(dc, &rect, brush);
-                    crate::native::delete_object(brush);
-                }
+                SetDCBrushColor(dc, border);
+                FrameRect(dc, &rect, brush);
             }
+            SetDCBrushColor(dc, prior_color);
             if !paint.panel {
                 let prior = SaveDC(dc);
                 if prior == 0 {
@@ -1221,8 +1330,24 @@ pub(crate) mod native {
                 }
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, paint.foreground);
-                let text = wide(&window_text(hwnd));
-                crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, paint.format);
+                CAPTION.with(|caption| {
+                    let Ok(mut text) = caption.try_borrow_mut() else {
+                        let text = wide(&window_text(hwnd));
+                        crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, paint.format);
+                        return;
+                    };
+                    let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+                    text.clear();
+                    text.resize(length + 1, 0);
+                    let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+                    crate::native::draw_text(
+                        dc,
+                        text.as_ptr(),
+                        copied.max(0),
+                        &mut rect,
+                        paint.format,
+                    );
+                });
                 RestoreDC(dc, prior);
             }
         }
@@ -1276,6 +1401,104 @@ pub(crate) mod native {
                         (0, 0, width, height)
                     );
                 }
+            }
+        }
+
+        // paint-12: every appearance step re-read high contrast, the DWM
+        // colour, the locale layout and the registry. Before: 50 steps
+        // cost 50 of each. Now they are read once until a broadcast.
+        #[test]
+        fn appearance_steps_reuse_the_system_settings() {
+            let window = unsafe { GetDesktopWindow() };
+            system_changed();
+            let ((), work) = crate::work::measure(|| {
+                for hue in 0..50u32 {
+                    let wire = format!("system;{hue},120,215;system;accent");
+                    let appearance = Appearance::parse(&wire).unwrap();
+                    Palette::new(&appearance, window);
+                }
+            });
+            assert_eq!(work.get(crate::work::Op::SystemQuery), 1);
+            system_changed();
+            let appearance = Appearance::parse("light;0,120,215;system;accent").unwrap();
+            let ((), work) = crate::work::measure(|| {
+                Palette::new(&appearance, window);
+            });
+            assert_eq!(work.get(crate::work::Op::SystemQuery), 1);
+        }
+
+        // reconcile-13 / paint-8: every WM_PAINT of a styled Text or Panel
+        // created and deleted a background brush, a border brush and an
+        // off-screen bitmap, and copied the caption through a String.
+        // Before: 100 repaints cost create-brush=200 delete-object=300.
+        #[test]
+        fn repainting_a_styled_window_allocates_no_gdi_objects() {
+            use crate::windows::OwnedWindow;
+            use windows_sys::core::w;
+
+            // SAFETY: Both HWNDs belong to this thread and the test owns them.
+            unsafe {
+                let parent = OwnedWindow(CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    0,
+                    0,
+                    160,
+                    120,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    null(),
+                ));
+                let child = OwnedWindow(
+                    crate::view::child(parent.0, std::ptr::null_mut(), 0, w!("STATIC"), WS_VISIBLE)
+                        .unwrap(),
+                );
+                crate::native::set_text(child.0, &wide("Styled"));
+                let paint = Paint {
+                    background: 0x0000_00ff,
+                    foreground: 0x00ff_ffff,
+                    border: Some(0x0000_ff00),
+                    format: DT_LEFT,
+                    panel: false,
+                };
+                let _style = StyledWindow::new(child.0, paint).unwrap();
+                crate::view::position(child.0, HWND_TOP, 0, 0, 100, 80);
+                ShowWindow(parent.0, SW_SHOWNOACTIVATE);
+                // The first paint may size the shared back buffer.
+                crate::native::redraw(child.0, RDW_INVALIDATE | RDW_UPDATENOW);
+                let ((), work) = crate::work::measure(|| {
+                    for _ in 0..100 {
+                        crate::native::redraw(child.0, RDW_INVALIDATE | RDW_UPDATENOW);
+                    }
+                });
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+
+                // WM_PRINTCLIENT draws the same pixels without allocating.
+                let screen = GetDC(std::ptr::null_mut());
+                let memory = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, 100, 80);
+                let previous = SelectObject(memory, bitmap);
+                let ((), work) = crate::work::measure(|| {
+                    SendMessageW(
+                        child.0,
+                        WM_PRINTCLIENT,
+                        memory as usize,
+                        PRF_CLIENT as isize,
+                    );
+                });
+                assert_eq!(work.get(crate::work::Op::CreateBrush), 0);
+                assert_eq!(GetPixel(memory, 0, 0), 0x0000_ff00);
+                assert_eq!(GetPixel(memory, 50, 70), 0x0000_00ff);
+                SelectObject(memory, previous);
+                crate::native::delete_object(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(std::ptr::null_mut(), screen);
             }
         }
 

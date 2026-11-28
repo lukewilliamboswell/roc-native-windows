@@ -67,3 +67,22 @@
 
 * Spec screenshots and recordings now include radio buttons in groups,
   list view headers and flat field borders, as on screen.
+
+* Cancelled HTTP requests stop at once instead of holding a worker until
+  their timeout, so a search that cancels a request per keystroke no
+  longer runs out of workers. More than 32 effects at once now wait in a
+  queue instead of failing as unavailable, as they already did in specs.
+
+* Effect answers that arrive together update the window once, and an
+  idle app no longer wakes 64 times a second.
+
+* Changing an image keeps the old picture until the new one is ready,
+  and changing a shader texture no longer flashes "Preparing shader
+  preview". The placeholder uses the window background.
+
+* Local storage writes and Save As copies no longer block the window.
+  Storage writes finish in the background, and the app waits for them on
+  exit. A failed storage write is reported instead of closing the app.
+
+* Texts that share a packaged font, and buttons that share an icon, load
+  it once.

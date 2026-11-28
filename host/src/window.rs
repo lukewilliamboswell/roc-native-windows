@@ -50,6 +50,18 @@ const PUMP: usize = 1;
 const REPORT_EVENTS: u32 = WM_APP + 1;
 const GRID_EVENTS: u32 = WM_APP + 2;
 const CLOSE_EVENTS: u32 = WM_APP + 6;
+/// Posted to the pump by threads that queue UI work, to rearm its timer.
+const WAKE_PUMP: u32 = WM_APP + 7;
+/// The pump's tick while there is work to poll.
+const PUMP_MS: u32 = 15;
+/// Idle ticks before the pump stops its timer. Any message, turn or
+/// pending effect rearms it.
+const IDLE_TICKS: u8 = 8;
+/// The undocumented system timer that blinks carets.
+const WM_SYSTIMER: u32 = 0x0118;
+/// A test's stand-in for the Roc engine: one turn's command bytes per event.
+#[cfg(test)]
+type Script = Box<dyn FnMut(&Event) -> Vec<u8>>;
 const WINDOW_CLASS: PCWSTR = w!("RocSignalsWindow");
 // Keep this status in sync with the CLI development supervisor.
 const RELOAD_EXIT: i32 = 82;
@@ -81,6 +93,16 @@ struct App {
     focus_departures: BTreeSet<Key>,
     driven: bool,
     display_settings: DisplaySettings,
+    /// While set, turns that change no tree structure defer their native
+    /// sync to one flush at the end of the pump tick.
+    coalescing: bool,
+    /// A deferred turn changed the tree since the last native sync.
+    unsynced: bool,
+    pump_armed: bool,
+    idle_ticks: u8,
+    /// Test turns replace the Roc engine.
+    #[cfg(test)]
+    script: Option<Script>,
 }
 
 impl App {
@@ -113,7 +135,14 @@ impl App {
             focus_departures: BTreeSet::new(),
             driven,
             display_settings,
+            coalescing: false,
+            unsynced: false,
+            pump_armed: true,
+            idle_ticks: 0,
+            #[cfg(test)]
+            script: None,
         };
+        PUMP_WINDOW.store(app.pump.0 as usize, std::sync::atomic::Ordering::Release);
         if let Some(options) = options {
             app.effects.configure_spec(options)?;
         }
@@ -127,6 +156,11 @@ impl App {
     }
 
     fn deliver(&mut self, event: Event) -> Result<()> {
+        #[cfg(test)]
+        if let Some(script) = &mut self.script {
+            let output = script(&event);
+            return self.apply(&output);
+        }
         let output = self.engine.event(event)?;
         self.apply(&output)
     }
@@ -141,6 +175,7 @@ impl App {
     }
 
     fn poll(&mut self) -> Result<()> {
+        crate::work::count(crate::work::Op::PumpTick);
         crate::accessibility::disconnect_retired();
         if self.exited() {
             return Ok(());
@@ -160,7 +195,10 @@ impl App {
         self.automation_actions()?;
         self.effects.poll();
         let (images, resized) = self.rasters.poll()?;
-        self.publish_rasters(images)?;
+        // Arrived rasters share the tick's one flush with its turns.
+        if self.publish_rasters(images) {
+            self.unsynced = true;
+        }
         for update in resized {
             if let Some(owner) = self.surface.for_key(update.key)
                 && let Some(surface) = self.surface.at_mut(owner)
@@ -174,6 +212,21 @@ impl App {
                 self.rasters.resize(key, resize)?;
             }
         }
+        // Every answer, progress report and timer tick waiting here is its
+        // own turn, delivered in order. Turns that change no structure share
+        // one native sync at the end, so N completions cost one sync.
+        self.coalescing = true;
+        let delivered = self.deliver_queued();
+        self.coalescing = false;
+        delivered?;
+        if self.unsynced {
+            self.flush(Vec::new(), Vec::new())?;
+        }
+        self.settle_pump();
+        Ok(())
+    }
+
+    fn deliver_queued(&mut self) -> Result<()> {
         if let Some(generation) = self.opportunity.take() {
             let mut payload = vec![255];
             payload.extend_from_slice(&generation.to_le_bytes());
@@ -189,6 +242,41 @@ impl App {
         Ok(())
     }
 
+    /// Start the pump's timer if it stopped while idle.
+    fn wake(&mut self) {
+        self.idle_ticks = 0;
+        if !self.pump_armed {
+            // SAFETY: The pump HWND lives as long as the app.
+            self.pump_armed = unsafe { SetTimer(self.pump.0, PUMP, PUMP_MS, None) } != 0;
+        }
+    }
+
+    /// Work that only a later pump tick can finish: effect threads and
+    /// timers, image and shader workers, queued private turns.
+    fn busy(&self) -> bool {
+        !self.effects.idle()
+            || !self.rasters.ready()
+            || !crate::shader::ready()
+            || self.opportunity.is_some()
+            || !self.private.is_empty()
+            || self.unsynced
+    }
+
+    /// Stop the timer after a run of idle ticks, so an idle app does not
+    /// wake 64 times a second.
+    fn settle_pump(&mut self) {
+        if self.busy() {
+            self.idle_ticks = 0;
+            return;
+        }
+        self.idle_ticks = self.idle_ticks.saturating_add(1);
+        if self.pump_armed && self.idle_ticks >= IDLE_TICKS {
+            // SAFETY: The pump HWND and its timer id belong to this thread.
+            unsafe { KillTimer(self.pump.0, PUMP) };
+            self.pump_armed = false;
+        }
+    }
+
     fn apply(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -200,9 +288,15 @@ impl App {
         }
         let mut references = Vec::new();
         let mut attachments = Vec::new();
+        let mut structural = false;
         while !reader.done() {
             let opcode = reader.u8()?;
+            structural = structural || changes_structure(opcode);
+            // Setting an element's text removes its children. The node
+            // count is the iterator's exact length, so this check is O(1).
+            let nodes = self.tree.nodes().size_hint().0;
             if self.tree.command(opcode, &mut reader)? {
+                structural = structural || self.tree.nodes().size_hint().0 != nodes;
                 continue;
             }
             match opcode {
@@ -274,17 +368,32 @@ impl App {
                 _ => return Err(format!("unsupported command {opcode}")),
             }
         }
+        self.wake();
+        if self.coalescing && !structural && references.is_empty() && attachments.is_empty() {
+            self.unsynced = true;
+            return Ok(());
+        }
+        self.flush(references, attachments)
+    }
+
+    /// Bring native windows, calendars, input and rasters up to date with
+    /// the tree, then run the references the last turn asked for.
+    fn flush(&mut self, references: Vec<(u8, u32)>, attachments: Vec<Attachment>) -> Result<()> {
+        self.unsynced = false;
+        crate::work::count(crate::work::Op::SurfaceSync);
         self.reconcile_calendars()?;
-        self.surface.sync(&self.tree)?;
-        self.reconcile_input();
+        // Rasters read only the tree, so their inputs land before the one
+        // native sync instead of forcing a second one after it.
         let (bindings, mut images) = self.rasters.sync(&self.tree)?;
-        self.private.extend(bindings);
         for attachment in attachments {
             if let Some(update) = self.rasters.attach(&self.tree, attachment)? {
                 images.push(update);
             }
         }
-        self.publish_rasters(images)?;
+        self.publish_rasters(images);
+        self.surface.sync(&self.tree)?;
+        self.reconcile_input();
+        self.private.extend(bindings);
         for (op, id) in references {
             if let Some(key) = self.tree.reference(id)
                 && let Some(owner) = self.surface.for_key(key)
@@ -418,7 +527,9 @@ impl App {
         Ok(())
     }
 
-    fn publish_rasters(&mut self, images: Vec<RasterUpdate>) -> Result<()> {
+    /// Hand raster inputs to their surfaces. The caller syncs once after,
+    /// and reports whether any surface took one.
+    fn publish_rasters(&mut self, images: Vec<RasterUpdate>) -> bool {
         let mut changed = false;
         for (key, pixels) in images {
             if let Some(owner) = self.surface.for_key(key)
@@ -428,10 +539,7 @@ impl App {
                 changed = true;
             }
         }
-        if changed {
-            self.surface.sync(&self.tree)?;
-        }
-        Ok(())
+        changed
     }
 
     fn work_done(&self) -> bool {
@@ -983,6 +1091,24 @@ pub(crate) fn enabled_flag(value: &str) -> bool {
     value.is_empty() || value == "true" || value == "1"
 }
 
+/// Whether a view command can add, remove or move nodes or listeners.
+/// Those turns sync at once, so raster bindings, exits and window changes
+/// keep their per-turn order; text and attribute turns may share a sync.
+fn changes_structure(opcode: u8) -> bool {
+    matches!(opcode, 1 | 4 | 5 | 6 | 8 | 10 | 11 | 26)
+}
+
+static PUMP_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Rearm the pump from any thread, after queueing work it must poll.
+pub(crate) fn wake_pump() {
+    let pump = PUMP_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    if pump != 0 {
+        // SAFETY: PostMessageW accepts a stale HWND and then fails.
+        unsafe { PostMessageW(pump as HWND, WAKE_PUMP, 0, 0) };
+    }
+}
+
 fn effect_event(payload: Vec<u8>) -> Event {
     Event::Turn {
         node: EFFECT_NODE,
@@ -1123,7 +1249,7 @@ fn create_pump() -> Result<OwnedWindow> {
             return Err(last_error("create the Roc event pump"));
         }
         let pump = OwnedWindow(pump);
-        if SetTimer(pump.0, PUMP, 15, None) == 0 {
+        if SetTimer(pump.0, PUMP, PUMP_MS, None) == 0 {
             return Err(last_error("start the Roc event pump"));
         }
         Ok(pump)
@@ -1215,6 +1341,11 @@ fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
             if mode == ExecutionMode::Development && reload_requested(&message) {
                 return Ok(RELOAD_EXIT);
             }
+            // Timers (the pump's own, and caret blinks) and paints leave no
+            // work for the pump; any turn they cause rearms it in apply.
+            if !matches!(message.message, WM_TIMER | WM_SYSTIMER | WM_PAINT) {
+                wake_app();
+            }
             let (owner, native, handled) = route_key(&message)?;
             if handled {
                 continue;
@@ -1228,6 +1359,18 @@ fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
             }
         }
     }
+}
+
+/// Any message may leave work for the pump: input to drain, a paced move,
+/// a notification. Rearm it unless the app is busy in a nested call.
+fn wake_app() {
+    APP.with(|state| {
+        if let Ok(mut state) = state.try_borrow_mut()
+            && let Some(app) = &mut *state
+        {
+            app.wake();
+        }
+    });
 }
 
 fn reload_requested(message: &MSG) -> bool {
@@ -1440,6 +1583,10 @@ pub(crate) unsafe extern "system" fn window_proc(
             message,
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED
         );
+        if theme_change {
+            // Palettes read the system settings again after a broadcast.
+            crate::style::native::system_changed();
+        }
         if message == WM_NOTIFY && lparam != 0 {
             let header = &*(lparam as *const NMHDR);
             if header.code == NM_CUSTOMDRAW
@@ -1470,6 +1617,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             | REPORT_EVENTS
             | GRID_EVENTS
             | CLOSE_EVENTS
+            | WAKE_PUMP
             | WM_SIZE
             | WM_TIMER
             | WM_DPICHANGED
@@ -1496,6 +1644,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                     if hwnd == app.pump.0 {
                         match message {
                             WM_TIMER if wparam == PUMP => app.poll()?,
+                            WAKE_PUMP => app.wake(),
                             REPORT_EVENTS => app.drain_reports()?,
                             GRID_EVENTS => app.drain_grid()?,
                             CLOSE_EVENTS => app.drain_closes()?,
@@ -1682,4 +1831,290 @@ fn fail_thread(error: String) {
     });
     // SAFETY: Quit is posted only on the host's UI thread.
     unsafe { PostQuitMessage(1) };
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    use crate::display_preferences::DisplayPreferences;
+    use crate::work::{Op, measure};
+    use std::sync::mpsc::Sender;
+
+    const ROWS: u32 = 20;
+
+    fn element(out: &mut Vec<u8>, id: u32, parent: u32, tag: &str) {
+        out.push(8);
+        for word in [id, parent, 0] {
+            out.extend(word.to_le_bytes());
+        }
+        out.push(0);
+        crate::wire::put_str(out, "");
+        crate::wire::put_str(out, tag);
+        out.push(0);
+    }
+
+    fn text(out: &mut Vec<u8>, op: u8, id: u32, parent: Option<u32>, value: &str) {
+        out.push(op);
+        out.extend(id.to_le_bytes());
+        if let Some(parent) = parent {
+            out.extend(parent.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+        }
+        crate::wire::put_str(out, value);
+    }
+
+    /// An app with a column of texts, driven by a script instead of Roc:
+    /// a turn for handler `i` sets text `i` to its payload.
+    fn scripted_app() -> (App, Sender<Event>) {
+        register_test_class();
+        let window = create_window("turns").unwrap();
+        let pump = create_pump().unwrap();
+        let (send, incoming) = channel();
+        let mut app = App {
+            engine: Engine::default(),
+            tree: Tree::new(),
+            calendars: BTreeMap::new(),
+            surface: SurfaceRegistry::new(
+                window,
+                "turns".into(),
+                true,
+                DisplayPreferences {
+                    text_scale: 1.0,
+                    animations: false,
+                },
+            ),
+            pump,
+            close_requests: VecDeque::new(),
+            input: InputState::default(),
+            quit_posted: false,
+            effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
+            rasters: RasterBridge::default(),
+            incoming,
+            private: VecDeque::new(),
+            opportunity: None,
+            report_selection: BTreeSet::new(),
+            report_actions: VecDeque::new(),
+            grid_intents: VecDeque::new(),
+            focus_departures: BTreeSet::new(),
+            driven: true,
+            display_settings: DisplaySettings::new(),
+            coalescing: false,
+            unsynced: false,
+            pump_armed: true,
+            idle_ticks: 0,
+            script: Some(Box::new(|event| {
+                let mut out = vec![0];
+                if let Event::Turn {
+                    handler, payload, ..
+                } = event
+                {
+                    let value = std::str::from_utf8(payload).unwrap();
+                    text(&mut out, 12, 200 + handler, None, value);
+                }
+                out
+            })),
+        };
+        let mut mount = vec![0];
+        element(&mut mount, 1, 0, "ui-window");
+        element(&mut mount, 2, 1, "ui-window-content");
+        element(&mut mount, 3, 2, "ui-vstack");
+        for i in 0..ROWS {
+            element(&mut mount, 100 + i, 3, "ui-text");
+            text(&mut mount, 10, 200 + i, Some(100 + i), "Waiting");
+        }
+        app.apply(&mount).unwrap();
+        (app, send)
+    }
+
+    fn completions(send: &Sender<Event>) {
+        for i in 0..ROWS {
+            send.send(Event::Turn {
+                node: EFFECT_NODE,
+                handler: i,
+                payload: format!("Done {i}").into_bytes(),
+            })
+            .unwrap();
+        }
+    }
+
+    fn texts(app: &App) -> Vec<String> {
+        (0..ROWS)
+            .map(|i| {
+                app.surface
+                    .spec_text(app.tree.key(100 + i).unwrap())
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    // wire-1 / effects-3: each queued completion was its own turn with its
+    // own full sync. Before: 20 completions in one tick cost 20 surface
+    // syncs and 20 arranges. Now they share one.
+    #[test]
+    fn queued_completions_share_one_native_sync() {
+        let (mut app, send) = scripted_app();
+        completions(&send);
+        let ((), work) = measure(|| app.poll().unwrap());
+        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+            eprintln!("work: {work}");
+        }
+        work.at_most(&[(Op::SurfaceSync, 1), (Op::Arrange, 1)]);
+        assert_eq!(work.get(Op::SurfaceSync), 1);
+
+        // The coalesced result equals delivering and syncing each turn.
+        let (mut reference, send) = scripted_app();
+        completions(&send);
+        while let Ok(event) = reference.incoming.try_recv() {
+            reference.deliver(event).unwrap();
+            reference.drain_private().unwrap();
+        }
+        assert_eq!(texts(&app), texts(&reference));
+        assert_eq!(texts(&app)[ROWS as usize - 1], format!("Done {}", ROWS - 1));
+    }
+
+    // A turn that changes structure syncs at once, so later turns in the
+    // same tick see its native windows, as before.
+    #[test]
+    fn structural_turns_still_sync_in_order() {
+        let (mut app, send) = scripted_app();
+        app.script = Some(Box::new(|event| {
+            let mut out = vec![0];
+            if let Event::Turn { handler, .. } = event {
+                element(&mut out, 300 + handler, 3, "ui-text");
+            }
+            out
+        }));
+        for i in 0..3 {
+            send.send(Event::Turn {
+                node: EFFECT_NODE,
+                handler: i,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        }
+        let ((), work) = measure(|| app.poll().unwrap());
+        assert_eq!(work.get(Op::SurfaceSync), 3);
+    }
+
+    fn attach_raster(out: &mut Vec<u8>, binding: &str, rgba: [u8; 4]) {
+        out.push(19);
+        crate::wire::put_str(out, crate::wire::ATTACH_RASTER_PORT);
+        crate::wire::put_str(
+            out,
+            &format!(
+                r#"{{"binding":"{binding}","bytes":{{"$bytes":0}},"files":[],"height":2,"width":2}}"#
+            ),
+        );
+        out.extend(1u32.to_le_bytes());
+        out.extend(16u32.to_le_bytes());
+        for _ in 0..4 {
+            out.extend(rgba);
+        }
+        out.extend(0u32.to_le_bytes());
+    }
+
+    fn raster(app: &App) -> Option<std::sync::Arc<crate::raster::Pixels>> {
+        let key = app.tree.key(401).unwrap();
+        app.surface.at(crate::wire::ROOT).unwrap().raster(key)
+    }
+
+    fn poll_until(app: &mut App, done: impl Fn(&App) -> bool) -> crate::work::Work {
+        let begin = std::time::Instant::now();
+        loop {
+            let ((), work) = measure(|| app.poll().unwrap());
+            if done(app) {
+                return work;
+            }
+            assert!(begin.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    // paint-2: a raw raster update removed the current picture until the
+    // worker answered, and the attaching turn synced the whole surface
+    // twice. Before: the picture went blank and the turn cost arrange=2.
+    #[test]
+    fn raster_update_keeps_the_picture_and_syncs_once() {
+        let (mut app, _send) = scripted_app();
+        let binding = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        app.script = Some(Box::new({
+            let binding = binding.clone();
+            move |event| {
+                let mut out = vec![0];
+                if let Event::Turn {
+                    handler, payload, ..
+                } = event
+                {
+                    match handler {
+                        900 => {
+                            *binding.borrow_mut() = String::from_utf8(payload.clone()).unwrap();
+                            attach_raster(&mut out, &binding.borrow(), [255, 0, 0, 255]);
+                        }
+                        _ => attach_raster(&mut out, &binding.borrow(), [0, 0, 255, 255]),
+                    }
+                }
+                out
+            }
+        }));
+        let mut mount = vec![0];
+        element(&mut mount, 400, 3, "ui-image");
+        element(&mut mount, 401, 400, "ui-image-raster");
+        mount.push(11);
+        mount.extend(401u32.to_le_bytes());
+        mount.extend(900u32.to_le_bytes());
+        crate::wire::put_str(&mut mount, "roc-raster-bind");
+        mount.push(0);
+        mount.extend(0u32.to_le_bytes());
+        app.apply(&mount).unwrap();
+        app.drain_private().unwrap();
+        poll_until(&mut app, |app| raster(app).is_some());
+        let first = raster(&app).unwrap();
+
+        let ((), work) = measure(|| {
+            app.deliver(Event::Turn {
+                node: EFFECT_NODE,
+                handler: 901,
+                payload: Vec::new(),
+            })
+            .unwrap()
+        });
+        work.at_most(&[(Op::Arrange, 1)]);
+        let shown = raster(&app).expect("the picture went blank while its update was pending");
+        assert!(std::sync::Arc::ptr_eq(&shown, &first));
+
+        let arrived = poll_until(&mut app, |app| {
+            raster(app).is_some_and(|now| !std::sync::Arc::ptr_eq(&now, &first))
+        });
+        arrived.at_most(&[(Op::Arrange, 1)]);
+    }
+
+    // effects-6 / paint-11: the 15 ms pump timer ran forever. Before: an
+    // idle app received a pump WM_TIMER about every 15 ms. Now the timer
+    // stops after IDLE_TICKS idle ticks and a turn rearms it.
+    #[test]
+    fn idle_pump_stops_its_timer_until_work_arrives() {
+        let (mut app, send) = scripted_app();
+        for _ in 0..IDLE_TICKS {
+            app.poll().unwrap();
+        }
+        assert!(!app.pump_armed);
+        let mut message = MSG::default();
+        let mut ticks = 0;
+        let begin = std::time::Instant::now();
+        while begin.elapsed() < std::time::Duration::from_millis(200) {
+            // SAFETY: Reads this thread's queue into a local record.
+            while unsafe { PeekMessageW(&mut message, app.pump.0, WM_TIMER, WM_TIMER, PM_REMOVE) }
+                != 0
+            {
+                ticks += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(ticks, 0);
+
+        completions(&send);
+        app.poll().unwrap();
+        assert!(app.pump_armed);
+        assert_eq!(texts(&app)[0], "Done 0");
+    }
 }

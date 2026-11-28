@@ -372,6 +372,7 @@ impl State {
         if self.actions.len() >= MAX_ACTIONS {
             return Err(Error::from_hresult(HRESULT(UIA_E_TIMEOUT as i32)));
         }
+        crate::window::wake_pump();
         self.actions.push_back(Action {
             cell: key,
             operation,

@@ -432,18 +432,21 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
     // SAFETY: The caller checked NM_CUSTOMDRAW, so lparam is an NMCUSTOMDRAW.
     let details = unsafe { &*(lparam as *const NMCUSTOMDRAW) };
     let control = details.hdr.hwndFrom;
-    let class = class_name(control);
-    if class.eq_ignore_ascii_case("SysListView32") {
+    let class = class_of(control);
+    if class == Class::ListView {
         return list_draw(lparam, control);
     }
-    if class.eq_ignore_ascii_case("SysTreeView32") {
+    if class == Class::TreeView {
         return tree_draw(lparam, control);
     }
+    if !matches!(class, Class::Trackbar | Class::Toolbar | Class::Button) {
+        return None;
+    }
     let colors = inherited_colors(control)?;
-    if class.eq_ignore_ascii_case("msctls_trackbar32") {
+    if class == Class::Trackbar {
         return slider_draw(details, control, colors);
     }
-    if class.eq_ignore_ascii_case("ToolbarWindow32") {
+    if class == Class::Toolbar {
         return Some(match details.dwDrawStage {
             CDDS_PREPAINT => {
                 // A flat toolbar otherwise shows its own fill on panels.
@@ -475,7 +478,7 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
             _ => CDRF_DODEFAULT as LRESULT,
         });
     }
-    if !class.eq_ignore_ascii_case("Button") || details.dwDrawStage != CDDS_PREPAINT {
+    if class != Class::Button || details.dwDrawStage != CDDS_PREPAINT {
         return None;
     }
     if let Some(switch) = switch_colors(control) {
@@ -738,11 +741,60 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
     }
 }
 
-fn class_name(hwnd: HWND) -> String {
+/// The control classes the painters treat differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Button,
+    Edit,
+    ListView,
+    TreeView,
+    Trackbar,
+    Toolbar,
+    Status,
+    Tab,
+    Other,
+}
+
+thread_local! {
+    /// Classes by window-class atom. Atoms are stable for the process, so
+    /// a class name is read once per class, not on every paint or notify.
+    static CLASSES: std::cell::RefCell<std::collections::HashMap<usize, Class>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn class_of(hwnd: HWND) -> Class {
+    // SAFETY: GCW_ATOM reads the class of a live HWND on this thread.
+    let atom = unsafe { GetClassLongPtrW(hwnd, GCW_ATOM) };
+    if atom == 0 {
+        return classify(hwnd);
+    }
+    CLASSES.with(|classes| {
+        *classes
+            .borrow_mut()
+            .entry(atom)
+            .or_insert_with(|| classify(hwnd))
+    })
+}
+
+fn classify(hwnd: HWND) -> Class {
+    crate::work::count(crate::work::Op::ClassName);
     let mut name = [0u16; 32];
     // SAFETY: The buffer length is passed with the writable buffer.
     let len = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
-    String::from_utf16_lossy(&name[..len.max(0) as usize])
+    let name = String::from_utf16_lossy(&name[..len.max(0) as usize]);
+    [
+        (BUTTON_CLASS, Class::Button),
+        ("Edit", Class::Edit),
+        ("SysListView32", Class::ListView),
+        ("SysTreeView32", Class::TreeView),
+        ("msctls_trackbar32", Class::Trackbar),
+        ("ToolbarWindow32", Class::Toolbar),
+        (STATUS_CLASS, Class::Status),
+        (TAB_CLASS, Class::Tab),
+    ]
+    .into_iter()
+    .find(|(known, _)| name.eq_ignore_ascii_case(known))
+    .map_or(Class::Other, |(_, class)| class)
 }
 
 fn mix(from: COLORREF, toward: COLORREF, percent: u32) -> COLORREF {
@@ -889,10 +941,7 @@ pub(crate) fn set_range(hwnd: HWND, range: Option<RangeColors>) {
     let second = set_pair(hwnd, RANGE_THUMB, range.map(|colors| (colors.thumb, 0)), 0);
     // SAFETY: The HWND is live on this thread.
     unsafe {
-        if (first | second)
-            && GetCapture() != hwnd
-            && class_name(hwnd).eq_ignore_ascii_case("msctls_trackbar32")
-        {
+        if (first | second) && GetCapture() != hwnd && class_of(hwnd) == Class::Trackbar {
             // A trackbar repaints from its last rendering, and its cached
             // background brush, until its enabled state is reapplied.
             crate::native::send_repaint(
@@ -1852,6 +1901,11 @@ unsafe extern "system" fn painter(
     unsafe {
         if message == WM_NCDESTROY {
             RemoveWindowSubclass(hwnd, Some(painter), id);
+        } else if !matches!(
+            message,
+            WM_NOTIFY | WM_NCPAINT | WM_PAINT | WM_PRINTCLIENT | WM_PRINT | WM_ERASEBKGND
+        ) {
+            // Mouse, keyboard and list messages pass straight through.
         } else if message == WM_NOTIFY
             && lparam != 0
             && (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW
@@ -1860,15 +1914,11 @@ unsafe extern "system" fn painter(
             // List view headers notify the list view, not the window.
             return result;
         } else if let Some(colors) = colors(hwnd) {
-            let class = class_name(hwnd);
+            let class = class_of(hwnd);
             // Group boxes leave their interior unpainted, so they are
             // filled in both schemes. Status bars and tabs only when dark.
-            let group = class.eq_ignore_ascii_case(BUTTON_CLASS);
-            let painted = group
-                || (colors.custom()
-                    && [STATUS_CLASS, TAB_CLASS]
-                        .iter()
-                        .any(|name| class.eq_ignore_ascii_case(name)));
+            let group = class == Class::Button;
+            let painted = group || (colors.custom() && matches!(class, Class::Status | Class::Tab));
             let draw = |dc: HDC| {
                 if colors.custom() {
                     paint_custom(hwnd, dc, colors);
@@ -1890,9 +1940,7 @@ unsafe extern "system" fn painter(
                     }
                     return 0;
                 }
-                WM_PAINT | WM_PRINTCLIENT
-                    if colors.dark && class.eq_ignore_ascii_case("SysListView32") =>
-                {
+                WM_PAINT | WM_PRINTCLIENT if colors.dark && class == Class::ListView => {
                     // The dark list theme rules every column after custom
                     // draw ends, so render first and then erase the rules.
                     let render = |dc: HDC| {
@@ -1972,10 +2020,10 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client);
         let line = crate::native::create_solid_brush(mix(colors.background, colors.foreground, 35));
-        let class = class_name(hwnd);
-        if class.eq_ignore_ascii_case(TAB_CLASS) {
+        let class = class_of(hwnd);
+        if class == Class::Tab {
             paint_tabs(hwnd, dc, colors, client, line);
-        } else if class.eq_ignore_ascii_case(STATUS_CLASS) {
+        } else if class == Class::Status {
             FillRect(dc, &client, colors.brush);
             let top = RECT {
                 bottom: client.top + 1,
@@ -2082,7 +2130,7 @@ fn disabled_edit(hwnd: HWND) -> bool {
     unsafe {
         IsWindowEnabled(hwnd) == 0
             && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & ES_MULTILINE as u32 == 0
-            && class_name(hwnd).eq_ignore_ascii_case("Edit")
+            && class_of(hwnd) == Class::Edit
     }
 }
 
@@ -2224,5 +2272,42 @@ impl Drop for Brushes {
             // SAFETY: The surface is being torn down with its controls.
             crate::native::delete_object(*brush);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::core::w;
+
+    // paint-7: the field painter and custom draw read the class name into
+    // a new String on every message and every NM_CUSTOMDRAW stage. Before:
+    // 1000 mouse moves to a painted edit and 1000 custom-draw stages from
+    // a list cost class-name=2000. Now one read per class.
+    #[test]
+    fn paint_and_notify_paths_read_each_class_name_once() {
+        crate::window::register_test_class();
+        let window = crate::window::create_window("classes").unwrap();
+        let child = |class| {
+            crate::view::child(window.0, std::ptr::null_mut(), 0, class, WS_VISIBLE).unwrap()
+        };
+        let edit = child(w!("Edit"));
+        let list = child(w!("SysListView32"));
+        attach_painter(edit);
+        let ((), work) = crate::work::measure(|| {
+            for _ in 0..1000 {
+                // SAFETY: A plain message to a live child on this thread.
+                unsafe { SendMessageW(edit, WM_MOUSEMOVE, 0, 0) };
+                let mut details = NMCUSTOMDRAW::default();
+                details.hdr.hwndFrom = list;
+                details.hdr.code = NM_CUSTOMDRAW;
+                details.dwDrawStage = CDDS_PREPAINT;
+                custom_draw(std::ptr::from_mut(&mut details) as LPARAM);
+            }
+        });
+        assert!(work.get(crate::work::Op::ClassName) <= 2, "{work}");
+        assert_eq!(class_of(edit), Class::Edit);
+        assert_eq!(class_of(list), Class::ListView);
+        assert_eq!(class_of(window.0), Class::Other);
     }
 }

@@ -333,6 +333,16 @@ fn desktop_input(message: u32) -> bool {
     )
 }
 
+/// Wait for the next message, such as the wake-up an effect thread posts
+/// when it finishes, for at most 10 ms. A fixed sleep made every step that
+/// waits on work at least 10 ms slower and hid how soon answers arrive.
+fn settle() {
+    // SAFETY: No handles are passed; this only waits on the thread's queue.
+    unsafe {
+        MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+    };
+}
+
 fn pump(windows: &mut Windows, capture: &mut Capture, started: Instant) -> Result<()> {
     if windows.exited {
         return Ok(());
@@ -366,7 +376,7 @@ fn perform(
             let begin = Instant::now();
             while begin.elapsed() < duration && !windows.exited {
                 pump(windows, capture, started)?;
-                std::thread::sleep(Duration::from_millis(10));
+                settle();
             }
             Ok(())
         }
@@ -388,7 +398,7 @@ fn perform(
                 if begin.elapsed() >= WORK_LIMIT {
                     return Err("work did not finish within 30 seconds".into());
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                settle();
             }
         }
         ("expect-exit", []) => {
@@ -401,7 +411,7 @@ fn perform(
                 if begin.elapsed() >= EXIT_LIMIT {
                     return Err("the application did not exit within five seconds".into());
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                settle();
             }
             Ok(())
         }
