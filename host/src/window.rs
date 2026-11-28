@@ -941,7 +941,7 @@ impl App {
                 if let Some(intent) = grid.automation_action(key, hwnd, action)? {
                     self.deliver_grid(intent)?;
                 } else {
-                    self.surface.arrange(&self.tree)?;
+                    self.surface.refresh_grid(&self.tree, key)?;
                 }
             }
         }
@@ -1022,7 +1022,7 @@ impl App {
                 _ => return Ok(false),
             }
         }
-        self.surface.arrange(&self.tree)?;
+        self.surface.refresh_grid(&self.tree, grid_key)?;
         Ok(true)
     }
 
@@ -1051,7 +1051,7 @@ impl App {
             }
             _ => return Ok(()),
         }
-        self.surface.arrange(&self.tree)
+        self.surface.refresh_grid(&self.tree, key)
     }
 
     fn dropped(&mut self, point: Option<POINT>, paths: Vec<PathBuf>) -> Result<()> {

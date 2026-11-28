@@ -687,13 +687,6 @@ pub(crate) mod native {
         SwitchLayout { track, thumb, text }
     }
 
-    /// The natural width of a switch whose label measures `text` pixels,
-    /// with room for the focus rectangle past the label.
-    pub(crate) fn switch_width(dpi: u32, text: i32) -> i32 {
-        let dip = |value| crate::view::scale(dpi, value);
-        dip(40) + if text > 0 { dip(8) + text + dip(2) } else { 0 }
-    }
-
     /// Antialiased BGRA pixels for the track rectangle, composited over the
     /// background, in top-down rows.
     pub(crate) fn switch_pixels(
@@ -1609,6 +1602,7 @@ pub(crate) mod native {
             assert_eq!(rect(scaled.track), (0, 7, 60, 37));
             assert_eq!(rect(scaled.thumb), (6, 13, 24, 31));
             assert_eq!(scaled.text.left, 72);
+            let switch_width = crate::layout::switch_width;
             assert_eq!(switch_width(96, 0), 40);
             assert_eq!(switch_width(96, 50), 100);
             assert_eq!(switch_width(144, 50), 125);

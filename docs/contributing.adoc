@@ -283,6 +283,66 @@ xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
 that hold now and would fail on the regression they guard. Check that
 by reverting the fix locally.
 
+[#property-tests]
+== Check layout against its reference model
+
+`host/src/layout.rs` lays out a window without one. `Source` describes
+each node (a stack, panel, tabs, drop target or leaf control) and
+`Measure` answers text and control metrics, so tests run the real layout
+with a fixed-pitch fake measurer on any OS. `view.rs` implements both
+over the wire tree, the mounted controls and an HDC. Layout memoises each
+node's measurement for the whole arrange, and `TextCache` keeps text
+measurements across arranges, keyed by node, text, font and width.
+
+`host/src/layout/reference.rs` keeps the original naive algorithm as the
+specification. The property test in `host/src/layout/tests.rs` builds
+random trees of rows, columns, panels, tabs, drop targets, texts and
+controls, with random captions, labels, padding, spacing, `stack-below`
+widths, maximum widths and DPIs. It checks that:
+
+* the optimised layout produces exactly the reference's `Placement`
+  vector and size, and measuring alone gives the same size;
+* a cached measurer gives the same result, and measures nothing when warm;
+* row and column children are spaced by exactly the stack's spacing;
+* every child sits inside its container's content box, which fits the
+  container's maximum width;
+* a row narrower than its `stack-below` width stacks as a column.
+
+The containment check skips trees where some container is given less
+width than its padding. The original algorithm never clamps padding, so
+such a container overflows its parent; the test reports how many trees
+it checked.
+
+Run it, and the linear-scaling tests next to it, with
+`cargo test --manifest-path host/Cargo.toml layout`. The in-tree
+generator in `host/src/oracle/rng.rs` is SplitMix64 seeded from
+`ROC_HOST_SEED` (decimal or `0x` hex) or a fixed default, so every run
+checks the same 2,000 trees. Set `ROC_HOST_ITERS` to check more, and
+`ROC_HOST_WORK_REPORT=1` with `-- --nocapture` to print the coverage:
+
+[source,powershell]
+----
+$env:ROC_HOST_SEED = "0x1234"; $env:ROC_HOST_ITERS = "200000"
+cargo test --manifest-path host/Cargo.toml --release layout::tests -- --nocapture
+----
+
+A failure shrinks the tree with `ddmin` (`host/src/oracle/shrink.rs`) and
+prints the run's seed, the failing case's own seed, the width and DPI and
+the shrunk tree. Set `ROC_HOST_SEED` to the printed run seed to replay it.
+To keep a failure as a regression test, copy the shrunk specs into a
+`#[test]` next to `nested_rows_layout_is_linear`.
+
+Scrolling keeps the layout and moves every child with one
+`ScrollWindowEx`. `scrolled_pixels_match_a_full_repaint` in
+`host/src/test_host.rs` compares the scrolled screen pixels with a full
+repaint. It needs a visible, unobscured window on an interactive
+desktop, so it runs only with `ROC_HOST_VISIBLE=1`.
+
+A change to layout must keep the reference model unchanged and pass the
+property test. A deliberate change to layout behaviour changes the
+reference in the same commit, and the example specs and recordings show
+the change.
+
 [#windows-diagnostics]
 == Diagnose a local Windows build
 

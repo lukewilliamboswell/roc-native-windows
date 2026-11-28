@@ -11,6 +11,9 @@
     (paste-grid (data-grid "Stock counts") "9")
     (expect-visible (text "The pasted cells must match the selected rectangle."))
     (focus-cell (data-grid "Stock counts") 2 "counted")
+    ; Moving the active cell rewrites the grid's status line only. The
+    ; window is laid out again only if the status wraps to a new height.
+    (expect-work (layout-visit = 0) (arrange = 0) (set-window-pos = 0) (measure-text <= 1))
     (paste-grid (data-grid "Stock counts") "8\n9\n10")
     (expect-visible (text "The paste does not fit the mounted grid."))
     (focus-cell (data-grid "Stock counts") 1 "expected")

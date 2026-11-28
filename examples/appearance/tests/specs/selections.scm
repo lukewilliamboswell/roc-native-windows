@@ -18,8 +18,11 @@
     (expect-disabled (slider "Accent hue") false)
     (set-slider (slider "Accent hue") 120)
     ; A hue tick recolours only the accent controls: nothing moves, the
-    ; frame is not redrawn and only the caption colours reach DWM.
+    ; frame is not redrawn and only the caption colours reach DWM. Nothing
+    ; is measured again and each subtree is laid out once.
     (expect-work
+      (measure-text = 0)
+      (layout-visit <= 65)
       (invalidate >= 1)
       (invalidate <= 20)
       (invalidate-erase <= 3)

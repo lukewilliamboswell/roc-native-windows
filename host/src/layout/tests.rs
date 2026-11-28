@@ -1,0 +1,814 @@
+//! Property tests: the optimised layout must place every node exactly as
+//! the reference model does, for random trees, widths and DPIs, and its
+//! frames must keep the layout invariants. Set `ROC_HOST_SEED` to replay a
+//! failure and `ROC_HOST_ITERS` to run more cases.
+
+use super::*;
+use crate::oracle::rng::{self, Rng};
+use crate::oracle::shrink::ddmin;
+use std::collections::BTreeMap;
+
+/// A fixed-pitch measurer. Widths and heights depend only on the font,
+/// the text and the width, as an HDC's do.
+#[derive(Default)]
+struct Fake {
+    texts: u64,
+}
+
+fn pitch(font: Font) -> i32 {
+    5 + (font.0 % 4) as i32
+}
+
+impl Measure for Fake {
+    fn text_width(&mut self, _: TextId, font: Font, text: &str) -> i32 {
+        self.texts += 1;
+        text.chars().count() as i32 * pitch(font)
+    }
+
+    fn wrap_height(&mut self, _: TextId, font: Font, text: &str, width: i32) -> i32 {
+        self.texts += 1;
+        if text.is_empty() {
+            return 0;
+        }
+        let space = pitch(font);
+        let mut lines = 0;
+        for paragraph in text.split('\n') {
+            lines += 1;
+            let mut used = 0;
+            for word in paragraph.split(' ') {
+                let word = word.chars().count() as i32 * pitch(font);
+                if used > 0 && used + space + word > width {
+                    lines += 1;
+                    used = word;
+                } else if used > 0 {
+                    used += space + word;
+                } else {
+                    used = word;
+                }
+            }
+        }
+        lines * self.line_height_uncounted(font)
+    }
+
+    fn line_height(&mut self, font: Font) -> i32 {
+        self.texts += 1;
+        self.line_height_uncounted(font)
+    }
+
+    fn tab_page(&mut self, key: Key, width: i32, _height: i32) -> (i32, i32, i32) {
+        (2, 20 + (key % 5) as i32, (width - 2).max(2))
+    }
+
+    fn list_row_height(&mut self, key: Key) -> Option<i32> {
+        (!key.is_multiple_of(3)).then_some(14 + (key % 4) as i32)
+    }
+
+    fn tree_row_height(&mut self, key: Key) -> i32 {
+        10 + (key % 9) as i32
+    }
+
+    fn toolbar_height(&mut self, _key: Key, width: i32, dpi: u32) -> i32 {
+        scale(dpi, 28) + if width < 300 { scale(dpi, 28) } else { 0 }
+    }
+
+    fn report_height(&mut self, _key: Key, rows: i32, dpi: u32) -> i32 {
+        rows.clamp(1, 50) * scale(dpi, 20) + 26
+    }
+}
+
+impl Fake {
+    fn line_height_uncounted(&self, font: Font) -> i32 {
+        12 + (font.0 % 5) as i32 * 2
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Shape {
+    Skip,
+    Stack {
+        row: bool,
+        padding: i32,
+        spacing: i32,
+        stack_below: i32,
+    },
+    Panel {
+        padding: i32,
+        fill: bool,
+    },
+    DropTarget,
+    Tabs {
+        label: Option<String>,
+    },
+    Leaf {
+        natural: Natural,
+        caption: String,
+        label: Option<String>,
+        detail: Detail,
+        civil: Option<(String, bool)>,
+        flex: bool,
+        font: Font,
+    },
+}
+
+/// One generated node: its key, its parent and how it lays out. A case is
+/// a list of these in preorder, so shrinking can drop any of them; a node
+/// whose parent is gone is dropped too.
+#[derive(Clone, Debug)]
+struct Spec {
+    key: Key,
+    parent: Option<Key>,
+    shape: Shape,
+}
+
+#[derive(Default)]
+struct Tree {
+    shapes: BTreeMap<Key, Shape>,
+    children: BTreeMap<Key, Vec<Key>>,
+    root: Option<Key>,
+}
+
+impl Tree {
+    fn build(specs: &[Spec]) -> Self {
+        let mut tree = Tree::default();
+        for spec in specs {
+            match spec.parent {
+                None if tree.root.is_none() => tree.root = Some(spec.key),
+                Some(parent) if tree.shapes.contains_key(&parent) => {
+                    tree.children.entry(parent).or_default().push(spec.key)
+                }
+                _ => continue,
+            }
+            tree.shapes.insert(spec.key, spec.shape.clone());
+            tree.children.entry(spec.key).or_default();
+        }
+        tree
+    }
+
+    fn len(&self) -> u64 {
+        self.shapes.len() as u64
+    }
+}
+
+static NONE: Vec<Key> = Vec::new();
+
+impl Source for Tree {
+    fn item(&self, key: Key) -> Item<'_> {
+        let children = self.children.get(&key).unwrap_or(&NONE);
+        match &self.shapes[&key] {
+            Shape::Skip => Item::Skip,
+            &Shape::Stack {
+                row,
+                padding,
+                spacing,
+                stack_below,
+            } => Item::Stack {
+                row,
+                padding,
+                spacing,
+                stack_below,
+                children,
+            },
+            &Shape::Panel { padding, fill } => Item::Panel {
+                padding,
+                fill,
+                child: children.first().copied(),
+            },
+            Shape::DropTarget => Item::DropTarget {
+                font: Font(0),
+                children,
+            },
+            Shape::Tabs { label } => match children.first() {
+                Some(&panel) => Item::Tabs {
+                    font: Font(0),
+                    label: label.as_deref().map(Cow::Borrowed),
+                    panel,
+                },
+                None => Item::Skip,
+            },
+            Shape::Leaf {
+                natural,
+                caption,
+                label,
+                detail,
+                civil,
+                font,
+                ..
+            } => Item::Leaf(Leaf {
+                font: *font,
+                natural: *natural,
+                caption,
+                label: label.as_deref().map(Cow::Borrowed),
+                detail: detail.clone(),
+                civil: civil.as_ref().map(|(help, chooser)| Civil {
+                    help,
+                    chooser: *chooser,
+                }),
+            }),
+        }
+    }
+
+    fn flex(&self, key: Key) -> bool {
+        matches!(&self.shapes[&key], Shape::Leaf { flex: true, .. })
+    }
+}
+
+const WORDS: &[&str] = &[
+    "a",
+    "Save",
+    "Theme",
+    "accent",
+    "Notifications",
+    "wrapped",
+    "long-word-without-breaks",
+    "x",
+    "Choose",
+    "the",
+    "palette",
+    "ok",
+];
+
+fn sentence(rng: &mut Rng) -> String {
+    let words = rng.range(0, 7);
+    let mut text = String::new();
+    for i in 0..words {
+        if i > 0 {
+            text.push(if rng.chance(10) { '\n' } else { ' ' });
+        }
+        text.push_str(rng.pick(WORDS));
+    }
+    text
+}
+
+fn leaf(rng: &mut Rng) -> Shape {
+    let natural = match rng.below(15) {
+        0 | 1 => Natural::Text {
+            ellipsize: rng.chance(20),
+        },
+        2 | 3 => Natural::Button {
+            icon: if rng.chance(30) { 24 } else { 0 },
+        },
+        4 => Natural::Checkbox,
+        5 => Natural::Toggle,
+        6 => Natural::Field,
+        7 => Natural::Slider,
+        8 => Natural::Progress {
+            steady: rng.chance(30),
+            height: rng.range(0, 40),
+        },
+        9 => Natural::ListBox {
+            rows: rng.range(0, 25),
+        },
+        10 => Natural::Radio {
+            choices: rng.range(0, 5),
+        },
+        11 => Natural::TextArea {
+            rows: rng.range(0, 8),
+        },
+        12 => Natural::Toolbar,
+        13 => {
+            if rng.chance(50) {
+                Natural::Report {
+                    rows: rng.range(0, 12),
+                }
+            } else {
+                Natural::Tree {
+                    rows: rng.range(0, 12),
+                }
+            }
+        }
+        _ => Natural::Fixed {
+            width: rng.range(0, 300),
+            height: rng.range(0, 200),
+        },
+    };
+    let detail = match natural {
+        Natural::Radio { .. } => Detail::Radio,
+        Natural::Report { .. } if rng.chance(50) => Detail::Grid(sentence(rng)),
+        _ => Detail::None,
+    };
+    let civil =
+        (natural == Natural::Field && rng.chance(30)).then(|| (sentence(rng), rng.chance(60)));
+    let flex = match natural {
+        Natural::Field => rng.chance(80),
+        _ => rng.chance(10),
+    };
+    Shape::Leaf {
+        natural,
+        caption: sentence(rng),
+        label: rng
+            .chance(25)
+            .then(|| sentence(rng))
+            .filter(|t| !t.is_empty()),
+        detail,
+        civil,
+        flex,
+        font: Font(rng.below(3) as usize + 1),
+    }
+}
+
+fn generate(rng: &mut Rng) -> Vec<Spec> {
+    let mut specs = Vec::new();
+    let mut next = 0;
+    let root = Shape::Stack {
+        row: rng.chance(30),
+        padding: rng.range(0, 16),
+        spacing: rng.range(0, 12),
+        stack_below: 0,
+    };
+    grow(rng, &mut specs, &mut next, None, root, 0);
+    specs
+}
+
+fn grow(
+    rng: &mut Rng,
+    specs: &mut Vec<Spec>,
+    next: &mut Key,
+    parent: Option<Key>,
+    shape: Shape,
+    depth: u32,
+) {
+    let key = *next;
+    *next += 1;
+    let fanout = match &shape {
+        Shape::Stack { .. } | Shape::DropTarget => rng.range(0, 5),
+        Shape::Panel { .. } => rng.range(0, 2),
+        Shape::Tabs { .. } => 1,
+        _ => 0,
+    };
+    let tabs = matches!(shape, Shape::Tabs { .. });
+    specs.push(Spec { key, parent, shape });
+    for _ in 0..fanout {
+        let child = if tabs {
+            Shape::Stack {
+                row: false,
+                padding: 0,
+                spacing: 0,
+                stack_below: 0,
+            }
+        } else if depth >= 5 {
+            leaf(rng)
+        } else {
+            match rng.below(20) {
+                0..=5 => Shape::Stack {
+                    row: true,
+                    padding: rng.range(0, 12),
+                    spacing: rng.range(0, 12),
+                    stack_below: if rng.chance(30) {
+                        rng.range(100, 900)
+                    } else {
+                        0
+                    },
+                },
+                6..=8 => Shape::Stack {
+                    row: false,
+                    padding: rng.range(0, 12),
+                    spacing: rng.range(0, 12),
+                    stack_below: 0,
+                },
+                9 | 10 => Shape::Panel {
+                    padding: rng.range(0, 24),
+                    fill: rng.chance(30),
+                },
+                11 => Shape::Tabs {
+                    label: rng.chance(40).then(|| sentence(rng)),
+                },
+                12 => Shape::DropTarget,
+                13 => Shape::Skip,
+                _ => leaf(rng),
+            }
+        };
+        grow(rng, specs, next, Some(key), child, depth + 1);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    width: i32,
+    dpi: u32,
+}
+
+fn optimised(tree: &Tree, case: Case) -> ((i32, i32), Vec<Placement>, Vec<Frame>, u64) {
+    let mut fake = Fake::default();
+    let mut out = Vec::new();
+    let mut layout = Layout::new(tree, &mut fake, case.dpi);
+    let size = layout.place_root(tree.root.unwrap(), case.width, &mut out);
+    let frames = std::mem::take(&mut layout.frames);
+    (size, out, frames, fake.texts)
+}
+
+/// Every failure the optimised layout can show on one tree, or none.
+fn check(tree: &Tree, case: Case) -> Result<Coverage, String> {
+    let Some(root) = tree.root else {
+        return Ok(Coverage::default());
+    };
+    let (expected_size, expected) =
+        reference::layout(tree, &mut Fake::default(), case.dpi, root, case.width);
+    let (size, placements, frames, _) = optimised(tree, case);
+    if (size, &placements) != (expected_size, &expected) {
+        let first = placements
+            .iter()
+            .zip(&expected)
+            .position(|(a, b)| a != b)
+            .unwrap_or(placements.len().min(expected.len()));
+        return Err(format!(
+            "placements differ from the reference at index {first}:\n  optimised {:?}\n  reference {:?}\n  sizes {size:?} vs {expected_size:?}, counts {} vs {}",
+            placements.get(first),
+            expected.get(first),
+            placements.len(),
+            expected.len(),
+        ));
+    }
+    // Measuring alone gives the same size.
+    let measured = Layout::new(tree, &mut Fake::default(), case.dpi).measure_root(root, case.width);
+    if measured != size {
+        return Err(format!("measure_root {measured:?} but place_root {size:?}"));
+    }
+    // A cached measurer, cold and then warm, changes nothing.
+    let mut cache = TextCache::default();
+    for pass in 0..2 {
+        cache.begin(0);
+        let mut cached = Cached {
+            inner: Fake::default(),
+            cache: &mut cache,
+        };
+        let mut out = Vec::new();
+        let cached_size =
+            Layout::new(tree, &mut cached, case.dpi).place_root(root, case.width, &mut out);
+        if (cached_size, &out) != (size, &placements) {
+            return Err(format!("cached layout differs on pass {pass}"));
+        }
+        if pass == 1 && cached.inner.texts != 0 {
+            return Err(format!(
+                "a warm cache still measured {} texts",
+                cached.inner.texts
+            ));
+        }
+        cache.sweep();
+    }
+    Ok(Coverage {
+        contained: invariants(&frames)?,
+        collapsed: collapses(tree, case, &frames)?,
+    })
+}
+
+#[derive(Default)]
+struct Coverage {
+    /// The containment invariant applied.
+    contained: bool,
+    /// Rows that stacked below their breakpoint.
+    collapsed: u64,
+}
+
+/// Children of a row or column are spaced by exactly its spacing, and
+/// every container's children sit inside its content box, which fits in
+/// the container's maximum width.
+///
+/// Containment holds only when every container is wider than its padding.
+/// The original algorithm never clamps padding, so a stack or panel given
+/// less than its padding grows past its maximum and its children overflow
+/// the ancestors too. Such cases check spacing only, and return false.
+fn invariants(frames: &[Frame]) -> Result<bool, String> {
+    for frame in frames {
+        for pair in frame.children.windows(2) {
+            let ((ax, ay, aw, ah), (bx, by, _, _)) = (pair[0], pair[1]);
+            let spaced = match frame.mode {
+                Mode::Row => bx == ax + aw + frame.spacing && by == ay,
+                Mode::Column => by == ay + ah + frame.spacing && bx == ax,
+                Mode::Single => true,
+            };
+            if !spaced {
+                return Err(format!(
+                    "children of {frame:?} are not spaced by {}",
+                    frame.spacing
+                ));
+            }
+        }
+    }
+    if frames
+        .iter()
+        .any(|frame| frame.max_width <= frame.padding * 2)
+    {
+        return Ok(false);
+    }
+    for frame in frames {
+        let (x, y, width, height) = frame.size;
+        let padding = frame.padding;
+        let (left, top) = (x + padding, y + padding);
+        let (right, bottom) = (x + width - padding, y + height - padding);
+        for &(cx, cy, cw, ch) in &frame.children {
+            if cx < left || cy < top || cx + cw > right || cy + ch > bottom {
+                return Err(format!(
+                    "child {:?} leaves the content box ({left}, {top})-({right}, {bottom}) of {frame:?}",
+                    (cx, cy, cw, ch)
+                ));
+            }
+        }
+        if width > frame.max_width {
+            return Err(format!("{frame:?} is wider than its maximum"));
+        }
+    }
+    Ok(true)
+}
+
+/// Check that a row narrower than its `stack-below` width stacks as a
+/// column. Frames carry the mode, so compare it with the shape.
+fn collapses(tree: &Tree, case: Case, frames: &[Frame]) -> Result<u64, String> {
+    let mut collapsed = 0;
+    for frame in frames {
+        if let Some(&Shape::Stack {
+            row: true,
+            stack_below,
+            ..
+        }) = tree.shapes.get(&frame.key)
+            && frame.max_width < scale(case.dpi, stack_below)
+            && frame.mode != Mode::Column
+        {
+            return Err(format!(
+                "{frame:?} is below stack-below {stack_below} but is a row"
+            ));
+        }
+        if let Some(&Shape::Stack {
+            row: true,
+            stack_below,
+            ..
+        }) = tree.shapes.get(&frame.key)
+            && frame.max_width < scale(case.dpi, stack_below)
+        {
+            collapsed += 1;
+        }
+    }
+    Ok(collapsed)
+}
+
+fn case(rng: &mut Rng) -> (Vec<Spec>, Case) {
+    let specs = generate(rng);
+    let width = match rng.below(4) {
+        0 => rng.range(1, 120),
+        1 => rng.range(120, 600),
+        _ => rng.range(600, 1800),
+    };
+    let dpi = *rng.pick(&[96, 120, 144, 168, 192]);
+    (specs, Case { width, dpi })
+}
+
+fn run(specs: &[Spec], case: Case) -> Result<Coverage, String> {
+    let tree = Tree::build(specs);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&tree, case)))
+        .unwrap_or_else(|_| Err("panicked".into()))
+}
+
+fn failure(specs: &[Spec], case: Case) -> Option<String> {
+    run(specs, case).err()
+}
+
+#[test]
+fn optimised_layout_matches_the_reference_model() {
+    let seed = rng::seed();
+    let iterations = rng::iterations(2000);
+    let mut rng = Rng::new(seed);
+    let (mut nodes, mut rows, mut deepest) = (0u64, 0u64, 0usize);
+    let (mut contained, mut collapsed) = (0u64, 0u64);
+    for iteration in 0..iterations {
+        let case_seed = rng.split();
+        let (specs, case) = self::case(&mut Rng::new(case_seed));
+        nodes += specs.len() as u64;
+        rows += specs
+            .iter()
+            .filter(|spec| matches!(spec.shape, Shape::Stack { row: true, .. }))
+            .count() as u64;
+        deepest = deepest.max(depth(&specs));
+        let error = match run(&specs, case) {
+            Ok(coverage) => {
+                contained += u64::from(coverage.contained);
+                collapsed += coverage.collapsed;
+                None
+            }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = error {
+            let shrunk = ddmin(specs.clone(), |list| failure(list, case).is_some());
+            let error = failure(&shrunk, case).unwrap_or(error);
+            panic!(
+                "layout property failed on iteration {iteration} (ROC_HOST_SEED={seed:#x}, case seed {case_seed:#x})\n{error}\n{case:?}\nshrunk to {} of {} nodes:\n{shrunk:#?}",
+                shrunk.len(),
+                specs.len()
+            );
+        }
+    }
+    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        eprintln!(
+            "layout property: seed {seed:#x}, {iterations} trees, {nodes} nodes, {rows} rows, depth up to {deepest}, containment checked on {contained} trees, {collapsed} rows stacked below their breakpoint"
+        );
+    }
+}
+
+fn depth(specs: &[Spec]) -> usize {
+    let mut depths = BTreeMap::new();
+    for spec in specs {
+        let depth = spec
+            .parent
+            .map_or(0, |parent| depths.get(&parent).map_or(0, |d| d + 1));
+        depths.insert(spec.key, depth);
+    }
+    depths.values().copied().max().unwrap_or(0)
+}
+
+#[test]
+fn layout_is_deterministic_and_idempotent() {
+    let mut rng = Rng::new(rng::seed() ^ 0xd5);
+    for _ in 0..rng::iterations(2000) / 10 {
+        let (specs, case) = case(&mut rng);
+        let tree = Tree::build(&specs);
+        let first = optimised(&tree, case);
+        let second = optimised(&tree, case);
+        assert_eq!((first.0, &first.1), (second.0, &second.1));
+        // Reusing one layout for a second pass at the same width, as the
+        // scrollbar loop does, places the same.
+        let mut fake = Fake::default();
+        let mut layout = Layout::new(&tree, &mut fake, case.dpi);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let root = tree.root.unwrap();
+        let size_a = layout.place_root(root, case.width, &mut a);
+        let size_b = layout.place_root(root, case.width, &mut b);
+        assert_eq!((size_a, &a), (size_b, &b));
+    }
+}
+
+/// Rows nested `depth` deep, each with a text, a button and the next row.
+fn nested_rows(depth: usize) -> Vec<Spec> {
+    let mut specs = vec![Spec {
+        key: 0,
+        parent: None,
+        shape: Shape::Stack {
+            row: false,
+            padding: 0,
+            spacing: 8,
+            stack_below: 0,
+        },
+    }];
+    let mut parent = 0;
+    for level in 0..depth {
+        let row = 1 + 3 * level;
+        let button = |caption: &str| Shape::Leaf {
+            natural: Natural::Button { icon: 0 },
+            caption: caption.into(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex: false,
+            font: Font(1),
+        };
+        specs.push(Spec {
+            key: row,
+            parent: Some(parent),
+            shape: Shape::Stack {
+                row: true,
+                padding: 0,
+                spacing: 8,
+                stack_below: 0,
+            },
+        });
+        specs.push(Spec {
+            key: row + 1,
+            parent: Some(row),
+            shape: Shape::Leaf {
+                natural: Natural::Text { ellipsize: false },
+                caption: "Cell".into(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        });
+        specs.push(Spec {
+            key: row + 2,
+            parent: Some(row),
+            shape: button("Go"),
+        });
+        parent = row;
+    }
+    specs
+}
+
+/// (nodes, layout visits, text measurements) for one cold layout.
+fn cost(specs: &[Spec], width: i32) -> (u64, u64, u64) {
+    let tree = Tree::build(specs);
+    let ((_, _, _, texts), work) =
+        crate::work::measure(|| optimised(&tree, Case { width, dpi: 96 }));
+    (tree.len(), work.get(crate::work::Op::LayoutVisit), texts)
+}
+
+#[test]
+fn nested_rows_layout_is_linear() {
+    let mut series = Vec::new();
+    for depth in 1..=12 {
+        series.push(cost(&nested_rows(depth), 100_000));
+    }
+    // Each level adds three nodes and exactly four visits: the row is
+    // measured and placed, the button measured once (its rigid result
+    // answers the narrower placing query) and the text placed.
+    for (depth, &(nodes, visits, texts)) in series.iter().enumerate() {
+        let depth = depth as u64 + 1;
+        assert!(
+            nodes == 3 * depth + 1 && visits == 4 * depth && texts <= 2 * nodes,
+            "(nodes, layout-visit, measurements): {series:?}"
+        );
+    }
+    // The reference doubles per level.
+    let tree = Tree::build(&nested_rows(12));
+    let mut fake = Fake::default();
+    reference::layout(&tree, &mut fake, 96, 0, 100_000);
+    assert!(fake.texts > 1000, "{}", fake.texts);
+}
+
+#[test]
+fn wide_column_layout_is_linear() {
+    for n in [64, 512, 4096] {
+        let mut specs = vec![Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Stack {
+                row: false,
+                padding: 4,
+                spacing: 8,
+                stack_below: 0,
+            },
+        }];
+        let mut rng = Rng::new(n as u64);
+        for key in 1..=n {
+            specs.push(Spec {
+                key,
+                parent: Some(0),
+                shape: leaf(&mut rng),
+            });
+        }
+        let (nodes, visits, _) = cost(&specs, 800);
+        assert!(visits <= nodes, "{visits} visits for {nodes} nodes");
+    }
+}
+
+#[test]
+fn a_caption_or_font_change_remeasures_only_that_text() {
+    let mut cache = TextCache::default();
+    let id = TextId::new(1, Slot::Caption);
+    let measure = |cache: &mut TextCache, font, text: &str| {
+        let mut cached = Cached {
+            inner: Fake::default(),
+            cache,
+        };
+        let height = cached.wrap_height(id, font, text, 50);
+        (height, cached.inner.texts)
+    };
+    cache.begin(0);
+    assert_eq!(measure(&mut cache, Font(1), "one two three").1, 1);
+    assert_eq!(measure(&mut cache, Font(1), "one two three").1, 0);
+    assert_eq!(measure(&mut cache, Font(1), "one two four").1, 1);
+    assert_eq!(measure(&mut cache, Font(2), "one two four").1, 1);
+    // A new font epoch drops everything.
+    cache.begin(1);
+    assert_eq!(measure(&mut cache, Font(2), "one two four").1, 1);
+    // Unused entries go at the sweep.
+    cache.begin(1);
+    cache.sweep();
+    assert_eq!(measure(&mut cache, Font(2), "one two four").1, 1);
+}
+
+#[test]
+fn shrinking_reduces_a_planted_failure() {
+    // A planted bug: report a failure whenever the tree has a toggle under
+    // a row. The shrinker must cut a big tree down to the row and toggle.
+    let mut rng = Rng::new(3);
+    let specs = loop {
+        let specs = generate(&mut rng);
+        if planted(&specs) && specs.len() > 10 {
+            break specs;
+        }
+    };
+    let before = specs.len();
+    let shrunk = ddmin(specs, planted);
+    assert!(planted(&shrunk));
+    // 1-minimal: dropping any one remaining node loses the failure.
+    for skip in 0..shrunk.len() {
+        let mut fewer = shrunk.clone();
+        fewer.remove(skip);
+        assert!(!planted(&fewer), "{shrunk:#?}");
+    }
+    assert!(shrunk.len() < before);
+}
+
+fn planted(specs: &[Spec]) -> bool {
+    let tree = Tree::build(specs);
+    tree.shapes.iter().any(|(key, shape)| {
+        matches!(shape, Shape::Stack { row: true, .. })
+            && tree.children[key].iter().any(|child| {
+                matches!(
+                    tree.shapes[child],
+                    Shape::Leaf {
+                        natural: Natural::Toggle,
+                        ..
+                    }
+                )
+            })
+    })
+}

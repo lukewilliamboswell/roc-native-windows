@@ -976,13 +976,13 @@ impl App {
                 if command == "begin-cell" {
                     grid.begin(hwnd, root, font)?;
                 }
-                self.surface.arrange(&self.tree)
+                self.surface.refresh_grid(&self.tree, key)
             }
             ("select-cell-range", [first_row, first_column, last_row, last_column]) => {
                 let first = cell(grid, first_row, first_column)?;
                 let last = cell(grid, last_row, last_column)?;
                 grid.select_range(hwnd, first, last)?;
-                self.surface.arrange(&self.tree)
+                self.surface.refresh_grid(&self.tree, key)
             }
             ("paste-grid", [text]) => {
                 let clipboard = crate::grid_clipboard::ClipboardText::from_text(text);

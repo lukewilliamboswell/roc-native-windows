@@ -43,11 +43,16 @@ mod grid;
 #[cfg(windows)]
 mod grid_clipboard;
 #[cfg(any(test, windows))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod layout;
+#[cfg(any(test, windows))]
 mod list_view;
 #[cfg(windows)]
 mod modal;
 #[cfg(windows)]
 mod native;
+#[cfg(test)]
+mod oracle;
 #[cfg(windows)]
 mod picture;
 #[cfg(any(test, windows))]

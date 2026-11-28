@@ -83,6 +83,166 @@ impl TestHost {
         self.finish(work)
     }
 
+    /// Arrange the window again with no change, as a resize to the same
+    /// size does.
+    pub(crate) fn arrange(&mut self) -> Work {
+        work::take_trace();
+        let key = self.window_key();
+        let tree = &self.tree;
+        let surface = self.surfaces.at_mut(key).unwrap();
+        let ((), work) = work::measure(|| surface.arrange(tree).unwrap());
+        self.finish(work)
+    }
+
+    /// Show the window in front and let it paint.
+    pub(crate) fn show(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+        };
+        // SAFETY: The test window is live on this thread.
+        unsafe {
+            ShowWindow(self.window(), SW_SHOWNORMAL);
+            SetForegroundWindow(self.window());
+        }
+        self.pump();
+    }
+
+    /// Dispatch every queued message, so pending paints happen, and wait
+    /// for the compositor to present them.
+    pub(crate) fn pump(&self) {
+        use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        for _ in 0..3 {
+            let mut message = MSG::default();
+            // SAFETY: Drain this thread's own queue.
+            unsafe {
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                DwmFlush();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+
+    /// Repaint the whole window and every child from scratch.
+    pub(crate) fn repaint(&self) {
+        use windows_sys::Win32::Graphics::Gdi::{
+            RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+        };
+        crate::native::redraw(
+            self.window(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        self.pump();
+    }
+
+    /// The client area's pixels as the screen shows them.
+    pub(crate) fn screen(&self) -> (i32, i32, Vec<u32>) {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+            CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GdiFlush, GetDC, ReleaseDC, SRCCOPY,
+            SelectObject,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        // SAFETY: The window is live; every DC and bitmap is released below.
+        // The scrollbar is outside the client area, so this is the content
+        // and the status bar only.
+        unsafe {
+            GetClientRect(self.window(), &mut client);
+            ClientToScreen(self.window(), &mut origin);
+            let (width, height) = (client.right.max(1), client.bottom.max(1));
+            let screen = GetDC(std::ptr::null_mut());
+            let memory = CreateCompatibleDC(screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..BITMAPINFOHEADER::default()
+                },
+                ..BITMAPINFO::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                memory,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            let previous = SelectObject(memory, bitmap);
+            BitBlt(
+                memory, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY,
+            );
+            GdiFlush();
+            let pixels =
+                std::slice::from_raw_parts(bits.cast::<u32>(), (width * height) as usize).to_vec();
+            SelectObject(memory, previous);
+            crate::native::delete_object(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            (width, height, pixels)
+        }
+    }
+
+    /// The wire ids of the mounted controls among `ids`, in the window's
+    /// sibling z-order (which is also the tab order), topmost first.
+    pub(crate) fn z_order(&self, ids: &[u32]) -> Vec<u32> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT, GetWindow};
+        let by_handle: std::collections::BTreeMap<usize, u32> = ids
+            .iter()
+            .filter_map(|&id| {
+                let key = self.tree.key(id)?;
+                Some((self.surface().spec_handle(key)? as usize, id))
+            })
+            .collect();
+        let mut order = Vec::new();
+        // SAFETY: Walk this thread's live child windows.
+        let mut child = unsafe { GetWindow(self.window(), GW_CHILD) };
+        while !child.is_null() {
+            if let Some(&id) = by_handle.get(&(child as usize)) {
+                order.push(id);
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+        order
+    }
+
+    /// A control's rectangle in its parent's client coordinates.
+    pub(crate) fn rect(&self, id: u32) -> (i32, i32, i32, i32) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::MapWindowPoints;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut rect = RECT::default();
+        // SAFETY: The control is live on this thread; a RECT is two POINTs.
+        unsafe {
+            GetWindowRect(self.handle(id), &mut rect);
+            MapWindowPoints(
+                std::ptr::null_mut(),
+                self.window(),
+                (&mut rect as *mut RECT).cast(),
+                2,
+            );
+        }
+        (
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        )
+    }
+
     fn finish(&mut self, work: Work) -> Work {
         self.trace = work::take_trace();
         if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
@@ -268,14 +428,20 @@ mod tests {
         ]);
     }
 
-    // reconcile-2: no measurement cache, so an unchanged arrange measures
-    // every text again. Measured with 30 controls: measure-text=60.
+    // reconcile-2 (fixed): arrange keeps text measurements per node text
+    // across arranges, keyed by text, font and width. Before the cache, 30
+    // controls measured measure-text=60 on every arrange; now 0.
     #[test]
-    #[ignore = "reconcile-2: arrange re-measures every text with no cache"]
     fn unchanged_resync_measures_nothing() {
         let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
         host.resync();
         host.resync().at_most(&[(Op::MeasureText, 0)]);
+        // A caption change re-measures that text only. "Row" becomes the
+        // longer "Rows", which wraps to the same height.
+        let work = host.apply(|c| {
+            c.set_text(11, "Rows");
+        });
+        work.at_most(&[(Op::MeasureText, 1), (Op::SetWindowPos, 0)]);
     }
 
     // (b) One attribute on one leaf touches only that control.
@@ -417,7 +583,7 @@ mod tests {
             let mut host = TestHost::mount(LIGHT, |c| column(c, n));
             host.resync();
             let work = host.resync();
-            let (nodes, controls) = (host.nodes(), u64::from(n));
+            let nodes = host.nodes();
             work.at_most(&[
                 (Op::SetWindowPos, 0),
                 (Op::SetProp, 0),
@@ -425,21 +591,23 @@ mod tests {
                 (Op::SyncVisit, nodes),
                 (Op::StyleVisit, nodes),
                 (Op::LayoutVisit, nodes),
-                (Op::MeasureText, 2 * controls),
+                (Op::MeasureText, 0),
                 (Op::Arrange, 1),
             ]);
         }
     }
 
-    // reconcile-1: each hstack measures every child with a full layout and
-    // then lays it out again, so layout visits double per nesting level.
-    // Measured (depth, nodes, layout-visit, measure-text) for one re-sync:
-    // (1, 7, 5, 7) (2, 11, 13, 21) (3, 15, 29, 49) (4, 19, 61, 105)
-    // (5, 23, 125, 217) (6, 27, 253, 441) (7, 31, 509, 889)
-    // (8, 35, 1021, 1785): layout-visit = 2^(d+2) - 3. Budget: at most one
-    // layout visit and one measurement per node.
+    // reconcile-1 (fixed): each hstack used to measure every child with a
+    // full layout and then lay it out again, so layout visits doubled per
+    // nesting level. Measured before, (depth, nodes, layout-visit,
+    // measure-text) for one re-sync: (1, 7, 5, 7) (2, 11, 13, 21)
+    // (3, 15, 29, 49) (4, 19, 61, 105) (5, 23, 125, 217) (6, 27, 253, 441)
+    // (7, 31, 509, 889) (8, 35, 1021, 1785): layout-visit = 2^(d+2) - 3.
+    // Now measuring is memoised per arrange and a rigid measurement answers
+    // narrower queries, so each level costs exactly four visits: measuring
+    // and placing the row, measuring the button and placing the text. The
+    // re-sync measures no text at all (reconcile-2).
     #[test]
-    #[ignore = "reconcile-1: hstack layout is exponential in nesting depth"]
     fn nested_row_layout_is_linear_in_depth() {
         let mut series = Vec::new();
         for depth in 1..=8 {
@@ -453,43 +621,185 @@ mod tests {
                 work.get(Op::MeasureText),
             ));
         }
-        for &(_, nodes, layout, measure) in &series {
+        for &(depth, nodes, layout, measure) in &series {
             assert!(
-                layout <= nodes && measure <= nodes,
+                layout <= 4 * u64::from(depth) && layout < nodes && measure == 0,
                 "(depth, nodes, layout-visit, measure-text): {series:?}"
             );
         }
     }
 
-    // reconcile-3: scrolling one line re-runs the whole layout and moves
-    // every control. Measured with 60 controls: layout-visit=62
-    // measure-text=120 set-window-pos=60 set-scroll-info=1. Budget: no
-    // layout, at most one move (a scrolled container) or one
-    // ScrollWindowEx.
+    // reconcile-3 (fixed): scrolling one line used to re-run the whole
+    // layout and move every control. Measured before with 60 controls:
+    // layout-visit=62 measure-text=120 set-window-pos=60 set-scroll-info=1.
+    // Now a scroll keeps the layout and one ScrollWindowEx moves every
+    // child: no layout, no measurement and no per-control move.
     #[test]
-    #[ignore = "reconcile-3: a scroll re-lays out and moves every control"]
     fn scrolling_one_line_moves_nothing_per_control() {
         let mut host = TestHost::mount(LIGHT, |c| column(c, 60));
         host.resync();
+        let (first, last) = (host.rect(10), host.rect(10 + 2 * 59));
         let work = host.scroll_line();
-        work.at_most(&[(Op::LayoutVisit, 0), (Op::SetWindowPos, 1)]);
+        assert_eq!(work.get(Op::ScrollWindow), 1, "{work}");
+        work.at_most(&[
+            (Op::LayoutVisit, 0),
+            (Op::MeasureText, 0),
+            (Op::Arrange, 0),
+            (Op::SetWindowPos, 0),
+            (Op::SetScrollInfo, 1),
+            (Op::ScrollWindow, 1),
+            (Op::Invalidate, 0),
+            (Op::InvalidateErase, 0),
+        ]);
+        // Every child moved up one line, including the off-screen last one.
+        let line = crate::view::scale(96, 18);
+        assert_eq!(host.rect(10), (first.0, first.1 - line, first.2, first.3));
+        assert_eq!(
+            host.rect(10 + 2 * 59),
+            (last.0, last.1 - line, last.2, last.3)
+        );
+        // A full arrange at the new position agrees and moves nothing.
+        host.arrange()
+            .at_most(&[(Op::SetWindowPos, 0), (Op::MeasureText, 0)]);
     }
 
     #[test]
-    fn arrange_work_scales_linearly_with_node_count() {
-        // The scroll test's measured cost, as a ratchet: one layout visit
-        // per node and one move per control until reconcile-3 is fixed.
-        for n in [20, 40, 80] {
+    fn scroll_work_is_constant_in_node_count() {
+        for n in [60, 120, 240] {
             let mut host = TestHost::mount(LIGHT, |c| column(c, n));
             host.resync();
             let work = host.scroll_line();
+            assert_eq!(work.get(Op::ScrollWindow), 1, "{work}");
             work.at_most(&[
-                (Op::LayoutVisit, u64::from(n) + 3),
-                (Op::SetWindowPos, u64::from(n)),
+                (Op::LayoutVisit, 0),
+                (Op::SetWindowPos, 0),
+                (Op::ScrollWindow, 1),
                 (Op::Invalidate, 0),
                 (Op::SetProp, 0),
             ]);
         }
+    }
+
+    /// A column of a text, a panel holding two buttons, and a checkbox.
+    fn sections(c: &mut Commands, inserted: bool) {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .element(20, 3, 0, "ui-text")
+            .text(21, 20, 0, "Intro")
+            .element(30, 3, 0, "ui-panel")
+            .element(31, 30, 0, "ui-vstack")
+            .element(32, 31, 0, "ui-button")
+            .text(33, 32, 0, "One")
+            .element(34, 31, 0, "ui-button")
+            .text(35, 34, 0, "Two")
+            .element(40, 3, 0, "ui-checkbox")
+            .attr(40, "title", Some("Last"));
+        if inserted {
+            inserted_sections(c);
+        }
+    }
+
+    /// A panel with a button inserted before everything, a button inserted
+    /// inside the existing panel, and a text appended.
+    fn inserted_sections(c: &mut Commands) {
+        c.element(50, 3, 20, "ui-panel")
+            .element(51, 50, 0, "ui-button")
+            .text(52, 51, 0, "Early")
+            .element(53, 31, 32, "ui-button")
+            .text(54, 53, 0, "Zero")
+            .element(55, 3, 0, "ui-text")
+            .text(56, 55, 0, "Outro");
+    }
+
+    const SECTIONS: &[u32] = &[20, 30, 32, 34, 40, 50, 51, 53, 55];
+
+    // Z-order is tab order, so an incremental sync must leave the controls
+    // in the same sibling order as a fresh mount of the same tree, even
+    // though it skips moving controls whose place is unchanged.
+    #[test]
+    fn inserting_controls_keeps_the_fresh_mount_z_order() {
+        let mut host = TestHost::mount(LIGHT, |c| sections(c, false));
+        host.resync();
+        host.apply(inserted_sections);
+        let fresh = TestHost::mount(LIGHT, |c| sections(c, true));
+        assert_eq!(host.z_order(SECTIONS), fresh.z_order(SECTIONS));
+        // Moving a control and removing one keep agreeing too.
+        host.apply(|c| {
+            c.move_before(40, 30).remove(50);
+        });
+        let fresh = TestHost::mount(LIGHT, |c| {
+            sections(c, true);
+            c.move_before(40, 30).remove(50);
+        });
+        assert_eq!(host.z_order(SECTIONS), fresh.z_order(SECTIONS));
+    }
+
+    // A scroll blits the client pixels and moves the children instead of
+    // repainting them, so what it shows must equal a full repaint at the
+    // new position. Screen pixels need a visible, unobscured window on an
+    // interactive desktop, so this runs only with ROC_HOST_VISIBLE=1.
+    #[test]
+    fn scrolled_pixels_match_a_full_repaint() {
+        if std::env::var_os("ROC_HOST_VISIBLE").is_none() {
+            return;
+        }
+        let mut host = TestHost::mount(LIGHT, |c| {
+            column(c, 60);
+            c.element(400, WINDOW, 0, "ui-status-bar")
+                .attr(400, "text", Some("Ready"));
+        });
+        host.resync();
+        host.show();
+        host.repaint();
+        for step in 0..6 {
+            assert_eq!(host.scroll_line().get(Op::ScrollWindow), 1);
+            host.pump();
+            let scrolled = host.screen();
+            host.repaint();
+            let fresh = host.screen();
+            let width = fresh.0 as usize;
+            let differing: Vec<(usize, usize)> = scrolled
+                .2
+                .iter()
+                .zip(&fresh.2)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| (i % width, i / width))
+                .collect();
+            let bounds = differing.iter().fold(
+                (usize::MAX, usize::MAX, 0, 0),
+                |(x0, y0, x1, y1), &(x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+            );
+            assert!(
+                differing.is_empty(),
+                "step {step}: {} pixels differ within {bounds:?} of a {}x{} client",
+                differing.len(),
+                fresh.0,
+                fresh.1
+            );
+        }
+    }
+
+    // A status bar is a child window too, so the scroll moves it and it
+    // moves back and repaints: one move and one invalidation, whatever the
+    // control count.
+    #[test]
+    fn scrolling_keeps_the_status_bar_in_place() {
+        let mut host = TestHost::mount(LIGHT, |c| {
+            column(c, 60);
+            c.element(400, WINDOW, 0, "ui-status-bar")
+                .attr(400, "text", Some("Ready"));
+        });
+        host.resync();
+        let work = host.scroll_line();
+        assert_eq!(work.get(Op::ScrollWindow), 1, "{work}");
+        work.at_most(&[
+            (Op::LayoutVisit, 0),
+            (Op::SetWindowPos, 1),
+            (Op::ScrollWindow, 1),
+            (Op::InvalidateErase, 1),
+            (Op::Invalidate, 0),
+        ]);
+        host.arrange().at_most(&[(Op::SetWindowPos, 0)]);
     }
 }
 

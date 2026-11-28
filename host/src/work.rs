@@ -85,6 +85,7 @@ ops! {
     UiaSnapshot = "uia-snapshot",
     UiaLookup = "uia-lookup",
     InvalidateRect = "invalidate-rect",
+    ScrollWindow = "scroll-window",
 }
 
 const N: usize = Op::ALL.len();

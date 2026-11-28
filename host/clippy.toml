@@ -18,4 +18,6 @@ disallowed-methods = [
   { path = "windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W", reason = "use crate::native::text_extent" },
   { path = "windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute", reason = "use crate::native::dwm_set_dword" },
   { path = "windows_sys::Win32::UI::Controls::SetScrollInfo", reason = "use crate::native::set_scroll_info" },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::ScrollWindowEx", reason = "use crate::native::scroll_children" },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::ScrollWindow", reason = "use crate::native::scroll_children" },
 ]

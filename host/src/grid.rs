@@ -91,6 +91,8 @@ struct Grid {
     editing: Option<Editing>,
     edit_generation: u64,
     status: HWND,
+    /// The text last written to `status`, so arrange never reads it back.
+    status_written: String,
     enabled: bool,
     automation: Option<Projection>,
     automation_name: String,
@@ -283,6 +285,8 @@ pub(crate) trait MountedGrid {
         status_height: i32,
     ) -> Result<HWND>;
     fn position_editor(&mut self, hwnd: HWND, window: HWND);
+    /// The in-place editor while a cell is being edited.
+    fn editor(&self) -> Option<HWND>;
     fn draw(&self, hwnd: HWND, details: &NMCUSTOMDRAW) -> isize;
 }
 
@@ -865,17 +869,15 @@ impl MountedGrid for Grid {
         // SAFETY: A RECT contains two adjacent POINT values.
         unsafe { MapWindowPoints(null_mut(), window, (&mut rect as *mut RECT).cast(), 2) };
         let status = self.status_text();
-        if window_text(self.status) != status {
+        if self.status_written != status {
             set_text(self.status, &status);
+            self.status_written = status;
         }
-        let after = if self.editing.is_some() {
-            HWND_TOP
-        } else {
-            hwnd
-        };
+        // The status line follows the grid in the sibling (and tab) order
+        // so the surface's arrange chain stays intact while editing too.
         position(
             self.status,
-            after,
+            hwnd,
             rect.left,
             rect.bottom,
             rect.right - rect.left,
@@ -900,14 +902,24 @@ impl MountedGrid for Grid {
         };
         // SAFETY: Both windows are on this thread, and the RECT contains two POINTs.
         unsafe { MapWindowPoints(hwnd, window, (&mut rect as *mut RECT).cast(), 2) };
+        // Keep the editor directly above the grid, where arrange expects it.
+        // SAFETY: The grid and editor are live siblings on this thread.
+        let above = match unsafe { GetWindow(hwnd, GW_HWNDPREV) } {
+            previous if previous == editing.handle => unsafe { GetWindow(previous, GW_HWNDPREV) },
+            previous => previous,
+        };
         position(
             editing.handle,
-            self.status,
+            if above.is_null() { HWND_TOP } else { above },
             rect.left,
             rect.top,
             rect.right - rect.left,
             rect.bottom - rect.top,
         );
+    }
+
+    fn editor(&self) -> Option<HWND> {
+        self.editing.as_ref().map(|editing| editing.handle)
     }
 
     fn draw(&self, hwnd: HWND, details: &NMCUSTOMDRAW) -> isize {

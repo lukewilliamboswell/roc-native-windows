@@ -21,7 +21,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SCROLLINFO, SWP_FRAMECHANGED, SendMessageW, SetPropW, SetWindowPos, SetWindowTextW, WM_SETFONT,
+    GetParent, SCROLLINFO, SW_ERASE, SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_FRAMECHANGED,
+    ScrollWindowEx, SendMessageW, SetPropW, SetWindowPos, SetWindowTextW, WM_SETFONT,
 };
 use windows_sys::core::PCWSTR;
 
@@ -35,6 +36,7 @@ struct Shadow {
 thread_local! {
     static SHADOW: RefCell<BTreeMap<usize, Shadow>> = const { RefCell::new(BTreeMap::new()) };
     static INVALIDATED: RefCell<Vec<(usize, RECT)>> = const { RefCell::new(Vec::new()) };
+    static FONT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn shadow(hwnd: HWND, update: impl FnOnce(&mut Shadow)) {
@@ -185,8 +187,50 @@ pub(crate) fn create_solid_brush(color: COLORREF) -> HBRUSH {
 
 pub(crate) fn create_font(metrics: &LOGFONTW) -> HFONT {
     count(Op::CreateFont);
+    FONT_EPOCH.with(|epoch| epoch.set(epoch.get() + 1));
     // SAFETY: The metrics are read before the call returns.
     unsafe { CreateFontIndirectW(metrics) }
+}
+
+/// How many fonts this thread has created. A new font can reuse a deleted
+/// font's handle, so text measurements keyed by handle are kept only
+/// while this stays the same.
+pub(crate) fn font_epoch() -> u64 {
+    FONT_EPOCH.with(std::cell::Cell::get)
+}
+
+/// `ScrollWindowEx` with `SW_SCROLLCHILDREN`: shift the client pixels
+/// inside `clip` by `(dx, dy)` and move every child window by the same
+/// amount in one call, then invalidate and erase only the uncovered strip.
+pub(crate) fn scroll_children(hwnd: HWND, dx: i32, dy: i32, clip: &RECT) -> bool {
+    touch(Op::ScrollWindow, hwnd as usize);
+    if tracing() {
+        // The children moved without set_window_pos; keep their shadows true.
+        SHADOW.with(|shadow| {
+            for (&child, shadow) in shadow.borrow_mut().iter_mut() {
+                if let Some(position) = &mut shadow.position
+                    // SAFETY: GetParent tolerates a stale handle.
+                    && unsafe { GetParent(child as HWND) } == hwnd
+                {
+                    position.1 += dx;
+                    position.2 += dy;
+                }
+            }
+        });
+    }
+    // SAFETY: The window is live on this thread and `clip` outlives the call.
+    unsafe {
+        ScrollWindowEx(
+            hwnd,
+            dx,
+            dy,
+            null(),
+            clip,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE,
+        ) != 0
+    }
 }
 
 pub(crate) fn delete_object(object: HGDIOBJ) -> bool {

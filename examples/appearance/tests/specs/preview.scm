@@ -6,7 +6,9 @@
     (toggle (toggle-switch "Notifications"))
     (expect-checked (toggle-switch "Notifications") false)
     (set-slider (slider "Volume") 80)
-    ; A volume change repaints the slider and its progress bar only.
+    ; A volume change repaints the slider and its progress bar only. The
+    ; arrange that follows reuses every text measurement and measures each
+    ; subtree once (it measured 219 texts in 164 layout visits before).
     (expect-work
       (invalidate <= 1)
       (invalidate-erase = 0)
@@ -14,7 +16,9 @@
       (set-window-pos = 0)
       (set-prop = 0)
       (dwm-set = 0)
-      (repaint-message <= 5))
+      (repaint-message <= 5)
+      (measure-text = 0)
+      (layout-visit <= 65))
     (expect-progress (progress-bar "Volume level") (determinate 80 100))
     (expect-selection (list-box "Recent files") "report")
     (select (list-box "Recent files") "budget")

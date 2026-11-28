@@ -251,7 +251,8 @@ The host names the counters. Use `set-window-pos`, `frame-changed`,
 `invalidate`, `invalidate-erase`, `redraw`, `redraw-erase`,
 `redraw-frame`, `redraw-all`, `set-text`, `repaint-message`, `set-font`,
 `create-brush`, `create-font`, `delete-object`, `dwm-set`, `set-theme`,
-`set-prop`, `set-scroll-info` and `measure-text` for native calls. Use
+`set-prop`, `set-scroll-info`, `scroll-window` and `measure-text` for
+native calls. Use
 `paint`, `erase` and `nc-paint` for messages the host handled. Use
 `sync-visit`, `style-visit`, `layout-visit` and `arrange` for the host's
 tree walks. Use `invalidate-rect` for partial invalidations, and the
