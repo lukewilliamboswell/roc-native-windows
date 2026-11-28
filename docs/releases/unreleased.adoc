@@ -16,6 +16,10 @@
 * `palette` sets app window, surface and text colors for each scheme, and
   `caption` colors the title bar. Derived colors keep readable contrast.
 * Appearance changes restyle a running window, including its dialogs.
+* Counter now uses the default Windows look. Reading List, which `init`
+  generates, has a warm paper theme with an oxblood accent and a Crimson
+  Text title. Todos has a cool indigo theme. Both color the title bar and
+  follow light and dark mode.
 
 == Fixes
 
