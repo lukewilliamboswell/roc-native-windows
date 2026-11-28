@@ -219,6 +219,39 @@ struct Measured {
     max_width: i32,
     size: Size,
     parts: Parts,
+    /// The `Memo` generation that last used this measurement.
+    used: u64,
+}
+
+/// Measurements kept across layouts, so a layout after a small change
+/// measures only what changed. A measurement depends on its node's item,
+/// its subtree's items and the measurer, so the owner must `invalidate` a
+/// node whose item changed and every ancestor of it, and `clear` the memo
+/// when the font, DPI or anything else every node reads changes. `sweep`
+/// drops what the last layout did not use, such as removed nodes.
+#[derive(Default)]
+pub(crate) struct Memo {
+    entries: HashMap<Key, Vec<Measured>>,
+    generation: u64,
+}
+
+impl Memo {
+    pub(crate) fn invalidate(&mut self, key: Key) {
+        self.entries.remove(&key);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Drop the measurements the last layout did not use.
+    pub(crate) fn sweep(&mut self) {
+        let generation = self.generation;
+        self.entries.retain(|_, entries| {
+            entries.retain(|entry| entry.used == generation);
+            !entries.is_empty()
+        });
+    }
 }
 
 /// One layout of one tree. Reuse it for several widths of the same tree,
@@ -227,21 +260,33 @@ pub(crate) struct Layout<'a, S, M> {
     source: &'a S,
     measure: &'a mut M,
     dpi: u32,
-    memo: HashMap<Key, Vec<Measured>>,
+    memo: Memo,
     #[cfg(test)]
     frames: Vec<Frame>,
 }
 
 impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
     pub(crate) fn new(source: &'a S, measure: &'a mut M, dpi: u32) -> Self {
+        Self::resume(source, measure, dpi, Memo::default())
+    }
+
+    /// A layout that starts from the measurements a previous layout of
+    /// the same tree kept. Take them back with `into_memo`.
+    pub(crate) fn resume(source: &'a S, measure: &'a mut M, dpi: u32, mut memo: Memo) -> Self {
+        memo.generation += 1;
         Self {
             source,
             measure,
             dpi,
-            memo: HashMap::new(),
+            memo,
             #[cfg(test)]
             frames: Vec::new(),
         }
+    }
+
+    /// The measurements this layout made and used, for the next one.
+    pub(crate) fn into_memo(self) -> Memo {
+        self.memo
     }
 
     /// Place `root` at the origin within `max_width`, appending to `out` in
@@ -266,10 +311,13 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         scale(self.dpi, value)
     }
 
-    fn lookup(&self, key: Key, max_width: i32) -> Option<Measured> {
-        self.memo.get(&key)?.iter().copied().find(|entry| {
+    fn lookup(&mut self, key: Key, max_width: i32) -> Option<Measured> {
+        let generation = self.memo.generation;
+        let entry = self.memo.entries.get_mut(&key)?.iter_mut().find(|entry| {
             entry.max_width == max_width || (entry.size.rigid && entry.size.width <= max_width)
-        })
+        })?;
+        entry.used = generation;
+        Some(*entry)
     }
 
     fn remember(&mut self, key: Key, max_width: i32, size: Size, parts: Parts) -> Measured {
@@ -277,8 +325,9 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             max_width,
             size,
             parts,
+            used: self.memo.generation,
         };
-        self.memo.entry(key).or_default().push(entry);
+        self.memo.entries.entry(key).or_default().push(entry);
         entry
     }
 

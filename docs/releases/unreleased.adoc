@@ -46,6 +46,17 @@
   toggle switches drive one appearance signal, and a preview of every
   control, text style and surface restyles live.
 
+== Performance
+
+* The host now does native work in proportion to what a change touches,
+  not to the size of the window. A batch syncs only the nodes it changed,
+  restyles every control only when the palette changes, and lays the
+  window out again only when a size can change, reusing every other
+  measurement. Windows a batch does not touch are not visited. In the
+  Appearance gallery, a Volume slider tick visits 2 nodes instead of 90
+  and lays nothing out, and an accent hue tick lays nothing out.
+  `ROC_WINDOWS_FULL_SYNC=1` restores the full sync for comparison.
+
 == Fixes
 
 * Checkboxes, radio buttons, group boxes and toolbars on tinted panels

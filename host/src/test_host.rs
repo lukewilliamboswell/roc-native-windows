@@ -9,7 +9,7 @@ use crate::windows::SurfaceRegistry;
 use crate::wire::{Key, ROOT, Tree};
 use crate::wire_builder::Commands;
 use crate::work::{self, Op, Work};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use windows_sys::Win32::Foundation::HWND;
 
 /// The wire ids of the window declaration and its content root.
@@ -20,12 +20,25 @@ pub(crate) struct TestHost {
     pub(crate) tree: Tree,
     surfaces: SurfaceRegistry,
     trace: Vec<(Op, usize)>,
+    /// Sync every batch with the full reference walk instead of only what
+    /// changed, as the differential tests' reference does.
+    full: bool,
 }
 
 impl TestHost {
     /// Mount `build`'s content (children of `CONTENT`) in a window with this
     /// appearance, exactly as the first `App::apply` does.
     pub(crate) fn mount(appearance: &str, build: impl FnOnce(&mut Commands)) -> Self {
+        Self::mount_with(appearance, false, build)
+    }
+
+    /// Mount like `mount`, but sync every later batch with the full
+    /// reference walk.
+    pub(crate) fn reference(appearance: &str, build: impl FnOnce(&mut Commands)) -> Self {
+        Self::mount_with(appearance, true, build)
+    }
+
+    fn mount_with(appearance: &str, full: bool, build: impl FnOnce(&mut Commands)) -> Self {
         common_controls_v6();
         crate::window::register_test_class();
         work::begin_tracing();
@@ -43,6 +56,7 @@ impl TestHost {
             tree: Tree::new(),
             surfaces,
             trace: Vec::new(),
+            full,
         };
         host.apply(|c| {
             c.element(WINDOW, 0, 0, "ui-window")
@@ -62,9 +76,30 @@ impl TestHost {
         work::take_trace();
         let ((), work) = work::measure(|| {
             batch.apply(&mut self.tree).unwrap();
-            self.surfaces.sync(&self.tree).unwrap();
+            let changes = self.tree.take_changes();
+            if self.full {
+                self.surfaces.sync(&self.tree).unwrap();
+            } else {
+                self.surfaces.sync_changed(&self.tree, &changes).unwrap();
+            }
         });
         self.finish(work)
+    }
+
+    /// Apply a batch of raw commands, failing instead of panicking when
+    /// the tree refuses one.
+    pub(crate) fn try_apply(&mut self, batch: &Commands) -> crate::Result<Work> {
+        work::take_trace();
+        let start = Work::now();
+        let applied = batch.apply(&mut self.tree);
+        let changes = self.tree.take_changes();
+        applied?;
+        if self.full {
+            self.surfaces.sync(&self.tree)?;
+        } else {
+            self.surfaces.sync_changed(&self.tree, &changes)?;
+        }
+        Ok(self.finish(Work::since(start)))
     }
 
     /// Sync again with no change.
@@ -411,12 +446,11 @@ mod tests {
         ]);
     }
 
-    // reconcile-4 / paint-5: an unchanged re-sync still walks the whole tree
-    // three times. Measured with 30 controls (54 nodes): sync-visit=52
-    // style-visit=52 layout-visit=32 arrange=1. Budget after dirty
-    // tracking: no visits.
+    // reconcile-4 / paint-5 (fixed): an unchanged re-sync walked the whole
+    // tree three times. Measured before with 30 controls (54 nodes):
+    // sync-visit=52 style-visit=52 layout-visit=32 arrange=1. Now an
+    // unchanged batch skips the window and visits nothing.
     #[test]
-    #[ignore = "reconcile-4: every batch walks the whole tree (sync, style, layout)"]
     fn unchanged_resync_visits_nothing() {
         let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
         host.resync();
@@ -546,12 +580,12 @@ mod tests {
         ]);
     }
 
-    // paint-9 / paint-1: after the scheme switch redraws every child, each
-    // recoloured control is invalidated again. Measured with 30 controls:
-    // redraw-all=1 invalidate=20 invalidate-erase=30 set-theme=21
-    // set-prop=82. Budget: the one frame redraw covers the controls.
+    // paint-9 / paint-1 (fixed): after the scheme switch redrew every
+    // child, each recoloured control was invalidated again. Measured before
+    // with 30 controls: redraw-all=1 invalidate=20 invalidate-erase=30
+    // set-theme=21 set-prop=82. Now the one frame redraw covers them:
+    // redraw-all=1 invalidate=0 invalidate-erase=0.
     #[test]
-    #[ignore = "paint-9: a scheme switch invalidates every control after redrawing all children"]
     fn scheme_switch_invalidates_nothing_beyond_the_frame_redraw() {
         let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
         host.resync();
@@ -561,11 +595,10 @@ mod tests {
         work.at_most(&[(Op::Invalidate, 0), (Op::InvalidateErase, 0)]);
     }
 
-    // paint-9: with an accent title bar, a hue tick writes the caption and
-    // text colours together although only the caption changed. Measured:
-    // dwm-set=2 dwm-set-redundant=1.
+    // paint-9 (fixed): with an accent title bar, a hue tick wrote the
+    // caption and text colours together although only the caption changed.
+    // Measured before: dwm-set=2 dwm-set-redundant=1. Now dwm-set=1.
     #[test]
-    #[ignore = "paint-9: the frame rewrites an unchanged DWM text colour"]
     fn accent_caption_hue_writes_only_the_changed_colour() {
         let mut host = TestHost::mount("light;0,120,215;system;accent", |c| column(c, 3));
         host.resync();
@@ -575,24 +608,76 @@ mod tests {
         work.at_most(&[(Op::DwmSet, 1), (Op::DwmSetRedundant, 0)]);
     }
 
-    // (d) Work as a function of node count. An unchanged re-sync's native
-    // writes must not grow with n; its visits grow linearly (reconcile-4).
+    // (d) Work as a function of node count. reconcile-4 (fixed): every
+    // batch walked the whole tree, so a one-leaf change cost O(n) sync,
+    // style and layout visits. Measured with the full reference walk at
+    // n = 100, 200, 400 controls, a checkbox tick: sync-visit 169/336/669,
+    // style-visit 169/336/669, layout-visit 102/202/402, arrange=1. Now a
+    // tick visits one node and lays nothing out, and a text change visits
+    // one node and three in layout, at every size.
     #[test]
-    fn resync_work_scales_linearly_with_node_count() {
-        for n in [12, 24, 48, 96] {
-            let mut host = TestHost::mount(LIGHT, |c| column(c, n));
-            host.resync();
-            let work = host.resync();
-            let nodes = host.nodes();
-            work.at_most(&[
-                (Op::SetWindowPos, 0),
-                (Op::SetProp, 0),
-                (Op::Invalidate, 0),
-                (Op::SyncVisit, nodes),
-                (Op::StyleVisit, nodes),
-                (Op::LayoutVisit, nodes),
-                (Op::MeasureText, 0),
+    fn one_leaf_change_does_constant_work() {
+        type Edit = fn(&mut Commands);
+        let changes: [(&str, Edit); 4] = [
+            ("tick a checkbox", |c| {
+                c.attr(14, "checked", Some("true"));
+            }),
+            ("relabel a text at the same width", |c| {
+                c.set_text(11, "Raw");
+            }),
+            ("relabel a text wider", |c| {
+                c.set_text(11, "A much longer row");
+            }),
+            ("disable a button", |c| {
+                c.attr(12, "enabled", Some("false"));
+            }),
+        ];
+        let ops = [
+            Op::SyncVisit,
+            Op::StyleVisit,
+            Op::LayoutVisit,
+            Op::MeasureText,
+            Op::SetWindowPos,
+            Op::Invalidate,
+            Op::InvalidateErase,
+            Op::SetText,
+            Op::SetProp,
+            Op::RepaintMessage,
+        ];
+        for (what, change) in changes {
+            let mut works = BTreeMap::new();
+            for full in [false, true] {
+                for n in [100, 200, 400] {
+                    let build = |c: &mut Commands| column(c, n as u32);
+                    let mut host = if full {
+                        TestHost::reference(LIGHT, build)
+                    } else {
+                        TestHost::mount(LIGHT, build)
+                    };
+                    host.resync();
+                    works.insert((full, n), host.apply(change));
+                }
+            }
+            if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+                for ((full, n), work) in &works {
+                    let mode = if *full { "full" } else { "incremental" };
+                    eprintln!("{what}, {mode}, n={n}: {work}");
+                }
+            }
+            for op in ops {
+                crate::oracle::scale::assert_scales(
+                    &format!("{what}: {}", op.name()),
+                    100,
+                    crate::oracle::scale::CONSTANT,
+                    |n| works[&(false, n)].get(op),
+                );
+            }
+            works[&(false, 400)].at_most(&[
+                (Op::SyncVisit, 2),
+                (Op::StyleVisit, 2),
+                (Op::LayoutVisit, 4),
                 (Op::Arrange, 1),
+                (Op::MeasureText, 1),
             ]);
         }
     }
@@ -1018,11 +1103,12 @@ mod collections {
         );
     }
 
-    // data-1: deciding that nothing changed still hashes every node of each
-    // collection, because the wire records no changed nodes (wire-2).
-    // Measured with a 1000x3 list: collection-scan=7007.
+    // data-1 (fixed): deciding that nothing changed hashed every node of
+    // each collection, because sync read no changed nodes (wire-2).
+    // Measured before with a 1000x3 list: collection-scan=7007. Now an
+    // unrelated change never reaches the list, and a collection whose
+    // subtree revision is unchanged skips its rows: collection-scan=0.
     #[test]
-    #[ignore = "data-1/wire-2: collections stamp their subtree until the wire reports changed nodes"]
     fn unrelated_change_scans_no_collection() {
         let mut host = mount(|c, ids| {
             report(c, ids, "ui-list-view", 1000, 3);

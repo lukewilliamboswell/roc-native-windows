@@ -18,11 +18,17 @@
     (expect-disabled (slider "Accent hue") false)
     (set-slider (slider "Accent hue") 120)
     ; A hue tick recolours only the accent controls: nothing moves, the
-    ; frame is not redrawn and only the caption colours reach DWM. Nothing
-    ; is measured again and each subtree is laid out once.
+    ; frame is not redrawn and only the changed caption colour reaches
+    ; DWM. A new palette restyles every control, but only the slider is
+    ; synced, nothing is laid out and the window plan is reused (before:
+    ; sync-visit=90 layout-visit=65 arrange=1 plan-visit=105 dwm-set=2).
     (expect-work
       (measure-text = 0)
-      (layout-visit <= 65)
+      (sync-visit <= 1)
+      (style-visit <= 105)
+      (layout-visit = 0)
+      (arrange = 0)
+      (plan-visit = 0)
       (invalidate >= 1)
       (invalidate <= 20)
       (invalidate-erase <= 3)
@@ -31,7 +37,7 @@
       (set-window-pos = 0)
       (set-scroll-info = 0)
       (set-text = 0)
-      (dwm-set <= 2))
+      (dwm-set <= 1))
     (expect-slider (slider "Accent hue") 120)
     (expect-selection (radio-group "Mode") "dark")
     (expect-selection (combo-box "Theme") "darkroom")))

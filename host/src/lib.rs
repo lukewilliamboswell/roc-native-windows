@@ -86,6 +86,8 @@ mod spec_regional;
 mod style;
 #[cfg(any(test, windows))]
 mod surface_input;
+#[cfg(all(test, windows))]
+mod sync_differential;
 #[cfg(any(test, windows))]
 mod taskbar;
 #[cfg(all(test, windows))]

@@ -288,6 +288,12 @@ impl Commands {
         self.op(6, &[id, 0])
     }
 
+    /// Append another batch's commands.
+    pub(crate) fn extend(&mut self, other: &Commands) -> &mut Self {
+        self.0.extend_from_slice(&other.0);
+        self
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.0
     }
