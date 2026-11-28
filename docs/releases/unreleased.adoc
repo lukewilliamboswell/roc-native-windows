@@ -19,6 +19,9 @@
 * HTTP, Workers and Files have their own themes: a dark "Terminal", a
   slate and amber "Ledger" that follows the system mode, and a dark
   "Darkroom". Their shaders take theme colors through `parameters`.
+* `Ui.toggle_switch` adds an on/off switch. It takes the same title,
+  `checked` and `on_change` as `Ui.checkbox` and reads as a check box
+  to assistive technology.
 
 == Fixes
 

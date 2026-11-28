@@ -547,6 +547,229 @@ pub(crate) mod native {
         }
     }
 
+    impl Palette {
+        /// The toggle switch colors on a background: the accent fill
+        /// reaches 3:1 against it and the outline uses the secondary tone.
+        pub(crate) fn switch(&self, background: COLORREF) -> SwitchColors {
+            if self.high_contrast {
+                return SwitchColors::system();
+            }
+            SwitchColors::accent(
+                readable(self.accent, self.foreground, background, 3.0),
+                self.text(background, "secondary", "", false).foreground,
+                self.text(background, "primary", "", false).foreground,
+                background,
+            )
+        }
+
+        pub(crate) fn high_contrast(&self) -> bool {
+            self.high_contrast
+        }
+
+        pub(crate) fn rtl(&self) -> bool {
+            self.rtl
+        }
+    }
+
+    /// The colors of a toggle switch. The track is filled with `on` and
+    /// holds a `thumb`; when off, the outline and thumb both use `off`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SwitchColors {
+        pub(crate) on: COLORREF,
+        pub(crate) thumb: COLORREF,
+        pub(crate) off: COLORREF,
+        pub(crate) text: COLORREF,
+    }
+
+    impl SwitchColors {
+        /// A filled track whose thumb is white on light backgrounds and
+        /// black on dark ones, as in Fluent, unless the other reads better
+        /// on the track.
+        pub(crate) fn accent(
+            on: COLORREF,
+            off: COLORREF,
+            text: COLORREF,
+            background: COLORREF,
+        ) -> Self {
+            let (white, black) = (0x00ff_ffff, 0);
+            let (preferred, other) = if contrast(black, background) >= contrast(white, background) {
+                (white, black)
+            } else {
+                (black, white)
+            };
+            let thumb = if contrast(preferred, on) >= 3.0
+                || contrast(preferred, on) >= contrast(other, on)
+            {
+                preferred
+            } else {
+                other
+            };
+            Self {
+                on,
+                thumb,
+                off,
+                text,
+            }
+        }
+
+        /// Contrast themes draw with the paired system colors.
+        pub(crate) fn system() -> Self {
+            // SAFETY: GetSysColor has no preconditions.
+            unsafe {
+                Self {
+                    on: GetSysColor(COLOR_HIGHLIGHT),
+                    thumb: GetSysColor(COLOR_HIGHLIGHTTEXT),
+                    off: GetSysColor(COLOR_WINDOWTEXT),
+                    text: GetSysColor(COLOR_WINDOWTEXT),
+                }
+            }
+        }
+
+        /// Dim every part toward the background, or use the system's gray
+        /// text in a contrast theme.
+        pub(crate) fn disabled(self, background: COLORREF, high_contrast: bool) -> Self {
+            if high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                let gray = unsafe { GetSysColor(COLOR_GRAYTEXT) };
+                return Self {
+                    on: gray,
+                    thumb: background,
+                    off: gray,
+                    text: gray,
+                };
+            }
+            let dim = |color| mix(color, background, 45);
+            Self {
+                on: dim(self.on),
+                thumb: dim(self.thumb),
+                off: dim(self.off),
+                text: dim(self.text),
+            }
+        }
+    }
+
+    /// Where a toggle switch draws its track, thumb and label.
+    #[derive(Clone, Copy)]
+    pub(crate) struct SwitchLayout {
+        pub(crate) track: RECT,
+        pub(crate) thumb: RECT,
+        pub(crate) text: RECT,
+    }
+
+    /// The Fluent switch: a 40×20 DIP pill with a 12 DIP thumb (14 when
+    /// hovered) and the label 8 DIP from the track. Right to left puts the
+    /// track at the right edge and the on position at its left end.
+    pub(crate) fn switch_layout(
+        client: RECT,
+        dpi: u32,
+        on: bool,
+        hot: bool,
+        rtl: bool,
+    ) -> SwitchLayout {
+        let dip = |value| crate::view::scale(dpi, value);
+        let (width, height, gap) = (dip(40), dip(20), dip(8));
+        let top = client.top + (client.bottom - client.top - height) / 2;
+        let left = if rtl {
+            client.right - width
+        } else {
+            client.left
+        };
+        let track = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        let size = dip(if hot { 14 } else { 12 });
+        let inset = (height - size) / 2;
+        let thumb_left = if on != rtl {
+            track.right - inset - size
+        } else {
+            track.left + inset
+        };
+        let thumb = RECT {
+            left: thumb_left,
+            top: top + inset,
+            right: thumb_left + size,
+            bottom: top + inset + size,
+        };
+        let text = if rtl {
+            RECT {
+                left: client.left,
+                right: track.left - gap,
+                ..client
+            }
+        } else {
+            RECT {
+                left: track.right + gap,
+                ..client
+            }
+        };
+        SwitchLayout { track, thumb, text }
+    }
+
+    /// The natural width of a switch whose label measures `text` pixels,
+    /// with room for the focus rectangle past the label.
+    pub(crate) fn switch_width(dpi: u32, text: i32) -> i32 {
+        let dip = |value| crate::view::scale(dpi, value);
+        dip(40) + if text > 0 { dip(8) + text + dip(2) } else { 0 }
+    }
+
+    /// Antialiased BGRA pixels for the track rectangle, composited over the
+    /// background, in top-down rows.
+    pub(crate) fn switch_pixels(
+        layout: &SwitchLayout,
+        colors: SwitchColors,
+        background: COLORREF,
+        on: bool,
+        stroke: f32,
+    ) -> Vec<u32> {
+        let track = layout.track;
+        let (width, height) = (track.right - track.left, track.bottom - track.top);
+        let radius = height as f32 / 2.0;
+        let ends = (track.left as f32 + radius, track.right as f32 - radius);
+        let middle = track.top as f32 + radius;
+        let thumb = layout.thumb;
+        let thumb_radius = (thumb.right - thumb.left) as f32 / 2.0;
+        let thumb_center = (
+            (thumb.left + thumb.right) as f32 / 2.0,
+            (thumb.top + thumb.bottom) as f32 / 2.0,
+        );
+        let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
+        let blend = |under: [f32; 3], color: COLORREF, amount: f32| {
+            let color = color.to_le_bytes();
+            std::array::from_fn(|index| {
+                under[index] + (f32::from(color[index]) - under[index]) * amount
+            })
+        };
+        let base = background.to_le_bytes().map(f32::from);
+        let base = [base[0], base[1], base[2]];
+        let mut pixels = Vec::with_capacity((width.max(0) * height.max(0)) as usize);
+        for row in 0..height {
+            for column in 0..width {
+                let x = (track.left + column) as f32 + 0.5;
+                let y = (track.top + row) as f32 + 0.5;
+                let nearest = x.clamp(ends.0, ends.1);
+                let edge = ((x - nearest).powi(2) + (y - middle).powi(2)).sqrt() - radius;
+                let mut color = if on {
+                    blend(base, colors.on, coverage(edge))
+                } else {
+                    let ring = coverage(edge) - coverage(edge + stroke);
+                    blend(base, colors.off, ring)
+                };
+                let thumb_edge = ((x - thumb_center.0).powi(2) + (y - thumb_center.1).powi(2))
+                    .sqrt()
+                    - thumb_radius;
+                let knob = if on { colors.thumb } else { colors.off };
+                color = blend(color, knob, coverage(thumb_edge));
+                // COLORREF is red-first; a DIB pixel is blue-first.
+                let [red, green, blue] = color.map(|channel| channel.round() as u8);
+                pixels.push(u32::from_le_bytes([blue, green, red, 0]));
+            }
+        }
+        pixels
+    }
+
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub(crate) struct Paint {
         pub(crate) background: COLORREF,
@@ -795,6 +1018,157 @@ pub(crate) mod native {
             assert_eq!(panel.border, Some(palette.foreground));
             assert_ne!(text.format & DT_RIGHT, 0);
             assert_ne!(text.format & DT_RTLREADING, 0);
+        }
+
+        fn rect(rect: RECT) -> (i32, i32, i32, i32) {
+            (rect.left, rect.top, rect.right, rect.bottom)
+        }
+
+        #[test]
+        fn switch_track_thumb_and_label_scale_and_mirror() {
+            let client = RECT {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 30,
+            };
+            let off = switch_layout(client, 96, false, false, false);
+            assert_eq!(rect(off.track), (0, 5, 40, 25));
+            assert_eq!(rect(off.thumb), (4, 9, 16, 21));
+            assert_eq!(rect(off.text), (48, 0, 200, 30));
+            let on = switch_layout(client, 96, true, true, false);
+            assert_eq!(rect(on.thumb), (23, 8, 37, 22));
+            let rtl = switch_layout(client, 96, true, false, true);
+            assert_eq!(rect(rtl.track), (160, 5, 200, 25));
+            assert_eq!(rect(rtl.thumb), (164, 9, 176, 21));
+            assert_eq!(rect(rtl.text), (0, 0, 152, 30));
+            let rtl_off = switch_layout(client, 96, false, false, true);
+            assert_eq!(rect(rtl_off.thumb), (184, 9, 196, 21));
+            let wide = RECT {
+                bottom: 45,
+                ..client
+            };
+            let scaled = switch_layout(wide, 144, false, false, false);
+            assert_eq!(rect(scaled.track), (0, 7, 60, 37));
+            assert_eq!(rect(scaled.thumb), (6, 13, 24, 31));
+            assert_eq!(scaled.text.left, 72);
+            assert_eq!(switch_width(96, 0), 40);
+            assert_eq!(switch_width(96, 50), 100);
+            assert_eq!(switch_width(144, 50), 125);
+        }
+
+        #[test]
+        fn switch_colors_stay_visible_on_every_palette_and_panel() {
+            let light = (0x00f0_f0f0, 0, mix(0x00f0_f0f0, 0, 4));
+            let palettes = [
+                DARK,
+                light,
+                (0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed),
+                (0x0016_1a1e, 0x00da_e6ed, 0x001e_242a),
+                (0x0080_8080, 0x0090_9090, 0x0070_7070),
+            ];
+            for tokens in palettes {
+                // System blue, white, black, a pale yellow and a dark red.
+                for accent in [0x00d4_7800, 0x00ff_ffff, 0, 0x0080_ffff, 0x0000_0080] {
+                    let palette = palette(tokens, accent);
+                    for tinted in [false, true] {
+                        let panel = palette.panel(tinted, false).background;
+                        for background in [panel, palette.background] {
+                            let colors = palette.switch(background);
+                            let case = format!("{tokens:x?} {accent:x} {background:x}");
+                            assert!(contrast(colors.on, background) >= 3.0, "{case}");
+                            assert!(contrast(colors.thumb, colors.on) >= 3.0, "{case}");
+                            assert!(contrast(colors.off, background) >= 3.0, "{case}");
+                            assert!(contrast(colors.text, background) >= 4.5, "{case}");
+                            assert_eq!(
+                                colors.off,
+                                palette.text(background, "secondary", "", false).foreground
+                            );
+                            let dimmed = colors.disabled(background, false);
+                            assert!(
+                                contrast(dimmed.on, background) < contrast(colors.on, background)
+                                    || colors.on == background
+                            );
+                            assert_eq!(dimmed.off, mix(colors.off, background, 45));
+                        }
+                    }
+                }
+            }
+            // Light backgrounds take a white thumb and dark ones a black thumb.
+            assert_eq!(
+                SwitchColors::accent(0x0080_0000, 0, 0, 0x00f0_f0f0).thumb,
+                0x00ff_ffff
+            );
+            assert_eq!(
+                SwitchColors::accent(0x00e0_a060, 0, 0, 0x0020_2020).thumb,
+                0
+            );
+            // A mid-gray fill reads with either, so the background decides.
+            assert_eq!(
+                SwitchColors::accent(0x0077_7777, 0, 0, 0x00ff_ffff).thumb,
+                0x00ff_ffff
+            );
+            assert_eq!(SwitchColors::accent(0x0077_7777, 0, 0, 0).thumb, 0);
+            // A pale fill on a light background falls back to a black thumb.
+            assert_eq!(
+                SwitchColors::accent(0x00ff_ffc0, 0, 0, 0x00ff_ffff).thumb,
+                0
+            );
+        }
+
+        #[test]
+        fn contrast_theme_switches_use_system_colors() {
+            let palette = Palette {
+                background: 0,
+                foreground: 0x00ff_ffff,
+                surface: 0,
+                accent: 0x0000_80ff,
+                caption: None,
+                high_contrast: true,
+                dark: false,
+                rtl: false,
+            };
+            // SAFETY: GetSysColor has no preconditions.
+            let system = |index| unsafe { GetSysColor(index) };
+            let colors = palette.switch(0);
+            assert_eq!(colors.on, system(COLOR_HIGHLIGHT));
+            assert_eq!(colors.thumb, system(COLOR_HIGHLIGHTTEXT));
+            assert_eq!(colors.off, system(COLOR_WINDOWTEXT));
+            assert_eq!(colors.text, system(COLOR_WINDOWTEXT));
+            let disabled = colors.disabled(0x0012_3456, true);
+            assert_eq!(disabled.on, system(COLOR_GRAYTEXT));
+            assert_eq!(disabled.off, system(COLOR_GRAYTEXT));
+            assert_eq!(disabled.text, system(COLOR_GRAYTEXT));
+            assert_eq!(disabled.thumb, 0x0012_3456);
+        }
+
+        #[test]
+        fn switch_pixels_fill_the_track_when_on_and_outline_it_when_off() {
+            let client = RECT {
+                left: 10,
+                top: 0,
+                right: 210,
+                bottom: 30,
+            };
+            let colors = SwitchColors::accent(0x00d4_7800, 0x0060_6060, 0, 0x00f0_f0f0);
+            let background = 0x00f0_f0f0;
+            let bgr = |color: COLORREF| {
+                let [red, green, blue, _] = color.to_le_bytes();
+                u32::from_le_bytes([blue, green, red, 0])
+            };
+            let at = |pixels: &[u32], x: i32, y: i32| pixels[(y * 40 + x) as usize];
+            let on = switch_layout(client, 96, true, false, false);
+            let pixels = switch_pixels(&on, colors, background, true, 1.0);
+            assert_eq!(pixels.len(), 40 * 20);
+            assert_eq!(at(&pixels, 0, 0), bgr(background));
+            assert_eq!(at(&pixels, 10, 10), bgr(colors.on));
+            assert_eq!(at(&pixels, 29, 10), bgr(colors.thumb));
+            let off = switch_layout(client, 96, false, false, false);
+            let pixels = switch_pixels(&off, colors, background, false, 1.0);
+            assert_eq!(at(&pixels, 0, 0), bgr(background));
+            assert_eq!(at(&pixels, 20, 0), bgr(colors.off));
+            assert_eq!(at(&pixels, 30, 10), bgr(background));
+            assert_eq!(at(&pixels, 10, 10), bgr(colors.off));
         }
     }
 }

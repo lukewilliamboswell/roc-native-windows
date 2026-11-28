@@ -473,9 +473,10 @@ impl App {
                 }
                 ("click", String::new())
             }
-            (Control::Checkbox | Control::AggregateCheckbox, BN_CLICKED) => {
-                ("change", self.surface.input(key))
-            }
+            (
+                Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox,
+                BN_CLICKED,
+            ) => ("change", self.surface.input(key)),
             (kind, code) if kind.is_choice() && kind != Control::Tabs => {
                 let Some(value) = self.surface.choice_event(key, control, code) else {
                     return Ok(());

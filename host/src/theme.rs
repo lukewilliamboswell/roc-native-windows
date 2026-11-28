@@ -6,7 +6,7 @@
 //! app state. Paint and color messages arrive while the app state is
 //! borrowed during sync, so they must not depend on it.
 
-use crate::style::native::Palette;
+use crate::style::native::{Palette, SwitchColors, switch_layout, switch_pixels};
 use crate::view::{wide, window_text};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -25,6 +25,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -32,6 +33,7 @@ use windows_sys::core::{BOOL, PCWSTR, w};
 
 const BRUSH: PCWSTR = w!("RocWindows.ThemeBrush");
 const COLORS: PCWSTR = w!("RocWindows.ThemeColors");
+const SWITCH: PCWSTR = w!("RocWindows.SwitchColors");
 const _: () = assert!(
     usize::BITS == 64,
     "theme colors pack into a 64-bit property"
@@ -444,10 +446,15 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
             _ => CDRF_DODEFAULT as LRESULT,
         });
     }
-    if !colors.custom() {
+    if !class.eq_ignore_ascii_case("Button") || details.dwDrawStage != CDDS_PREPAINT {
         return None;
     }
-    if !class.eq_ignore_ascii_case("Button") || details.dwDrawStage != CDDS_PREPAINT {
+    if let Some(switch) = switch_colors(control) {
+        // SAFETY: The DC and rectangle come from the button's paint cycle.
+        unsafe { paint_switch(control, details, colors, switch) };
+        return Some(CDRF_SKIPDEFAULT as LRESULT);
+    }
+    if !colors.custom() {
         return None;
     }
     // SAFETY: The control is a live button on this thread.
@@ -543,6 +550,147 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
         RestoreDC(dc, saved);
     }
     Some(CDRF_SKIPDEFAULT as LRESULT)
+}
+
+/// The accent fill and outline a toggle switch paints with, plus how it
+/// lays out. Contrast themes take system colors at paint time.
+#[derive(Clone, Copy)]
+struct Switch {
+    on: COLORREF,
+    off: COLORREF,
+    high_contrast: bool,
+    rtl: bool,
+}
+
+/// Mark a check box as a toggle switch and record its colors for the
+/// background it sits on.
+pub(crate) fn set_switch(hwnd: HWND, palette: &Palette, background: COLORREF) {
+    let colors = palette.switch(background);
+    let packed = (colors.on as usize & 0xff_ffff)
+        | ((colors.off as usize & 0xff_ffff) << 24)
+        | (usize::from(palette.high_contrast()) << 48)
+        | (1 << 49)
+        | (usize::from(palette.rtl()) << 50);
+    // SAFETY: The HWND is live and the property holds a plain value.
+    let changed = unsafe { GetPropW(hwnd, SWITCH) } as usize != packed;
+    if changed {
+        // SAFETY: As above.
+        unsafe {
+            SetPropW(hwnd, SWITCH, packed as _);
+            InvalidateRect(hwnd, null(), 1);
+        }
+    }
+}
+
+fn switch_colors(hwnd: HWND) -> Option<Switch> {
+    // SAFETY: GetPropW only reads values set by set_switch.
+    let packed = unsafe { GetPropW(hwnd, SWITCH) } as usize;
+    (packed & (1 << 49) != 0).then_some(Switch {
+        on: (packed & 0xff_ffff) as u32,
+        off: ((packed >> 24) & 0xff_ffff) as u32,
+        high_contrast: packed & (1 << 48) != 0,
+        rtl: packed & (1 << 50) != 0,
+    })
+}
+
+/// Paint a check box as a Fluent toggle switch with its label beside it.
+unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, switch: Switch) {
+    // SAFETY: The DC and rectangle come from the button's paint cycle and
+    // the selected font is restored before returning.
+    unsafe {
+        let dc = details.hdc;
+        let rect = details.rc;
+        if !colors.brush.is_null() {
+            FillRect(dc, &rect, colors.brush);
+        }
+        let on = SendMessageW(control, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
+        let item = details.uItemState;
+        let disabled = item & CDIS_DISABLED != 0;
+        let hot = !disabled && item & (CDIS_HOT | CDIS_SELECTED) != 0;
+        // A mirrored DC already flips the drawing.
+        let rtl = switch.rtl && GetLayout(dc) & LAYOUT_RTL == 0;
+        let dpi = GetDpiForWindow(control).max(96);
+        let layout = switch_layout(rect, dpi, on, hot, rtl);
+        let mut palette = if switch.high_contrast {
+            SwitchColors::system()
+        } else {
+            SwitchColors::accent(switch.on, switch.off, colors.foreground, colors.background)
+        };
+        if disabled {
+            palette = palette.disabled(colors.background, switch.high_contrast);
+        }
+        let stroke = crate::view::scale(dpi, 1).max(1) as f32;
+        let pixels = switch_pixels(&layout, palette, colors.background, on, stroke);
+        let track = layout.track;
+        let (width, height) = (track.right - track.left, track.bottom - track.top);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
+        };
+        SetDIBitsToDevice(
+            dc,
+            track.left,
+            track.top,
+            width as u32,
+            height as u32,
+            0,
+            0,
+            0,
+            height as u32,
+            pixels.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+        let text = wide(&window_text(control));
+        let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+        let saved = SaveDC(dc);
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, palette.text);
+        let mut format = DT_SINGLELINE | DT_VCENTER;
+        if rtl {
+            format |= DT_RIGHT | DT_RTLREADING;
+        }
+        if item & CDIS_SHOWKEYBOARDCUES == 0 {
+            format |= DT_HIDEPREFIX;
+        }
+        let mut text_rect = layout.text;
+        let labelled = text.len() > 1;
+        if labelled {
+            DrawTextW(dc, text.as_ptr(), -1, &mut text_rect, format);
+        }
+        let cues = SendMessageW(control, WM_QUERYUISTATE, 0, 0) as u32;
+        if item & CDIS_FOCUS != 0 && cues & UISF_HIDEFOCUS == 0 {
+            let mut focus = track;
+            if labelled {
+                let mut measured = layout.text;
+                DrawTextW(dc, text.as_ptr(), -1, &mut measured, format | DT_CALCRECT);
+                let width =
+                    (measured.right - measured.left).min(layout.text.right - layout.text.left);
+                if rtl {
+                    focus.left = layout.text.right - width;
+                } else {
+                    focus.right = layout.text.left + width;
+                }
+            }
+            let pad = crate::view::scale(dpi, 2);
+            InflateRect(&mut focus, pad, pad);
+            let mut clipped = RECT::default();
+            IntersectRect(&mut clipped, &focus, &rect);
+            DrawFocusRect(dc, &clipped);
+        }
+        RestoreDC(dc, saved);
+    }
 }
 
 fn class_name(hwnd: HWND) -> String {
