@@ -386,8 +386,10 @@ with a fixed-pitch fake measurer on any OS. `view.rs` implements both
 over the wire tree, the mounted controls and an HDC. Layout memoises each
 node's measurement for the whole arrange, and `TextCache` keeps text
 measurements across arranges, keyed by node, text, font and width. After
-an incremental sync, `layout::Memo` keeps node measurements across
-arranges too, less those of the changed nodes and their ancestors.
+an incremental sync, `layout::Memo` keeps node measurements and placements
+across arranges too, less those of the changed nodes and their ancestors,
+and `Layout::place_changes` lists only the placements that changed, each
+with the placement before it in tab order.
 
 `host/src/layout/reference.rs` keeps the original naive algorithm as the
 specification. The property test in `host/src/layout/tests.rs` builds
@@ -428,7 +430,11 @@ To keep a failure as a regression test, copy the shrunk specs into a
 `#[test]` next to `nested_rows_layout_is_linear`.
 
 Scrolling keeps the layout and moves every child with one
-`ScrollWindowEx`. `scrolled_pixels_match_a_full_repaint` in
+`ScrollWindowEx`. A control whose top lies beyond the 16-bit range
+`SetWindowPos` accepts is parked at the clamp, and a scroll that brings it
+within reach moves it to its place;
+`content_taller_than_the_native_limit_stays_in_place` checks that at about
+100,000 pixels. `scrolled_pixels_match_a_full_repaint` in
 `host/src/test_host.rs` compares the scrolled screen pixels with a full
 repaint. It needs a visible, unobscured window on an interactive
 desktop, so it runs only with `ROC_HOST_VISIBLE=1`.
@@ -509,7 +515,11 @@ fingerprint, and state that changes outside a sync must drop that
 node's fingerprint, as `refresh_grid` and the civil field commit do.
 `resumed_memo_matches_a_fresh_layout` in `host/src/layout/tests.rs`
 checks that a layout memo kept across arranges, with the changed node
-and its ancestors invalidated, places exactly as a fresh layout.
+and its ancestors invalidated, places exactly as a fresh layout, and that
+its changes, applied in order to the controls the last layout left, give
+the fresh layout's order and places. The differential test also mounts
+content up to about 120,000 pixels tall and scrolls it, past the 16-bit
+child window coordinates.
 
 Fuzz smoke::
 `oracle/smoke.rs` feeds real, generated and mutated command streams

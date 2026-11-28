@@ -135,6 +135,15 @@ impl TestHost {
         self.finish(work)
     }
 
+    /// Scroll the window to `position`, as dragging the thumb there does.
+    pub(crate) fn scroll_to(&mut self, position: i32) -> Work {
+        work::take_trace();
+        let key = self.window_key();
+        let surface = self.surfaces.at_mut(key).unwrap();
+        let (_, work) = work::measure(|| surface.scroll_for_tests(position).unwrap());
+        self.finish(work)
+    }
+
     /// Arrange the window again with no change, as a resize to the same
     /// size does.
     pub(crate) fn arrange(&mut self) -> Work {
@@ -728,6 +737,138 @@ mod tests {
                 layout <= 4 * u64::from(depth) && layout < nodes && measure == 0,
                 "(depth, nodes, layout-visit, measure-text): {series:?}"
             );
+        }
+    }
+
+    /// A column of `n` rows, each a text, a button and a checkbox, with
+    /// wire ids from 100 in steps of 8.
+    fn rows(c: &mut Commands, n: u32) {
+        c.element(3, CONTENT, 0, "ui-vstack");
+        for i in 0..n {
+            let row = 100 + 8 * i;
+            c.element(row, 3, 0, "ui-hstack")
+                .element(row + 1, row, 0, "ui-text")
+                .text(row + 2, row + 1, 0, "Item")
+                .element(row + 3, row, 0, "ui-button")
+                .text(row + 4, row + 3, 0, "Open")
+                .element(row + 5, row, 0, "ui-checkbox")
+                .attr(row + 5, "title", Some("Pick"));
+        }
+    }
+
+    /// Panels nested `depth` deep, each a column of a text and the next
+    /// panel, with the deepest text at wire id 1000.
+    fn nested_panels(c: &mut Commands, depth: u32) {
+        let mut parent = CONTENT;
+        for level in 0..depth {
+            let panel = 2000 + 4 * level;
+            c.element(panel, parent, 0, "ui-panel")
+                .element(panel + 1, panel, 0, "ui-vstack")
+                .element(panel + 2, panel + 1, 0, "ui-text")
+                .text(panel + 3, panel + 2, 0, "Level");
+            parent = panel + 1;
+        }
+        c.element(1000, parent, 0, "ui-text")
+            .text(1001, 1000, 0, "Item 0: 0");
+    }
+
+    // layout-7 (fixed): a change to one row re-placed every container,
+    // and arrange read back every control's rectangle. The bench's
+    // appearance scenario, rows like these, measured layout-visit
+    // 38/70/134 at 32/64/128 rows for Change one. Now the column places
+    // only the changed row, and the rows after it only when its height
+    // moved them: four visits and only the controls that moved.
+    #[test]
+    fn one_row_change_places_only_that_row() {
+        type Edit = fn(&mut Commands);
+        let changes: [(&str, Edit); 3] = [
+            ("relabel a text at the same width", |c| {
+                c.set_text(102, "Itam");
+            }),
+            ("relabel a text wider", |c| {
+                c.set_text(102, "A much longer item");
+            }),
+            ("relabel a button wider", |c| {
+                c.set_text(104, "Open the item");
+            }),
+        ];
+        for (what, change) in changes {
+            let mut works = BTreeMap::new();
+            for n in [100, 200, 400] {
+                let mut host = TestHost::mount(LIGHT, |c| rows(c, n as u32));
+                host.resync();
+                works.insert(n, host.apply(change));
+            }
+            for op in [Op::LayoutVisit, Op::SetWindowPos, Op::MeasureText] {
+                crate::oracle::scale::assert_scales(
+                    &format!("{what}: {}", op.name()),
+                    100,
+                    crate::oracle::scale::CONSTANT,
+                    |n| works[&n].get(op),
+                );
+            }
+            works[&400].at_most(&[
+                (Op::LayoutVisit, 4),
+                (Op::SetWindowPos, 3),
+                (Op::SetWindowPosRedundant, 0),
+            ]);
+        }
+    }
+
+    // layout-7 (fixed): a change to the deepest of nested panels placed
+    // every level again (the bench's depth scenario at 8/16/32 levels:
+    // layout-visit 26/50/98). A leaf outside a row that measures as before
+    // changes nothing above it, so now only the leaf is measured and
+    // placed.
+    #[test]
+    fn deep_leaf_change_places_only_the_leaf() {
+        let mut works = BTreeMap::new();
+        for depth in [8, 16, 32] {
+            let mut host = TestHost::mount(LIGHT, |c| nested_panels(c, depth as u32));
+            host.resync();
+            works.insert(
+                depth,
+                host.apply(|c| {
+                    c.set_text(1001, "Item 0: 1");
+                }),
+            );
+        }
+        crate::oracle::scale::assert_scales(
+            "a deep leaf change: layout-visit",
+            8,
+            crate::oracle::scale::CONSTANT,
+            |n| works[&n].get(Op::LayoutVisit),
+        );
+        works[&32].at_most(&[(Op::LayoutVisit, 1), (Op::SetWindowPos, 0)]);
+    }
+
+    // layout-8 (fixed): remounting rows of panels restyled each panel's
+    // subtree and then each created control in it again: seven visits a
+    // row (the bench's churn Toggle #2: style-visit 224/448/896 at 32/64/128
+    // rows, against 184/344/664 before incremental sync). Now a control a
+    // panel's restyle reached is not visited again, so each node is styled
+    // once: five a row.
+    #[test]
+    fn remounted_panels_style_each_node_once() {
+        let panels = |c: &mut Commands, n: u32| {
+            for i in 0..n {
+                let panel = 5000 + 8 * i;
+                c.element(panel, 3, 0, "ui-panel")
+                    .element(panel + 1, panel, 0, "ui-hstack")
+                    .element(panel + 2, panel + 1, 0, "ui-text")
+                    .text(panel + 3, panel + 2, 0, "Item")
+                    .element(panel + 4, panel + 1, 0, "ui-checkbox")
+                    .attr(panel + 4, "title", Some("Keep"));
+            }
+        };
+        for n in [32, 64] {
+            let mut host = TestHost::mount(LIGHT, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack");
+            });
+            host.resync();
+            let work = host.apply(|c| panels(c, n));
+            // A panel, its row, the text and its text node, the checkbox.
+            work.at_most(&[(Op::StyleVisit, 5 * u64::from(n))]);
         }
     }
 
@@ -1812,5 +1953,120 @@ mod collections {
             );
             assert_eq!(native.0.len(), count, "step {step}");
         }
+    }
+
+    /// A column of `n` buttons, ids from 10, about 38 pixels apart.
+    fn tall(c: &mut Commands, n: u32) {
+        c.element(3, CONTENT, 0, "ui-vstack");
+        for i in 0..n {
+            let id = 10 + 2 * i;
+            c.element(id, 3, 0, "ui-button").text(id + 1, id, 0, "Act");
+        }
+    }
+
+    /// Every control of the last arrange sits where its layout puts it at
+    /// scroll position `at`, or, where SetWindowPos cannot put it, off the
+    /// page with its wanted place recorded. Returns how many are far.
+    fn assert_in_place(host: &TestHost, at: i32, page: i32, context: &str) -> usize {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::MapWindowPoints;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut far = 0;
+        for placement in host.surface().placements() {
+            let handle = host.surface().spec_handle(placement.key).unwrap();
+            let mut rect = RECT::default();
+            // SAFETY: The control is live on this thread; a RECT is two POINTs.
+            unsafe {
+                GetWindowRect(handle, &mut rect);
+                MapWindowPoints(
+                    std::ptr::null_mut(),
+                    host.window(),
+                    (&mut rect as *mut RECT).cast(),
+                    2,
+                );
+            }
+            let wanted = placement.y - at;
+            let size = (rect.right - rect.left, rect.bottom - rect.top);
+            assert_eq!(
+                (rect.left, size),
+                (placement.x, (placement.width, placement.height)),
+                "{context}: {placement:?}"
+            );
+            // A scroll can carry a control beyond the clamp exactly.
+            if (-32_768..=32_767).contains(&wanted) || rect.top == wanted {
+                assert_eq!(rect.top, wanted, "{context}: {placement:?}");
+            } else {
+                far += 1;
+                assert!(
+                    rect.top >= page || rect.bottom <= 0,
+                    "{context}: far {placement:?} shows at {}",
+                    rect.top
+                );
+                assert_eq!(
+                    crate::view::far_origin(handle),
+                    Some((placement.x, wanted)),
+                    "{context}: {placement:?}"
+                );
+            }
+        }
+        far
+    }
+
+    // layout-6 (fixed): SetWindowPos clamps a child's top to 32,767, so in
+    // content taller than that every control below the clamp sat at it.
+    // Arrange read the clamped place back, saw it differ and moved every
+    // one of them again on every change (breadth at 4,000 rows:
+    // set-window-pos=6515, all redundant), and a scroll then carried them
+    // all to the same wrong place, leaving the bottom of the window empty.
+    // Now a far control is parked at the clamp, a change moves only the
+    // controls whose placement changed, and a scroll moves each far control
+    // that comes within reach to its place.
+    #[test]
+    fn content_taller_than_the_native_limit_stays_in_place() {
+        let n = 2700;
+        let mut host = TestHost::mount(LIGHT, |c| tall(c, n));
+        host.resync();
+        let bottom = host
+            .surface()
+            .placements()
+            .iter()
+            .map(|placement| placement.y + placement.height)
+            .max()
+            .unwrap();
+        assert!(bottom > 100_000, "the column is {bottom} pixels tall");
+        let (_, page) = host.surface_mut().scroll_for_tests(0).unwrap();
+        assert!(assert_in_place(&host, 0, page, "mounted") > 1000);
+        // A wider caption on the first button moves only that button.
+        let work = host.apply(|c| {
+            c.set_text(11, "Act at once");
+        });
+        work.at_most(&[
+            (Op::SetWindowPos, 1),
+            (Op::SetWindowPosRedundant, 0),
+            (Op::LayoutVisit, 4),
+        ]);
+        for position in [18, 40_000, 99_000, i32::MAX, 50_123, 0, 70_000, 33_000] {
+            let (at, page) = host.surface_mut().scroll_for_tests(position).unwrap();
+            assert_in_place(&host, at, page, &format!("scrolled to {position}"));
+        }
+        // A change while scrolled far down places what it changed exactly.
+        let last = 10 + 2 * (n - 1);
+        let (_, page) = host.surface_mut().scroll_for_tests(i32::MAX).unwrap();
+        host.apply(|c| {
+            c.set_text(last + 1, "Act at the end");
+        })
+        .at_most(&[(Op::SetWindowPos, 1), (Op::SetWindowPosRedundant, 0)]);
+        let (at, _) = host.surface_mut().scroll_for_tests(i32::MAX).unwrap();
+        assert_in_place(&host, at, page, "changed at the bottom");
+        // Removing the first rows pulls every control up.
+        host.apply(|c| {
+            for i in 0..200 {
+                c.remove(10 + 2 * i);
+            }
+        });
+        let (at, page) = host.surface_mut().scroll_for_tests(at).unwrap();
+        assert_in_place(&host, at, page, "after removing rows");
+        // A full arrange agrees and moves nothing.
+        host.arrange().at_most(&[(Op::SetWindowPos, 0)]);
     }
 }

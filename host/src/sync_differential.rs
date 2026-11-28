@@ -8,11 +8,14 @@
 //! fields, progress bars, option lists and images, then edits them:
 //! attributes that change content, layout, enabled state and colour, text,
 //! inserted subtrees, removals, moves, a text that replaces an element's
-//! children, new or cleared image rasters, and appearance changes. After each batch it compares the two windows'
-//! `NativeSnapshot`s (class, text, rect, visibility, enabled and check
-//! state, slider position, colours, z-order) and the placements of their
-//! last arrange. A failure shrinks with ddmin over the edits and prints
-//! the run seed.
+//! children, new or cleared image rasters, and appearance changes. Some
+//! cases mount progress bars thousands of pixels tall, so the content runs
+//! past the 32,767 pixels a child window's top can be set to and up to
+//! about 120,000, and scroll both windows to the same positions between
+//! edits. After each batch it compares the two windows' `NativeSnapshot`s
+//! (class, text, rect, visibility, enabled and check state, slider
+//! position, colours, z-order) and the placements of their last arrange.
+//! A failure shrinks with ddmin over the edits and prints the run seed.
 //!
 //! `ROC_HOST_ITERS` sets the number of batches (default 300), in cases of
 //! up to 12 batches each. `ROC_HOST_SEED` replays a run.
@@ -88,6 +91,8 @@ enum Edit {
         id: u32,
         shade: u8,
     },
+    /// Scroll both windows to this position, after the batch's commands.
+    Scroll(i32),
 }
 
 /// A subtree to insert, with its own wire ids.
@@ -119,7 +124,22 @@ impl Gen {
         (*self.rng.pick(WORDS)).to_owned()
     }
 
+    /// A progress bar thousands of pixels tall.
+    fn tall(&mut self) -> Shape {
+        Shape {
+            tag: "ui-progress-bar",
+            attrs: vec![
+                ("height", self.rng.range(1000, 4096).to_string()),
+                ("progress", "3/10".into()),
+            ],
+            children: Vec::new(),
+        }
+    }
+
     fn shape(&mut self, depth: u32) -> Shape {
+        if self.rng.chance(3) {
+            return self.tall();
+        }
         let container = depth < 3 && self.rng.chance(30);
         let tag = if container {
             *self.rng.pick(CONTAINERS)
@@ -265,6 +285,7 @@ impl Gen {
             }
             ("ui-text-field", 0) => ("value", Some(self.word())),
             ("ui-text-field", 2) => ("placeholder", Some(self.word())),
+            ("ui-progress-bar", 2) => ("height", number(rng, 0, 4096)),
             ("ui-progress-bar", 0) => (
                 "progress",
                 pick(rng, &["", "idle", "indeterminate", "3/10", "10/10"]),
@@ -392,6 +413,16 @@ fn generate(maker: &mut Gen, live: &mut Live) -> Edit {
             13 if maker.rng.chance(25) => {
                 return Edit::Appearance(maker.rng.pick(APPEARANCES));
             }
+            14 | 15 => {
+                let position = match maker.rng.below(6) {
+                    0 => 0,
+                    1 => 18,
+                    2 => i32::MAX,
+                    3 => 33_000,
+                    _ => maker.rng.range(0, 120_000),
+                };
+                return Edit::Scroll(position);
+            }
             _ => {
                 if let Some(tag) = tag
                     && tag != "ui-window-content"
@@ -499,7 +530,7 @@ fn encode(tree: &Tree, edit: &Edit, c: &mut Commands) -> bool {
         Edit::Appearance(appearance) => {
             c.attr(WINDOW, "appearance", Some(appearance));
         }
-        Edit::Raster { .. } => return false,
+        Edit::Raster { .. } | Edit::Scroll(_) => return false,
     }
     true
 }
@@ -550,7 +581,12 @@ fn replay(batches: &[(usize, Edit)]) -> Option<String> {
         // Raster inputs land after the batch's commands and before its
         // sync, as App::flush hands them over.
         let mut rasters = Vec::new();
+        let mut scrolls = Vec::new();
         for edit in edits {
+            if let Edit::Scroll(position) = edit {
+                scrolls.push(*position);
+                continue;
+            }
             if let Edit::Raster { id, shade } = edit {
                 if scratch.key(*id).is_some() {
                     rasters.push((*id, raster(*shade)));
@@ -585,6 +621,10 @@ fn replay(batches: &[(usize, Edit)]) -> Option<String> {
             }
         }
         count(1, 0, 0);
+        for position in scrolls {
+            incremental.scroll_to(position);
+            reference.scroll_to(position);
+        }
         let a = NativeSnapshot::take(
             incremental.window(),
             incremental.surface(),
@@ -628,15 +668,25 @@ fn incremental_sync_matches_the_full_reference_sync() {
         let mut steps = Vec::new();
         // The first batch mounts a column, the rest edit it.
         let root = maker.id();
+        let mut children: Vec<(u32, Child)> = (0..2 + maker.rng.below(5))
+            .map(|_| {
+                let id = maker.id();
+                (id, Child::Element(maker.shape(1)))
+            })
+            .collect();
+        // Content taller than a child window's top can be set to.
+        if maker.rng.chance(30) {
+            for _ in 0..10 + maker.rng.below(30) {
+                let at = maker.rng.index(children.len() + 1);
+                let id = maker.id();
+                let tall = maker.tall();
+                children.insert(at, (id, Child::Element(tall)));
+            }
+        }
         let column = Shape {
             tag: "ui-vstack",
             attrs: Vec::new(),
-            children: (0..2 + maker.rng.below(5))
-                .map(|_| {
-                    let id = maker.id();
-                    (id, Child::Element(maker.shape(1)))
-                })
-                .collect(),
+            children,
         };
         track(&mut live, CONTENT, root, &Child::Element(column.clone()));
         steps.push((

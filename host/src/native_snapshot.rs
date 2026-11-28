@@ -9,7 +9,9 @@
 //! twin synced from the same tree shares, never by HWND.
 //!
 //! State that does not come from the tree is normalised out: the vertical
-//! scroll offset is added back to top-level rects, hidden controls keep no
+//! scroll offset is added back to top-level rects, a control parked beyond
+//! the 16-bit window coordinates keeps the rect its layout wants (see
+//! `view::far_origin`), hidden controls keep no
 //! rect, and an edit's text is compared only when the tree controls it
 //! (`value`), it does not have focus, and it is not a civil date or time
 //! field, which holds the user's uncommitted draft.
@@ -123,6 +125,13 @@ impl NativeSnapshot {
                     );
                 }
                 let shift = if parent == window { scroll } else { 0 };
+                // A control parked beyond what SetWindowPos can set reports
+                // the clamp, so compare the place its layout wants.
+                let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+                if let Some((left, top)) = crate::view::far_origin(hwnd) {
+                    (rect.left, rect.top) = (left, top);
+                    (rect.right, rect.bottom) = (left + width, top + height);
+                }
                 [
                     rect.left,
                     rect.top + shift,
@@ -164,7 +173,12 @@ impl NativeSnapshot {
             // SAFETY: GetWindow walks live children of a live parent.
             let mut child = unsafe { GetWindow(parent, GW_CHILD) };
             while !child.is_null() {
-                if let Some(&key) = keys.get(&(child as usize)) {
+                // A hidden window paints nothing and is no tab stop, and a
+                // control layout no longer places (a panel's second child)
+                // keeps whatever place it had, so only shown ones count.
+                if let Some(&key) = keys.get(&(child as usize))
+                    && snapshot.views[&key].visible
+                {
                     children.push(key);
                 }
                 child = unsafe { GetWindow(child, GW_HWNDNEXT) };

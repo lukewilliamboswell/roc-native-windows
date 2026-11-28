@@ -7,9 +7,11 @@ use crate::civil_edit::{CivilEdit, Commit as CivilCommit};
 use crate::command_icon::ButtonIcon;
 use crate::display_preferences::DisplayPreferences;
 use crate::grid::{self, MountedGrid};
+#[cfg(test)]
+use crate::layout::Placement;
 pub(crate) use crate::layout::scale;
 use crate::layout::{
-    Cached, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Placement, Source,
+    Cached, Change, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Source,
     TextCache, TextId,
 };
 use crate::list_view::ListView;
@@ -34,7 +36,7 @@ use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree};
 use crate::work::{self, Op};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -318,6 +320,9 @@ struct View {
     /// DPI and enabled state. While they hold, its rows are unchanged
     /// (data-1).
     collection_synced: Option<(u64, usize, u32, bool)>,
+    /// The last of this view's windows in the sibling order, as its last
+    /// arrange left it, so the next control can be put right after it.
+    tail: HWND,
 }
 
 #[derive(Default)]
@@ -426,6 +431,7 @@ impl View {
             picture_size: None,
             surface_color: None,
             collection_synced: None,
+            tail: null_mut(),
         };
         if kind.is_field()
             || matches!(
@@ -439,6 +445,27 @@ impl View {
             view.civil_edit = Some(CivilEdit::new(window, handle, font, mode)?);
         }
         Ok(view)
+    }
+
+    /// Hide the control and the windows that go with it.
+    fn hide(&self) {
+        let civil = self.civil_edit.as_ref();
+        let parts = [
+            self.handle,
+            self.label,
+            civil
+                .and_then(|editor| editor.chooser)
+                .unwrap_or(null_mut()),
+            civil.map_or(null_mut(), |editor| editor.note),
+        ];
+        for hwnd in parts {
+            // SAFETY: The windows belong to this view on this thread.
+            unsafe {
+                if !hwnd.is_null() && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
     }
 
     fn label_title(&self) -> Cow<'_, str> {
@@ -635,9 +662,11 @@ impl Drop for View {
         unsafe {
             DestroyWindow(self.handle);
             native::forget(self.handle);
+            forget_far(self.handle);
             if !self.label.is_null() {
                 DestroyWindow(self.label);
                 native::forget(self.label);
+                forget_far(self.label);
             }
         }
     }
@@ -682,6 +711,9 @@ pub(crate) struct Surface {
     prints: HashMap<Key, u64>,
     /// Image and shader rasters set since the last sync.
     raster_changes: BTreeSet<Key>,
+    /// Images shown since the pump last asked for resizes, so it asks only
+    /// them rather than every view.
+    shown_images: BTreeSet<Key>,
     /// Whether this surface has had its first, full sync.
     mounted: bool,
     /// The font epoch `layout_memo` measured in.
@@ -752,6 +784,7 @@ impl Surface {
             layout_memo: Memo::default(),
             prints: HashMap::new(),
             raster_changes: BTreeSet::new(),
+            shown_images: BTreeSet::new(),
             mounted: false,
             memo_epoch: 0,
             #[cfg(test)]
@@ -810,9 +843,15 @@ impl Surface {
         !self.raster_changes.is_empty()
     }
 
+    /// The resizes the images shown since the last call want, visiting
+    /// only those images.
     pub(crate) fn image_resizes(&mut self) -> impl Iterator<Item = (Key, Resize)> + '_ {
-        self.views.iter_mut().filter_map(|(&key, view)| {
-            view.picture
+        let shown = std::mem::take(&mut self.shown_images);
+        let views = &mut self.views;
+        shown.into_iter().filter_map(move |key| {
+            views
+                .get_mut(&key)?
+                .picture
                 .as_mut()?
                 .take_resize()
                 .map(|resize| (key, resize))
@@ -1112,6 +1151,14 @@ impl Surface {
     #[cfg(test)]
     pub(crate) fn placements(&self) -> &[Placement] {
         &self.placements
+    }
+
+    /// Scroll the content to `position`, as dragging the thumb there does,
+    /// and return where it settled and the page height.
+    #[cfg(test)]
+    pub(crate) fn scroll_for_tests(&mut self, position: i32) -> Result<(i32, i32)> {
+        self.scroll_to(position)?;
+        Ok((self.scroll_position, self.page_height))
     }
 
     pub(crate) fn spec_label(&self, key: Key, kind: &str) -> Option<String> {
@@ -1655,7 +1702,7 @@ impl Surface {
         let redrawn = native::covered(switched || repaint, || {
             let redrawn = theme::frame(self.window, &self.palette, brush, self.framed);
             self.style_status();
-            self.style_node(tree, self.content, background)
+            self.style_node(tree, self.content, background, None)
                 .map(|()| redrawn)
         })?;
         self.framed = Some(dark);
@@ -1685,7 +1732,15 @@ impl Surface {
         }
     }
 
-    fn style_node(&mut self, tree: &Tree, key: Key, mut background: u32) -> Result<()> {
+    /// Style `key` and its subtree on `background`, adding each styled
+    /// key to `styled` when given.
+    fn style_node(
+        &mut self,
+        tree: &Tree,
+        key: Key,
+        mut background: u32,
+        mut styled: Option<&mut HashSet<Key>>,
+    ) -> Result<()> {
         work::count(Op::StyleVisit);
         let node = tree.node(key);
         let Kind::Element(tag) = &node.kind else {
@@ -1696,9 +1751,12 @@ impl Surface {
         }
         if self.views.contains_key(&key) {
             background = self.style_view(tree, key, background)?;
+            if let Some(styled) = styled.as_deref_mut() {
+                styled.insert(key);
+            }
         }
         for &child in &node.children {
-            self.style_node(tree, child, background)?;
+            self.style_node(tree, child, background, styled.as_deref_mut())?;
         }
         Ok(())
     }
@@ -1706,7 +1764,8 @@ impl Surface {
     /// Restyle one view with the background its ancestors give it, as the
     /// full walk would. A panel whose background changed restyles its
     /// subtree, since its descendants inherit it.
-    fn style_one(&mut self, tree: &Tree, key: Key) -> Result<()> {
+    /// Adds the keys a panel's subtree restyle styled to `styled`.
+    fn style_one(&mut self, tree: &Tree, key: Key, styled: &mut HashSet<Key>) -> Result<()> {
         let Some(view) = self.views.get(&key) else {
             return Ok(());
         };
@@ -1716,7 +1775,7 @@ impl Surface {
         let below = self.style_view(tree, key, background)?;
         if self.views[&key].kind == Control::Panel && before != Some(below) {
             for &child in &tree.node(key).children {
-                self.style_node(tree, child, below)?;
+                self.style_node(tree, child, below, Some(styled))?;
             }
         }
         Ok(())
@@ -1928,6 +1987,8 @@ impl Surface {
         if structure {
             self.prune(owns);
             self.prints.retain(|&key, _| tree.contains(key));
+            self.layout_memo.retain(|key| tree.contains(key));
+            self.text_cache.retain(|key| tree.contains(key));
         }
 
         let mut targets = BTreeMap::new();
@@ -1997,8 +2058,14 @@ impl Surface {
             if status == StatusChange::Presence {
                 self.style_status();
             }
+            // A panel whose background changed restyles its subtree, so
+            // the targets inside it, such as a remounted panel's children,
+            // need no second visit.
+            let mut styled = HashSet::new();
             for &(target, _) in &targets {
-                self.style_one(tree, target)?;
+                if !styled.contains(&target) {
+                    self.style_one(tree, target, &mut styled)?;
+                }
             }
         }
         if default_button {
@@ -2013,17 +2080,18 @@ impl Surface {
                 self.invalidate_layout(tree, key);
             }
             let was_in_view = focus.is_none() && self.focus_in_view();
-            self.place(tree)?;
+            // Arranging an image shows its raster at its new size.
+            for key in self.place(tree)? {
+                pictures.remove(&key);
+            }
             if focus.is_none() {
                 self.reveal_focus(tree, was_in_view)?;
             }
-        } else {
-            if status == StatusChange::Parts {
-                self.arrange_status()?;
-            }
-            for key in pictures {
-                self.refresh_picture(tree, key)?;
-            }
+        } else if status == StatusChange::Parts {
+            self.arrange_status()?;
+        }
+        for key in pictures {
+            self.refresh_picture(tree, key)?;
         }
         if let Some(focus) = focus {
             let reveal = focus.was_in_view;
@@ -2228,10 +2296,13 @@ impl Surface {
 
     /// Forget the measurements of `key` and its ancestors.
     fn invalidate_layout(&mut self, tree: &Tree, key: Key) {
-        let mut at = Some(key);
-        while let Some(key) = at {
-            self.layout_memo.invalidate(key);
-            at = tree.parent(key);
+        self.layout_memo.invalidate(key);
+        let mut child = key;
+        while child != self.content
+            && let Some(parent) = tree.parent(child)
+        {
+            self.layout_memo.invalidate_above(parent, child);
+            child = parent;
         }
     }
 
@@ -2244,6 +2315,7 @@ impl Surface {
         if let (Some(picture), Some(size)) = (&mut view.picture, view.picture_size) {
             let contain = tree.node(key).attr("fit") == Some("contain");
             picture.update(pixels, contain, size)?;
+            self.shown_images.insert(key);
         }
         Ok(())
     }
@@ -2409,6 +2481,11 @@ impl Surface {
                 (&mut bounds as *mut RECT).cast(),
                 2,
             );
+        }
+        // A far control reports the clamp, not where its layout puts it.
+        if let Some((_, top)) = far_origin(handle) {
+            bounds.bottom += top - bounds.top;
+            bounds.top = top;
         }
         Some(bounds)
     }
@@ -2679,11 +2756,19 @@ impl Surface {
             ..client
         };
         native::scroll_children(self.window, 0, delta, &page);
+        let moved = settle_far(self.window, delta, self.page_height);
         for view in self.views.values_mut() {
             if let Some(placed) = &mut view.combo_position {
                 placed.2 += delta;
             }
             if let Some(grid) = &mut view.grid {
+                // A far grid's status line followed the grid's clamped
+                // place, so it follows the grid again once that moves.
+                if moved.contains(&view.handle)
+                    && let Some((_, status_height)) = view.grid_placed
+                {
+                    grid.arrange(view.handle, self.window, self.font, status_height)?;
+                }
                 grid.position_editor(view.handle, self.window);
                 grid.publish_automation(view.handle);
             }
@@ -2718,17 +2803,19 @@ impl Surface {
     /// change, or a change made outside a sync needs.
     pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
         self.layout_memo.clear();
-        self.place(tree)
+        self.place(tree).map(drop)
     }
 
-    /// Lay the window out, reusing the measurements of nodes whose layout
-    /// did not change, and move only the controls whose place changed.
-    fn place(&mut self, tree: &Tree) -> Result<()> {
+    /// Lay the window out, reusing the measurements and placements of
+    /// nodes whose layout did not change, and arrange only the controls
+    /// whose placement changed. Returns the keys it arranged.
+    fn place(&mut self, tree: &Tree) -> Result<Vec<Key>> {
+        let _span = work::span(work::Span::Arrange);
         work::count(Op::Arrange);
         // SAFETY: The window owns the device context until ReleaseDC below.
         let dc = unsafe { GetDC(self.window) };
         if dc.is_null() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // SAFETY: Re-select the original font before returning the DC.
         let previous = unsafe { SelectObject(dc, self.font) };
@@ -2738,6 +2825,9 @@ impl Surface {
             self.memo_epoch = epoch;
         }
         self.text_cache.begin(epoch);
+        // A layout from scratch reads every text, so it can drop the rest.
+        let fresh = self.layout_memo.is_empty();
+        let arranged_at = self.scroll_position;
         let memo = std::mem::take(&mut self.layout_memo);
         let nodes = Nodes {
             tree,
@@ -2762,10 +2852,14 @@ impl Surface {
         // hiding it changes the client width, so lay out again at the new
         // width; the layout keeps its measurements between widths.
         // Narrower content is never shorter, so this settles.
-        let mut place = || -> Result<Vec<Placement>> {
-            let mut placement = Vec::new();
-            for _ in 0..3 {
-                placement.clear();
+        // Returns the last width's changes, and whether an earlier width was
+        // laid out too.
+        let mut place = || -> Result<(Vec<Change>, bool)> {
+            let mut changes = Vec::new();
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    changes.clear();
+                }
                 let mut client = RECT::default();
                 // SAFETY: The client rectangle and app HWND are live.
                 unsafe { GetClientRect(window, &mut client) };
@@ -2775,7 +2869,7 @@ impl Surface {
                 };
                 let content_height = client.bottom - reserved;
                 let height = layout
-                    .place_root(content, client.right.max(1), &mut placement)
+                    .place_changes(content, client.right.max(1), &mut changes)
                     .1;
 
                 let height = height.max(1);
@@ -2801,30 +2895,65 @@ impl Surface {
                     unsafe { GetClientRect(window, &mut after) };
                 }
                 if after.right == client.right && after.bottom == client.bottom {
-                    break;
+                    return Ok((changes, attempt > 0));
                 }
             }
-            Ok(placement)
+            Ok((changes, true))
         };
         let placed = place();
-        self.layout_memo = layout.into_memo();
-        self.layout_memo.sweep();
+        let memo = layout.into_memo();
+        // A scroll position the content no longer reaches moved every
+        // control, and a scrollbar that came or went laid the window out at
+        // two widths, so every placement is a change.
+        let placed = placed.map(|(changes, resized)| {
+            if self.scroll_position == arranged_at && !resized {
+                return (changes, fresh);
+            }
+            let mut after = None;
+            let all = memo
+                .placements(&nodes, content)
+                .into_iter()
+                .map(|placement| Change {
+                    placement,
+                    after: after.replace(placement.key),
+                })
+                .collect();
+            (all, true)
+        });
+        #[cfg(test)]
+        {
+            self.placements = memo.placements(&nodes, content);
+        }
+        self.layout_memo = memo;
         // SAFETY: Restore the DC's font and return it.
         unsafe {
             SelectObject(dc, previous);
             ReleaseDC(self.window, dc);
         }
-        self.text_cache.sweep();
-        let placement = placed?;
-        #[cfg(test)]
-        {
-            self.placements = placement.clone();
+        if fresh {
+            self.text_cache.sweep();
         }
-        let mut after = self
-            .status
-            .as_ref()
-            .map_or(HWND_TOP, |status| status.handle);
-        for item in placement {
+        // `everything` when the changes list every placement.
+        let (changes, everything) = placed?;
+        let gone = self.layout_memo.take_gone();
+        let mut arranged = Vec::with_capacity(changes.len());
+        for Change {
+            placement: item,
+            after,
+        } in changes
+        {
+            // Each control goes right after the last window of the control
+            // before it in tab order, which an earlier change or arrange
+            // left in place.
+            let mut after = match after.and_then(|key| self.views.get(&key)) {
+                Some(view) if !view.tail.is_null() => view.tail,
+                Some(view) => view.handle,
+                None => self
+                    .status
+                    .as_ref()
+                    .map_or(HWND_TOP, |status| status.handle),
+            };
+            arranged.push(item.key);
             let pixels = self.picture_pixels(tree, item.key);
             let view = self.views.get_mut(&item.key).unwrap();
             let y = item.y - self.scroll_position;
@@ -2871,6 +3000,7 @@ impl Surface {
                 let contain = tree.node(item.key).attr("fit") == Some("contain");
                 picture.update(pixels, contain, (item.width, control_height))?;
                 view.picture_size = Some((item.width, control_height));
+                self.shown_images.insert(item.key);
             }
             if let Some(shader) = &mut view.shader {
                 shader.set_size(item.width, control_height);
@@ -2939,7 +3069,7 @@ impl Surface {
                     item.detail_height,
                 );
             }
-            after = if let Some(grid) = &mut view.grid {
+            view.tail = if let Some(grid) = &mut view.grid {
                 view.grid_placed = Some((item.width, item.detail_height));
                 let status =
                     grid.arrange(view.handle, self.window, self.font, item.detail_height)?;
@@ -2953,7 +3083,34 @@ impl Surface {
                 view.handle
             };
         }
-        Ok(())
+        // A control layout does not place, such as a panel's second child,
+        // shows nothing: hide it rather than leave it where it last was.
+        if everything {
+            let placed: HashSet<Key> = arranged.iter().copied().collect();
+            for (key, view) in &self.views {
+                if !placed.contains(key) {
+                    view.hide();
+                }
+            }
+        } else {
+            for key in gone {
+                self.hide_subtree(tree, key);
+            }
+        }
+        Ok(arranged)
+    }
+
+    /// Hide the controls of `key` and everything below it.
+    fn hide_subtree(&self, tree: &Tree, key: Key) {
+        if !tree.contains(key) {
+            return;
+        }
+        if let Some(view) = self.views.get(&key) {
+            view.hide();
+        }
+        for &child in &tree.node(key).children {
+            self.hide_subtree(tree, child);
+        }
     }
 
     fn picture_pixels(&self, tree: &Tree, key: Key) -> Option<Arc<Pixels>> {
@@ -3425,16 +3582,14 @@ fn position_visible(
     };
     // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
     unsafe {
-        // Every sync arranges the whole window. A control that keeps its
-        // place, order and visibility is left alone so nothing repaints.
-        let mut bounds = RECT::default();
-        GetWindowRect(hwnd, &mut bounds);
-        MapWindowPoints(
-            null_mut(),
-            GetParent(hwnd),
-            (&mut bounds as *mut RECT).cast(),
-            2,
-        );
+        // A control that keeps its place, order and visibility is left
+        // alone so nothing repaints. A far control is where its last move
+        // left it while it still wants the same place.
+        let bounds = client_rect_in_parent(hwnd);
+        let top = match far(hwnd) {
+            Some(far) if (far.x, far.y) == (x, y) => far.top,
+            _ => y,
+        };
         if ordered(hwnd, after)
             && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible
             && (
@@ -3442,7 +3597,7 @@ fn position_visible(
                 bounds.top,
                 bounds.right - bounds.left,
                 bounds.bottom - bounds.top,
-            ) == (x, y, width, height)
+            ) == (x, top, width, height)
         {
             return;
         }
@@ -3456,6 +3611,131 @@ fn position_visible(
         height,
         SWP_NOACTIVATE | visibility,
     );
+    track_far(hwnd, x, y);
+}
+
+/// The tops `SetWindowPos` can give a child. It clamps any other top into
+/// this range, so in content taller than about 32,000 pixels every control
+/// beyond it would sit at the clamp, and the next scroll would carry them
+/// all to the same wrong place. `ScrollWindowEx` moves children by any
+/// amount, so a scrolled control can be beyond it.
+const NATIVE_TOPS: std::ops::RangeInclusive<i32> = -32_768..=32_767;
+
+/// How near the visible page a far control may drift, as scrolling carries
+/// it, before it is parked again at the clamp.
+const FAR_MARGIN: i32 = 16_384;
+
+/// A child window whose layout wants a top outside `NATIVE_TOPS`.
+#[derive(Clone, Copy, Debug)]
+struct Far {
+    parent: usize,
+    /// Its wanted left and top, in the parent's client area.
+    x: i32,
+    y: i32,
+    /// Where its top really is.
+    top: i32,
+}
+
+thread_local! {
+    /// Far windows, by handle. Every far window is off the page: a scroll
+    /// that brings one's wanted top within reach moves it there.
+    static FAR: RefCell<HashMap<usize, Far>> = RefCell::new(HashMap::new());
+}
+
+fn far(hwnd: HWND) -> Option<Far> {
+    FAR.with(|far| far.borrow().get(&(hwnd as usize)).copied())
+}
+
+fn forget_far(hwnd: HWND) {
+    FAR.with(|far| far.borrow_mut().remove(&(hwnd as usize)));
+}
+
+/// Where a far window's layout wants its left and top in its parent's
+/// client area, which the window itself cannot report.
+pub(crate) fn far_origin(hwnd: HWND) -> Option<(i32, i32)> {
+    far(hwnd).map(|far| (far.x, far.y))
+}
+
+/// Record whether `hwnd`, just moved to `(x, y)`, is far.
+fn track_far(hwnd: HWND, x: i32, y: i32) {
+    if NATIVE_TOPS.contains(&y) {
+        forget_far(hwnd);
+        return;
+    }
+    // SAFETY: The window was just positioned and is live.
+    let (parent, top) = unsafe { (GetParent(hwnd), client_rect_in_parent(hwnd).top) };
+    FAR.with(|far| {
+        far.borrow_mut().insert(
+            hwnd as usize,
+            Far {
+                parent: parent as usize,
+                x,
+                y,
+                top,
+            },
+        )
+    });
+}
+
+/// A child window's rectangle in its parent's client area.
+///
+/// # Safety
+/// `hwnd` must be a live window on this thread.
+unsafe fn client_rect_in_parent(hwnd: HWND) -> RECT {
+    let mut bounds = RECT::default();
+    // SAFETY: The caller guarantees the window; a RECT is two POINTs.
+    unsafe {
+        GetWindowRect(hwnd, &mut bounds);
+        MapWindowPoints(
+            null_mut(),
+            GetParent(hwnd),
+            (&mut bounds as *mut RECT).cast(),
+            2,
+        );
+    }
+    bounds
+}
+
+/// Follow a scroll of `window`'s children by `delta`: every far child moved
+/// with it. Move each one whose wanted top is now within reach there, and
+/// park again each one the scroll carried near the page. Returns the
+/// windows moved.
+fn settle_far(window: HWND, delta: i32, page: i32) -> Vec<HWND> {
+    let near = -FAR_MARGIN..=page.saturating_add(FAR_MARGIN);
+    let due: Vec<(usize, Far)> = FAR.with(|far| {
+        let mut far = far.borrow_mut();
+        far.iter_mut()
+            .filter(|(_, far)| far.parent == window as usize)
+            .filter_map(|(&hwnd, far)| {
+                far.y = far.y.saturating_add(delta);
+                far.top = far.top.saturating_add(delta);
+                (NATIVE_TOPS.contains(&far.y) || near.contains(&far.top)).then_some((hwnd, *far))
+            })
+            .collect()
+    });
+    let mut moved = Vec::with_capacity(due.len());
+    for (hwnd, far) in due {
+        let hwnd = hwnd as HWND;
+        // SAFETY: Validate the handle before moving it; a destroyed window
+        // fails both checks.
+        let live = unsafe { IsWindow(hwnd) != 0 && GetParent(hwnd) == window };
+        if !live {
+            forget_far(hwnd);
+            continue;
+        }
+        native::set_window_pos(
+            hwnd,
+            null_mut(),
+            far.x,
+            far.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        track_far(hwnd, far.x, far.y);
+        moved.push(hwnd);
+    }
+    moved
 }
 
 /// Whether `hwnd` sits directly below `after` among its siblings.

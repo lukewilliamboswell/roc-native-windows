@@ -62,8 +62,16 @@
   `(tick-interval MS coalesced)` lets specs budget the one sync that
   queued completions share, and the spec work report is now JSON lines
   with span timings and GDI and USER handle counts.
+* A change to one control lays out and moves only what it changed. A
+  column places only its changed children, and the ones after them only
+  when a height changes, and the controls that kept their place are not
+  checked again.
 
 == Fixes
+
+* Windows taller than about 32,000 pixels show their lower controls when
+  scrolled. Before, every control past that point piled up at the same
+  place, and every change moved them all again.
 
 * Checkboxes, radio buttons, group boxes and toolbars on tinted panels
   now use the panel background instead of a system-colored box.

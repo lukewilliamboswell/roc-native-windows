@@ -3,12 +3,13 @@
     (select-cell-range (data-grid "Stock counts") 2 "counted" 1 "counted")
     (paste-grid (data-grid "Stock counts") "6\n10\n")
     ; Two cells change: the sync visits and restyles two nodes, the grid
-    ; among them, and measures again only what changed. The full walk
-    ; visited 29 nodes, restyled 57 and made 20 layout visits.
+    ; among them, and measures and places again only the grid, whose size
+    ; holds. The full walk visited 29 nodes, restyled 57 and made 20
+    ; layout visits; before layout reused placements, 12.
     (expect-work
       (sync-visit <= 2)
       (style-visit <= 2)
-      (layout-visit <= 12)
+      (layout-visit <= 2)
       (set-window-pos = 0)
       (list-set-text <= 2))
     (expect-cell-text (data-grid "Stock counts") 1 "counted" "6")

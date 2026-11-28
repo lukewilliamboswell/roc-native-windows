@@ -43,9 +43,18 @@ does work in proportion to the change:
 * It lays the window out again only when a synced node's layout
   description changes: its text, label, children, visibility, size
   attributes, font or native metrics. The layout then reuses every
-  measurement except those of the changed nodes and their ancestors. A
-  resize, a DPI or font change, or a change made outside a sync, such as a
-  data grid's status line, lays the window out from scratch.
+  measurement and placement except those of the changed nodes and their
+  ancestors. A column places only its changed children, and the children
+  after them only while a height change moves them. A changed leaf outside
+  a row that measures as it did changes nothing above it, so only the leaf
+  is placed. Arrange then moves only the controls whose placement or place
+  in tab order changed. A resize, a DPI or font change, or a change made
+  outside a sync, such as a data grid's status line, lays the window out
+  from scratch.
+* `SetWindowPos` clamps a child's top to 16 bits, so in content taller
+  than about 32,000 pixels a control far from the page is parked at the
+  clamp. The surface records where its layout wants it, and a scroll that
+  brings it within reach moves it there.
 * It saves and restores focus only when a node's children change or the
   focused control or one of its ancestors changes.
 

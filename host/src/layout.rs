@@ -223,36 +223,206 @@ struct Measured {
     used: u64,
 }
 
-/// Measurements kept across layouts, so a layout after a small change
-/// measures only what changed. A measurement depends on its node's item,
-/// its subtree's items and the measurer, so the owner must `invalidate` a
-/// node whose item changed and every ancestor of it, and `clear` the memo
-/// when the font, DPI or anything else every node reads changes. `sweep`
-/// drops what the last layout did not use, such as removed nodes.
+/// The most measurements a node keeps, at different widths. A row
+/// measures a child at its inner width and places it at its own, and a
+/// scrollbar that comes or goes adds a width, so a few suffice.
+const WIDTHS: usize = 6;
+
+/// A placement that changed since the last layout, or whose place in tab
+/// order did, with the placement just before it in tab order (`None` for
+/// the first). Applying a layout's changes in order, each control moved to
+/// its rectangle and put right after `after`, leaves the controls exactly
+/// as a fresh layout's full placement list would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub(crate) placement: Placement,
+    pub(crate) after: Option<Key>,
+}
+
+/// Where the last layout placed a node, and what placing it gave.
+#[derive(Clone, Copy, Debug)]
+struct Record {
+    /// The node that placed it, and its index among that node's children.
+    parent: Option<Key>,
+    index: usize,
+    x: i32,
+    y: i32,
+    max_width: i32,
+    size: Size,
+    /// Its own placement and the one before it, for nodes that have one.
+    own: Option<(Placement, Option<Key>)>,
+    /// The last placement before its subtree in tab order.
+    before: Option<Key>,
+    /// The last placement in its subtree, if any.
+    last: Option<Key>,
+    /// The one child a panel or tab strip placed.
+    child: Option<Key>,
+}
+
+/// Why a node must be placed again.
+#[derive(Clone, Debug)]
+enum Dirty {
+    /// Its own item changed.
+    Whole,
+    /// Only these children (or nodes below them) changed.
+    Children(Vec<Key>),
+}
+
+/// Measurements and placements kept across layouts, so a layout after a
+/// small change measures and places only what changed.
+///
+/// A measurement depends on its node's item, its subtree's items and the
+/// measurer, so the owner must `invalidate` a node whose item changed and
+/// `invalidate_above` each ancestor of it, and `clear` the memo when the
+/// font, DPI or anything else every node reads changes. `retain` drops
+/// removed nodes.
+///
+/// A placement depends on the node's measurement and where its parent put
+/// it. A clean node placed at the same point, width and place in tab order
+/// keeps its whole subtree's placements, so the layout skips it. A column
+/// whose children changed places only those children, and the ones after
+/// them only while the changed ones' heights moved them. A changed leaf
+/// outside a row that measures as it did at every width its ancestors
+/// asked for changes nothing above it, so the layout places only the leaf.
 #[derive(Default)]
 pub(crate) struct Memo {
     entries: HashMap<Key, Vec<Measured>>,
+    placed: HashMap<Key, Record>,
+    dirty: HashMap<Key, Dirty>,
+    /// The measurements invalidated since the last layout, which a leaf
+    /// that measures as before gives back to its ancestors.
+    stale: HashMap<Key, Vec<Measured>>,
+    /// Nodes that dropped a measurement to keep at most `WIDTHS`, so their
+    /// stale measurements may not be every one their ancestors used.
+    evicted: std::collections::HashSet<Key>,
+    /// Children that a panel or tab strip stopped placing since the owner
+    /// last took them.
+    gone: Vec<Key>,
     generation: u64,
 }
 
 impl Memo {
+    /// `key`'s own item changed.
     pub(crate) fn invalidate(&mut self, key: Key) {
-        self.entries.remove(&key);
+        self.stash(key);
+        self.dirty.insert(key, Dirty::Whole);
+    }
+
+    fn stash(&mut self, key: Key) {
+        if let Some(entries) = self.entries.remove(&key) {
+            self.stale.entry(key).or_insert(entries);
+        }
+    }
+
+    /// Something at or below `child`, a child of `key`, changed.
+    pub(crate) fn invalidate_above(&mut self, key: Key, child: Key) {
+        self.stash(key);
+        match self.dirty.get_mut(&key) {
+            Some(Dirty::Whole) => {}
+            Some(Dirty::Children(children)) => children.push(child),
+            None => {
+                self.dirty.insert(key, Dirty::Children(vec![child]));
+            }
+        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.placed.clear();
+        self.dirty.clear();
+        self.stale.clear();
+        self.evicted.clear();
+        self.gone.clear();
     }
 
-    /// Drop the measurements the last layout did not use.
-    pub(crate) fn sweep(&mut self) {
-        let generation = self.generation;
-        self.entries.retain(|_, entries| {
-            entries.retain(|entry| entry.used == generation);
-            !entries.is_empty()
-        });
+    /// The children a panel or tab strip stopped placing, whose subtrees
+    /// no layout places now.
+    pub(crate) fn take_gone(&mut self) -> Vec<Key> {
+        std::mem::take(&mut self.gone)
+    }
+
+    /// Whether a layout has nothing to reuse.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.placed.is_empty() && self.entries.is_empty()
+    }
+
+    /// Keep only the nodes `keep` names, dropping removed ones.
+    pub(crate) fn retain(&mut self, keep: impl Fn(Key) -> bool) {
+        self.entries.retain(|&key, _| keep(key));
+        self.placed.retain(|&key, _| keep(key));
+        self.dirty.retain(|&key, _| keep(key));
+        self.stale.retain(|&key, _| keep(key));
+        self.evicted.retain(|&key| keep(key));
+    }
+
+    /// Forget the stale measurements once a layout has measured again
+    /// everything they described.
+    fn discard_stale(&mut self) {
+        for (key, _) in self.stale.drain() {
+            self.evicted.remove(&key);
+        }
+    }
+
+    /// Every placement of the last layout of `root`, in tab order, as a
+    /// fresh layout's `place_root` would list them.
+    pub(crate) fn placements<S: Source>(&self, source: &S, root: Key) -> Vec<Placement> {
+        let mut out = Vec::new();
+        self.collect(source, root, &mut out);
+        out
+    }
+
+    fn collect<S: Source>(&self, source: &S, key: Key, out: &mut Vec<Placement>) {
+        let own = self
+            .placed
+            .get(&key)
+            .and_then(|record| record.own)
+            .map(|own| own.0);
+        match source.item(key) {
+            Item::Skip => {}
+            Item::Leaf(_) => out.extend(own),
+            Item::Panel { child, .. } => {
+                if let Some(child) = child {
+                    self.collect(source, child, out);
+                }
+                out.extend(own);
+            }
+            Item::DropTarget { children, .. } => {
+                for &child in children {
+                    self.collect(source, child, out);
+                }
+                out.extend(own);
+            }
+            Item::Tabs { panel, .. } => {
+                out.extend(own);
+                self.collect(source, panel, out);
+            }
+            Item::Stack { children, .. } => {
+                for &child in children {
+                    self.collect(source, child, out);
+                }
+            }
+        }
     }
 }
+
+/// Where a parent places a child: the parent and the child's index among
+/// its children.
+#[derive(Clone, Copy)]
+struct Link {
+    parent: Option<Key>,
+    index: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Layouts that placed only their changed leaves, for test coverage.
+    static SETTLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+const ROOT: Link = Link {
+    parent: None,
+    index: 0,
+};
 
 /// One layout of one tree. Reuse it for several widths of the same tree,
 /// as the scrollbar loop in `arrange` does, to share measurements.
@@ -261,6 +431,10 @@ pub(crate) struct Layout<'a, S, M> {
     measure: &'a mut M,
     dpi: u32,
     memo: Memo,
+    /// The last placement in tab order so far.
+    prev: Option<Key>,
+    /// Inside a subtree that moved in tab order, every placement is a change.
+    replay: u32,
     #[cfg(test)]
     frames: Vec<Frame>,
 }
@@ -279,30 +453,155 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             measure,
             dpi,
             memo,
+            prev: None,
+            replay: 0,
             #[cfg(test)]
             frames: Vec::new(),
         }
     }
 
-    /// The measurements this layout made and used, for the next one.
+    /// The measurements and placements this layout kept, for the next one.
     pub(crate) fn into_memo(self) -> Memo {
         self.memo
     }
 
-    /// Place `root` at the origin within `max_width`, appending to `out` in
-    /// tab order. Returns the content's size.
+    /// Place `root` at the origin within `max_width`, appending every
+    /// placement to `out` in tab order. Returns the content's size.
+    #[cfg(test)]
     pub(crate) fn place_root(
         &mut self,
         root: Key,
         max_width: i32,
         out: &mut Vec<Placement>,
     ) -> (i32, i32) {
-        let size = self.place(root, max_width, 0, 0, out);
+        let _span = crate::work::span(crate::work::Span::Layout);
+        let size = self.place_changes(root, max_width, &mut Vec::new());
+        out.extend(self.memo.placements(self.source, root));
+        size
+    }
+
+    /// Place `root` at the origin within `max_width`, appending to `out`
+    /// only the placements that differ from the last layout's, in tab
+    /// order. A fresh layout lists every placement. Returns the content's
+    /// size.
+    pub(crate) fn place_changes(
+        &mut self,
+        root: Key,
+        max_width: i32,
+        out: &mut Vec<Change>,
+    ) -> (i32, i32) {
+        let _span = crate::work::span(crate::work::Span::Layout);
+        self.prev = None;
+        self.replay = 0;
+        if let Some(size) = self.settle(root, max_width, out) {
+            return (size.width, size.height);
+        }
+        let size = self.place(root, ROOT, max_width, 0, 0, out);
+        self.memo.discard_stale();
         (size.width, size.height)
+    }
+
+    /// Place only the changed leaves when none of them changes anything
+    /// above it: each sits outside a row, which reads a text's lines and a
+    /// child's stretch directly, and measures as before at every width its
+    /// ancestors measured it at and at its own place. Then every ancestor
+    /// keeps its measurements and placement, and the content keeps its
+    /// size. `None` when the change is anything else.
+    fn settle(&mut self, root: Key, max_width: i32, out: &mut Vec<Change>) -> Option<Size> {
+        let top = *self.memo.placed.get(&root)?;
+        if top.parent.is_some() || top.max_width != max_width || (top.x, top.y) != (0, 0) {
+            return None;
+        }
+        let leaves: Vec<Key> = self
+            .memo
+            .dirty
+            .iter()
+            .filter(|(_, dirty)| matches!(dirty, Dirty::Whole))
+            .map(|(&key, _)| key)
+            .collect();
+        if leaves.is_empty() || leaves.len() > 8 {
+            return None;
+        }
+        // Every mark must be one of the leaves or on a leaf's path to the
+        // root through the nodes that placed it.
+        let mut above = std::collections::HashSet::new();
+        for &leaf in &leaves {
+            let record = self.memo.placed.get(&leaf)?;
+            if record.own.is_none()
+                || !matches!(self.source.item(leaf), Item::Leaf(_))
+                || self.memo.evicted.contains(&leaf)
+            {
+                return None;
+            }
+            if let Some(parent) = record.parent
+                && matches!(self.source.item(parent), Item::Stack { row: true, .. })
+            {
+                return None;
+            }
+            let (mut child, mut at) = (leaf, record.parent);
+            while let Some(parent) = at {
+                match self.memo.dirty.get(&parent) {
+                    Some(Dirty::Children(children)) if children.contains(&child) => {}
+                    _ => return None,
+                }
+                above.insert(parent);
+                child = parent;
+                at = self.memo.placed.get(&parent)?.parent;
+            }
+            if child != root {
+                return None;
+            }
+        }
+        let marked = |key: &Key| leaves.contains(key) || above.contains(key);
+        if !self.memo.dirty.iter().all(|(key, dirty)| {
+            marked(key)
+                && match dirty {
+                    Dirty::Whole => true,
+                    Dirty::Children(children) => children.iter().all(marked),
+                }
+        }) {
+            return None;
+        }
+        for &leaf in &leaves {
+            let record = self.memo.placed[&leaf];
+            let widths: Vec<(i32, Size)> = self
+                .memo
+                .stale
+                .get(&leaf)?
+                .iter()
+                .map(|entry| (entry.max_width, entry.size))
+                .chain([(record.max_width, record.size)])
+                .collect();
+            for (width, size) in widths {
+                if self.measured(leaf, width).size != size {
+                    return None;
+                }
+            }
+        }
+        for &leaf in &leaves {
+            let record = self.memo.placed[&leaf];
+            self.prev = record.before;
+            let link = Link {
+                parent: record.parent,
+                index: record.index,
+            };
+            self.place(leaf, link, record.max_width, record.x, record.y, out);
+        }
+        for key in above {
+            self.memo.dirty.remove(&key);
+            if let Some(entries) = self.memo.stale.remove(&key) {
+                self.memo.entries.insert(key, entries);
+            }
+        }
+        self.memo.discard_stale();
+        #[cfg(test)]
+        SETTLED.with(|settled| settled.set(settled.get() + 1));
+        Some(top.size)
     }
 
     /// The size `root` takes within `max_width`, placing nothing.
     pub(crate) fn measure_root(&mut self, root: Key, max_width: i32) -> (i32, i32) {
+        let _span = crate::work::span(crate::work::Span::Layout);
         let size = self.measured(root, max_width).size;
         (size.width, size.height)
     }
@@ -327,7 +626,14 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             parts,
             used: self.memo.generation,
         };
-        self.memo.entries.entry(key).or_default().push(entry);
+        let entries = self.memo.entries.entry(key).or_default();
+        if entries.len() >= WIDTHS
+            && let Some(oldest) = (0..entries.len()).min_by_key(|&index| entries[index].used)
+        {
+            entries.swap_remove(oldest);
+            self.memo.evicted.insert(key);
+        }
+        entries.push(entry);
         entry
     }
 
@@ -336,71 +642,308 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             return hit;
         }
         let item = self.source.item(key);
-        let (size, parts) = self.eval(key, &item, max_width, None);
+        let (size, parts, _) = self.eval(key, &item, max_width, None);
         self.remember(key, max_width, size, parts)
     }
 
+    /// Place `key` at `(x, y)` within `max_width`, appending the placements
+    /// in its subtree that changed. A clean node at its last point, width
+    /// and place in tab order keeps its subtree as it is.
     fn place(
         &mut self,
         key: Key,
+        link: Link,
         max_width: i32,
         x: i32,
         y: i32,
-        out: &mut Vec<Placement>,
+        out: &mut Vec<Change>,
     ) -> Size {
-        let item = self.source.item(key);
-        if matches!(item, Item::Leaf(_) | Item::Skip) {
-            let measured = self.measured(key, max_width);
-            if matches!(item, Item::Leaf(_)) {
-                let parts = measured.parts;
-                out.push(Placement {
-                    key,
-                    x,
-                    y,
-                    width: measured.size.width,
-                    height: measured.size.height,
-                    label_height: parts.label_height,
-                    detail_height: parts.detail_height,
-                    chooser_width: parts.chooser_width,
-                    chooser_height: parts.chooser_height,
-                });
+        let before = self.prev;
+        let dirty = self.memo.dirty.remove(&key);
+        let record = self.memo.placed.get(&key).copied();
+        let in_order =
+            record.is_some_and(|record| record.parent == link.parent && record.before == before);
+        let old =
+            record.filter(|record| record.parent == link.parent && record.max_width == max_width);
+        let at_rest = old.is_some_and(|record| (record.x, record.y) == (x, y));
+        if let Some(record) = old
+            && dirty.is_none()
+            && at_rest
+            && in_order
+            && self.replay == 0
+        {
+            if let Some(record) = self.memo.placed.get_mut(&key) {
+                record.index = link.index;
             }
-            return measured.size;
+            self.prev = record.last.or(before);
+            return record.size;
         }
-        let (size, parts) = self.eval(key, &item, max_width, Some((x, y, out)));
-        if self.lookup(key, max_width).is_none() {
-            self.remember(key, max_width, size, parts);
+        // A subtree that moved in tab order lists every placement in it,
+        // so the caller relinks all of its controls, not just the first.
+        let replay = !in_order;
+        self.replay += u32::from(replay);
+        let whole = matches!(dirty, Some(Dirty::Whole)) || old.is_none();
+        let item = self.source.item(key);
+        let (size, own) = match &item {
+            Item::Leaf(_) | Item::Skip => {
+                let measured = self.measured(key, max_width);
+                let own = matches!(item, Item::Leaf(_)).then(|| {
+                    let parts = measured.parts;
+                    let placement = Placement {
+                        key,
+                        x,
+                        y,
+                        width: measured.size.width,
+                        height: measured.size.height,
+                        label_height: parts.label_height,
+                        detail_height: parts.detail_height,
+                        chooser_width: parts.chooser_width,
+                        chooser_height: parts.chooser_height,
+                    };
+                    self.emit(key, placement, dirty.is_some(), out)
+                });
+                (measured.size, own)
+            }
+            &Item::Stack {
+                row,
+                padding,
+                children,
+                ..
+            } if !row && at_rest && in_order && self.replay == 0 => {
+                let sparse = match dirty {
+                    Some(Dirty::Children(changed)) => old
+                        .and_then(|old| self.sparse(key, changed, children, old, padding, x, out)),
+                    _ => None,
+                };
+                match sparse {
+                    Some(size) => (size, None),
+                    None => {
+                        let (size, _, own) =
+                            self.eval(key, &item, max_width, Some((x, y, out, whole)));
+                        (size, own)
+                    }
+                }
+            }
+            _ => {
+                let (size, _, own) = self.eval(key, &item, max_width, Some((x, y, out, whole)));
+                (size, own)
+            }
+        };
+        self.replay -= u32::from(replay);
+        if !matches!(item, Item::Leaf(_) | Item::Skip) && self.lookup(key, max_width).is_none() {
+            self.remember(key, max_width, size, Parts::default());
         }
+        let last = if self.prev == before { None } else { self.prev };
+        let child = match &item {
+            Item::Panel { child, .. } => *child,
+            Item::Tabs { panel, .. } => Some(*panel),
+            _ => None,
+        };
+        // A child a panel or tab strip no longer places keeps its windows
+        // where they were, so forget its place: placed again, it lists its
+        // whole subtree.
+        if let Some(gone) = record.and_then(|record| record.child)
+            && child != Some(gone)
+        {
+            self.memo.placed.remove(&gone);
+            self.memo.gone.push(gone);
+        }
+        self.memo.placed.insert(
+            key,
+            Record {
+                parent: link.parent,
+                index: link.index,
+                x,
+                y,
+                max_width,
+                size,
+                own,
+                before,
+                last,
+                child,
+            },
+        );
         size
+    }
+
+    /// List `key`'s own placement if it changed, or if `force`, and make it
+    /// the last placement so far.
+    fn emit(
+        &mut self,
+        key: Key,
+        placement: Placement,
+        force: bool,
+        out: &mut Vec<Change>,
+    ) -> (Placement, Option<Key>) {
+        let after = self.prev;
+        let own = (placement, after);
+        let old = self.memo.placed.get(&key).and_then(|record| record.own);
+        if force || self.replay > 0 || old != Some(own) {
+            out.push(Change { placement, after });
+        }
+        self.prev = Some(key);
+        own
+    }
+
+    /// The last placement before `children[index]` in tab order, from the
+    /// records of the siblings before it, or `before` the column.
+    fn last_before(
+        &self,
+        key: Key,
+        children: &[Key],
+        index: usize,
+        before: Option<Key>,
+    ) -> Option<Key> {
+        children[..index]
+            .iter()
+            .rev()
+            .find_map(|child| {
+                self.memo
+                    .placed
+                    .get(child)
+                    .filter(|record| record.parent == Some(key))
+                    .and_then(|record| record.last)
+            })
+            .or(before)
+    }
+
+    /// Place again only the changed children of a column that is itself in
+    /// place, and the children after them while the changed ones' heights
+    /// move them. `None` when the records do not describe the column as it
+    /// is, which the full placement then handles.
+    #[allow(clippy::too_many_arguments)]
+    fn sparse(
+        &mut self,
+        key: Key,
+        changed: Vec<Key>,
+        children: &[Key],
+        old: Record,
+        padding: i32,
+        x: i32,
+        out: &mut Vec<Change>,
+    ) -> Option<Size> {
+        let padding = self.dip(padding.clamp(0, 4096));
+        let inner = (old.max_width - padding * 2).max(1);
+        let mut marks = Vec::with_capacity(changed.len());
+        for child in changed {
+            let record = self.memo.placed.get(&child)?;
+            if record.parent != Some(key) || children.get(record.index) != Some(&child) {
+                return None;
+            }
+            marks.push(record.index);
+        }
+        marks.sort_unstable();
+        marks.dedup();
+        // Every child must have its record before anything is placed, so
+        // a column that cannot be placed sparsely is left untouched.
+        crate::work::count(crate::work::Op::LayoutVisit);
+        let content = old.size.width - padding * 2;
+        let (mut widest, mut narrowed, mut rigid, mut rescan) = (0, false, old.size.rigid, false);
+        // While the children placed so far moved the next one, by height
+        // or by a new last placement before it, place it too.
+        let (mut delta, mut relink) = (0, false);
+        let mut next = 0;
+        let mut index = marks[0];
+        self.prev = self.last_before(key, children, index, old.before);
+        while index < children.len() {
+            let calm = delta == 0 && !relink;
+            if calm && next < marks.len() && index < marks[next] {
+                index = marks[next];
+                self.prev = self.last_before(key, children, index, old.before);
+            } else if calm && next >= marks.len() {
+                break;
+            }
+            if next < marks.len() && marks[next] == index {
+                next += 1;
+            }
+            let child = children[index];
+            let Some(record) = self
+                .memo
+                .placed
+                .get(&child)
+                .copied()
+                .filter(|record| record.parent == Some(key))
+            else {
+                // Only nodes that take no room have no record here.
+                debug_assert!(matches!(self.source.item(child), Item::Skip));
+                index += 1;
+                continue;
+            };
+            let link = Link {
+                parent: Some(key),
+                index,
+            };
+            let size = self.place(child, link, inner, x + padding, record.y + delta, out);
+            delta += size.height - record.size.height;
+            relink = self.prev != record.last.or(record.before);
+            widest = widest.max(size.width);
+            narrowed |= record.size.width == content && size.width < content;
+            if size.rigid != record.size.rigid {
+                rigid &= size.rigid;
+                rescan |= size.rigid;
+            }
+            index += 1;
+        }
+        let mut width = if widest >= content || !narrowed {
+            widest.max(content)
+        } else {
+            rescan = true;
+            content
+        };
+        if rescan {
+            // A child that narrowed from the widest, or became rigid, needs
+            // every sibling's size.
+            (width, rigid) = (0, true);
+            for child in children {
+                if let Some(record) = self
+                    .memo
+                    .placed
+                    .get(child)
+                    .filter(|record| record.parent == Some(key))
+                {
+                    width = width.max(record.size.width);
+                    rigid &= record.size.rigid;
+                }
+            }
+        }
+        self.prev = self.last_before(key, children, children.len(), old.before);
+        Some(Size {
+            width: width + padding * 2,
+            height: old.size.height + delta,
+            rigid,
+        })
     }
 
     /// Size a child, placing it too when `at` is given.
     fn child(
         &mut self,
         key: Key,
+        link: Link,
         max_width: i32,
         x: i32,
         y: i32,
-        out: &mut Option<&mut Vec<Placement>>,
+        out: &mut Option<&mut Vec<Change>>,
     ) -> Size {
         match out {
-            Some(out) => self.place(key, max_width, x, y, out),
+            Some(out) => self.place(key, link, max_width, x, y, out),
             None => self.measured(key, max_width).size,
         }
     }
 
-    /// Lay out one node. With `at`, also place it and its subtree.
+    /// Lay out one node. With `at`, also place it and its subtree, listing
+    /// its own placement when it changed or when `at` forces it, and return
+    /// that placement.
     fn eval(
         &mut self,
         key: Key,
         item: &Item<'_>,
         max_width: i32,
-        at: Option<(i32, i32, &mut Vec<Placement>)>,
-    ) -> (Size, Parts) {
+        at: Option<(i32, i32, &mut Vec<Change>, bool)>,
+    ) -> (Size, Parts, Option<(Placement, Option<Key>)>) {
         crate::work::count(crate::work::Op::LayoutVisit);
-        let (x, y, mut out) = match at {
-            Some((x, y, out)) => (x, y, Some(out)),
-            None => (0, 0, None),
+        let (x, y, mut out, force) = match at {
+            Some((x, y, out, force)) => (x, y, Some(out), force),
+            None => (0, 0, None, false),
         };
         let none = Parts::default();
         match item {
@@ -411,6 +954,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     rigid: true,
                 },
                 none,
+                None,
             ),
             &Item::Panel {
                 padding,
@@ -425,7 +969,13 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         height: 0,
                         rigid: true,
                     },
-                    |child| self.child(child, inner, x + padding, y + padding, &mut out),
+                    |child| {
+                        let link = Link {
+                            parent: Some(key),
+                            index: 0,
+                        };
+                        self.child(child, link, inner, x + padding, y + padding, &mut out)
+                    },
                 );
                 let natural = content.width + padding * 2;
                 let width = if fill {
@@ -439,7 +989,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     height,
                     rigid: content.rigid && !fill && natural <= max_width,
                 };
-                if let Some(out) = out {
+                let own = out.map(|out| {
                     #[cfg(test)]
                     self.frame(
                         key,
@@ -452,7 +1002,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         0,
                         vec![(x + padding, y + padding, content.width, content.height)],
                     );
-                    out.push(Placement {
+                    let placement = Placement {
                         key,
                         x,
                         y,
@@ -462,9 +1012,10 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         detail_height: 0,
                         chooser_width: 0,
                         chooser_height: 0,
-                    });
-                }
-                (size, none)
+                    };
+                    self.emit(key, placement, force, out)
+                });
+                (size, none, own)
             }
             &Item::DropTarget { font, children } => {
                 let inset = self.dip(12);
@@ -473,14 +1024,18 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     .max(self.measure.line_height(font) + self.dip(6));
                 let inner = (max_width - inset * 2).max(1);
                 let mut height = header;
-                for &child in children {
+                for (index, &child) in children.iter().enumerate() {
+                    let link = Link {
+                        parent: Some(key),
+                        index,
+                    };
                     height += self
-                        .child(child, inner, x + inset, y + height, &mut out)
+                        .child(child, link, inner, x + inset, y + height, &mut out)
                         .height;
                 }
                 height += inset;
-                if let Some(out) = out {
-                    out.push(Placement {
+                let own = out.map(|out| {
+                    let placement = Placement {
                         key,
                         x,
                         y,
@@ -490,8 +1045,9 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         detail_height: 0,
                         chooser_width: 0,
                         chooser_height: 0,
-                    });
-                }
+                    };
+                    self.emit(key, placement, force, out)
+                });
                 (
                     Size {
                         width: max_width,
@@ -499,6 +1055,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         rigid: false,
                     },
                     none,
+                    own,
                 )
             }
             Item::Tabs { font, label, panel } => {
@@ -507,8 +1064,8 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 let label_height = self.label_height(key, font, label.as_deref(), max_width);
                 let header = top.max(self.measure.line_height(font) + self.dip(5));
                 let inset = self.dip(8);
-                if let Some(out) = out.as_deref_mut() {
-                    out.push(Placement {
+                let own = out.as_deref_mut().map(|out| {
+                    let placement = Placement {
                         key,
                         x,
                         y,
@@ -518,11 +1075,17 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         detail_height: 0,
                         chooser_width: 0,
                         chooser_height: 0,
-                    });
-                }
+                    };
+                    self.emit(key, placement, force, out)
+                });
                 let page_width = (right - left - inset * 2).max(1);
+                let link = Link {
+                    parent: Some(key),
+                    index: 0,
+                };
                 let page = self.child(
                     panel,
+                    link,
                     page_width,
                     x + left + inset,
                     y + label_height + header + inset,
@@ -538,9 +1101,13 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         label_height,
                         ..none
                     },
+                    own,
                 )
             }
-            Item::Leaf(leaf) => self.leaf(key, leaf, max_width),
+            Item::Leaf(leaf) => {
+                let (size, parts) = self.leaf(key, leaf, max_width);
+                (size, parts, None)
+            }
             &Item::Stack {
                 row,
                 padding,
@@ -551,10 +1118,11 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 let padding = self.dip(padding.clamp(0, 4096));
                 let spacing = self.dip(spacing.clamp(0, 4096));
                 let inner = (max_width - padding * 2).max(1);
-                let children: Vec<Key> = children
+                let children: Vec<(usize, Key)> = children
                     .iter()
                     .copied()
-                    .filter(|&child| !matches!(self.source.item(child), Item::Skip))
+                    .enumerate()
+                    .filter(|&(_, child)| !matches!(self.source.item(child), Item::Skip))
                     .collect();
                 let breakpoint = self.dip(stack_below.clamp(0, 4096));
                 if !row || max_width < breakpoint {
@@ -567,6 +1135,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                             ..size
                         },
                         none,
+                        None,
                     );
                 }
                 (
@@ -575,6 +1144,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         &mut out,
                     ),
                     none,
+                    None,
                 )
             }
         }
@@ -584,7 +1154,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
     fn row(
         &mut self,
         key: Key,
-        children: &[Key],
+        children: &[(usize, Key)],
         inner: i32,
         padding: i32,
         spacing: i32,
@@ -592,7 +1162,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         y: i32,
         max_width: i32,
         breakpoint: i32,
-        out: &mut Option<&mut Vec<Placement>>,
+        out: &mut Option<&mut Vec<Change>>,
     ) -> Size {
         let _ = (key, max_width);
         let count = i32::try_from(children.len()).unwrap_or(i32::MAX);
@@ -601,14 +1171,14 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         // width to edit boxes, which benefit from stretching.
         let flex: Vec<bool> = children
             .iter()
-            .map(|&child| self.source.flex(child))
+            .map(|&(_, child)| self.source.flex(child))
             .collect();
         let flex_count = flex.iter().filter(|&&flex| flex).count() as i32;
         let mut rigid = flex_count == 0;
         let preferred: Vec<i32> = children
             .iter()
             .zip(&flex)
-            .map(|(&child, &flex)| {
+            .map(|(&(_, child), &flex)| {
                 // A stretched child takes the leftover width, so its own
                 // width is never used. The reference measures it anyway;
                 // measuring is pure, so skipping it changes nothing.
@@ -664,10 +1234,14 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let mut height = 0;
         #[cfg(test)]
         let mut rects = Vec::new();
-        for ((&child, preferred), flex) in children.iter().zip(preferred).zip(flex) {
+        for ((&(index, child), preferred), flex) in children.iter().zip(preferred).zip(flex) {
             let available = if flex { flex_width } else { preferred }.min(room).max(1);
             let cx = x + padding + width;
-            let size = self.child(child, available, cx, y + padding, out);
+            let link = Link {
+                parent: Some(key),
+                index,
+            };
+            let size = self.child(child, link, available, cx, y + padding, out);
             #[cfg(test)]
             rects.push((cx, y + padding, size.width, size.height));
             width += size.width + spacing;
@@ -701,14 +1275,14 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
     fn column(
         &mut self,
         key: Key,
-        children: &[Key],
+        children: &[(usize, Key)],
         inner: i32,
         padding: i32,
         spacing: i32,
         x: i32,
         y: i32,
         max_width: i32,
-        out: &mut Option<&mut Vec<Placement>>,
+        out: &mut Option<&mut Vec<Change>>,
     ) -> Size {
         let _ = (key, max_width);
         let mut width = 0;
@@ -716,9 +1290,13 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let mut rigid = true;
         #[cfg(test)]
         let mut rects = Vec::new();
-        for &child in children {
+        for &(index, child) in children {
             let cy = y + padding + height;
-            let size = self.child(child, inner, x + padding, cy, out);
+            let link = Link {
+                parent: Some(key),
+                index,
+            };
+            let size = self.child(child, link, inner, x + padding, cy, out);
             #[cfg(test)]
             rects.push((x + padding, cy, size.width, size.height));
             height = height.saturating_add(size.height + spacing);
@@ -954,6 +1532,13 @@ impl TextCache {
     pub(crate) fn sweep(&mut self) {
         let generation = self.generation;
         self.texts.retain(|_, entry| entry.used == generation);
+    }
+
+    /// Keep only the texts of nodes `keep` names. A layout that skips
+    /// unchanged nodes reads only some texts, so after one the owner drops
+    /// removed nodes' texts this way instead of with `sweep`.
+    pub(crate) fn retain(&mut self, keep: impl Fn(Key) -> bool) {
+        self.texts.retain(|id, _| keep(id.key));
     }
 
     pub(crate) fn clear(&mut self) {

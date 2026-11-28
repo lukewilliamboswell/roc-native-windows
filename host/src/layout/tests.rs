@@ -814,10 +814,57 @@ fn planted(specs: &[Spec]) -> bool {
 }
 
 /// One change to a generated tree for the memo test: a node's shape
-/// replaced, or a node and its subtree removed.
-fn mutate(rng: &mut Rng, specs: &mut Vec<Spec>) -> Key {
+/// replaced, a leaf inserted, a node moved among its siblings, or a node
+/// and its subtree removed. Returns the node whose own item changed.
+fn mutate(rng: &mut Rng, specs: &mut Vec<Spec>, next: &mut Key) -> Key {
     let index = rng.index(specs.len());
     let key = specs[index].key;
+    let parent = specs[index].parent;
+    let holds = matches!(specs[index].shape, Shape::Stack { .. } | Shape::DropTarget);
+    match rng.below(10) {
+        // A new leaf, first or after the node's last descendant.
+        0 if holds => {
+            let first = rng.chance(50);
+            let at = if first {
+                index + 1
+            } else {
+                subtree_end(specs, index)
+            };
+            let new = *next;
+            *next += 1;
+            specs.insert(
+                at,
+                Spec {
+                    key: new,
+                    parent: Some(key),
+                    shape: leaf(rng),
+                },
+            );
+            return key;
+        }
+        // Move the node's subtree before its parent's first child.
+        1 if parent.is_some() => {
+            let parent = parent.unwrap();
+            let parent_index = specs.iter().position(|spec| spec.key == parent).unwrap();
+            let end = subtree_end(specs, index);
+            let moved: Vec<Spec> = specs.drain(index..end).collect();
+            for (offset, spec) in moved.into_iter().enumerate() {
+                specs.insert(parent_index + 1 + offset, spec);
+            }
+            return parent;
+        }
+        // A caption of the same shape, as a counter that ticks over does.
+        2..=4 => {
+            if let Shape::Leaf { caption, .. } = &mut specs[index].shape {
+                *caption = caption
+                    .chars()
+                    .map(|c| if c.is_whitespace() { c } else { 'o' })
+                    .collect();
+                return key;
+            }
+        }
+        _ => {}
+    }
     match &mut specs[index].shape {
         Shape::Leaf { .. } => specs[index].shape = leaf(rng),
         Shape::Stack {
@@ -827,58 +874,224 @@ fn mutate(rng: &mut Rng, specs: &mut Vec<Spec>) -> Key {
             *spacing = rng.range(0, 12);
         }
         Shape::Panel { padding, fill } => {
-            *padding = rng.range(0, 16);
+            *padding = rng.range(0, 24);
             *fill = rng.chance(30);
         }
         _ if index > 0 => {
-            let parent = specs[index].parent.unwrap();
-            specs.remove(index);
-            return parent;
+            let end = subtree_end(specs, index);
+            specs.drain(index..end);
+            return parent.unwrap();
         }
         _ => {}
     }
     key
 }
 
+/// The index just past the subtree of `specs[index]`, which preorder keeps
+/// contiguous.
+fn subtree_end(specs: &[Spec], index: usize) -> usize {
+    let mut inside = vec![specs[index].key];
+    let mut end = index + 1;
+    while end < specs.len()
+        && specs[end]
+            .parent
+            .is_some_and(|parent| inside.contains(&parent))
+    {
+        inside.push(specs[end].key);
+        end += 1;
+    }
+    end
+}
+
+/// Apply a layout's changes to `native`, a model of the controls in their
+/// sibling order: each control moves to its placement, right after the
+/// control its change names. Then drop the controls the layout no longer
+/// places, as a removed node's window is destroyed.
+fn apply(
+    native: &mut Vec<Placement>,
+    changes: &[Change],
+    live: &[Placement],
+) -> Result<(), String> {
+    for change in changes {
+        native.retain(|placed| placed.key != change.placement.key);
+        let at = match change.after {
+            None => 0,
+            Some(after) => {
+                1 + native
+                    .iter()
+                    .position(|placed| placed.key == after)
+                    .ok_or_else(|| format!("{change:?} follows a control not placed"))?
+            }
+        };
+        native.insert(at, change.placement);
+    }
+    native.retain(|placed| live.iter().any(|live| live.key == placed.key));
+    Ok(())
+}
+
 // The memo a sync keeps across arranges must give exactly a fresh
 // layout's placements once the changed node and its ancestors are
 // invalidated, at the same width or a new one, as Surface::arrange relies
-// on after an incremental sync.
+// on after an incremental sync. Its changes, applied in order to the
+// controls the last layout left, must leave them in exactly the fresh
+// layout's order and places.
 #[test]
 fn resumed_memo_matches_a_fresh_layout() {
     let seed = rng::seed() ^ 0x3e30;
     let mut rng = Rng::new(seed);
+    let (mut skipped, mut visits, mut fresh_visits) = (0u64, 0u64, 0u64);
     for iteration in 0..rng::iterations(2000) / 4 {
         let (mut specs, case) = case(&mut rng);
+        let mut next = specs.iter().map(|spec| spec.key).max().unwrap_or(0) + 1;
         let mut memo = Memo::default();
+        let mut native = Vec::new();
         let mut width = case.width;
-        for step in 0..6 {
+        // Some cases invalidate every ancestor as changed in itself, the
+        // way a full re-placement treats them.
+        let coarse = rng.chance(15);
+        for step in 0..8 {
             let tree = Tree::build(&specs);
             let Some(root) = tree.root else { break };
             let mut fake = Fake::default();
-            let mut out = Vec::new();
-            let mut layout = Layout::resume(&tree, &mut fake, case.dpi, memo);
-            let size = layout.place_root(root, width, &mut out);
-            memo = layout.into_memo();
-            memo.sweep();
+            let mut changes = Vec::new();
+            let (size, work) = crate::work::measure(|| {
+                let mut layout =
+                    Layout::resume(&tree, &mut fake, case.dpi, std::mem::take(&mut memo));
+                let size = layout.place_changes(root, width, &mut changes);
+                memo = layout.into_memo();
+                size
+            });
             let (fresh_size, fresh, _, _) = optimised(&tree, Case { width, ..case });
-            assert_eq!(
-                (size, &out),
-                (fresh_size, &fresh),
-                "iteration {iteration} step {step} (ROC_HOST_SEED={:#x}): a resumed memo placed differently",
+            let all = memo.placements(&tree, root);
+            let context = format!(
+                "iteration {iteration} step {step} (ROC_HOST_SEED={:#x})",
                 seed ^ 0x3e30
             );
-            // Change one node and invalidate it and its ancestors.
-            let parents: BTreeMap<Key, Option<Key>> =
-                specs.iter().map(|spec| (spec.key, spec.parent)).collect();
-            let mut at = Some(mutate(&mut rng, &mut specs));
-            while let Some(key) = at {
-                memo.invalidate(key);
-                at = parents.get(&key).copied().flatten();
+            assert_eq!(
+                (size, &all),
+                (fresh_size, &fresh),
+                "{context}: a resumed memo placed differently",
+            );
+            let before: Vec<Key> = native.iter().map(|placed: &Placement| placed.key).collect();
+            if let Err(problem) = apply(&mut native, &changes, &fresh) {
+                let keys: Vec<(Key, Option<Key>)> = changes
+                    .iter()
+                    .map(|change| (change.placement.key, change.after))
+                    .collect();
+                let order: Vec<Key> = fresh.iter().map(|placed| placed.key).collect();
+                panic!(
+                    "{context}: {problem}\n  controls before {before:?}\n  changes {keys:?}\n  fresh {order:?}\n  specs {specs:#?}"
+                );
             }
-            if rng.chance(25) {
+            assert_eq!(
+                native, fresh,
+                "{context}: the changes {changes:#?} left the controls out of order or place",
+            );
+            if step > 0 {
+                visits += work.get(crate::work::Op::LayoutVisit);
+                skipped += (native.len() - changes.len().min(native.len())) as u64;
+            } else {
+                fresh_visits += work.get(crate::work::Op::LayoutVisit);
+            }
+            // Change one or a few nodes and invalidate each and its ancestors.
+            for _ in 0..1 + rng.below(3) {
+                let parents: BTreeMap<Key, Option<Key>> =
+                    specs.iter().map(|spec| (spec.key, spec.parent)).collect();
+                let changed = mutate(&mut rng, &mut specs, &mut next);
+                memo.invalidate(changed);
+                let mut child = changed;
+                while let Some(&Some(parent)) = parents.get(&child) {
+                    if coarse {
+                        memo.invalidate(parent);
+                    } else {
+                        memo.invalidate_above(parent, child);
+                    }
+                    child = parent;
+                }
+                let live: Vec<Key> = specs.iter().map(|spec| spec.key).collect();
+                memo.retain(|key| live.contains(&key));
+            }
+            if rng.chance(20) {
                 width = (width + rng.range(-40, 40)).max(1);
             }
         }
+    }
+    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        eprintln!(
+            "resumed memo: {visits} layout visits after a change, {fresh_visits} for fresh layouts, {skipped} placements kept, {} layouts placed only their changed leaves",
+            SETTLED.with(std::cell::Cell::get)
+        );
+    }
+}
+
+// A block of zero-height controls that moves in tab order keeps every
+// placement, so only its place after its new predecessor changes. Every
+// control in it must still be listed, or only the first would move.
+#[test]
+fn a_moved_block_of_zero_height_controls_relinks_every_control() {
+    let column = |key, parent| Spec {
+        key,
+        parent,
+        shape: Shape::Stack {
+            row: false,
+            padding: 0,
+            spacing: 0,
+            stack_below: 0,
+        },
+    };
+    let steady = |key, parent| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Leaf {
+            natural: Natural::Progress {
+                steady: true,
+                height: 0,
+            },
+            caption: String::new(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex: false,
+            font: Font(1),
+        },
+    };
+    // Two blocks of two swap places.
+    let before = vec![
+        column(0, None),
+        column(1, Some(0)),
+        steady(2, 1),
+        steady(3, 1),
+        column(4, Some(0)),
+        steady(5, 4),
+        steady(6, 4),
+    ];
+    let after = vec![
+        column(0, None),
+        column(4, Some(0)),
+        steady(5, 4),
+        steady(6, 4),
+        column(1, Some(0)),
+        steady(2, 1),
+        steady(3, 1),
+    ];
+    let mut memo = Memo::default();
+    let mut native = Vec::new();
+    for (step, specs) in [before, after].iter().enumerate() {
+        let tree = Tree::build(specs);
+        let mut fake = Fake::default();
+        let mut changes = Vec::new();
+        let mut layout = Layout::resume(&tree, &mut fake, 96, std::mem::take(&mut memo));
+        layout.place_changes(0, 300, &mut changes);
+        memo = layout.into_memo();
+        let (_, fresh, _, _) = optimised(
+            &tree,
+            Case {
+                width: 300,
+                dpi: 96,
+            },
+        );
+        apply(&mut native, &changes, &fresh).unwrap();
+        assert_eq!(native, fresh, "step {step}: {changes:#?}");
+        memo.invalidate(0);
     }
 }

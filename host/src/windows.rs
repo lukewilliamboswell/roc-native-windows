@@ -101,9 +101,11 @@ struct WindowPlan {
     dependencies: Vec<Key>,
 }
 
-/// The last window plan, reused while the tree's structure and every node
-/// the plan read are unchanged, so a batch that edits only content costs
-/// no plan walk (reconcile-9, wire-6).
+/// The last window plan, reused while every node the plan read is
+/// unchanged, so a batch that edits only content costs no plan walk
+/// (reconcile-9, wire-6). A batch that adds, removes or moves content
+/// nodes, and leaves the child lists of the declarations alone, updates
+/// the plan's scopes from the changed subtrees instead of reading it again.
 #[derive(Default)]
 pub(crate) struct PlanCache(Option<CachedPlan>);
 
@@ -114,6 +116,69 @@ struct CachedPlan {
     revision: u64,
     /// What the plan read from each of `plan.dependencies`, in order.
     signatures: Vec<u64>,
+    /// The child lists the plan's shape depends on: the root's, and every
+    /// dependency's but a window's content root.
+    shape: Vec<(Key, Vec<Key>)>,
+}
+
+impl CachedPlan {
+    /// Bring the scopes up to date after a structural change that kept the
+    /// plan's shape, visiting only subtrees changed since the plan was
+    /// current. `false` when the change needs a fresh read: a declaration
+    /// child list changed, or a window or dialog appeared in content.
+    fn rescope(&mut self, tree: &Tree) -> bool {
+        let shape_kept = self.shape.iter().all(|(key, children)| {
+            tree.contains(*key) && tree.node(*key).children.iter().eq(children.iter())
+        });
+        if !shape_kept || !self.plan.dependencies.iter().all(|&key| tree.contains(key)) {
+            return false;
+        }
+        let since = self.revision;
+        let mut scopes = std::mem::take(&mut self.plan.scopes);
+        scopes.retain(|&key, _| tree.contains(key));
+        let roots: Vec<(Key, Key)> = self
+            .plan
+            .declarations
+            .iter()
+            .map(|declaration| (declaration.content, declaration.id))
+            .collect();
+        let dependencies = &self.plan.dependencies;
+        let fits = roots.into_iter().all(|(content, owner)| {
+            rescope(tree, content, owner, since, dependencies, &mut scopes)
+        });
+        self.plan.scopes = scopes;
+        fits
+    }
+}
+
+/// Give every node below `key` changed since `since` the scope `owner`,
+/// as `WindowPlan::visit` would. `false` on a window or dialog the plan
+/// does not know.
+fn rescope(
+    tree: &Tree,
+    key: Key,
+    owner: Key,
+    since: u64,
+    dependencies: &[Key],
+    scopes: &mut BTreeMap<Key, Key>,
+) -> bool {
+    let node = tree.node(key);
+    if node.subtree_revision() <= since {
+        return true;
+    }
+    crate::work::count(crate::work::Op::PlanVisit);
+    if let Kind::Element(tag) = &node.kind {
+        match tag.as_str() {
+            "ui-window" | "ui-windows" => return false,
+            // A known dialog's body is its own declaration's content.
+            "ui-dialog" => return dependencies.contains(&key),
+            _ => {}
+        }
+    }
+    scopes.insert(key, owner);
+    node.children
+        .iter()
+        .all(|&child| rescope(tree, child, owner, since, dependencies, scopes))
 }
 
 /// What a window plan reads from a declaration node: every attribute but
@@ -143,15 +208,21 @@ impl PlanCache {
             // A plan read as the first one is stricter than a later read.
             let mode = cached.previous_mode == previous_mode
                 || (cached.previous_mode.is_none() && previous_mode == Some(cached.plan.managed));
-            let fresh =
-                mode && cached.structure == tree.structure_revision()
-                    && cached.plan.dependencies.iter().zip(&cached.signatures).all(
-                        |(&key, &read)| {
-                            tree.node(key).revision() <= cached.revision
-                                || signature(tree, key) == read
-                        },
-                    );
-            if fresh {
+            let structure = cached.structure == tree.structure_revision();
+            let read = |cached: &CachedPlan| {
+                cached
+                    .plan
+                    .dependencies
+                    .iter()
+                    .zip(&cached.signatures)
+                    .all(|(&key, &read)| {
+                        tree.contains(key)
+                            && (tree.node(key).revision() <= cached.revision
+                                || signature(tree, key) == read)
+                    })
+            };
+            if mode && read(cached) && (structure || cached.rescope(tree)) {
+                cached.structure = tree.structure_revision();
                 cached.revision = tree.revision();
                 return Ok(());
             }
@@ -162,12 +233,24 @@ impl PlanCache {
             .iter()
             .map(|&key| signature(tree, key))
             .collect();
+        let contents: BTreeSet<Key> = plan
+            .declarations
+            .iter()
+            .map(|declaration| declaration.content)
+            .collect();
+        let shape = std::iter::once(ROOT)
+            .chain(elements(tree, ROOT).map(|(key, _)| key))
+            .chain(plan.dependencies.iter().copied())
+            .filter(|key| !contents.contains(key))
+            .map(|key| (key, tree.node(key).children.iter().copied().collect()))
+            .collect();
         self.0 = Some(CachedPlan {
             plan,
             previous_mode,
             structure: tree.structure_revision(),
             revision: tree.revision(),
             signatures,
+            shape,
         });
         Ok(())
     }
@@ -1265,6 +1348,32 @@ mod tests {
         }
     }
 
+    // layout-9 (fixed): any structural change read the whole plan again,
+    // so moving one row to the front of a 420-row column visited 842
+    // nodes. Now a change that keeps the declarations' child lists only
+    // rescopes the subtrees it changed.
+    #[test]
+    fn moving_a_content_row_reads_the_window_plan_in_constant_work() {
+        use crate::oracle::scale::{CONSTANT, assert_scales};
+        use crate::work::{Op, measure};
+        assert_scales("plan visits per row move", 200, CONSTANT, |n| {
+            let mut tree = window_of_texts(n);
+            let mut plans = PlanCache::default();
+            plans.refresh(&tree, None).unwrap();
+            let mut total = 0;
+            for round in 0..4u32 {
+                let mut batch = Commands::new();
+                batch.move_before(10 + (n as u32 - 1 - round), 10);
+                batch.element(5000 + round, 3, 0, "ui-text");
+                batch.apply(&mut tree).unwrap();
+                let (_, work) = measure(|| plans.refresh(&tree, Some(false)).unwrap());
+                total += work.get(Op::PlanVisit);
+            }
+            assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
+            total
+        });
+    }
+
     // reconcile-9: the cached plan always equals a fresh read, through
     // random declaration, dialog, status bar and content edits.
     #[test]
@@ -1280,7 +1389,35 @@ mod tests {
             for step in 0..40 {
                 let mut batch = Commands::new();
                 let pick = |rng: &mut Rng, items: &[&'static str]| *rng.pick(items);
-                match rng.index(9) {
+                match rng.index(12) {
+                    // Content structure: a nested subtree, a dialog inside
+                    // one, an edit inside the dialog, and a removal.
+                    9 => {
+                        next += 2;
+                        batch.element(next - 1, 3, 0, "ui-hstack").element(
+                            next,
+                            next - 1,
+                            0,
+                            "ui-text",
+                        );
+                        if tree.key(50).is_none() && rng.chance(30) {
+                            batch
+                                .element(50, next - 1, 0, "ui-dialog")
+                                .element(51, 50, 0, "ui-dialog-content")
+                                .attr(50, "dialog-title", Some("Inner"))
+                                .listen(50, 9, "close-request");
+                        }
+                    }
+                    10 if tree.key(51).is_some() => {
+                        next += 1;
+                        batch.element(next, 51, 0, "ui-checkbox");
+                    }
+                    11 if next > 100 => {
+                        let victim = 101 + rng.index((next - 100) as usize) as u32;
+                        if tree.key(victim).is_some() {
+                            batch.remove(victim);
+                        }
+                    }
                     0 => {
                         let title = pick(&mut rng, &["app", "text:One", "text:Two", "bad"]);
                         batch.attr(1, "window-title", Some(title));
