@@ -11,6 +11,7 @@ use crate::surface_input::Phase;
 use crate::view::Control;
 use crate::windows::OwnedWindow;
 use crate::wire::{Key, Kind};
+use crate::work::Op;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fs::File;
@@ -50,6 +51,7 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         || plan.steps.iter().any(|step| step.command == "screenshot");
     let mut windows = Windows::new(size, visible);
     windows.refresh()?;
+    crate::work::begin_tracing();
 
     let started = Instant::now();
     if let Some(window) = windows.recording_window() {
@@ -69,6 +71,11 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
             || steps
                 .peek()
                 .is_some_and(|next| next.command == "expect-exit");
+        // An expect-work step reads the work done since the previous
+        // step began: its input, sync and the pump that followed.
+        if step.command != "expect-work" {
+            crate::work::mark();
+        }
         let result = perform(&mut windows, step, &mut capture, started)
             .and_then(|()| pump(&mut windows, &mut capture, started))
             .and_then(|()| match windows.recording_window() {
@@ -182,7 +189,7 @@ fn size_window(window: HWND, (width, height): (i32, i32)) -> Result<()> {
         }
         let frame_width = outer.right - outer.left - client.right;
         let frame_height = outer.bottom - outer.top - client.bottom;
-        if SetWindowPos(
+        if !crate::native::set_window_pos(
             window,
             std::ptr::null_mut(),
             0,
@@ -190,8 +197,7 @@ fn size_window(window: HWND, (width, height): (i32, i32)) -> Result<()> {
             dip(width) + frame_width,
             dip(height) + frame_height,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        ) == 0
-        {
+        ) {
             return Err(last_error("size the spec window"));
         }
     }
@@ -303,6 +309,9 @@ impl Windows {
                 // Spec steps deliver input directly. Keep system and app
                 // messages flowing without applying queued desktop input.
                 if !desktop_input(message.message) {
+                    if message.message == WM_PAINT {
+                        crate::work::touch(Op::Paint, message.hwnd as usize);
+                    }
                     DispatchMessageW(&message);
                 }
             }
@@ -395,6 +404,11 @@ fn perform(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(())
+        }
+        ("expect-work", triples) => {
+            // Let the previous step's work settle before reading it.
+            pump(windows, capture, started)?;
+            crate::work::check(&crate::work::since_mark(), triples)
         }
         ("screenshot", [stem]) => {
             capture.screenshot(windows.default.ok_or("no live window to capture")?, stem)

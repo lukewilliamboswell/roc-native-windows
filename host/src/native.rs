@@ -1,0 +1,210 @@
+//! Counted wrappers for the Win32 calls that move, repaint, recolour or
+//! allocate. `host/clippy.toml` forbids calling the raw functions anywhere
+//! else, so every such call shows up in `crate::work`.
+//!
+//! While tracing (tests and spec runs), the wrappers also keep a shadow of
+//! the last value each one wrote per HWND, to count writes that change
+//! nothing.
+#![allow(clippy::disallowed_methods)]
+
+use crate::work::{Op, count, touch, tracing};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::ptr::null;
+use windows_sys::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DeleteObject, DrawTextW,
+    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_FRAME, RedrawWindow,
+};
+use windows_sys::Win32::UI::Controls::SetScrollInfo;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SCROLLINFO, SWP_FRAMECHANGED, SendMessageW, SetPropW, SetWindowPos, SetWindowTextW, WM_SETFONT,
+};
+use windows_sys::core::PCWSTR;
+
+#[derive(Default)]
+struct Shadow {
+    position: Option<(usize, i32, i32, i32, i32, u32)>,
+    text: Option<u64>,
+    dwm: BTreeMap<u32, u32>,
+}
+
+thread_local! {
+    static SHADOW: RefCell<BTreeMap<usize, Shadow>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn shadow(hwnd: HWND, update: impl FnOnce(&mut Shadow)) {
+    if tracing() {
+        SHADOW.with(|shadow| update(shadow.borrow_mut().entry(hwnd as usize).or_default()));
+    }
+}
+
+/// Forget the shadow of a destroyed window, so a new window that reuses
+/// its handle does not look redundant.
+pub(crate) fn forget(hwnd: HWND) {
+    if tracing() {
+        SHADOW.with(|shadow| shadow.borrow_mut().remove(&(hwnd as usize)));
+    }
+}
+
+pub(crate) fn set_window_pos(
+    hwnd: HWND,
+    after: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: u32,
+) -> bool {
+    touch(Op::SetWindowPos, hwnd as usize);
+    if flags & SWP_FRAMECHANGED != 0 {
+        count(Op::FrameChanged);
+    }
+    shadow(hwnd, |shadow| {
+        let next = Some((after as usize, x, y, width, height, flags));
+        if shadow.position == next {
+            count(Op::SetWindowPosRedundant);
+        }
+        shadow.position = next;
+    });
+    // SAFETY: The caller passes live HWNDs owned by this thread.
+    unsafe { SetWindowPos(hwnd, after, x, y, width, height, flags) != 0 }
+}
+
+/// Invalidate the whole client area, erasing first when `erase` is set.
+pub(crate) fn invalidate(hwnd: HWND, erase: bool) -> bool {
+    touch(
+        if erase {
+            Op::InvalidateErase
+        } else {
+            Op::Invalidate
+        },
+        hwnd as usize,
+    );
+    // SAFETY: A null rectangle names the whole client area.
+    unsafe { InvalidateRect(hwnd, null(), i32::from(erase)) != 0 }
+}
+
+/// `RedrawWindow` over the whole window.
+pub(crate) fn redraw(hwnd: HWND, flags: u32) -> bool {
+    touch(Op::Redraw, hwnd as usize);
+    if flags & RDW_ERASE != 0 {
+        count(Op::RedrawErase);
+    }
+    if flags & RDW_FRAME != 0 {
+        count(Op::RedrawFrame);
+    }
+    if flags & RDW_ALLCHILDREN != 0 {
+        count(Op::RedrawAllChildren);
+    }
+    // SAFETY: Null update rectangle and region name the whole window.
+    unsafe { RedrawWindow(hwnd, null(), std::ptr::null_mut(), flags) != 0 }
+}
+
+/// Set a window's text from a NUL-terminated UTF-16 string.
+pub(crate) fn set_text(hwnd: HWND, text: &[u16]) -> bool {
+    debug_assert_eq!(text.last(), Some(&0));
+    touch(Op::SetText, hwnd as usize);
+    shadow(hwnd, |shadow| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        let next = Some(hasher.finish());
+        if shadow.text == next {
+            count(Op::SetTextRedundant);
+        }
+        shadow.text = next;
+    });
+    // SAFETY: The string is terminated and read before the call returns.
+    unsafe { SetWindowTextW(hwnd, text.as_ptr()) != 0 }
+}
+
+pub(crate) fn dwm_set_dword(hwnd: HWND, attribute: u32, value: u32) -> bool {
+    touch(Op::DwmSet, hwnd as usize);
+    shadow(hwnd, |shadow| {
+        if shadow.dwm.insert(attribute, value) == Some(value) {
+            count(Op::DwmSetRedundant);
+        }
+    });
+    // SAFETY: DWM copies the four-byte value before returning.
+    unsafe {
+        DwmSetWindowAttribute(hwnd, attribute, (&value as *const u32).cast::<c_void>(), 4) >= 0
+    }
+}
+
+/// Send a message that makes the control repaint, such as a color, check
+/// or style change. Plain queries keep using `SendMessageW`.
+pub(crate) fn send_repaint(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    touch(Op::RepaintMessage, hwnd as usize);
+    // SAFETY: The caller sends a documented message to a live HWND.
+    unsafe { SendMessageW(hwnd, message, wparam, lparam) }
+}
+
+/// `WM_SETFONT`, which remeasures and, with `redraw`, repaints a control.
+pub(crate) fn set_font(hwnd: HWND, font: HFONT, redraw: bool) {
+    touch(Op::SetFont, hwnd as usize);
+    // SAFETY: The font outlives the control's use of it.
+    unsafe { SendMessageW(hwnd, WM_SETFONT, font as usize, isize::from(redraw)) };
+}
+
+pub(crate) fn create_solid_brush(color: COLORREF) -> HBRUSH {
+    count(Op::CreateBrush);
+    // SAFETY: CreateSolidBrush has no pointer arguments.
+    unsafe { CreateSolidBrush(color) }
+}
+
+pub(crate) fn create_font(metrics: &LOGFONTW) -> HFONT {
+    count(Op::CreateFont);
+    // SAFETY: The metrics are read before the call returns.
+    unsafe { CreateFontIndirectW(metrics) }
+}
+
+pub(crate) fn delete_object(object: HGDIOBJ) -> bool {
+    count(Op::DeleteObject);
+    // SAFETY: The caller owns the object and no DC still selects it.
+    unsafe { DeleteObject(object) != 0 }
+}
+
+pub(crate) fn set_scroll_info(hwnd: HWND, bar: i32, info: &SCROLLINFO, redraw: bool) -> i32 {
+    touch(Op::SetScrollInfo, hwnd as usize);
+    // SAFETY: The info is fully initialised and read before returning.
+    unsafe { SetScrollInfo(hwnd, bar, info, i32::from(redraw)) }
+}
+
+pub(crate) fn set_prop(hwnd: HWND, name: PCWSTR, value: HANDLE) -> bool {
+    touch(Op::SetProp, hwnd as usize);
+    // SAFETY: The name is a static terminated string.
+    unsafe { SetPropW(hwnd, name, value) != 0 }
+}
+
+/// `DrawTextW` with a terminated string or an explicit length. Measuring
+/// (`DT_CALCRECT`) is counted; painting is not.
+///
+/// # Safety
+/// `text` must point to `length` UTF-16 units, or be terminated when
+/// `length` is -1, and `dc` must be a live device context.
+pub(crate) unsafe fn draw_text(
+    dc: HDC,
+    text: PCWSTR,
+    length: i32,
+    rect: &mut RECT,
+    format: u32,
+) -> i32 {
+    if format & DT_CALCRECT != 0 {
+        count(Op::MeasureText);
+    }
+    // SAFETY: Upheld by the caller.
+    unsafe { DrawTextW(dc, text, length, rect, format) }
+}
+
+/// Measure one line of text in the DC's font.
+pub(crate) fn text_extent(dc: HDC, text: &[u16]) -> SIZE {
+    count(Op::MeasureText);
+    let mut size = SIZE::default();
+    // SAFETY: The length is the slice's, and size is writable.
+    unsafe { GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size) };
+    size
+}

@@ -8,6 +8,7 @@ use crate::command_icon::ButtonIcon;
 use crate::display_preferences::DisplayPreferences;
 use crate::grid::{self, MountedGrid};
 use crate::list_view::{ListView, Report};
+use crate::native;
 use crate::picture::{Picture, Resize};
 use crate::progress::{Progress, native::ProgressBar};
 use crate::raster::Pixels;
@@ -25,13 +26,14 @@ use crate::typeface::{FontRegistry, PackagedFont, Typeface};
 use crate::window::{APPLY_PENDING_EDIT, enabled_flag};
 use crate::window_chrome::{WindowDeclaration, native::StatusBar};
 use crate::wire::{Key, Kind, Node, ROOT, Tree};
+use crate::work::{self, Op};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
@@ -39,10 +41,10 @@ use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_INDETERMINATE, BST_UNCHECKED, CCM_SETUNICODEFORMAT, CCS_NODIVIDER,
     CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL,
     GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, SetScrollInfo, TBSTYLE_FLAT, TBSTYLE_LIST,
-    TBSTYLE_WRAPABLE, TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR,
-    TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT,
-    TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_WRAPABLE,
+    TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETTEXTCOLOR,
+    TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    WC_TABCONTROLW, WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -440,15 +442,12 @@ impl View {
         if let Some(civil) = &self.civil_edit {
             civil.font(font);
         }
-        // SAFETY: Both child windows, when present, are owned by this view.
-        unsafe {
-            SendMessageW(self.handle, WM_SETFONT, font as usize, 0);
-            if matches!(self.kind, Control::ListBox | Control::ComboBox) {
-                theme::owner_draw_heights(self.handle, font, self.kind == Control::ComboBox);
-            }
-            if !self.label.is_null() {
-                SendMessageW(self.label, WM_SETFONT, font as usize, 0);
-            }
+        native::set_font(self.handle, font, false);
+        if matches!(self.kind, Control::ListBox | Control::ComboBox) {
+            theme::owner_draw_heights(self.handle, font, self.kind == Control::ComboBox);
+        }
+        if !self.label.is_null() {
+            native::set_font(self.label, font, false);
         }
     }
 
@@ -488,8 +487,8 @@ impl View {
         if next != self.label_font {
             self.font(next);
             self.label_font = next;
-            // SAFETY: The label remains mounted and owns the current font reference.
-            unsafe { InvalidateRect(self.handle, null(), 0) };
+            // The label remains mounted and owns the current font reference.
+            native::invalidate(self.handle, false);
         }
     }
 
@@ -547,7 +546,7 @@ impl View {
                     GWL_STYLE,
                     ((style & !SS_ENDELLIPSIS) | ellipsis) as isize,
                 );
-                InvalidateRect(self.handle, null(), 1);
+                native::invalidate(self.handle, true);
             }
             if self.props.enabled != desired.enabled {
                 EnableWindow(self.handle, i32::from(desired.enabled));
@@ -556,7 +555,7 @@ impl View {
                 }
             }
             if self.kind.is_checkbox() && self.props.check_state != desired.check_state {
-                SendMessageW(self.handle, BM_SETCHECK, desired.check_state as usize, 0);
+                native::send_repaint(self.handle, BM_SETCHECK, desired.check_state as usize, 0);
             }
             if self.kind == Control::Button && self.props.window_default != desired.window_default {
                 let style = if desired.window_default {
@@ -564,7 +563,7 @@ impl View {
                 } else {
                     BS_PUSHBUTTON
                 };
-                SendMessageW(self.handle, BM_SETSTYLE, style as usize, 1);
+                native::send_repaint(self.handle, BM_SETSTYLE, style as usize, 1);
             }
             if self.kind == Control::Edit && self.props.placeholder != desired.placeholder {
                 let placeholder = wide(&desired.placeholder);
@@ -621,8 +620,10 @@ impl Drop for View {
         // this thread. DestroyWindow also tolerates an already closed HWND.
         unsafe {
             DestroyWindow(self.handle);
+            native::forget(self.handle);
             if !self.label.is_null() {
                 DestroyWindow(self.label);
+                native::forget(self.label);
             }
         }
     }
@@ -1157,7 +1158,7 @@ impl Surface {
         if matches!(view.kind, Control::Checkbox | Control::ToggleSwitch) {
             let checked = self.check_state(key) == "true";
             // SAFETY: Simulate the native auto-checkbox style before BN_CLICKED.
-            unsafe { SendMessageW(view.handle, BM_SETCHECK, usize::from(!checked), 0) };
+            crate::native::send_repaint(view.handle, BM_SETCHECK, usize::from(!checked), 0);
         }
         Ok(view.handle)
     }
@@ -1232,9 +1233,12 @@ impl Surface {
                 // SAFETY: The handle is a live check box owned by this thread.
                 let actual = unsafe { SendMessageW(view.handle, BM_GETCHECK, 0, 0) } as u32;
                 if actual != view.props.check_state {
-                    unsafe {
-                        SendMessageW(view.handle, BM_SETCHECK, view.props.check_state as usize, 0)
-                    };
+                    native::send_repaint(
+                        view.handle,
+                        BM_SETCHECK,
+                        view.props.check_state as usize,
+                        0,
+                    );
                 }
             }
             kind if kind.is_choice() => view.choices.restore(view.handle, kind),
@@ -1482,20 +1486,16 @@ impl Surface {
         self.style_node(tree, self.content, background)?;
         self.brushes.sweep();
         if std::mem::take(&mut self.repaint) {
-            // SAFETY: The window and its children live on this thread.
-            unsafe {
-                RedrawWindow(
-                    self.window,
-                    null(),
-                    null_mut(),
-                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-                )
-            };
+            native::redraw(
+                self.window,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
         }
         Ok(())
     }
 
     fn style_node(&mut self, tree: &Tree, key: Key, mut background: u32) -> Result<()> {
+        work::count(Op::StyleVisit);
         let node = tree.node(key);
         let Kind::Element(tag) = &node.kind else {
             return Ok(());
@@ -1826,6 +1826,7 @@ impl Surface {
     }
 
     fn sync_node(&mut self, tree: &Tree, key: Key, tab_owner: Option<Key>) -> Result<()> {
+        work::count(Op::SyncVisit);
         let node = tree.node(key);
         if let Kind::Element(tag) = &node.kind {
             if tag == "ui-dialog" {
@@ -2038,6 +2039,7 @@ impl Surface {
     }
 
     pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
+        work::count(Op::Arrange);
         // The scrollbar shows only while content overflows. Showing or
         // hiding it changes the client width, so lay out again at the new
         // width. Narrower content is never shorter, so this settles.
@@ -2098,11 +2100,9 @@ impl Surface {
             if (current.nMin, current.nMax, current.nPage, current.nPos)
                 != (scroll.nMin, scroll.nMax, scroll.nPage, scroll.nPos)
             {
+                native::set_scroll_info(self.window, SB_VERT, &scroll, true);
                 // SAFETY: The window owns its standard scrollbar.
-                unsafe {
-                    SetScrollInfo(self.window, SB_VERT, &scroll, 1);
-                    GetClientRect(self.window, &mut after);
-                }
+                unsafe { GetClientRect(self.window, &mut after) };
             }
             if after.right == client.right && after.bottom == client.bottom {
                 break;
@@ -2255,6 +2255,7 @@ impl Surface {
         y: i32,
         placements: &mut Vec<Placement>,
     ) -> (i32, i32) {
+        work::count(Op::LayoutVisit);
         let node = tree.node(key);
         let Kind::Element(tag) = &node.kind else {
             return (0, 0);
@@ -2800,29 +2801,29 @@ fn apply_colors(
     unsafe {
         match view.kind {
             Control::ListView | Control::DataGrid => {
-                SendMessageW(view.handle, LVM_SETBKCOLOR, 0, fill as isize);
-                SendMessageW(view.handle, LVM_SETTEXTBKCOLOR, 0, fill as isize);
-                SendMessageW(view.handle, LVM_SETTEXTCOLOR, 0, text as isize);
+                native::send_repaint(view.handle, LVM_SETBKCOLOR, 0, fill as isize);
+                native::send_repaint(view.handle, LVM_SETTEXTBKCOLOR, 0, fill as isize);
+                native::send_repaint(view.handle, LVM_SETTEXTCOLOR, 0, text as isize);
             }
             Control::TreeView => {
-                SendMessageW(view.handle, TVM_SETBKCOLOR, 0, fill as isize);
-                SendMessageW(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
+                native::send_repaint(view.handle, TVM_SETBKCOLOR, 0, fill as isize);
+                native::send_repaint(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
             }
             _ => {}
         }
         if view.kind == Control::Slider {
             // Trackbars keep the background brush they last asked for until
             // their enabled state is reapplied.
-            SendMessageW(
+            native::send_repaint(
                 view.handle,
                 WM_ENABLE,
                 usize::from(IsWindowEnabled(view.handle) != 0),
                 0,
             );
         }
-        InvalidateRect(view.handle, null(), 1);
+        native::invalidate(view.handle, true);
         for &radio in view.choices.radios() {
-            InvalidateRect(radio, null(), 1);
+            native::invalidate(radio, true);
         }
     }
 }
@@ -2851,7 +2852,7 @@ pub(crate) fn child(parent: HWND, font: HFONT, ex: u32, class: PCWSTR, style: u3
                 std::io::Error::last_os_error()
             ));
         }
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 0);
+        native::set_font(hwnd, font, false);
         Ok(hwnd)
     }
 }
@@ -2903,16 +2904,16 @@ fn position_visible(
         {
             return;
         }
-        SetWindowPos(
-            hwnd,
-            after,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | visibility,
-        );
     }
+    native::set_window_pos(
+        hwnd,
+        after,
+        x,
+        y,
+        width,
+        height,
+        SWP_NOACTIVATE | visibility,
+    );
 }
 
 pub(crate) fn wide(text: &str) -> Vec<u16> {
@@ -2923,9 +2924,7 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
 }
 
 pub(crate) fn set_text(hwnd: HWND, text: &str) {
-    let text = wide(text);
-    // SAFETY: SetWindowTextW reads the terminated string before returning.
-    unsafe { SetWindowTextW(hwnd, text.as_ptr()) };
+    native::set_text(hwnd, &wide(text));
 }
 
 pub(crate) fn window_text(hwnd: HWND) -> String {
@@ -2941,10 +2940,7 @@ pub(crate) fn window_text(hwnd: HWND) -> String {
 
 pub(crate) fn text_width(dc: HDC, text: &str) -> i32 {
     let text = wide(text);
-    let mut size = SIZE::default();
-    // SAFETY: Text length excludes only the terminator, and size is writable.
-    unsafe { GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32 - 1, &mut size) };
-    size.cx
+    native::text_extent(dc, &text[..text.len() - 1]).cx
 }
 
 fn grid_status_height(dc: HDC, text: &str, width: i32, dpi: u32) -> i32 {
@@ -2952,6 +2948,7 @@ fn grid_status_height(dc: HDC, text: &str, width: i32, dpi: u32) -> i32 {
 }
 
 fn line_height(dc: HDC) -> i32 {
+    work::count(Op::MeasureText);
     let mut metrics = TEXTMETRICW::default();
     // SAFETY: The DC contains the control font and metrics is writable.
     unsafe { GetTextMetricsW(dc, &mut metrics) };
@@ -2964,9 +2961,9 @@ fn wrap_height(dc: HDC, text: &str, width: i32) -> i32 {
         right: width,
         ..RECT::default()
     };
-    // SAFETY: The flags do not modify the text. The rect is writable.
+    // SAFETY: The text is terminated and the flags do not modify it.
     unsafe {
-        DrawTextW(
+        native::draw_text(
             dc,
             text.as_ptr(),
             -1,

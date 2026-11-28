@@ -917,6 +917,7 @@ spec_step = |expr| {
 			pairs = spec_request_fields(args.drop_first(1), [])?
 			Ok([index, (pairs.len() // 2).to_str()].concat(pairs))
 		}
+		("expect-work", [_, ..]) => spec_work(args, [])
 		_ => Err(spec_error(at, "Unknown or malformed step ${op}"))
 	}?
 	Ok({ pos: at, op, fields })
@@ -1121,6 +1122,18 @@ spec_request_fields = |options, fields| match options {
 	[Word(key, _), Quoted(value, _), .. as rest] if [":method", ":url", ":body"].contains(key) =>
 		spec_request_fields(rest, fields.concat([key.drop_prefix(":"), value]))
 	[first, ..] => Err(spec_error(spec_position(first), "Use :method, :url, :body or :timeout with a value"))
+}
+
+# Each (counter bound limit) becomes three fields. The host owns the counter
+# names, so a new counter needs no CLI change.
+spec_work : List(SpecExpr), List(Str) -> Try(List(Str), SpecIssue)
+spec_work = |budgets, fields| match budgets {
+	[] => Ok(fields)
+	[Form([Word(counter, _), Word(bound, _), limit], _), .. as rest] if ["<=", "=", ">="].contains(bound) => {
+		count = spec_number(limit, "work count", 0, 4294967295)?
+		spec_work(rest, fields.concat([counter, bound, count]))
+	}
+	[first, ..] => Err(spec_error(spec_position(first), "Expected (counter <= N), (counter = N) or (counter >= N)"))
 }
 
 # The CLI and native host exchange a versioned UTF-8 plan, in a file so
@@ -2110,6 +2123,7 @@ expect {
 		\\    (expect-checked (within (test-id "row") (checkbox "Read")) #t)
 		\\    (stub-http "OK" :url "http://localhost/" :status 201 :headers (("content-type" "text/plain")))
 		\\    (expect-request 1 :method "GET" :timeout 25)
+		\\    (expect-work (set-window-pos = 0) (invalidate <= 4))
 		\\    (fail-http "refused" :kind network :detail "Connection refused")))
 		\\
 	spec_parse("demo.scm", source).map_ok(
@@ -2125,6 +2139,7 @@ expect {
 			("expect-checked", ["2", "test-id", "row", "checkbox", "Read", "true"]),
 			("stub-http", ["http://localhost/", "201", "", "1", "content-type", "text/plain"]),
 			("expect-request", ["1", "2", "method", "GET", "timeout", "25"]),
+			("expect-work", ["set-window-pos", "=", "0", "invalidate", "<=", "4"]),
 			("fail-http", ["network", "Connection refused"]),
 		],
 	})
@@ -2141,6 +2156,10 @@ expect {
 		"(test \"a\" (steps (files \"\")))",
 		"(test \"a\" (steps (files \"bad\\z\")))",
 		"(test \"a\" (steps (await-work))",
+		"(test \"a\" (steps (expect-work)))",
+		"(test \"a\" (steps (expect-work (invalidate < 1))))",
+		"(test \"a\" (steps (expect-work (invalidate <= -1))))",
+		"(test \"a\" (steps (expect-work invalidate <= 1)))",
 	]
 	invalid.all(|source| spec_parse("invalid.scm", source).is_err())
 }

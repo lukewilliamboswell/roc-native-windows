@@ -491,6 +491,12 @@ impl Tree {
         text
     }
 
+    /// The node a wire id names, for tests that build trees by id.
+    #[cfg(test)]
+    pub(crate) fn key(&self, id: u32) -> Option<Key> {
+        self.ids.get(&id).copied()
+    }
+
     fn get(&self, id: u32) -> Result<Key> {
         self.ids
             .get(&id)

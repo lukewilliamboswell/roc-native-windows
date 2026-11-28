@@ -164,7 +164,7 @@ impl Registrations {
         };
         let weight = selection.check(&registration.bytes)?;
         // SAFETY: A complete initialized LOGFONTW is read synchronously.
-        let handle = unsafe { CreateFontIndirectW(&selection.metrics(base, weight)) };
+        let handle = crate::native::create_font(&selection.metrics(base, weight));
         if handle.is_null() {
             return Err("Windows could not create the logical font".into());
         }
@@ -288,7 +288,7 @@ impl PackagedFont {
 impl Drop for PackagedFont {
     fn drop(&mut self) {
         // SAFETY: All DC selections have been restored and the view detached or destroyed.
-        unsafe { DeleteObject(self.handle) };
+        crate::native::delete_object(self.handle);
     }
 }
 

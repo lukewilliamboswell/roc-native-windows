@@ -1130,12 +1130,11 @@ fn create_pump() -> Result<OwnedWindow> {
     }
 }
 
-fn run() -> Result<i32> {
-    let mode = execution_mode()?;
-    let _accessibility = crate::accessibility::Apartment::new()?;
-    // SAFETY: Register the class once on the UI thread, before mounting.
-    let title = unsafe {
-        let instance = GetModuleHandleW(null());
+/// Register the window class and common controls once, on the UI thread,
+/// before any window is created.
+fn register_class() -> Result<()> {
+    // SAFETY: Initialization copies the control classes it reads.
+    unsafe {
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_STANDARD_CLASSES
@@ -1148,6 +1147,14 @@ fn run() -> Result<i32> {
         if InitCommonControlsEx(&controls) == 0 {
             return Err(last_error("initialize Windows common controls"));
         }
+    }
+    register_window_class()
+}
+
+fn register_window_class() -> Result<()> {
+    // SAFETY: Registration copies the class description.
+    unsafe {
+        let instance = GetModuleHandleW(null());
         let window_class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
@@ -1160,8 +1167,24 @@ fn run() -> Result<i32> {
         if RegisterClassExW(&window_class) == 0 {
             return Err(last_error("register Roc window class"));
         }
-        app_name()
-    };
+        Ok(())
+    }
+}
+
+/// Register the window class for native tests, which run on many threads.
+/// Their activation context loads Common Controls 6, which registers its
+/// classes on first use; the test binary's own import is version 5.
+#[cfg(test)]
+pub(crate) fn register_test_class() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| register_window_class().unwrap());
+}
+
+fn run() -> Result<i32> {
+    let mode = execution_mode()?;
+    let _accessibility = crate::accessibility::Apartment::new()?;
+    register_class()?;
+    let title = app_name();
     let window = create_window(&title)?;
     let result = if mode == ExecutionMode::Scenario {
         let path = std::env::var_os("ROC_WINDOWS_SPEC")
@@ -1197,6 +1220,9 @@ fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
                 continue;
             }
             if owner.is_null() || native || IsDialogMessageW(owner, &message) == 0 {
+                if message.message == WM_PAINT {
+                    crate::work::touch(crate::work::Op::Paint, message.hwnd as usize);
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -1386,8 +1412,14 @@ pub(crate) unsafe extern "system" fn window_proc(
         if let Some(result) = crate::theme::ctl_color(message, wparam, lparam) {
             return result;
         }
-        if message == WM_ERASEBKGND && crate::theme::erase(hwnd, wparam as HDC) {
-            return 1;
+        if message == WM_ERASEBKGND {
+            crate::work::touch(crate::work::Op::Erase, hwnd as usize);
+            if crate::theme::erase(hwnd, wparam as HDC) {
+                return 1;
+            }
+        }
+        if message == WM_NCPAINT {
+            crate::work::touch(crate::work::Op::NcPaint, hwnd as usize);
         }
         if message == WM_DRAWITEM
             && lparam != 0
@@ -1402,7 +1434,7 @@ pub(crate) unsafe extern "system" fn window_proc(
         }
         if message == WM_HSCROLL && lparam != 0 {
             // A custom slider thumb is wider than the native thumb rectangle.
-            windows_sys::Win32::Graphics::Gdi::InvalidateRect(lparam as HWND, null(), 0);
+            crate::native::invalidate(lparam as HWND, false);
         }
         let theme_change = matches!(
             message,
@@ -1580,7 +1612,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                         }
                         WM_DPICHANGED => {
                             let rect = &*(lparam as *const RECT);
-                            SetWindowPos(
+                            crate::native::set_window_pos(
                                 hwnd,
                                 null_mut(),
                                 rect.left,

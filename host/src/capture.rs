@@ -147,9 +147,9 @@ mod native {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, IntersectClipRect,
-        MapWindowPoints, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
-        RestoreDC, SRCCOPY, SaveDC, SelectObject, SetViewportOrgEx,
+        DIB_RGB_COLORS, DeleteDC, GdiFlush, HBITMAP, HDC, HGDIOBJ, IntersectClipRect,
+        MapWindowPoints, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RestoreDC,
+        SRCCOPY, SaveDC, SelectObject, SetViewportOrgEx,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GW_CHILD, GW_HWNDNEXT, GetClientRect, GetWindow, GetWindowRect, IsIconic, IsWindowVisible,
@@ -273,13 +273,10 @@ mod native {
             // Initialize the unused fourth byte as well as any pixel that a
             // control chooses not to repaint through WM_PRINT.
             bitmap.bits.cast::<u8>().write_bytes(0, pixels * 4);
-            if RedrawWindow(
+            if !crate::native::redraw(
                 hwnd,
-                null(),
-                null_mut(),
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            ) == 0
-            {
+            ) {
                 return Err(last_error("redraw the app window before capture"));
             }
             let saved = SaveDC(bitmap.dc);
@@ -489,7 +486,7 @@ mod native {
                     SelectObject(self.dc, self.previous);
                 }
                 if !self.image.is_null() {
-                    DeleteObject(self.image);
+                    crate::native::delete_object(self.image);
                 }
                 if !self.dc.is_null() {
                     DeleteDC(self.dc);

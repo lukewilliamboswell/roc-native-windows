@@ -38,6 +38,10 @@
   for the initial client area in DIP.
 * Packaged fonts take the weight their file declares, so static Medium
   and SemiBold files load.
+* Native specs can assert how much native work a step causes with
+  `(expect-work (set-window-pos = 0) (invalidate <= 4))`. Appearance's
+  specs use it to keep slider changes from moving or redrawing the
+  window.
 * The new Appearance example is a theme gallery. Its mode, theme and
   toggle switches drive one appearance signal, and a preview of every
   control, text style and surface restyles live.

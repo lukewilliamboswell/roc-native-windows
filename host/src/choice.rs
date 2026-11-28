@@ -191,8 +191,8 @@ impl Choices {
                 let style = BS_AUTORADIOBUTTON as u32 | if index == 0 { WS_GROUP } else { 0 };
                 let radio = crate::view::child(group, font, 0, w!("BUTTON"), style)?;
                 let label = wide(&item.label);
-                // SAFETY: This child belongs to group and copies the label.
-                unsafe { SetWindowTextW(radio, label.as_ptr()) };
+                // This child belongs to group and copies the label.
+                crate::native::set_text(radio, &label);
                 self.radios.push(radio);
             }
         } else if self.items != items {
@@ -216,7 +216,7 @@ impl Choices {
     pub(crate) fn font(&self, font: HFONT) {
         for &radio in &self.radios {
             // SAFETY: Each radio is a live child of its group.
-            unsafe { SendMessageW(radio, WM_SETFONT, font as usize, 0) };
+            crate::native::set_font(radio, font, false);
         }
     }
 
@@ -241,7 +241,7 @@ impl Choices {
                 let checked = self.selected == Some(index);
                 // SAFETY: These live child controls share a parent and UI thread.
                 unsafe {
-                    SendMessageW(radio, BM_SETCHECK, usize::from(checked), 0);
+                    crate::native::send_repaint(radio, BM_SETCHECK, usize::from(checked), 0);
                     let style = GetWindowLongPtrW(radio, GWL_STYLE);
                     let desired = if checked {
                         style | WS_TABSTOP as isize

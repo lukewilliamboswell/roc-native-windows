@@ -119,9 +119,7 @@ pub(crate) mod native {
         CCS_NOPARENTALIGN, CCS_NORESIZE, SB_GETPARTS, SB_GETTEXTLENGTHW, SB_GETTEXTW, SB_SETPARTS,
         SB_SETTEXTW, STATUSCLASSNAMEW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, HWND_TOP, SendMessageW, WM_SETFONT,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_TOP, SendMessageW};
 
     pub(crate) struct StatusBar {
         pub(crate) handle: HWND,
@@ -170,7 +168,7 @@ pub(crate) mod native {
 
         pub(crate) fn font(&self, font: HFONT) {
             // SAFETY: The child status bar and its new font are live.
-            unsafe { SendMessageW(self.handle, WM_SETFONT, font as usize, 0) };
+            crate::native::set_font(self.handle, font, false);
         }
 
         pub(crate) fn arrange(

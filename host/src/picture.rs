@@ -2,7 +2,7 @@
 
 use crate::Result;
 use crate::raster::{Pixels, byte_count, destination};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -119,7 +119,7 @@ impl Picture {
 
     fn invalidate(&self) {
         // SAFETY: This is the owned image window on the UI thread.
-        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        crate::native::invalidate(self.hwnd, false);
     }
 
     pub(crate) fn set_background(&mut self, color: COLORREF) {
@@ -174,7 +174,7 @@ impl Bitmap {
                 CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if handle.is_null() || bits.is_null() {
                 if !handle.is_null() {
-                    DeleteObject(handle);
+                    crate::native::delete_object(handle);
                 }
                 return Err(format!(
                     "cannot allocate the native image: {}",
@@ -189,10 +189,8 @@ impl Bitmap {
 
 impl Drop for Bitmap {
     fn drop(&mut self) {
-        // SAFETY: The bitmap has been deselected from the paint DC.
-        unsafe {
-            DeleteObject(self.handle);
-        }
+        // The bitmap has been deselected from the paint DC.
+        crate::native::delete_object(self.handle);
     }
 }
 
@@ -233,10 +231,10 @@ unsafe fn paint_image(hwnd: HWND, dc: HDC, state: &Paint, fill: bool) {
         GetClientRect(hwnd, &mut bounds);
         if fill {
             if let Some(background) = state.background {
-                let brush = CreateSolidBrush(background);
+                let brush = crate::native::create_solid_brush(background);
                 if !brush.is_null() {
                     FillRect(dc, &bounds, brush);
-                    DeleteObject(brush);
+                    crate::native::delete_object(brush);
                 }
             } else {
                 FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));

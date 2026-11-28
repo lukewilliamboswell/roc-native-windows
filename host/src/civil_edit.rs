@@ -8,7 +8,7 @@ use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BS_PUSHBUTTON, DestroyWindow, SendMessageW, WM_SETFONT, WS_TABSTOP,
+    BS_PUSHBUTTON, DestroyWindow, SendMessageW, WS_TABSTOP,
 };
 use windows_sys::core::w;
 
@@ -59,12 +59,9 @@ impl CivilEdit {
     }
 
     pub(crate) fn font(&self, font: HFONT) {
-        // SAFETY: The passive caption belongs to this UI thread.
-        unsafe {
-            SendMessageW(self.note, WM_SETFONT, font as usize, 0);
-            if let Some(button) = self.chooser {
-                SendMessageW(button, WM_SETFONT, font as usize, 0);
-            }
+        crate::native::set_font(self.note, font, false);
+        if let Some(button) = self.chooser {
+            crate::native::set_font(button, font, false);
         }
     }
 

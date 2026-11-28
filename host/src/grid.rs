@@ -9,7 +9,7 @@ use std::cell::Cell as Slot;
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::{DrawFocusRect, HFONT, InvalidateRect, MapWindowPoints};
+use windows_sys::Win32::Graphics::Gdi::{DrawFocusRect, HFONT, MapWindowPoints};
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::Ime::{
@@ -159,7 +159,7 @@ fn reveal_cell(hwnd: HWND, row: usize, column: usize) {
                 SendMessageW(hwnd, LVM_SCROLL, scroll as usize, 0);
             }
         }
-        InvalidateRect(hwnd, null_mut(), 0);
+        crate::native::invalidate(hwnd, false);
     }
 }
 
@@ -431,14 +431,11 @@ impl MountedGrid for Grid {
     }
 
     fn font(&self, font: HFONT) {
-        // SAFETY: These optional surface windows live on the UI thread.
-        unsafe {
-            if let Some(editing) = &self.editing {
-                SendMessageW(editing.handle, WM_SETFONT, font as usize, 1);
-            }
-            if !self.status.is_null() {
-                SendMessageW(self.status, WM_SETFONT, font as usize, 1);
-            }
+        if let Some(editing) = &self.editing {
+            crate::native::set_font(editing.handle, font, true);
+        }
+        if !self.status.is_null() {
+            crate::native::set_font(self.status, font, true);
         }
     }
 

@@ -67,7 +67,6 @@ mod native {
     use windows_sys::Win32::UI::Controls::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClientRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOZORDER, SendMessageW,
-        SetWindowPos,
     };
 
     #[derive(Default)]
@@ -259,7 +258,7 @@ mod native {
             unsafe {
                 GetClientRect(hwnd, &mut client);
                 if client.right != width {
-                    SetWindowPos(
+                    crate::native::set_window_pos(
                         hwnd,
                         null_mut(),
                         0,

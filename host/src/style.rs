@@ -266,17 +266,14 @@ pub(crate) mod native {
                 message_font: metrics.lfMessageFont,
             };
             for role in FontRole::ALL {
-                // SAFETY: GDI reads the role-specific logical metrics synchronously.
-                unsafe {
-                    let font = CreateFontIndirectW(&role.metrics(metrics.lfMessageFont));
-                    if font.is_null() {
-                        return Err(format!(
-                            "cannot create Windows message font: {}",
-                            std::io::Error::last_os_error()
-                        ));
-                    }
-                    fonts.handles.push(font);
+                let font = crate::native::create_font(&role.metrics(metrics.lfMessageFont));
+                if font.is_null() {
+                    return Err(format!(
+                        "cannot create Windows message font: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
+                fonts.handles.push(font);
             }
             Ok(fonts)
         }
@@ -293,8 +290,8 @@ pub(crate) mod native {
     impl Drop for Fonts {
         fn drop(&mut self) {
             for &font in &self.handles {
-                // SAFETY: The callers have discarded all views, or selected the new fonts.
-                unsafe { DeleteObject(font) };
+                // The callers have discarded all views, or selected the new fonts.
+                crate::native::delete_object(font);
             }
         }
     }
@@ -1104,7 +1101,7 @@ pub(crate) mod native {
             if *self.paint != paint {
                 *self.paint = paint;
                 // SAFETY: The subclass is installed on this UI thread.
-                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+                crate::native::invalidate(self.hwnd, false);
             }
         }
     }
@@ -1188,7 +1185,7 @@ pub(crate) mod native {
             paint(memory);
             BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
             SelectObject(memory, previous);
-            DeleteObject(bitmap);
+            crate::native::delete_object(bitmap);
             DeleteDC(memory);
         }
     }
@@ -1201,16 +1198,16 @@ pub(crate) mod native {
         unsafe {
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
-            let brush = CreateSolidBrush(paint.background);
+            let brush = crate::native::create_solid_brush(paint.background);
             if !brush.is_null() {
                 FillRect(dc, &rect, brush);
-                DeleteObject(brush);
+                crate::native::delete_object(brush);
             }
             if let Some(border) = paint.border {
-                let brush = CreateSolidBrush(border);
+                let brush = crate::native::create_solid_brush(border);
                 if !brush.is_null() {
                     FrameRect(dc, &rect, brush);
-                    DeleteObject(brush);
+                    crate::native::delete_object(brush);
                 }
             }
             if !paint.panel {
@@ -1225,7 +1222,7 @@ pub(crate) mod native {
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, paint.foreground);
                 let text = wide(&window_text(hwnd));
-                DrawTextW(dc, text.as_ptr(), -1, &mut rect, paint.format);
+                crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, paint.format);
                 RestoreDC(dc, prior);
             }
         }
@@ -1272,7 +1269,7 @@ pub(crate) mod native {
                     let update = GetUpdateRgn(child.0, region, 0);
                     let mut bounds = RECT::default();
                     GetRgnBox(region, &mut bounds);
-                    DeleteObject(region);
+                    crate::native::delete_object(region);
                     assert_eq!(update, SIMPLEREGION);
                     assert_eq!(
                         (bounds.left, bounds.top, bounds.right, bounds.bottom),

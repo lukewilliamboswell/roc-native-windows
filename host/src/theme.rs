@@ -12,13 +12,11 @@ use crate::style::native::{
 };
 use crate::view::{wide, window_text};
 use std::collections::BTreeMap;
-use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -167,6 +165,7 @@ fn uxtheme() -> &'static UxTheme {
 }
 
 fn set_window_theme(hwnd: HWND, name: Option<PCWSTR>) {
+    crate::work::touch(crate::work::Op::SetTheme, hwnd as usize);
     if let Some(set) = uxtheme().set_window_theme {
         // SAFETY: The HWND is live on this thread and the name is static.
         unsafe { set(hwnd, name.unwrap_or(null()), null()) };
@@ -189,16 +188,8 @@ pub(crate) fn refresh_policy() {
 }
 
 fn set_dword(window: HWND, attribute: i32, value: u32) -> bool {
-    // SAFETY: DWM copies the four-byte value. Unsupported attributes fail
-    // harmlessly on older Windows builds.
-    unsafe {
-        DwmSetWindowAttribute(
-            window,
-            attribute as u32,
-            (&value as *const u32).cast::<c_void>(),
-            4,
-        ) >= 0
-    }
+    // Unsupported attributes fail harmlessly on older Windows builds.
+    crate::native::dwm_set_dword(window, attribute as u32, value)
 }
 
 /// Windows 10 builds before 18985 read the dark title bar from attribute 19.
@@ -252,24 +243,19 @@ pub(crate) fn frame(window: HWND, palette: &Palette, brush: HBRUSH, previous: Op
     }
     if previous.is_some_and(|previous| previous != dark) {
         // The caption only repaints with dark mode after a frame change.
-        // SAFETY: The window is live on this thread.
-        unsafe {
-            SetWindowPos(
-                window,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            RedrawWindow(
-                window,
-                null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-            );
-        }
+        crate::native::set_window_pos(
+            window,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        crate::native::redraw(
+            window,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
     }
 }
 
@@ -329,13 +315,13 @@ pub(crate) fn set_colors(
             return;
         }
         let first = GetPropW(hwnd, COLORS).is_null();
-        SetPropW(hwnd, BRUSH, brush as _);
-        SetPropW(hwnd, COLORS, packed as _);
+        crate::native::set_prop(hwnd, BRUSH, brush as _);
+        crate::native::set_prop(hwnd, COLORS, packed as _);
         if !first {
             // Repaint only what changed. Windows and dialogs paint their
             // background in WM_ERASEBKGND; controls paint opaquely.
             let top = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD == 0;
-            InvalidateRect(hwnd, null(), i32::from(top));
+            crate::native::invalidate(hwnd, top);
         }
     }
 }
@@ -592,10 +578,10 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
         if item & CDIS_SHOWKEYBOARDCUES == 0 {
             format |= DT_HIDEPREFIX;
         }
-        DrawTextW(dc, text.as_ptr(), -1, &mut text_rect, format);
+        crate::native::draw_text(dc, text.as_ptr(), -1, &mut text_rect, format);
         if item & CDIS_FOCUS != 0 {
             let mut measured = text_rect;
-            DrawTextW(dc, text.as_ptr(), -1, &mut measured, format | DT_CALCRECT);
+            crate::native::draw_text(dc, text.as_ptr(), -1, &mut measured, format | DT_CALCRECT);
             let height = measured.bottom - measured.top;
             measured.top = rect.top + (rect.bottom - rect.top - height) / 2 - 1;
             measured.bottom = measured.top + height + 2;
@@ -630,11 +616,8 @@ pub(crate) fn set_switch(hwnd: HWND, palette: &Palette, background: COLORREF) {
     // SAFETY: The HWND is live and the property holds a plain value.
     let changed = unsafe { GetPropW(hwnd, SWITCH) } as usize != packed;
     if changed {
-        // SAFETY: As above.
-        unsafe {
-            SetPropW(hwnd, SWITCH, packed as _);
-            InvalidateRect(hwnd, null(), 0);
-        }
+        crate::native::set_prop(hwnd, SWITCH, packed as _);
+        crate::native::invalidate(hwnd, false);
     }
 }
 
@@ -723,14 +706,20 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
         let mut text_rect = layout.text;
         let labelled = text.len() > 1;
         if labelled {
-            DrawTextW(dc, text.as_ptr(), -1, &mut text_rect, format);
+            crate::native::draw_text(dc, text.as_ptr(), -1, &mut text_rect, format);
         }
         let cues = SendMessageW(control, WM_QUERYUISTATE, 0, 0) as u32;
         if item & CDIS_FOCUS != 0 && cues & UISF_HIDEFOCUS == 0 {
             let mut focus = track;
             if labelled {
                 let mut measured = layout.text;
-                DrawTextW(dc, text.as_ptr(), -1, &mut measured, format | DT_CALCRECT);
+                crate::native::draw_text(
+                    dc,
+                    text.as_ptr(),
+                    -1,
+                    &mut measured,
+                    format | DT_CALCRECT,
+                );
                 let width =
                     (measured.right - measured.left).min(layout.text.right - layout.text.left);
                 if rtl {
@@ -783,7 +772,7 @@ fn set_pair(hwnd: HWND, name: PCWSTR, pair: Option<(COLORREF, COLORREF)>, flags:
         if packed == 0 {
             RemovePropW(hwnd, name);
         } else {
-            SetPropW(hwnd, name, packed as _);
+            crate::native::set_prop(hwnd, name, packed as _);
         }
     }
     true
@@ -803,7 +792,7 @@ fn repaint_if(hwnd: HWND, changed: bool) {
     if changed {
         // Every custom painter fills its whole area, so skip the erase.
         // SAFETY: The HWND is live on this thread.
-        unsafe { InvalidateRect(hwnd, null(), 0) };
+        crate::native::invalidate(hwnd, false);
     }
 }
 
@@ -906,7 +895,12 @@ pub(crate) fn set_range(hwnd: HWND, range: Option<RangeColors>) {
         {
             // A trackbar repaints from its last rendering, and its cached
             // background brush, until its enabled state is reapplied.
-            SendMessageW(hwnd, WM_ENABLE, usize::from(IsWindowEnabled(hwnd) != 0), 0);
+            crate::native::send_repaint(
+                hwnd,
+                WM_ENABLE,
+                usize::from(IsWindowEnabled(hwnd) != 0),
+                0,
+            );
         }
     }
     repaint_if(hwnd, first | second);
@@ -1119,7 +1113,7 @@ unsafe fn paint_list_row(
             let lead = if column == 0 { pad / 3 } else { pad };
             cell.left += lead;
             cell.right -= pad;
-            DrawTextW(dc, item.pszText, -1, &mut cell, format);
+            crate::native::draw_text(dc, item.pszText, -1, &mut cell, format);
         }
         RestoreDC(dc, saved);
         if focused && GetFocus() == control && focus_cues(control) {
@@ -1249,10 +1243,10 @@ fn fill_rect(dc: HDC, rect: &RECT, color: COLORREF) {
     // SAFETY: The DC belongs to the current paint cycle; the brush is
     // deleted before returning.
     unsafe {
-        let brush = CreateSolidBrush(color);
+        let brush = crate::native::create_solid_brush(color);
         if !brush.is_null() {
             FillRect(dc, rect, brush);
-            DeleteObject(brush);
+            crate::native::delete_object(brush);
         }
     }
 }
@@ -1423,7 +1417,7 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
             format |= DT_RTLREADING;
         }
         let mut measured = rect;
-        DrawTextW(
+        crate::native::draw_text(
             dc,
             caption.as_ptr(),
             -1,
@@ -1480,7 +1474,7 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
                 right: (left + text_width).min(rect.right),
                 ..rect
             };
-            DrawTextW(dc, caption.as_ptr(), -1, &mut text_rect, format);
+            crate::native::draw_text(dc, caption.as_ptr(), -1, &mut text_rect, format);
         }
         RestoreDC(dc, saved);
     }
@@ -1524,7 +1518,7 @@ unsafe extern "system" fn progress_proc(
                     // The native marquee timer advances our segment too.
                     let result = DefSubclassProc(hwnd, message, wparam, lparam);
                     if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & PBS_MARQUEE != 0 {
-                        InvalidateRect(hwnd, null(), 0);
+                        crate::native::invalidate(hwnd, false);
                     }
                     return result;
                 }
@@ -1682,7 +1676,7 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
                     right: rect.right - dip(8),
                     ..rect
                 };
-                DrawTextW(dc, text.as_ptr(), -1, &mut label, format_flags);
+                crate::native::draw_text(dc, text.as_ptr(), -1, &mut label, format_flags);
                 if format & (HDF_SORTUP | HDF_SORTDOWN) != 0 {
                     // A small chevron centered above the label, as in Explorer.
                     let center = (rect.left + rect.right) / 2;
@@ -1709,7 +1703,7 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
                     ];
                     Polyline(dc, points.as_ptr(), points.len() as i32);
                     SelectObject(dc, previous);
-                    DeleteObject(pen);
+                    crate::native::delete_object(pen);
                 }
                 RestoreDC(dc, saved);
                 Some(CDRF_SKIPDEFAULT as LRESULT)
@@ -1800,7 +1794,7 @@ pub(crate) fn draw_item(lparam: LPARAM) -> Option<LRESULT> {
                 let saved = SaveDC(dc);
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, text);
-                DrawTextW(dc, buffer.as_ptr(), -1, &mut text_rect, format);
+                crate::native::draw_text(dc, buffer.as_ptr(), -1, &mut text_rect, format);
                 RestoreDC(dc, saved);
             }
         }
@@ -1887,6 +1881,7 @@ unsafe extern "system" fn painter(
             };
             match message {
                 WM_NCPAINT if colors.dark && !painted => {
+                    crate::work::touch(crate::work::Op::NcPaint, hwnd as usize);
                     DefSubclassProc(hwnd, message, wparam, lparam);
                     let dc = GetWindowDC(hwnd);
                     if !dc.is_null() {
@@ -1976,7 +1971,7 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
         SetTextColor(dc, colors.foreground);
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client);
-        let line = CreateSolidBrush(mix(colors.background, colors.foreground, 35));
+        let line = crate::native::create_solid_brush(mix(colors.background, colors.foreground, 35));
         let class = class_name(hwnd);
         if class.eq_ignore_ascii_case(TAB_CLASS) {
             paint_tabs(hwnd, dc, colors, client, line);
@@ -2007,7 +2002,7 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
                 }
                 rect.left += 6;
                 rect.right -= 4;
-                DrawTextW(
+                crate::native::draw_text(
                     dc,
                     text.as_ptr(),
                     len as i32,
@@ -2020,7 +2015,7 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
             FillRect(dc, &client, colors.brush);
             let caption = wide(&window_text(hwnd));
             let mut measured = RECT::default();
-            DrawTextW(
+            crate::native::draw_text(
                 dc,
                 caption.as_ptr(),
                 -1,
@@ -2043,7 +2038,7 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
                 };
                 FillRect(dc, &label, colors.brush);
                 label.left += 2;
-                DrawTextW(
+                crate::native::draw_text(
                     dc,
                     caption.as_ptr(),
                     -1,
@@ -2052,7 +2047,7 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
                 );
             }
         }
-        DeleteObject(line);
+        crate::native::delete_object(line);
         RestoreDC(dc, saved);
     }
 }
@@ -2072,11 +2067,11 @@ unsafe fn paint_edge(hwnd: HWND, dc: HDC, colors: Colors) {
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect);
         OffsetRect(&mut rect, -rect.left, -rect.top);
-        let line = CreateSolidBrush(mix(colors.background, colors.foreground, 35));
+        let line = crate::native::create_solid_brush(mix(colors.background, colors.foreground, 35));
         FrameRect(dc, &rect, line);
         InflateRect(&mut rect, -1, -1);
         FrameRect(dc, &rect, colors.brush);
-        DeleteObject(line);
+        crate::native::delete_object(line);
     }
 }
 
@@ -2123,7 +2118,7 @@ unsafe fn paint_disabled_edit(hwnd: HWND, dc: HDC, colors: Colors) {
             format |= DT_RTLREADING;
         }
         let text = wide(&window_text(hwnd));
-        DrawTextW(dc, text.as_ptr(), -1, &mut text_rect, format);
+        crate::native::draw_text(dc, text.as_ptr(), -1, &mut text_rect, format);
         RestoreDC(dc, saved);
     }
 }
@@ -2139,7 +2134,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line: HB
         FillRect(dc, &client, colors.brush);
         let count = SendMessageW(hwnd, TCM_GETITEMCOUNT, 0, 0).max(0) as usize;
         let selected = SendMessageW(hwnd, TCM_GETCURSEL, 0, 0);
-        let fill = CreateSolidBrush(mix(colors.background, colors.foreground, 12));
+        let fill = crate::native::create_solid_brush(mix(colors.background, colors.foreground, 12));
         let mut bottom = client.top;
         for index in 0..count {
             let mut rect = RECT::default();
@@ -2170,7 +2165,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line: HB
                 FillRect(dc, &rect, fill);
                 FrameRect(dc, &rect, line);
             }
-            DrawTextW(
+            crate::native::draw_text(
                 dc,
                 item.pszText,
                 -1,
@@ -2188,7 +2183,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line: HB
             ..client
         };
         FillRect(dc, &rule, line);
-        DeleteObject(fill);
+        crate::native::delete_object(fill);
     }
 }
 
@@ -2206,7 +2201,7 @@ impl Brushes {
         *self
             .brushes
             .entry(color)
-            .or_insert_with(|| unsafe { CreateSolidBrush(color) })
+            .or_insert_with(|| crate::native::create_solid_brush(color))
     }
 
     /// Delete brushes no control asked for since the last sweep.
@@ -2216,7 +2211,7 @@ impl Brushes {
             let keep = used.contains(color);
             if !keep {
                 // SAFETY: No control property references an unused brush.
-                unsafe { DeleteObject(*brush) };
+                crate::native::delete_object(*brush);
             }
             keep
         });
@@ -2227,7 +2222,7 @@ impl Drop for Brushes {
     fn drop(&mut self) {
         for brush in self.brushes.values() {
             // SAFETY: The surface is being torn down with its controls.
-            unsafe { DeleteObject(*brush) };
+            crate::native::delete_object(*brush);
         }
     }
 }

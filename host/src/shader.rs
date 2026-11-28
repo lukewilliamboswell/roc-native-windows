@@ -9,7 +9,6 @@ use crate::wire::{Key, Kind, Tree};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::path::PathBuf;
-use std::ptr::null;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -374,7 +373,7 @@ impl NativeShaderView {
         };
         self.display.replace(display);
         // SAFETY: Only painting on the UI thread reads the published pixels.
-        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        crate::native::invalidate(self.hwnd, false);
     }
 }
 
@@ -444,6 +443,6 @@ fn draw_placeholder(hwnd: HWND, dc: HDC, display: &Display) {
         rect.top += 8;
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-        DrawTextW(dc, text.as_ptr(), -1, &mut rect, DT_WORDBREAK | DT_NOPREFIX);
+        crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, DT_WORDBREAK | DT_NOPREFIX);
     }
 }

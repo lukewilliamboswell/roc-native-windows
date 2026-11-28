@@ -17,6 +17,18 @@
     (toggle (toggle-switch "Custom accent"))
     (expect-disabled (slider "Accent hue") false)
     (set-slider (slider "Accent hue") 120)
+    ; A hue tick recolours only the accent controls: nothing moves, the
+    ; frame is not redrawn and only the caption colours reach DWM.
+    (expect-work
+      (invalidate >= 1)
+      (invalidate <= 20)
+      (invalidate-erase <= 3)
+      (redraw = 0)
+      (frame-changed = 0)
+      (set-window-pos = 0)
+      (set-scroll-info = 0)
+      (set-text = 0)
+      (dwm-set <= 2))
     (expect-slider (slider "Accent hue") 120)
     (expect-selection (radio-group "Mode") "dark")
     (expect-selection (combo-box "Theme") "darkroom")))

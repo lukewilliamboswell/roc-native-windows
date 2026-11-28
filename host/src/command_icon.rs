@@ -2,9 +2,7 @@ use crate::rooted::read_asset;
 use crate::view::scale;
 use std::io::Read;
 use std::path::Path;
-use std::ptr::null;
 use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::{
     BCM_SETIMAGELIST, BUTTON_IMAGELIST, BUTTON_IMAGELIST_ALIGN_LEFT, HIMAGELIST, ILC_COLOR32,
     ILC_MASK, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
@@ -159,7 +157,7 @@ impl ButtonIcon {
         if applied {
             self.list = next;
             // SAFETY: The live button now refers to the new list or no list.
-            unsafe { InvalidateRect(hwnd, null(), 1) };
+            crate::native::invalidate(hwnd, true);
         }
     }
 

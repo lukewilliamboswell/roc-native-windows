@@ -233,6 +233,33 @@ injects a CNG failure. The other failure modes are `unavailable` and
 retired a request. Cancelled requests cannot receive fixture bytes.
 The native caps on timestamps and entropy also apply under simulation.
 
+[#expect-work]
+== Assert native work
+
+`(expect-work (COUNTER BOUND N) ...)` checks the native work that the
+previous step caused. That covers the step's input, the sync it
+triggered, and the message pump until the queue is empty. `BOUND` is
+`<=`, `=` or `>=`. A failure lists every counter the step moved.
+
+[source,scheme]
+----
+(set-slider (slider "Accent hue") 120)
+(expect-work (invalidate >= 1) (redraw = 0) (set-window-pos = 0) (dwm-set <= 2))
+----
+
+The host names the counters. Use `set-window-pos`, `frame-changed`,
+`invalidate`, `invalidate-erase`, `redraw`, `redraw-erase`,
+`redraw-frame`, `redraw-all`, `set-text`, `repaint-message`, `set-font`,
+`create-brush`, `create-font`, `delete-object`, `dwm-set`, `set-theme`,
+`set-prop`, `set-scroll-info` and `measure-text` for native calls. Use
+`paint`, `erase` and `nc-paint` for messages the host handled. Use
+`sync-visit`, `style-visit`, `layout-visit` and `arrange` for the host's
+tree walks. The `set-window-pos-redundant`, `set-text-redundant` and
+`dwm-set-redundant` counters count writes that repeat the window's last
+value. Test windows stay hidden unless the spec takes a screenshot, so
+`paint` is usually zero there. Budget the calls that cause painting
+instead. See xref:contributing.adoc#work-budgets[Budget native work].
+
 == Capture a screenshot or record a demo
 
 Use a Windows desktop session for capture. A

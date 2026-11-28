@@ -264,8 +264,8 @@ mod native {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetWindowLongPtrW,
         GetWindowRect, IsWindow, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, ShowWindow,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
     };
 
     fn place_startup(hwnd: HWND, startup: Startup) -> Result<()> {
@@ -327,7 +327,7 @@ mod native {
                 bounds.right = bounds.left + width;
                 bounds.bottom = bounds.top + height;
             }
-            if SetWindowPos(
+            if !crate::native::set_window_pos(
                 hwnd,
                 null_mut(),
                 bounds.left,
@@ -335,8 +335,7 @@ mod native {
                 bounds.right - bounds.left,
                 bounds.bottom - bounds.top,
                 flags,
-            ) == 0
-            {
+            ) {
                 return Err("could not place the startup window".into());
             }
         }
@@ -358,7 +357,7 @@ mod native {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
             let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if AdjustWindowRectExForDpi(&mut rect, style & !WS_VSCROLL, 0, extended, dpi) == 0
-                || SetWindowPos(
+                || !crate::native::set_window_pos(
                     hwnd,
                     null_mut(),
                     0,
@@ -366,7 +365,7 @@ mod native {
                     rect.right - rect.left,
                     rect.bottom - rect.top,
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                ) == 0
+                )
             {
                 return Err("could not size the startup window".into());
             }
@@ -451,7 +450,15 @@ mod native {
                 },
             )
             .unwrap();
-            SetWindowPos(hwnd, null_mut(), 0, 0, 360, 280, SWP_NOMOVE | SWP_NOZORDER);
+            crate::native::set_window_pos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                360,
+                280,
+                SWP_NOMOVE | SWP_NOZORDER,
+            );
 
             place_startup(
                 hwnd,
@@ -962,50 +969,31 @@ pub(crate) use native::{OwnedWindow, SpecSurface, SurfaceRegistry};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{Reader, put_str};
-
-    fn apply(tree: &mut Tree, code: u8, buffer: Vec<u8>) {
-        assert!(tree.command(code, &mut Reader::new(&buffer)).unwrap());
-    }
-
-    fn words(numbers: &[u32]) -> Vec<u8> {
-        numbers
-            .iter()
-            .flat_map(|number| number.to_le_bytes())
-            .collect()
-    }
-
-    fn name(buffer: &mut Vec<u8>, value: &str) {
-        buffer.push(0);
-        put_str(buffer, "");
-        put_str(buffer, value);
-    }
+    use crate::wire_builder::Commands;
 
     fn element(tree: &mut Tree, id: u32, parent: u32, tag: &str) -> Key {
-        let mut buffer = words(&[id, parent, 0]);
-        name(&mut buffer, tag);
-        buffer.push(0);
-        apply(tree, 8, buffer);
+        Commands::new()
+            .element(id, parent, 0, tag)
+            .apply(tree)
+            .unwrap();
         // These fixtures allocate element nodes in their wire ID order.
         let key = id as Key;
-        assert!(tree.contains(key));
+        assert_eq!(tree.key(id), Some(key));
         key
     }
 
     fn listen(tree: &mut Tree, id: u32) {
-        let mut buffer = words(&[id, id]);
-        put_str(&mut buffer, "close-request");
-        buffer.push(1);
-        buffer.extend_from_slice(&0u32.to_le_bytes());
-        apply(tree, 11, buffer);
+        Commands::new()
+            .listen(id, id, "close-request")
+            .apply(tree)
+            .unwrap();
     }
 
     fn attr(tree: &mut Tree, id: u32, attribute: &str, value: &str) {
-        let mut buffer = words(&[id]);
-        name(&mut buffer, attribute);
-        buffer.push(1);
-        put_str(&mut buffer, value);
-        apply(tree, 9, buffer);
+        Commands::new()
+            .attr(id, attribute, Some(value))
+            .apply(tree)
+            .unwrap();
     }
 
     #[test]
@@ -1023,20 +1011,20 @@ mod tests {
         assert_eq!(plan.declarations[0].request, Some(first));
         assert_eq!(plan.scopes[&content], first);
 
-        apply(&mut tree, 5, words(&[2]));
+        Commands::new().remove(2).apply(&mut tree).unwrap();
         let replacement_plan = WindowPlan::read(&tree, Some(true)).unwrap();
         assert!(replacement_plan.managed);
         assert!(replacement_plan.declarations.is_empty());
 
-        let mut buffer = words(&[4, 1, 0]);
-        name(&mut buffer, "ui-window");
-        buffer.push(0);
-        apply(&mut tree, 8, buffer);
+        Commands::new()
+            .element(4, 1, 0, "ui-window")
+            .apply(&mut tree)
+            .unwrap();
         let replacement = *tree.node(collection).children.last().unwrap();
-        let mut buffer = words(&[5, 4, 0]);
-        name(&mut buffer, "ui-window-content");
-        buffer.push(0);
-        apply(&mut tree, 8, buffer);
+        Commands::new()
+            .element(5, 4, 0, "ui-window-content")
+            .apply(&mut tree)
+            .unwrap();
         listen(&mut tree, 4);
         attr(&mut tree, 4, "window-title", "text:Replacement");
         let plan = WindowPlan::read(&tree, Some(true)).unwrap();

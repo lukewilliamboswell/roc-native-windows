@@ -157,6 +157,60 @@ Before publication, validate one exact set of versioned release assets.
 Collect the native Windows run results, dependency license texts, SBOMs,
 and provenance alongside the installer and bootstrap checks.
 
+[#work-budgets]
+== Budget native work
+
+The host counts the native work it does, so tests and specs can check
+cost as well as behaviour. `host/src/work.rs` holds per-thread counters,
+one per `Op`, and `host/src/native.rs` wraps each costly Win32 call.
+The wrappers count moves, invalidation and redraws, window text, the
+`SendMessageW` calls that repaint (`native::send_repaint`,
+`native::set_font`), GDI brushes, fonts and deletions, DWM attributes,
+theme changes, window properties, the scrollbar and text measurement.
+The host's window procedures count `WM_PAINT`, `WM_ERASEBKGND` and
+`WM_NCPAINT`. `sync_node`, `style_node`, `layout` and `arrange` count
+their visits. Counting stays on in release builds because specs run the
+app's release host. Each count is one thread-local add. Only tests and
+spec runs turn on tracing, which records each call's window and the
+shadow state that marks redundant writes.
+
+`host/clippy.toml` forbids the raw calls everywhere except `native.rs`,
+so `blueprint run check` fails on a new direct call. To cover another
+call, add a wrapper to `native.rs`, add a line to the `ops!` list in
+`work.rs` if it needs a new counter, and add the raw function to
+`disallowed-methods`. Every `Op` name works in `(expect-work ...)`
+without a CLI change. Send a repaint-causing message through
+`native::send_repaint`. Plain queries keep using `SendMessageW`.
+
+Budget tests live in `host/src/test_host.rs`. `TestHost::mount` builds
+a tree with `wire_builder::Commands` and mounts it in a hidden native
+window. `apply` runs one batch and sync the way `App::apply` does and
+returns its `Work`. Assert the work with `work.at_most(&[(Op::SetWindowPos, 0)])`,
+or check which windows the batch touched with `touched(Op::Invalidate)`.
+Set `ROC_HOST_WORK_REPORT=1` to print each batch's work.
+
+[source,rust]
+----
+let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
+host.resync();
+let work = host.apply(|c| {
+    c.attr(14, "checked", Some("true"));
+});
+work.at_most(&[(Op::RepaintMessage, 1), (Op::SetWindowPos, 0)]);
+----
+
+A passing budget test is a tight budget. An `#[ignore]`d budget test is an
+open audit finding. Its reason names the finding, such as
+`#[ignore = "reconcile-1: ..."]`, and its comment records the work measured
+today. A fix removes the `#[ignore]`, and the test then guards it. Run the
+open findings with
+`cargo test --manifest-path host/Cargo.toml -- --ignored test_host`.
+
+In a spec, `(expect-work ...)` asserts the previous step's work. See
+xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
+that hold now and would fail on the regression they guard. Check that
+by reverting the fix locally.
+
 [#windows-diagnostics]
 == Diagnose a local Windows build
 

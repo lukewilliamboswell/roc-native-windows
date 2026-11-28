@@ -167,7 +167,7 @@ impl Calendar {
             .chain(self.weekdays)
             .chain(self.days)
         {
-            unsafe { SendMessageW(hwnd, WM_SETFONT, font as usize, 1) };
+            crate::native::set_font(hwnd, font, true);
         }
         self.fonts = fonts;
         self.settings = settings;
