@@ -70,7 +70,10 @@ For a report list, pass the locator and stable key to `select-row`,
 `activate-row`, `press-column` or `expect-row-selected`. Pass an empty
 string to `select-row` or `expect-row-selected` to clear or verify an empty
 selection. Use `expect-list-rows` with the row keys in display order,
-or with just the locator for an empty report.
+or with just the locator for an empty report. `expect-sort` checks the
+sort arrow of a list view or data grid:
+`(expect-sort (list-view "Titles") "title" ascending)`, `descending`, or
+`(expect-sort (list-view "Titles") "")` for no arrow.
 
 Date and time steps compare the committed typed value across locales.
 Use `no-date` and `no-time` to set or assert the unset state.

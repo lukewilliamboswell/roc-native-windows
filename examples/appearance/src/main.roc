@@ -129,25 +129,29 @@ controls = || {
 	card([
 		Win.Ui.text_with("Colours", design.section),
 		group([
-			Win.Ui.radio_group({
-				label: "Mode",
-				choices: [choice("light", "Light"), choice("dark", "Dark"), choice("system", "Use Windows setting")],
-				selected: choices.map(|current| current.mode),
-				on_select: set(|current, mode| { ..current, mode }),
-			}),
+			Win.Ui.radio_group(
+				{
+					label: "Mode",
+					selected: choices.map(|current| current.mode),
+					on_select: set(|current, mode| { ..current, mode }),
+				},
+				Win.Ui.radios([choice("light", "Light"), choice("dark", "Dark"), choice("system", "Use Windows setting")]),
+			),
 		]),
 		group([
-			Win.Ui.combo_box({
-				label: "Theme",
-				choices: Engine.const(Themes.all.map(|theme| choice(theme.key, theme.label))),
-				selected: choices.map(|current| Selected(current.theme)),
-				on_select: set(
-					|current, selection| match selection {
-						Selected(theme) => { ..current, theme }
-						NoSelection => current
-					},
-				),
-			}),
+			Win.Ui.combo_box(
+				{
+					label: "Theme",
+					selected: choices.map(|current| Selected(current.theme)),
+					on_select: set(
+						|current, selection| match selection {
+							Selected(theme) => { ..current, theme }
+							NoSelection => current
+						},
+					),
+				},
+				Win.Ui.options(Themes.all.map(|theme| choice(theme.key, theme.label))),
+			),
 			Win.Ui.text_with(choices.map(|current| Themes.find(current.theme).summary), design.hint),
 		]),
 		group([
@@ -235,22 +239,24 @@ preview = || {
 		Win.Ui.tabs(
 			{
 				label: "Sample pages",
-				tabs: [choice("recent", "Recent"), choice("about", "About")],
 				selected: cells.page.signal(),
 				on_select: Engine.handle(|key| [cells.page.set(key)]),
 			},
+			[Win.Ui.tab("recent", "Recent"), Win.Ui.tab("about", "About")],
 			Engine.switch(
 				cells.page.signal(),
 				["recent", "about"],
 				|key|
 					if key == "recent" {
-						Win.Ui.list_box({
-							label: "Recent files",
-							choices: Engine.const([choice("report", "Quarterly report.docx"), choice("budget", "Budget.xlsx"), choice("photo", "Harbour at dusk.jpg"), choice("notes", "Meeting notes.txt")]),
-							selected: cells.recent.signal(),
-							on_select: Engine.handle(|selection| [cells.recent.set(selection)]),
-							visible_rows: 4,
-						})
+						Win.Ui.list_box(
+							{
+								label: "Recent files",
+								selected: cells.recent.signal(),
+								on_select: Engine.handle(|selection| [cells.recent.set(selection)]),
+								visible_rows: 4,
+							},
+							Win.Ui.options([choice("report", "Quarterly report.docx"), choice("budget", "Budget.xlsx"), choice("photo", "Harbour at dusk.jpg"), choice("notes", "Meeting notes.txt")]),
+						)
 					} else {
 						Win.Ui.vstack(design.tab_page, [Win.Ui.text_with("Tabs and lists take the window colours in both schemes.", design.hint)])
 					},

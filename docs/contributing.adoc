@@ -163,7 +163,8 @@ and provenance alongside the installer and bootstrap checks.
 The host counts the native work it does, so tests and specs can check
 cost as well as behaviour. `host/src/work.rs` holds per-thread counters,
 one per `Op`, and `host/src/native.rs` wraps each costly Win32 call.
-The wrappers count moves, invalidation and redraws, window text, the
+The wrappers count moves, invalidation and redraws, window text,
+`EnableWindow` (`enable-window`, for controls and single radios), the
 `SendMessageW` calls that repaint (`native::send_repaint`,
 `native::set_font`), GDI brushes, fonts and deletions, DWM attributes,
 theme changes, window properties, the scrollbar and text measurement.
@@ -204,10 +205,12 @@ replaced. A change that only edits items scans nothing.
 
 |`list-message`
 |Any other list view or header message, such as a query, a state or
-column width change, or a scroll.
+column width change, a sort arrow (`HDM_GETITEMW` and `HDM_SETITEMW` on
+the header), or a scroll.
 
 |`choice-read`
-|Options a combo box, list box, radio group or tab strip reads.
+|Options a combo box, list box, radio group or tab strip reads. A label
+or `enabled` change reads only that option or radio.
 
 |`choice-insert`, `choice-delete`, `choice-set`
 |Option and tab inserts, deletes and clears, and `TCM_SETITEMW` relabels.

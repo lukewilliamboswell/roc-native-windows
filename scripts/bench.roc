@@ -71,7 +71,7 @@ parse_options = |args, options| match args {
 ## request, large runs reach the sizes real apps hit. One process holds at
 ## most 10,000 USER handles, so scenarios with several windows per row stop
 ## below that. A data grid mounts at most 1,024 rows, a tree holds at most
-## 4,096 nodes, and every image is its own window.
+## 16,384 nodes, and every image is its own window.
 sizes_for : Options, Str -> List(U64)
 sizes_for = |options, scenario| {
 	if (!options.sizes.is_empty()) return options.sizes
@@ -80,8 +80,10 @@ sizes_for = |options, scenario| {
 		"depth" => ([8, 16, 32], [12, 24, 48, 96])
 		"list" => ([100, 200, 400], [12500, 25000, 50000, 100000])
 		"grid" => ([50, 100, 200], [128, 256, 512, 1024])
-		"tree" => ([100, 200, 400], [512, 1024, 2048, 4096])
+		"tree" => ([100, 200, 400], [2048, 4096, 8192, 16384])
+		"tree-table" => ([100, 200, 400], [2048, 4096, 8192, 16384])
 		"combo" => ([100, 200, 400], [2500, 5000, 10000])
+		"combo-table" => ([100, 200, 400], [2500, 5000, 10000])
 		"churn" => ([32, 64, 128], [300, 600, 1200, 2400])
 		"rate" => ([64, 128, 256], [1000, 2000, 4000])
 		"appearance" => ([32, 64, 128], [500, 1000, 2000])

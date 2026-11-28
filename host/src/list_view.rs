@@ -554,6 +554,9 @@ mod native {
         /// Whether `items` is the projection of the tree as of the last
         /// sync, so the next sync can read only what changed since.
         current: bool,
+        /// The header item that shows a sort arrow, and whether it points
+        /// up (ascending).
+        sort: Option<(usize, bool)>,
     }
 
     /// Text widths kept in step with the mounted rows, so a change measures
@@ -887,6 +890,8 @@ mod native {
                 self.keys.clear();
                 self.widths.clear();
                 self.measured = Measured::default();
+                // New header items show no arrow.
+                self.sort = None;
                 (start, removed) = (0, 0);
             }
             if let Some((columns, mounts)) = columns {
@@ -1135,6 +1140,48 @@ mod native {
             &self.items
         }
 
+        /// Show the sort arrow `sort` asks for (empty, or `+` or `-` before
+        /// a column key) on the header, touching only the header items
+        /// whose arrow changes.
+        pub(crate) fn sync_sort(&mut self, hwnd: HWND, sort: &str) -> Result<()> {
+            let wanted = match sort.split_at_checked(1) {
+                None => None,
+                Some((sign @ ("+" | "-"), key)) => {
+                    let index = self
+                        .items
+                        .columns
+                        .iter()
+                        .position(|column| column.key == key)
+                        .ok_or_else(|| format!("the sort names unknown column {key:?}"))?;
+                    Some((index, sign == "+"))
+                }
+                Some(_) => return Err("invalid report sort encoding".into()),
+            };
+            if wanted == self.sort {
+                return Ok(());
+            }
+            let header = send(hwnd, LVM_GETHEADER, 0, 0) as HWND;
+            if header.is_null() {
+                return Err("the report has no header".into());
+            }
+            if let Some((index, _)) = self.sort
+                && wanted.is_none_or(|(next, _)| next != index)
+            {
+                sort_arrow(header, index, None)?;
+            }
+            if let Some((index, up)) = wanted {
+                sort_arrow(header, index, Some(up))?;
+            }
+            self.sort = wanted;
+            Ok(())
+        }
+
+        /// The header item with a sort arrow, and whether it points up.
+        pub(crate) fn sort(&self) -> Option<(&str, bool)> {
+            self.sort
+                .map(|(index, up)| (self.items.columns[index].key.as_str(), up))
+        }
+
         pub(crate) fn has_row(&self, key: &str) -> bool {
             self.index(key).is_some()
         }
@@ -1284,6 +1331,28 @@ mod native {
         // Callers use the window on its owning thread. Any pointed-to
         // message data remains live until the synchronous message returns.
         crate::native::send(op, hwnd, message, w_param, l_param)
+    }
+
+    /// Give one header item an up or down sort arrow, or none.
+    fn sort_arrow(header: HWND, index: usize, up: Option<bool>) -> Result<()> {
+        let mut item = HDITEMW {
+            mask: HDI_FORMAT,
+            ..HDITEMW::default()
+        };
+        native_ok(
+            send(header, HDM_GETITEMW, index, addr_of(&mut item)),
+            "read a report heading",
+        )?;
+        item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+        item.fmt |= match up {
+            Some(true) => HDF_SORTUP,
+            Some(false) => HDF_SORTDOWN,
+            None => 0,
+        };
+        native_ok(
+            send(header, HDM_SETITEMW, index, addr_of(&mut item)),
+            "set a report sort arrow",
+        )
     }
 
     fn native_ok(value: isize, operation: &str) -> Result<()> {

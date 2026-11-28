@@ -9,8 +9,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_DELETEITEM,
-    TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE,
+    BST_CHECKED, BST_UNCHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS,
+    TCM_DELETEITEM, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -20,12 +20,17 @@ use windows_sys::core::w;
 struct Choice {
     key: String,
     label: String,
+    /// A radio's own availability; options and tabs are always enabled.
+    enabled: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Choices {
     items: Vec<Choice>,
     radios: Vec<HWND>,
+    /// Whether each radio is enabled natively: its own `enabled` and the
+    /// group's.
+    radio_enabled: Vec<bool>,
     selected: Option<usize>,
     dropdown_open: bool,
     /// The option elements in wire order, each element's index, and each
@@ -124,7 +129,7 @@ impl Choices {
         delta: Option<&Delta>,
     ) -> Result<()> {
         let current = std::mem::take(&mut self.current);
-        let update = match delta.filter(|_| current && kind != Control::RadioGroup) {
+        let update = match delta.filter(|_| current) {
             Some(delta) => self.read_changes(tree, owner, kind, delta)?,
             None => {
                 let (flat, items) = options(tree, owner, kind)?;
@@ -138,7 +143,12 @@ impl Choices {
             }
         };
         self.check_keys(&update)?;
-        let edits = self.plan(kind, &update);
+        // Radios are relabelled and enabled in place, never inserted.
+        let edits = if kind == Control::RadioGroup {
+            Vec::new()
+        } else {
+            self.plan(kind, &update)
+        };
         let whole = update.whole(self.items.len());
         let old_top = match kind {
             Control::ComboBox | Control::ListBox if !edits.is_empty() => {
@@ -147,6 +157,9 @@ impl Choices {
             _ => None,
         };
         let (start, removed, inserted) = (update.start, update.removed, update.items.len());
+        // Radios keep their keys, so compare each radio with its old self.
+        let radios_before =
+            (kind == Control::RadioGroup && !self.radios.is_empty()).then(|| self.items.clone());
         let old = self.splice(update);
         let requested = tree.node(owner).attr("selected").unwrap_or("");
         let selected = self.positions.get(requested).copied();
@@ -158,7 +171,11 @@ impl Choices {
                 if selected.is_none() {
                     return Err("a radio group needs a selected key from its options".into());
                 }
-                self.sync_radios(hwnd, font, changed)?;
+                let group_enabled = tree
+                    .node(owner)
+                    .attr("enabled")
+                    .is_none_or(crate::window::enabled_flag);
+                self.sync_radios(hwnd, font, radios_before, group_enabled)?;
             }
             Control::Tabs => {
                 required_tab_selection(&self.items, selected)?;
@@ -404,8 +421,17 @@ impl Choices {
         Ok(())
     }
 
-    fn sync_radios(&mut self, group: HWND, font: HFONT, changed: bool) -> Result<()> {
-        if self.radios.is_empty() {
+    /// Create the radios once, then relabel, enable or disable only the
+    /// radios whose label or availability changed. Their keys and order
+    /// are fixed for the lifetime of the group.
+    fn sync_radios(
+        &mut self,
+        group: HWND,
+        font: HFONT,
+        before: Option<Vec<Choice>>,
+        group_enabled: bool,
+    ) -> Result<()> {
+        let Some(before) = before else {
             // The group owns its radio children. Forward the command while
             // retaining the originating child HWND.
             // SAFETY: This is a live group on this UI thread.
@@ -418,10 +444,35 @@ impl Choices {
                 let label = wide(&item.label);
                 // This child belongs to group and copies the label.
                 crate::native::set_text(radio, &label);
+                // A new radio starts enabled.
+                let enabled = group_enabled && item.enabled;
+                if !enabled {
+                    crate::native::enable(radio, false);
+                }
                 self.radios.push(radio);
+                self.radio_enabled.push(enabled);
             }
-        } else if changed {
-            return Err("radio choices are static for the lifetime of their group".into());
+            return Ok(());
+        };
+        if before.len() != self.items.len()
+            || before
+                .iter()
+                .zip(&self.items)
+                .any(|(old, new)| old.key != new.key)
+        {
+            return Err("radio keys are static for the lifetime of their group".into());
+        }
+        for (index, (old, new)) in before.iter().zip(&self.items).enumerate() {
+            let radio = self.radios[index];
+            if old.label != new.label {
+                // This child belongs to group and copies the label.
+                crate::native::set_text(radio, &wide(&new.label));
+            }
+            let enabled = group_enabled && new.enabled;
+            if self.radio_enabled[index] != enabled {
+                crate::native::enable(radio, enabled);
+                self.radio_enabled[index] = enabled;
+            }
         }
         Ok(())
     }
@@ -462,13 +513,23 @@ impl Choices {
 
     pub(crate) fn restore(&self, hwnd: HWND, kind: Control) {
         if kind == Control::RadioGroup {
+            // Tab reaches the checked radio, or the first enabled one while
+            // the checked radio is disabled.
+            let enabled = |index: &usize| self.radio_enabled.get(*index) == Some(&true);
+            let stop = self
+                .selected
+                .filter(enabled)
+                .or_else(|| (0..self.radios.len()).find(enabled));
             for (index, &radio) in self.radios.iter().enumerate() {
                 let checked = self.selected == Some(index);
                 // SAFETY: These live child controls share a parent and UI thread.
                 unsafe {
-                    crate::native::send_repaint(radio, BM_SETCHECK, usize::from(checked), 0);
+                    let state = if checked { BST_CHECKED } else { BST_UNCHECKED };
+                    if SendMessageW(radio, BM_GETCHECK, 0, 0) != state as isize {
+                        crate::native::send_repaint(radio, BM_SETCHECK, usize::from(checked), 0);
+                    }
                     let style = GetWindowLongPtrW(radio, GWL_STYLE);
-                    let desired = if checked {
+                    let desired = if stop == Some(index) {
                         style | WS_TABSTOP as isize
                     } else {
                         style & !(WS_TABSTOP as isize)
@@ -554,7 +615,11 @@ impl Choices {
             )
         };
         if kind == Control::RadioGroup {
-            return Ok((self.radios[selected.unwrap()], BN_CLICKED));
+            let index = selected.unwrap();
+            if !self.radio_enabled[index] {
+                return Err(format!("the radio with key {key:?} is disabled"));
+            }
+            return Ok((self.radios[index], BN_CLICKED));
         }
         // -1 removes the list's selection.
         send(
@@ -713,6 +778,7 @@ fn read_choice(tree: &Tree, key: Key) -> Result<Choice> {
     Ok(Choice {
         key: key.into(),
         label: node.attr("label").unwrap_or("").into(),
+        enabled: node.attr("enabled").is_none_or(crate::window::enabled_flag),
     })
 }
 
@@ -762,6 +828,7 @@ mod tests {
         let items = [Choice {
             key: "preview".into(),
             label: "Preview".into(),
+            enabled: true,
         }];
         assert_eq!(
             required_tab_selection(&items, None).unwrap_err(),
@@ -816,6 +883,7 @@ mod tests {
         Choice {
             key: key.to_string(),
             label: label.into(),
+            enabled: true,
         }
     }
 

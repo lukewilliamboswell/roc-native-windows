@@ -87,18 +87,18 @@ for state, stores, and worker tasks.
 | `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `enabled`, `mode` and `reference`
 | `Ui.checkbox` | Check box | Title, `checked`, `on_change`, optional `enabled`
 | `Ui.toggle_switch` | On/off switch (a check box to assistive technology) | Title, `checked`, `on_change`, optional `enabled`
-| `Ui.combo_box` | Selection-only drop-down | `label`, `choices`, `selected`, `on_select`, optional `enabled`
-| `Ui.list_box` | Single-selection list | `label`, `choices`, `selected`, `on_select`, optional `enabled` and `visible_rows` (default 6)
+| `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, and its options as children
+| `Ui.list_box` | Single-selection list | `label`, `selected`, `on_select`, optional `enabled` and `visible_rows` (default 6), and its options as children
 | `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`
 | `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`
 | `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP)
-| `Ui.radio_group` | Labeled radio buttons | `label`, static `choices`, `selected` key, `on_select`, optional `enabled`
-| `Ui.tree_view` | Hierarchical selection | `label`, `nodes`, `selected`, `on_select`, `expanded`, `on_expand`, optional `enabled` and `visible_rows` (default 8)
-| `Ui.tabs` | Tab strip and active page | `label`, static `tabs`, `selected` key, `on_select` and the page element
+| `Ui.radio_group` | Labeled radio buttons | `label`, `selected` key, `on_select`, optional `enabled`, and a fixed list of `Ui.radio` items
+| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled` and `visible_rows` (default 8), and its nodes as children
+| `Ui.tabs` | Tab strip and active page | `label`, `selected` key, `on_select`, a fixed list of `Ui.tab` items and the page element
 | `Ui.file_drop_target` | Labeled Explorer drop area | `label`, `on_files` and content
 | `Ui.file_button` | System file picker | Title, `on_files` handler, and optional `selection` (`SingleFile` or `MultipleFiles`)
-| `Ui.list_view` | Single-selection report | Label, columns, rows, selected key and handlers
-| `Ui.data_grid` | Editable report grid | Label, columns and table rows
+| `Ui.list_view` | Single-selection report | Label, columns, rows, selected key, handlers and optional `sort`
+| `Ui.data_grid` | Editable report grid | Label, columns, table rows and optional `sort`
 | `Ui.asset_image` | Packaged image | Asset path, `description`, `width`, `height` and optional `fit`
 | `Ui.image` | Raster image | Raster source signal, `description`, `width`, `height` and optional `fit`
 | `Ui.shader_view` | Shader-drawn surface | Packaged pixel shader, `description`, size, optional textures and parameter signals
@@ -115,15 +115,51 @@ those names to locate controls.
 See xref:accessibility.adoc#labels-and-graphics[the accessibility chapter]
 for field labels, descriptions and status announcements.
 
-Each `Ui.Choice` contains a string `key` and `label`. Use a nonempty key
-unique within the control and keep it stable when renaming or reordering
-options. Visible labels may repeat. The drop-down and list box take
-choice and selection signals. A selected key that has no corresponding
-choice is shown as an empty selection. Their `on_select` handlers receive
-`Ui.Selection.Selected(key)` or `Ui.Selection.NoSelection`.
+[#choices]
+=== Options, radios and tabs
 
-A radio group needs at least one choice and a selected key from its
-static choices. Its `on_select` handler receives the selected string key.
+A drop-down and a list box take their options as children, like the rows
+of a report list. `Ui.option(label, { key })` is one option. Give it a
+nonempty key unique within the control, and keep the key stable when
+renaming or reordering options. Visible labels may repeat. Build the
+options in one of three ways:
+
+* `Ui.options(choices)` for a fixed `List(Ui.Choice)`. Each `Ui.Choice`
+  holds a string `key` and `label`.
+* `Ui.options_s(signal)` for options that follow a `Signal` of a
+  `List(Ui.Choice)`, matched by key across changes.
+* `Ui.rows_by(table, sort, template)` with `Ui.option` rows, for options
+  kept in an `Engine.table`. It draws every row of the table ordered by
+  `sort(key, row)` and then by key, so a write to a few rows costs those
+  rows. A label change replaces only that option in the native list.
+
+[source,roc]
+----
+Ui.combo_box(
+    { label: "Status filter", selected: filter, on_select: Engine.handle(|value| [cells.filter.set(value)]) },
+    Ui.options([{ key: "all", label: "All statuses" }, { key: "read", label: "Read" }]),
+)
+
+Ui.list_box(
+    { label: "Picked files", selected, on_select },
+    Ui.rows_by(cells.queue, |key, _| key, |key, file| Ui.option(file.signal().map(|f| f.name()), { key: key.map(U64.to_str) })),
+)
+----
+
+A selected key that has no corresponding option is shown as an empty
+selection. The `on_select` handlers receive `Ui.Selection.Selected(key)`
+or `Ui.Selection.NoSelection`.
+
+`Ui.radio_group(props, radios)` shows a fixed list of radio buttons made
+with `Ui.radio(key, label, { enabled })`. A radio's key is fixed for the
+group's lifetime, while its label and `enabled` signal can change. A label
+change renames that radio alone, and a disabled radio cannot be chosen.
+Disabling the group disables every radio. `Ui.radios(choices)` makes
+always-enabled radios from a `List(Ui.Choice)`. A group needs at least one
+radio and a selected key from its radios. Its `on_select` handler receives
+the selected string key. While the checked radio is disabled, Tab reaches
+the first enabled radio instead.
+
 These controls show the selection supplied by the app. A user choice
 becomes the displayed selection when the handler updates that signal.
 
@@ -155,21 +191,53 @@ Both civil types expose `parts()` and `to_iso()`. A date and clock
 reading describe calendar fields. To resolve them to an instant,
 supply an application policy for timezones, offsets and ambiguous times.
 
-`Ui.tree_view` uses keyed nodes with a `label` and a `parent` of
-`Root` or `ChildOf(key)`. Parents can appear anywhere in the node list.
-The list orders siblings. Use unique nonempty keys and existing parents.
-A tree supports up to 4096 nodes, 64 levels, keys of up to 1024 UTF-8 bytes
-and labels of up to 1024 UTF-16 code units.
+[#tree-view]
+=== Tree views
 
-The `expanded` signal is a set of branch keys. `on_expand` receives a key
-and either `Expanded` or `Collapsed`. Write membership and any selection
+`Ui.tree_view(props, nodes)` takes its nodes as flat children. Each
+`Ui.tree_node(label, { key, parent, expanded })` names its parent, `Root`
+or `ChildOf(key)`, and whether it is expanded (default `False`). Parents
+can appear anywhere among the nodes. The order of the children orders
+siblings. Use unique nonempty keys and existing parents. Build the nodes in
+one of three ways:
+
+* `Ui.tree_literal(items, expanded)` for a fixed tree written as nested
+  `Branch(key, label, children)` and `Leaf(key, label)` items of
+  `Ui.TreeLiteral`, with the branches in the `expanded` set open.
+* `Ui.tree_nodes(nodes, expanded)` for nodes that follow a `Signal` of a
+  `List(Ui.TreeNode)` and a `Signal` of the expanded set of keys.
+* `Ui.rows_by(table, sort, template)` with `Ui.tree_node` rows, for nodes
+  kept in an `Engine.table`. A label or expansion change then updates
+  that one node.
+
+[source,roc]
+----
+Ui.tree_view(
+    { label: "Folders", selected, on_select, on_expand },
+    Ui.tree_literal([Branch("docs", "Documents", [Leaf("cv", "CV.docx")]), Leaf("notes", "Notes.txt")], Set.from_list(["docs"])),
+)
+----
+
+A tree supports up to 16,384 nodes, 64 levels, keys of up to 1024 UTF-8
+bytes and labels of up to 1024 UTF-16 code units. A label or expansion
+change costs the same at any size. A change that adds, removes, moves or
+reparents nodes reads only the nodes between those that kept their place,
+and rebuilds the tree's model in time linear in its nodes.
+
+`on_expand` receives a key and either `Expanded` or `Collapsed`. Write membership and any selection
 change in the same handler. If the app keeps a selected descendant when its
 branch collapses, the native caret moves to the collapsed ancestor and the
 descendant has no visible selection until it is revealed again.
 
-`Ui.tabs(props, page)` displays a native tab strip above the active page.
-Use at least one tab with a unique key and supply one of those keys as
-`selected`. Pass that same signal to `Engine.switch` to mount the matching
+[#tabs]
+=== Tabs
+
+`Ui.tabs(props, tabs, page)` displays a native tab strip above the active
+page. Make each tab with `Ui.tab(key, label)`, or fixed tabs from a
+`List(Ui.Choice)` with `Ui.tab_list(choices)`. A tab's key is fixed for
+the strip's lifetime, and a change of its label signal renames that tab in
+place. Use at least one tab with a unique key and supply one of those keys
+as `selected`. Pass that same signal to `Engine.switch` to mount the matching
 page. If `on_select` declines an intent, the selected tab and page keep
 their previous state. Keep drafts or results that should survive a page
 switch in app state outside the page's scope.
@@ -259,6 +327,26 @@ on a row, even if it is already selected. Use
 `on_column_press: Handle(handler)` to receive a column key and update the
 row order in Roc.
 
+Show the order with `sort`, a signal of `Unsorted`, `Ascending(column)` or
+`Descending(column)`. The header item of that column shows the native sort
+arrow, which the host also draws in dark mode. The arrow does not reorder
+rows: sort them in Roc, for example with the `sort` of `Ui.rows_by` or a
+table view's plan. A change of `sort` writes only the header. UI
+Automation exposes a header item's name and its Invoke pattern, which
+presses the column, but not the arrow: the Win32 header proxy leaves its
+`ItemStatus` empty and ignores annotations of it. When the order matters
+to a screen reader user, also say it in nearby text, such as a status bar.
+Specs check the arrow with `expect-sort`.
+
+[source,roc]
+----
+on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
+sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
+----
+
+For rows kept in an `Engine.table`, `Ui.rows_by(table, sort, template)`
+draws every row ordered by `sort(key, row)` and then by key.
+
 For a complete report list example, see the Starter app and its specs described in
 xref:apps.adoc#examples[Choose an example].
 
@@ -297,8 +385,9 @@ before the reset is applied.
 [#data-grid]
 == Editable data grids
 
-Use `Ui.data_grid({ label, columns }, rows)` with `Engine.table_view` over a
-typed table. Column widths and the visible-row budget follow report lists.
+Use `Ui.data_grid({ label, columns }, rows)` with `Engine.table_view` or
+`Ui.rows_by` over a typed table. Column widths, the visible-row budget and
+the `sort` arrow follow report lists.
 A grid can mount up to 1024 rows and 64 columns. Use the table view's window
 to page larger datasets.
 

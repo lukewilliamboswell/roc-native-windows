@@ -962,7 +962,8 @@ impl App {
                 | "activate-row"
                 | "press-column"
                 | "expect-row-selected"
-                | "expect-list-rows",
+                | "expect-list-rows"
+                | "expect-sort",
                 _,
             ) => self.control_step(step),
             (
@@ -1230,6 +1231,13 @@ impl App {
                 } else {
                     self.command(handle, notification as u16)
                 }
+            }
+            ("expect-sort", [expected]) => {
+                let observed = match self.surface.report_sort(key)? {
+                    None => String::new(),
+                    Some((column, up)) => format!("{}{column}", if up { "+" } else { "-" }),
+                };
+                expect(observed.as_str(), *expected)
             }
             (
                 "select-row"

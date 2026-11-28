@@ -71,16 +71,18 @@ view = || {
 				Win.Ui.vstack(
 					design.browse,
 					[
-						Win.Ui.combo_box({
-							label: "Status filter",
-							choices: Engine.const([
-								Win.Ui.Choice.{ key: "all", label: "All statuses" },
-								Win.Ui.Choice.{ key: "unread", label: "Unread" },
-								Win.Ui.Choice.{ key: "read", label: "Read" },
+						Win.Ui.combo_box(
+							{
+								label: "Status filter",
+								selected: filter,
+								on_select: Engine.handle(|value| [cells.filter.set(value)]),
+							},
+							Win.Ui.options([
+								{ key: "all", label: "All statuses" },
+								{ key: "unread", label: "Unread" },
+								{ key: "read", label: "Read" },
 							]),
-							selected: filter,
-							on_select: Engine.handle(|value| [cells.filter.set(value)]),
-						}),
+						),
 						Win.Ui.toolbar(
 							{ label: "Reading list actions" },
 							[
@@ -137,6 +139,7 @@ view = || {
 					on_select: Engine.handle(|selection| [cells.selected.set(selection)]),
 					on_activate: Handle(Engine.handle(|key| [change(Toggle(key))])),
 					on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
+					sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
 				},
 				[
 					Engine.each(

@@ -42,6 +42,7 @@ ops! {
     RedrawFrame = "redraw-frame",
     RedrawAllChildren = "redraw-all",
     SetText = "set-text",
+    EnableWindow = "enable-window",
     SetTextRedundant = "set-text-redundant",
     RepaintMessage = "repaint-message",
     SetFont = "set-font",

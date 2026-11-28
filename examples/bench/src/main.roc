@@ -140,21 +140,26 @@ scenario = |config| match config.scenario {
 			]),
 		),
 	)
-	Tree => Win.Ui.tree_view({
-		label: "Branches",
-		nodes: ordered().map(|entries| Bench.tree_order(entries).map(Bench.tree_node)),
-		selected: Engine.const(NoSelection),
-		on_select: Engine.does([]),
-		expanded: { shown: cells.shown.signal(), entries: ordered() }.Signal.map(|{ shown, entries }| if (shown) Bench.branches(entries) else Set.empty()),
-		on_expand: Engine.does([]),
-		visible_rows: 12,
-	})
-	Combo => Win.Ui.combo_box({
-		label: "Options",
-		choices: ordered().map(|entries| entries.map(|entry| { key: entry.key.to_str(), label: Bench.label(entry.key, entry.row) })),
-		selected: Engine.const(NoSelection),
-		on_select: Engine.does([]),
-	})
+	Tree => branches(
+		Win.Ui.tree_nodes(
+			ordered().map(|entries| Bench.tree_order(entries).map(Bench.tree_node)),
+			{ shown: cells.shown.signal(), entries: ordered() }.Signal.map(|{ shown, entries }| if (shown) Bench.branches(entries) else Set.empty()),
+		),
+	)
+	TreeTable => branches(
+		rows(
+			|key, row| Win.Ui.tree_node(
+				item_label(key, row),
+				{
+					key: key.map(U64.to_str),
+					parent: key.map(Bench.parent),
+					expanded: { key, shown: cells.shown.signal() }.Signal.map(|{ key: index, shown }| shown and Bench.is_branch(index)),
+				},
+			),
+		),
+	)
+	Combo => options(Win.Ui.options_s(ordered().map(|entries| entries.map(|entry| { key: entry.key.to_str(), label: Bench.label(entry.key, entry.row) }))))
+	ComboTable => options(rows(|key, row| Win.Ui.option(item_label(key, row), { key: key.map(U64.to_str) })))
 	Churn => Engine.when(
 		cells.shown.signal(),
 		|| Win.Ui.vstack(
@@ -252,6 +257,21 @@ scenario = |config| match config.scenario {
 	)
 	Windows => Win.Ui.text("Each row is its own window.")
 }
+
+## The tree scenarios' tree view, over the List form's nodes or the table's.
+branches = |nodes| Win.Ui.tree_view(
+	{
+		label: "Branches",
+		selected: Engine.const(NoSelection),
+		on_select: Engine.does([]),
+		on_expand: Engine.does([]),
+		visible_rows: 12,
+	},
+	nodes,
+)
+
+## The combo scenarios' combo box.
+options = |choices| Win.Ui.combo_box({ label: "Options", selected: Engine.const(NoSelection), on_select: Engine.does([]) }, choices)
 
 ## Levels alternate a row and a padded column, with the leaf at level zero.
 nest = |level| {

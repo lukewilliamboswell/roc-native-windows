@@ -1425,6 +1425,407 @@ mod collections {
         work.at_most(&[(Op::TreeQuery, 3), (Op::TreeEdit, 1)]);
     }
 
+    // Per-row sync made one option's label cost one read. Budget: one
+    // option read, replaced in place, for a list of 400.
+    #[test]
+    fn one_option_label_reads_one_option() {
+        for tag in ["ui-list-box", "ui-combo-box"] {
+            let mut options = (0, Vec::new());
+            let mut host = mount(|c, ids| options = choices(c, ids, tag, 400));
+            let work = host.apply(|c| {
+                c.attr(options.1[200], "label", Some("Relabelled"));
+            });
+            work.at_most(&[
+                (Op::ChoiceRead, 1),
+                (Op::ChoiceInsert, 1),
+                (Op::ChoiceDelete, 1),
+                (Op::CollectionScan, 0),
+            ]);
+        }
+    }
+
+    // One tree label reads one node and renames one item. Budget: one
+    // tree-read, one TVM_SETITEM, for 400 nodes.
+    #[test]
+    fn one_tree_label_reads_one_node() {
+        let mut branches = (0, Vec::new());
+        let mut host = mount(|c, ids| branches = tree(c, ids, 200));
+        let work = host.apply(|c| {
+            c.attr(branches.1[120], "label", Some("Renamed"));
+        });
+        work.at_most(&[
+            (Op::TreeRead, 1),
+            (Op::TreeEdit, 1),
+            (Op::CollectionScan, 0),
+        ]);
+    }
+
+    /// A radio group with `n` radios, each with an `enabled` attribute.
+    fn radios(c: &mut Commands, ids: &mut Ids, n: usize) -> (u32, Vec<u32>) {
+        let id = ids.next();
+        c.element(id, STACK, 0, "ui-radio-group")
+            .attr(id, "label", Some("Mode"))
+            .attr(id, "selected", Some("k0"));
+        let radios = (0..n)
+            .map(|index| {
+                let node = ids.next();
+                c.element(node, id, 0, "ui-choice")
+                    .attr(node, "key", Some(&format!("k{index}")))
+                    .attr(node, "label", Some(&format!("Radio {index}")))
+                    .attr(node, "enabled", Some("true"));
+                node
+            })
+            .collect();
+        (id, radios)
+    }
+
+    /// The radio buttons of a mounted group, in order.
+    fn native_radios(host: &TestHost, group: u32) -> Vec<HWND> {
+        let key = host.tree.key(group).unwrap();
+        host.surface().radio_handles(key)
+    }
+
+    // A radio's label or availability touches that radio alone: one
+    // SetWindowText or one EnableWindow, and no other window.
+    #[test]
+    fn one_radio_change_touches_one_radio() {
+        let mut group = (0, Vec::new());
+        let mut host = mount(|c, ids| group = radios(c, ids, 6));
+        let handles = native_radios(&host, group.0);
+        for (attr, value, op) in [
+            ("label", "Renamed", Op::SetText),
+            ("enabled", "false", Op::EnableWindow),
+            ("enabled", "true", Op::EnableWindow),
+        ] {
+            let work = host.apply(|c| {
+                c.attr(group.1[3], attr, Some(value));
+            });
+            let touched = host.touched(op);
+            assert_eq!(
+                touched,
+                BTreeSet::from([handles[3] as usize]),
+                "{attr}={value}\n{work}"
+            );
+            for other in [Op::SetText, Op::EnableWindow, Op::RepaintMessage] {
+                if other != op {
+                    assert!(host.touched(other).is_empty(), "{attr}: {other:?}\n{work}");
+                }
+            }
+            work.at_most(&[(Op::ChoiceRead, 1), (Op::CollectionScan, 0)]);
+        }
+        // SAFETY: Plain queries of live radios.
+        let label = unsafe {
+            let mut buffer = [0u16; 32];
+            let n = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+                handles[3],
+                buffer.as_mut_ptr(),
+                32,
+            );
+            String::from_utf16_lossy(&buffer[..n as usize])
+        };
+        assert_eq!(label, "Renamed");
+    }
+
+    #[test]
+    fn radio_keys_stay_static() {
+        let mut group = (0, Vec::new());
+        let mut host = mount(|c, ids| group = radios(c, ids, 3));
+        let mut batch = Commands::default();
+        batch.attr(group.1[1], "key", Some("other"));
+        let error = host.try_apply(&batch).err().unwrap();
+        assert!(error.contains("radio keys are static"), "{error}");
+    }
+
+    // The sort arrow lives on the header: a change writes one or two
+    // header items and reads, inserts or rewrites no row.
+    #[test]
+    fn sort_change_touches_only_the_header() {
+        use windows_sys::Win32::UI::Controls::LVM_GETHEADER;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        for tag in ["ui-list-view", "ui-data-grid"] {
+            let mut list = Report::default();
+            let mut host = mount(|c, ids| list = report(c, ids, tag, 200, 3));
+            // SAFETY: A plain query of the live report.
+            let header =
+                unsafe { SendMessageW(host.handle(list.id), LVM_GETHEADER, 0, 0) } as usize;
+            let header_messages = |host: &TestHost| {
+                host.trace
+                    .iter()
+                    .filter(|&&(op, at)| op == Op::ListMessage && at == header)
+                    .count()
+            };
+            // An attribute the report ignores costs the same sync and arrange
+            // (a grid queries its header's geometry), and no arrow.
+            host.apply(|c| {
+                c.attr(list.id, "data-probe", Some("1"));
+            });
+            let baseline = header_messages(&host);
+            for sort in ["+c1", "-c1", "+c2", ""] {
+                let work = host.apply(|c| {
+                    c.attr(list.id, "sort", Some(sort));
+                });
+                work.at_most(&[
+                    (Op::ListRead, 0),
+                    (Op::ListInsert, 0),
+                    (Op::ListDelete, 0),
+                    (Op::ListSetText, 0),
+                    (Op::UiaSnapshot, 0),
+                    (Op::CollectionScan, 0),
+                ]);
+                // Read and write the old and the new arrow's header item.
+                let to_header = header_messages(&host).saturating_sub(baseline);
+                assert!(
+                    to_header <= 4,
+                    "{tag} {sort}: {to_header} header messages\n{work}"
+                );
+                let key = host.tree.key(list.id).unwrap();
+                let expected = sort
+                    .split_at_checked(1)
+                    .map(|(sign, column)| (column.to_owned(), sign == "+"));
+                assert_eq!(
+                    host.surface().report_sort(key).unwrap(),
+                    expected,
+                    "{tag} {sort}"
+                );
+                assert_eq!(native_sort(header as HWND, 3), expected, "{tag} {sort}");
+            }
+        }
+    }
+
+    /// Each radio's label, whether it is enabled and whether it is checked.
+    fn native_radio_states(host: &TestHost, group: u32) -> Vec<(String, bool, bool)> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        native_radios(host, group)
+            .into_iter()
+            .map(|radio| {
+                let mut buffer = [0u16; 64];
+                // SAFETY: Plain queries of a live radio, within the buffer.
+                unsafe {
+                    let n = GetWindowTextW(radio, buffer.as_mut_ptr(), 64);
+                    (
+                        String::from_utf16_lossy(&buffer[..n as usize]),
+                        IsWindowEnabled(radio) != 0,
+                        SendMessageW(radio, BM_GETCHECK, 0, 0) == 1,
+                    )
+                }
+            })
+            .collect()
+    }
+
+    // Radio labels and availability, the group's availability and the
+    // selection, changed in random batches, leave the same radios as a
+    // fresh mount, and each batch reads only the radios it touched.
+    #[test]
+    fn random_radio_changes_match_a_fresh_mount() {
+        let labels = ["Light", "Dark", "", "Été", "Use Windows setting"];
+        let mut random = Random(0x2545_F491_4F6C_DD1D);
+        let n = 5;
+        let mut group = (0, Vec::new());
+        let mut host = mount(|c, ids| group = radios(c, ids, n));
+        let mut state: Vec<(String, bool)> = (0..n).map(|i| (format!("Radio {i}"), true)).collect();
+        let (mut group_enabled, mut selected) = (true, 0);
+        for step in 0..200 {
+            let mut touched = BTreeSet::new();
+            let work = host.apply(|c| {
+                for _ in 0..1 + random.below(3) {
+                    let at = random.below(n);
+                    match random.below(5) {
+                        0 => {
+                            state[at].1 = !state[at].1;
+                            let value = if state[at].1 { "true" } else { "false" };
+                            c.attr(group.1[at], "enabled", Some(value));
+                            touched.insert(at);
+                        }
+                        1 => {
+                            group_enabled = !group_enabled;
+                            let value = if group_enabled { "true" } else { "false" };
+                            c.attr(group.0, "enabled", Some(value));
+                        }
+                        2 => {
+                            selected = at;
+                            c.attr(group.0, "selected", Some(&format!("k{at}")));
+                        }
+                        _ => {
+                            state[at].0 = labels[random.below(labels.len())].to_owned();
+                            c.attr(group.1[at], "label", Some(&state[at].0));
+                            touched.insert(at);
+                        }
+                    }
+                }
+            });
+            assert!(
+                work.get(Op::ChoiceRead) <= touched.len() as u64,
+                "step {step}: {work}"
+            );
+            let expected: Vec<_> = state
+                .iter()
+                .enumerate()
+                .map(|(index, (label, enabled))| {
+                    (label.clone(), *enabled && group_enabled, index == selected)
+                })
+                .collect();
+            let native = native_radio_states(&host, group.0);
+            assert_eq!(native, expected, "step {step}");
+            if step % 20 == 0 {
+                let mut fresh_group = 0;
+                let fresh = mount(|c, ids| {
+                    let (id, nodes) = radios(c, ids, n);
+                    for (node, (label, enabled)) in nodes.iter().zip(&state) {
+                        c.attr(*node, "label", Some(label)).attr(
+                            *node,
+                            "enabled",
+                            Some(if *enabled { "true" } else { "false" }),
+                        );
+                    }
+                    c.attr(
+                        id,
+                        "enabled",
+                        Some(if group_enabled { "true" } else { "false" }),
+                    )
+                    .attr(id, "selected", Some(&format!("k{selected}")));
+                    fresh_group = id;
+                });
+                assert_eq!(
+                    native_radio_states(&fresh, fresh_group),
+                    native,
+                    "step {step}"
+                );
+            }
+        }
+    }
+
+    // Sort arrows changed between random row edits and column rewrites
+    // leave the same header as a fresh mount of the same report.
+    #[test]
+    fn random_sort_changes_match_a_fresh_mount() {
+        use windows_sys::Win32::UI::Controls::LVM_GETHEADER;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let header_of = |host: &TestHost, id: u32| {
+            // SAFETY: A plain query of the live report.
+            unsafe { SendMessageW(host.handle(id), LVM_GETHEADER, 0, 0) as HWND }
+        };
+        for tag in ["ui-list-view", "ui-data-grid"] {
+            let mut random = Random(0x9E37_79B9_7F4A_7C15);
+            let columns = 3;
+            let mut list = Report::default();
+            let mut host = mount(|c, more| list = report(c, more, tag, 6, columns));
+            let mut sort = String::new();
+            let mut headings: Vec<String> = (0..columns).map(|i| format!("Column {i}")).collect();
+            // `report` gives each column an element and then its text.
+            let heading_texts: Vec<u32> =
+                (0..columns as u32).map(|i| list.id + 2 + 2 * i).collect();
+            for step in 0..150 {
+                host.apply(|c| {
+                    match random.below(4) {
+                        0 => {
+                            // Rename a heading: the report rewrites its columns.
+                            let at = random.below(columns);
+                            headings[at] = format!("Column {at} {step}");
+                            c.set_text(heading_texts[at], &headings[at]);
+                        }
+                        1 => {
+                            let row = random.below(list.texts.len());
+                            c.set_text(list.texts[row][0], &format!("Edited {step}"));
+                        }
+                        _ => {
+                            sort = match random.below(3) {
+                                0 => String::new(),
+                                1 => format!("+c{}", random.below(columns)),
+                                _ => format!("-c{}", random.below(columns)),
+                            };
+                            c.attr(list.id, "sort", Some(&sort));
+                        }
+                    }
+                });
+                let expected = sort
+                    .split_at_checked(1)
+                    .map(|(sign, column)| (column.to_owned(), sign == "+"));
+                let native = native_sort(header_of(&host, list.id), columns);
+                assert_eq!(native, expected, "{tag} step {step}");
+                if step % 25 == 0 {
+                    let mut fresh_list = Report::default();
+                    let fresh = mount(|c, more| {
+                        fresh_list = report(c, more, tag, 6, columns);
+                        c.attr(fresh_list.id, "sort", Some(&sort));
+                    });
+                    assert_eq!(
+                        native_sort(header_of(&fresh, fresh_list.id), columns),
+                        native,
+                        "{tag} step {step}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The column whose native header item has a sort arrow, as `c{index}`.
+    fn native_sort(header: HWND, columns: usize) -> Option<(String, bool)> {
+        use windows_sys::Win32::UI::Controls::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let mut found = None;
+        for index in 0..columns {
+            let mut item = HDITEMW {
+                mask: HDI_FORMAT,
+                ..HDITEMW::default()
+            };
+            // SAFETY: A plain query of the live header.
+            unsafe { SendMessageW(header, HDM_GETITEMW, index, &mut item as *mut _ as isize) };
+            if item.fmt & (HDF_SORTUP | HDF_SORTDOWN) != 0 {
+                assert!(found.is_none(), "two sorted columns");
+                found = Some((format!("c{index}"), item.fmt & HDF_SORTUP != 0));
+            }
+        }
+        found
+    }
+
+    // How a tree view's sync scales, to choose its node limit. Run with
+    // `cargo test --release tree_scale -- --ignored --nocapture`. Measured
+    // (x64 release): one label 0.1 ms at every size; one insert 8, 38 and
+    // 200 ms, and mount 0.16, 0.83 and 14.7 s, at 4,096, 16,384 and 65,536
+    // nodes. MAX_NODES is 16,384: in-place changes are constant and a
+    // structural change stays near one frame budget's few multiples.
+    #[test]
+    #[ignore]
+    fn tree_scale() {
+        for branches in [2048, 8192, 32768] {
+            let started = std::time::Instant::now();
+            let mut owner = (0, Vec::new());
+            let mut ids = Ids::default();
+            let mut host = mount(|c, more| {
+                owner = tree(c, more, branches);
+                ids = Ids(more.0);
+            });
+            let mount = started.elapsed();
+            let started = std::time::Instant::now();
+            host.apply(|c| {
+                c.attr(owner.1[branches / 2], "label", Some("Renamed"));
+            });
+            let label = started.elapsed();
+            let started = std::time::Instant::now();
+            host.apply(|c| {
+                let id = ids.next();
+                c.element(id, owner.0, owner.1[branches / 2], "ui-tree-node")
+                    .attr(id, "key", Some("inserted"))
+                    .attr(id, "label", Some("Inserted"))
+                    .attr(id, "parent", Some(""))
+                    .attr(id, "expanded", Some("false"));
+            });
+            let insert = started.elapsed();
+            let started = std::time::Instant::now();
+            host.apply(|c| {
+                for &branch in owner.1.iter().step_by(16) {
+                    c.attr(branch, "expanded", Some("true"));
+                }
+            });
+            let expand = started.elapsed();
+            eprintln!(
+                "{} nodes: mount {mount:?}, one label {label:?}, one insert {insert:?}, expand 1/16 {expand:?}",
+                2 * branches
+            );
+        }
+    }
+
     // data-3: an arrange with no grid change copied every cell into a new
     // automation snapshot and queried each visible cell's rectangle.
     // Measured with 200x5: uia-snapshot=1000 list-message=113. Budget: no

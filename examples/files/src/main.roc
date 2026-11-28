@@ -10,6 +10,9 @@ main = Engine.program_store({}, |_boot| store, |_boot| view())
 
 native = Win.Features.use([Win.Features.direct3d!, Win.Features.files!, Win.Features.clipboard!])
 
+## The picked files, keyed by the order they were picked in.
+Queue : Engine.Table(U64, File)
+
 Queued : { key : Str, file : File }
 
 Selection : [None, Selected(File)]
@@ -36,7 +39,7 @@ no_folder = FolderRequest.{ sequence: 0, selected: NoFolder }
 store = Engine.store(
 	FilesDemo,
 	{
-		queue: Engine.cell([]),
+		queue: Engine.table(Engine.Table.empty({})),
 		next_key: Engine.cell(1.U64),
 		selected: Engine.cell(Win.Ui.Selection.NoSelection),
 		display: Engine.cell(Inspector.idle),
@@ -142,25 +145,32 @@ main_inspector = || {
 					|| Win.Ui.vstack(
 						{},
 						[
-							Win.Ui.tree_view({
-								label: "Picked files",
-								nodes: queue.map(group_nodes),
-								selected: tree_selected,
-								on_select: Engine.handle_by(queue, select_tree),
-								expanded: cells.expanded.signal(),
-								on_expand: Engine.handle(expand_group),
-								visible_rows: 5,
-							}),
+							Win.Ui.tree_view(
+								{
+									label: "Picked files",
+									selected: tree_selected,
+									on_select: Engine.handle_by(queue, select_tree),
+									on_expand: Engine.handle(expand_group),
+									visible_rows: 5,
+								},
+								Win.Ui.tree_nodes(queue.map(group_nodes), cells.expanded.signal()),
+							),
 							Engine.when(group_summary.map(|title| !title.is_empty()), || Win.Ui.text(group_summary), || Win.Ui.vstack({}, [])),
 						],
 					),
-					|| Win.Ui.list_box({
-						label: "Picked files",
-						choices: queue.map(|entries| entries.map(|item| Win.Ui.Choice.{ key: item.key, label: item.file.name() })),
-						selected,
-						on_select: Engine.handle_by(queue, select),
-						visible_rows: 4,
-					}),
+					|| Win.Ui.list_box(
+						{
+							label: "Picked files",
+							selected,
+							on_select: Engine.handle_by(queue, select),
+							visible_rows: 4,
+						},
+						Win.Ui.rows_by(
+							cells.queue,
+							|key, _| key,
+							|key, file| Win.Ui.option(file.signal().map(|picked| picked.name()), { key: key.map(U64.to_str) }),
+						),
+					),
 				),
 			],
 		),
@@ -182,12 +192,18 @@ main_inspector = || {
 					|| Win.Ui.vstack(
 						{},
 						[
-							Win.Ui.radio_group({
-								label: "Preview format",
-								choices: [Win.Ui.Choice.{ key: "text", label: "Text" }, Win.Ui.Choice.{ key: "hex", label: "Hex" }],
-								selected: format,
-								on_select: Engine.handle(|format_key| [cells.format.set(format_key)]),
-							}),
+							Win.Ui.radio_group(
+								{
+									label: "Preview format",
+									selected: format,
+									on_select: Engine.handle(|format_key| [cells.format.set(format_key)]),
+								},
+								[
+									Win.Ui.radio("text", "Text", {}),
+									# Hex shows the bytes read for the preview, so it waits for them.
+									Win.Ui.radio("hex", "Hex", { enabled: cells.preview_bytes.signal().map(|bytes| bytes != NoPreview) }),
+								],
+							),
 							Win.Ui.text_area(preview, { label: "Contents" }),
 						],
 					),
@@ -408,22 +424,24 @@ photo_preview = || {
 	Win.Ui.vstack(
 		{},
 		[
-			Win.Ui.combo_box({
-				label: "Image view",
-				choices: Engine.const([
-					Win.Ui.Choice.{ key: "original", label: "Original" },
-					Win.Ui.Choice.{ key: "contrast", label: "Adjust contrast" },
-					Win.Ui.Choice.{ key: "compare", label: "Compare to calibration" },
-					Win.Ui.Choice.{ key: "calibration", label: "Calibration reference" },
+			Win.Ui.combo_box(
+				{
+					label: "Image view",
+					selected: mode.map(|key| Selected(key)),
+					on_select: Engine.handle(
+						|choice| match choice {
+							Selected(key) => [cells.photo_mode.set(key)]
+							NoSelection => []
+						},
+					),
+				},
+				Win.Ui.options([
+					{ key: "original", label: "Original" },
+					{ key: "contrast", label: "Adjust contrast" },
+					{ key: "compare", label: "Compare to calibration" },
+					{ key: "calibration", label: "Calibration reference" },
 				]),
-				selected: mode.map(|key| Selected(key)),
-				on_select: Engine.handle(
-					|choice| match choice {
-						Selected(key) => [cells.photo_mode.set(key)]
-						NoSelection => []
-					},
-				),
-			}),
+			),
 			Engine.switch(
 				mode,
 				["original", "contrast", "compare", "calibration"],
@@ -583,15 +601,8 @@ calibration = {
 
 inspection_tabs : Signal(ctx, Str), HandlerOf(ctx, Str), (() -> Elem(ctx)), (() -> Elem(ctx)) -> Elem(ctx)
 inspection_tabs = |detail, on_select, preview, fingerprint| Win.Ui.tabs(
-	{
-		label: "File details",
-		tabs: [
-			Win.Ui.Choice.{ key: "preview", label: "Preview" },
-			Win.Ui.Choice.{ key: "fingerprint", label: "Fingerprint" },
-		],
-		selected: detail,
-		on_select,
-	},
+	{ label: "File details", selected: detail, on_select },
+	[Win.Ui.tab("preview", "Preview"), Win.Ui.tab("fingerprint", "Fingerprint")],
 	Engine.switch(detail, ["preview", "fingerprint"], |key| if (key == "preview") preview() else fingerprint()),
 )
 
@@ -615,15 +626,24 @@ file_type = |file| Inspector.extension(file.name())
 group_key : Str -> Str
 group_key = |extension| "type:${extension}"
 
-group_title : List(Queued), Str -> Str
-group_title = |entries, extension| {
+group_title : Queue, Str -> Str
+group_title = |queue, extension| {
 	name = if (extension.is_empty()) "No extension" else ".${extension}"
-	count = entries.keep_if(|item| file_type(item.file) == extension).len()
+	count = queue.fold(0.U64, |total, _, file| if (file_type(file) == extension) total + 1 else total)
 	"${name} (${count.to_str()})"
 }
 
-group_nodes : List(Queued) -> List(Win.Ui.TreeNode)
-group_nodes = |entries| {
+## The picked files in the order they were picked.
+in_order : Queue -> List(Queued)
+in_order = |queue|
+	queue
+		.to_list()
+		.sort_with(|left, right| if (left.key < right.key) Before else if (left.key > right.key) After else Same)
+		.map(|entry| { key: entry.key.to_str(), file: entry.row })
+
+group_nodes : Queue -> List(Win.Ui.TreeNode)
+group_nodes = |queue| {
+	entries = in_order(queue)
 	extensions = entries.fold(
 		[],
 		|types, item| {
@@ -631,7 +651,7 @@ group_nodes = |entries| {
 			if (types.contains(extension)) types else types.append(extension)
 		},
 	)
-	roots = extensions.map(|extension| Win.Ui.TreeNode.{ key: group_key(extension), label: group_title(entries, extension), parent: Root })
+	roots = extensions.map(|extension| Win.Ui.TreeNode.{ key: group_key(extension), label: group_title(queue, extension), parent: Root })
 	leaves = entries.map(|item| Win.Ui.TreeNode.{ key: item.key, label: item.file.name(), parent: ChildOf(group_key(file_type(item.file))) })
 	roots.concat(leaves)
 }
@@ -661,23 +681,27 @@ expand_group = |{ key, expansion }| [
 	),
 ]
 
-select_tree : List(Queued), Win.Ui.Selection -> List(Engine.Write(_))
-select_tree = |entries, wanted|
+select_tree : Queue, Win.Ui.Selection -> List(Engine.Write(_))
+select_tree = |queue, wanted|
 	match wanted {
 		Selected(key) if key.starts_with("type:") => [cells.group_selection.set(wanted)]
-		_ => [cells.group_selection.set(NoSelection)].concat(select(entries, wanted))
+		_ => [cells.group_selection.set(NoSelection)].concat(select(queue, wanted))
 	}
 
-active : List(Queued), Win.Ui.Selection -> Selection
-active = |entries, selection|
+active : Queue, Win.Ui.Selection -> Selection
+active = |queue, selection|
 	match selection {
 		NoSelection => None
-		Selected(key) => entries.find_first(|item| item.key == key).map_ok(|item| Selected(item.file)) ?? None
+		Selected(key) =>
+			match U64.from_str(key) {
+				Ok(serial) => queue.get(serial).map_ok(|file| Selected(file)) ?? None
+				Err(_) => None
+			}
 	}
 
-select : List(Queued), Win.Ui.Selection -> List(Engine.Write(_))
-select = |entries, selection| {
-	action = match active(entries, selection) {
+select : Queue, Win.Ui.Selection -> List(Engine.Write(_))
+select = |queue, selection| {
+	action = match active(queue, selection) {
 		Selected(file) => Choose(file.name(), file.size())
 		None => Clear
 	}
@@ -721,14 +745,14 @@ folder_listed = |base, request, answer| match (request.selected, answer) {
 
 set_queue : U64, List(File), Inspector.Action -> List(Engine.Write(_))
 set_queue = |base, files, empty_action| {
-	queued = files.map_with_index(|file, index| { key: (base + index).to_str(), file })
-	match queued.first() {
+	queue = Engine.Table.from_list(files.map_with_index(|file, index| { key: base + index, row: file })) ?? Engine.Table.empty({})
+	match files.first() {
 		Ok(first) => [
-			cells.queue.set(queued),
-			cells.next_key.set(base + queued.len()),
+			cells.queue.set(queue),
+			cells.next_key.set(base + files.len()),
 			cells.group_selection.set(NoSelection),
-			cells.expanded.set(Set.empty().insert(group_key(file_type(first.file)))),
-		].concat(select(queued, Selected(first.key)))
+			cells.expanded.set(Set.empty().insert(group_key(file_type(first)))),
+		].concat(select(queue, Selected(base.to_str())))
 		Err(_) => empty_queue(empty_action)
 	}
 }
@@ -744,7 +768,7 @@ clear_folder = cells.folder.update(|previous| FolderRequest.{ sequence: previous
 
 empty_queue : Inspector.Action -> List(Engine.Write(_))
 empty_queue = |action| [
-	cells.queue.set([]),
+	cells.queue.set(Engine.Table.empty({})),
 	cells.selected.set(NoSelection),
 	cells.group_selection.set(NoSelection),
 	cells.expanded.set(Set.empty()),

@@ -55,7 +55,7 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
+    GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -599,9 +599,9 @@ impl View {
                 native::invalidate(self.handle, true);
             }
             if self.props.enabled != desired.enabled {
-                EnableWindow(self.handle, i32::from(desired.enabled));
+                native::enable(self.handle, desired.enabled);
                 if let Some(chooser) = self.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-                    EnableWindow(chooser, i32::from(desired.enabled));
+                    native::enable(chooser, desired.enabled);
                 }
             }
             if self.kind.is_checkbox() && self.props.check_state != desired.check_state {
@@ -910,6 +910,28 @@ impl Surface {
             .filter(|view| view.kind.is_choice())
             .ok_or("select requires a choice control")?;
         view.choices.propose(view.handle, view.kind, selected)
+    }
+
+    /// The radio buttons of a radio group, in order; none for another view.
+    pub(crate) fn radio_handles(&self, key: Key) -> Vec<HWND> {
+        self.views
+            .get(&key)
+            .map_or_else(Vec::new, |view| view.choices.radios().to_vec())
+    }
+
+    /// The column a list view or data grid shows a sort arrow on, and
+    /// whether it points up.
+    pub(crate) fn report_sort(&self, key: Key) -> Result<Option<(String, bool)>> {
+        let view = self
+            .views
+            .get(&key)
+            .ok_or("locator is not a native control")?;
+        let report = view
+            .list_view
+            .as_ref()
+            .or_else(|| view.grid.as_ref().map(|grid| grid.report()))
+            .ok_or("expect-sort requires a list view or data grid")?;
+        Ok(report.sort().map(|(column, up)| (column.to_owned(), up)))
     }
 
     pub(crate) fn spec_selection(&self, key: Key) -> Result<&str> {
@@ -2727,8 +2749,11 @@ impl Surface {
                         view.props.enabled,
                         delta,
                     )?;
+                    grid.report_mut()
+                        .sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
                 } else if let Some(report) = &mut view.list_view {
                     report.sync_tree(view.handle, self.font, self.dpi, tree, key, delta)?;
+                    report.sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
                 }
                 view.collection_synced = Some(stamp);
                 return Ok((below, true));

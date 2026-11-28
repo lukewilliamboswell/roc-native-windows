@@ -5,8 +5,10 @@
 //!
 //! The generator works at UI level. It builds columns, rows, panels and
 //! tab pages of texts, buttons, checkboxes, toggle switches, sliders, text
-//! fields, progress bars, option lists and images, then edits them:
-//! attributes that change content, layout, enabled state and colour, text,
+//! fields, progress bars, option lists, radio groups, list views and
+//! images, then edits them: attributes that change content, layout,
+//! enabled state (of a control or one radio), labels, sort arrows and
+//! colour, text,
 //! inserted subtrees, removals, moves, a text that replaces an element's
 //! children, new or cleared image rasters, and appearance changes. Some
 //! cases mount progress bars thousands of pixels tall, so the content runs
@@ -293,6 +295,8 @@ impl Gen {
             ("ui-list-box" | "ui-radio-group" | "ui-tabs", 0) => {
                 ("selected", pick(rng, &["k0", "k1", "k2"]))
             }
+            ("ui-choice", 0 | 1) => ("label", Some(self.word())),
+            ("ui-list-view", 0) => ("sort", pick(rng, &["", "+c0", "-c0"])),
             ("ui-image", 0) => ("width", number(rng, 0, 48)),
             ("ui-image", 1) => ("fit", pick(rng, &["", "contain", "stretch"])),
             (_, 3) => ("enabled", flag(rng)),

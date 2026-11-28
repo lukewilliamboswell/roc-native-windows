@@ -633,44 +633,99 @@ Ui := [].{
 	## The selected option, if any.
 	Selection := [NoSelection, Selected(Str)]
 
+	## The key of one option of a combo box or list box. Keys are unique
+	## and nonempty among the options of one control.
+	OptionProps(ctx) := { key : Signal(ctx, Str) }
+
+	## One option of a combo box or list box, shown with `label`. A label
+	## change replaces only this option in the native list.
+	option : Signal(ctx, Str), OptionProps(ctx) -> Elem(ctx)
+	option = |label, props|
+		Engine.element("ui-choice", [Engine.attr_s("key", props.key), Engine.attr_s("label", label)], [])
+
+	## A fixed list of options, in order.
+	options : List(Choice) -> Elem(ctx)
+	options = |choices| options_s(Engine.const(choices))
+
+	## Options that follow a list, matched by key across changes. Prefer
+	## `rows_by` with `option` when the options live in an `Engine.table`.
+	options_s : Signal(ctx, List(Choice)) -> Elem(ctx)
+	options_s = |choices|
+		Engine.each(
+			choices.map(|items| items.map(|item| { key: item.key, label: item.label })),
+			|choice| choice.key,
+			|row| {
+				choice = row.item()
+				Ui.option(choice.map(|item| item.label), { key: choice.map(|item| item.key) })
+			},
+		)
+
+	## Draw one element per row of a table, ordered by `sort` and then by
+	## key: the common case of `Engine.table_view` that keeps every row.
+	## A write to some rows costs those rows. Use it for the options of a
+	## combo box or list box, the rows of a list view or data grid, and the
+	## nodes of a tree view.
+	rows_by : Engine.Cell(st, Engine.Table(k, v)), (k, v -> s), (Signal(Engine.Row(ctx, k), k), Engine.State(Engine.Row(ctx, k), v) -> Elem(Engine.Row(ctx, k))) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, k.order_relative_to : k, k -> [Before, Same, After], s.order_relative_to : s, s -> [Before, Same, After]]
+	rows_by = |table, sort, template|
+		Engine.table_view(
+			table,
+			{ query: Engine.const({}), plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort }), window: Engine.const(Engine.every_row) },
+			template,
+		)
+
 	ComboBoxProps(ctx) := {
 		label : Signal(ctx, Str),
-		choices : Signal(ctx, List(Choice)),
 		selected : Signal(ctx, Selection),
 		on_select : HandlerOf(ctx, Selection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 	}
 
-	## Select one of a short list of options with a native dropdown.
-	combo_box : ComboBoxProps(ctx) -> Elem(ctx)
-	combo_box = |props|
-		choice_control("ui-combo-box", props.label, props.choices, props.selected, props.on_select, props.enabled, 1)
+	## Select one of a short list of options with a native dropdown. The
+	## options are its children: `options`, `options_s`, or `option` rows.
+	combo_box : ComboBoxProps(ctx), Elem(ctx) -> Elem(ctx)
+	combo_box = |props, choices|
+		choice_control("ui-combo-box", props.label, choices, props.selected, props.on_select, props.enabled, 1)
 
 	ListBoxProps(ctx) := {
 		label : Signal(ctx, Str),
-		choices : Signal(ctx, List(Choice)),
 		selected : Signal(ctx, Selection),
 		on_select : HandlerOf(ctx, Selection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 6,
 	}
 
-	## Select one option from a visible scrollable list.
-	list_box : ListBoxProps(ctx) -> Elem(ctx)
-	list_box = |props|
-		choice_control("ui-list-box", props.label, props.choices, props.selected, props.on_select, props.enabled, props.visible_rows)
+	## Select one option from a visible scrollable list of child options.
+	list_box : ListBoxProps(ctx), Elem(ctx) -> Elem(ctx)
+	list_box = |props, choices|
+		choice_control("ui-list-box", props.label, choices, props.selected, props.on_select, props.enabled, props.visible_rows)
+
+	## One radio button: a key fixed for the group's lifetime, and a label
+	## and availability that can change.
+	Radio(ctx) := { key : Str, label : Signal(ctx, Str), enabled : Signal(ctx, Bool) }
+
+	RadioProps(ctx) := { enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True) }
+
+	## A radio button for `radio_group`. A disabled radio cannot be chosen,
+	## and a disabled group disables every radio.
+	radio : Str, Signal(ctx, Str), RadioProps(ctx) -> Radio(ctx)
+	radio = |key, label, props| Radio.{ key, label, enabled: props.enabled }
+
+	## Radio buttons with fixed labels, always available.
+	radios : List(Choice) -> List(Radio(ctx))
+	radios = |choices| choices.map(|choice| Ui.radio(choice.key, Engine.const(choice.label), {}))
 
 	RadioGroupProps(ctx) := {
 		label : Signal(ctx, Str),
-		choices : List(Choice),
 		selected : Signal(ctx, Str),
 		on_select : HandlerOf(ctx, Str),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 	}
 
-	## Select a required key from a static group of native radio buttons.
-	radio_group : RadioGroupProps(ctx) -> Elem(ctx)
-	radio_group = |props|
+	## Select a required key from a group of native radio buttons. The
+	## radios and their keys are fixed for the group's lifetime.
+	radio_group : RadioGroupProps(ctx), List(Radio(ctx)) -> Elem(ctx)
+	radio_group = |props, items|
 		Engine.element(
 			"ui-radio-group",
 			[
@@ -679,7 +734,13 @@ Ui := [].{
 				Engine.attr_s("selected", props.selected),
 				Engine.on("change", props.on_select),
 			],
-			props.choices.map(static_choice),
+			items.map(
+				|item| Engine.element(
+					"ui-choice",
+					[Engine.attr("key", item.key), Engine.attr_s("label", item.label), Engine.attr_s("enabled", item.enabled.map(bool_word))],
+					[],
+				),
+			),
 		)
 
 	## A keyed tree item. The list order defines the order of siblings.
@@ -688,34 +749,87 @@ Ui := [].{
 	Expansion : [Expanded, Collapsed]
 	TreeExpansion : { key : Str, expansion : Expansion }
 
+	## A tree node's key, its parent, and whether it is expanded. Keys are
+	## unique and nonempty, and a parent names another node of the tree.
+	TreeNodeProps(ctx) := {
+		key : Signal(ctx, Str),
+		parent : Signal(ctx, [Root, ChildOf(Str)]),
+		expanded : Signal(ctx, Bool) ?? Engine.const(Bool.False),
+	}
+
+	## One node of a tree view, shown with `label`. Nodes are flat children
+	## of the tree: each names its parent, and siblings keep the order in
+	## which the tree's children list them. A label or expansion change
+	## updates only this node.
+	tree_node : Signal(ctx, Str), TreeNodeProps(ctx) -> Elem(ctx)
+	tree_node = |label, props|
+		Engine.element(
+			"ui-tree-node",
+			[
+				Engine.attr_s("key", props.key),
+				Engine.attr_s("label", label),
+				Engine.attr_s(
+					"parent",
+					props.parent.map(
+						|parent| match parent {
+							Root => ""
+							ChildOf(key) => "1${key}"
+						},
+					),
+				),
+				Engine.attr_s("expanded", props.expanded.map(bool_word)),
+			],
+			[],
+		)
+
+	## Tree nodes that follow a list and an expanded set, matched by key
+	## across changes. Prefer `rows_by` with `tree_node` when the nodes live
+	## in an `Engine.table`.
+	tree_nodes : Signal(ctx, List(TreeNode)), Signal(ctx, Set(Str)) -> Elem(ctx)
+	tree_nodes = |nodes, expanded| {
+		rows = { nodes, expanded }.Signal.map(
+			|{ nodes: items, expanded: open }|
+				items.map(|item| { key: item.key, label: item.label, parent: item.parent, expanded: open.contains(item.key) }),
+		)
+		Engine.each(
+			rows,
+			|item| item.key,
+			|row| {
+				node = row.item()
+				Ui.tree_node(
+					node.map(|item| item.label),
+					{
+						key: node.map(|item| item.key),
+						parent: node.map(|item| item.parent),
+						expanded: node.map(|item| item.expanded),
+					},
+				)
+			},
+		)
+	}
+
+	## A nested tree written in the program: a branch has a key, a label
+	## and children, and a leaf a key and a label.
+	TreeLiteral := [Branch(Str, Str, List(TreeLiteral)), Leaf(Str, Str)]
+
+	## Fixed tree nodes from a nested literal, with the branches in
+	## `expanded` open.
+	tree_literal : List(TreeLiteral), Set(Str) -> Elem(ctx)
+	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), Engine.const(expanded))
+
 	TreeViewProps(ctx) := {
 		label : Signal(ctx, Str),
-		nodes : Signal(ctx, List(TreeNode)),
 		selected : Signal(ctx, Selection),
 		on_select : HandlerOf(ctx, Selection),
-		expanded : Signal(ctx, Set(Str)),
 		on_expand : HandlerOf(ctx, TreeExpansion),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
 	}
 
-	## A tree with controlled selection and expansion.
-	tree_view : TreeViewProps(ctx) -> Elem(ctx)
-	tree_view = |props| {
-		nodes = { nodes: props.nodes, expanded: props.expanded }.Signal.map(
-			|{ nodes: items, expanded }|
-				items.map(
-					|item| {
-						key: item.key,
-						label: item.label,
-						parent: match item.parent {
-							Root => ""
-							ChildOf(key) => "1${key}"
-						},
-						expanded: expanded.contains(item.key),
-					},
-				),
-		)
+	## A tree with controlled selection and expansion. Its nodes are its
+	## children: `tree_nodes`, `tree_literal`, or `tree_node` rows.
+	tree_view : TreeViewProps(ctx), Elem(ctx) -> Elem(ctx)
+	tree_view = |props, nodes|
 		Engine.element(
 			"ui-tree-view",
 			[
@@ -735,39 +849,30 @@ Ui := [].{
 					),
 				),
 			],
-			[
-				Engine.each(
-					nodes,
-					|item| item.key,
-					|row| {
-						node = row.item()
-						Engine.element(
-							"ui-tree-node",
-							[
-								Engine.attr_s("key", node.map(|item| item.key)),
-								Engine.attr_s("label", node.map(|item| item.label)),
-								Engine.attr_s("parent", node.map(|item| item.parent)),
-								Engine.attr_s("expanded", node.map(|item| bool_word(item.expanded))),
-							],
-							[],
-						)
-					},
-				),
-			],
+			[nodes],
 		)
-	}
+
+	## One tab: a key fixed for the strip's lifetime and a label that can change.
+	Tab(ctx) := { key : Str, label : Signal(ctx, Str) }
+
+	## A tab for `tabs`. A label change renames only this tab.
+	tab : Str, Signal(ctx, Str) -> Tab(ctx)
+	tab = |key, label| Tab.{ key, label }
+
+	## Tabs with fixed labels.
+	tab_list : List(Choice) -> List(Tab(ctx))
+	tab_list = |choices| choices.map(|choice| Ui.tab(choice.key, Engine.const(choice.label)))
 
 	## A native tab strip with an app-owned selection and active page.
 	TabsProps(ctx) := {
 		label : Signal(ctx, Str),
-		tabs : List(Choice),
 		selected : Signal(ctx, Str),
 		on_select : HandlerOf(ctx, Str),
 	}
 
 	## Use the selected key to mount the active page, for example with Engine.switch.
-	tabs : TabsProps(ctx), Elem(ctx) -> Elem(ctx)
-	tabs = |props, page|
+	tabs : TabsProps(ctx), List(Tab(ctx)), Elem(ctx) -> Elem(ctx)
+	tabs = |props, items, page|
 		Engine.element(
 			"ui-tabs",
 			[
@@ -775,7 +880,9 @@ Ui := [].{
 				Engine.attr_s("selected", props.selected),
 				Engine.on("change", props.on_select),
 			],
-			props.tabs.map(static_choice).append(Engine.element("ui-tab-panel", [], [page])),
+			items
+				.map(|item| Engine.element("ui-choice", [Engine.attr("key", item.key), Engine.attr_s("label", item.label)], []))
+				.append(Engine.element("ui-tab-panel", [], [page])),
 		)
 
 	## A labeled area that receives Explorer file drops.
@@ -817,6 +924,10 @@ Ui := [].{
 	## A report column. Fixed widths are in device-independent pixels.
 	Column := { key : Str, heading : Str, width : [Auto, Fixed(U32)] ?? Auto }
 
+	## The column whose header shows a sort arrow, and its direction. The
+	## app sorts the rows; the arrow only shows the order it chose.
+	ColumnSort : [Unsorted, Ascending(Str), Descending(Str)]
+
 	## A single-select report with optional row activation and header actions.
 	ListViewProps(ctx) := {
 		label : Signal(ctx, Str),
@@ -825,6 +936,7 @@ Ui := [].{
 		on_select : HandlerOf(ctx, Selection),
 		on_activate : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 		on_column_press : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
 	}
@@ -847,6 +959,7 @@ Ui := [].{
 				Engine.attr_s("selected", props.selected.map(selection_key)),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr("visible-rows", props.visible_rows.to_str()),
+				Engine.attr_s("sort", props.sort.map(sort_word)),
 				Engine.on("change", props.on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
 			].concat(activate).concat(press),
 			props.columns.map(list_column).concat(rows),
@@ -877,6 +990,7 @@ Ui := [].{
 		columns : List(Column),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPaste, GridPasteError)))] ?? Ignore,
 	}
 
@@ -887,6 +1001,7 @@ Ui := [].{
 			Engine.attr_s("label", props.label),
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
 			Engine.attr("visible-rows", props.visible_rows.to_str()),
+			Engine.attr_s("sort", props.sort.map(sort_word)),
 		]
 		with_paste = match props.on_paste {
 			Ignore => attrs
@@ -1151,11 +1266,7 @@ selection_key = |selection| match selection {
 selection_from_key : Str -> Ui.Selection
 selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
 
-static_choice : Ui.Choice -> Elem(ctx)
-static_choice = |choice|
-	Engine.element("ui-choice", [Engine.attr("key", choice.key), Engine.attr("label", choice.label)], [])
-
-choice_control : Engine.Tag, Signal(ctx, Str), Signal(ctx, List(Ui.Choice)), Signal(ctx, Ui.Selection), HandlerOf(ctx, Ui.Selection), Signal(ctx, Bool), U32 -> Elem(ctx)
+choice_control : Engine.Tag, Signal(ctx, Str), Elem(ctx), Signal(ctx, Ui.Selection), HandlerOf(ctx, Ui.Selection), Signal(ctx, Bool), U32 -> Elem(ctx)
 choice_control = |tag, label, choices, selected, on_select, enabled, rows|
 	Engine.element(
 		tag,
@@ -1166,17 +1277,29 @@ choice_control = |tag, label, choices, selected, on_select, enabled, rows|
 			Engine.attr_s("selected", selected.map(selection_key)),
 			Engine.on("change", on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
 		],
-		[
-			Engine.each(
-				choices.map(|options| options.map(|item| { key: item.key, label: item.label })),
-				|choice| choice.key,
-				|row| {
-					choice = row.item()
-					Engine.element("ui-choice", [Engine.attr_s("key", choice.map(|item| item.key)), Engine.attr_s("label", choice.map(|item| item.label))], [])
-				},
-			),
-		],
+		[choices],
 	)
+
+## A nested tree literal as flat nodes, each branch before its children.
+flatten_tree : List(Ui.TreeLiteral), [Root, ChildOf(Str)] -> List(Ui.TreeNode)
+flatten_tree = |items, parent|
+	items.join_map(
+		|item| match item {
+			Leaf(key, label) => [Ui.TreeNode.{ key, label, parent }]
+			Branch(key, label, children) => [Ui.TreeNode.{ key, label, parent }].concat(flatten_tree(children, ChildOf(key)))
+		},
+	)
+
+## The sort attribute: empty, or the direction's sign before the column key.
+sort_word : Ui.ColumnSort -> Str
+sort_word = |sort| match sort {
+	Unsorted => ""
+	Ascending(key) => "+${key}"
+	Descending(key) => "-${key}"
+}
+
+expect sort_word(Descending("size")) == "-size"
+expect flatten_tree([Branch("docs", "Docs", [Leaf("a", "A"), Branch("b", "B", [Leaf("c", "C")])]), Leaf("d", "D")], Root).map(|node| (node.key, node.parent)) == [("docs", Root), ("a", ChildOf("docs")), ("b", ChildOf("docs")), ("c", ChildOf("b")), ("d", Root)]
 
 list_column : Ui.Column -> Elem(ctx)
 list_column = |column| {

@@ -835,6 +835,16 @@ spec_step = |expr| {
 			encoded = spec_progress(value)?
 			Ok(parts.append(encoded))
 		}
+		("expect-sort", [locator, Quoted("", _)]) => spec_locator(locator).map_ok(|parts| parts.append(""))
+		("expect-sort", [locator, Quoted(column, _), value]) => {
+			parts = spec_locator(locator)?
+			sign = match value {
+				Word("ascending", _) => Ok("+")
+				Word("descending", _) => Ok("-")
+				_ => Err(spec_error(spec_position(value), "Expected ascending or descending"))
+			}?
+			Ok(parts.append("${sign}${column}"))
+		}
 		("expect-expanded", [locator, Quoted(key, _), value]) => {
 			parts = spec_locator(locator)?
 			word = match value {

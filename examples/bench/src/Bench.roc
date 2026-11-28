@@ -10,7 +10,7 @@ import pf.Win
 ## (setup (local-storage "bench-scenario" "list") (local-storage "bench-size" "1000"))
 ## ```
 Bench := [].{
-	Scenario : [Breadth, Depth, List, Grid, Tree, Combo, Churn, Rate, Appearance, LongText, PackagedFont, MixedScript, Images, Shader, Effects, Windows]
+	Scenario : [Breadth, Depth, List, Grid, Tree, TreeTable, Combo, ComboTable, Churn, Rate, Appearance, LongText, PackagedFont, MixedScript, Images, Shader, Effects, Windows]
 
 	Config : { scenario : Scenario, size : U64 }
 
@@ -31,7 +31,9 @@ Bench := [].{
 		("list", List),
 		("grid", Grid),
 		("tree", Tree),
+		("tree-table", TreeTable),
 		("combo", Combo),
+		("combo-table", ComboTable),
 		("churn", Churn),
 		("rate", Rate),
 		("appearance", Appearance),
@@ -125,11 +127,17 @@ Bench := [].{
 		entries.keep_if(|entry| entry.key % 10 == 0).fold([], |out, branch| out.append(branch).concat(leaves.get(branch.key) ?? []))
 	}
 
+	is_branch : U64 -> Bool
+	is_branch = |key| key % 10 == 0
+
+	parent : U64 -> [Root, ChildOf(Str)]
+	parent = |key| if (is_branch(key)) Root else ChildOf(branch_of(key).to_str())
+
 	tree_node : { key : U64, row : U64 } -> Win.Ui.TreeNode
 	tree_node = |entry| {
 		key: entry.key.to_str(),
 		label: label(entry.key, entry.row),
-		parent: if (entry.key % 10 == 0) Root else ChildOf(branch_of(entry.key).to_str()),
+		parent: parent(entry.key),
 	}
 
 	branches : List({ key : U64, row : U64 }) -> Set(Str)

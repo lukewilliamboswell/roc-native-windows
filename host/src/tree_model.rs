@@ -3,7 +3,7 @@
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const MAX_NODES: usize = 4096;
+pub(crate) const MAX_NODES: usize = 16_384;
 const MAX_DEPTH: usize = 64;
 const MAX_KEY_BYTES: usize = 1024;
 const MAX_LABEL_UNITS: usize = 1024;

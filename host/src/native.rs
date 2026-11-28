@@ -20,6 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     RDW_ERASE, RDW_FRAME, RedrawWindow,
 };
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetParent, SCROLLINFO, SW_ERASE, SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_FRAMECHANGED,
     ScrollWindowEx, SendMessageW, SetPropW, SetWindowPos, SetWindowTextW, WM_SETFONT,
@@ -145,6 +146,13 @@ pub(crate) fn redraw(hwnd: HWND, flags: u32) -> bool {
     }
     // SAFETY: Null update rectangle and region name the whole window.
     unsafe { RedrawWindow(hwnd, null(), std::ptr::null_mut(), flags) != 0 }
+}
+
+/// Enable or disable a control's input, as a control's `enabled` asks.
+pub(crate) fn enable(hwnd: HWND, enabled: bool) {
+    touch(Op::EnableWindow, hwnd as usize);
+    // SAFETY: The caller passes a live window on this thread.
+    unsafe { EnableWindow(hwnd, i32::from(enabled)) };
 }
 
 /// Set a window's text from a NUL-terminated UTF-16 string.

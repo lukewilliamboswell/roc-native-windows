@@ -294,6 +294,13 @@ public static class RocWindowsAccessibility
     private static void Files(AutomationElement root)
     {
         Find(root, "Picked files", ControlType.List);
+        // One radio of a group can be disabled on its own: Hex waits for the
+        // bytes of a picked file, while Text stays available.
+        Require(Find(root, "Text", ControlType.RadioButton).Current.IsEnabled,
+                "The Text preview format is disabled without a file.");
+        var hex = Find(root, "Hex", ControlType.RadioButton);
+        Require(!hex.Current.IsEnabled, "The Hex preview format is enabled without a file.");
+        Require(!hex.Current.IsKeyboardFocusable, "The disabled Hex radio is keyboard focusable.");
         var tabs = Find(root, "File details", ControlType.Tab);
         var fingerprint = Find(tabs, "Fingerprint", ControlType.TabItem);
         SelectTab(fingerprint);
@@ -329,6 +336,8 @@ public static class RocWindowsAccessibility
             preview.DocumentRange.GetText(-1).Contains("from a fixture") ? contents : null);
         var readOnly = preview.DocumentRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute);
         Require(Equals(readOnly, true), "The fixture preview is editable.");
+        var loadedHex = Find(root, "Hex", ControlType.RadioButton);
+        WaitFor("Hex enables once the fixture's bytes are read", () => loadedHex.Current.IsEnabled ? loadedHex : null);
 
         var groupByType = Find(root, "Group by file type", ControlType.CheckBox);
         Pattern<TogglePattern>(groupByType, TogglePattern.Pattern).Toggle();

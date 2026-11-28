@@ -3,8 +3,9 @@
 //!
 //! Per mounted view it records the control class, its text, its rect in
 //! the parent's client area, `WS_VISIBLE` and `WS_DISABLED`, the check
-//! state of buttons, the position of sliders and the colours the view was
-//! styled with, and per parent the
+//! state of buttons, the position of sliders, each radio's label,
+//! availability and check state, a report header's sort arrows and the
+//! colours the view was styled with, and per parent the
 //! z-order of its mounted children. Views are keyed by tree `Key`, which a
 //! twin synced from the same tree shares, never by HWND.
 //!
@@ -38,6 +39,8 @@ pub(crate) struct ViewState {
     visible: bool,
     enabled: bool,
     state: Option<isize>,
+    /// A radio group's radios, or a report's sorted header items.
+    parts: Vec<String>,
     /// The colours the view was styled with.
     style: Option<String>,
 }
@@ -92,6 +95,52 @@ pub(crate) fn geometry(window: HWND) -> String {
         },
         scroll_offset(window)
     )
+}
+
+/// Each radio of a group as label, availability and check state, or the
+/// header items of a report that show a sort arrow.
+fn parts(surface: &Surface, key: Key, hwnd: HWND, class: &str) -> Vec<String> {
+    use windows_sys::Win32::UI::Controls::{
+        HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMCOUNT, HDM_GETITEMW,
+        LVM_GETHEADER,
+    };
+    if class == "SysListView32" {
+        // SAFETY: Plain queries of the live report and its header.
+        unsafe {
+            let header = SendMessageW(hwnd, LVM_GETHEADER, 0, 0) as HWND;
+            let count = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+            return (0..count)
+                .filter_map(|index| {
+                    let mut item = HDITEMW {
+                        mask: HDI_FORMAT,
+                        ..HDITEMW::default()
+                    };
+                    SendMessageW(header, HDM_GETITEMW, index, &mut item as *mut _ as isize);
+                    let up = item.fmt & HDF_SORTUP != 0;
+                    let down = item.fmt & HDF_SORTDOWN != 0;
+                    (up || down).then(|| format!("{index}{}", if up { "+" } else { "-" }))
+                })
+                .collect();
+        }
+    }
+    surface
+        .radio_handles(key)
+        .into_iter()
+        .map(|radio| {
+            // SAFETY: Plain queries of a live radio.
+            let (style, check) = unsafe {
+                (
+                    GetWindowLongPtrW(radio, GWL_STYLE) as u32,
+                    SendMessageW(radio, BM_GETCHECK, 0, 0),
+                )
+            };
+            format!(
+                "{}|{}|{check}",
+                window_text(radio),
+                style & WS_DISABLED == 0
+            )
+        })
+        .collect()
 }
 
 impl NativeSnapshot {
@@ -152,6 +201,7 @@ impl NativeSnapshot {
                 "msctls_trackbar32" => Some(unsafe { SendMessageW(hwnd, TBM_GETPOS, 0, 0) }),
                 _ => None,
             };
+            let parts = parts(surface, key, hwnd, &class);
             snapshot.views.insert(
                 key,
                 ViewState {
@@ -161,6 +211,7 @@ impl NativeSnapshot {
                     visible,
                     enabled: style & WS_DISABLED == 0,
                     state,
+                    parts,
                     style: surface.spec_style(key),
                 },
             );
