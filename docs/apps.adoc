@@ -3,7 +3,7 @@
 [#get-started]
 == Create and package a starter app
 
-Install the https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8[Roc nightly for 0.0.1] as `roc`.
+Install the https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8[Roc nightly for 0.1.0] as `roc`.
 Use the `windows-VERSION-HASH.tar.zst` CLI bundle URL from a
 https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release].
 Set `$env:WINDOWS_TOOL_URL` to that URL in PowerShell.
@@ -46,7 +46,7 @@ consumer build needs Roc. Use `ROC_WINDOWS_ROC` to select a particular
 compiler executable if needed.
 
 An MSI packager's filename identifies the machine running that tool.
-For example, `roc-windows-msi-0.0.1-linux-x64` runs on an x64 Linux
+For example, `roc-windows-msi-0.1.0-linux-x64` runs on an x64 Linux
 machine and can produce either Windows target. The CLI selects the
 packager automatically and checks its SHA-256 before running it. For a
 custom platform, use `init --platform <platform/main.roc-or-bundle-URL>`.

@@ -891,7 +891,7 @@ generated path, the release version and the public asset base URL.
 ----
 rustup target add x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 blueprint run bundle
-blueprint run release -- 0.0.1 dist/platform/HASH.tar.zst "$RELEASE_BASE_URL" dist/release
+blueprint run release -- 0.1.0 dist/platform/HASH.tar.zst "$RELEASE_BASE_URL" dist/release
 ----
 
 The output directory must be new. Every attachment includes the version.
@@ -904,7 +904,7 @@ Stage and serve the files to test a local HTTP URL.
 
 [source,sh]
 ----
-blueprint run release -- --local 0.0.1 dist/platform/HASH.tar.zst dist/release-preview
+blueprint run release -- --local 0.1.0 dist/platform/HASH.tar.zst dist/release-preview
 blueprint run serve -- dist/release-preview
 ----
 
@@ -913,7 +913,7 @@ The preview server uses Basic CLI's TCP support and binds to
 pass the matching loopback URL to the release task when staging the files.
 
 In another terminal, set `TOOL_BUNDLE` to the generated
-`windows-0_0_1-HASH.tar.zst` filename and use a fresh directory and cache
+`windows-0_1_0-HASH.tar.zst` filename and use a fresh directory and cache
 to check the first-user path.
 
 [source,sh]
