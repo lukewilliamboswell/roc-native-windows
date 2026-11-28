@@ -1,5 +1,6 @@
 app [main, native] { pf: platform "../../../platform/main.roc" }
 
+import HttpStyle
 import pf.Engine exposing [Elem, Signal]
 import pf.Win
 
@@ -32,24 +33,6 @@ store = Engine.store(
 )
 
 cells = store.cells()
-
-HttpStyle := {
-	appearance : Win.Ui.AppearanceProps ?? { accent: CustomAccent({ red: 127, green: 46, blue: 84 }) },
-	page : Win.Ui.StackProps ?? { padding: 14, spacing: 10 },
-	header : Win.Ui.StackProps ?? { spacing: 10 },
-	title : Win.Ui.TextProps ?? { style: Title, tone: AccentText },
-	request_panel : Win.Ui.PanelProps ?? { surface: AccentTint, border: Outline, width: Fill, padding: 10 },
-	request : Win.Ui.StackProps ?? { spacing: 6 },
-	request_actions : Win.Ui.StackProps ?? { spacing: 8, stack_below: 260 },
-	request_progress : Win.Ui.PanelProps ?? { surface: AccentTint, width: Fill, padding: 0 },
-	response_panel : Win.Ui.PanelProps ?? { border: Outline, width: Fill, padding: 12 },
-	response : Win.Ui.StackProps ?? { spacing: 8 },
-	response_status : Win.Ui.TextProps ?? { style: Heading, tone: AccentText },
-	response_body : Win.Ui.TextProps ?? {
-		style: Monospace,
-		font: PackagedFont({ asset: Win.asset("response-font"), family: "IBM Plex Mono" }),
-	},
-}
 
 empty_request : Request
 empty_request = { url: "", serial: 0, phase: Idle }
@@ -121,7 +104,7 @@ view = || {
 								),
 								Win.Ui.panel(
 									design.request_progress,
-									Win.Ui.progress_bar(progress, { label: "Request progress" }),
+									Win.Ui.progress_bar(progress, { label: "Request progress", height: design.progress_height }),
 								),
 							],
 						),
@@ -134,7 +117,11 @@ view = || {
 					design.response,
 					[
 						Win.Ui.status_text(cells.status.signal(), { text: design.response_status }),
-						Win.Ui.text_with(cells.body.signal(), design.response_body),
+						Engine.when(
+							cells.body.signal().map(|body| !body.is_empty()),
+							|| Win.Ui.text_with(cells.body.signal(), design.response_body),
+							|| Win.Ui.vstack({}, []),
+						),
 						Win.Ui.copy_button(
 							"Copy request details",
 							{

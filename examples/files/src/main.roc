@@ -1,5 +1,6 @@
 app [main, native] { logic: "../logic/main.roc", pf: platform "../../../platform/main.roc" }
 
+import FilesStyle
 import logic.Inspector
 import pf.Engine exposing [Elem, File, HandlerOf, Signal]
 import pf.Win
@@ -60,6 +61,8 @@ store = Engine.store(
 
 cells = store.cells()
 
+design = FilesStyle.{}
+
 view : () -> Elem(Engine.StoreRoot(_))
 view = || Win.Ui.windows(
 	Engine.each(
@@ -69,7 +72,7 @@ view = || Win.Ui.windows(
 			entry = row.item()
 			Win.Ui.window(
 				{
-					appearance: Engine.const({ accent: CustomAccent({ red: 151, green: 80, blue: 22 }) }),
+					appearance: Engine.const(design.appearance),
 					title: entry.map(
 						|window| match window.file {
 							None => Title("Files")
@@ -163,11 +166,11 @@ main_inspector = || {
 		),
 	)
 	details = Win.Ui.vstack(
-		{ spacing: 8 },
+		design.details,
 		[
 			Engine.when(
 				display.map(|state| state.name.is_empty()),
-				|| Win.Ui.text_with(display.map(|state| state.status), { tone: SecondaryText }),
+				|| Win.Ui.text_with(display.map(|state| state.status), design.idle_status),
 				|| file_heading(display.map(|state| state.name), display.map(|state| state.size)),
 			),
 			inspection_tabs(
@@ -192,7 +195,7 @@ main_inspector = || {
 				|| Win.Ui.vstack(
 					{},
 					[
-						Win.Ui.text_with(display.map(|state| state.digest), { style: Monospace }),
+						Win.Ui.text_with(display.map(|state| state.digest), design.digest),
 						Win.Ui.copy_button(
 							"Copy SHA-256",
 							{
@@ -208,17 +211,17 @@ main_inspector = || {
 		],
 	)
 	Win.Ui.vstack(
-		{ padding: 16, spacing: 10 },
+		design.page,
 		[
 			Win.Ui.hstack(
-				{ spacing: 12 },
+				design.header,
 				[
 					Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Described({ label: "A document in a folder" }), width: 36, height: 36, fit: Contain }),
-					Win.Ui.text_with("Files", { style: Title, tone: AccentText }),
+					Win.Ui.text_with("Files", design.title),
 				],
 			),
 			Win.Ui.hstack(
-				{ stack_below: 480 },
+				design.commands,
 				[
 					Win.Ui.file_button("Choose Files…", { selection: MultipleFiles, on_files }),
 					Win.Ui.folder_button("Choose Folder…", { on_folder: Engine.handle(receive_folder) }),
@@ -248,14 +251,14 @@ main_inspector = || {
 			),
 			Engine.when(
 				cells.pick_status.signal().map(|status| !status.is_empty()),
-				|| Win.Ui.text_with(cells.pick_status.signal(), { style: Caption, tone: SecondaryText }),
+				|| Win.Ui.text_with(cells.pick_status.signal(), design.pick_status),
 				|| Win.Ui.vstack({}, []),
 			),
 			Win.Ui.hstack(
-				{ stack_below: 552, spacing: 12 },
+				design.columns,
 				[
-					Win.Ui.panel({ width: Fill, padding: 0 }, queue_pane),
-					Win.Ui.panel({ border: Outline, width: Fill, padding: 6 }, details),
+					Win.Ui.panel(design.queue_panel, queue_pane),
+					Win.Ui.panel(design.details_panel, details),
 				],
 			),
 			Engine.watch_latest(
@@ -307,7 +310,7 @@ comparison = |entry| Engine.state(
 		current = local.signal()
 		detail = current.map(|state| state.detail)
 		Win.Ui.vstack(
-			{ padding: 16, spacing: 12 },
+			design.comparison,
 			[
 				file_heading(
 					window.map(
@@ -331,7 +334,7 @@ comparison = |entry| Engine.state(
 						|| original_photo(current.map(|state| state.photo)),
 						|| Win.Ui.text_area(current.map(|state| state.display.preview), { label: "Contents" }),
 					),
-					|| Win.Ui.text_with(current.map(|state| state.display.digest), { style: Monospace }),
+					|| Win.Ui.text_with(current.map(|state| state.display.digest), design.digest),
 				),
 				Engine.watch_latest(
 					window,
@@ -370,12 +373,12 @@ comparison = |entry| Engine.state(
 
 file_heading : Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
 file_heading = |name, size| Win.Ui.panel(
-	{ surface: AccentTint, width: Fill, padding: 6 },
+	design.file_panel,
 	Win.Ui.vstack(
-		{ spacing: 2 },
+		design.file_lines,
 		[
-			Win.Ui.text_with(name, { style: Heading, tone: AccentText, overflow: EllipsizeEnd }),
-			Win.Ui.text_with(size, { style: Caption, tone: SecondaryText }),
+			Win.Ui.text_with(name, design.file_name),
+			Win.Ui.text_with(size, design.file_size),
 		],
 	),
 )
@@ -451,7 +454,7 @@ original_photo = |photo| Win.Ui.vstack(
 			),
 			{ description: Described({ label: "Original image" }), width: 300, height: 150, fit: Contain },
 		),
-		Win.Ui.text_with(photo.map(photo_status), { style: Caption, tone: SecondaryText }),
+		Win.Ui.text_with(photo.map(photo_status), design.caption),
 	],
 )
 
@@ -483,7 +486,7 @@ contrast_photo = |photo| {
 				parameters: value.map(|percent| [{ name: "contrast", value: percent.to_f32() / 50.F32 }]),
 			}),
 			Win.Ui.slider(value, { label: "Contrast", on_change: Engine.handle(|percent| [cells.contrast.set(percent)]) }),
-			Win.Ui.text_with(photo.map(photo_status), { style: Caption, tone: SecondaryText }),
+			Win.Ui.text_with(photo.map(photo_status), design.caption),
 		],
 	)
 }
@@ -520,7 +523,7 @@ compare_photo = |photo| Engine.state(
 					height: 150,
 					texture: photo_at_surface.map(photo_texture),
 					second_texture: Engine.const(calibration.map_ok(|raster| RasterTexture(raster)) ?? NoTexture),
-					parameters: divider.map(|percent| [{ name: "divider", value: percent.to_f32() / 100.F32 }]),
+					parameters: divider.map(|percent| [{ name: "divider", value: percent.to_f32() / 100.F32 }].concat(guide_parameters)),
 					input: Interactive({
 						pointer: Pointer({
 							zone: "calibration-comparison",
@@ -541,11 +544,26 @@ compare_photo = |photo| Engine.state(
 						on_change: Engine.handle(|percent| [cells.divider.set(percent)]),
 					},
 				),
-				Win.Ui.text_with(divider.map(|percent| "Comparison divider: ${percent.to_str()}%"), { style: Caption, tone: SecondaryText }),
+				Win.Ui.text_with(divider.map(|percent| "Comparison divider: ${percent.to_str()}%"), design.caption),
 			],
 		)
 	},
 )
+
+## The comparison guide colors as normalized sRGB shader parameters.
+guide_parameters : List(Win.Ui.ShaderParameter)
+guide_parameters = {
+	channel = |name, value| { name, value: value.to_f32() / 255.F32 }
+	{ line, edge } = design.guide
+	[
+		channel("line_red", line.red),
+		channel("line_green", line.green),
+		channel("line_blue", line.blue),
+		channel("edge_red", edge.red),
+		channel("edge_green", edge.green),
+		channel("edge_blue", edge.blue),
+	]
+}
 
 divider_position : Engine.Pointer -> List(Engine.Write(_))
 divider_position = |pointer| match pointer.at {

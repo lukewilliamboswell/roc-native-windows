@@ -264,6 +264,10 @@ variance_meter = |design, variance| Engine.when(
 								Measured({ total, different }) => different.to_f32() / total.max(1).to_f32()
 							},
 						},
+						{ name: "fill_red", value: channel(design.meter.fill.red) },
+						{ name: "fill_green", value: channel(design.meter.fill.green) },
+						{ name: "fill_blue", value: channel(design.meter.fill.blue) },
+						{ name: "track_opacity", value: design.meter.track_opacity },
 					],
 				),
 			}),
@@ -271,5 +275,9 @@ variance_meter = |design, variance| Engine.when(
 	),
 	|| Win.Ui.vstack({}, []),
 )
+
+## Shader colors are normalized sRGB channels.
+channel : U8 -> F32
+channel = |value| value.to_f32() / 255.F32
 
 expect Engine.mounts(main) > 0

@@ -16,6 +16,9 @@
 * `palette` sets app window, surface and text colors for each scheme, and
   `caption` colors the title bar. Derived colors keep readable contrast.
 * Appearance changes restyle a running window, including its dialogs.
+* HTTP, Workers and Files have their own themes: a dark "Terminal", a
+  slate and amber "Ledger" that follows the system mode, and a dark
+  "Darkroom". Their shaders take theme colors through `parameters`.
 
 == Fixes
 
