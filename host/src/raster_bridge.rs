@@ -2,13 +2,13 @@
 
 use crate::picture::Resize;
 use crate::raster::{self, AssetDecoder, MAX_PIXELS, Pixels, byte_count};
-use crate::wire::{ATTACH_RASTER_PORT, Key, Kind, Reader, Tree};
+use crate::wire::{ASSET_IMAGE_TAG, ATTACH_RASTER_PORT, Key, RASTER_BIND_EVENT, Reader, Tree};
 use crate::{Event, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-const BIND: &str = "roc-raster-bind";
+const BIND: &str = RASTER_BIND_EVENT;
 const MAX_QUEUED: usize = 64;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 
@@ -135,50 +135,71 @@ pub(crate) struct Bridge {
     pending: BTreeMap<Job, u64>,
     revision: u64,
     worker: Option<Worker>,
+    /// The tree's structure revision and revision at the last sync.
+    synced: Option<(u64, u64)>,
 }
 
 impl Bridge {
+    /// Bind newly mounted raster nodes and follow asset changes. The tree
+    /// indexes the nodes that matter, so this costs the bound and asset
+    /// images, not the whole tree (effects-4, wire-5).
     pub(crate) fn sync(&mut self, tree: &Tree) -> Result<(Vec<Event>, Vec<Update>)> {
-        if let Some(worker) = &self.worker {
-            worker.retain(tree);
+        let (structure, seen) = self.synced.unwrap_or((u64::MAX, 0));
+        if structure != tree.structure_revision() {
+            // Only a structural change can remove a node.
+            if let Some(worker) = &self.worker {
+                worker.retain(tree);
+            }
+            crate::work::add(
+                crate::work::Op::BridgeVisit,
+                (self.bindings.len() + self.assets.len() + self.pending.len()) as u64,
+            );
+            self.bindings.retain(|key| tree.contains(*key));
+            self.assets.retain(|key, _| tree.contains(*key));
+            self.pending.retain(|job, _| tree.contains(job.key()));
         }
-        self.bindings.retain(|key| tree.contains(*key));
-        self.assets.retain(|key, _| tree.contains(*key));
-        self.pending.retain(|job, _| tree.contains(job.key()));
+        self.synced = Some((tree.structure_revision(), tree.revision()));
 
         let mut events = Vec::new();
         let mut updates = Vec::new();
-        for (key, node) in tree.nodes() {
-            if let Some((route, listener)) = tree.mounted_event(key, BIND)
-                && self.bindings.insert(key)
+        for key in tree.listening(BIND) {
+            crate::work::count(crate::work::Op::BridgeVisit);
+            if !self.bindings.contains(&key)
+                && let Some((route, listener)) = tree.mounted_event(key, BIND)
             {
+                self.bindings.insert(key);
                 events.push(Event::Turn {
                     node: route,
                     handler: listener.handler,
                     payload: key.to_string().into_bytes(),
                 });
             }
-            if matches!(&node.kind, Kind::Element(tag) if tag == "ui-asset-image") {
-                let name = node.attr("asset").unwrap_or("");
-                if self.assets.get(&key).is_some_and(|old| old == name) {
-                    continue;
-                }
-                self.assets.insert(key, name.into());
-                if name.is_empty() {
-                    self.cancel(key);
-                    updates.push((key, None));
-                } else {
-                    let root = std::env::current_exe()
-                        .map_err(|error| format!("cannot locate app assets: {error}"))?
-                        .with_file_name("assets");
-                    self.queue(
-                        Job::Source(key),
-                        Source::Asset {
-                            root,
-                            name: name.into(),
-                        },
-                    )?;
-                }
+        }
+        for key in tree.tagged(ASSET_IMAGE_TAG) {
+            crate::work::count(crate::work::Op::BridgeVisit);
+            let node = tree.node(key);
+            if node.revision() <= seen && self.assets.contains_key(&key) {
+                continue;
+            }
+            let name = node.attr("asset").unwrap_or("");
+            if self.assets.get(&key).is_some_and(|old| old == name) {
+                continue;
+            }
+            self.assets.insert(key, name.into());
+            if name.is_empty() {
+                self.cancel(key);
+                updates.push((key, None));
+            } else {
+                let root = std::env::current_exe()
+                    .map_err(|error| format!("cannot locate app assets: {error}"))?
+                    .with_file_name("assets");
+                self.queue(
+                    Job::Source(key),
+                    Source::Asset {
+                        root,
+                        name: name.into(),
+                    },
+                )?;
             }
         }
         Ok((events, updates))
@@ -411,6 +432,76 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar), decoder: Option<AssetDecod
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oracle::scale::{CONSTANT, assert_scales};
+    use crate::wire_builder::Commands;
+    use crate::work::{Op, measure};
+
+    /// `n` plain texts plus one raster-bound image and one asset image
+    /// with no asset, so syncing never starts the worker.
+    fn gallery(n: usize) -> Tree {
+        let mut tree = Tree::new();
+        let mut batch = Commands::new();
+        batch.element(1, 0, 0, "ui-vstack");
+        for i in 0..n as u32 {
+            batch.element(10 + i, 1, 0, "ui-text");
+        }
+        batch
+            .element(2, 1, 0, "ui-image")
+            .listen(2, 5, BIND)
+            .element(3, 1, 0, "ui-asset-image");
+        batch.apply(&mut tree).unwrap();
+        tree
+    }
+
+    // effects-4 / wire-5: every apply scans the whole tree for bindings.
+    #[test]
+    fn unrelated_change_syncs_rasters_in_constant_work() {
+        let points = assert_scales("bridge visits per unrelated batch", 200, CONSTANT, |n| {
+            let mut tree = gallery(n);
+            let mut bridge = Bridge::default();
+            let (events, updates) = bridge.sync(&tree).unwrap();
+            assert_eq!((events.len(), updates.len()), (1, 1));
+            let mut total = 0;
+            for round in 0..4 {
+                Commands::new()
+                    .attr(10, "text", Some(&round.to_string()))
+                    .apply(&mut tree)
+                    .unwrap();
+                let ((events, updates), work) = measure(|| bridge.sync(&tree).unwrap());
+                assert!(events.is_empty() && updates.is_empty());
+                total += work.get(Op::BridgeVisit);
+            }
+            total
+        });
+        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+            eprintln!("bridge visits: {points:?}");
+        }
+    }
+
+    // A new image binds once and an asset change updates once, however
+    // the tree grows around them.
+    #[test]
+    fn bindings_and_assets_follow_the_tree() {
+        let mut tree = gallery(3);
+        let mut bridge = Bridge::default();
+        let (events, updates) = bridge.sync(&tree).unwrap();
+        assert!(matches!(&events[..], [Event::Turn { handler: 5, .. }]));
+        assert_eq!(updates.len(), 1);
+        let first = tree.key(2).unwrap();
+        Commands::new()
+            .element(4, 1, 0, "ui-image")
+            .listen(4, 6, BIND)
+            .remove(2)
+            .apply(&mut tree)
+            .unwrap();
+        let (events, updates) = bridge.sync(&tree).unwrap();
+        assert!(matches!(&events[..], [Event::Turn { handler: 6, .. }]));
+        assert!(updates.is_empty());
+        assert!(!bridge.bindings.contains(&first));
+        Commands::new().remove(3).apply(&mut tree).unwrap();
+        bridge.sync(&tree).unwrap();
+        assert!(bridge.assets.is_empty());
+    }
 
     #[test]
     fn attachment_uses_a_mount_id_and_typed_blobs_or_file() {

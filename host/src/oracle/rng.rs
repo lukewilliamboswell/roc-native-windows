@@ -49,6 +49,20 @@ impl Rng {
     pub(crate) fn split(&mut self) -> u64 {
         self.next_u64()
     }
+    /// The generator for case `case` of a run seeded with `seed`, so one
+    /// failing case replays without running the cases before it.
+    pub(crate) fn case(seed: u64, case: u64) -> Self {
+        Self(Self(seed ^ case.wrapping_mul(0xa076_1d64_78bd_642f)).next_u64())
+    }
+
+    /// A value in `0..n`, as an index. `n` must be positive.
+    pub(crate) fn index(&mut self, n: usize) -> usize {
+        self.below(n as u64) as usize
+    }
+
+    pub(crate) fn byte(&mut self) -> u8 {
+        self.next_u64() as u8
+    }
 }
 
 /// `ROC_HOST_SEED` as decimal or `0x` hex, or the fixed default.
@@ -96,6 +110,14 @@ mod tests {
             assert!(rng.below(3) < 3);
         }
         assert_eq!(rng.range(4, 4), 4);
+        assert!((0..1000).all(|_| rng.index(5) < 5));
+    }
+
+    #[test]
+    fn cases_are_independent_and_reproducible() {
+        let first = Rng::case(7, 3).next_u64();
+        assert_eq!(first, Rng::case(7, 3).next_u64());
+        assert_ne!(first, Rng::case(7, 4).next_u64());
     }
 
     #[test]

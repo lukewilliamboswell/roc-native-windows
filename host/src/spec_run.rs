@@ -5,11 +5,12 @@ use crate::Result;
 use crate::capture::{self, Recorder};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
 use crate::effects::SpecOptions;
+use crate::native_snapshot::NativeSnapshot;
 use crate::progress::Progress;
 use crate::spec_plan::{Locator, MAX_PLAN_BYTES, Mode, PROTOCOL, Plan, Step, valid_file_name};
 use crate::surface_input::Phase;
 use crate::view::Control;
-use crate::windows::OwnedWindow;
+use crate::windows::{OwnedWindow, SurfaceRegistry};
 use crate::wire::{Key, Kind};
 use crate::work::Op;
 use std::collections::BTreeMap;
@@ -43,6 +44,15 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
     let failure_picture =
         std::env::var("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT").is_ok_and(|value| value == "1");
     let recording = std::env::var("ROC_WINDOWS_SPEC_RECORD").unwrap_or_default();
+    let verify = match std::env::var("ROC_WINDOWS_SPEC_VERIFY").as_deref() {
+        Ok("fresh") => true,
+        Ok("") | Err(_) => false,
+        Ok(other) => {
+            return Err(format!(
+                "unknown ROC_WINDOWS_SPEC_VERIFY mode {other:?}; use fresh"
+            ));
+        }
+    };
     let mut capture = Capture::new(&recording, &plan.mode, output)?;
     size_window(window.0, size)?;
     mount(window, Some(options))?;
@@ -78,6 +88,10 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         }
         let result = perform(&mut windows, step, &mut capture, started)
             .and_then(|()| pump(&mut windows, &mut capture, started))
+            .and_then(|()| match verify {
+                true => verify_fresh(&windows),
+                false => Ok(()),
+            })
             .and_then(|()| match windows.recording_window() {
                 Some(window) => capture.checkpoint(window, started, index),
                 None => Ok(()),
@@ -202,6 +216,133 @@ fn size_window(window: HWND, (width, height): (i32, i32)) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `ROC_WINDOWS_SPEC_VERIFY=fresh`: mount the app's current tree fresh in
+/// hidden twin windows and require the same native state as the windows
+/// the spec has been syncing incrementally. Its work is left out of the
+/// step's `expect-work` counts.
+fn verify_fresh(windows: &Windows) -> Result<()> {
+    if windows.exited {
+        return Ok(());
+    }
+    let start = crate::work::Work::now();
+    // The twin creates and deletes only its own fonts. Keep the synced
+    // window's text measurements, which the font epoch would discard.
+    let epoch = crate::native::font_epoch();
+    let result = with_app(|app| {
+        let window = crate::window::create_window("verify")?;
+        let mut twin =
+            SurfaceRegistry::new(window, "verify".into(), true, app.display_settings.read());
+        twin.sync(&app.tree)?;
+        // Client size and decoded images come from outside the tree.
+        let surfaces = app.surface.all();
+        for surface in &surfaces {
+            if let (Some(source), Some(target)) =
+                (app.surface.at(surface.id), twin.at_mut(surface.id))
+            {
+                for (key, _) in app.tree.nodes() {
+                    if let Some(pixels) = source.raster(key) {
+                        target.set_raster(key, Some(pixels));
+                    }
+                }
+            }
+        }
+        // A scroll bar that appears or goes changes the frame, so size and
+        // re-sync until the client areas agree.
+        for _ in 0..3 {
+            let mut resized = false;
+            for surface in surfaces.iter().filter(|surface| !surface.is_dialog) {
+                if let Some(fresh) = twin.handle(surface.id) {
+                    resized |= match_client(fresh, surface.handle)?;
+                }
+            }
+            twin.sync(&app.tree)?;
+            if !resized {
+                break;
+            }
+        }
+        let mut problems = Vec::new();
+        for surface in &surfaces {
+            match (
+                app.surface.at(surface.id),
+                twin.at(surface.id),
+                twin.handle(surface.id),
+            ) {
+                (Some(incremental), Some(fresh), Some(fresh_window)) => {
+                    let ours = NativeSnapshot::take(surface.handle, incremental, &app.tree);
+                    let theirs = NativeSnapshot::take(fresh_window, fresh, &app.tree);
+                    let lines = ours.differences(&theirs, &app.tree);
+                    if !lines.is_empty() {
+                        problems.push(format!(
+                            "window {}: synced {}; fresh {}",
+                            surface.id,
+                            crate::native_snapshot::geometry(surface.handle),
+                            crate::native_snapshot::geometry(fresh_window)
+                        ));
+                    }
+                    problems.extend(
+                        lines
+                            .into_iter()
+                            .map(|line| format!("window {}: {line}", surface.id)),
+                    );
+                }
+                _ => problems.push(format!("window {} does not mount fresh", surface.id)),
+            }
+        }
+        if twin.all().len() != surfaces.len() {
+            problems.push(format!(
+                "{} windows mount fresh but {} are open",
+                twin.all().len(),
+                surfaces.len()
+            ));
+        }
+        twin.shutdown();
+        Ok(problems)
+    });
+    crate::work::exclude_since(start);
+    crate::native::restore_font_epoch(epoch);
+    let problems = result?;
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ROC_WINDOWS_SPEC_VERIFY=fresh: the synced window differs from a fresh mount of the same tree:\n  {}",
+            problems.join("\n  ")
+        ))
+    }
+}
+
+/// Give `window` the client size of `like`, saying whether it had to.
+fn match_client(window: HWND, like: HWND) -> Result<bool> {
+    // SAFETY: Both HWNDs are live on the UI thread and the rects are writable.
+    unsafe {
+        let (mut outer, mut client, mut target) =
+            (RECT::default(), RECT::default(), RECT::default());
+        if GetWindowRect(window, &mut outer) == 0
+            || GetClientRect(window, &mut client) == 0
+            || GetClientRect(like, &mut target) == 0
+        {
+            return Err(last_error("measure the verify window"));
+        }
+        if (client.right, client.bottom) == (target.right, target.bottom) {
+            return Ok(false);
+        }
+        let width = outer.right - outer.left - client.right + target.right;
+        let height = outer.bottom - outer.top - client.bottom + target.bottom;
+        if !crate::native::set_window_pos(
+            window,
+            std::ptr::null_mut(),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) {
+            return Err(last_error("size the verify window"));
+        }
+    }
+    Ok(true)
 }
 
 fn with_app<T>(run: impl FnOnce(&mut App) -> Result<T>) -> Result<T> {

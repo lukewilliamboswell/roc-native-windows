@@ -86,6 +86,10 @@ ops! {
     UiaLookup = "uia-lookup",
     InvalidateRect = "invalidate-rect",
     ScrollWindow = "scroll-window",
+    TreeScan = "tree-scan",
+    TreeShift = "tree-shift",
+    PlanVisit = "plan-visit",
+    BridgeVisit = "bridge-visit",
 }
 
 const N: usize = Op::ALL.len();
@@ -223,6 +227,19 @@ pub(crate) fn measure<R>(f: impl FnOnce() -> R) -> (R, Work) {
 pub(crate) fn mark() {
     MARK.with(|mark| mark.set(Work::now().0));
     TRACE.with(|trace| trace.borrow_mut().clear());
+}
+
+/// Leave the work done since `start` out of `since_mark`, for checks such
+/// as the spec verify mode that must not count against a step's budget.
+pub(crate) fn exclude_since(start: Work) {
+    let extra = Work::since(start);
+    MARK.with(|mark| {
+        let mut counts = mark.get();
+        for (count, extra) in counts.iter_mut().zip(extra.0) {
+            *count = count.wrapping_add(extra);
+        }
+        mark.set(counts);
+    });
 }
 
 pub(crate) fn since_mark() -> Work {

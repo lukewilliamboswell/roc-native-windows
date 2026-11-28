@@ -3,8 +3,132 @@
 use crate::wire::{Reader, Tree, put_str};
 
 /// A batch of engine view commands, encoded as `Tree::command` reads them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Commands(Vec<u8>);
+
+/// The value an instantiated row gives one of its template's holes, in
+/// hole order. `Event` holes take no value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HoleValue {
+    Text(String),
+    Attr(Option<String>),
+    Id(u32),
+    Ref(u32),
+    Prop(String),
+    Event,
+}
+
+/// A template node, encoded as opcode 7 carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TemplateNode {
+    Element {
+        tag: String,
+        attrs: Vec<(String, String)>,
+        children: Vec<TemplateNode>,
+    },
+    Text(String),
+    Comment(String),
+}
+
+/// A template hole, which a row fills at instantiation and opcodes
+/// 2, 3 and 22 update later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HoleSpec {
+    Text,
+    Attr(String),
+    Event {
+        handler: u8,
+        name: String,
+        kind: u8,
+        policies: u32,
+    },
+    Id,
+    Ref,
+    /// A property id, as opcode 21 takes it.
+    Prop(u8),
+}
+
+/// A row template: a node tree plus holes addressed by child-index paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TemplateSpec {
+    pub(crate) root: TemplateNode,
+    pub(crate) holes: Vec<(HoleSpec, Vec<u8>)>,
+}
+
+fn name_bytes(out: &mut Vec<u8>, value: &str) {
+    out.push(0);
+    put_str(out, "");
+    put_str(out, value);
+}
+
+impl TemplateSpec {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        fn write(out: &mut Vec<u8>, node: &TemplateNode) {
+            match node {
+                TemplateNode::Element {
+                    tag,
+                    attrs,
+                    children,
+                } => {
+                    out.push(1);
+                    name_bytes(out, tag);
+                    out.push(0); // Child container.
+                    out.push(attrs.len() as u8);
+                    for (name, value) in attrs {
+                        name_bytes(out, name);
+                        put_str(out, value);
+                    }
+                    out.push(children.len() as u8);
+                    for child in children {
+                        write(out, child);
+                    }
+                }
+                TemplateNode::Text(text) => {
+                    out.push(2);
+                    put_str(out, text);
+                }
+                TemplateNode::Comment(text) => {
+                    out.push(3);
+                    put_str(out, text);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        write(&mut out, &self.root);
+        out.push(self.holes.len() as u8);
+        for (hole, path) in &self.holes {
+            out.push(match hole {
+                HoleSpec::Text => 1,
+                HoleSpec::Attr(_) => 2,
+                HoleSpec::Event { .. } => 3,
+                HoleSpec::Id => 4,
+                HoleSpec::Ref => 5,
+                HoleSpec::Prop(_) => 6,
+            });
+            out.push(path.len() as u8);
+            for &index in path {
+                out.extend_from_slice(&[0, index]);
+            }
+            match hole {
+                HoleSpec::Attr(name) => name_bytes(&mut out, name),
+                HoleSpec::Event {
+                    handler,
+                    name,
+                    kind,
+                    policies,
+                } => {
+                    out.push(*handler);
+                    put_str(&mut out, name);
+                    out.push(*kind);
+                    out.extend_from_slice(&policies.to_le_bytes());
+                }
+                HoleSpec::Prop(id) => out.push(*id),
+                HoleSpec::Text | HoleSpec::Id | HoleSpec::Ref => {}
+            }
+        }
+        out
+    }
+}
 
 impl Commands {
     pub(crate) fn new() -> Self {
@@ -69,6 +193,86 @@ impl Commands {
         self
     }
 
+    /// Opcode 26: a comment node.
+    pub(crate) fn comment(&mut self, id: u32, parent: u32, before: u32, text: &str) -> &mut Self {
+        self.op(26, &[id, parent, before]);
+        put_str(&mut self.0, text);
+        self
+    }
+
+    /// Opcode 21: set a property (1 value, 2 checked, 3 pointer-zone,
+    /// 4 keymap-down, 5 keymap-up).
+    pub(crate) fn prop(&mut self, id: u32, prop: u8, value: &str) -> &mut Self {
+        self.op(21, &[id]);
+        self.0.push(prop);
+        put_str(&mut self.0, value);
+        self
+    }
+
+    /// Opcode 7: register an encoded template (see `Template::decode`).
+    pub(crate) fn template(&mut self, id: u32, encoded: &[u8]) -> &mut Self {
+        self.op(7, &[id, encoded.len() as u32]);
+        self.0.extend_from_slice(encoded);
+        self
+    }
+
+    /// Opcode 1: clone template `template` as row `id`, filling its holes.
+    pub(crate) fn instantiate(
+        &mut self,
+        id: u32,
+        parent: u32,
+        before: u32,
+        template: u32,
+        holes: &[HoleValue],
+    ) -> &mut Self {
+        self.op(1, &[id, parent, before, template]);
+        for hole in holes {
+            match hole {
+                HoleValue::Text(text) | HoleValue::Prop(text) => put_str(&mut self.0, text),
+                HoleValue::Attr(None) => self.0.push(0),
+                HoleValue::Attr(Some(value)) => {
+                    self.0.push(1);
+                    put_str(&mut self.0, value);
+                }
+                HoleValue::Id(word) | HoleValue::Ref(word) => {
+                    self.0.extend_from_slice(&word.to_le_bytes())
+                }
+                HoleValue::Event => {}
+            }
+        }
+        self
+    }
+
+    /// Opcode 2: set the text hole `hole` of row `row`.
+    pub(crate) fn hole_text(&mut self, row: u32, hole: u8, text: &str) -> &mut Self {
+        self.op(2, &[row]);
+        self.0.push(hole);
+        put_str(&mut self.0, text);
+        self
+    }
+
+    /// Opcode 3: set or remove the attribute hole `hole` of row `row`.
+    pub(crate) fn hole_attr(&mut self, row: u32, hole: u8, value: Option<&str>) -> &mut Self {
+        self.op(3, &[row]);
+        self.0.push(hole);
+        match value {
+            Some(value) => {
+                self.0.push(1);
+                put_str(&mut self.0, value);
+            }
+            None => self.0.push(0),
+        }
+        self
+    }
+
+    /// Opcode 22: set the property hole `hole` of row `row`.
+    pub(crate) fn hole_prop(&mut self, row: u32, hole: u8, value: &str) -> &mut Self {
+        self.op(22, &[row]);
+        self.0.push(hole);
+        put_str(&mut self.0, value);
+        self
+    }
+
     /// Opcode 4: move `id` before `before` (0 moves it last).
     pub(crate) fn move_before(&mut self, id: u32, before: u32) -> &mut Self {
         self.op(4, &[id, before])
@@ -82,6 +286,10 @@ impl Commands {
     /// Opcode 6: remove every child of `id`.
     pub(crate) fn clear(&mut self, id: u32) -> &mut Self {
         self.op(6, &[id, 0])
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.0
     }
 
     pub(crate) fn apply(&self, tree: &mut Tree) -> crate::Result<()> {

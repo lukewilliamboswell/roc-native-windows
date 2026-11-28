@@ -1,7 +1,7 @@
 //! The little-endian Roc signals command stream and its retained node tree.
 
 use crate::{Result, regional::Snapshot};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(windows)]
 pub(crate) const VERSION: u32 = 23;
@@ -26,6 +26,11 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn done(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    /// The bytes not read yet.
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        self.bytes
     }
 
     pub(crate) fn raw(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -77,6 +82,27 @@ impl<'a> Reader<'a> {
             1 => Ok(Some(self.str()?)),
             flag => Err(format!("unknown attribute presence {flag}")),
         }
+    }
+}
+
+/// With `ROC_HOST_WIRE_CORPUS=<dir>`, the host appends every view command
+/// it applies to `<dir>/wire-<pid>.bin`, so spec runs can seed the fuzz
+/// corpus in `host/fuzz/corpus/wire_commands/`. Off, it costs one check of
+/// a `OnceLock`.
+#[cfg(windows)]
+pub(crate) fn record_command(command: &[u8]) {
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    static SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let sink = SINK.get_or_init(|| {
+        let dir = std::env::var_os("ROC_HOST_WIRE_CORPUS")?;
+        let path = std::path::Path::new(&dir).join(format!("wire-{}.bin", std::process::id()));
+        std::fs::File::create(path).ok().map(Mutex::new)
+    });
+    if let Some(file) = sink
+        && let Ok(mut file) = file.lock()
+    {
+        let _ = file.write_all(command);
     }
 }
 
@@ -254,6 +280,13 @@ fn storage_pairs(keys: &[String], mut get: impl FnMut(&str) -> Option<String>) -
 pub(crate) type Key = usize;
 pub(crate) const ROOT: Key = 0;
 
+/// The element tag and listener the raster bridge follows. The tree keeps
+/// an index of the nodes that carry them, so the bridge never scans.
+pub(crate) const ASSET_IMAGE_TAG: &str = "ui-asset-image";
+pub(crate) const RASTER_BIND_EVENT: &str = "roc-raster-bind";
+const INDEXED_TAGS: [&str; 1] = [ASSET_IMAGE_TAG];
+const INDEXED_EVENTS: [&str; 1] = [RASTER_BIND_EVENT];
+
 #[derive(Clone)]
 pub(crate) enum Kind {
     Element(String),
@@ -278,6 +311,14 @@ pub(crate) struct Node {
     parent: Option<Key>,
     id: Option<u32>,
     holes: Vec<(Key, HoleKind)>,
+    /// The ref ids that point here, so forgetting the node drops exactly
+    /// its refs instead of sweeping every ref (wire-4).
+    refs: Vec<u32>,
+    /// The tree revision of this node's creation or last value change.
+    revision: u64,
+    /// The newest revision of any change at or below this node: a value
+    /// change, a created node or a changed child list.
+    subtree_revision: u64,
 }
 
 impl Node {
@@ -291,6 +332,9 @@ impl Node {
             parent: None,
             id: None,
             holes: Vec::new(),
+            refs: Vec::new(),
+            revision: 0,
+            subtree_revision: 0,
         }
     }
 
@@ -302,13 +346,57 @@ impl Node {
         self.attrs.get(name).map(String::as_str)
     }
 
-    fn set_attr(&mut self, name: String, value: Option<String>) {
-        if let Some(value) = value {
-            self.attrs.insert(name, value);
-        } else {
-            self.attrs.remove(&name);
+    /// The tree revision at which this node was created or its text,
+    /// attributes or listeners last changed value.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The newest tree revision of any change in this node's subtree, so a
+    /// collection can skip its rows while it is no newer than the revision
+    /// it last synced at.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subtree_revision(&self) -> u64 {
+        self.subtree_revision
+    }
+
+    /// Set or remove an attribute, and say whether its value changed.
+    fn set_attr(&mut self, name: String, value: Option<String>) -> bool {
+        match value {
+            Some(value) => match self.attrs.get_mut(&name) {
+                Some(old) if *old == value => false,
+                Some(old) => {
+                    *old = value;
+                    true
+                }
+                None => {
+                    self.attrs.insert(name, value);
+                    true
+                }
+            },
+            None => self.attrs.remove(&name).is_some(),
         }
     }
+
+    fn set_text(&mut self, text: String) -> bool {
+        let changed = self.text != text;
+        if changed {
+            self.text = text;
+        }
+        changed
+    }
+}
+
+/// What view commands changed since the last `Tree::take_changes`. Every
+/// key here is live. Sync does not consume this yet (Stage 4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    /// Nodes created, or whose text, attributes or listeners changed value.
+    /// Setting a value to what it already is records nothing (wire-2).
+    pub(crate) changed: BTreeSet<Key>,
+    /// Nodes whose list of children changed.
+    pub(crate) structure: BTreeSet<Key>,
 }
 
 #[derive(Clone)]
@@ -423,6 +511,39 @@ pub(crate) struct Tree {
     refs: BTreeMap<u32, Key>,
     templates: BTreeMap<u32, Template>,
     next: Key,
+    /// Bumped by every command that changes a node's value or a child list.
+    revision: u64,
+    /// The revision of the last child-list change anywhere.
+    structure_revision: u64,
+    changes: Changes,
+    tagged: BTreeMap<&'static str, BTreeSet<Key>>,
+    listening: BTreeMap<&'static str, BTreeSet<Key>>,
+}
+
+/// Find `key` in `children`, from both ends at once, so the common cases
+/// (a trailing anchor, the first or last row) take a step or two (wire-3).
+fn find(children: &[Key], key: Key) -> Option<usize> {
+    let (mut low, mut high) = (0, children.len());
+    let mut steps = 0;
+    let mut found = None;
+    while low < high {
+        steps += 1;
+        if children[low] == key {
+            found = Some(low);
+            break;
+        }
+        low += 1;
+        if low < high {
+            high -= 1;
+            steps += 1;
+            if children[high] == key {
+                found = Some(high);
+                break;
+            }
+        }
+    }
+    crate::work::add(crate::work::Op::TreeScan, steps);
+    found
 }
 
 impl Tree {
@@ -435,6 +556,11 @@ impl Tree {
             refs: BTreeMap::new(),
             templates: BTreeMap::new(),
             next: 1,
+            revision: 0,
+            structure_revision: 0,
+            changes: Changes::default(),
+            tagged: BTreeMap::new(),
+            listening: BTreeMap::new(),
         }
     }
 
@@ -458,6 +584,50 @@ impl Tree {
 
     pub(crate) fn reference(&self, id: u32) -> Option<Key> {
         self.refs.get(&id).copied()
+    }
+
+    /// Bumped by every command that changed something.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The revision of the last change to any node's children. While it
+    /// stays the same no node was created, removed or moved.
+    pub(crate) fn structure_revision(&self) -> u64 {
+        self.structure_revision
+    }
+
+    /// Whether any child list changed since `structure_revision` returned
+    /// `revision`: a node was created, removed or moved, a list was
+    /// cleared, or an element's text replaced its children.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn structure_changed_since(&self, revision: u64) -> bool {
+        self.structure_revision != revision
+    }
+
+    /// What changed since the last `take_changes`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn changes(&self) -> &Changes {
+        &self.changes
+    }
+
+    pub(crate) fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// The live elements with an indexed tag (`ASSET_IMAGE_TAG`), in key
+    /// order.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn tagged(&self, tag: &str) -> impl Iterator<Item = Key> + '_ {
+        self.tagged.get(tag).into_iter().flatten().copied()
+    }
+
+    /// The live nodes with a listener for an indexed event
+    /// (`RASTER_BIND_EVENT`), in key order.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn listening(&self, event: &str) -> impl Iterator<Item = Key> + '_ {
+        self.listening.get(event).into_iter().flatten().copied()
     }
 
     pub(crate) fn event(&self, mut key: Key, name: &str) -> Option<(u32, Listener)> {
@@ -508,9 +678,46 @@ impl Tree {
         self.nodes.get_mut(&key).unwrap()
     }
 
+    fn bump(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    /// Record that `key` was created or its value changed.
+    fn touch(&mut self, key: Key) {
+        let revision = self.bump();
+        self.node_mut(key).revision = revision;
+        self.changes.changed.insert(key);
+        self.stamp_ancestors(key, revision);
+    }
+
+    /// Record that `parent`'s children changed.
+    fn restructure(&mut self, parent: Key) {
+        self.structure_revision = self.bump();
+        self.changes.structure.insert(parent);
+        self.stamp_ancestors(parent, self.structure_revision);
+    }
+
+    /// Stamp `key` and its ancestors with `revision`, O(depth).
+    fn stamp_ancestors(&mut self, key: Key, revision: u64) {
+        let mut at = Some(key);
+        while let Some(key) = at {
+            let node = self.node_mut(key);
+            node.subtree_revision = revision;
+            at = node.parent;
+        }
+    }
+
     fn allocate(&mut self, node: Node) -> Key {
         let key = self.next;
         self.next += 1;
+        if let Kind::Element(tag) = &node.kind
+            && let Some(tag) = INDEXED_TAGS
+                .into_iter()
+                .find(|indexed| *indexed == tag.as_str())
+        {
+            self.tagged.entry(tag).or_default().insert(key);
+        }
         self.nodes.insert(key, node);
         key
     }
@@ -519,81 +726,150 @@ impl Tree {
         if self.ids.contains_key(&id) {
             return Err(format!("duplicate node {id}"));
         }
+        if self.node(key).id.is_some() {
+            // Two id holes on one template node would orphan the first id.
+            return Err("a node has one wire id".into());
+        }
         self.node_mut(key).id = Some(id);
         self.ids.insert(id, key);
         Ok(())
     }
 
-    fn adopt(&mut self, key: Key, parent: Key, before: Option<Key>) -> Result<()> {
+    /// Point ref `id` at `key`, returning its previous target.
+    fn point(&mut self, id: u32, key: Key) -> Option<Key> {
+        let old = self.refs.insert(id, key);
+        if old != Some(key) {
+            if let Some(old) = old
+                && let Some(node) = self.nodes.get_mut(&old)
+            {
+                node.refs.retain(|&other| other != id);
+            }
+            self.node_mut(key).refs.push(id);
+        }
+        old
+    }
+
+    /// Add or replace a listener, and say whether it changed.
+    fn listen(&mut self, key: Key, name: String, listener: Listener) -> bool {
+        if let Some(event) = INDEXED_EVENTS.into_iter().find(|event| *event == name) {
+            self.listening.entry(event).or_default().insert(key);
+        }
+        self.node_mut(key).listeners.insert(name, listener) != Some(listener)
+    }
+
+    /// Fail unless `parent` may take a child: it is not `key` or inside
+    /// it, and it is not nested too deeply.
+    fn admit(&self, parent: Key, key: Option<Key>) -> Result<()> {
         let mut ancestor = Some(parent);
         for depth in 0.. {
             let Some(at) = ancestor else { break };
-            if depth > MAX_DEPTH || at == key {
+            if depth > MAX_DEPTH || Some(at) == key {
                 return Err("cyclic or too deeply nested node tree".into());
             }
             ancestor = self.node(at).parent;
         }
-        let children = &mut self.node_mut(parent).children;
-        let index = if let Some(before) = before {
-            children
-                .iter()
-                .position(|&child| child == before)
-                .ok_or("anchor is outside parent")?
-        } else {
-            children.len()
-        };
-        children.insert(index, key);
-        self.node_mut(key).parent = Some(parent);
         Ok(())
     }
 
-    fn place(&mut self, key: Key, parent_id: u32, before_id: u32) -> Result<()> {
+    /// Resolve and check where a new node goes, before anything changes:
+    /// before `before_id` in its parent, or last in `parent_id`.
+    fn placement(&self, parent_id: u32, before_id: u32) -> Result<(Key, Option<Key>)> {
         let parent = self.get(parent_id)?;
         let before = (before_id != 0).then(|| self.get(before_id)).transpose()?;
-        self.adopt(
-            key,
-            before
-                .and_then(|key| self.node(key).parent)
-                .unwrap_or(parent),
-            before,
-        )
-    }
-
-    fn detach(&mut self, key: Key) -> Result<Key> {
-        let parent = self
-            .node_mut(key)
-            .parent
-            .take()
-            .ok_or("cannot detach root node")?;
-        self.node_mut(parent).children.retain(|&child| child != key);
-        Ok(parent)
-    }
-
-    fn forget(&mut self, key: Key) {
-        let node = self.nodes.remove(&key).unwrap();
-        if let Some(id) = node.id {
-            self.ids.remove(&id);
+        let parent = before
+            .and_then(|key| self.node(key).parent)
+            .unwrap_or(parent);
+        if before.is_some_and(|before| self.node(before).parent != Some(parent)) {
+            return Err("anchor is outside parent".into());
         }
-        self.refs.retain(|_, target| *target != key);
-        for child in node.children {
-            self.forget(child);
+        self.admit(parent, None)?;
+        Ok((parent, before))
+    }
+
+    /// Insert a detached `key` into `parent` before `before`, a child of
+    /// `parent`, and return its index.
+    fn adopt(&mut self, key: Key, parent: Key, before: Option<Key>) -> Result<usize> {
+        let children = &mut self.node_mut(parent).children;
+        let index = match before {
+            Some(before) => find(children, before).ok_or("anchor is outside parent")?,
+            None => children.len(),
+        };
+        crate::work::add(crate::work::Op::TreeShift, (children.len() - index) as u64);
+        children.insert(index, key);
+        self.node_mut(key).parent = Some(parent);
+        Ok(index)
+    }
+
+    /// Take `key` out of its parent, returning the parent and the index it
+    /// had there.
+    fn detach(&mut self, key: Key) -> Result<(Key, usize)> {
+        let parent = self.node(key).parent.ok_or("cannot detach root node")?;
+        let children = &mut self.node_mut(parent).children;
+        let index = find(children, key).ok_or("node is missing from its parent")?;
+        crate::work::add(
+            crate::work::Op::TreeShift,
+            (children.len() - index - 1) as u64,
+        );
+        children.remove(index);
+        self.node_mut(key).parent = None;
+        Ok((parent, index))
+    }
+
+    /// Drop a detached subtree with its ids, refs and index entries.
+    fn forget(&mut self, key: Key) {
+        let mut pending = vec![key];
+        while let Some(key) = pending.pop() {
+            let node = self.nodes.remove(&key).expect("forgotten nodes are live");
+            if let Some(id) = node.id {
+                self.ids.remove(&id);
+            }
+            crate::work::add(crate::work::Op::TreeScan, node.refs.len() as u64);
+            for id in node.refs {
+                if self.refs.get(&id) == Some(&key) {
+                    self.refs.remove(&id);
+                }
+            }
+            if let Kind::Element(tag) = &node.kind
+                && let Some(keys) = self.tagged.get_mut(tag.as_str())
+            {
+                keys.remove(&key);
+            }
+            for name in node.listeners.keys() {
+                if let Some(keys) = self.listening.get_mut(name.as_str()) {
+                    keys.remove(&key);
+                }
+            }
+            self.changes.changed.remove(&key);
+            self.changes.structure.remove(&key);
+            pending.extend(node.children);
         }
     }
 
     fn clear(&mut self, parent: Key) {
-        for child in std::mem::take(&mut self.node_mut(parent).children) {
+        let children = std::mem::take(&mut self.node_mut(parent).children);
+        if children.is_empty() {
+            return;
+        }
+        for child in children {
             self.forget(child);
         }
+        self.restructure(parent);
     }
 
-    fn clone_row(&mut self, template: &TemplateNode, parent: Option<Key>) -> Key {
+    fn clone_row(
+        &mut self,
+        template: &TemplateNode,
+        parent: Option<Key>,
+        created: &mut Vec<Key>,
+    ) -> Key {
         let mut node = template.node.clone();
         node.parent = parent;
         let key = self.allocate(node);
+        created.push(key);
         let children = template
             .children
             .iter()
-            .map(|child| self.clone_row(child, Some(key)))
+            .map(|child| self.clone_row(child, Some(key), created))
             .collect();
         self.node_mut(key).children = children;
         key
@@ -604,16 +880,54 @@ impl Tree {
         let parent = reader.u32()?;
         let before = reader.u32()?;
         let template_id = reader.u32()?;
+        let (parent, before) = self.placement(parent, before)?;
+        // Borrow the template out of the map instead of cloning it (wire-7).
         let template = self
             .templates
-            .get(&template_id)
-            .ok_or_else(|| format!("unknown template {template_id}"))?
-            .clone();
-        let row = self.clone_row(&template.root, None);
+            .remove(&template_id)
+            .ok_or_else(|| format!("unknown template {template_id}"))?;
+        let mut created = Vec::new();
+        let row = self.clone_row(&template.root, None, &mut created);
+        let mut displaced = Vec::new();
+        let filled = self.fill(row, id, &template, reader, &mut displaced);
+        self.templates.insert(template_id, template);
+        if let Err(error) = filled {
+            // Leave the tree as it was: no half-built row, no stray ids or refs.
+            self.forget(row);
+            for (ref_id, old) in displaced.into_iter().rev() {
+                match old {
+                    Some(old) if self.nodes.contains_key(&old) => {
+                        self.point(ref_id, old);
+                    }
+                    _ => {}
+                }
+            }
+            return Err(error);
+        }
+        self.adopt(row, parent, before)?;
+        let revision = self.bump();
+        for key in created {
+            let node = self.node_mut(key);
+            node.revision = revision;
+            node.subtree_revision = revision;
+            self.changes.changed.insert(key);
+        }
+        self.restructure(parent);
+        Ok(())
+    }
+
+    fn fill(
+        &mut self,
+        row: Key,
+        id: u32,
+        template: &Template,
+        reader: &mut Reader<'_>,
+        displaced: &mut Vec<(u32, Option<Key>)>,
+    ) -> Result<()> {
         self.register(row, id)?;
-        for hole in template.holes {
+        for hole in &template.holes {
             let mut key = row;
-            for index in hole.path {
+            for &index in &hole.path {
                 key = *self
                     .node(key)
                     .children
@@ -622,26 +936,30 @@ impl Tree {
             }
             match &hole.kind {
                 HoleKind::Text => self.node_mut(key).text = reader.str()?,
-                HoleKind::Attr(name) => self
-                    .node_mut(key)
-                    .set_attr(name.clone(), reader.presence()?),
+                HoleKind::Attr(name) => {
+                    let value = reader.presence()?;
+                    self.node_mut(key).set_attr(name.clone(), value);
+                }
                 HoleKind::Event(name, listener) => {
-                    self.node_mut(key).listeners.insert(name.clone(), *listener);
+                    self.listen(key, name.clone(), *listener);
                 }
                 HoleKind::Id => self.register(key, reader.u32()?)?,
                 HoleKind::Ref => {
-                    self.refs.insert(reader.u32()?, key);
+                    let ref_id = reader.u32()?;
+                    displaced.push((ref_id, self.point(ref_id, key)));
                 }
-                HoleKind::Prop(name) => self
-                    .node_mut(key)
-                    .set_attr(name.clone(), Some(reader.str()?)),
+                HoleKind::Prop(name) => {
+                    let value = reader.str()?;
+                    self.node_mut(key).set_attr(name.clone(), Some(value));
+                }
             }
-            self.node_mut(row).holes.push((key, hole.kind));
+            self.node_mut(row).holes.push((key, hole.kind.clone()));
         }
-        self.place(row, parent, before)
+        Ok(())
     }
 
-    /// Apply view commands, leaving host effects to the caller.
+    /// Apply view commands, leaving host effects to the caller. A command
+    /// that fails leaves the tree as it was.
     pub(crate) fn command(&mut self, opcode: u8, reader: &mut Reader<'_>) -> Result<bool> {
         match opcode {
             1 => self.instantiate(reader)?,
@@ -654,15 +972,26 @@ impl Tree {
                     .get(index)
                     .ok_or("unknown row hole")?
                     .clone();
-                match (opcode, kind) {
-                    (2, HoleKind::Text) => self.node_mut(key).text = reader.str()?,
+                if !self.nodes.contains_key(&key) {
+                    return Err("row hole node was removed".into());
+                }
+                let changed = match (opcode, kind) {
+                    (2, HoleKind::Text) => {
+                        let text = reader.str()?;
+                        self.node_mut(key).set_text(text)
+                    }
                     (3, HoleKind::Attr(name)) => {
-                        self.node_mut(key).set_attr(name, reader.presence()?)
+                        let value = reader.presence()?;
+                        self.node_mut(key).set_attr(name, value)
                     }
                     (22, HoleKind::Prop(name)) => {
-                        self.node_mut(key).set_attr(name, Some(reader.str()?))
+                        let value = reader.str()?;
+                        self.node_mut(key).set_attr(name, Some(value))
                     }
                     _ => return Err("command does not match row hole".into()),
+                };
+                if changed {
+                    self.touch(key);
                 }
             }
             4 => {
@@ -670,14 +999,22 @@ impl Tree {
                 let before_id = reader.u32()?;
                 let before = (before_id != 0).then(|| self.get(before_id)).transpose()?;
                 if before != Some(key) {
-                    let parent = self.detach(key)?;
-                    self.adopt(key, parent, before)?;
+                    let parent = self.node(key).parent.ok_or("cannot detach root node")?;
+                    if before.is_some_and(|before| self.node(before).parent != Some(parent)) {
+                        return Err("anchor is outside parent".into());
+                    }
+                    self.admit(parent, Some(key))?;
+                    let (_, from) = self.detach(key)?;
+                    if self.adopt(key, parent, before)? != from {
+                        self.restructure(parent);
+                    }
                 }
             }
             5 => {
                 let key = self.get(reader.u32()?)?;
-                self.detach(key)?;
+                let (parent, _) = self.detach(key)?;
                 self.forget(key);
+                self.restructure(parent);
             }
             6 => {
                 let parent = self.get(reader.u32()?)?;
@@ -703,14 +1040,23 @@ impl Tree {
                     10 => Node::new(Kind::Text, reader.str()?),
                     _ => Node::new(Kind::Comment, reader.str()?),
                 };
+                if self.ids.contains_key(&id) {
+                    return Err(format!("duplicate node {id}"));
+                }
+                let (parent, before) = self.placement(parent, before)?;
                 let key = self.allocate(node);
                 self.register(key, id)?;
-                self.place(key, parent, before)?;
+                self.adopt(key, parent, before)?;
+                self.touch(key);
+                self.restructure(parent);
             }
             9 => {
                 let key = self.get(reader.u32()?)?;
-                self.node_mut(key)
-                    .set_attr(reader.name()?, reader.presence()?);
+                let name = reader.name()?;
+                let value = reader.presence()?;
+                if self.node_mut(key).set_attr(name, value) {
+                    self.touch(key);
+                }
             }
             11 => {
                 let key = self.get(reader.u32()?)?;
@@ -718,14 +1064,14 @@ impl Tree {
                 let name = reader.str()?;
                 let kind = reader.u8()?;
                 let policies = reader.u32()?;
-                self.node_mut(key).listeners.insert(
-                    name,
-                    Listener {
-                        handler,
-                        kind,
-                        policies,
-                    },
-                );
+                let listener = Listener {
+                    handler,
+                    kind,
+                    policies,
+                };
+                if self.listen(key, name, listener) {
+                    self.touch(key);
+                }
             }
             12 => {
                 let key = self.get(reader.u32()?)?;
@@ -733,12 +1079,17 @@ impl Tree {
                 if matches!(self.node(key).kind, Kind::Element(_)) {
                     self.clear(key);
                 }
-                self.node_mut(key).text = text;
+                if self.node_mut(key).set_text(text) {
+                    self.touch(key);
+                }
             }
             21 => {
                 let key = self.get(reader.u32()?)?;
-                self.node_mut(key)
-                    .set_attr(property(reader.u8()?)?, Some(reader.str()?));
+                let name = property(reader.u8()?)?;
+                let value = reader.str()?;
+                if self.node_mut(key).set_attr(name, Some(value)) {
+                    self.touch(key);
+                }
             }
             23 => {
                 reader.u32()?; // No out-of-tree document registrations.
@@ -746,6 +1097,247 @@ impl Tree {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+/// A tree as nested values keyed by wire id and position, never by
+/// `Key`, so trees built by different command sequences compare equal
+/// when they hold the same nodes. Templates and row hole metadata are left
+/// out.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Canonical {
+    pub(crate) root: CanonicalNode,
+    /// Each live ref and the child-index path from the root to its target.
+    pub(crate) refs: BTreeMap<u32, Vec<usize>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CanonicalNode {
+    pub(crate) id: Option<u32>,
+    /// `element:<tag>`, `text` or `comment`.
+    pub(crate) kind: String,
+    pub(crate) text: String,
+    pub(crate) attrs: BTreeMap<String, String>,
+    pub(crate) listeners: BTreeMap<String, Listener>,
+    pub(crate) children: Vec<CanonicalNode>,
+}
+
+#[cfg(test)]
+impl Kind {
+    pub(crate) fn canonical(&self) -> String {
+        match self {
+            Kind::Element(tag) => format!("element:{tag}"),
+            Kind::Text => "text".into(),
+            Kind::Comment => "comment".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Tree {
+    pub(crate) fn canonical(&self) -> Canonical {
+        fn walk(tree: &Tree, key: Key) -> CanonicalNode {
+            let node = tree.node(key);
+            CanonicalNode {
+                id: node.id,
+                kind: node.kind.canonical(),
+                text: node.text.clone(),
+                attrs: node.attrs.clone(),
+                listeners: node.listeners.clone(),
+                children: node
+                    .children
+                    .iter()
+                    .map(|&child| walk(tree, child))
+                    .collect(),
+            }
+        }
+        Canonical {
+            root: walk(self, ROOT),
+            refs: self
+                .refs
+                .iter()
+                .map(|(&id, &key)| (id, self.path(key)))
+                .collect(),
+        }
+    }
+
+    /// The child-index path from the root to a live node.
+    pub(crate) fn path(&self, mut key: Key) -> Vec<usize> {
+        let mut path = Vec::new();
+        while let Some(parent) = self.node(key).parent {
+            let index = self
+                .node(parent)
+                .children
+                .iter()
+                .position(|&child| child == key);
+            path.push(index.expect("parent lists its child"));
+            key = parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// Check every structural invariant the commands maintain, naming the
+    /// first one broken:
+    ///
+    /// - the root is live, has wire id 0 and no parent;
+    /// - each child's parent points back, and each parent lists each of its
+    ///   children exactly once;
+    /// - every node is reachable from the root exactly once (no cycles, no
+    ///   shared children, no orphaned keys), and every key is below `next`;
+    /// - `ids` and the nodes carrying ids are a bijection;
+    /// - every ref targets a live node, which lists the ref, and every ref a
+    ///   node lists points to it;
+    /// - every row hole names either a removed node or a node inside its row;
+    /// - the tag and listener indices hold exactly the live nodes that
+    ///   carry an indexed tag or listener;
+    /// - recorded changes name only live nodes, no revision is ahead of the
+    ///   tree's, and each subtree revision covers the node and its children.
+    pub(crate) fn check_invariants(&self) -> std::result::Result<(), String> {
+        let root = self.nodes.get(&ROOT).ok_or("the root node is missing")?;
+        if root.parent.is_some() || root.id != Some(0) || self.ids.get(&0) != Some(&ROOT) {
+            return Err("the root must be wire id 0 with no parent".into());
+        }
+        for (&key, node) in &self.nodes {
+            if key >= self.next {
+                return Err(format!("key {key} is not below next {}", self.next));
+            }
+            for &child in &node.children {
+                let Some(child_node) = self.nodes.get(&child) else {
+                    return Err(format!("{key} lists removed child {child}"));
+                };
+                if child_node.parent != Some(key) {
+                    return Err(format!(
+                        "child {child} of {key} names parent {:?}",
+                        child_node.parent
+                    ));
+                }
+            }
+            if let Some(parent) = node.parent {
+                let listed = self
+                    .nodes
+                    .get(&parent)
+                    .ok_or(format!("{key} names removed parent {parent}"))?
+                    .children
+                    .iter()
+                    .filter(|&&child| child == key)
+                    .count();
+                if listed != 1 {
+                    return Err(format!("parent {parent} lists {key} {listed} times"));
+                }
+            } else if key != ROOT {
+                return Err(format!("{key} is orphaned: it has no parent"));
+            }
+            if node.revision > self.revision || node.subtree_revision > self.revision {
+                return Err(format!("{key} is at a future revision"));
+            }
+            if node.subtree_revision < node.revision {
+                return Err(format!("{key}'s subtree revision is older than its own"));
+            }
+            if let Some(child) = node
+                .children
+                .iter()
+                .find(|child| self.nodes[child].subtree_revision > node.subtree_revision)
+            {
+                return Err(format!(
+                    "{key}'s subtree revision is older than child {child}'s"
+                ));
+            }
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![ROOT];
+        while let Some(key) = pending.pop() {
+            if !seen.insert(key) {
+                return Err(format!("{key} is reachable twice: a cycle or shared child"));
+            }
+            pending.extend(&self.nodes[&key].children);
+        }
+        if seen.len() != self.nodes.len() {
+            let orphans: Vec<_> = self
+                .nodes
+                .keys()
+                .filter(|key| !seen.contains(key))
+                .collect();
+            return Err(format!("unreachable keys {orphans:?}"));
+        }
+
+        for (&id, &key) in &self.ids {
+            if self.nodes.get(&key).and_then(|node| node.id) != Some(id) {
+                return Err(format!("id {id} names {key}, which does not carry it"));
+            }
+        }
+        let carried = self.nodes.values().filter(|node| node.id.is_some()).count();
+        if carried != self.ids.len() {
+            return Err(format!(
+                "{carried} nodes carry ids but {} are registered",
+                self.ids.len()
+            ));
+        }
+
+        for (&id, &key) in &self.refs {
+            let node = self
+                .nodes
+                .get(&key)
+                .ok_or(format!("ref {id} targets removed node {key}"))?;
+            if node.refs.iter().filter(|&&other| other == id).count() != 1 {
+                return Err(format!("ref {id} is not listed once on its target {key}"));
+            }
+        }
+        for (&key, node) in &self.nodes {
+            for id in &node.refs {
+                if self.refs.get(id) != Some(&key) {
+                    return Err(format!("{key} lists ref {id}, which points elsewhere"));
+                }
+            }
+        }
+
+        for (&row, node) in &self.nodes {
+            for &(hole, _) in &node.holes {
+                if !self.nodes.contains_key(&hole) {
+                    continue;
+                }
+                let inside = std::iter::successors(Some(hole), |&key| self.nodes[&key].parent)
+                    .any(|key| key == row);
+                if !inside {
+                    return Err(format!("row {row} has a hole at {hole}, outside the row"));
+                }
+            }
+        }
+
+        let carrying = |carries: &dyn Fn(&Node) -> bool| -> BTreeSet<Key> {
+            self.nodes
+                .iter()
+                .filter(|(_, node)| carries(node))
+                .map(|(&key, _)| key)
+                .collect()
+        };
+        for tag in INDEXED_TAGS {
+            let keys = carrying(&|node| matches!(&node.kind, Kind::Element(own) if own == tag));
+            if self.tagged(tag).collect::<BTreeSet<_>>() != keys {
+                return Err(format!("the {tag} index is stale"));
+            }
+        }
+        for event in INDEXED_EVENTS {
+            let keys = carrying(&|node| node.listens(event));
+            if self.listening(event).collect::<BTreeSet<_>>() != keys {
+                return Err(format!("the {event} listener index is stale"));
+            }
+        }
+
+        let recorded = self.changes.changed.iter().chain(&self.changes.structure);
+        if let Some(key) = recorded
+            .into_iter()
+            .find(|key| !self.nodes.contains_key(key))
+        {
+            return Err(format!("changes name removed node {key}"));
+        }
+        if self.structure_revision > self.revision {
+            return Err("the structure revision is ahead of the tree".into());
+        }
+        Ok(())
     }
 }
 

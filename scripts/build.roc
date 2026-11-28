@@ -42,15 +42,19 @@ dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
 	["build"] => build!(roc)
 	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
-		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options)
+		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.False)
 		_ => Err("Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]")
+	}
+	["test-native-verify", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
+		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.True)
+		_ => Err("Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]")
 	}
 	["test-accessibility", .. as options] => test_accessibility!(roc, options)
 	["bundle"] => {
 		hosts!()?
 		bundle!(roc)
 	}
-	_ => Err("Usage: scripts/build.roc -- check | build | bundle | test-native [--target TARGET] [--skip-expects] | test-accessibility")
+	_ => Err("Usage: scripts/build.roc -- check | build | bundle | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility")
 }
 
 bundle! = |roc| {
@@ -120,16 +124,27 @@ app_tool! = |roc, dir, args| {
 	run!(cmd, "${dir}: ${Str.join_with(args, " ")}")
 }
 
-test_native! = |roc, options| {
+# With `verify`, every spec step is also compared with a fresh mount of the
+# same tree (ROC_WINDOWS_SPEC_VERIFY=fresh). See docs/contributing.adoc.
+test_native! = |roc, options, verify| {
 	system = System.target!()
 	match system.os() {
 		Windows(_) => {}
 		_ => return Err("Run the test-native task on Windows")
 	}
+	mode = if (verify) "fresh" else ""
 	for example in examples {
-		app_tool!(roc, "examples/${example}", ["test"].concat(options))?
+		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
 	}
-	app_tool!(roc, "tests/native-input", ["test"].concat(options))
+	spec_tool!(roc, "tests/native-input", ["test"].concat(options), mode)
+}
+
+spec_tool! = |roc, dir, args, mode| {
+	cmd = command(roc, ["../../cli/windows.roc", "--"].concat(args))
+		.cwd(Path.utf8(dir))
+		.env("ROC_WINDOWS_ROC", OsStr.from_str(roc))
+		.env("ROC_WINDOWS_SPEC_VERIFY", OsStr.from_str(mode))
+	run!(cmd, "${dir}: ${Str.join_with(args, " ")}")
 }
 
 test_accessibility! = |roc, options| {

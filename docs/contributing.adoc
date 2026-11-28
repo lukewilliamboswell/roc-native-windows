@@ -343,6 +343,124 @@ property test. A deliberate change to layout behaviour changes the
 reference in the same commit, and the example specs and recordings show
 the change.
 
+[#host-oracles]
+== Check the host against oracles
+
+The host's pure code is checked against simpler references, so a fix or
+an optimisation cannot quietly change behaviour. The oracles live in
+`host/src/oracle/` and run with `cargo test`. They need no extra crates, and
+share the generator and shrinker described in
+xref:#property-tests[Check layout against its reference model].
+
+The wire tree model::
+`oracle/model.rs` holds `ModelTree`, a naive reference for `wire::Tree`.
+It keeps nodes in a `Vec`, finds ids by scanning, clones itself to make
+each command atomic and finds what changed by comparing before and after.
+The property test `tree_matches_the_reference_model` generates random
+edit sequences with `wire_builder::Commands`. They cover templates and
+instantiation, elements, text and comments, attributes, properties,
+listeners, row holes, moves, removal and clearing. About one edit in ten is
+invalid and must be refused. After every edit the test checks four things.
+The tree and the model must agree on whether the edit applied. The tree
+must pass `Tree::check_invariants`. The two `canonical()` forms must be
+equal. The recorded `Tree::changes` must match the model's. A failure is
+shrunk with ddmin and printed with its seed.
+
+Tree invariants::
+`Tree::check_invariants` asserts the following:
++
+* Parent and child links agree, and each child is listed once.
+* Every node is reachable from the root exactly once, so there are no
+  cycles and no orphaned keys.
+* Wire ids and the nodes that carry them form a bijection.
+* Every ref targets a live node, and that node's reverse index lists the
+  ref.
+* Each row hole names either a removed node or a node inside its row.
+* The tag and listener indices are exact.
+* Recorded changes name only live nodes.
++
+A command that fails leaves the tree exactly as it was.
+
+Change recording::
+`Tree::changes` (taken with `take_changes`) records the nodes created or
+changed in value, and the parents whose children changed. Setting a value
+to what it already is records nothing. `Tree::revision` and
+`structure_revision` let callers cache what they read. Sync does not
+consume the change set yet.
+
+Fuzz smoke::
+`oracle/smoke.rs` feeds real, generated and mutated command streams
+through `Reader` and `Tree::command`. The mutations are bit flips,
+overwrites, inserts, deletes, corrupt length words, truncation and
+splices. A command must apply or return an error. It must never panic or
+read past its input. The tree must pass its invariants after every
+command. The seeds are in `host/fuzz/corpus/wire_commands/`. To refresh
+them, run the example specs with `ROC_HOST_WIRE_CORPUS` set to an absolute
+directory. The host then writes every view command it applies to
+`wire-<pid>.bin` there. Copy the small files into the corpus.
+`recorded_streams_apply_in_full` checks that each one still applies
+without error.
+
+Scaling::
+`oracle/scale.rs` provides `assert_scales(what, n, max_exponent, work)`.
+It counts operations at n, 2n and 4n, never time, and fails when the
+log-log slope exceeds the limit: `LINEAR` (1.15) or `CONSTANT` (0.1). The
+wire tree counts `tree-scan` (child searches and ref sweeps) and
+`tree-shift` (children moved by a `Vec` insert or remove).
+`WindowPlan::visit` counts `plan-visit`, and the raster bridge counts
+`bridge-visit`. Write a scaling test before a complexity fix, watch it
+fail, then fix. One ceiling is documented rather than fixed. Removing rows
+one by one, in order, still shifts the rows after each one in its `Vec`,
+which is quadratic memmove.
+
+Seeds and iterations::
+Every random test prints `ROC_HOST_SEED=0x...` and the case number when it
+fails. Replay a failure with that seed, for example
+`ROC_HOST_SEED=0x1234 cargo test --manifest-path host/Cargo.toml tree_matches`, with the printed seed in place of `0x1234`.
+`ROC_HOST_ITERS` sets the number of cases. The defaults are 300 model and
+plan cases and 2,000 fuzz inputs. Before a change to `wire.rs` or
+`windows.rs`, run once with `ROC_HOST_ITERS=20000`. Set
+`ROC_HOST_WORK_REPORT=1` to print the scaling points and the generators'
+statistics.
+
+=== Verify specs against a fresh mount
+
+With `ROC_WINDOWS_SPEC_VERIFY=fresh`, the spec runner checks every step
+against a fresh mount. After each step and its pump, it mounts the app's
+current tree fresh in hidden twin windows. The twins get the same client
+size and the same decoded images. The runner then compares a
+`NativeSnapshot` of each synced window with its twin
+(`host/src/native_snapshot.rs`). Per view, the snapshot holds the class,
+text, rect in the parent's client area, visibility, enabled state, button
+check state and slider position. Per parent, it holds the z-order of the
+mounted children. Views are keyed by tree key. The verify work is left out
+of `expect-work` counts, and the twin leaves the synced window's text
+measurement cache intact, so a step after it measures what it would have.
+
+[source,powershell]
+----
+$env:ROC_WINDOWS_SPEC_VERIFY = "fresh"
+roc ../../cli/windows.roc -- test --target x64mingw
+----
+
+`blueprint run test-native-verify` (`scripts/build.roc -- test-native-verify`)
+runs every example's specs this way, and CI runs it after the native
+scenarios.
+
+A mismatch fails the step and lists every difference, with both windows'
+client size and scroll state. It is a real bug unless it comes from state
+the tree does not hold. The snapshot leaves that state out:
+
+* The vertical scroll offset is added back to top-level rects.
+* Hidden controls have no rect.
+* An edit's text counts only while the tree controls it (`value`), it
+  does not have focus, and it is not a civil date or time field holding
+  the user's draft.
+* Selection, dropdown, expansion and focus state are not recorded.
+
+If a difference is state like this, add it to that list in
+`native_snapshot.rs`. Otherwise fix the incremental path.
+
 [#windows-diagnostics]
 == Diagnose a local Windows build
 

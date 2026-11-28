@@ -288,15 +288,18 @@ impl App {
         }
         let mut references = Vec::new();
         let mut attachments = Vec::new();
-        let mut structural = false;
+        // Sync does not read the change set yet (Stage 4); keep it per batch.
+        self.tree.take_changes();
+        // The tree records whether any child list changed, including an
+        // element's text replacing its children (opcode 12).
+        let structure = self.tree.structure_revision();
+        let mut listeners = false;
         while !reader.done() {
+            let start = reader.rest();
             let opcode = reader.u8()?;
-            structural = structural || changes_structure(opcode);
-            // Setting an element's text removes its children. The node
-            // count is the iterator's exact length, so this check is O(1).
-            let nodes = self.tree.nodes().size_hint().0;
             if self.tree.command(opcode, &mut reader)? {
-                structural = structural || self.tree.nodes().size_hint().0 != nodes;
+                listeners |= opcode == LISTEN;
+                crate::wire::record_command(&start[..start.len() - reader.rest().len()]);
                 continue;
             }
             match opcode {
@@ -369,6 +372,7 @@ impl App {
             }
         }
         self.wake();
+        let structural = self.tree.structure_changed_since(structure) || listeners;
         if self.coalescing && !structural && references.is_empty() && attachments.is_empty() {
             self.unsynced = true;
             return Ok(());
@@ -1094,9 +1098,9 @@ pub(crate) fn enabled_flag(value: &str) -> bool {
 /// Whether a view command can add, remove or move nodes or listeners.
 /// Those turns sync at once, so raster bindings, exits and window changes
 /// keep their per-turn order; text and attribute turns may share a sync.
-fn changes_structure(opcode: u8) -> bool {
-    matches!(opcode, 1 | 4 | 5 | 6 | 8 | 10 | 11 | 26)
-}
+/// Opcode 11 adds a listener. It changes no child list, but routing and
+/// raster binding read listeners, so a turn with one still syncs at once.
+const LISTEN: u8 = 11;
 
 static PUMP_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1994,6 +1998,122 @@ mod turn_tests {
         }
         let ((), work) = measure(|| app.poll().unwrap());
         assert_eq!(work.get(Op::SurfaceSync), 3);
+    }
+
+    /// Random turn batches over the scripted column: text and attribute
+    /// changes, an element's text replacing its children (opcode 12), and
+    /// rows mounted and removed. Each batch starts with the flags byte.
+    fn random_batches(rng: &mut crate::oracle::rng::Rng, turns: usize) -> Vec<Vec<u8>> {
+        use crate::wire_builder::Commands;
+        let mut extra: Vec<u32> = Vec::new();
+        let mut next = 300;
+        (0..turns)
+            .map(|_| {
+                let mut batch = Commands::new();
+                for _ in 0..rng.index(3) + 1 {
+                    let row = rng.index(ROWS as usize) as u32;
+                    match rng.index(10) {
+                        0..=3 => {
+                            batch.set_text(200 + row, &format!("t{}", rng.index(4)));
+                        }
+                        4 | 5 => {
+                            let value = *rng.pick(&[Some("false"), Some("true"), None]);
+                            batch.attr(100 + row, "enabled", value);
+                        }
+                        6 if !extra.is_empty() => {
+                            let at = rng.index(extra.len());
+                            batch.remove(extra.swap_remove(at));
+                        }
+                        7 => {
+                            next += 1;
+                            extra.push(next);
+                            batch.element(next, 3, 0, "ui-text").text(
+                                next + 10_000,
+                                next,
+                                0,
+                                "New",
+                            );
+                        }
+                        _ if !extra.is_empty() => {
+                            // An element's own text replaces its children
+                            // once, then changes no structure.
+                            batch.set_text(*rng.pick(&extra), "Replaced");
+                        }
+                        _ => {}
+                    }
+                }
+                let mut bytes = vec![0];
+                bytes.extend_from_slice(batch.bytes());
+                bytes
+            })
+            .collect()
+    }
+
+    // An app mounted after another was dropped on the same thread crashed
+    // in UISettings::new until display settings kept COM loaded (2f9d7c6).
+    #[test]
+    fn remounting_after_a_dropped_app() {
+        drop(scripted_app());
+        drop(scripted_app());
+    }
+
+    fn batch_script(batches: Vec<Vec<u8>>) -> Script {
+        Box::new(move |event| match event {
+            Event::Turn { handler, .. } => batches[*handler as usize].clone(),
+            _ => vec![0],
+        })
+    }
+
+    // Coalesced delivery must give the same tree and native windows as
+    // syncing after every turn, for random mixes of structural and value
+    // turns queued in one tick.
+    #[test]
+    fn coalesced_turns_match_per_turn_delivery() {
+        use crate::native_snapshot::NativeSnapshot;
+        use crate::oracle::rng::{self, Rng};
+        let seed = rng::seed();
+        for case in 0..(rng::iterations(300) / 10).max(3) as u64 {
+            let mut rng = Rng::case(seed, case);
+            let turns = rng.index(12) + 1;
+            let batches = random_batches(&mut rng, turns);
+            let events = || {
+                (0..turns as u32).map(|handler| Event::Turn {
+                    node: EFFECT_NODE,
+                    handler,
+                    payload: Vec::new(),
+                })
+            };
+
+            let (mut coalesced, send) = scripted_app();
+            coalesced.script = Some(batch_script(batches.clone()));
+            for event in events() {
+                send.send(event).unwrap();
+            }
+            coalesced.poll().unwrap();
+
+            let (mut reference, _send) = scripted_app();
+            reference.script = Some(batch_script(batches));
+            for event in events() {
+                reference.deliver(event).unwrap();
+                reference.drain_private().unwrap();
+            }
+
+            let context = format!("ROC_HOST_SEED={seed:#x} case {case}");
+            assert!(!coalesced.unsynced, "{context}: a deferred sync was left");
+            assert_eq!(
+                coalesced.tree.canonical(),
+                reference.tree.canonical(),
+                "{context}"
+            );
+            let snapshot = |app: &App| {
+                let surface = app.surface.at(crate::wire::ROOT).unwrap();
+                let window = app.surface.handle(crate::wire::ROOT).unwrap();
+                NativeSnapshot::take(window, surface, &app.tree)
+            };
+            let differences =
+                snapshot(&coalesced).differences(&snapshot(&reference), &coalesced.tree);
+            assert!(differences.is_empty(), "{context}: {differences:#?}");
+        }
     }
 
     fn attach_raster(out: &mut Vec<u8>, binding: &str, rgba: [u8; 4]) {

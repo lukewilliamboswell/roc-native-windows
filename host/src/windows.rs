@@ -80,7 +80,7 @@ impl Startup {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Declaration {
     id: Key,
     wrapper: Option<Key>,
@@ -91,10 +91,65 @@ struct Declaration {
     startup: Startup,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct WindowPlan {
     managed: bool,
     declarations: Vec<Declaration>,
     scopes: BTreeMap<Key, Key>,
+    /// The nodes whose attributes or listeners the plan read. Tags and
+    /// child lists are covered by the tree's structure revision.
+    dependencies: Vec<Key>,
+}
+
+/// The last window plan, reused while the tree's structure and every node
+/// the plan read are unchanged, so a batch that edits only content costs
+/// no plan walk (reconcile-9, wire-6).
+#[derive(Default)]
+pub(crate) struct PlanCache(Option<CachedPlan>);
+
+struct CachedPlan {
+    plan: WindowPlan,
+    previous_mode: Option<bool>,
+    structure: u64,
+    revision: u64,
+}
+
+impl PlanCache {
+    /// Make the cached plan current for `tree`, reading it again only when
+    /// something it depends on changed. On error the old plan stays.
+    fn refresh(&mut self, tree: &Tree, previous_mode: Option<bool>) -> Result<()> {
+        let fresh = self.0.as_ref().is_some_and(|cached| {
+            // A plan read as the first one is stricter than a later read.
+            let mode = cached.previous_mode == previous_mode
+                || (cached.previous_mode.is_none() && previous_mode == Some(cached.plan.managed));
+            mode && cached.structure == tree.structure_revision()
+                && cached
+                    .plan
+                    .dependencies
+                    .iter()
+                    .all(|&key| tree.node(key).revision() <= cached.revision)
+        });
+        if !fresh {
+            let plan = WindowPlan::read(tree, previous_mode)?;
+            self.0 = Some(CachedPlan {
+                plan,
+                previous_mode,
+                structure: tree.structure_revision(),
+                revision: tree.revision(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The plan of the last successful refresh.
+    fn plan(&self) -> Option<&WindowPlan> {
+        self.0.as_ref().map(|cached| &cached.plan)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn scopes(&self) -> Option<&BTreeMap<Key, Key>> {
+        self.plan().map(|plan| &plan.scopes)
+    }
 }
 
 impl WindowPlan {
@@ -112,6 +167,7 @@ impl WindowPlan {
             managed,
             declarations: Vec::new(),
             scopes: BTreeMap::new(),
+            dependencies: Vec::new(),
         };
         if let Some(collection) = collection {
             if roots.len() != 1 {
@@ -149,6 +205,18 @@ impl WindowPlan {
     }
 
     fn window(&mut self, tree: &Tree, id: Key, wrapper: Option<Key>, managed: bool) -> Result<()> {
+        if let Some(wrapper) = wrapper {
+            // The wrapper's own attributes and listeners, and its status bar
+            // and panes, which WindowDeclaration::read checks.
+            self.dependencies.push(wrapper);
+            for (child, tag) in elements(tree, wrapper) {
+                self.dependencies.push(child);
+                if tag == "ui-status-bar" {
+                    self.dependencies
+                        .extend(elements(tree, child).map(|(part, _)| part));
+                }
+            }
+        }
         let content = WindowDeclaration::read(tree, wrapper, ROOT)?.content;
         let title = match wrapper.and_then(|key| tree.node(key).attr("window-title")) {
             None | Some("app") => Title::App,
@@ -184,6 +252,7 @@ impl WindowPlan {
         in_dialog: bool,
         dialogs: &mut BTreeSet<Key>,
     ) -> Result<()> {
+        crate::work::count(crate::work::Op::PlanVisit);
         let node = tree.node(key);
         match &node.kind {
             Kind::Element(tag) if tag == "ui-window" || tag == "ui-windows" => {
@@ -209,6 +278,7 @@ impl WindowPlan {
                         .into(),
                 );
                 let request = close_request(tree, key, true)?;
+                self.dependencies.push(key);
                 self.declarations.push(Declaration {
                     id: key,
                     wrapper: None,
@@ -242,7 +312,7 @@ fn close_request(tree: &Tree, key: Key, required: bool) -> Result<Option<Key>> {
 
 #[cfg(windows)]
 mod native {
-    use super::{Declaration, Startup, StartupPosition, StartupState, Title, WindowPlan};
+    use super::{Declaration, PlanCache, Startup, StartupPosition, StartupState, Title};
     use crate::Result;
     use crate::display_preferences::DisplayPreferences;
     use crate::modal::{self, Modal};
@@ -535,7 +605,7 @@ mod native {
     pub(crate) struct SurfaceRegistry {
         mounted: BTreeMap<Key, Mounted>,
         handles: BTreeMap<usize, Key>,
-        scope: BTreeMap<Key, Key>,
+        plans: PlanCache,
         order: Vec<Key>,
         pending_legacy: Option<OwnedWindow>,
         selected: Key,
@@ -558,7 +628,7 @@ mod native {
             Self {
                 mounted: BTreeMap::new(),
                 handles: BTreeMap::new(),
-                scope: BTreeMap::new(),
+                plans: PlanCache::default(),
                 order: Vec::new(),
                 pending_legacy: Some(window),
                 selected: ROOT,
@@ -587,11 +657,13 @@ mod native {
         }
 
         pub(crate) fn retiring_calendars(
-            &self,
+            &mut self,
             tree: &Tree,
             open: impl Iterator<Item = (Key, Key)>,
         ) -> Result<Vec<Key>> {
-            let plan = WindowPlan::read(tree, self.managed)?;
+            // The sync that follows in the same batch reuses this plan (wire-6).
+            self.plans.refresh(tree, self.managed)?;
+            let plan = self.plans.plan().expect("a refreshed plan");
             let blocked: BTreeSet<_> = plan
                 .declarations
                 .iter()
@@ -614,14 +686,16 @@ mod native {
             if self.exited {
                 return Ok(());
             }
-            let plan = WindowPlan::read(tree, self.managed)?;
-            self.managed = Some(plan.managed);
-            if plan.managed {
+            self.plans.refresh(tree, self.managed)?;
+            let plan = self.plans.plan().expect("a refreshed plan");
+            let managed = plan.managed;
+            let declarations = plan.declarations.clone();
+            self.managed = Some(managed);
+            if managed {
                 self.pending_legacy.take();
             }
-            let live: BTreeSet<_> = plan.declarations.iter().map(|wanted| wanted.id).collect();
-            let modal_owners: BTreeSet<_> = plan
-                .declarations
+            let live: BTreeSet<_> = declarations.iter().map(|wanted| wanted.id).collect();
+            let modal_owners: BTreeSet<_> = declarations
                 .iter()
                 .filter_map(|wanted| wanted.owner)
                 .collect();
@@ -651,10 +725,9 @@ mod native {
                 }
                 drop(dead);
             }
-            self.scope = plan.scopes;
             let mut opened = Vec::new();
             self.order.clear();
-            for wanted in plan.declarations {
+            for wanted in declarations {
                 let id = wanted.id;
                 let inherited_appearance = wanted
                     .owner
@@ -712,7 +785,7 @@ mod native {
                 let appearance = inherited_appearance.unwrap_or(chrome.appearance);
                 window
                     .surface
-                    .sync(tree, chrome, &self.scope, id, appearance)?;
+                    .sync(tree, chrome, self.plans.scopes().unwrap(), id, appearance)?;
                 if let Some(taskbar) = &mut window.taskbar {
                     taskbar.update(window.surface.taskbar_progress());
                 }
@@ -839,8 +912,9 @@ mod native {
         }
 
         pub(crate) fn for_key(&self, key: Key) -> Option<Key> {
-            self.scope
-                .get(&key)
+            self.plans
+                .scopes()
+                .and_then(|scopes| scopes.get(&key))
                 .copied()
                 .filter(|id| self.mounted.contains_key(id))
         }
@@ -914,7 +988,7 @@ mod native {
                 }
             }
             self.order.clear();
-            self.scope.clear();
+            self.plans = PlanCache::default();
             self.exited = true;
         }
 
@@ -1078,6 +1152,131 @@ mod tests {
         attr(&mut tree, 1, "startup-position", "centered");
         attr(&mut tree, 1, "startup-state", "unknown");
         assert!(WindowPlan::read(&tree, None).is_err());
+    }
+
+    /// A window holding `n` texts, keyed so text `i` has wire id `10 + i`.
+    fn window_of_texts(n: usize) -> Tree {
+        let mut tree = Tree::new();
+        let mut batch = Commands::new();
+        batch
+            .element(1, 0, 0, "ui-window")
+            .element(2, 1, 0, "ui-window-content")
+            .element(3, 2, 0, "ui-vstack");
+        for i in 0..n as u32 {
+            batch.element(10 + i, 3, 0, "ui-text");
+        }
+        batch.apply(&mut tree).unwrap();
+        tree
+    }
+
+    // reconcile-9 / wire-6: every batch re-reads the plan, so a change to
+    // one leaf visits every node of every window.
+    #[test]
+    fn leaf_change_reads_the_window_plan_in_constant_work() {
+        use crate::oracle::scale::{CONSTANT, assert_scales};
+        use crate::work::{Op, measure};
+        let points = assert_scales("plan visits per leaf batch", 200, CONSTANT, |n| {
+            let mut tree = window_of_texts(n);
+            let mut plans = PlanCache::default();
+            plans.refresh(&tree, None).unwrap();
+            let mut total = 0;
+            for round in 0..4 {
+                attr(&mut tree, 10, "text", &round.to_string());
+                let (_, work) = measure(|| plans.refresh(&tree, Some(false)).unwrap());
+                total += work.get(Op::PlanVisit);
+            }
+            assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
+            total
+        });
+        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+            eprintln!("plan visits: {points:?}");
+        }
+    }
+
+    // reconcile-9: the cached plan always equals a fresh read, through
+    // random declaration, dialog, status bar and content edits.
+    #[test]
+    fn cached_plan_matches_a_fresh_read() {
+        use crate::oracle::rng::{self, Rng};
+        let seed = rng::seed();
+        for case in 0..rng::iterations(300) as u64 {
+            let mut rng = Rng::case(seed, case);
+            let mut tree = window_of_texts(4);
+            let mut plans = PlanCache::default();
+            let mut mode = None;
+            let mut next = 100;
+            for step in 0..40 {
+                let mut batch = Commands::new();
+                let pick = |rng: &mut Rng, items: &[&'static str]| *rng.pick(items);
+                match rng.index(9) {
+                    0 => {
+                        let title = pick(&mut rng, &["app", "text:One", "text:Two", "bad"]);
+                        batch.attr(1, "window-title", Some(title));
+                    }
+                    1 => {
+                        let size = pick(&mut rng, &["720,480", "system", "0,1"]);
+                        batch.attr(1, "startup-size", Some(size));
+                    }
+                    2 => {
+                        let leaf = 10 + rng.index(4) as u32;
+                        batch.attr(leaf, "text", Some(pick(&mut rng, &["a", "b"])));
+                    }
+                    3 if tree.key(50).is_none() => {
+                        batch
+                            .element(50, 3, 0, "ui-dialog")
+                            .element(51, 50, 0, "ui-dialog-content")
+                            .element(52, 51, 0, "ui-button")
+                            .attr(50, "dialog-title", Some("Notes"));
+                        if rng.chance(80) {
+                            batch.listen(50, 9, "close-request");
+                        }
+                    }
+                    4 if tree.key(50).is_some() => {
+                        if rng.chance(50) {
+                            batch.remove(50);
+                        } else {
+                            let title = pick(&mut rng, &["Notes", "Other"]);
+                            batch.attr(50, "dialog-title", Some(title));
+                        }
+                    }
+                    5 if tree.key(4).is_none() => {
+                        batch.element(4, 1, 0, "ui-status-bar");
+                    }
+                    5 => {
+                        next += 1;
+                        batch.element(next, 4, 0, "ui-status-part").attr(
+                            next,
+                            "width",
+                            Some(pick(&mut rng, &["64", "x"])),
+                        );
+                    }
+                    6 if tree.key(4).is_some() => {
+                        batch.remove(4);
+                    }
+                    7 => {
+                        next += 1;
+                        batch.element(next, 3, 0, "ui-text");
+                    }
+                    _ => {
+                        let leaf = 10 + rng.index(4) as u32;
+                        batch.move_before(leaf, 0);
+                    }
+                }
+                batch.apply(&mut tree).unwrap();
+                let fresh = WindowPlan::read(&tree, mode);
+                let cached = plans.refresh(&tree, mode);
+                let context = format!("ROC_HOST_SEED={seed:#x} case {case} step {step}");
+                assert_eq!(
+                    fresh.is_ok(),
+                    cached.is_ok(),
+                    "{context}: {fresh:?} {cached:?}"
+                );
+                if let Ok(fresh) = fresh {
+                    assert_eq!(plans.plan(), Some(&fresh), "{context}");
+                    mode = Some(fresh.managed);
+                }
+            }
+        }
     }
 
     #[test]

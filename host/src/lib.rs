@@ -51,6 +51,8 @@ mod list_view;
 mod modal;
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod native_snapshot;
 #[cfg(test)]
 mod oracle;
 #[cfg(windows)]

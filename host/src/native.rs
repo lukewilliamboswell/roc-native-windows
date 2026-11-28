@@ -199,6 +199,14 @@ pub(crate) fn font_epoch() -> u64 {
     FONT_EPOCH.with(std::cell::Cell::get)
 }
 
+/// Put the font epoch back after work that created and deleted only its
+/// own fonts, such as the spec verify mode's fresh twin. Measurements keyed
+/// by the fonts that survived it stay valid, and any later font still
+/// moves the epoch on.
+pub(crate) fn restore_font_epoch(epoch: u64) {
+    FONT_EPOCH.with(|current| current.set(epoch));
+}
+
 /// `ScrollWindowEx` with `SW_SCROLLCHILDREN`: shift the client pixels
 /// inside `clip` by `(dx, dy)` and move every child window by the same
 /// amount in one call, then invalidate and erase only the uncovered strip.
