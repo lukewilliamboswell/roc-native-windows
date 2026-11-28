@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCN_SELCHANGE,
+    BST_CHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -203,6 +203,10 @@ impl Choices {
 
     pub(crate) fn count(&self) -> usize {
         self.items.len()
+    }
+
+    pub(crate) fn radios(&self) -> &[HWND] {
+        &self.radios
     }
 
     pub(crate) fn contains_radio(&self, hwnd: HWND) -> bool {
@@ -409,6 +413,16 @@ unsafe extern "system" fn forward_radio_command(
     unsafe {
         if message == WM_COMMAND && lparam != 0 {
             return SendMessageW(GetParent(group), message, wparam, lparam);
+        }
+        if let Some(result) = crate::theme::ctl_color(message, wparam, lparam) {
+            return result;
+        }
+        if message == WM_NOTIFY
+            && lparam != 0
+            && (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW
+            && let Some(result) = crate::theme::custom_draw(lparam)
+        {
+            return result;
         }
         DefSubclassProc(group, message, wparam, lparam)
     }

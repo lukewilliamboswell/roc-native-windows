@@ -162,7 +162,7 @@ view = || {
 	unread_count = items.map(|list| "${ReadingList.remaining(list).to_str()} unread")
 	Win.Ui.window(
 		{
-			appearance: design.appearance,
+			appearance: Engine.const(design.appearance),
 			status_bar: StatusBar({ text: visible_count, trailing: [{ text: unread_count }] }),
 		},
 		content,

@@ -1,13 +1,13 @@
 use crate::Result;
 use crate::progress::Progress;
-use crate::style::Accent;
+use crate::style::Appearance;
 use crate::wire::{Key, Kind, Tree};
 
 pub(crate) struct WindowDeclaration<'a> {
     pub(crate) content: Key,
     pub(crate) status: Option<StatusDeclaration<'a>>,
     pub(crate) taskbar_progress: Progress,
-    pub(crate) accent: Accent,
+    pub(crate) appearance: Appearance,
 }
 
 pub(crate) struct StatusDeclaration<'a> {
@@ -22,7 +22,7 @@ impl<'a> WindowDeclaration<'a> {
                 content: content_root,
                 status: None,
                 taskbar_progress: Progress::Idle,
-                accent: Accent::default(),
+                appearance: Appearance::default(),
             });
         };
 
@@ -44,7 +44,7 @@ impl<'a> WindowDeclaration<'a> {
             taskbar_progress: Progress::parse(
                 tree.node(wrapper).attr("taskbar-progress").unwrap_or(""),
             )?,
-            accent: Accent::parse(tree.node(wrapper).attr("accent").unwrap_or(""))?,
+            appearance: Appearance::parse(tree.node(wrapper).attr("appearance").unwrap_or(""))?,
         })
     }
 }
@@ -140,6 +140,7 @@ pub(crate) mod native {
                 STATUSCLASSNAMEW,
                 (CCS_NORESIZE | CCS_NOPARENTALIGN) as u32,
             )?;
+            crate::theme::attach_painter(handle);
             Ok(Self {
                 handle,
                 primary: String::new(),
@@ -291,7 +292,7 @@ mod tests {
         add_element(&mut tree, 4, 3, "ui-status-part");
         let window = WindowDeclaration::read(&tree, Some(1), ROOT).unwrap();
         assert_eq!(window.content, tree.node(1).children[0]);
-        assert!(window.accent == Accent::default());
+        assert_eq!(window.appearance, Appearance::default());
         let status = window.status.unwrap();
         assert_eq!(status.primary, "");
         assert_eq!(status.trailing, vec![("", 128)]);

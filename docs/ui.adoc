@@ -330,10 +330,43 @@ Ctrl+V in the open cell editor uses the native EDIT clipboard behavior.
 [#native-styling]
 == Native styling
 
-`Ui.window` accepts an `appearance` record whose `accent` defaults to
-`SystemAccent`. Supply `CustomAccent({ red, green, blue })` using three
-`U8` channels for an app-specific accent. Owned dialogs inherit their
-window's appearance. Windows contrast themes use the system colors.
+`Ui.window` accepts an `appearance` signal. Pass a fixed appearance with
+`Engine.const`, or map app state to restyle the window while it runs.
+Every field defaults to following Windows.
+
+[source,roc]
+----
+Win.Ui.window(
+    {
+        appearance: Engine.const({
+            accent: CustomAccent({ red: 27, green: 101, blue: 91 }),
+            caption: AccentCaption,
+        }),
+    },
+    content,
+)
+----
+
+* `scheme` is `FollowSystem`, `Light` or `Dark`. `FollowSystem` uses the
+  Windows app mode and updates when it changes.
+* `accent` is `SystemAccent` or `CustomAccent(rgb)`, with three `U8`
+  channels.
+* `palette` is `SystemPalette` or `CustomPalette({ light, dark })`. Each
+  `Tokens` record sets the `window` background, the `surface` of `Inset`
+  panels, and the `text` color for that scheme. Dark fields and lists
+  also use `surface`.
+* `caption` is `SystemCaption`, `AccentCaption` or `CustomCaption(rgb)`
+  for the title bar. Windows 11 draws a custom caption.
+
+The host derives tints, outlines and secondary and accent text from these
+colors. Text keeps at least 4.5:1 contrast and outlines 3:1, whatever
+colors the app supplies. Owned dialogs inherit their window's appearance.
+Windows contrast themes use the system colors and ignore the scheme,
+palette and caption.
+
+In dark windows, stock controls use the Windows dark control themes.
+Progress bars, sliders, date picker calendars and toolbar icons keep their
+light drawing, and other controls may differ from the native dark style.
 
 `Ui.text_with` defaults to `Body` style, `PrimaryText` tone and `Start`
 alignment. Other styles are `Caption`, `Heading`, `Title`, `Display` and

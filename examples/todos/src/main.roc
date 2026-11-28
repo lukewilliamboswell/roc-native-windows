@@ -124,7 +124,7 @@ view = || {
 			),
 		],
 	)
-	Win.Ui.window({ appearance: { accent: CustomAccent({ red: 35, green: 106, blue: 84 }) } }, content)
+	Win.Ui.window({ appearance: Engine.const({ accent: CustomAccent({ red: 35, green: 106, blue: 84 }) }) }, content)
 }
 
 todo_row = |item| {

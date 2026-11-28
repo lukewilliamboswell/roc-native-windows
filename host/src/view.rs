@@ -14,10 +14,11 @@ use crate::raster::Pixels;
 use crate::shader::{self, Inputs as ShaderInputs, ShaderView};
 use crate::slider::native::Slider;
 use crate::style::{
-    Accent,
+    Appearance,
     native::{FontRole, Fonts, Paint, Palette, StyledWindow},
 };
 use crate::surface_input::native as surface_input;
+use crate::theme::{self, Brushes, ControlTheme};
 use crate::toolbar::Toolbar;
 use crate::tree_view::{TreeIntent, TreeProjection};
 use crate::typeface::{FontRegistry, PackagedFont, Typeface};
@@ -36,10 +37,12 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_INDETERMINATE, BST_UNCHECKED, CCM_SETUNICODEFORMAT, CCS_NODIVIDER,
-    CCS_NOPARENTALIGN, CCS_NORESIZE, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVS_SINGLESEL, SetScrollInfo, TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_WRAPABLE,
-    TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS,
-    TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
+    CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL,
+    GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, SetScrollInfo, TBSTYLE_FLAT, TBSTYLE_LIST,
+    TBSTYLE_WRAPABLE, TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR,
+    TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT,
+    TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -123,6 +126,33 @@ impl Control {
             self,
             Self::ComboBox | Self::ListBox | Self::RadioGroup | Self::Tabs
         )
+    }
+
+    fn theme(self) -> ControlTheme {
+        match self {
+            Self::Edit | Self::TextArea | Self::DatePicker | Self::TimePicker | Self::ComboBox => {
+                ControlTheme::Field
+            }
+            Self::Button
+            | Self::FileButton
+            | Self::FolderButton
+            | Self::Checkbox
+            | Self::AggregateCheckbox
+            | Self::ListView
+            | Self::DataGrid
+            | Self::TreeView => ControlTheme::Explorer,
+            Self::ListBox => ControlTheme::ListBox,
+            _ => ControlTheme::None,
+        }
+    }
+
+    /// Controls filled like an input field rather than their container.
+    fn is_field(self) -> bool {
+        self.is_edit()
+            || matches!(
+                self,
+                Self::ComboBox | Self::ListBox | Self::ListView | Self::DataGrid | Self::TreeView
+            )
     }
 
     fn is_edit(self) -> bool {
@@ -249,6 +279,10 @@ struct View {
     input_attached: bool,
     toolbar: Option<Toolbar>,
     button_icon: ButtonIcon,
+    /// The (fill, text, dark) colors last applied to the native control.
+    colors: Option<(u32, u32, bool)>,
+    /// The brush and color of the container the control sits on.
+    chrome: (HBRUSH, u32),
 }
 
 #[derive(Default)]
@@ -348,7 +382,17 @@ impl View {
             grid,
             toolbar,
             button_icon: ButtonIcon::default(),
+            colors: None,
+            chrome: (null_mut(), 0),
         };
+        if kind.is_field()
+            || matches!(
+                kind,
+                Control::RadioGroup | Control::FileDropTarget | Control::Tabs
+            )
+        {
+            theme::attach_painter(handle);
+        }
         if let Some(mode) = kind.civil() {
             view.civil_edit = Some(CivilEdit::new(window, handle, font, mode)?);
         }
@@ -572,8 +616,12 @@ pub(crate) struct Surface {
     font: HFONT,
     fonts: Fonts,
     font_registry: FontRegistry,
-    accent: Accent,
+    appearance: Appearance,
     palette: Palette,
+    brushes: Brushes,
+    /// The dark state last applied to the window frame.
+    framed: Option<bool>,
+    repaint: bool,
     dpi: u32,
     preferences: DisplayPreferences,
     assets: PathBuf,
@@ -597,7 +645,7 @@ impl Surface {
             .map_err(|error| format!("cannot locate app assets: {error}"))?
             .with_file_name("assets");
         let fonts = Fonts::new(dpi, preferences.text_scale)?;
-        let accent = Accent::default();
+        let appearance = Appearance::default();
         Ok(Self {
             window,
             content: ROOT,
@@ -606,8 +654,11 @@ impl Surface {
             font: fonts.get(FontRole::Body),
             fonts,
             font_registry,
-            accent,
-            palette: Palette::new(accent, window),
+            appearance,
+            palette: Palette::new(&appearance, window),
+            brushes: Brushes::default(),
+            framed: None,
+            repaint: false,
             dpi,
             preferences,
             assets,
@@ -1374,18 +1425,54 @@ impl Surface {
     }
 
     pub(crate) fn theme_changed(&mut self, tree: &Tree) -> Result<()> {
-        self.palette = Palette::new(self.accent, self.window);
+        theme::refresh_policy();
+        self.palette = Palette::new(&self.appearance, self.window);
+        self.repaint = true;
         for view in self.views.values_mut() {
             if let Some(editor) = &mut view.civil_edit {
                 editor.refresh_locale(view.handle);
             }
         }
-        self.style_node(tree, self.content, self.palette.background())?;
+        self.restyle(tree)?;
         self.dpi_changed(tree)
     }
 
-    pub(crate) fn accent(&self) -> Accent {
-        self.accent
+    pub(crate) fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
+    /// Carry the palette into the frame, status bar and every control, then
+    /// release brushes that no control uses any more.
+    fn restyle(&mut self, tree: &Tree) -> Result<()> {
+        let palette = &self.palette;
+        let background = palette.background();
+        let brush = self.brushes.get(background);
+        theme::frame(self.window, palette, brush, self.framed);
+        self.framed = Some(palette.dark());
+        if let Some(status) = &self.status {
+            theme::set_colors(
+                status.handle,
+                brush,
+                background,
+                palette.foreground(),
+                palette.dark(),
+                false,
+            );
+        }
+        self.style_node(tree, self.content, background)?;
+        self.brushes.sweep();
+        if std::mem::take(&mut self.repaint) {
+            // SAFETY: The window and its children live on this thread.
+            unsafe {
+                RedrawWindow(
+                    self.window,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+                )
+            };
+        }
+        Ok(())
     }
 
     fn style_node(&mut self, tree: &Tree, key: Key, mut background: u32) -> Result<()> {
@@ -1429,6 +1516,15 @@ impl Surface {
             if let Some(shader) = &mut view.shader {
                 shader.set_background(background);
             }
+            let fill = if view.kind.is_field() {
+                self.palette.field()
+            } else {
+                background
+            };
+            let colors = (fill, self.palette.foreground(), self.palette.dark());
+            let brush = self.brushes.get(fill);
+            let chrome_brush = self.brushes.get(background);
+            apply_colors(view, colors, brush, chrome_brush, background);
         }
         for &child in &node.children {
             self.style_node(tree, child, background)?;
@@ -1442,14 +1538,15 @@ impl Surface {
         wrapper: WindowDeclaration<'_>,
         scopes: &BTreeMap<Key, Key>,
         owner: Key,
-        accent: Accent,
+        appearance: Appearance,
     ) -> Result<()> {
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
         let focus = self.snapshot_focus();
         self.content = wrapper.content;
-        if self.accent != accent {
-            self.accent = accent;
-            self.palette = Palette::new(accent, self.window);
+        if self.appearance != appearance {
+            self.appearance = appearance;
+            self.palette = Palette::new(&appearance, self.window);
+            self.repaint = true;
         }
         self.taskbar_progress = wrapper.taskbar_progress;
         if let Some(declaration) = wrapper.status {
@@ -1473,7 +1570,7 @@ impl Surface {
             }
         });
         self.sync_node(tree, self.content, None)?;
-        self.style_node(tree, self.content, self.palette.background())?;
+        self.restyle(tree)?;
         if self
             .views
             .values()
@@ -2029,7 +2126,12 @@ impl Surface {
                 );
             }
             after = if let Some(grid) = &mut view.grid {
-                grid.arrange(view.handle, self.window, self.font, item.detail_height)?
+                let status =
+                    grid.arrange(view.handle, self.window, self.font, item.detail_height)?;
+                if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
+                    theme::set_colors(status, view.chrome.0, view.chrome.1, text, dark, false);
+                }
+                status
             } else if let Some(editor) = &view.civil_edit {
                 editor.note
             } else {
@@ -2540,6 +2642,84 @@ unsafe extern "system" fn edit_subclass(
             PostMessageW(GetParent(hwnd), APPLY_PENDING_EDIT, 0, hwnd as LPARAM);
         }
         result
+    }
+}
+
+/// Record a control's `WM_CTLCOLOR*` colors and, when they change, switch
+/// its native theme class and list colors to match.
+fn apply_colors(
+    view: &mut View,
+    colors: (u32, u32, bool),
+    brush: HBRUSH,
+    chrome: HBRUSH,
+    background: u32,
+) {
+    let (fill, text, dark) = colors;
+    let field = view.kind.is_field();
+    let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
+    view.chrome = (chrome, background);
+    theme::set_colors(view.handle, brush, fill, text, dark, field);
+    if let Some(chooser) = chooser {
+        theme::set_colors(chooser, chrome, background, text, dark, false);
+    }
+    let mut combo = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..COMBOBOXINFO::default()
+    };
+    // SAFETY: The combo box is live and the info struct is writable.
+    let combo = (view.kind == Control::ComboBox
+        && unsafe { GetComboBoxInfo(view.handle, &mut combo) } != 0)
+        .then_some(combo);
+    if let Some(combo) = &combo {
+        for inner in [combo.hwndItem, combo.hwndList] {
+            if !inner.is_null() {
+                theme::set_colors(inner, brush, fill, text, dark, true);
+            }
+        }
+    }
+    if view.colors == Some(colors) {
+        return;
+    }
+    let themed = view.colors.map(|(_, _, dark)| dark);
+    view.colors = Some(colors);
+    // Light is the native default, so a light first style changes no theme.
+    if themed.unwrap_or(false) != dark {
+        theme::control(view.handle, view.kind.theme(), dark);
+        for &radio in view.choices.radios() {
+            theme::control(radio, ControlTheme::Explorer, dark);
+        }
+        if let Some(chooser) = chooser {
+            theme::control(chooser, ControlTheme::Explorer, dark);
+        }
+        if let Some(combo) = &combo {
+            theme::control(combo.hwndList, ControlTheme::ListBox, dark);
+        }
+        if matches!(view.kind, Control::ListView | Control::DataGrid) {
+            // SAFETY: The report view is live on this thread.
+            theme::header(
+                unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND,
+                dark,
+            );
+        }
+    }
+    // SAFETY: The list or tree is live; colors are plain COLORREF values.
+    unsafe {
+        match view.kind {
+            Control::ListView | Control::DataGrid => {
+                SendMessageW(view.handle, LVM_SETBKCOLOR, 0, fill as isize);
+                SendMessageW(view.handle, LVM_SETTEXTBKCOLOR, 0, fill as isize);
+                SendMessageW(view.handle, LVM_SETTEXTCOLOR, 0, text as isize);
+            }
+            Control::TreeView => {
+                SendMessageW(view.handle, TVM_SETBKCOLOR, 0, fill as isize);
+                SendMessageW(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
+            }
+            _ => {}
+        }
+        InvalidateRect(view.handle, null(), 1);
+        for &radio in view.choices.radios() {
+            InvalidateRect(radio, null(), 1);
+        }
     }
 }
 

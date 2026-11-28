@@ -3,7 +3,24 @@
 // Record user-visible changes here as they land on the integration branch.
 // When cutting a release, fold these entries into the versioned notes.
 
+== Breaking changes
+
+* `Ui.window` takes `appearance` as a signal. Wrap an existing record in
+  `Engine.const(...)`. Its encoded attribute replaces `accent`.
+
+== Features
+
+* Windows follow the system light or dark mode by default. Set `scheme`
+  to `Light` or `Dark` to choose one. Dark windows use dark title bars,
+  scrollbars and stock controls.
+* `palette` sets app window, surface and text colors for each scheme, and
+  `caption` colors the title bar. Derived colors keep readable contrast.
+* Appearance changes restyle a running window, including its dialogs.
+
 == Fixes
+
+* Checkboxes, radio buttons, group boxes and toolbars on tinted panels
+  now use the panel background instead of a system-colored box.
 
 * Resizing a window now keeps styled text and panel borders intact.
   This fixes clipped headings and streaks in apps such as Reading List.

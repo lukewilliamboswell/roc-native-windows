@@ -183,7 +183,7 @@ view = || {
 			),
 		],
 	)
-	Win.Ui.window({ appearance: design.appearance, taskbar_progress: progress }, content)
+	Win.Ui.window({ appearance: Engine.const(design.appearance), taskbar_progress: progress }, content)
 }
 
 answered : Request, Try(Engine.Response, Engine.HttpFailure) -> List(Engine.Write(_))

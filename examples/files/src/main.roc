@@ -69,7 +69,7 @@ view = || Win.Ui.windows(
 			entry = row.item()
 			Win.Ui.window(
 				{
-					appearance: { accent: CustomAccent({ red: 151, green: 80, blue: 22 }) },
+					appearance: Engine.const({ accent: CustomAccent({ red: 151, green: 80, blue: 22 }) }),
 					title: entry.map(
 						|window| match window.file {
 							None => Title("Files")

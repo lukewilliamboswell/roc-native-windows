@@ -15,7 +15,7 @@ Ui := [].{
 	}
 
 	WindowProps(ctx) := {
-		appearance : AppearanceProps ?? {},
+		appearance : Signal(ctx, AppearanceProps) ?? Engine.const({}),
 		status_bar : [NoStatusBar, StatusBar(StatusBarProps(ctx))] ?? NoStatusBar,
 		taskbar_progress : Signal(ctx, Progress) ?? Engine.const(Idle),
 		title : Signal(ctx, WindowTitle) ?? Engine.const(AppTitle),
@@ -31,8 +31,18 @@ Ui := [].{
 
 	Rgb := { red : U8, green : U8, blue : U8 }
 
-	## The accent applies to panels and text that opt into accent styling.
-	AppearanceProps := { accent : [SystemAccent, CustomAccent(Rgb)] ?? SystemAccent }
+	## Window, Inset panel and text colors for one scheme. The host derives
+	## tints, outlines and secondary text with readable contrast.
+	Tokens := { window : Rgb, surface : Rgb, text : Rgb }
+
+	## The scheme picks light or dark colors. The accent applies to panels
+	## and text that opt into accent styling. Contrast themes override all.
+	AppearanceProps := {
+		scheme : [FollowSystem, Light, Dark] ?? FollowSystem,
+		accent : [SystemAccent, CustomAccent(Rgb)] ?? SystemAccent,
+		palette : [SystemPalette, CustomPalette({ light : Tokens, dark : Tokens })] ?? SystemPalette,
+		caption : [SystemCaption, AccentCaption, CustomCaption(Rgb)] ?? SystemCaption,
+	}
 
 	WindowTitle := [AppTitle, Title(Str)]
 
@@ -57,7 +67,7 @@ Ui := [].{
 			]
 		}
 		attrs = [
-			Engine.attr("accent", accent_color(props.appearance)),
+			Engine.attr_s("appearance", props.appearance.map(appearance_word)),
 			Engine.attr_s("taskbar-progress", props.taskbar_progress.map(progress_word)),
 			Engine.attr_s("window-title", props.title.map(window_title)),
 			Engine.attr(
@@ -83,12 +93,6 @@ Ui := [].{
 			Handle(handler) => attrs.append(close_listener(handler))
 		}
 		Engine.element("ui-window", listeners, [body].concat(chrome))
-	}
-
-	accent_color : AppearanceProps -> Str
-	accent_color = |appearance| match appearance.accent {
-		SystemAccent => ""
-		CustomAccent(rgb) => "${rgb.red.to_str()},${rgb.green.to_str()},${rgb.blue.to_str()}"
 	}
 
 	## Mount a keyed collection of independent Windows windows.
@@ -1262,6 +1266,43 @@ progress_word = |state|
 		Determinate({ total: 0, .. }) => "idle"
 		Determinate({ completed, total }) => "${completed.min(total).to_str()}/${total.to_str()}"
 	}
+
+## Encode `scheme;accent;palette;caption` for the host. Each field is
+## `system` or a value: `light`/`dark`, `r,g,b`, six `/`-separated colors
+## (light window, surface, text, then dark), or `accent`/`r,g,b`.
+appearance_word : Ui.AppearanceProps -> Str
+appearance_word = |appearance| {
+	scheme = match appearance.scheme {
+		FollowSystem => "system"
+		Light => "light"
+		Dark => "dark"
+	}
+	accent = match appearance.accent {
+		SystemAccent => "system"
+		CustomAccent(rgb) => rgb_word(rgb)
+	}
+	palette = match appearance.palette {
+		SystemPalette => "system"
+		CustomPalette({ light, dark }) => Str.join_with([light.window, light.surface, light.text, dark.window, dark.surface, dark.text].map(rgb_word), "/")
+	}
+	caption = match appearance.caption {
+		SystemCaption => "system"
+		AccentCaption => "accent"
+		CustomCaption(rgb) => rgb_word(rgb)
+	}
+	"${scheme};${accent};${palette};${caption}"
+}
+
+rgb_word : Ui.Rgb -> Str
+rgb_word = |rgb| "${rgb.red.to_str()},${rgb.green.to_str()},${rgb.blue.to_str()}"
+
+expect appearance_word({}) == "system;system;system;system"
+expect appearance_word({ scheme: Dark, accent: CustomAccent({ red: 1, green: 2, blue: 3 }), caption: AccentCaption }) == "dark;1,2,3;system;accent"
+expect {
+	tokens = |n| { window: { red: n, green: n, blue: n }, surface: { red: n, green: 0, blue: 0 }, text: { red: 0, green: 0, blue: n } }
+	word = appearance_word({ scheme: Light, palette: CustomPalette({ light: tokens(9), dark: tokens(8) }), caption: CustomCaption({ red: 4, green: 5, blue: 6 }) })
+	word == "light;system;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6"
+}
 
 command_icon_path : Ui.CommandIcon -> Str
 command_icon_path = |icon| match icon {

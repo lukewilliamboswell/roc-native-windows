@@ -232,7 +232,7 @@ view = || {
 			),
 		],
 	)
-	Win.Ui.window({ appearance: design.appearance }, content)
+	Win.Ui.window({ appearance: Engine.const(design.appearance) }, content)
 }
 
 variance_meter : StockStyle, Signal(ctx, Variance) -> Elem(ctx)

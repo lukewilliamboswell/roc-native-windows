@@ -564,9 +564,9 @@ mod native {
             self.order.clear();
             for wanted in plan.declarations {
                 let id = wanted.id;
-                let inherited_accent = wanted
+                let inherited_appearance = wanted
                     .owner
-                    .map(|owner| self.mounted[&owner].surface.accent());
+                    .map(|owner| self.mounted[&owner].surface.appearance());
                 let title = self.title_for(&wanted).to_owned();
                 if !self.mounted.contains_key(&id) {
                     let window = if let Some(owner) = wanted.owner {
@@ -617,8 +617,10 @@ mod native {
                     window.declaration.wrapper,
                     window.declaration.content,
                 )?;
-                let accent = inherited_accent.unwrap_or(chrome.accent);
-                window.surface.sync(tree, chrome, &self.scope, id, accent)?;
+                let appearance = inherited_appearance.unwrap_or(chrome.appearance);
+                window
+                    .surface
+                    .sync(tree, chrome, &self.scope, id, appearance)?;
                 if let Some(taskbar) = &mut window.taskbar {
                     taskbar.update(window.surface.taskbar_progress());
                 }

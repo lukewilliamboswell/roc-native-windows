@@ -79,6 +79,8 @@ mod style;
 mod surface_input;
 #[cfg(any(test, windows))]
 mod taskbar;
+#[cfg(windows)]
+mod theme;
 #[cfg(any(test, windows))]
 mod toolbar;
 #[cfg(any(test, windows))]

@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, channel};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW;
+use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HDC};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES,
@@ -1382,12 +1382,23 @@ pub(crate) unsafe extern "system" fn window_proc(
         {
             return MA_NOACTIVATEANDEAT as LRESULT;
         }
+        if let Some(result) = crate::theme::ctl_color(message, wparam, lparam) {
+            return result;
+        }
+        if message == WM_ERASEBKGND && crate::theme::erase(hwnd, wparam as HDC) {
+            return 1;
+        }
         let theme_change = matches!(
             message,
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED
         );
         if message == WM_NOTIFY && lparam != 0 {
             let header = &*(lparam as *const NMHDR);
+            if header.code == NM_CUSTOMDRAW
+                && let Some(result) = crate::theme::custom_draw(lparam)
+            {
+                return result;
+            }
             if header.code == NM_CUSTOMDRAW {
                 let drawn = APP.with(|state| {
                     let state = state.try_borrow().ok()?;

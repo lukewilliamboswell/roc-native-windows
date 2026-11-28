@@ -1,28 +1,170 @@
 use crate::Result;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Accent(Option<u32>);
+/// Which color scheme a window asks for before contrast themes apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    #[default]
+    FollowSystem,
+    Light,
+    Dark,
+}
 
-impl Accent {
+/// App-supplied base colors for one scheme, as Win32 COLORREF values.
+/// Only the Windows palette reads them; portable builds only parse.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tokens {
+    pub(crate) window: u32,
+    pub(crate) surface: u32,
+    pub(crate) text: u32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Caption {
+    #[default]
+    System,
+    Accent,
+    Custom(u32),
+}
+
+/// The decoded `appearance` attribute of `Ui.window`.
+///
+/// The wire form is `scheme;accent;palette;caption`. Each field is `system`
+/// or a value: `light` or `dark`; `r,g,b`; six `/`-separated `r,g,b` colors
+/// for the light window, surface and text, then the dark ones; and `accent`
+/// or `r,g,b`. An empty attribute means every field follows the system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Appearance {
+    pub(crate) scheme: Scheme,
+    pub(crate) accent: Option<u32>,
+    pub(crate) palette: Option<[Tokens; 2]>,
+    pub(crate) caption: Caption,
+}
+
+impl Appearance {
     pub(crate) fn parse(value: &str) -> Result<Self> {
         if value.is_empty() {
             return Ok(Self::default());
         }
-        let channels = value
-            .split(',')
-            .map(str::parse::<u8>)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| "invalid window accent")?;
-        let [red, green, blue] = channels[..] else {
-            return Err("a window accent requires red, green and blue".into());
+        let [scheme, accent, palette, caption] = value.split(';').collect::<Vec<_>>()[..] else {
+            return Err("a window appearance needs scheme, accent, palette and caption".into());
         };
-        Ok(Self(Some(u32::from_le_bytes([red, green, blue, 0]))))
+        let scheme = match scheme {
+            "system" => Scheme::FollowSystem,
+            "light" => Scheme::Light,
+            "dark" => Scheme::Dark,
+            _ => return Err(format!("unknown window scheme {scheme:?}")),
+        };
+        let accent = match accent {
+            "system" => None,
+            color => Some(rgb(color)?),
+        };
+        let palette = match palette {
+            "system" => None,
+            colors => {
+                let colors = colors.split('/').map(rgb).collect::<Result<Vec<_>>>()?;
+                let [lw, ls, lt, dw, ds, dt] = colors[..] else {
+                    return Err("a custom palette needs six colors".into());
+                };
+                Some([
+                    Tokens {
+                        window: lw,
+                        surface: ls,
+                        text: lt,
+                    },
+                    Tokens {
+                        window: dw,
+                        surface: ds,
+                        text: dt,
+                    },
+                ])
+            }
+        };
+        let caption = match caption {
+            "system" => Caption::System,
+            "accent" => Caption::Accent,
+            color => Caption::Custom(rgb(color)?),
+        };
+        Ok(Self {
+            scheme,
+            accent,
+            palette,
+            caption,
+        })
+    }
+}
+
+/// Parse `r,g,b` decimal channels into a COLORREF.
+fn rgb(value: &str) -> Result<u32> {
+    let channels = value
+        .split(',')
+        .map(str::parse::<u8>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| format!("invalid appearance color {value:?}"))?;
+    let [red, green, blue] = channels[..] else {
+        return Err("an appearance color requires red, green and blue".into());
+    };
+    Ok(u32::from_le_bytes([red, green, blue, 0]))
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_system_words_follow_the_system() {
+        assert_eq!(Appearance::parse("").unwrap(), Appearance::default());
+        assert_eq!(
+            Appearance::parse("system;system;system;system").unwrap(),
+            Appearance::default()
+        );
+    }
+
+    #[test]
+    fn parses_every_field() {
+        let appearance =
+            Appearance::parse("dark;1,2,3;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6").unwrap();
+        assert_eq!(appearance.scheme, Scheme::Dark);
+        assert_eq!(appearance.accent, Some(0x0003_0201));
+        let [light, dark] = appearance.palette.unwrap();
+        assert_eq!(
+            light,
+            Tokens {
+                window: 0x0009_0909,
+                surface: 0x0000_0009,
+                text: 0x0009_0000
+            }
+        );
+        assert_eq!(dark.window, 0x0008_0808);
+        assert_eq!(appearance.caption, Caption::Custom(0x0006_0504));
+        assert_eq!(
+            Appearance::parse("light;system;system;accent")
+                .unwrap()
+                .caption,
+            Caption::Accent
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_appearance() {
+        for bad in [
+            "dark",
+            "dusk;system;system;system",
+            "light;1,2;system;system",
+            "light;1,2,300;system;system",
+            "light;system;1,2,3/4,5,6;system",
+            "light;system;system;system;extra",
+            "light;system;system;teal",
+        ] {
+            assert!(Appearance::parse(bad).is_err(), "{bad}");
+        }
     }
 }
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::Accent;
+    use super::{Appearance, Caption, Scheme};
     use crate::Result;
     use crate::view::{wide, window_text};
     use std::ptr::null;
@@ -160,13 +302,19 @@ pub(crate) mod native {
     pub(crate) struct Palette {
         background: COLORREF,
         foreground: COLORREF,
+        surface: COLORREF,
         accent: COLORREF,
+        caption: Option<COLORREF>,
         high_contrast: bool,
+        dark: bool,
         rtl: bool,
     }
 
+    /// Fluent's dark window, layer and text colors.
+    const DARK: (COLORREF, COLORREF, COLORREF) = (0x0020_2020, 0x00ff_ffff, 0x002b_2b2b);
+
     impl Palette {
-        pub(crate) fn new(accent: Accent, window: HWND) -> Self {
+        pub(crate) fn new(appearance: &Appearance, window: HWND) -> Self {
             let mut contrast = HIGHCONTRASTW {
                 cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
                 ..HIGHCONTRASTW::default()
@@ -183,7 +331,7 @@ pub(crate) mod native {
                     0,
                 ) != 0
                     && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
-                let accent = accent.0.unwrap_or_else(|| {
+                let accent = appearance.accent.unwrap_or_else(|| {
                     if DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
                         let [blue, green, red, _] = argb.to_le_bytes();
                         u32::from_le_bytes([red, green, blue, 0])
@@ -193,16 +341,41 @@ pub(crate) mod native {
                 });
                 GetLocaleInfoEx(null(), LOCALE_IREADINGLAYOUT, direction.as_mut_ptr(), 2);
                 let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
-                let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
-                    (COLOR_BTNFACE, COLOR_BTNTEXT)
-                } else {
-                    (COLOR_WINDOW, COLOR_WINDOWTEXT)
-                };
+                let dark = !high_contrast
+                    && match appearance.scheme {
+                        Scheme::Light => false,
+                        Scheme::Dark => true,
+                        Scheme::FollowSystem => crate::theme::system_dark(),
+                    };
+                let (background, foreground, surface) =
+                    if let (false, Some(tokens)) = (high_contrast, appearance.palette) {
+                        let tokens = tokens[usize::from(dark)];
+                        (tokens.window, tokens.text, tokens.surface)
+                    } else if dark {
+                        DARK
+                    } else {
+                        let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
+                            (COLOR_BTNFACE, COLOR_BTNTEXT)
+                        } else {
+                            (COLOR_WINDOW, COLOR_WINDOWTEXT)
+                        };
+                        let background = GetSysColor(background);
+                        let foreground = GetSysColor(foreground);
+                        (background, foreground, mix(background, foreground, 4))
+                    };
                 Self {
-                    background: GetSysColor(background),
-                    foreground: GetSysColor(foreground),
+                    background,
+                    foreground,
+                    surface,
                     accent,
+                    caption: match appearance.caption {
+                        _ if high_contrast => None,
+                        Caption::System => None,
+                        Caption::Accent => Some(accent),
+                        Caption::Custom(color) => Some(color),
+                    },
                     high_contrast,
+                    dark,
                     rtl: direction[0] == b'1' as u16
                         || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
                 }
@@ -213,13 +386,44 @@ pub(crate) mod native {
             self.background
         }
 
+        pub(crate) fn foreground(&self) -> COLORREF {
+            self.foreground
+        }
+
+        /// Whether controls should use their dark theme classes.
+        pub(crate) fn dark(&self) -> bool {
+            self.dark
+        }
+
+        /// The fill behind editable fields, lists and trees.
+        pub(crate) fn field(&self) -> COLORREF {
+            if self.dark {
+                self.surface
+            } else {
+                self.background
+            }
+        }
+
+        /// The title bar color and its readable caption text, if custom.
+        pub(crate) fn caption(&self) -> Option<(COLORREF, COLORREF)> {
+            self.caption.map(|caption| {
+                let ratio = |text| contrast(text, caption);
+                let text = if ratio(0x00ff_ffff) >= ratio(0) {
+                    0x00ff_ffff
+                } else {
+                    0
+                };
+                (caption, text)
+            })
+        }
+
         pub(crate) fn panel(&self, tinted: bool, outlined: bool) -> Paint {
             let background = if self.high_contrast {
                 self.background
             } else if tinted {
                 mix(self.background, self.accent, 13)
             } else {
-                mix(self.background, self.foreground, 4)
+                self.surface
             };
             let border = if outlined {
                 Some(if self.high_contrast {
@@ -308,6 +512,11 @@ pub(crate) mod native {
                     }
             })
             .sum()
+    }
+
+    fn contrast(first: COLORREF, second: COLORREF) -> f32 {
+        let (first, second) = (luminance(first), luminance(second));
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
     }
 
     fn readable(
@@ -515,28 +724,53 @@ pub(crate) mod native {
             }
         }
 
+        fn palette(tokens: (COLORREF, COLORREF, COLORREF), accent: COLORREF) -> Palette {
+            let (background, foreground, surface) = tokens;
+            Palette {
+                background,
+                foreground,
+                surface,
+                accent,
+                caption: Some(accent),
+                high_contrast: false,
+                dark: luminance(background) < 0.2,
+                rtl: false,
+            }
+        }
+
         #[test]
-        fn accent_and_secondary_text_remain_readable_on_tinted_panels() {
-            for background in [0x0020_2020, 0x00f0_f0f0] {
+        fn text_and_outlines_remain_readable_for_system_and_custom_palettes() {
+            let light = (0x00f0_f0f0, 0, mix(0x00f0_f0f0, 0, 4));
+            let palettes = [
+                DARK,
+                light,
+                // Warm paper and ink, then its dark counterpart.
+                (0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed),
+                (0x0016_1a1e, 0x00da_e6ed, 0x001e_242a),
+                // App tokens that are themselves too close to read.
+                (0x0080_8080, 0x0090_9090, 0x0070_7070),
+                (0x0010_1010, 0x0020_2020, 0x0018_1818),
+            ];
+            for tokens in palettes {
                 for accent in [0, 0x00ff_ffff, 0x0000_80ff, 0x0080_00ff] {
-                    let foreground = if background == 0x0020_2020 {
-                        0x00ff_ffff
-                    } else {
-                        0
-                    };
-                    let palette = Palette {
-                        background,
-                        foreground,
-                        accent,
-                        high_contrast: false,
-                        rtl: false,
-                    };
-                    let panel = palette.panel(true, true);
-                    for tone in ["primary", "secondary", "accent"] {
-                        let fg =
-                            luminance(palette.text(panel.background, tone, "", false).foreground);
-                        let bg = luminance(panel.background);
-                        assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5);
+                    let palette = palette(tokens, accent);
+                    let (_, text) = palette.caption().unwrap();
+                    assert!(contrast(text, accent) >= 4.5);
+                    for tinted in [false, true] {
+                        let panel = palette.panel(tinted, true);
+                        if !tinted {
+                            assert_eq!(panel.background, tokens.2);
+                        }
+                        assert!(contrast(panel.border.unwrap(), panel.background) >= 3.0);
+                        for background in [panel.background, palette.background, palette.field()] {
+                            for tone in ["primary", "secondary", "accent"] {
+                                let text = palette.text(background, tone, "", false);
+                                assert!(
+                                    contrast(text.foreground, background) >= 4.5,
+                                    "{tokens:x?} {accent:x} {tone}"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -547,8 +781,11 @@ pub(crate) mod native {
             let palette = Palette {
                 background: 0x0012_3456,
                 foreground: 0x0065_4321,
+                surface: 0x0012_3456,
                 accent: 0x00ff_ffff,
+                caption: None,
                 high_contrast: true,
+                dark: false,
                 rtl: true,
             };
             let panel = palette.panel(true, true);

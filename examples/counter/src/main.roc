@@ -31,7 +31,7 @@ view : State(In(Root, I64), I64) -> Elem(In(Root, I64))
 view = |count| {
 	design = CounterStyle.{}
 	Win.Ui.window(
-		{ appearance: design.appearance },
+		{ appearance: Engine.const(design.appearance) },
 		Win.Ui.vstack(
 			design.page,
 			[
