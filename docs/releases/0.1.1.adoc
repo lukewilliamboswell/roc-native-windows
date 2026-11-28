@@ -1,0 +1,69 @@
+= roc-native-windows 0.1.1
+
+This release fixes how spec windows are sized, so `windows.roc record`
+keeps one frame size, and ships the MSI packager as its own release. Apps
+and their `windows.roc` commands work as in 0.1.0.
+
+== Roc compiler
+
+Built and tested with Roc `{roc-version}`. Earlier versions may be incompatible.
+Use `roc version` to check your installation.
+https://github.com/roc-lang/nightlies/releases/tag/{roc-version}[Download the tested Roc nightly].
+
+== Known issues
+
+* With this nightly, `--opt=speed` can miscompile `List.map` over a list
+  of UI elements or signals
+  (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]). The
+  app then corrupts its heap or crashes while mounting its window.
+  `speed` is the default profile for `build` and `package`, while
+  `windows.roc test` and `windows.roc dev` use the dev backend, so specs
+  can pass while a packaged app fails. The platform avoids the
+  pattern itself. If an app hits it, build with `--profile size`, or build
+  the list with a fold, as the platform does, instead of `List.map`.
+
+== Use this release
+
+The Reading List starter uses this header in `src/main.roc`. Use the
+`pf` declaration to pin the same platform bundle in your own app.
+
+[source,roc]
+----
+app [main, native] {
+    logic: "../logic/main.roc",
+    pf: platform "{platform-url}",
+}
+----
+
+== Getting started
+
+With the tested compiler available as `roc`, run this in PowerShell on Windows x64.
+
+[source,powershell]
+----
+$tool = '{cli-url}'
+roc $tool -- init reading-list
+Set-Location reading-list
+roc windows.roc -- test --target x64mingw
+roc windows.roc -- package --target x64mingw
+----
+
+Packaging downloads the matching MSI packager and writes
+`dist/reading-list-x64mingw.msi`. Use `--target arm64mingw` for Windows ARM64.
+
+== Changes
+
+* The MSI packager, `roc-windows-msi`, now has its own release,
+  https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/msi-0.1.0[msi-0.1.0].
+  This platform release links to that packager instead of attaching its
+  own copies. `windows.roc -- package` still selects the packager for your
+  build machine and checks its SHA-256 before running it. Releases 0.1.0
+  and earlier keep using the packagers attached to them.
+
+== Fixes
+
+* `(window-size W H)` in a spec now gives the window a W by H client area
+  whether or not content overflows, and a spec window starts without a
+  vertical scrollbar. Before, a window could widen by the scrollbar's
+  width during a run, and `windows.roc record` stopped with "the window
+  changed size during GIF recording".
