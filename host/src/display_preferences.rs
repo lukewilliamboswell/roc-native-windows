@@ -67,6 +67,7 @@ struct Subscription {
 impl Subscription {
     fn new(changed: Arc<AtomicBool>) -> Option<Self> {
         let apartment = Apartment::new()?;
+        keep_com_loaded();
         let settings = UISettings::new().ok()?;
         let token = settings
             .TextScaleFactorChanged(&TypedEventHandler::new(move |_, _| {
@@ -93,6 +94,21 @@ impl Drop for Subscription {
     }
 }
 
+/// windows-rs caches the agile `UISettings` activation factory for the
+/// whole process. When the last apartment in the process uninitializes,
+/// COM tears down and that cached factory dangles, so the next
+/// `UISettings::new` on any thread crashes. Holding one process-wide MTA
+/// usage, which is never released, keeps COM loaded for the process's
+/// lifetime, so the cache stays valid however many settings come and go.
+fn keep_com_loaded() {
+    static HELD: std::sync::Once = std::sync::Once::new();
+    HELD.call_once(|| {
+        let mut cookie = std::ptr::null_mut();
+        // SAFETY: The cookie is written once and deliberately never released.
+        unsafe { windows_sys::Win32::System::Com::CoIncrementMTAUsage(&mut cookie) };
+    });
+}
+
 struct Apartment;
 
 impl Apartment {
@@ -108,5 +124,27 @@ impl Drop for Apartment {
     fn drop(&mut self) {
         // SAFETY: Balances successful RoInitialize on this same UI thread.
         unsafe { RoUninitialize() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // windows-rs caches the agile UISettings activation factory for the
+    // whole process. Dropping the last DisplaySettings ran the process's
+    // last RoUninitialize, which tore COM down under that cached factory,
+    // so the next DisplaySettings, on any thread, called through a dangling
+    // factory and crashed with an access violation.
+    #[test]
+    fn settings_can_be_created_again_after_the_last_one_is_dropped() {
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                let settings = DisplaySettings::new();
+                assert!(settings.read().text_scale > 0.0);
+            })
+            .join()
+            .unwrap();
+        }
     }
 }
