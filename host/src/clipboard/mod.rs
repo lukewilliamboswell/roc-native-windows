@@ -1,5 +1,8 @@
 //! Clipboard request framing and plain text conversion.
 
+#[cfg(windows)]
+pub(crate) mod read;
+
 use crate::{Result, wire::Reader};
 
 #[derive(Debug, PartialEq, Eq)]

@@ -653,7 +653,7 @@ pub(crate) mod native {
         pub(crate) text: RECT,
     }
 
-    /// The Fluent switch: a 40×20 DIP pill with a 12 DIP thumb (14 when
+    /// The Fluent switch: a 40Ã—20 DIP pill with a 12 DIP thumb (14 when
     /// hovered) and the label 8 DIP from the track. Right to left puts the
     /// track at the right edge and the on position at its left end.
     pub(crate) fn switch_layout(
@@ -1375,7 +1375,7 @@ pub(crate) mod native {
 
         #[test]
         fn resizing_a_styled_child_invalidates_its_entire_client_area() {
-            use crate::windows::OwnedWindow;
+            use crate::surfaces::OwnedWindow;
             use windows_sys::core::w;
 
             // SAFETY: Both HWNDs belong to this thread and the test owns them.
@@ -1455,7 +1455,7 @@ pub(crate) mod native {
         // Before: 100 repaints cost create-brush=200 delete-object=300.
         #[test]
         fn repainting_a_styled_window_allocates_no_gdi_objects() {
-            use crate::windows::OwnedWindow;
+            use crate::surfaces::OwnedWindow;
             use windows_sys::core::w;
 
             // SAFETY: Both HWNDs belong to this thread and the test owns them.

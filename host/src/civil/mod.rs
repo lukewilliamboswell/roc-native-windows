@@ -81,7 +81,11 @@ impl std::fmt::Display for Value {
     }
 }
 
-#[path = "civil_format.rs"]
+pub(crate) mod calendar;
+#[cfg(windows)]
+pub(crate) mod calendar_native;
+#[cfg(windows)]
+pub(crate) mod edit;
 mod format;
 
 #[cfg(windows)]

@@ -85,7 +85,7 @@ impl Commands {
 #[cfg(windows)]
 mod native {
     use super::{Commands, Entry, Item, Key, Result};
-    use crate::command_icon::Images;
+    use crate::controls::command_icon::Images;
     use crate::layout::scale;
     use crate::win32::{addr_of as address, wide};
     use crate::wire::enabled_flag;

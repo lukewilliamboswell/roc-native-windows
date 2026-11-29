@@ -24,8 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::clipboard;
 use crate::regional::{self, Snapshot};
-use crate::spec_effects::{self, Simulated};
-use crate::spec_plan::valid_file_name;
+use crate::spec::effects::{self as spec_effects, Simulated};
+use crate::spec::plan::valid_file_name;
 use crate::wire::{self, Declarations, Reader};
 use crate::{Event, Result};
 
@@ -336,7 +336,7 @@ pub(crate) struct SpecOptions {
     pub(crate) live_time: bool,
     pub(crate) live_http: bool,
     pub(crate) live_entropy: bool,
-    pub(crate) regional: crate::spec_regional::Regional,
+    pub(crate) regional: crate::spec::regional::Regional,
     pub(crate) worker_limit: usize,
 }
 

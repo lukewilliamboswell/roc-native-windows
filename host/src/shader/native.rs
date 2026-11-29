@@ -1,8 +1,7 @@
-mod d3d;
-mod worker;
+use super::worker::Worker;
 
 use crate::Result;
-use crate::picture::Picture;
+use crate::controls::picture::Picture;
 use crate::raster::Pixels;
 use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
@@ -14,7 +13,6 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use worker::Worker;
 
 const SUBCLASS: usize = 0x5348_4452;
 
@@ -68,15 +66,15 @@ pub(crate) fn ready() -> bool {
 }
 
 pub(crate) fn shutdown() {
-    if let Some(backend) = BACKEND.take() {
+    if let Some(backend) = BACKEND.get() {
         (backend.shutdown)();
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FrameSize {
-    width: u32,
-    height: u32,
+pub(super) struct FrameSize {
+    pub(super) width: u32,
+    pub(super) height: u32,
 }
 
 impl FrameSize {
@@ -96,13 +94,13 @@ impl FrameSize {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Sampling {
+pub(super) enum Sampling {
     Nearest,
     Linear,
 }
 
 #[derive(Clone)]
-enum Source {
+pub(super) enum Source {
     NoTexture,
     Waiting,
     Asset(String),
@@ -122,11 +120,11 @@ impl PartialEq for Source {
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Inputs {
-    assets: PathBuf,
-    shader: String,
-    parameters: String,
-    sampling: Sampling,
-    sources: [Source; 2],
+    pub(super) assets: PathBuf,
+    pub(super) shader: String,
+    pub(super) parameters: String,
+    pub(super) sampling: Sampling,
+    pub(super) sources: [Source; 2],
 }
 
 impl Inputs {
@@ -175,9 +173,9 @@ impl Inputs {
 }
 
 #[derive(Clone)]
-struct Snapshot {
-    revision: u64,
-    size: FrameSize,
+pub(super) struct Snapshot {
+    pub(super) revision: u64,
+    pub(super) size: FrameSize,
     inputs: Inputs,
 }
 
@@ -189,7 +187,7 @@ impl std::ops::Deref for Snapshot {
 }
 
 #[derive(Default)]
-enum Display {
+pub(super) enum Display {
     #[default]
     Pending,
     Rendered(Arc<Pixels>),
@@ -462,7 +460,7 @@ fn draw_placeholder(hwnd: HWND, dc: HDC, display: &Display, background: Option<u
     let mut rect = RECT::default();
     let message = match display {
         Display::Failed(error, None) => format!("Shader preview unavailable\n{error}"),
-        _ => "Preparing shader preview…".into(),
+        _ => "Preparing shader previewâ€¦".into(),
     };
     let text = wide(&message);
     // SAFETY: GDI owns the DC throughout this callback and reads live UTF-16.

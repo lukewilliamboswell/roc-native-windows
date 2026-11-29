@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn fullscreen_program_places_normalized_coordinates_in_register_zero() {
-        let chunks = chunks(include_bytes!("../shaders/fullscreen.cso")).unwrap();
+        let chunks = chunks(include_bytes!("../../shaders/fullscreen.cso")).unwrap();
         let signature = chunks[b"OSGN"];
         let entries = table(signature, 8, word(signature, 0).unwrap(), 24, 2).unwrap();
         let uv = entries[0];
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn reads_named_constants_and_texture_slots_from_compiled_examples() {
         let contrast = Reflection::read(include_bytes!(
-            "../../examples/files/assets/scan-contrast.cso"
+            "../../../examples/files/assets/scan-contrast.cso"
         ))
         .unwrap();
         assert_eq!(contrast.textures, [true, false]);
@@ -315,7 +315,7 @@ mod tests {
                 .contains("unexpected")
         );
         let compare = Reflection::read(include_bytes!(
-            "../../examples/files/assets/image-compare.cso"
+            "../../../examples/files/assets/image-compare.cso"
         ))
         .unwrap();
         assert_eq!(compare.textures, [true, true]);
@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn a_procedural_shader_has_no_texture_bindings() {
         let meter = Reflection::read(include_bytes!(
-            "../../examples/workers/assets/stock-variance.cso"
+            "../../../examples/workers/assets/stock-variance.cso"
         ))
         .unwrap();
         assert_eq!(meter.textures, [false, false]);

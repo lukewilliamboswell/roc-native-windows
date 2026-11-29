@@ -1,8 +1,8 @@
 //! Project controlled tree state into the Win32 common control.
 
+use super::collection::{Delta, common_ends};
 use crate::Result;
-use crate::list_view::Delta;
-use crate::tree_model::{MAX_NODES, TreeItem, TreeModel};
+use crate::controls::tree_model::{MAX_NODES, TreeItem, TreeModel};
 use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
 use crate::work::Op;
@@ -110,7 +110,7 @@ impl TreeProjection {
         }
         let flat = flatten(tree, owner)?;
         let old = &self.flat;
-        let (prefix, suffix) = crate::list_view::common_ends(old.len(), |at| old[at], &flat);
+        let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
         let mut items = Vec::with_capacity(flat.len());
         for index in 0..prefix {
             items.push(self.item_at(tree, &dirty, index)?);
@@ -532,7 +532,7 @@ mod tests {
                 },
                 TreeItem {
                     key: "leaf".into(),
-                    label: "Été".into(),
+                    label: "Ã‰tÃ©".into(),
                     parent: Some("parent".into()),
                     expanded: false,
                 },

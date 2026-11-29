@@ -25,7 +25,7 @@
 //!   poll retires pending work, so the counts do not depend on how far
 //!   the worker got.
 
-use crate::picture::Resize;
+use crate::controls::picture::Resize;
 use crate::raster::{self, AssetDecoder, MAX_PIXELS, Pixels, byte_count};
 use crate::wire::{
     ASSET_IMAGE_TAG, ATTACH_RASTER_PORT, Key, Kind, RASTER_BIND_EVENT, Reader, Tree,

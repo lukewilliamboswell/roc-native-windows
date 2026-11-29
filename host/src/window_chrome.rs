@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::progress::Progress;
+use crate::controls::progress::Progress;
 use crate::style::Appearance;
 use crate::wire::{Key, Kind, Tree};
 

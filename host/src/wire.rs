@@ -1791,15 +1791,15 @@ mod tests {
         caption(&mut bytes, 7, 6, "Unread");
         apply(&mut tree, &bytes);
         let root = tree.get(1).unwrap();
-        let read = crate::list_view::Report::read;
+        let read = crate::controls::list_view::Report::read;
         assert!(read(&tree, root).unwrap_err().contains("missing column"));
 
         bytes.clear();
         element(&mut bytes, 8, 5, "ui-list-cell", "title");
-        caption(&mut bytes, 9, 8, "Café");
+        caption(&mut bytes, 9, 8, "CafÃ©");
         apply(&mut tree, &bytes);
         let report = read(&tree, root).unwrap();
-        assert_eq!(report.rows[0].cells, ["Café", "Unread"]);
+        assert_eq!(report.rows[0].cells, ["CafÃ©", "Unread"]);
         assert_eq!(report.columns[0].heading, "Title");
 
         bytes.clear();

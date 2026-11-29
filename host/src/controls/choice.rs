@@ -1,7 +1,7 @@
 //! Native projection of stable choice keys onto control-local indexes.
 
+use super::collection::{Delta, common_ends};
 use crate::Result;
-use crate::list_view::Delta;
 use crate::view::Control;
 use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
@@ -241,7 +241,7 @@ impl Choices {
         if !delta.structure.is_empty() {
             let flat = flatten(tree, owner, kind)?;
             let old = &self.flat;
-            let (prefix, suffix) = crate::list_view::common_ends(old.len(), |at| old[at], &flat);
+            let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
             update.start = prefix;
             update.removed = old.len() - prefix - suffix;
             update.flat = flat[prefix..flat.len() - suffix].to_vec();
@@ -724,10 +724,12 @@ fn edits_within(old: &[Choice], new: &[Choice], relabel: bool) -> Vec<Edit> {
         .enumerate()
         .map(|(index, item)| (item.key.as_str(), index))
         .collect();
-    let kept = crate::list_view::increasing(old.iter().enumerate().filter_map(|(index, item)| {
-        let &at = positions.get(item.key.as_str())?;
-        (relabel || new[at].label == item.label).then_some((index, at))
-    }));
+    let kept = crate::controls::list_view::increasing(old.iter().enumerate().filter_map(
+        |(index, item)| {
+            let &at = positions.get(item.key.as_str())?;
+            (relabel || new[at].label == item.label).then_some((index, at))
+        },
+    ));
     let mut source = vec![None; new.len()];
     let mut stays = vec![false; old.len()];
     for &(before, after) in &kept {
@@ -997,7 +999,7 @@ mod tests {
         }
     }
 
-    const LABELS: [&str; 4] = ["Alpha", "Beta", "", "Été"];
+    const LABELS: [&str; 4] = ["Alpha", "Beta", "", "Ã‰tÃ©"];
 
     /// Distinct keys from a small pool in a random order. Keys found in
     /// `keep` mostly keep their label.

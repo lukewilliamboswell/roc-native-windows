@@ -1,33 +1,34 @@
 use crate::Result;
 use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
-use crate::choice::Choices;
+use crate::civil::calendar::native::Origin as CalendarOrigin;
+use crate::civil::edit::{CivilEdit, Commit as CivilCommit};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
-use crate::civil_calendar::native::Origin as CalendarOrigin;
-use crate::civil_edit::{CivilEdit, Commit as CivilCommit};
-use crate::command_icon::ButtonIcon;
+use crate::controls::choice::Choices;
+use crate::controls::collection::Delta;
+use crate::controls::command_icon::ButtonIcon;
+use crate::controls::grid::{self, MountedGrid};
+use crate::controls::list_view::ListView;
+use crate::controls::picture::{Picture, Resize};
+use crate::controls::progress::{Progress, native::ProgressBar};
+use crate::controls::slider::native::Slider;
+use crate::controls::toolbar::Toolbar;
+use crate::controls::tree_view::{TreeIntent, TreeProjection};
 use crate::display_preferences::DisplayPreferences;
-use crate::grid::{self, MountedGrid};
 #[cfg(test)]
 use crate::layout::Placement;
 use crate::layout::{
     Cached, Change, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Source,
     TextCache, TextId, scale,
 };
-use crate::list_view::{Delta, ListView};
 use crate::native;
-use crate::picture::{Picture, Resize};
-use crate::progress::{Progress, native::ProgressBar};
 use crate::raster::Pixels;
 use crate::shader::{self, Inputs as ShaderInputs, ShaderView};
-use crate::slider::native::Slider;
 use crate::style::{
     Appearance,
     native::{FontRole, Fonts, Paint, Palette, StyledWindow},
 };
 use crate::surface_input::native as surface_input;
 use crate::theme::{self, Brushes, ControlTheme};
-use crate::toolbar::Toolbar;
-use crate::tree_view::{TreeIntent, TreeProjection};
 use crate::typeface::{FontRegistry, PackagedFont, Typeface};
 use crate::win32::{APPLY_PENDING_EDIT, child, set_text, text_width, wide, window_text};
 use crate::window_chrome::{WindowDeclaration, native::StatusBar};
@@ -1374,7 +1375,7 @@ impl Surface {
 
     pub(crate) fn automation_actions(
         &mut self,
-    ) -> impl Iterator<Item = (Key, crate::accessibility_grid::Action)> + '_ {
+    ) -> impl Iterator<Item = (Key, crate::accessibility::grid::Action)> + '_ {
         self.views.iter_mut().flat_map(|(&key, view)| {
             let hwnd = view.handle;
             view.grid.iter_mut().flat_map(move |grid| {
@@ -3841,7 +3842,7 @@ mod tests {
     #[test]
     fn grid_feedback_height_accounts_for_the_painted_font_and_wrapping() {
         let fonts = Fonts::new(96, 2.0).unwrap();
-        let text = "Row 3 · Counted: Enter a non-negative whole number";
+        let text = "Row 3 Â· Counted: Enter a non-negative whole number";
         // SAFETY: This private DC uses the same font as a mounted grid.
         unsafe {
             let dc = CreateCompatibleDC(null_mut());

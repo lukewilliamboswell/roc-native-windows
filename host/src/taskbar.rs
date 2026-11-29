@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::progress::Progress;
+use crate::controls::progress::Progress;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
@@ -51,7 +51,7 @@ impl Replay {
 #[cfg(windows)]
 pub(crate) mod native {
     use super::{Command, Replay};
-    use crate::progress::Progress;
+    use crate::controls::progress::Progress;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeSet;
     use std::sync::OnceLock;

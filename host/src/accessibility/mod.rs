@@ -2,10 +2,13 @@
 
 #![allow(non_upper_case_globals)] // UI Automation identifiers follow the Windows SDK spelling.
 
+pub(crate) mod abi;
+pub(crate) mod grid;
+
 use crate::Result;
-use crate::accessibility_abi::SimpleAbi;
 use crate::win32::com::safe_array_unknown;
 use crate::win32::wide;
+use abi::SimpleAbi;
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};

@@ -1,10 +1,11 @@
+use super::collection::Delta;
+use super::list_view::ListView;
 use crate::Result;
-use crate::accessibility::{Mount, NativeName};
-use crate::accessibility_grid::{
+use crate::accessibility::grid::{
     self as automation, Action, Geometry, Operation, Projection, Snapshot, Table,
 };
-use crate::grid_clipboard::ClipboardText;
-use crate::list_view::{Delta, ListView};
+use crate::accessibility::{Mount, NativeName};
+use crate::clipboard::read::ClipboardText;
 use crate::view::position;
 use crate::win32::{addr_of as address, child, set_text, window_text};
 use crate::wire::{Key, Listener, Tree};
@@ -537,7 +538,7 @@ impl MountedGrid for Grid {
     }
 
     fn paste_native(&self, key: Key, owner: HWND) -> Option<Intent> {
-        self.paste(key, crate::grid_clipboard::read(owner))
+        self.paste(key, crate::clipboard::read::read(owner))
     }
 
     fn editing(&self, hwnd: HWND) -> bool {
@@ -914,9 +915,9 @@ impl MountedGrid for Grid {
             let (row, column) = self.place(meta);
             let heading = &self.report.projection().columns[column].heading;
             if meta.feedback.is_empty() {
-                format!("Row {} · {heading}", row + 1)
+                format!("Row {} Â· {heading}", row + 1)
             } else {
-                format!("Row {} · {heading}: {}", row + 1, meta.feedback)
+                format!("Row {} Â· {heading}: {}", row + 1, meta.feedback)
             }
         } else {
             "No rows".into()
@@ -925,7 +926,7 @@ impl MountedGrid for Grid {
             && (top != bottom || left != right)
         {
             status.push_str(&format!(
-                " · {} × {} cells selected",
+                " Â· {} Ã— {} cells selected",
                 bottom - top + 1,
                 right - left + 1
             ));
@@ -1292,7 +1293,7 @@ fn send(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::OwnedWindow;
+    use crate::surfaces::OwnedWindow;
     use std::ptr::null;
 
     #[test]

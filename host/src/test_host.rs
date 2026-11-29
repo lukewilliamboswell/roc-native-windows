@@ -4,8 +4,8 @@
 //! names the finding and its comment records the work measured today.
 
 use crate::display_preferences::DisplayPreferences;
+use crate::surfaces::SurfaceRegistry;
 use crate::view::Surface;
-use crate::windows::SurfaceRegistry;
 use crate::wire::{Key, ROOT, Tree};
 use crate::wire_builder::Commands;
 use crate::work::{self, Op, Work};
@@ -1186,7 +1186,7 @@ mod collections {
 
     /// Mount a slider and whatever `build` adds below it, and sync once more.
     fn mount(build: impl FnOnce(&mut Commands, &mut Ids)) -> TestHost {
-        crate::grid::enable_for_tests();
+        crate::controls::grid::enable_for_tests();
         let mut ids = Ids(100);
         let mut host = TestHost::mount(LIGHT, |c| {
             c.element(STACK, CONTENT, 0, "ui-vstack")
@@ -1616,7 +1616,7 @@ mod collections {
     // fresh mount, and each batch reads only the radios it touched.
     #[test]
     fn random_radio_changes_match_a_fresh_mount() {
-        let labels = ["Light", "Dark", "", "Été", "Use Windows setting"];
+        let labels = ["Light", "Dark", "", "Ã‰tÃ©", "Use Windows setting"];
         let mut random = Random(0x2545_F491_4F6C_DD1D);
         let n = 5;
         let mut group = (0, Vec::new());
@@ -1929,13 +1929,13 @@ mod collections {
                     }
                 }
             }
-            seen += crate::grid::derived_bounds_match_queried(hwnd, rows, columns)
+            seen += crate::controls::grid::derived_bounds_match_queried(hwnd, rows, columns)
                 .unwrap_or_else(|error| panic!("step {step}: {error}"));
         }
         assert!(seen > 1000, "only {seen} visible cells were compared");
     }
 
-    const TEXTS: [&str; 5] = ["", "a", "bb", "Été 東京", "a longer cell"];
+    const TEXTS: [&str; 5] = ["", "a", "bb", "Ã‰tÃ© æ±äº¬", "a longer cell"];
 
     /// Distinct keys from a pool of 16 in a random order, each with a
     /// random text per column.
@@ -2139,7 +2139,7 @@ mod collections {
     // as a fresh mount, with no more messages than clearing and inserting.
     #[test]
     fn random_choice_changes_match_a_fresh_mount() {
-        let labels = ["Alpha", "Beta", "", "Été", "Option"];
+        let labels = ["Alpha", "Beta", "", "Ã‰tÃ©", "Option"];
         for tag in ["ui-list-box", "ui-combo-box", "ui-tabs"] {
             let mut random = Random(0xA076_1D64_78BD_642F);
             let mut owner = (0, Vec::new());
@@ -2900,7 +2900,7 @@ mod collections {
     // selection as a fresh mount, reading only the options they touch.
     #[test]
     fn random_option_edits_match_a_fresh_mount() {
-        let labels = ["Alpha", "Beta", "", "Été", "Option"];
+        let labels = ["Alpha", "Beta", "", "Ã‰tÃ©", "Option"];
         for tag in ["ui-list-box", "ui-combo-box", "ui-tabs"] {
             let mut random = Random(0x1B87_3593_9E37_79B9);
             let mut owner = (0, Vec::new());

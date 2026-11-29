@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn creates_a_native_icon_from_the_packaged_frames() {
-        let sample = include_bytes!("../../examples/starter/assets/reading-list.ico");
+        let sample = include_bytes!("../../../examples/starter/assets/reading-list.ico");
         for edge in [16, 24, 32] {
             let icon = native_icon(sample, edge).unwrap();
             // SAFETY: The test owns the native icon.

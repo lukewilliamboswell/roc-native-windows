@@ -4,13 +4,13 @@ use super::{APP, App, FAILURE, SpecSurface, last_error, mount};
 use crate::Result;
 use crate::capture::{self, Recorder};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
+use crate::controls::progress::Progress;
 use crate::effects::SpecOptions;
 use crate::native_snapshot::NativeSnapshot;
-use crate::progress::Progress;
-use crate::spec_plan::{Locator, MAX_PLAN_BYTES, Mode, PROTOCOL, Plan, Step, valid_file_name};
+use crate::spec::plan::{Locator, MAX_PLAN_BYTES, Mode, PROTOCOL, Plan, Step, valid_file_name};
 use crate::surface_input::Phase;
+use crate::surfaces::{OwnedWindow, SurfaceRegistry};
 use crate::view::Control;
-use crate::windows::{OwnedWindow, SurfaceRegistry};
 use crate::wire::{Key, Kind};
 use crate::work::Op;
 use std::collections::BTreeMap;
@@ -153,7 +153,7 @@ fn read_setup(
         live_time: demo,
         live_http: demo,
         live_entropy: demo,
-        regional: crate::spec_regional::Regional::default(),
+        regional: crate::spec::regional::Regional::default(),
         worker_limit: 32,
     };
     let mut size = (640, 520);
@@ -179,7 +179,7 @@ fn read_setup(
                 let bytes = read_regional_fixture(path).map_err(parse)?;
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| step.problem("expected a UTF-8 regional fixture"))?;
-                options.regional = crate::spec_regional::Regional::read(text).map_err(parse)?;
+                options.regional = crate::spec::regional::Regional::read(text).map_err(parse)?;
             }
             ("setup-local-storage", [key, value]) => {
                 options.local.push(((*key).into(), (*value).into()))
@@ -1104,7 +1104,7 @@ impl App {
                             remaining = rest;
                             let (x, y): (u16, u16) = (number(x)?, number(y)?);
                             if x > 10_000 || y > 10_000 {
-                                return Err("pointer positions must be in 0–10000".into());
+                                return Err("pointer positions must be in 0â€“10000".into());
                             }
                             Some((x, y))
                         }
@@ -1144,7 +1144,7 @@ impl App {
                     .any(|(&actual, wanted)| actual.abs_diff(wanted) > tolerance)
                 {
                     return Err(format!(
-                        "expected shader pixel {wanted:?} ± {tolerance}, got {pixel:?}"
+                        "expected shader pixel {wanted:?} Â± {tolerance}, got {pixel:?}"
                     ));
                 }
                 Ok(())
@@ -1291,7 +1291,7 @@ impl App {
             .surface
             .grid_mut(key)
             .ok_or("step requires a data grid")?;
-        let cell = |grid: &dyn crate::grid::MountedGrid, row: &str, column: &str| {
+        let cell = |grid: &dyn crate::controls::grid::MountedGrid, row: &str, column: &str| {
             let index = number::<usize>(row)?
                 .checked_sub(1)
                 .ok_or("grid rows start at one")?;
@@ -1325,7 +1325,7 @@ impl App {
                 self.surface.refresh_grid(&self.tree, key)
             }
             ("paste-grid", [text]) => {
-                let clipboard = crate::grid_clipboard::ClipboardText::from_text(text);
+                let clipboard = crate::clipboard::read::ClipboardText::from_text(text);
                 let intent = grid
                     .paste(key, clipboard)
                     .ok_or("the grid does not accept paste")?;

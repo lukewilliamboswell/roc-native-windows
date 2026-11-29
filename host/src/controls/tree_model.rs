@@ -174,29 +174,15 @@ impl TreeModel {
         siblings: &'a [String],
         retained: &mut BTreeSet<&'a str>,
     ) {
-        let mut tails: Vec<(usize, usize)> = Vec::new();
-        let mut links = vec![None; siblings.len()];
-        for (index, key) in siblings.iter().enumerate() {
-            let Some(previous) = old
+        let pairs = siblings.iter().enumerate().filter_map(|(index, key)| {
+            let previous = old
                 .nodes
                 .get(key)
-                .filter(|node| node.item.parent.as_deref() == parent)
-            else {
-                continue;
-            };
-            let position = previous.sibling_index;
-            let length = tails.partition_point(|&(tail, _)| tail < position);
-            links[index] = length.checked_sub(1).map(|last| tails[last].1);
-            if length == tails.len() {
-                tails.push((position, index));
-            } else {
-                tails[length] = (position, index);
-            }
-        }
-        let mut cursor = tails.last().map(|&(_, index)| index);
-        while let Some(index) = cursor {
+                .filter(|node| node.item.parent.as_deref() == parent)?;
+            Some((index, previous.sibling_index))
+        });
+        for (index, _) in super::collection::increasing(pairs) {
             retained.insert(&siblings[index]);
-            cursor = links[index];
         }
     }
 }

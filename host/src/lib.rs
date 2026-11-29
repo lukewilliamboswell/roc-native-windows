@@ -6,45 +6,28 @@
 #![cfg_attr(all(test, windows), allow(dead_code))]
 
 #[cfg(windows)]
-mod accessibility;
-#[cfg(windows)]
-mod accessibility_abi;
-#[cfg(windows)]
-mod accessibility_grid;
-
-#[cfg(windows)]
 mod abi;
 #[cfg(all(test, windows))]
 mod abi_test_app;
 #[cfg(windows)]
+mod accessibility;
+#[cfg(windows)]
 mod asset_catalog;
 #[cfg(any(test, windows))]
 mod capture;
-#[cfg(windows)]
-mod choice;
 #[cfg(any(test, windows))]
 mod civil;
 #[cfg(any(test, windows))]
-mod civil_calendar;
-#[cfg(windows)]
-mod civil_edit;
-#[cfg(any(test, windows))]
 mod clipboard;
-#[cfg(windows)]
-mod command_icon;
+#[cfg(any(test, windows))]
+mod controls;
 #[cfg(windows)]
 mod display_preferences;
 #[cfg(windows)]
 mod effects;
-#[cfg(windows)]
-mod grid;
-#[cfg(windows)]
-mod grid_clipboard;
 #[cfg(any(test, windows))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod layout;
-#[cfg(any(test, windows))]
-mod list_view;
 #[cfg(windows)]
 mod modal;
 #[cfg(windows)]
@@ -53,10 +36,6 @@ mod native;
 mod native_snapshot;
 #[cfg(test)]
 mod oracle;
-#[cfg(windows)]
-mod picture;
-#[cfg(any(test, windows))]
-mod progress;
 #[cfg(any(test, windows))]
 mod raster;
 #[cfg(windows)]
@@ -68,22 +47,16 @@ mod regional;
 mod roc_platform_abi;
 #[cfg(windows)]
 mod rooted;
-#[cfg(windows)]
+#[cfg(any(test, windows))]
 mod shader;
 #[cfg(any(test, windows))]
-mod shader_bytecode;
-#[cfg(any(test, windows))]
-mod slider;
-#[cfg(any(test, windows))]
-mod spec_effects;
-#[cfg(any(test, windows))]
-mod spec_plan;
-#[cfg(any(test, windows))]
-mod spec_regional;
+mod spec;
 #[cfg(any(test, windows))]
 mod style;
 #[cfg(any(test, windows))]
 mod surface_input;
+#[cfg(any(test, windows))]
+mod surfaces;
 #[cfg(all(test, windows))]
 mod sync_differential;
 #[cfg(any(test, windows))]
@@ -92,12 +65,6 @@ mod taskbar;
 mod test_host;
 #[cfg(windows)]
 mod theme;
-#[cfg(any(test, windows))]
-mod toolbar;
-#[cfg(any(test, windows))]
-mod tree_model;
-#[cfg(windows)]
-mod tree_view;
 #[cfg(windows)]
 mod typeface;
 #[cfg(windows)]
@@ -110,8 +77,6 @@ mod window;
 mod window_chrome;
 #[cfg(windows)]
 mod window_icons;
-#[cfg(any(test, windows))]
-mod windows;
 #[cfg(any(test, windows))]
 pub(crate) mod wire;
 #[cfg(test)]

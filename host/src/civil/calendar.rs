@@ -85,8 +85,7 @@ impl Date {
 }
 
 #[cfg(windows)]
-#[path = "civil_calendar_native.rs"]
-pub(crate) mod native;
+pub(crate) use super::calendar_native as native;
 
 #[cfg(test)]
 mod tests {

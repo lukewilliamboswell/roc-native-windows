@@ -2,8 +2,8 @@
 
 #![allow(non_upper_case_globals)] // UI Automation identifiers follow the Windows SDK spelling.
 
+use crate::accessibility::abi::{FragmentAbi, FragmentRootAbi, HwndOverrideAbi, SimpleAbi};
 use crate::accessibility::{Mount, boolean, integer, string, text_changed, unavailable};
-use crate::accessibility_abi::{FragmentAbi, FragmentRootAbi, HwndOverrideAbi, SimpleAbi};
 use crate::wire::Key;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ptr::null_mut;
@@ -137,7 +137,7 @@ impl Table {
     /// the cell base, copying only the cells changed since the base was
     /// built, and folds them into a new base once they outnumber about the
     /// square root of the cells or would be half of them, so each change
-    /// copies O(√cells) amortized and never more than a rebuild.
+    /// copies O(âˆšcells) amortized and never more than a rebuild.
     pub(crate) fn patch(
         &self,
         rows: Option<Vec<Row>>,
@@ -154,8 +154,8 @@ impl Table {
         if overlay > 32 + base.isqrt() || 2 * (overlay + cells.len()) >= base {
             // Fold every change into a new base, copying each live cell
             // once: no more than building the table again. Folding once
-            // the changes outnumber about √cells keeps a run of small
-            // edits at O(√cells) copies each, amortized, and a large
+            // the changes outnumber about âˆšcells keeps a run of small
+            // edits at O(âˆšcells) copies each, amortized, and a large
             // change folds at once.
             let mut merged = (*next.cells.base).clone();
             let overlay = std::mem::take(&mut next.cells.overlay);
@@ -1719,7 +1719,7 @@ mod tests {
 
     // data-3: a grid patches its automation table with only the cells a
     // sync changed. After random edits, removals and row moves, a patched
-    // table holds what a rebuilt one does, an edit copies O(√cells) cells
+    // table holds what a rebuilt one does, an edit copies O(âˆšcells) cells
     // amortized, and announcing the change between two versions raises
     // exactly the events a full comparison would.
     #[test]

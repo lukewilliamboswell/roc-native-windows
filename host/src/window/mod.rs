@@ -1,19 +1,19 @@
 use crate::abi::Engine;
-use crate::civil_calendar::native::{Action as CalendarAction, Calendar};
-use crate::civil_edit::Commit as CivilCommit;
+use crate::civil::calendar::native::{Action as CalendarAction, Calendar};
+use crate::civil::edit::Commit as CivilCommit;
+use crate::controls::grid::Intent as GridIntent;
+use crate::controls::tree_view::TreeIntent;
 use crate::display_preferences::DisplaySettings;
 use crate::effects::{Effects, SpecOptions};
-use crate::grid::Intent as GridIntent;
 use crate::modal;
 use crate::raster_bridge::{Attachment, Bridge as RasterBridge, Update as RasterUpdate};
+use crate::surfaces::{OwnedWindow, SpecSurface, SurfaceRegistry};
 use crate::taskbar::native::Taskbar;
-use crate::tree_view::TreeIntent;
 use crate::view::composing;
 use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
 use crate::win32::{
     APPLY_PENDING_EDIT, WAKE_PUMP, clear_pump_window, last_error, set_pump_window, wide,
 };
-use crate::windows::{OwnedWindow, SpecSurface, SurfaceRegistry};
 use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, Tree, enabled_flag};
 use crate::{Event, Result};
 use std::cell::RefCell;
@@ -40,11 +40,8 @@ use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-#[path = "spec_run.rs"]
-mod spec_run;
-
-#[path = "input_runtime.rs"]
 mod input_runtime;
+mod spec_run;
 use input_runtime::InputState;
 pub(crate) use input_runtime::queue_surface_mouse;
 

@@ -1,13 +1,13 @@
-use super::Date;
+use super::calendar::Date;
 use crate::Result;
 use crate::civil::{Value, native::locale_setting};
 use crate::display_preferences::DisplayPreferences;
 use crate::layout::scale;
 use crate::modal::{self, Modal};
 use crate::style::native::{FontRole, Fonts};
+use crate::surfaces::OwnedWindow;
 use crate::view::position;
 use crate::win32::{child, set_text, wide};
-use crate::windows::OwnedWindow;
 use crate::wire::Key;
 use std::ptr::{null, null_mut};
 use windows::Win32::Foundation::HWND as ComWindow;

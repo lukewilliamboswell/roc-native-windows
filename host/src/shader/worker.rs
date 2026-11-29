@@ -1,8 +1,8 @@
 use super::d3d::{Gpu, Program, ViewGpu};
-use super::{Display, Snapshot, Source};
+use super::native::{Display, Snapshot, Source};
 use crate::Result;
 use crate::raster::{Pixels, decode_asset};
-use crate::shader_bytecode::{MAX_BYTES, Reflection, parameters};
+use crate::shader::bytecode::{MAX_BYTES, Reflection, parameters};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
