@@ -31,7 +31,7 @@ release_parser =
 		Cli.finish(
 			{
 				local: Opt.flag({ short: "", long: "local", help: "Stage for HTTP testing at http://127.0.0.1:8000." }),
-				packagers: Opt.str({ short: "", long: "packagers", help: "Directory of six prebuilt release MSI packagers.", default: Value("") }),
+				packagers: Opt.str({ short: "", long: "packagers", help: "Directory holding the six roc-windows-msi files pinned in packaging/msi-release.sha256. Required unless --local builds them from source.", default: Value("") }),
 				args: Param.str_list({ name: "release", help: "VERSION PLATFORM_BUNDLE BASE_URL OUTPUT_DIR, VERSION PLATFORM_BUNDLE OUTPUT_DIR with --local, or packager VERSION OUTPUT_DIR." }),
 			}.Cli,
 			{
@@ -56,8 +56,8 @@ main! = |raw_args| {
 	}
 	result = match (options.local, options.args) {
 		(Bool.False, ["packager", version, out]) => if (options.packagers.is_empty()) packager_release!(version, out) else Err("A packager release builds its own binaries. Leave out --packagers.")
-		(Bool.True, [version, archive, out]) => release!(version, archive, "http://127.0.0.1:8000", out, options.packagers)
-		(Bool.False, [version, archive, base, out]) => release!(version, archive, base.drop_suffix("/"), out, options.packagers)
+		(Bool.True, [version, archive, out]) => release!(version, archive, "http://127.0.0.1:8000", out, options.packagers, Bool.True)
+		(Bool.False, [version, archive, base, out]) => release!(version, archive, base.drop_suffix("/"), out, options.packagers, Bool.False)
 		_ => Err("Usage: blueprint run release -- [--packagers DIR] VERSION PLATFORM_BUNDLE BASE_URL OUTPUT_DIR\n       blueprint run release -- --local [--packagers DIR] VERSION PLATFORM_BUNDLE OUTPUT_DIR\n       blueprint run release -- packager VERSION OUTPUT_DIR")
 	}
 	match result {
@@ -69,14 +69,15 @@ main! = |raw_args| {
 	}
 }
 
-release! = |version, archive, base, output, packagers| {
+release! = |version, archive, base, output, packagers, local| {
 	if (!valid_version(version)) return Err("Use a release version such as 0.1.0 or 0.1.0-rc.1")
 	if (!valid_url(base)) return Err("Use an HTTPS base URL or an HTTP loopback URL for testing")
 	if packagers.is_empty() {
+		if (!local) return Err("Pass --packagers DIR with the roc-windows-msi release pinned in ${pin_path}. See Stage a release in docs/contributing.adoc.")
 		target = System.target!()
 		match target.os() {
 			MacOS(_) => {}
-			_ => return Err("Use --packagers DIR with the six release packagers staged on macOS")
+			_ => return Err("Use --packagers DIR with the pinned packagers, or build them from source on macOS")
 		}
 	}
 	archive_name = Path.filename(Path.utf8(archive)).map_ok(Path.display) ? |_| "Missing platform archive file name"
@@ -86,7 +87,7 @@ release! = |version, archive, base, output, packagers| {
 	parent = Path.parent(Path.utf8(out)) ? |_| "Release output must have a parent directory"
 	mkdir!(parent.display())?
 	staging = Env.create_temp_dir_in!(parent, ".windows-release-") ? |error| "Could not create the release staging directory: ${Str.inspect(error)}"
-	result = assemble!(staging, version, base, archive, archive_name, out, packagers)
+	result = assemble!(staging, version, base, archive, archive_name, out, packagers, local)
 	Path.delete_all!(staging) ?? {}
 	result
 }
@@ -160,7 +161,7 @@ bundle_name = |name|
 	name.ends_with(".tar.zst") and [43, 44].contains(name.drop_suffix(".tar.zst").count_utf8_bytes()) and
 		name.drop_suffix(".tar.zst").to_utf8().all(is_alphanumeric)
 
-assemble! = |staging, version, base, archive, archive_name, out, packagers| {
+assemble! = |staging, version, base, archive, archive_name, out, packagers, local| {
 	work = staging.display()
 	assets = "${work}/assets"
 	mkdir!(assets)?
@@ -170,27 +171,14 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers| {
 	platform_name = "roc-native-windows-${bundle_version}-${archive_name}"
 	launcher_name = "windows-${version}.roc"
 	copy!(archive, "${assets}/${platform_name}")?
-	var $packager_entries = []
-	for target in release_targets {
-		name = packager_name(version, target)
-		destination = "${assets}/${name}"
-		if packagers.is_empty() {
-			build_packager!(target, work)?
-			copy!("packaging/target/${target.rust}/release/roc-windows-msi${target.ext}", destination)?
-		} else {
-			copy!("${packagers}/${name}", destination)?
-		}
-		bytes = Path.read_bytes!(Path.utf8(destination)) ? |error| "Could not read ${destination}: ${Str.inspect(error)}"
-		sha256 = Crypto.SHA256.hash(bytes).to_hex()
-		$packager_entries = $packager_entries.append("{ system: \"${target.system}\", url: \"${base}/${name}\", sha256: \"${sha256}\" }")
-	}
+	packager_entries = if (packagers.is_empty()) built_packagers!(work, assets, base)? else pinned_packagers!(assets, base, version, packagers, local)?
 	copy!("LICENSE", "${assets}/LICENSE-${version}.txt")?
 	copy!("THIRD_PARTY_LICENSES.md", "${assets}/THIRD_PARTY_LICENSES-${version}.md")?
 	source = Path.read_utf8!(Path.utf8("cli/windows.roc")) ? |error| "Could not read cli/windows.roc: ${Str.inspect(error)}"
 	platform_url = "${base}/${platform_name}"
 	launcher_url = "${base}/${launcher_name}"
 	scaffold = embed_scaffold!()?
-	packager_source = "release_packagers = [${Str.join_with($packager_entries, ", ")}]"
+	packager_source = "release_packagers = [${Str.join_with(packager_entries, ", ")}]"
 	version_source = "release_version = \"${version}\""
 	lines = source.split_on("\n").map(
 		|line| match line {
@@ -233,6 +221,83 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers| {
 	Path.rename!(Path.utf8(assets), Path.utf8(out)) ? |error| "Could not publish the local release directory: ${Str.inspect(error)}"
 	Stdout.line!("Release assets staged in ${out} with URLs under ${base}.").map_err(|error| Str.inspect(error))
 }
+
+# A local preview built from the packager source, served beside the
+# platform. Name the files by the version in packaging/Cargo.toml.
+built_packagers! = |work, assets, base| {
+	version = cargo_version!()?
+	var $entries = []
+	for target in release_targets {
+		name = packager_name(version, target)
+		destination = "${assets}/${name}"
+		build_packager!(target, work)?
+		copy!("packaging/target/${target.rust}/release/roc-windows-msi${target.ext}", destination)?
+		bytes = Path.read_bytes!(Path.utf8(destination)) ? |error| "Could not read ${destination}: ${Str.inspect(error)}"
+		$entries = $entries.append(packager_entry(target, "${base}/${name}", Crypto.SHA256.hash(bytes).to_hex()))
+	}
+	Ok($entries)
+}
+
+# The packager release pinned by SHA-256 in packaging/msi-release.sha256.
+# A public release links to msi-VERSION beside its own tag. A local
+# preview serves the same files beside the platform.
+pinned_packagers! = |assets, base, version, packagers, local| {
+	pin = read_pin!()?
+	packager_base = if (local) base else packager_release_base(base, version, pin.version)?
+	var $entries = []
+	for target in release_targets {
+		name = packager_name(pin.version, target)
+		file = "${packagers}/${name}"
+		bytes = Path.read_bytes!(Path.utf8(file)) ? |error| "Could not read the pinned packager ${file}: ${Str.inspect(error)}"
+		sha256 = Crypto.SHA256.hash(bytes).to_hex()
+		if (!pin.files.any(|pinned| pinned.name == name and pinned.sha256 == sha256)) return Err("${file} does not match its SHA-256 in ${pin_path}")
+		if (local) copy!(file, "${assets}/${name}")?
+		$entries = $entries.append(packager_entry(target, "${packager_base}/${name}", sha256))
+	}
+	Ok($entries)
+}
+
+packager_entry = |target, url, sha256| "{ system: \"${target.system}\", url: \"${url}\", sha256: \"${sha256}\" }"
+
+pin_path = "packaging/msi-release.sha256"
+
+read_pin! = || {
+	text = Path.read_utf8!(Path.utf8(pin_path)) ? |error| "Could not read ${pin_path}: ${Str.inspect(error)}"
+	parse_pin(text).map_err(|problem| "${pin_path}: ${problem}")
+}
+
+# `sha256sum` lines for the six packagers of one msi-VERSION release.
+parse_pin : Str -> Try({ version : Str, files : List({ name : Str, sha256 : Str }) }, Str)
+parse_pin = |text| {
+	var $files = []
+	for line in text.split_on("\n").map(Str.trim).drop_if(Str.is_empty) {
+		match line.split_on("  ") {
+			[sha256, name] => if sha256.count_utf8_bytes() == 64 and sha256.to_utf8().all(is_hex) {
+				$files = $files.append({ name, sha256 })
+			} else {
+				return Err("Expected a lowercase SHA-256 in: ${line}")
+			}
+			_ => return Err("Expected SHA256  NAME in: ${line}")
+		}
+	}
+	version = match $files.keep_if(|file| file.name.ends_with("-macos-arm64")) {
+		[file] => file.name.drop_prefix("roc-windows-msi-").drop_suffix("-macos-arm64")
+		_ => return Err("Expected one macos-arm64 packager")
+	}
+	if (!valid_version(version) or version.starts_with("v")) return Err("Expected a packager version such as 0.1.0")
+	names = $files.map(|file| file.name)
+	expected = release_targets.map(|target| packager_name(version, target))
+	if (names.len() != expected.len() or !expected.all(|name| names.contains(name))) return Err("Expected exactly the six roc-windows-msi-${version} packagers")
+	Ok({ version, files: $files })
+}
+
+is_hex = |byte| is_digit(byte) or (byte >= 'a' and byte <= 'f')
+
+# A public platform release at .../download/VERSION links to the packager
+# release at .../download/msi-PACKAGER_VERSION in the same repository.
+packager_release_base : Str, Str, Str -> Try(Str, Str)
+packager_release_base = |base, version, packager_version|
+	if (base.ends_with("/${version}")) Ok("${base.drop_suffix(version)}msi-${packager_version}") else Err("The base URL must end with /${version} so the packager URLs can point to msi-${packager_version} beside it")
 
 embed_scaffold! = || {
 	root = "examples/starter"
@@ -299,3 +364,19 @@ expect valid_url("https://example.com/releases/v0.1.0") and valid_url("http://12
 expect bundle_name("G8hs34dPmXNywQPetPRm6j25gtaAG7gDrZ1AUk7qefnX.tar.zst") and !bundle_name("platform.tar.zst")
 expect ["0.1.0", "v1.2.3", "0.1.0-rc.1"].all(valid_version)
 expect ["", "latest", "0.0.0", "0.1.0/rc", "0.1.0-", "0.1.0-rc..1"].all(|version| !valid_version(version))
+
+pin_fixture =
+	\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  roc-windows-msi-0.1.0-macos-arm64
+	\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  roc-windows-msi-0.1.0-macos-x64
+	\\cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  roc-windows-msi-0.1.0-windows-arm64.exe
+	\\dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  roc-windows-msi-0.1.0-windows-x64.exe
+	\\eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee  roc-windows-msi-0.1.0-linux-arm64
+	\\ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  roc-windows-msi-0.1.0-linux-x64
+	\\
+
+expect parse_pin(pin_fixture).map_ok(|pin| pin.version) == Ok("0.1.0")
+expect parse_pin(pin_fixture.replace_each("linux-x64", "linux-riscv")).is_err()
+expect parse_pin(pin_fixture.replace_each("ffff", "FFFF")).is_err()
+expect parse_pin("").is_err()
+expect packager_release_base("https://github.com/o/r/releases/download/0.1.1", "0.1.1", "0.1.0") == Ok("https://github.com/o/r/releases/download/msi-0.1.0")
+expect packager_release_base("https://example.com/assets", "0.1.1", "0.1.0").is_err()

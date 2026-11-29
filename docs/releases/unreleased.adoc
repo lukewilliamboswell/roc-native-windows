@@ -2,8 +2,3 @@
 
 // Record user-visible changes here as they land on the integration branch.
 // When cutting a release, fold these entries into the versioned notes.
-
-* `(window-size W H)` in a spec now gives the window a W by H client area
-  whether or not content overflows, and a spec window starts without a
-  vertical scrollbar. Recordings keep one frame size unless the content
-  outgrows the window.

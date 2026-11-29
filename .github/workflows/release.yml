@@ -68,17 +68,24 @@ jobs:
         with:
           task: docs-path
           label: Locked release notes renderer
-      - name: Build the platform and packagers
+      - name: Download the pinned MSI packagers
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          rustup target add x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          msi_version=$(sed -E -n 's/^[0-9a-f]{64}  roc-windows-msi-(.+)-macos-arm64$/\1/p' packaging/msi-release.sha256)
+          test -n "$msi_version"
+          gh release download "msi-$msi_version" --repo "$GITHUB_REPOSITORY" --dir dist/msi --pattern 'roc-windows-msi-*'
+          (cd dist/msi && shasum -a 256 --check ../../packaging/msi-release.sha256)
+      - name: Build the platform and stage the release
+        run: |
           roc scripts/build.roc -- bundle
           shopt -s nullglob
           bundles=(dist/platform/*.tar.zst)
           test "${#bundles[@]}" -eq 1
-          roc scripts/release.roc -- "$RELEASE_VERSION" "${bundles[0]}" "$RELEASE_BASE_URL" dist/release
-          roc scripts/release.roc -- --local --packagers dist/release "$RELEASE_VERSION" "${bundles[0]}" dist/release-preview
-          # The preview changes the launcher URLs. The platform and packagers must match.
-          for asset in dist/release/roc-*; do
+          roc scripts/release.roc -- --packagers dist/msi "$RELEASE_VERSION" "${bundles[0]}" "$RELEASE_BASE_URL" dist/release
+          roc scripts/release.roc -- --local --packagers dist/msi "$RELEASE_VERSION" "${bundles[0]}" dist/release-preview
+          # The preview changes the launcher URLs. The platform must match.
+          for asset in dist/release/roc-native-windows-*; do
             cmp "$asset" "dist/release-preview/${asset##*/}"
           done
       - name: Collect license notices, SBOMs, and asset checksums
