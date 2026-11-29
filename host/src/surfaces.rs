@@ -438,7 +438,6 @@ mod native {
     use crate::window_icons::WindowIcons;
     use crate::wire::{Changes, Key, ROOT, Tree};
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ops::{Deref, DerefMut};
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -1101,6 +1100,22 @@ mod native {
             Some(&mut self.mounted.get_mut(&id)?.surface)
         }
 
+        pub(crate) fn current(&self) -> Option<&Surface> {
+            self.at(self.selected)
+        }
+
+        pub(crate) fn current_mut(&mut self) -> Option<&mut Surface> {
+            self.at_mut(self.selected)
+        }
+
+        pub(crate) fn active(&self) -> Result<&Surface> {
+            self.current().ok_or_else(|| "no active window".into())
+        }
+
+        pub(crate) fn active_mut(&mut self) -> Result<&mut Surface> {
+            self.current_mut().ok_or_else(|| "no active window".into())
+        }
+
         pub(crate) fn surfaces_mut(&mut self) -> impl Iterator<Item = &mut Surface> {
             self.mounted.values_mut().map(|entry| &mut entry.surface)
         }
@@ -1181,23 +1196,6 @@ mod native {
     impl Drop for SurfaceRegistry {
         fn drop(&mut self) {
             self.shutdown();
-        }
-    }
-
-    impl Deref for SurfaceRegistry {
-        type Target = Surface;
-        fn deref(&self) -> &Self::Target {
-            &self.mounted[&self.selected].surface
-        }
-    }
-
-    impl DerefMut for SurfaceRegistry {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self
-                .mounted
-                .get_mut(&self.selected)
-                .expect("scope a live window first")
-                .surface
         }
     }
 }

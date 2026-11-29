@@ -928,12 +928,15 @@ impl App {
             ("expect-taskbar-progress", [wanted]) => {
                 let surface = self.default_spec_surface()?;
                 self.prepare_surface(&surface, false)?;
-                expect(self.surface.taskbar_progress(), Progress::parse(wanted)?)
+                expect(
+                    self.surface.active()?.taskbar_progress(),
+                    Progress::parse(wanted)?,
+                )
             }
             ("expect-status", panes) => {
                 let surface = self.default_spec_surface()?;
                 self.prepare_surface(&surface, false)?;
-                let texts = self.surface.status_texts();
+                let texts = self.surface.active()?.status_texts();
                 expect(
                     texts
                         .iter()
@@ -1013,7 +1016,7 @@ impl App {
 
     fn spec_files(&mut self, args: &[&str]) -> Result<()> {
         let key = self.spec_picker("file-button")?;
-        if self.surface.spec_disabled(key)? {
+        if self.surface.active()?.spec_disabled(key)? {
             return Err("the file picker is disabled".into());
         }
         let (node, listener) = self
@@ -1038,7 +1041,7 @@ impl App {
     }
 
     fn spec_drop(&mut self, target: Option<Key>, args: &[&str]) -> Result<()> {
-        let point = self.surface.spec_drop_point(&self.tree, target)?;
+        let point = self.surface.active()?.spec_drop_point(&self.tree, target)?;
         let files = args
             .iter()
             .map(|name| fixture_path(name))
@@ -1049,7 +1052,7 @@ impl App {
 
     fn spec_folder(&mut self, fixture: &str) -> Result<()> {
         let key = self.spec_picker("folder-button")?;
-        if self.surface.spec_disabled(key)? {
+        if self.surface.active()?.spec_disabled(key)? {
             return Err("the folder picker is disabled".into());
         }
         let (node, listener) = self
@@ -1122,16 +1125,24 @@ impl App {
             }
             ("key-press", [name]) => self.spec_key(key, name),
             ("expect-slider", [value]) => {
-                let (_, actual) = self.surface.spec_slider(key, None)?;
+                let (_, actual) = self.surface.active()?.spec_slider(key, None)?;
                 expect(actual, number(value)?)
             }
             ("set-slider", [value]) => {
-                let (handle, _) = self.surface.spec_slider(key, Some(number(value)?))?;
+                let (handle, _) = self
+                    .surface
+                    .active()?
+                    .spec_slider(key, Some(number(value)?))?;
                 self.slider_changed(handle)
             }
-            ("expect-shader", [status]) => expect(self.surface.shader_status(key)?, *status),
+            ("expect-shader", [status]) => {
+                expect(self.surface.active()?.shader_status(key)?, *status)
+            }
             ("expect-shader-pixel", [x, y, hex, tolerance]) => {
-                let pixel = self.surface.shader_pixel(key, number(x)?, number(y)?)?;
+                let pixel = self
+                    .surface
+                    .active()?
+                    .shader_pixel(key, number(x)?, number(y)?)?;
                 let hex = hex.strip_prefix('#').unwrap_or(hex);
                 if hex.len() != 6 || !hex.bytes().all(|value| value.is_ascii_hexdigit()) {
                     return Err("shader color must be six RGB hex digits".into());
@@ -1151,17 +1162,20 @@ impl App {
             }
             ("expect-visible", []) => Ok(()),
             ("drop-files", files) => self.spec_drop(Some(key), files),
-            ("expect-text", [expected]) => expect(self.surface.spec_text(key)?.as_str(), *expected),
+            ("expect-text", [expected]) => {
+                expect(self.surface.active()?.spec_text(key)?.as_str(), *expected)
+            }
             ("expect-checked", [value]) => {
-                if self.surface.spec_handle(key).is_none() || !self.surface.kind(key).is_checkbox()
-                {
+                let active = self.surface.active()?;
+                if active.spec_handle(key).is_none() || !active.kind(key).is_checkbox() {
                     return Err("expect-checked requires a checkbox".into());
                 }
-                expect(self.surface.check_state(key), *value)
+                expect(active.check_state(key), *value)
             }
             ("press-enter", []) => {
                 let focused = self
                     .surface
+                    .active()?
                     .spec_handle(key)
                     .ok_or("locator is not a native control")?;
                 if !self.commit_civil(focused)? {
@@ -1170,21 +1184,25 @@ impl App {
                 Ok(())
             }
             ("expect-disabled", [value]) => {
-                expect(self.surface.spec_disabled(key)?, number(value)?)
+                expect(self.surface.active()?.spec_disabled(key)?, number(value)?)
             }
-            ("expect-progress", [wanted]) => self.surface.spec_progress(key, wanted),
-            ("expect-selection", [wanted]) => expect(self.surface.spec_selection(key)?, *wanted),
+            ("expect-progress", [wanted]) => self.surface.active()?.spec_progress(key, wanted),
+            ("expect-selection", [wanted]) => {
+                expect(self.surface.active()?.spec_selection(key)?, *wanted)
+            }
             ("press-escape", []) => {
                 let handle = self
                     .surface
+                    .active()?
                     .spec_handle(key)
                     .ok_or("locator is not a native control")?;
                 self.cancel_civil(handle)?;
                 Ok(())
             }
-            ("expect-invalid", [wanted]) => {
-                expect(self.surface.spec_civil_invalid(key)?, number(wanted)?)
-            }
+            ("expect-invalid", [wanted]) => expect(
+                self.surface.active()?.spec_civil_invalid(key)?,
+                number(wanted)?,
+            ),
             ("set-date" | "set-time" | "expect-date" | "expect-time", [value]) => {
                 let mode = if step.command.ends_with("date") {
                     CivilKind::Date
@@ -1194,6 +1212,7 @@ impl App {
                 let change = step.command.starts_with("set-");
                 let (handle, actual) =
                     self.surface
+                        .active_mut()?
                         .spec_civil(key, mode, change.then_some(*value))?;
                 if change {
                     self.commit_civil(handle)?;
@@ -1202,49 +1221,55 @@ impl App {
                     expect(actual, CivilValue::parse(mode, value)?)
                 }
             }
-            ("expect-expanded", [item, value]) => {
-                expect(self.surface.spec_tree_expanded(key, item)?, number(value)?)
-            }
+            ("expect-expanded", [item, value]) => expect(
+                self.surface.active()?.spec_tree_expanded(key, item)?,
+                number(value)?,
+            ),
             ("expand" | "collapse", [item]) => {
-                if self.surface.spec_disabled(key)? {
+                if self.surface.active()?.spec_disabled(key)? {
                     return Err("control is disabled".into());
                 }
-                let intent = self
-                    .surface
-                    .spec_tree_expand(key, item, step.command == "expand")?;
+                let intent = self.surface.active_mut()?.spec_tree_expand(
+                    key,
+                    item,
+                    step.command == "expand",
+                )?;
                 intent.map_or(Ok(()), |intent| self.tree_event(key, intent))
             }
             ("select", [value])
-                if self.surface.spec_handle(key).is_some()
-                    && self.surface.kind(key) == Control::TreeView =>
+                if self.surface.current().is_some_and(|active| {
+                    active.spec_handle(key).is_some() && active.kind(key) == Control::TreeView
+                }) =>
             {
-                if self.surface.spec_disabled(key)? {
+                if self.surface.active()?.spec_disabled(key)? {
                     return Err("control is disabled".into());
                 }
-                let intent = self.surface.spec_tree_select(key, value)?;
+                let intent = self.surface.active_mut()?.spec_tree_select(key, value)?;
                 intent.map_or(Ok(()), |intent| self.tree_event(key, intent))
             }
             ("click" | "fill" | "toggle" | "select", _) => {
-                if self.surface.spec_disabled(key)? {
+                if self.surface.active()?.spec_disabled(key)? {
                     return Err("control is disabled".into());
                 }
                 let (handle, notification) = match (step.command, args) {
                     ("click", []) => {
-                        if let Some((toolbar, id)) = self.surface.toolbar_command(key) {
+                        if let Some((toolbar, id)) = self.surface.active()?.toolbar_command(key) {
                             return self.toolbar_command(toolbar, id);
                         }
-                        let handle = self
-                            .surface
+                        let active = self.surface.active()?;
+                        let handle = active
                             .spec_handle(key)
                             .ok_or("locator is not a native control")?;
-                        if self.surface.kind(key) != Control::Button {
+                        if active.kind(key) != Control::Button {
                             return Err("click requires a push button".into());
                         }
                         (handle, BN_CLICKED)
                     }
-                    ("fill", [value]) => (self.surface.spec_input(key, value)?, EN_CHANGE),
-                    ("select", [value]) => self.surface.spec_choice(key, value)?,
-                    ("toggle", []) => (self.surface.spec_toggle(key)?, BN_CLICKED),
+                    ("fill", [value]) => {
+                        (self.surface.active()?.spec_input(key, value)?, EN_CHANGE)
+                    }
+                    ("select", [value]) => self.surface.active()?.spec_choice(key, value)?,
+                    ("toggle", []) => (self.surface.active()?.spec_toggle(key)?, BN_CLICKED),
                     _ => return Err("invalid control arguments".into()),
                 };
                 if notification == TCN_SELCHANGE {
@@ -1254,7 +1279,7 @@ impl App {
                 }
             }
             ("expect-sort", [expected]) => {
-                let observed = match self.surface.report_sort(key)? {
+                let observed = match self.surface.active()?.report_sort(key)? {
                     None => String::new(),
                     Some((column, up)) => format!("{}{column}", if up { "+" } else { "-" }),
                 };
@@ -1286,11 +1311,9 @@ impl App {
     }
 
     fn grid_step(&mut self, key: Key, command: &str, args: &[&str]) -> Result<()> {
-        let (root, font) = self.surface.grid_coordinates();
-        let (hwnd, grid) = self
-            .surface
-            .grid_mut(key)
-            .ok_or("step requires a data grid")?;
+        let active = self.surface.active_mut()?;
+        let (root, font) = active.grid_coordinates();
+        let (hwnd, grid) = active.grid_mut(key).ok_or("step requires a data grid")?;
         let cell = |grid: &dyn crate::controls::grid::MountedGrid, row: &str, column: &str| {
             let index = number::<usize>(row)?
                 .checked_sub(1)
@@ -1316,13 +1339,13 @@ impl App {
                 if command == "begin-cell" {
                     grid.begin(hwnd, root, font)?;
                 }
-                self.surface.refresh_grid(&self.tree, key)
+                active.refresh_grid(&self.tree, key)
             }
             ("select-cell-range", [first_row, first_column, last_row, last_column]) => {
                 let first = cell(grid, first_row, first_column)?;
                 let last = cell(grid, last_row, last_column)?;
                 grid.select_range(hwnd, first, last)?;
-                self.surface.refresh_grid(&self.tree, key)
+                active.refresh_grid(&self.tree, key)
             }
             ("paste-grid", [text]) => {
                 let clipboard = crate::clipboard::read::ClipboardText::from_text(text);
@@ -1347,10 +1370,8 @@ impl App {
     }
 
     fn report_step(&mut self, key: Key, command: &str, args: &[&str]) -> Result<()> {
-        let (hwnd, report) = self
-            .surface
-            .report(key)
-            .ok_or("step requires a list view")?;
+        let active = self.surface.active()?;
+        let (hwnd, report) = active.report(key).ok_or("step requires a list view")?;
         match (command, args) {
             ("expect-row-selected", [expected]) => {
                 return expect(report.selection(hwnd).unwrap_or(""), *expected);
@@ -1358,7 +1379,7 @@ impl App {
             ("expect-list-rows", rows) => return expect(report.row_keys(hwnd)?.as_slice(), rows),
             _ => {}
         }
-        if self.surface.spec_disabled(key)? {
+        if active.spec_disabled(key)? {
             return Err("control is disabled".into());
         }
         match (command, args) {
@@ -1484,7 +1505,7 @@ impl App {
                 let mut seen = Vec::new();
                 for (surface, key) in self.controls(&wild)?.into_iter().take(12) {
                     self.select_surface(surface)?;
-                    seen.extend(self.surface.spec_label(key, kind));
+                    seen.extend(self.surface.current().and_then(|s| s.spec_label(key, kind)));
                 }
                 return Err(format!(
                     "no control matches {selectors:?}, observed {seen:?}"
@@ -1543,7 +1564,12 @@ impl App {
                         || (expected == "checkbox" && tag == "ui-aggregate-checkbox")
                         || (expected == "text-area" && tag == "textarea"))
                         && (label.is_empty()
-                            || self.surface.spec_label(key, kind).as_deref() == Some(label))
+                            || self
+                                .surface
+                                .current()
+                                .and_then(|s| s.spec_label(key, kind))
+                                .as_deref()
+                                == Some(label))
                 };
                 if matches {
                     found.push(key);

@@ -665,7 +665,8 @@ impl App {
     fn toolbar_command(&mut self, handle: HWND, command: u16) -> Result<()> {
         let Some(key) = self
             .surface
-            .toolbar(handle)
+            .current()
+            .and_then(|surface| surface.toolbar(handle))
             .and_then(|toolbar| toolbar.dispatch(handle, command))
         else {
             return Ok(());
@@ -704,35 +705,37 @@ impl App {
     }
 
     fn command(&mut self, control: HWND, notification: u16) -> Result<()> {
-        if u32::from(notification) == BN_CLICKED && self.surface.calendar_origin(control).is_some()
-        {
+        let selected = self.surface.selected();
+        let Some(surface) = self.surface.at(selected) else {
+            return Ok(());
+        };
+        if u32::from(notification) == BN_CLICKED && surface.calendar_origin(control).is_some() {
             return self.open_calendar(control);
         }
         if u32::from(notification) == EN_KILLFOCUS
-            && let Some(key) = self.surface.grid_key(control)
-            && self
-                .surface
+            && let Some(key) = surface.grid_key(control)
+            && surface
                 .grid(key)
                 .is_some_and(|(_, grid)| grid.editing(control))
         {
             self.focus_departures.insert(key);
             return self.queue_grid();
         }
-        let Some(key) = self.surface.key(control) else {
+        let Some(key) = surface.key(control) else {
             return Ok(());
         };
-        let view_kind = self.surface.kind(key);
+        let view_kind = surface.kind(key);
         use crate::view::Control;
         let (event_name, value) = match (view_kind, u32::from(notification)) {
-            (Control::Edit | Control::TextArea, EN_CHANGE) => ("input", self.surface.input(key)),
+            (Control::Edit | Control::TextArea, EN_CHANGE) => ("input", surface.input(key)),
             (Control::Button, BN_CLICKED) => {
                 if let Some(text) = self.tree.node(key).attr("host-copy") {
-                    if self.surface.spec_disabled(key)?
-                        || self.surface.blocked(self.surface.selected())
-                    {
+                    if surface.spec_disabled(key)? || self.surface.blocked(selected) {
                         return Ok(());
                     }
-                    let (owner, _) = self.surface.grid_coordinates();
+                    let Some(owner) = self.surface.handle(selected) else {
+                        return Ok(());
+                    };
                     let report = self.effects.copy_from_button(owner, text);
                     return self.control_event(key, "host-copy-result", report.into());
                 }
@@ -741,9 +744,13 @@ impl App {
             (
                 Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox,
                 BN_CLICKED,
-            ) => ("change", self.surface.input(key)),
+            ) => ("change", surface.input(key)),
             (kind, code) if kind.is_choice() && kind != Control::Tabs => {
-                let Some(value) = self.surface.choice_event(key, control, code) else {
+                let Some(value) = self
+                    .surface
+                    .at_mut(selected)
+                    .and_then(|surface| surface.choice_event(key, control, code))
+                else {
                     return Ok(());
                 };
                 ("change", value)
@@ -756,7 +763,9 @@ impl App {
                         .node(key)
                         .attr("multiple")
                         .is_some_and(enabled_flag);
-                    let (owner, _) = self.surface.grid_coordinates();
+                    let Some(owner) = self.surface.handle(selected) else {
+                        return Ok(());
+                    };
                     self.queue_dialog(crate::effects::ModalDialog::Open {
                         owner,
                         node,
@@ -769,7 +778,9 @@ impl App {
             (Control::FolderButton, BN_CLICKED) => {
                 if let Some((node, listener)) = self.tree.event(key, "change") {
                     crate::effects::require_file_operations()?;
-                    let (owner, _) = self.surface.grid_coordinates();
+                    let Some(owner) = self.surface.handle(selected) else {
+                        return Ok(());
+                    };
                     self.queue_dialog(crate::effects::ModalDialog::Folder {
                         owner,
                         node,
@@ -808,7 +819,11 @@ impl App {
     }
 
     fn open_calendar(&mut self, button: HWND) -> Result<()> {
-        let Some((origin, _, _)) = self.surface.calendar_origin(button) else {
+        let Some((origin, _, _)) = self
+            .surface
+            .current()
+            .and_then(|s| s.calendar_origin(button))
+        else {
             return Ok(());
         };
         let surface = self.surface.selected();
@@ -821,7 +836,11 @@ impl App {
         if !self.select_key(origin.field) || self.surface.selected() != surface {
             return Ok(());
         }
-        let Some((current, label, date)) = self.surface.calendar_origin(button) else {
+        let Some((current, label, date)) = self
+            .surface
+            .at(surface)
+            .and_then(|s| s.calendar_origin(button))
+        else {
             return Ok(());
         };
         if current.edit != origin.edit || current.field != origin.field {
@@ -872,7 +891,10 @@ impl App {
         if let Some(value) = value
             && self.select_key(origin.field)
             && self.surface.selected() == owner
-            && self.surface.propose_calendar_date(origin, value)
+            && self
+                .surface
+                .at_mut(owner)
+                .is_some_and(|s| s.propose_calendar_date(origin, value))
         {
             self.commit_civil(origin.edit)?;
         }
@@ -880,7 +902,11 @@ impl App {
     }
 
     fn commit_civil(&mut self, handle: HWND) -> Result<bool> {
-        let Some((key, commit)) = self.surface.civil_commit(handle) else {
+        let Some((key, commit)) = self
+            .surface
+            .current_mut()
+            .and_then(|s| s.civil_commit(handle))
+        else {
             return Ok(false);
         };
         match commit {
@@ -888,22 +914,28 @@ impl App {
             CivilCommit::Edited => {}
             CivilCommit::Changed(value) => self.control_event(key, "change", value.to_string())?,
         }
-        if self.select_key(key) && self.surface.spec_handle(key) == Some(handle) {
+        if self.select_key(key)
+            && let Some(surface) = self.surface.current_mut()
+            && surface.spec_handle(key) == Some(handle)
+        {
             if matches!(commit, CivilCommit::Changed(_)) {
                 // The Roc handler may decline the proposed typed value.
-                self.surface.civil_cancel(handle);
+                surface.civil_cancel(handle);
             }
-            self.surface.arrange(&self.tree)?;
-            self.surface.reveal_focus(&self.tree, true)?;
+            surface.arrange(&self.tree)?;
+            surface.reveal_focus(&self.tree, true)?;
         }
         Ok(true)
     }
 
     fn cancel_civil(&mut self, handle: HWND) -> Result<bool> {
-        let changed = self.surface.civil_cancel(handle);
+        let Some(surface) = self.surface.current_mut() else {
+            return Ok(false);
+        };
+        let changed = surface.civil_cancel(handle);
         if changed {
-            self.surface.arrange(&self.tree)?;
-            self.surface.reveal_focus(&self.tree, true)?;
+            surface.arrange(&self.tree)?;
+            surface.reveal_focus(&self.tree, true)?;
         }
         Ok(changed)
     }
@@ -912,9 +944,12 @@ impl App {
         if code != TCN_SELCHANGE {
             return Ok(());
         }
-        if let Some(key) = self.surface.key(source)
-            && self.surface.kind(key) == crate::view::Control::Tabs
-            && let Some(value) = self.surface.choice_event(key, source, code)
+        let Some(surface) = self.surface.current_mut() else {
+            return Ok(());
+        };
+        if let Some(key) = surface.key(source)
+            && surface.kind(key) == crate::view::Control::Tabs
+            && let Some(value) = surface.choice_event(key, source, code)
         {
             self.control_event(key, "change", value)?;
         }
@@ -927,11 +962,15 @@ impl App {
     }
 
     fn slider_changed(&mut self, source: HWND) -> Result<()> {
-        if let Some(key) = self.surface.key(source)
-            && let Some(value) = self.surface.slider_change(key)
-        {
+        let changed = self.surface.current_mut().and_then(|surface| {
+            let key = surface.key(source)?;
+            Some((key, surface.slider_change(key)?))
+        });
+        if let Some((key, value)) = changed {
             self.drain_input()?;
-            if self.select_key(key) && self.surface.spec_handle(key) == Some(source) {
+            if self.select_key(key)
+                && self.surface.current().and_then(|s| s.spec_handle(key)) == Some(source)
+            {
                 self.control_event(key, "change", value.to_string())?;
             }
         }
@@ -958,14 +997,20 @@ impl App {
             })?;
             self.drain_private()?;
         }
-        if self.select_key(key) {
-            self.surface.restore_controlled_value(key)?;
+        if self.select_key(key)
+            && let Some(surface) = self.surface.current_mut()
+        {
+            surface.restore_controlled_value(key)?;
         }
         Ok(())
     }
 
     fn enter(&mut self, focus: HWND, message: Option<&MSG>) -> Result<bool> {
-        let Some(button) = self.surface.default_button(focus, message) else {
+        let Some(button) = self
+            .surface
+            .current()
+            .and_then(|s| s.default_button(focus, message))
+        else {
             return Ok(false);
         };
         // Suppress auto-repeat; normal key release still goes to the focused control.
@@ -980,10 +1025,13 @@ impl App {
     unsafe fn report_notify(&mut self, address: LPARAM) -> Result<()> {
         // SAFETY: A nonzero WM_NOTIFY lParam points to its originating NMHDR.
         let header = unsafe { &*(address as *const NMHDR) };
-        let Some(key) = self.surface.key(header.hwndFrom) else {
+        let Some(surface) = self.surface.current() else {
             return Ok(());
         };
-        let Some((hwnd, report)) = self.surface.report(key) else {
+        let Some(key) = surface.key(header.hwndFrom) else {
+            return Ok(());
+        };
+        let Some((hwnd, report)) = surface.report(key) else {
             return Ok(());
         };
         if !matches!(
@@ -1048,14 +1096,14 @@ impl App {
         if !self.select_key(key) {
             return Ok(());
         }
-        let Some((hwnd, report)) = self.surface.report(key) else {
+        let Some((hwnd, report)) = self.surface.current().and_then(|s| s.report(key)) else {
             return Ok(());
         };
         if report.selection_changed(hwnd) {
             let value = report.selection(hwnd).unwrap_or("").to_owned();
             self.report_event(key, "change", value)?;
             if self.select_key(key)
-                && let Some((hwnd, report)) = self.surface.report(key)
+                && let Some((hwnd, report)) = self.surface.current().and_then(|s| s.report(key))
             {
                 report.restore(hwnd)?;
             }
@@ -1064,7 +1112,7 @@ impl App {
     }
 
     pub(crate) fn report_event(&mut self, key: Key, name: &str, value: String) -> Result<()> {
-        if !self.select_key(key) || self.surface.report(key).is_none() {
+        if !self.select_key(key) || self.surface.current().and_then(|s| s.report(key)).is_none() {
             return Ok(());
         }
         if let Some((node, listener)) = self.tree.event(key, name) {
@@ -1088,7 +1136,8 @@ impl App {
     fn drain_grid(&mut self) -> Result<()> {
         for key in std::mem::take(&mut self.focus_departures) {
             if self.select_key(key)
-                && let Some((hwnd, grid)) = self.surface.grid_mut(key)
+                && let Some(surface) = self.surface.current_mut()
+                && let Some((hwnd, grid)) = surface.grid_mut(key)
             {
                 // SAFETY: Query the focus of the calling UI thread.
                 if !grid.editing(unsafe { GetFocus() }) {
@@ -1113,12 +1162,14 @@ impl App {
             if !self.select_key(key) {
                 continue;
             }
-            if let Some((hwnd, grid)) = self.surface.grid_mut(key) {
-                if let Some(intent) = grid.automation_action(key, hwnd, action)? {
-                    self.deliver_grid(intent)?;
-                } else {
-                    self.surface.refresh_grid(&self.tree, key)?;
-                }
+            let intent = match self.surface.current_mut().and_then(|s| s.grid_mut(key)) {
+                Some((hwnd, grid)) => grid.automation_action(key, hwnd, action)?,
+                None => continue,
+            };
+            if let Some(intent) = intent {
+                self.deliver_grid(intent)?;
+            } else if let Some(surface) = self.surface.current_mut() {
+                surface.refresh_grid(&self.tree, key)?;
             }
         }
         self.surface.select(previous);
@@ -1129,7 +1180,7 @@ impl App {
         if !self.select_key(intent.grid) {
             return Ok(());
         }
-        let Some((_, grid)) = self.surface.grid(intent.grid) else {
+        let Some((_, grid)) = self.surface.current().and_then(|s| s.grid(intent.grid)) else {
             return Ok(());
         };
         if let Some((node, listener, draft)) = grid.resolve(intent) {
@@ -1154,11 +1205,14 @@ impl App {
         ) {
             return Ok(false);
         }
-        let Some(grid_key) = self.surface.grid_key(handle) else {
+        let Some(surface) = self.surface.current_mut() else {
             return Ok(false);
         };
-        let (root, font) = self.surface.grid_coordinates();
-        let (hwnd, grid) = self.surface.grid_mut(grid_key).unwrap();
+        let Some(grid_key) = surface.grid_key(handle) else {
+            return Ok(false);
+        };
+        let (root, font) = surface.grid_coordinates();
+        let (hwnd, grid) = surface.grid_mut(grid_key).unwrap();
         // SAFETY: The key modifiers refer to this UI thread's input queue.
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
         let editing = grid.editing(handle);
@@ -1198,18 +1252,21 @@ impl App {
                 _ => return Ok(false),
             }
         }
-        self.surface.refresh_grid(&self.tree, grid_key)?;
+        surface.refresh_grid(&self.tree, grid_key)?;
         Ok(true)
     }
 
     unsafe fn grid_notify(&mut self, address: LPARAM) -> Result<()> {
         // SAFETY: A nonzero WM_NOTIFY lParam points to an NMHDR.
         let header = unsafe { &*(address as *const NMHDR) };
-        let Some(key) = self.surface.key(header.hwndFrom) else {
+        let Some(surface) = self.surface.current_mut() else {
             return Ok(());
         };
-        let (root, font) = self.surface.grid_coordinates();
-        let Some((hwnd, grid)) = self.surface.grid_mut(key) else {
+        let Some(key) = surface.key(header.hwndFrom) else {
+            return Ok(());
+        };
+        let (root, font) = surface.grid_coordinates();
+        let Some((hwnd, grid)) = surface.grid_mut(key) else {
             return Ok(());
         };
         match header.code {
@@ -1227,12 +1284,16 @@ impl App {
             }
             _ => return Ok(()),
         }
-        self.surface.refresh_grid(&self.tree, key)
+        surface.refresh_grid(&self.tree, key)
     }
 
     fn dropped(&mut self, point: Option<POINT>, paths: Vec<PathBuf>) -> Result<()> {
         let target = point
-            .and_then(|point| self.surface.drop_target(&self.tree, point))
+            .and_then(|point| {
+                self.surface
+                    .current()
+                    .and_then(|s| s.drop_target(&self.tree, point))
+            })
             .unwrap_or(self.surface.selected());
         if let Some((node, listener)) = self.tree.event(target, "drop") {
             self.effects.deliver_paths(node, listener.handler, paths)?;
@@ -1617,11 +1678,22 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
         let focus = unsafe { GetFocus() };
         if plain
             && matches!(key, VK_RETURN | VK_ESCAPE)
-            && (app.surface.editor_composing(focus) || modal::has_open_popup(focus))
+            && (app
+                .surface
+                .at(id)
+                .is_some_and(|s| s.editor_composing(focus))
+                || modal::has_open_popup(focus))
         {
             return Ok((owner, true, false));
         }
-        if key == VK_RETURN && plain && app.surface.calendar_origin(focus).is_some() {
+        if key == VK_RETURN
+            && plain
+            && app
+                .surface
+                .at(id)
+                .and_then(|s| s.calendar_origin(focus))
+                .is_some()
+        {
             if message.lParam & (1 << 30) == 0 {
                 app.open_calendar(focus)?;
             }
@@ -1634,7 +1706,10 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
         // handler can enable a following field or move focus explicitly.
         if key == VK_TAB
             && modifiers <= 1
-            && !app.surface.editor_composing(focus)
+            && !app
+                .surface
+                .at(id)
+                .is_some_and(|s| s.editor_composing(focus))
             && app.commit_civil(focus)?
             && unsafe { GetFocus() } != focus
         {
@@ -1659,15 +1734,16 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
             }
             return Ok((owner, false, true));
         }
-        let native = (key == VK_RETURN
-            && app
-                .surface
-                .key(message.hwnd)
-                .is_some_and(|view| app.surface.report(view).is_some()))
-            || (matches!(
-                key,
-                VK_RETURN | VK_SPACE | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN
-            ) && app.surface.toolbar(message.hwnd).is_some());
+        let native = app.surface.at(id).is_some_and(|surface| {
+            (key == VK_RETURN
+                && surface
+                    .key(message.hwnd)
+                    .is_some_and(|view| surface.report(view).is_some()))
+                || (matches!(
+                    key,
+                    VK_RETURN | VK_SPACE | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN
+                ) && surface.toolbar(message.hwnd).is_some())
+        });
         let handled = if !native && key == VK_RETURN && plain {
             app.enter(focus, Some(message))?
         } else {
@@ -1833,7 +1909,10 @@ pub(crate) unsafe extern "system" fn window_proc(
                             CLOSE_EVENTS => app.drain_closes()?,
                             APPLY_TREE_INTENT => {
                                 if app.select_key(wparam)
-                                    && let Some(intent) = app.surface.tree_intent(wparam)
+                                    && let Some(intent) = app
+                                        .surface
+                                        .current_mut()
+                                        .and_then(|s| s.tree_intent(wparam))
                                 {
                                     app.tree_event(wparam, intent)?;
                                 }
@@ -1897,7 +1976,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                             let source = lparam as HWND;
                             let notification = (wparam >> 16) as u16;
                             if u32::from(notification) == BN_CLICKED
-                                && app.surface.toolbar(source).is_some()
+                                && app.surface.at(id).and_then(|s| s.toolbar(source)).is_some()
                             {
                                 app.toolbar_command(source, wparam as u16)?;
                             } else {
@@ -1906,7 +1985,9 @@ pub(crate) unsafe extern "system" fn window_proc(
                         }
                         APPLY_PENDING_EDIT => {
                             let handle = lparam as HWND;
-                            app.surface.settle_edit(handle);
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                surface.settle_edit(handle);
+                            }
                             if GetFocus() != handle && !composing(handle) {
                                 app.commit_civil(handle)?;
                             }
@@ -1915,11 +1996,12 @@ pub(crate) unsafe extern "system" fn window_proc(
                             let header = &*(lparam as *const NMHDR);
                             match header.code {
                                 TVN_SELCHANGEDW | TVN_ITEMEXPANDINGW | TVN_ITEMEXPANDEDW => {
-                                    if let Some(key) = app.surface.key(header.hwndFrom)
-                                        && app.surface.kind(key) == crate::view::Control::TreeView
+                                    if let Some(surface) = app.surface.at_mut(id)
+                                        && let Some(key) = surface.key(header.hwndFrom)
+                                        && surface.kind(key) == crate::view::Control::TreeView
                                     {
                                         let native = &*(lparam as *const NMTREEVIEWW);
-                                        if app.surface.tree_notification(
+                                        if surface.tree_notification(
                                             key,
                                             header.code,
                                             native.itemNew.hItem,
@@ -1939,8 +2021,10 @@ pub(crate) unsafe extern "system" fn window_proc(
                             }
                         }
                         WM_SIZE => {
-                            app.surface.arrange(&app.tree)?;
-                            app.surface.reveal_focus(&app.tree, true)?;
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                surface.arrange(&app.tree)?;
+                                surface.reveal_focus(&app.tree, true)?;
+                            }
                         }
                         WM_DPICHANGED => {
                             let rect = &*(lparam as *const RECT);
@@ -1953,16 +2037,23 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 rect.bottom - rect.top,
                                 SWP_NOZORDER | SWP_NOACTIVATE,
                             );
-                            app.surface.dpi_changed(&app.tree)?;
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                surface.dpi_changed(&app.tree)?;
+                            }
                             app.surface.sync_icons(id);
                         }
                         WM_HSCROLL if lparam != 0 && !app.driven => {
                             app.slider_changed(lparam as HWND)?
                         }
-                        WM_VSCROLL => app.surface.scroll(&app.tree, wparam as u16, None)?,
+                        WM_VSCROLL => {
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                surface.scroll(&app.tree, wparam as u16, None)?;
+                            }
+                        }
                         WM_MOUSEWHEEL => {
-                            app.surface
-                                .scroll(&app.tree, 0, Some((wparam >> 16) as i16))?
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                surface.scroll(&app.tree, 0, Some((wparam >> 16) as i16))?;
+                            }
                         }
                         WM_DROPFILES if !app.driven => {
                             let (point, files) = paths.unwrap_or_default();
@@ -2177,12 +2268,9 @@ mod turn_tests {
     }
 
     fn texts(app: &App) -> Vec<String> {
+        let surface = app.surface.active().unwrap();
         (0..ROWS)
-            .map(|i| {
-                app.surface
-                    .spec_text(app.tree.key(100 + i).unwrap())
-                    .unwrap()
-            })
+            .map(|i| surface.spec_text(app.tree.key(100 + i).unwrap()).unwrap())
             .collect()
     }
 

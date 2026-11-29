@@ -253,8 +253,9 @@ impl App {
         let hwnd = self
             .input_handle(key)
             .ok_or("key input needs a mounted control")?;
-        if self.surface.kind(key) == Control::Slider {
-            if self.surface.spec_disabled(key)? {
+        let surface = self.surface.active()?;
+        if surface.kind(key) == Control::Slider {
+            if surface.spec_disabled(key)? {
                 return Err("control is disabled".into());
             }
             // SAFETY: The live native trackbar handles the normal key messages.
@@ -288,7 +289,7 @@ impl App {
         let Some(&(_, name)) = KEYS.iter().find(|(code, _)| *code == message.wParam as u16) else {
             return Ok(false);
         };
-        let Some(key) = self.surface.key(message.hwnd) else {
+        let Some(key) = self.surface.current().and_then(|s| s.key(message.hwnd)) else {
             return Ok(false);
         };
         self.key_input(
@@ -310,7 +311,7 @@ pub(crate) fn queue_surface_mouse(hwnd: HWND, message: u32, wparam: WPARAM, lpar
         if app.driven || !app.select_message(hwnd) {
             return;
         }
-        let Some(key) = app.surface.key(hwnd) else {
+        let Some(key) = app.surface.current().and_then(|s| s.key(hwnd)) else {
             return;
         };
         let phase = native::phase(message);
