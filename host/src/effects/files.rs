@@ -565,4 +565,33 @@ mod tests {
 
         assert_eq!(std::fs::read(selected).unwrap(), b"irs");
     }
+
+    #[test]
+    fn handle_box_tracking_reclaims_entries_and_updates_live_count() {
+        let directory = TestDirectory::new();
+        let file = directory.0.join("tracked.txt");
+        std::fs::write(&file, b"payload").unwrap();
+
+        let (_, tokens) = selection(vec![file]).unwrap();
+        let token = tokens[0];
+        let mut sentinel = 0usize;
+        let ptr = (&mut sentinel as *mut usize).cast::<c_void>();
+
+        let before = LIVE_BOXES.load(Ordering::Acquire);
+        register_handle_box(ptr, token);
+        assert!(LIVE_BOXES.load(Ordering::Acquire) > before);
+        assert!(resolve(token).is_ok());
+
+        released_box(ptr);
+        assert!(LIVE_BOXES.load(Ordering::Acquire) <= before + 1);
+        collect_released();
+        assert!(resolve(token).is_err());
+    }
+
+    #[test]
+    fn entry_new_rejects_directories_consistently_with_open_picked() {
+        let directory = TestDirectory::new();
+        assert!(Entry::new(directory.0.clone()).is_err());
+        assert!(Entry::open_picked(&directory.0).is_err());
+    }
 }

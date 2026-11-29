@@ -186,3 +186,86 @@ impl Drop for CivilEdit {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_host::{CONTENT, TestHost};
+    use windows_sys::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
+    use windows_sys::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL;
+
+    const LIGHT: &str = "light;0,120,215;system;system";
+
+    #[test]
+    fn civil_edit_commits_valid_drafts_flags_invalid_ones_and_cancels() {
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-vstack");
+        });
+        // SAFETY: `DEFAULT_GUI_FONT` is a stock GDI object that needs no deletion.
+        let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) as HFONT };
+        let edit = child(
+            host.window(),
+            font,
+            0,
+            w!("EDIT"),
+            WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        )
+        .unwrap();
+        let mut civil = CivilEdit::new(host.window(), edit, font, Kind::Date).unwrap();
+        assert!(civil.chooser.is_some());
+        assert!(!civil.invalid());
+        assert!(!civil.needs_commit(edit));
+        assert!(matches!(civil.commit(edit), Commit::Clean));
+
+        // Typing a valid ISO date produces Commit::Changed.
+        set_text(edit, "2026-03-14");
+        assert!(civil.needs_commit(edit));
+        let committed = match civil.commit(edit) {
+            Commit::Changed(value @ Value::Date { year, month, day }) => {
+                assert_eq!((year, month, day), (2026, 3, 14));
+                value
+            }
+            _ => panic!("expected Commit::Changed(Date)"),
+        };
+        civil.set_value(edit, committed);
+        assert!(!civil.needs_commit(edit));
+
+        // Typing an invalid draft flags invalid and updates the help note.
+        set_text(edit, "not-a-date");
+        assert!(matches!(civil.commit(edit), Commit::Edited));
+        assert!(civil.invalid());
+        assert!(civil.help().contains("Enter a valid date"));
+
+        // Cancelling restores the committed value and clears the invalid state.
+        assert!(civil.cancel(edit));
+        assert!(!civil.invalid());
+        assert!(!civil.needs_commit(edit));
+        assert!(!civil.cancel(edit));
+
+        // Time editors omit the date chooser button and accept ISO times.
+        let time_edit = child(
+            host.window(),
+            font,
+            0,
+            w!("EDIT"),
+            WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        )
+        .unwrap();
+        let mut time_civil = CivilEdit::new(host.window(), time_edit, font, Kind::Time).unwrap();
+        assert!(time_civil.chooser.is_none());
+        set_text(time_edit, "09:45");
+        assert!(matches!(
+            time_civil.commit(time_edit),
+            Commit::Changed(Value::Time {
+                hour: 9,
+                minute: 45
+            })
+        ));
+
+        // SAFETY: Test-owned child edit controls live on this thread.
+        unsafe {
+            DestroyWindow(edit);
+            DestroyWindow(time_edit);
+        }
+    }
+}

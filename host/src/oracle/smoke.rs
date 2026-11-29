@@ -179,12 +179,12 @@ fn mutated_streams_never_panic_or_corrupt_the_tree() {
         let pick = rng.index(seeds.len());
         let (label, base) = &seeds[pick];
         let (_, other) = rng.pick(&seeds);
-        // A window of whole commands from the start, at most 4 KiB, so
-        // each case stays cheap and later commands find their parents.
+        // A window of whole commands from the start, up to 64 KiB so full
+        // recorded corpus streams are exercised without truncation.
         let end = boundaries[pick]
             .iter()
             .copied()
-            .take_while(|&end| end <= 4096)
+            .take_while(|&end| end <= 65_536)
             .last()
             .unwrap_or(0);
         let base = &base[..end.max(base.len().min(64))];

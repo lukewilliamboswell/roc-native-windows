@@ -352,3 +352,93 @@ pub(crate) fn peak_working_set() -> u64 {
         0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_host::{CONTENT, TestHost};
+    use crate::win32::wide;
+    use crate::work::measure;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER};
+
+    const LIGHT: &str = "light;0,120,215;system;system";
+
+    #[test]
+    fn shadow_counts_redundant_writes_and_forgets_on_reset() {
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Initial");
+        });
+        let hwnd = host.handle(3);
+        let text = wide("Shadowed");
+
+        let (_, first) = measure(|| {
+            set_text(hwnd, &text);
+            set_window_pos(
+                hwnd,
+                std::ptr::null_mut(),
+                4,
+                6,
+                80,
+                20,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        });
+        assert_eq!(first.get(Op::SetText), 1);
+        assert_eq!(first.get(Op::SetTextRedundant), 0);
+        assert_eq!(first.get(Op::SetWindowPos), 1);
+        assert_eq!(first.get(Op::SetWindowPosRedundant), 0);
+
+        let (_, repeated) = measure(|| {
+            set_text(hwnd, &text);
+            set_window_pos(
+                hwnd,
+                std::ptr::null_mut(),
+                4,
+                6,
+                80,
+                20,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        });
+        assert_eq!(repeated.get(Op::SetTextRedundant), 1);
+        assert_eq!(repeated.get(Op::SetWindowPosRedundant), 1);
+
+        let (_, after_forget) = measure(|| {
+            forget(hwnd);
+            set_text(hwnd, &text);
+            set_window_pos(
+                hwnd,
+                std::ptr::null_mut(),
+                4,
+                6,
+                80,
+                20,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        });
+        assert_eq!(after_forget.get(Op::SetTextRedundant), 0);
+        assert_eq!(after_forget.get(Op::SetWindowPosRedundant), 0);
+    }
+
+    #[test]
+    fn covered_suppresses_whole_window_invalidations_and_restores_outer_state() {
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Covered");
+        });
+        let hwnd = host.handle(3);
+
+        let (_, work) = measure(|| {
+            covered(true, || {
+                invalidate(hwnd, false);
+                invalidate(hwnd, true);
+                covered(false, || {
+                    invalidate(hwnd, false);
+                });
+                invalidate(hwnd, true);
+            });
+            invalidate(hwnd, false);
+        });
+        assert_eq!(work.get(Op::Invalidate), 2);
+        assert_eq!(work.get(Op::InvalidateErase), 0);
+    }
+}

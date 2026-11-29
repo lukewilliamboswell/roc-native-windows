@@ -336,3 +336,62 @@ extern "C" fn roc_crashed(ptr: *const u8, length: usize) -> ! {
     }
     std::process::exit(1);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocation_layout_preserves_alignment_and_header() {
+        for alignment in [1usize, 2, 4, 8, 16, 32, 64] {
+            for size in [0usize, 1, 7, 16, 257] {
+                let (layout, header) = allocation_layout(size, alignment);
+                assert!(layout.align() >= alignment.max(16));
+                assert!(header >= size_of::<Allocation>());
+                assert_eq!(header % layout.align(), 0);
+                assert!(layout.size() >= header + size.max(1));
+            }
+        }
+    }
+
+    #[test]
+    fn roc_alloc_realloc_and_dealloc_preserve_data_and_alignment() {
+        for alignment in [1usize, 8, 16, 32, 64] {
+            let ptr = roc_alloc(24, alignment).cast::<u8>();
+            assert!(!ptr.is_null());
+            assert_eq!((ptr as usize) % alignment.max(16), 0);
+            // SAFETY: `ptr` was just allocated for 24 bytes.
+            unsafe {
+                for i in 0..24 {
+                    ptr.add(i).write(i as u8 + 1);
+                }
+                let grown = roc_realloc(ptr.cast(), 96, alignment).cast::<u8>();
+                assert_eq!((grown as usize) % alignment.max(16), 0);
+                assert_eq!(
+                    slice::from_raw_parts(grown, 24),
+                    &(1u8..=24).collect::<Vec<_>>()[..]
+                );
+
+                let shrunk = roc_realloc(grown.cast(), 10, alignment).cast::<u8>();
+                assert_eq!((shrunk as usize) % alignment.max(16), 0);
+                assert_eq!(
+                    slice::from_raw_parts(shrunk, 10),
+                    &(1u8..=10).collect::<Vec<_>>()[..]
+                );
+
+                roc_dealloc(shrunk.cast(), alignment);
+                // Null deallocation must be a safe no-op.
+                roc_dealloc(null_mut(), alignment);
+            }
+        }
+    }
+
+    #[test]
+    fn owned_bytes_round_trips_and_releases_cleanly() {
+        assert!(RocList::owned_bytes(&[]).bytes().is_empty());
+        let list = RocList::owned_bytes(b"roc-native-windows");
+        assert_eq!(list.bytes(), b"roc-native-windows");
+        // SAFETY: We hold the sole reference to this host-allocated list.
+        unsafe { list.release_bytes() };
+    }
+}
