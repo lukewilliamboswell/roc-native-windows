@@ -118,14 +118,28 @@ check! = |roc| {
 			app_tool!(roc, "examples/${example}", ["fuzz", "--check"])?
 		}
 	}
-	app_tool!(roc, "tests/native-input", ["test", "--check"])?
-	build!(roc)
+	app_tool!(roc, "tests/native-input", ["test", "--check"])
 }
 
-app_tool! = |roc, dir, args| {
-	cmd = command(roc, ["../../cli/windows.roc", "--"].concat(args)).cwd(Path.utf8(dir)).env("ROC_WINDOWS_ROC", OsStr.from_str(roc))
-	run!(cmd, "${dir}: ${Str.join_with(args, " ")}")
+# Every app command fails on Roc warnings (ROC_WINDOWS_STRICT). When
+# ROC_WINDOWS_PLATFORM_BUNDLE names a bundle URL, it replaces this
+# checkout's platform source, so apps build against one prebuilt host.
+app_tool! = |roc, dir, args| run!(app_command!(roc, dir, args), "${dir}: ${Str.join_with(args, " ")}")
+
+app_command! = |roc, dir, args| {
+	cmd = command(roc, ["../../cli/windows.roc", "--"].concat(args))
+		.cwd(Path.utf8(dir))
+		.env("ROC_WINDOWS_ROC", OsStr.from_str(roc))
+		.env("ROC_WINDOWS_STRICT", OsStr.from_str("1"))
+	if bundle_url!().is_empty() {
+		cmd
+	} else {
+		source = Path.absolute!(Path.utf8("platform/main.roc")).map_ok(Path.display) ?? "platform/main.roc"
+		cmd.env("ROC_WINDOWS_PLATFORM_SOURCE", OsStr.from_str(source))
+	}
 }
+
+bundle_url! = || Env.var_str!("ROC_WINDOWS_PLATFORM_BUNDLE") ?? ""
 
 # With `verify`, every spec step is also compared with a fresh mount of the
 # same tree (ROC_WINDOWS_SPEC_VERIFY=fresh). See docs/contributing.adoc.
@@ -143,10 +157,7 @@ test_native! = |roc, options, verify| {
 }
 
 spec_tool! = |roc, dir, args, mode| {
-	cmd = command(roc, ["../../cli/windows.roc", "--"].concat(args))
-		.cwd(Path.utf8(dir))
-		.env("ROC_WINDOWS_ROC", OsStr.from_str(roc))
-		.env("ROC_WINDOWS_SPEC_VERIFY", OsStr.from_str(mode))
+	cmd = app_command!(roc, dir, args).env("ROC_WINDOWS_SPEC_VERIFY", OsStr.from_str(mode))
 	run!(cmd, "${dir}: ${Str.join_with(args, " ")}")
 }
 
@@ -163,23 +174,25 @@ check_glue! = |roc| {
 	step!("roc-stable", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
 }
 
+# Cross-build every app with the Roc dev backend. With a bundle URL in
+# ROC_WINDOWS_PLATFORM_BUNDLE the apps use its hosts, so none are built here.
 build! = |roc| {
-	hosts!()?
-	system = System.target!()
-	files_profile = match system.os() {
-		# The pinned compiler can exhaust Linux runner memory specializing Files.
-		Linux(_) => ["--profile", "size"]
-		_ => []
+	if bundle_url!().is_empty() {
+		hosts!()?
 	}
 	for target in windows_targets {
 		# The benchmark runs only locally on x64, so it is not built for ARM64.
 		for example in examples.drop_if(|name| name == "bench" and target.roc != "x64mingw") {
-			args = ["build", "--target", target.roc]
-			app_tool!(roc, "examples/${example}", if (example == "files") args.concat(files_profile) else args)?
-			check_linked_features!("examples/${example}/build/${target.roc}/${example}.exe", example)?
+			app_tool!(roc, "examples/${example}", ["build", "--target", target.roc, "--profile", "dev"])?
 		}
-		app_tool!(roc, "tests/native-input", ["build", "--target", target.roc])?
-		check_linked_features!("tests/native-input/build/${target.roc}/native-input.exe", "native-input")?
+		app_tool!(roc, "tests/native-input", ["build", "--target", target.roc, "--profile", "dev"])?
+	}
+	# The dev backend links every host feature, so feature gating is checked
+	# on optimized builds: one app without optional features, one with
+	# WinHTTP and one with Direct3D.
+	for example in ["starter", "http", "files"] {
+		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
+		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
 	Ok({})
 }

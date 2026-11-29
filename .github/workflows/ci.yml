@@ -27,25 +27,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-    # macOS and Linux build every example for both Windows targets.
-    timeout-minutes: ${{ matrix.runner == 'windows-2025' && 30 || 75 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS source checks
-            runner: macos-15
-            task: check
-          - name: Linux cross-build
-            runner: ubuntu-24.04
-            task: build
-          - name: Windows x64 behavior
-            runner: windows-2025
-            # The native and UI Automation suites build their own executables.
-            task: bundle
+  # Build both hosts and the platform bundle once. Every later job builds and
+  # tests apps against this bundle, the artifact a release would ship.
+  platform:
+    name: Build the platform bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -64,27 +51,111 @@ jobs:
           version: 0.17.1
       - name: Install the repository Rust toolchain
         run: rustup show
-      - name: Run the Blueprint source or build checks
-        id: build
-        run: blueprint run ${{ matrix.task }}
+      - name: Bundle the platform and both hosts
+        run: blueprint run bundle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: platform-bundle
+          path: dist/platform/*.tar.zst
+          if-no-files-found: error
+
+  # Formatting, clippy, Rust and Roc tests, and Roc checks of every app with
+  # warnings as errors. No hosts or app executables are built here.
+  source:
+    name: Source checks
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+        with:
+          cache: 'true'
+          cache-workload: windows-platform
+      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+        with:
+          version: nightly
+          nightly-tag: nightly-2026-11-26-890d6c8
+          cache: 'false'
+      - name: Install the repository Rust toolchain
+        run: rustup show
+      - name: Run the source checks
+        run: blueprint run check
+
+  cross-build:
+    name: Linux cross-build
+    needs: platform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+        with:
+          cache: 'true'
+          cache-workload: windows-platform
+      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+        with:
+          version: nightly
+          nightly-tag: nightly-2026-11-26-890d6c8
+          cache: 'false'
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: platform-bundle
+          path: dist/platform
+      - name: Serve the platform bundle
+        shell: bash
+        run: tests/serve-bundle.sh dist/platform
+      - name: Cross-build every app against the bundle
+        run: blueprint run build
+
+  windows:
+    name: Windows x64 behavior
+    needs: platform
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+        with:
+          cache: 'true'
+          cache-workload: windows-platform
+      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+        with:
+          version: nightly
+          nightly-tag: nightly-2026-11-26-890d6c8
+          cache: 'false'
+      - name: Install the repository Rust toolchain
+        run: rustup show
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: platform-bundle
+          path: dist/platform
+      - name: Serve the platform bundle
+        id: serve
+        shell: pwsh
+        run: tests/serve-bundle.ps1 -Directory dist/platform
       - name: Run Windows host unit tests
-        if: runner.os == 'Windows'
         run: cargo test --locked --manifest-path host/Cargo.toml
       - name: Run Windows installer tests
-        if: runner.os == 'Windows'
         run: cargo test --locked --manifest-path packaging/Cargo.toml
       - name: Run native Windows scenarios
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.conclusion == 'success' }}
+        if: ${{ !cancelled() && steps.serve.conclusion == 'success' }}
         run: blueprint run test-native -- --target x64mingw
       - name: Verify native scenarios against a fresh mount
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.conclusion == 'success' }}
+        if: ${{ !cancelled() && steps.serve.conclusion == 'success' }}
         run: blueprint run test-native-verify -- --target x64mingw
       - name: Probe Windows UI Automation
-        if: ${{ !cancelled() && runner.os == 'Windows' && inputs.accessibility && steps.build.conclusion == 'success' }}
-        run: blueprint run test-accessibility -- -FreshStarter -BuildProfile size
+        if: ${{ !cancelled() && inputs.accessibility && steps.serve.conclusion == 'success' }}
+        run: blueprint run test-accessibility -- -FreshStarter -BuildProfile dev
 
   stage-windows:
     name: Stage Windows validation artifacts
+    needs: platform
     if: inputs.windows_arm || inputs.standalone
     runs-on: macos-15
     timeout-minutes: 45
@@ -100,14 +171,16 @@ jobs:
           version: nightly
           nightly-tag: nightly-2026-11-26-890d6c8
           cache: 'false'
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
       - name: Install the repository Rust toolchain
         run: rustup show
-      - name: Bundle the Windows platform
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         id: bundle
-        run: roc scripts/build.roc -- bundle
+        with:
+          name: platform-bundle
+          path: dist/platform
+      - name: Serve the platform bundle
+        shell: bash
+        run: tests/serve-bundle.sh dist/platform
       - name: Stage the standalone release preview
         id: preview
         if: ${{ !cancelled() && inputs.standalone && steps.bundle.conclusion == 'success' }}
@@ -144,14 +217,14 @@ jobs:
             compiler=$(command -v roc)
             launcher="$PWD/cli/windows.roc"
             for app in examples/{starter,counter,todos,workers,files,http,appearance} tests/accessibility/progress; do
-              (cd "$app" && "$compiler" "$launcher" -- build --target arm64mingw --profile size)
+              (cd "$app" && "$compiler" "$launcher" -- build --target arm64mingw --profile dev)
               destination="$staging/accessibility/${app##*/}"
               mkdir -p "$destination"
               cp -R "$app/build/arm64mingw/." "$destination/"
             done
             generated="$RUNNER_TEMP/reading-list"
             "$compiler" "$launcher" -- init --platform platform/main.roc "$generated"
-            (cd "$generated" && "$compiler" windows.roc -- build --target arm64mingw --profile size)
+            (cd "$generated" && "$compiler" windows.roc -- build --target arm64mingw --profile dev)
             mkdir -p "$staging/accessibility/fresh-starter"
             cp -R "$generated/build/arm64mingw/." "$staging/accessibility/fresh-starter/"
           fi

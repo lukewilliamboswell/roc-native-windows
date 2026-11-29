@@ -1,7 +1,7 @@
 param(
     [string] $Roc = "roc",
     [ValidateSet("x64mingw", "arm64mingw")] [string] $Target,
-    [ValidateSet("speed", "size")] [string] $BuildProfile = "speed",
+    [ValidateSet("dev", "size", "speed")] [string] $BuildProfile = "dev",
     [ValidateSet("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress")] [string[]] $Example,
     [string] $Starter,
     [switch] $FreshStarter,

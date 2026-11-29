@@ -26,9 +26,15 @@ emulation and pass `--target arm64mingw` to test native ARM64 executables.
 The task runs Roc expects and the app's specs where present.
 
 For host changes on Windows, install Rustup and Zig 0.17.1. Run
-`blueprint run build` to rebuild the local link inputs and examples.
-`blueprint run check` also links and runs Cargo tests with your native
-Rust toolchain. Install the linker for that toolchain if Cargo needs it.
+`blueprint run build` to rebuild the local link inputs and cross-build the
+examples with the Roc dev backend.
+
+Run `blueprint run check` before opening or updating a pull request. It
+checks formatting, runs Clippy with warnings denied and the Cargo tests
+with your native Rust toolchain, and checks every app and its expects with
+Roc warnings treated as errors. It builds no hosts or app executables, so
+it finishes in a few minutes. Install the linker for your toolchain if
+Cargo needs it.
 Run `blueprint run bundle` from a checkout with spaces in its path as part
 of the first native contributor verification.
 
@@ -37,7 +43,7 @@ To develop one example interactively, open PowerShell at the repository root.
 [source,powershell]
 ----
 Set-Location examples/starter
-roc ../../cli/windows.roc -- run --target x64mingw
+roc ../../cli/windows.roc -- dev --target x64mingw
 ----
 
 When verifying a release, use the same staged bundle on each architecture
@@ -45,9 +51,12 @@ and bootstrap a fresh project with an empty Roc package cache. Use an
 interactive Windows desktop for capture. Check focus, DPI, Narrator,
 file dialogs, networking and workers. Install, start, upgrade and uninstall
 the MSI on a clean machine. Cross-builds and Wine compatibility checks
-provide separate evidence from native Windows runs. Hosted CI runs the
-source checks on macOS, cross-builds on Linux, and checks the Win32
-behavior scenarios on Windows x64. Run the interactive desktop
+provide separate evidence from native Windows runs. Hosted CI builds both
+hosts and the platform bundle once on Linux. Every later job builds and
+tests the apps against that bundle, served on loopback, so they all use
+the hosts a release would ship. CI runs the source checks on macOS,
+cross-builds every app with the Roc dev backend on Linux, and checks the
+Win32 behavior scenarios on Windows x64. Run the interactive desktop
 checks below for Narrator, input focus, and display settings.
 The workflow's manual options run the external UI Automation probe and
 native ARM64 scenarios. The macOS runner stages ARM64 apps and scenario
@@ -353,8 +362,7 @@ benchmark reports them and never gates on them.
 The budget sentry watches every native sync of a running app and logs
 any whose work is out of proportion to its change. It is on in dev
 builds (`windows.roc dev`, whose executable carries the development
-marker) and in `windows.roc run`, which sets `ROC_HOST_BUDGET_SENTRY=1`
-for the app. A shipped app never runs it, and spec runs leave it off
+marker). A shipped app never runs it, and spec runs leave it off
 because specs assert their own budgets. Set `ROC_HOST_BUDGET_SENTRY=0`
 to silence it, or `=1` to turn it on for any build. Off, it costs one
 branch per sync. On, it copies the counters before and after each sync.
