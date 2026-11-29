@@ -58,7 +58,8 @@ Ui := [].{
 				Engine.element(
 					"ui-status-bar",
 					[Engine.attr_s("text", bar.text)],
-					bar.trailing.map(
+					fresh_map(
+						bar.trailing,
 						|item| Engine.element(
 							"ui-status-part",
 							[Engine.attr_s("text", item.text), Engine.attr("width", item.width.to_str())],
@@ -294,7 +295,8 @@ Ui := [].{
 	## A native command group that wraps as its width changes.
 	toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)) -> Elem(ctx)
 	toolbar = |props, items| {
-		children = items.map(
+		children = fresh_map(
+			items,
 			|item| match item {
 				ToolbarCommand(command) => command
 				ToolbarSeparator => Engine.element("ui-toolbar-separator", [], [])
@@ -713,7 +715,7 @@ Ui := [].{
 
 	## Radio buttons with fixed labels, always available.
 	radios : List(Choice) -> List(Radio(ctx))
-	radios = |choices| choices.map(|choice| Ui.radio(choice.key, Engine.const(choice.label), {}))
+	radios = |choices| fresh_map(choices, |choice| Ui.radio(choice.key, Engine.const(choice.label), {}))
 
 	RadioGroupProps(ctx) := {
 		label : Signal(ctx, Str),
@@ -734,7 +736,7 @@ Ui := [].{
 				Engine.attr_s("selected", props.selected),
 				Engine.on("change", props.on_select),
 			],
-			fresh_elements(
+			fresh_map(
 				items,
 				|item| Engine.element(
 					"ui-choice",
@@ -863,7 +865,7 @@ Ui := [].{
 
 	## Tabs with fixed labels.
 	tab_list : List(Choice) -> List(Tab(ctx))
-	tab_list = |choices| choices.map(|choice| Ui.tab(choice.key, Engine.const(choice.label)))
+	tab_list = |choices| fresh_map(choices, |choice| Ui.tab(choice.key, Engine.const(choice.label)))
 
 	## A native tab strip with an app-owned selection and active page.
 	TabsProps(ctx) := {
@@ -882,7 +884,7 @@ Ui := [].{
 				Engine.attr_s("selected", props.selected),
 				Engine.on("change", props.on_select),
 			],
-			fresh_elements(items, |item| Engine.element("ui-choice", [Engine.attr("key", item.key), Engine.attr_s("label", item.label)], []))
+			fresh_map(items, |item| Engine.element("ui-choice", [Engine.attr("key", item.key), Engine.attr_s("label", item.label)], []))
 				.append(Engine.element("ui-tab-panel", [], [page])),
 		)
 
@@ -963,7 +965,7 @@ Ui := [].{
 				Engine.attr_s("sort", props.sort.map(sort_word)),
 				Engine.on("change", props.on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
 			].concat(activate).concat(press),
-			props.columns.map(list_column).concat(rows),
+			fresh_map(props.columns, list_column).concat(rows),
 		)
 	}
 
@@ -1008,7 +1010,7 @@ Ui := [].{
 			Ignore => attrs
 			Handle(handler) => attrs.append(Engine.on("grid-paste", handler.from_payload_by(Engine.const({}), |_, payload| grid_paste_from_payload(payload))))
 		}
-		Engine.element("ui-data-grid", with_paste, props.columns.map(list_column).append(rows))
+		Engine.element("ui-data-grid", with_paste, fresh_map(props.columns, list_column).append(rows))
 	}
 
 	## An edit intent carries the entire draft from the native text editor.
@@ -1267,15 +1269,15 @@ selection_key = |selection| match selection {
 selection_from_key : Str -> Ui.Selection
 selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
 
-## One element per item, built into a new list. Radio groups and tab strips
-## use this instead of `List.map`: with Roc nightly-2026-11-26-890d6c8's
+## One value per item, built into a new list. The platform uses this
+## instead of `List.map` wherever it builds elements, radios or tabs: with Roc nightly-2026-11-26-890d6c8's
 ## LLVM backend and lambda-set specialization (`--opt=speed`, and `size`
 ## with `--specialize=yes`), `List.map` over a uniquely owned list of
 ## `Radio` (160 bytes) to `Elem` (240 bytes) takes the in-place reuse path,
 ## so the third element is written past the list's allocation and the app
 ## dies at mount with a heap corruption. The fold never reuses the input.
-fresh_elements : List(item), (item -> Elem(ctx)) -> List(Elem(ctx))
-fresh_elements = |items, element| items.fold(List.with_capacity(items.len()), |built, item| built.append(element(item)))
+fresh_map : List(item), (item -> out) -> List(out)
+fresh_map = |items, make| items.fold(List.with_capacity(items.len()), |built, item| built.append(make(item)))
 
 choice_control : Engine.Tag, Signal(ctx, Str), Elem(ctx), Signal(ctx, Ui.Selection), HandlerOf(ctx, Ui.Selection), Signal(ctx, Bool), U32 -> Elem(ctx)
 choice_control = |tag, label, choices, selected, on_select, enabled, rows|
