@@ -1,0 +1,960 @@
+//! Layout adapter (Nodes, Hdc), scrolling, arrange, and >32,767px coordinate parking.
+
+use super::*;
+
+impl Surface {
+    pub(crate) fn dialog_size(&self, tree: &Tree) -> (i32, i32) {
+        // SAFETY: The surface owns the live HWND and font on its UI thread.
+        let dc = unsafe { GetDC(self.window) };
+        let width = scale(self.dpi, 480);
+        if dc.is_null() {
+            return (width, scale(self.dpi, 320));
+        }
+        // SAFETY: Re-select the original font before returning the DC.
+        let previous = unsafe { SelectObject(dc, self.font) };
+        let nodes = self.nodes(tree);
+        let mut measure = Hdc {
+            dc,
+            selected: self.font,
+            views: &self.views,
+        };
+        let (_, height) =
+            Layout::new(&nodes, &mut measure, self.dpi).measure_root(self.content, width);
+        unsafe {
+            SelectObject(dc, previous);
+            ReleaseDC(self.window, dc);
+        }
+        (width, height.max(scale(self.dpi, 96)))
+    }
+    /// Refresh a data grid after navigation or a click: its status line,
+    /// editor and automation. Only a status line that wraps to a new
+    /// height changes the layout, so only then lay out the window again.
+    pub(crate) fn refresh_grid(&mut self, tree: &Tree, key: Key) -> Result<()> {
+        let Some((view, Some((width, height)))) = self
+            .views
+            .get(&key)
+            .filter(|view| view.grid.is_some())
+            .map(|view| (view, view.grid_placed))
+        else {
+            return self.arrange(tree);
+        };
+        let status = view.grid.as_ref().unwrap().status_text();
+        // SAFETY: The window owns the device context until ReleaseDC below.
+        let dc = unsafe { GetDC(self.window) };
+        if dc.is_null() {
+            return self.arrange(tree);
+        }
+        // SAFETY: Re-select the original font before returning the DC.
+        let previous = unsafe { SelectObject(dc, self.font) };
+        self.text_cache.begin(native::font_epoch());
+        let mut measure = Cached {
+            inner: Hdc {
+                dc,
+                selected: self.font,
+                views: &self.views,
+            },
+            cache: &mut self.text_cache,
+        };
+        let wrapped = crate::layout::grid_status_height(
+            &mut measure,
+            TextId::new(key, crate::layout::Slot::Status),
+            Font(self.font as usize),
+            &status,
+            width,
+            self.dpi,
+        );
+        // SAFETY: Restore the DC's font and return it.
+        unsafe {
+            SelectObject(dc, previous);
+            ReleaseDC(self.window, dc);
+        }
+        // The status text changed outside a sync, so the next sync must
+        // not compare against the fingerprint it had before.
+        self.prints.remove(&key);
+        if wrapped != height {
+            return self.arrange(tree);
+        }
+        let view = self.views.get_mut(&key).unwrap();
+        let grid = view.grid.as_mut().unwrap();
+        let status = grid.arrange(view.handle, self.window, self.font, height)?;
+        if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
+            theme::set_colors(status, view.chrome.0, view.chrome.1, text, dark, false);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn scroll(&mut self, tree: &Tree, request: u16, wheel: Option<i16>) -> Result<()> {
+        let scroll = self.scroll_info(SIF_ALL);
+        let position = if let Some(wheel) = wheel {
+            self.wheel_delta += i32::from(wheel);
+            let lines = self.wheel_delta / 120;
+            self.wheel_delta %= 120;
+            self.scroll_position - lines * scale(self.dpi, 48)
+        } else {
+            let page = scroll.nPage as i32;
+            let line = scale(self.dpi, 18);
+            match i32::from(request) {
+                SB_LINEUP => self.scroll_position - line,
+                SB_LINEDOWN => self.scroll_position + line,
+                SB_PAGEUP => self.scroll_position - page,
+                SB_PAGEDOWN => self.scroll_position + page,
+                SB_THUMBTRACK | SB_THUMBPOSITION => scroll.nTrackPos,
+                SB_TOP => 0,
+                SB_BOTTOM => scroll.nMax,
+                _ => return Ok(()),
+            }
+        };
+        let _ = tree;
+        self.scroll_to(position)
+    }
+
+    /// Scroll the content to `position` without laying it out again. The
+    /// layout and every control's place within it are unchanged, so one
+    /// `ScrollWindowEx` shifts the pixels and moves every child window,
+    /// and only the strip it uncovers repaints. The status bar is a child
+    /// too, so it moves back.
+    pub(super) fn scroll_to(&mut self, position: i32) -> Result<()> {
+        let position = position.clamp(0, self.scroll_extent);
+        let delta = self.scroll_position - position;
+        if delta == 0 {
+            return Ok(());
+        }
+        self.scroll_position = position;
+        let info = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_POS,
+            nPos: position,
+            ..SCROLLINFO::default()
+        };
+        native::set_scroll_info(self.window, SB_VERT, &info, true);
+        let mut client = RECT::default();
+        // SAFETY: The client rectangle and app HWND are live.
+        unsafe { GetClientRect(self.window, &mut client) };
+        let page = RECT {
+            bottom: self.page_height.min(client.bottom),
+            ..client
+        };
+        native::scroll_children(self.window, 0, delta, &page);
+        let moved = settle_far(self.window, delta, self.page_height);
+        for view in self.views.values_mut() {
+            if let Some(placed) = &mut view.combo_position {
+                placed.2 += delta;
+            }
+            if let Some(grid) = &mut view.grid {
+                // A far grid's status line followed the grid's clamped
+                // place, so it follows the grid again once that moves.
+                if moved.contains(&view.handle)
+                    && let Some((_, status_height)) = view.grid_placed
+                {
+                    grid.arrange(view.handle, self.window, self.font, status_height)?;
+                }
+                grid.position_editor(view.handle, self.window);
+                grid.publish_automation(view.handle);
+            }
+        }
+        if let Some(status) = &mut self.status {
+            status.arrange(
+                client.right,
+                client.bottom,
+                self.dpi,
+                self.preferences.text_scale,
+            )?;
+            // The round trip leaves the bar's lowest rows stale.
+            native::invalidate(status.handle, true);
+        }
+        Ok(())
+    }
+
+    pub(super) fn scroll_info(&self, mask: u32) -> SCROLLINFO {
+        scroll_info(self.window, mask)
+    }
+
+    pub(super) fn nodes<'a>(&'a self, tree: &'a Tree) -> Nodes<'a> {
+        Nodes {
+            tree,
+            views: &self.views,
+            font: self.font,
+            dpi: self.dpi,
+        }
+    }
+
+    /// Lay the window out again from scratch, as a resize, a DPI or font
+    /// change, or a change made outside a sync needs.
+    pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
+        self.layout_memo.clear();
+        self.place(tree).map(drop)
+    }
+
+    /// Lay the window out, reusing the measurements and placements of
+    /// nodes whose layout did not change, and arrange only the controls
+    /// whose placement changed. Returns the keys it arranged.
+    pub(super) fn place(&mut self, tree: &Tree) -> Result<Vec<Key>> {
+        let _span = work::span(work::Span::Arrange);
+        work::count(Op::Arrange);
+        // SAFETY: The window owns the device context until ReleaseDC below.
+        let dc = unsafe { GetDC(self.window) };
+        if dc.is_null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: Re-select the original font before returning the DC.
+        let previous = unsafe { SelectObject(dc, self.font) };
+        let epoch = native::font_epoch();
+        if epoch != self.memo_epoch {
+            self.layout_memo.clear();
+            self.memo_epoch = epoch;
+        }
+        self.text_cache.begin(epoch);
+        // A layout from scratch reads every text, so it can drop the rest.
+        let fresh = self.layout_memo.is_empty();
+        let arranged_at = self.scroll_position;
+        let memo = std::mem::take(&mut self.layout_memo);
+        let nodes = Nodes {
+            tree,
+            views: &self.views,
+            font: self.font,
+            dpi: self.dpi,
+        };
+        let mut measure = Cached {
+            inner: Hdc {
+                dc,
+                selected: self.font,
+                views: &self.views,
+            },
+            cache: &mut self.text_cache,
+        };
+        let mut layout = Layout::resume(&nodes, &mut measure, self.dpi, memo);
+        let window = self.window;
+        let (status, scroll_position) = (&mut self.status, &mut self.scroll_position);
+        let (scroll_extent, page_height) = (&mut self.scroll_extent, &mut self.page_height);
+        let (dpi, text_scale, content) = (self.dpi, self.preferences.text_scale, self.content);
+        // The scrollbar shows only while content overflows. Showing or
+        // hiding it changes the client width, so lay out again at the new
+        // width; the layout keeps its measurements between widths.
+        // Narrower content is never shorter, so this settles.
+        // Returns the last width's changes, and whether an earlier width was
+        // laid out too.
+        let mut place = || -> Result<(Vec<Change>, bool)> {
+            let mut changes = Vec::new();
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    changes.clear();
+                }
+                let mut client = RECT::default();
+                // SAFETY: The client rectangle and app HWND are live.
+                unsafe { GetClientRect(window, &mut client) };
+                let reserved = match status {
+                    Some(status) => status.arrange(client.right, client.bottom, dpi, text_scale)?,
+                    None => 0,
+                };
+                let content_height = client.bottom - reserved;
+                let height = layout
+                    .place_changes(content, client.right.max(1), &mut changes)
+                    .1;
+
+                let height = height.max(1);
+                *scroll_extent = (height - content_height).max(0);
+                *page_height = content_height;
+                *scroll_position = (*scroll_position).clamp(0, *scroll_extent);
+                let scroll = SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                    nMin: 0,
+                    nMax: height - 1,
+                    nPage: content_height.max(0) as u32,
+                    nPos: *scroll_position,
+                    ..SCROLLINFO::default()
+                };
+                let current = scroll_info(window, SIF_RANGE | SIF_PAGE | SIF_POS);
+                let mut after = client;
+                if (current.nMin, current.nMax, current.nPage, current.nPos)
+                    != (scroll.nMin, scroll.nMax, scroll.nPage, scroll.nPos)
+                {
+                    native::set_scroll_info(window, SB_VERT, &scroll, true);
+                    // SAFETY: The window owns its standard scrollbar.
+                    unsafe { GetClientRect(window, &mut after) };
+                }
+                if after.right == client.right && after.bottom == client.bottom {
+                    return Ok((changes, attempt > 0));
+                }
+            }
+            Ok((changes, true))
+        };
+        let placed = place();
+        let memo = layout.into_memo();
+        // A scroll position the content no longer reaches moved every
+        // control, and a scrollbar that came or went laid the window out at
+        // two widths, so every placement is a change.
+        let placed = placed.map(|(changes, resized)| {
+            if self.scroll_position == arranged_at && !resized {
+                return (changes, fresh);
+            }
+            let mut after = None;
+            let all = memo
+                .placements(&nodes, content)
+                .into_iter()
+                .map(|placement| Change {
+                    placement,
+                    after: after.replace(placement.key),
+                })
+                .collect();
+            (all, true)
+        });
+        #[cfg(test)]
+        {
+            self.placements = memo.placements(&nodes, content);
+        }
+        self.layout_memo = memo;
+        // SAFETY: Restore the DC's font and return it.
+        unsafe {
+            SelectObject(dc, previous);
+            ReleaseDC(self.window, dc);
+        }
+        if fresh {
+            self.text_cache.sweep();
+        }
+        // `everything` when the changes list every placement.
+        let (changes, everything) = placed?;
+        let gone = self.layout_memo.take_gone();
+        let mut arranged = Vec::with_capacity(changes.len());
+        for Change {
+            placement: item,
+            after,
+        } in changes
+        {
+            // Each control goes right after the last window of the control
+            // before it in tab order, which an earlier change or arrange
+            // left in place.
+            let mut after = match after.and_then(|key| self.views.get(&key)) {
+                Some(view) if !view.tail.is_null() => view.tail,
+                Some(view) => view.handle,
+                None => self
+                    .status
+                    .as_ref()
+                    .map_or(HWND_TOP, |status| status.handle),
+            };
+            arranged.push(item.key);
+            let pixels = self.picture_pixels(tree, item.key);
+            let view = self.views.get_mut(&item.key).unwrap();
+            let y = item.y - self.scroll_position;
+            let visible = view.kind != Control::ProgressBar || view.progress.visible();
+            let mut label_height = 0;
+            if item.label_height > 0 {
+                label_height = item.label_height;
+                if view.label_text != *view.label_title() {
+                    let title = view.label_title().into_owned();
+                    set_text(view.label, &title);
+                    view.label_text = title;
+                }
+                position_visible(
+                    view.label,
+                    after,
+                    item.x,
+                    y,
+                    item.width,
+                    label_height,
+                    visible || view.progress.steady(),
+                );
+                after = view.label;
+            }
+            if !view.label.is_null() && label_height == 0 {
+                // SAFETY: The label belongs to this thread and is optional.
+                unsafe { ShowWindow(view.label, SW_HIDE) };
+            }
+            let control_y = y + label_height;
+            let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
+            let control_height = item.height
+                - label_height
+                - item.chooser_height
+                - if view.grid.is_some() || view.civil_edit.is_some() {
+                    item.detail_height
+                } else {
+                    0
+                };
+            let edit_width = if chooser.is_some() && item.chooser_height == 0 {
+                item.width - item.chooser_width - scale(self.dpi, 6)
+            } else {
+                item.width
+            };
+            if let Some(picture) = &mut view.picture {
+                let contain = tree.node(item.key).attr("fit") == Some("contain");
+                picture.update(pixels, contain, (item.width, control_height))?;
+                view.picture_size = Some((item.width, control_height));
+                self.shown_images.insert(item.key);
+            }
+            if let Some(shader) = &mut view.shader {
+                shader.set_size(item.width, control_height);
+            }
+            if view.kind == Control::ComboBox {
+                let dropdown_height = control_height + scale(self.dpi, 200);
+                let placement = (after, item.x, control_y, item.width, dropdown_height);
+                // Repositioning an already laid-out combo can close its
+                // dropdown, so only restore its place in the order when
+                // another control moved around it.
+                if view.combo_position == Some(placement) {
+                    order_after(view.handle, after);
+                } else {
+                    position(
+                        view.handle,
+                        after,
+                        item.x,
+                        control_y,
+                        item.width,
+                        dropdown_height,
+                    );
+                    view.combo_position = Some(placement);
+                }
+            } else {
+                // A grid's in-place editor paints over the grid, so it sits
+                // just above it in the sibling order and in the chain.
+                if let Some(editor) = view.grid.as_ref().and_then(|grid| grid.editor()) {
+                    order_after(editor, after);
+                    after = editor;
+                }
+                position_visible(
+                    view.handle,
+                    after,
+                    item.x,
+                    control_y,
+                    edit_width,
+                    control_height,
+                    visible,
+                );
+            }
+            if view.kind == Control::RadioGroup {
+                view.choices
+                    .arrange(item.width, item.detail_height, scale(self.dpi, 12));
+            }
+            if let Some(editor) = &view.civil_edit {
+                if let Some(annotation) = &mut view.native_name {
+                    annotation.help(editor.help());
+                }
+                let mut after = view.handle;
+                if let Some(button) = chooser {
+                    let gap = scale(self.dpi, 6);
+                    let (x, y, width) = if item.chooser_height == 0 {
+                        (item.x + edit_width + gap, control_y, item.chooser_width)
+                    } else {
+                        (item.x, control_y + control_height + gap, item.chooser_width)
+                    };
+                    position(button, after, x, y, width, control_height);
+                    after = button;
+                }
+                position(
+                    editor.note,
+                    after,
+                    item.x,
+                    control_y + control_height + item.chooser_height,
+                    item.width,
+                    item.detail_height,
+                );
+            }
+            view.tail = if let Some(grid) = &mut view.grid {
+                view.grid_placed = Some((item.width, item.detail_height));
+                let status =
+                    grid.arrange(view.handle, self.window, self.font, item.detail_height)?;
+                if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
+                    theme::set_colors(status, view.chrome.0, view.chrome.1, text, dark, false);
+                }
+                status
+            } else if let Some(editor) = &view.civil_edit {
+                editor.note
+            } else {
+                view.handle
+            };
+        }
+        // A control layout does not place, such as a panel's second child,
+        // shows nothing: hide it rather than leave it where it last was.
+        if everything {
+            let placed: HashSet<Key> = arranged.iter().copied().collect();
+            for (key, view) in &self.views {
+                if !placed.contains(key) {
+                    view.hide();
+                }
+            }
+        } else {
+            for key in gone {
+                self.hide_subtree(tree, key);
+            }
+        }
+        Ok(arranged)
+    }
+
+    /// Hide the controls of `key` and everything below it.
+    pub(super) fn hide_subtree(&self, tree: &Tree, key: Key) {
+        if !tree.contains(key) {
+            return;
+        }
+        if let Some(view) = self.views.get(&key) {
+            view.hide();
+        }
+        for &child in &tree.node(key).children {
+            self.hide_subtree(tree, child);
+        }
+    }
+}
+
+pub(super) fn tab_panel(tree: &Tree, node: &Node) -> Option<Key> {
+    node.children.iter().copied().find(
+        |&child| matches!(&tree.node(child).kind, Kind::Element(tag) if tag == "ui-tab-panel"),
+    )
+}
+
+pub(super) fn number(node: &Node, key: &str, fallback: i32) -> i32 {
+    node.attr(key)
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(fallback)
+        .clamp(0, 4096)
+}
+
+/// The wire tree and its mounted views, described for `crate::layout`.
+pub(super) struct Nodes<'a> {
+    tree: &'a Tree,
+    views: &'a BTreeMap<Key, View>,
+    font: HFONT,
+    dpi: u32,
+}
+
+impl Source for Nodes<'_> {
+    fn item(&self, key: Key) -> Item<'_> {
+        let node = self.tree.node(key);
+        let Kind::Element(tag) = &node.kind else {
+            return Item::Skip;
+        };
+        if tag == "ui-dialog" {
+            return Item::Skip;
+        }
+        let surface = Font(self.font as usize);
+        let Some(view) = self.views.get(&key) else {
+            let default_spacing = if tag == "ui-tab-panel" { 0 } else { 8 };
+            return Item::Stack {
+                row: tag == "ui-hstack",
+                padding: number(node, "padding", 0),
+                spacing: number(node, "spacing", default_spacing),
+                stack_below: number(node, "stack-below", 0),
+                children: node.children.as_slice(),
+            };
+        };
+        let label = || {
+            let title = view.label_title();
+            (!view.label.is_null() && !title.is_empty()).then_some(title)
+        };
+        match view.kind {
+            Control::Panel => {
+                return Item::Panel {
+                    padding: number(node, "padding", 12),
+                    fill: node.attr("fill").is_some_and(enabled_flag),
+                    child: node.children.first().copied(),
+                };
+            }
+            Control::FileDropTarget => {
+                return Item::DropTarget {
+                    font: surface,
+                    children: node.children.as_slice(),
+                };
+            }
+            Control::Tabs => {
+                if let Some(panel) = tab_panel(self.tree, node) {
+                    return Item::Tabs {
+                        font: surface,
+                        label: label(),
+                        panel,
+                    };
+                }
+            }
+            _ => {}
+        }
+        let natural = match view.kind {
+            Control::Text => Natural::Text {
+                ellipsize: view.props.ellipsize,
+            },
+            Control::Button | Control::FileButton | Control::FolderButton => Natural::Button {
+                icon: view.button_icon.width(self.dpi),
+            },
+            Control::Checkbox | Control::AggregateCheckbox => Natural::Checkbox,
+            Control::ToggleSwitch => Natural::Toggle,
+            Control::Edit | Control::DatePicker | Control::TimePicker | Control::ComboBox => {
+                Natural::Field
+            }
+            Control::Slider => Natural::Slider,
+            Control::ProgressBar => Natural::Progress {
+                steady: view.progress.steady(),
+                height: number(node, "height", 16),
+            },
+            Control::ListBox => Natural::ListBox {
+                rows: number(node, "visible-rows", 6),
+            },
+            Control::RadioGroup => Natural::Radio {
+                choices: view.choices.count() as i32,
+            },
+            Control::TextArea => Natural::TextArea {
+                rows: number(node, "rows", 5),
+            },
+            Control::Toolbar => Natural::Toolbar,
+            Control::ListView | Control::DataGrid => Natural::Report {
+                rows: number(node, "visible-rows", 8),
+            },
+            Control::TreeView => Natural::Tree {
+                rows: number(node, "visible-rows", 8),
+            },
+            Control::Image | Control::ShaderView => Natural::Fixed {
+                width: number(node, "width", 128),
+                height: number(node, "height", 96),
+            },
+            Control::Tabs | Control::Panel | Control::FileDropTarget => Natural::Container,
+        };
+        let detail = match (view.kind, &view.grid) {
+            (Control::RadioGroup, _) => Detail::Radio,
+            (Control::DataGrid, Some(grid)) => Detail::Grid(grid.status_text()),
+            _ => Detail::None,
+        };
+        Item::Leaf(Leaf {
+            // A text paints and measures in its own resolved font.
+            font: if view.kind == Control::Text {
+                Font(view.label_font as usize)
+            } else {
+                surface
+            },
+            natural,
+            caption: &view.props.caption,
+            label: label(),
+            detail,
+            civil: view.civil_edit.as_ref().map(|editor| Civil {
+                help: editor.help(),
+                chooser: editor.chooser.is_some(),
+            }),
+        })
+    }
+
+    fn flex(&self, key: Key) -> bool {
+        self.tree.node(key).attr("fill").is_some_and(enabled_flag)
+            || self
+                .views
+                .get(&key)
+                .is_some_and(|view| view.kind.is_edit() || view.kind.civil().is_some())
+    }
+}
+
+/// Text metrics from a DC, and control metrics from the mounted controls.
+pub(super) struct Hdc<'a> {
+    pub(super) dc: HDC,
+    /// The font now selected into `dc`.
+    pub(super) selected: HFONT,
+    pub(super) views: &'a BTreeMap<Key, View>,
+}
+
+impl Hdc<'_> {
+    fn select(&mut self, font: Font) {
+        let font = font.0 as HFONT;
+        if font != self.selected {
+            // SAFETY: The DC is live for the layout, and arrange restores
+            // its original font before releasing it.
+            unsafe { SelectObject(self.dc, font) };
+            self.selected = font;
+        }
+    }
+}
+
+impl Measure for Hdc<'_> {
+    fn text_width(&mut self, _: TextId, font: Font, text: &str) -> i32 {
+        self.select(font);
+        text_width(self.dc, text)
+    }
+
+    fn wrap_height(&mut self, _: TextId, font: Font, text: &str, width: i32) -> i32 {
+        self.select(font);
+        wrap_height(self.dc, text, width)
+    }
+
+    fn line_height(&mut self, font: Font) -> i32 {
+        self.select(font);
+        line_height(self.dc)
+    }
+
+    fn tab_page(&mut self, key: Key, width: i32, height: i32) -> (i32, i32, i32) {
+        let mut page = RECT {
+            right: width,
+            bottom: height,
+            ..RECT::default()
+        };
+        // SAFETY: The tab is live and the native message fills this rectangle.
+        unsafe {
+            SendMessageW(
+                self.views[&key].handle,
+                TCM_ADJUSTRECT,
+                0,
+                &mut page as *mut _ as LPARAM,
+            );
+        }
+        (page.left, page.top, page.right)
+    }
+
+    fn list_row_height(&mut self, key: Key) -> Option<i32> {
+        // SAFETY: The HWND is a live fixed-height native list box.
+        let height = unsafe { SendMessageW(self.views[&key].handle, LB_GETITEMHEIGHT, 0, 0) };
+        i32::try_from(height).ok().filter(|&height| height > 0)
+    }
+
+    fn tree_row_height(&mut self, key: Key) -> i32 {
+        // SAFETY: This measures a live native tree using the current UI font.
+        unsafe { SendMessageW(self.views[&key].handle, TVM_GETITEMHEIGHT, 0, 0) as i32 }
+    }
+
+    fn toolbar_height(&mut self, key: Key, width: i32, dpi: u32) -> i32 {
+        let view = &self.views[&key];
+        view.toolbar
+            .as_ref()
+            .unwrap()
+            .height(view.handle, width, dpi)
+    }
+
+    fn report_height(&mut self, key: Key, rows: i32, dpi: u32) -> i32 {
+        let view = &self.views[&key];
+        view.list_view
+            .as_ref()
+            .or_else(|| view.grid.as_ref().map(|grid| grid.report()))
+            .unwrap()
+            .height(view.handle, rows, dpi)
+    }
+}
+
+fn scroll_info(window: HWND, mask: u32) -> SCROLLINFO {
+    let mut scroll = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: mask,
+        ..SCROLLINFO::default()
+    };
+    // SAFETY: scroll is writable and its size accurately describes it.
+    unsafe { GetScrollInfo(window, SB_VERT, &mut scroll) };
+    scroll
+}
+
+pub(crate) fn position(hwnd: HWND, after: HWND, x: i32, y: i32, width: i32, height: i32) {
+    position_visible(hwnd, after, x, y, width, height, true);
+}
+
+pub(super) fn position_visible(
+    hwnd: HWND,
+    after: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    visible: bool,
+) {
+    let visibility = if visible {
+        SWP_SHOWWINDOW
+    } else {
+        SWP_HIDEWINDOW
+    };
+    // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
+    unsafe {
+        // A control that keeps its place, order and visibility is left
+        // alone so nothing repaints. A far control is where its last move
+        // left it while it still wants the same place.
+        let bounds = client_rect_in_parent(hwnd);
+        let top = match far(hwnd) {
+            Some(far) if (far.x, far.y) == (x, y) => far.top,
+            _ => y,
+        };
+        if ordered(hwnd, after)
+            && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible
+            && (
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+            ) == (x, top, width, height)
+        {
+            return;
+        }
+    }
+    native::set_window_pos(
+        hwnd,
+        after,
+        x,
+        y,
+        width,
+        height,
+        SWP_NOACTIVATE | visibility,
+    );
+    track_far(hwnd, x, y);
+}
+
+/// The tops `SetWindowPos` can give a child. It clamps any other top into
+/// this range, so in content taller than about 32,000 pixels every control
+/// beyond it would sit at the clamp, and the next scroll would carry them
+/// all to the same wrong place. `ScrollWindowEx` moves children by any
+/// amount, so a scrolled control can be beyond it.
+const NATIVE_TOPS: std::ops::RangeInclusive<i32> = -32_768..=32_767;
+
+/// How near the visible page a far control may drift, as scrolling carries
+/// it, before it is parked again at the clamp.
+const FAR_MARGIN: i32 = 16_384;
+
+/// A child window whose layout wants a top outside `NATIVE_TOPS`.
+#[derive(Clone, Copy, Debug)]
+struct Far {
+    parent: usize,
+    /// Its wanted left and top, in the parent's client area.
+    x: i32,
+    y: i32,
+    /// Where its top really is.
+    top: i32,
+}
+
+thread_local! {
+    /// Far windows, by handle. Every far window is off the page: a scroll
+    /// that brings one's wanted top within reach moves it there.
+    static FAR: RefCell<HashMap<usize, Far>> = RefCell::new(HashMap::new());
+}
+
+fn far(hwnd: HWND) -> Option<Far> {
+    FAR.with(|far| far.borrow().get(&(hwnd as usize)).copied())
+}
+
+pub(super) fn forget_far(hwnd: HWND) {
+    FAR.with(|far| far.borrow_mut().remove(&(hwnd as usize)));
+}
+
+/// Where a far window's layout wants its left and top in its parent's
+/// client area, which the window itself cannot report.
+pub(crate) fn far_origin(hwnd: HWND) -> Option<(i32, i32)> {
+    far(hwnd).map(|far| (far.x, far.y))
+}
+
+/// Record whether `hwnd`, just moved to `(x, y)`, is far.
+fn track_far(hwnd: HWND, x: i32, y: i32) {
+    if NATIVE_TOPS.contains(&y) {
+        forget_far(hwnd);
+        return;
+    }
+    // SAFETY: The window was just positioned and is live.
+    let (parent, top) = unsafe { (GetParent(hwnd), client_rect_in_parent(hwnd).top) };
+    FAR.with(|far| {
+        far.borrow_mut().insert(
+            hwnd as usize,
+            Far {
+                parent: parent as usize,
+                x,
+                y,
+                top,
+            },
+        )
+    });
+}
+
+/// A child window's rectangle in its parent's client area.
+///
+/// # Safety
+/// `hwnd` must be a live window on this thread.
+unsafe fn client_rect_in_parent(hwnd: HWND) -> RECT {
+    let mut bounds = RECT::default();
+    // SAFETY: The caller guarantees the window; a RECT is two POINTs.
+    unsafe {
+        GetWindowRect(hwnd, &mut bounds);
+        MapWindowPoints(
+            null_mut(),
+            GetParent(hwnd),
+            (&mut bounds as *mut RECT).cast(),
+            2,
+        );
+    }
+    bounds
+}
+
+/// Follow a scroll of `window`'s children by `delta`: every far child moved
+/// with it. Move each one whose wanted top is now within reach there, and
+/// park again each one the scroll carried near the page. Returns the
+/// windows moved.
+pub(super) fn settle_far(window: HWND, delta: i32, page: i32) -> Vec<HWND> {
+    let near = -FAR_MARGIN..=page.saturating_add(FAR_MARGIN);
+    let due: Vec<(usize, Far)> = FAR.with(|far| {
+        let mut far = far.borrow_mut();
+        far.iter_mut()
+            .filter(|(_, far)| far.parent == window as usize)
+            .filter_map(|(&hwnd, far)| {
+                far.y = far.y.saturating_add(delta);
+                far.top = far.top.saturating_add(delta);
+                (NATIVE_TOPS.contains(&far.y) || near.contains(&far.top)).then_some((hwnd, *far))
+            })
+            .collect()
+    });
+    let mut moved = Vec::with_capacity(due.len());
+    for (hwnd, far) in due {
+        let hwnd = hwnd as HWND;
+        // SAFETY: Validate the handle before moving it; a destroyed window
+        // fails both checks.
+        let live = unsafe { IsWindow(hwnd) != 0 && GetParent(hwnd) == window };
+        if !live {
+            forget_far(hwnd);
+            continue;
+        }
+        native::set_window_pos(
+            hwnd,
+            null_mut(),
+            far.x,
+            far.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        track_far(hwnd, far.x, far.y);
+        moved.push(hwnd);
+    }
+    moved
+}
+
+/// Whether `hwnd` sits directly below `after` among its siblings.
+/// Arrange places each control below the one before it, so checking each
+/// against its predecessor keeps the whole order equal to a fresh mount's.
+fn ordered(hwnd: HWND, after: HWND) -> bool {
+    // SAFETY: Both are live sibling HWNDs on this thread.
+    let previous = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+    if after == HWND_TOP {
+        previous.is_null()
+    } else {
+        previous == after
+    }
+}
+
+/// Put `hwnd` directly below `after` without moving or resizing it.
+pub(super) fn order_after(hwnd: HWND, after: HWND) {
+    if !ordered(hwnd, after) {
+        native::set_window_pos(
+            hwnd,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub(super) fn line_height(dc: HDC) -> i32 {
+    work::count(Op::MeasureText);
+    let mut metrics = TEXTMETRICW::default();
+    // SAFETY: The DC contains the control font and metrics is writable.
+    unsafe { GetTextMetricsW(dc, &mut metrics) };
+    metrics.tmHeight.max(1)
+}
+
+pub(super) fn wrap_height(dc: HDC, text: &str, width: i32) -> i32 {
+    let text = wide(text);
+    let mut rect = RECT {
+        right: width,
+        ..RECT::default()
+    };
+    // SAFETY: The text is terminated and the flags do not modify it.
+    unsafe {
+        native::draw_text(
+            dc,
+            text.as_ptr(),
+            -1,
+            &mut rect,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        )
+    };
+    rect.bottom
+}

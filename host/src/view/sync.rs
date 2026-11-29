@@ -1,0 +1,959 @@
+//! Full and incremental wire-tree reconciliation, styling, and layout fingerprinting.
+
+use super::*;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum StatusChange {
+    None,
+    /// Its texts or pane widths.
+    Parts,
+    /// It appeared or went, which changes the content's height.
+    Presence,
+}
+
+/// How far `Surface::sync_view` leaves the walk to go below a node.
+pub(super) enum Below {
+    /// Every child is synced as a node of the content.
+    Children,
+    /// Only a tab strip's page is, owned by the strip.
+    Page(Key),
+    /// The node reads its own subtree, such as a list's rows.
+    Nothing,
+}
+
+impl Surface {
+    /// Carry the palette into the frame, status bar and every control, then
+    /// release brushes that no control uses any more.
+    pub(super) fn restyle(&mut self, tree: &Tree) -> Result<()> {
+        self.brushes.begin();
+        let background = self.palette.background();
+        let brush = self.brushes.get(background);
+        // A switch between light and dark redraws the frame and every
+        // child, so a control that recolours need not invalidate itself as
+        // well (paint-9).
+        let dark = self.palette.dark();
+        let switched = self.framed.is_some_and(|framed| framed != dark);
+        let repaint = std::mem::take(&mut self.repaint);
+        let redrawn = native::covered(switched || repaint, || {
+            let redrawn = theme::frame(self.window, &self.palette, brush, self.framed);
+            self.style_status();
+            self.style_node(tree, self.content, background, None)
+                .map(|()| redrawn)
+        })?;
+        self.framed = Some(dark);
+        self.brushes.sweep();
+        if repaint && !redrawn {
+            native::redraw(
+                self.window,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn style_status(&mut self) {
+        if let Some(status) = &self.status {
+            let palette = &self.palette;
+            let background = palette.background();
+            let brush = self.brushes.get(background);
+            theme::set_colors(
+                status.handle,
+                brush,
+                background,
+                palette.foreground_on(background),
+                palette.dark(),
+                false,
+            );
+        }
+    }
+
+    /// Style `key` and its subtree on `background`, adding each styled
+    /// key to `styled` when given.
+    fn style_node(
+        &mut self,
+        tree: &Tree,
+        key: Key,
+        mut background: u32,
+        mut styled: Option<&mut HashSet<Key>>,
+    ) -> Result<()> {
+        work::count(Op::StyleVisit);
+        let node = tree.node(key);
+        let Kind::Element(tag) = &node.kind else {
+            return Ok(());
+        };
+        if tag == "ui-dialog" {
+            return Ok(());
+        }
+        if self.views.contains_key(&key) {
+            background = self.style_view(tree, key, background)?;
+            if let Some(styled) = styled.as_deref_mut() {
+                styled.insert(key);
+            }
+        }
+        for &child in &node.children {
+            self.style_node(tree, child, background, styled.as_deref_mut())?;
+        }
+        Ok(())
+    }
+
+    /// Restyle one view with the background its ancestors give it, as the
+    /// full walk would. A panel whose background changed restyles its
+    /// subtree, since its descendants inherit it.
+    /// Adds the keys a panel's subtree restyle styled to `styled`.
+    fn style_one(&mut self, tree: &Tree, key: Key, styled: &mut HashSet<Key>) -> Result<()> {
+        let Some(view) = self.views.get(&key) else {
+            return Ok(());
+        };
+        work::count(Op::StyleVisit);
+        let before = view.surface_color;
+        let background = self.inherited_background(tree, key);
+        let below = self.style_view(tree, key, background)?;
+        if self.views[&key].kind == Control::Panel && before != Some(below) {
+            for &child in &tree.node(key).children {
+                self.style_node(tree, child, below, Some(styled))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The background the nearest panel above `key` paints, or the
+    /// window's.
+    fn inherited_background(&self, tree: &Tree, key: Key) -> u32 {
+        let mut at = key;
+        while at != self.content {
+            let Some(parent) = tree.parent(at) else { break };
+            if self
+                .views
+                .get(&parent)
+                .is_some_and(|view| view.kind == Control::Panel)
+            {
+                let node = tree.node(parent);
+                return self
+                    .palette
+                    .panel(
+                        node.attr("accent-tint").is_some_and(enabled_flag),
+                        node.attr("outline").is_some_and(enabled_flag),
+                    )
+                    .background;
+            }
+            at = parent;
+        }
+        self.palette.background()
+    }
+
+    /// Style the view mounted for `key` on `background`, and return the
+    /// background its children sit on.
+    fn style_view(&mut self, tree: &Tree, key: Key, mut background: u32) -> Result<u32> {
+        let node = tree.node(key);
+        if let Some(view) = self.views.get_mut(&key) {
+            if view.kind == Control::Panel {
+                let panel = self.palette.panel(
+                    node.attr("accent-tint").is_some_and(enabled_flag),
+                    node.attr("outline").is_some_and(enabled_flag),
+                );
+                background = panel.background;
+                view.surface_color = Some(background);
+                view.paint(panel)?;
+            } else if view.kind == Control::Text {
+                view.paint(self.palette.text(
+                    background,
+                    node.attr("text-tone").unwrap_or(""),
+                    node.attr("text-align").unwrap_or(""),
+                    view.props.ellipsize,
+                ))?;
+            }
+            if !view.label.is_null() {
+                let label = self.palette.text(background, "primary", "start", false);
+                if let Some(style) = &mut view.label_style {
+                    style.update(label);
+                } else {
+                    view.label_style = Some(StyledWindow::new(view.label, label)?);
+                }
+            }
+            if let Some(editor) = &mut view.civil_edit {
+                editor.style(self.palette.text(background, "primary", "start", false))?;
+            }
+            if let Some(picture) = &mut view.picture {
+                picture.set_background(background);
+            }
+            if let Some(shader) = &mut view.shader {
+                shader.set_background(background);
+            }
+            let fill = if view.kind.is_field() {
+                self.palette.field()
+            } else {
+                background
+            };
+            let colors = (fill, self.palette.foreground_on(fill), self.palette.dark());
+            let brush = self.brushes.get(fill);
+            let chrome_brush = self.brushes.get(background);
+            apply_colors(view, colors, brush, chrome_brush, background);
+            if view.kind == Control::ToggleSwitch {
+                theme::set_switch(view.handle, &self.palette, background);
+            }
+            self.decorate(key, fill, background);
+        }
+        Ok(background)
+    }
+
+    /// Record the custom-drawn parts a control paints with: accent
+    /// selection, column headers, accent and disabled buttons, and slider
+    /// and progress fills. Each falls back to native drawing when `None`.
+    fn decorate(&self, key: Key, fill: u32, background: u32) {
+        let Some(view) = self.views.get(&key) else {
+            return;
+        };
+        let palette = &self.palette;
+        // SAFETY: GetSysColor has no preconditions.
+        let custom_text =
+            palette.dark() || palette.foreground() != unsafe { GetSysColor(COLOR_WINDOWTEXT) };
+        match view.kind {
+            Control::ListView
+            | Control::DataGrid
+            | Control::TreeView
+            | Control::ListBox
+            | Control::ComboBox => {
+                theme::set_selection(view.handle, palette.selection(fill));
+                if matches!(view.kind, Control::ListView | Control::DataGrid) {
+                    // SAFETY: The report view is live on this thread.
+                    let header = unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND;
+                    theme::set_header(
+                        header,
+                        custom_text.then(|| palette.header(fill)),
+                        palette.rtl(),
+                    );
+                }
+            }
+            Control::Button | Control::FileButton | Control::FolderButton => {
+                let accent = view
+                    .props
+                    .accent
+                    .then(|| palette.accent_button(background))
+                    .flatten();
+                let disabled = (accent.is_some() || custom_text)
+                    .then(|| palette.disabled_button(background))
+                    .flatten();
+                theme::set_button(view.handle, accent, disabled, palette.rtl());
+            }
+            Control::Slider | Control::ProgressBar => {
+                theme::set_range(view.handle, palette.range(background));
+            }
+            _ => {}
+        }
+    }
+
+    /// Bring the whole window up to date with the tree: visit every node,
+    /// restyle every control and lay the window out again. This is the
+    /// reference that `sync_changed` must match. It runs on a surface's
+    /// first sync, when its content root changes, in the spec verify
+    /// mode's fresh twins, in the differential tests, and for every batch
+    /// under `ROC_WINDOWS_FULL_SYNC=1`.
+    pub(crate) fn sync(
+        &mut self,
+        tree: &Tree,
+        wrapper: WindowDeclaration<'_>,
+        scopes: &BTreeMap<Key, Key>,
+        owner: Key,
+        appearance: Appearance,
+    ) -> Result<()> {
+        let owns = |key: &Key| scopes.get(key) == Some(&owner);
+        let focus = self.snapshot_focus();
+        self.content = wrapper.content;
+        self.set_appearance(appearance);
+        self.taskbar_progress = wrapper.taskbar_progress;
+        self.sync_status(wrapper.status)?;
+        self.prune(owns);
+        self.prints.clear();
+        self.sync_node(tree, self.content, None)?;
+        self.restyle(tree)?;
+        self.check_default_button()?;
+        self.raster_changes.clear();
+        self.mounted = true;
+        self.arrange(tree)?;
+        if let Some(focus) = focus {
+            let reveal = focus.was_in_view;
+            self.restore_focus(focus);
+            self.reveal_focus(tree, reveal)?;
+        }
+        Ok(())
+    }
+
+    /// Bring the window up to date with what `changes` records, doing work
+    /// in proportion to the change rather than to the window (reconcile-4):
+    ///
+    /// - Only the changed and created nodes, and the parents whose children
+    ///   changed, are synced. A change inside a node that reads its own
+    ///   subtree, such as a list's rows, syncs that node.
+    /// - Only a new palette restyles every control. Otherwise the synced
+    ///   controls restyle, and a panel whose background changed restyles
+    ///   its subtree (reconcile-5, paint-5).
+    /// - The window is laid out again only when a synced node's layout
+    ///   description changed, and then only the changed nodes and their
+    ///   ancestors are measured again.
+    /// - Focus is saved and restored only when a node's children changed or
+    ///   the focused control or an ancestor of it changed (reconcile-6).
+    ///
+    /// `sync` is the reference: both give the same native state. Returns
+    /// whether the window's set of views may have changed.
+    pub(crate) fn sync_changed(
+        &mut self,
+        tree: &Tree,
+        wrapper: WindowDeclaration<'_>,
+        scopes: &BTreeMap<Key, Key>,
+        owner: Key,
+        appearance: Appearance,
+        changes: &Changes,
+    ) -> Result<bool> {
+        if !self.mounted || wrapper.content != self.content {
+            self.sync(tree, wrapper, scopes, owner, appearance)?;
+            return Ok(true);
+        }
+        let owns = |key: &Key| scopes.get(key) == Some(&owner);
+        let structure = changes.structure.iter().any(owns);
+        // Save focus before any view goes, and only when it could move.
+        let focus = if structure || self.focus_touched(tree, changes) {
+            self.snapshot_focus()
+        } else {
+            None
+        };
+        let restyle = self.set_appearance(appearance);
+        self.taskbar_progress = wrapper.taskbar_progress;
+        let status = self.sync_status(wrapper.status)?;
+        if structure {
+            self.prune(owns);
+            self.prints.retain(|&key, _| tree.contains(key));
+            self.layout_memo.retain(|key| tree.contains(key));
+            self.text_cache.retain(|key| tree.contains(key));
+        }
+
+        let mut targets = BTreeMap::new();
+        // What changed below each mounted collection, so it reads only the
+        // rows those nodes belong to (data-1).
+        let mut deltas: BTreeMap<Key, Delta> = BTreeMap::new();
+        let parents = changes.structure.iter().map(|key| (key, true));
+        for (key, restructured) in changes
+            .changed
+            .iter()
+            .map(|key| (key, false))
+            .chain(parents)
+        {
+            if owns(key)
+                && let Some((target, tab_owner)) = self.sync_target(tree, *key)
+            {
+                targets.insert(target, tab_owner);
+                if self.views.get(&target).is_some_and(View::is_collection) {
+                    let delta = deltas.entry(target).or_default();
+                    if restructured {
+                        delta.structure.push(*key);
+                    } else {
+                        delta.changed.push(*key);
+                    }
+                }
+            }
+        }
+        // A raster shows in its image, or is a shader's input.
+        let mut pictures = BTreeSet::new();
+        for key in std::mem::take(&mut self.raster_changes) {
+            if !tree.contains(key) {
+                continue;
+            }
+            for at in std::iter::once(key).chain(tree.parent(key)) {
+                match self.views.get(&at).map(|view| view.kind) {
+                    Some(Control::Image) => {
+                        pictures.insert(at);
+                    }
+                    Some(Control::ShaderView) => {
+                        if let Some((target, tab_owner)) = self.sync_target(tree, at) {
+                            targets.insert(target, tab_owner);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // New controls are created in tree order, as the full walk creates
+        // them, since a control that layout never places keeps the
+        // z-order it was created in.
+        let mut targets: Vec<(Key, Option<Key>)> = targets.into_iter().collect();
+        if targets.iter().any(|(key, _)| !self.views.contains_key(key)) {
+            targets.sort_by_cached_key(|&(key, _)| preorder(tree, key));
+        }
+        let epoch = native::font_epoch();
+        let mut moved = Vec::new();
+        let mut default_button = false;
+        for &(target, tab_owner) in &targets {
+            let (_, collection) = self.sync_view(tree, target, tab_owner, deltas.get(&target))?;
+            let Some(view) = self.views.get(&target) else {
+                if self.remember_print(tree, target) {
+                    moved.push(target);
+                }
+                continue;
+            };
+            default_button |= view.props.window_default;
+            if view.kind == Control::Image {
+                pictures.insert(target);
+            }
+            // A collection is measured from its native control (row and
+            // header heights, tab pages, toolbar rows) and places its radio
+            // buttons, so one that read its rows again lays out again.
+            if self.remember_print(tree, target) || collection {
+                moved.push(target);
+            }
+        }
+        // A packaged font resolved during the sync can reuse a handle.
+        let relayout = status == StatusChange::Presence || native::font_epoch() != epoch;
+
+        if restyle {
+            self.restyle(tree)?;
+        } else {
+            if status == StatusChange::Presence {
+                self.style_status();
+            }
+            // A panel whose background changed restyles its subtree, so
+            // the targets inside it, such as a remounted panel's children,
+            // need no second visit.
+            let mut styled = HashSet::new();
+            for &(target, _) in &targets {
+                if !styled.contains(&target) {
+                    self.style_one(tree, target, &mut styled)?;
+                }
+            }
+        }
+        if default_button {
+            self.check_default_button()?;
+        }
+
+        if relayout || !moved.is_empty() {
+            if relayout {
+                self.layout_memo.clear();
+            }
+            for key in moved {
+                self.invalidate_layout(tree, key);
+            }
+            let was_in_view = focus.is_none() && self.focus_in_view();
+            // Arranging an image shows its raster at its new size.
+            for key in self.place(tree)? {
+                pictures.remove(&key);
+            }
+            if focus.is_none() {
+                self.reveal_focus(tree, was_in_view)?;
+            }
+        } else if status == StatusChange::Parts {
+            self.arrange_status()?;
+        }
+        for key in pictures {
+            self.refresh_picture(tree, key)?;
+        }
+        if let Some(focus) = focus {
+            let reveal = focus.was_in_view;
+            self.restore_focus(focus);
+            self.reveal_focus(tree, reveal)?;
+        }
+        Ok(structure)
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance) -> bool {
+        if self.appearance == appearance {
+            return false;
+        }
+        // Restyling repaints only the controls whose colors change; a
+        // scheme switch repaints the whole frame in theme::frame.
+        self.appearance = appearance;
+        self.palette = Palette::new(&appearance, self.window);
+        true
+    }
+
+    fn sync_status(
+        &mut self,
+        declaration: Option<crate::window_chrome::StatusDeclaration<'_>>,
+    ) -> Result<StatusChange> {
+        let Some(declaration) = declaration else {
+            return Ok(if self.status.take().is_some() {
+                StatusChange::Presence
+            } else {
+                StatusChange::None
+            });
+        };
+        let created = self.status.is_none();
+        if created {
+            self.status = Some(StatusBar::new(self.window, self.font)?);
+        }
+        let changed = self.status.as_mut().unwrap().update(declaration);
+        Ok(if created {
+            StatusChange::Presence
+        } else if changed {
+            StatusChange::Parts
+        } else {
+            StatusChange::None
+        })
+    }
+
+    /// Show new status texts in place. The bar keeps its height, so the
+    /// content keeps its layout.
+    pub(super) fn arrange_status(&mut self) -> Result<()> {
+        if let Some(status) = &mut self.status {
+            let mut client = RECT::default();
+            // SAFETY: The client rectangle and app HWND are live.
+            unsafe { GetClientRect(self.window, &mut client) };
+            status.arrange(
+                client.right,
+                client.bottom,
+                self.dpi,
+                self.preferences.text_scale,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Drop the views of nodes this window no longer owns.
+    fn prune(&mut self, owns: impl Fn(&Key) -> bool) {
+        self.raster_inputs.retain(|key, _| owns(key));
+        self.views.retain(|key, view| {
+            if owns(key) {
+                true
+            } else {
+                self.handles.remove(&(view.handle as usize));
+                if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
+                    self.handles.remove(&(button as usize));
+                }
+                false
+            }
+        });
+    }
+
+    fn check_default_button(&self) -> Result<()> {
+        if self
+            .views
+            .values()
+            .filter(|view| view.props.window_default)
+            .count()
+            > 1
+        {
+            return Err("a window can have only one default button".into());
+        }
+        Ok(())
+    }
+
+    /// The node whose sync reads `key`, and its tab owner, as the full walk
+    /// from the content root would reach it: a text is read by its parent,
+    /// and a node inside a list, tree, option list, toolbar, grid or shader
+    /// by that control. `None` when the walk never reaches `key`, such as a
+    /// window declaration or a dialog's content. O(depth).
+    fn sync_target(&self, tree: &Tree, key: Key) -> Option<(Key, Option<Key>)> {
+        let mut path = vec![key];
+        let mut at = key;
+        while at != self.content {
+            at = tree.parent(at)?;
+            path.push(at);
+        }
+        let mut tab_owner = None;
+        let mut parent_owner = None;
+        for index in (0..path.len()).rev() {
+            let at = path[index];
+            let node = tree.node(at);
+            let Kind::Element(tag) = &node.kind else {
+                // Text and comments sit only below elements.
+                return path.get(index + 1).map(|&parent| (parent, parent_owner));
+            };
+            if tag == "ui-dialog" {
+                return None;
+            }
+            if index == 0 {
+                return Some((at, tab_owner));
+            }
+            let next = path[index - 1];
+            parent_owner = tab_owner;
+            match Control::from_tag(tag).ok().flatten() {
+                Some(Control::Tabs) if tab_panel(tree, node) == Some(next) => {
+                    tab_owner = Some(at);
+                }
+                Some(kind) if kind.owns_subtree() => {
+                    return Some((at, tab_owner));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    /// A fingerprint of everything layout reads about `key`: its item,
+    /// whether it stretches in a row, and whether it shows.
+    fn print(&self, tree: &Tree, key: Key) -> u64 {
+        use std::hash::{Hash, Hasher};
+        struct Writer<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+        impl std::fmt::Write for Writer<'_> {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0.write(text.as_bytes());
+                Ok(())
+            }
+        }
+        let nodes = self.nodes(tree);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let _ = std::fmt::Write::write_fmt(
+            &mut Writer(&mut hasher),
+            format_args!("{:?}", nodes.item(key)),
+        );
+        nodes.flex(key).hash(&mut hasher);
+        if let Some(view) = self.views.get(&key) {
+            view.progress.visible().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Record `key`'s layout fingerprint and say whether it changed.
+    fn remember_print(&mut self, tree: &Tree, key: Key) -> bool {
+        let print = self.print(tree, key);
+        self.prints.insert(key, print) != Some(print)
+    }
+
+    /// Forget the measurements of `key` and its ancestors.
+    pub(super) fn invalidate_layout(&mut self, tree: &Tree, key: Key) {
+        self.layout_memo.invalidate(key);
+        let mut child = key;
+        while child != self.content
+            && let Some(parent) = tree.parent(child)
+        {
+            self.layout_memo.invalidate_above(parent, child);
+            child = parent;
+        }
+    }
+
+    /// Show an image's current raster and fit at its arranged size.
+    fn refresh_picture(&mut self, tree: &Tree, key: Key) -> Result<()> {
+        let pixels = self.picture_pixels(tree, key);
+        let Some(view) = self.views.get_mut(&key) else {
+            return Ok(());
+        };
+        if let (Some(picture), Some(size)) = (&mut view.picture, view.picture_size) {
+            let contain = tree.node(key).attr("fit") == Some("contain");
+            picture.update(pixels, contain, size)?;
+            self.shown_images.insert(key);
+        }
+        Ok(())
+    }
+    /// The full walk: sync `key` and everything below it that the content
+    /// shows, recording each node's layout fingerprint.
+    fn sync_node(&mut self, tree: &Tree, key: Key, tab_owner: Option<Key>) -> Result<()> {
+        let (below, _) = self.sync_view(tree, key, tab_owner, None)?;
+        if matches!(tree.node(key).kind, Kind::Element(_)) {
+            self.remember_print(tree, key);
+        }
+        match below {
+            Below::Children => {
+                for &child in &tree.node(key).children {
+                    self.sync_node(tree, child, tab_owner)?;
+                }
+            }
+            Below::Page(panel) => self.sync_node(tree, panel, Some(key))?,
+            Below::Nothing => {}
+        }
+        Ok(())
+    }
+
+    /// Bring one node's view up to date, and say how far the walk goes
+    /// below it and whether a collection read its rows again. A collection
+    /// whose subtree, font, DPI and enabled state are unchanged since it
+    /// last read them skips its rows (data-1). Given `delta`, what changed
+    /// below it since its last sync, it reads only the rows that holds.
+    fn sync_view(
+        &mut self,
+        tree: &Tree,
+        key: Key,
+        tab_owner: Option<Key>,
+        delta: Option<&Delta>,
+    ) -> Result<(Below, bool)> {
+        work::count(Op::SyncVisit);
+        let node = tree.node(key);
+        if let Kind::Element(tag) = &node.kind {
+            if tag == "ui-dialog" {
+                return Ok((Below::Nothing, false));
+            }
+            if let Some(kind) = Control::from_tag(tag)? {
+                if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(key) {
+                    let view = View::new(self.window, self.font, kind)?;
+                    self.handles.insert(view.handle as usize, key);
+                    if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser)
+                    {
+                        self.handles.insert(button as usize, key);
+                    }
+                    slot.insert(view);
+                }
+                let caption = match kind {
+                    Control::Panel => String::new(),
+                    Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
+                        node.attr("title").unwrap_or("").into()
+                    }
+                    Control::Edit => node.attr("value").unwrap_or("").into(),
+                    Control::RadioGroup
+                    | Control::Tabs
+                    | Control::TreeView
+                    | Control::FileDropTarget => node.attr("label").unwrap_or("").into(),
+                    Control::TextArea => canonical_lines(node.attr("value").unwrap_or("")),
+                    Control::Image | Control::ShaderView | Control::Toolbar => {
+                        node.attr("label").unwrap_or("").into()
+                    }
+                    _ => tree.caption(key),
+                };
+                let shader_inputs = (kind == Control::ShaderView).then(|| {
+                    ShaderInputs::read(&self.assets, tree, key, |child| self.raster(child))
+                });
+                let view = self.views.get_mut(&key).unwrap();
+                view.tab_owner = tab_owner;
+                if kind == Control::Text {
+                    let role = FontRole::read(node.attr("text-style").unwrap_or(""));
+                    let typeface = Typeface::read(node);
+                    if role != view.font_role || typeface != view.typeface {
+                        view.font_role = role;
+                        view.typeface = typeface;
+                        view.rebuild_text_font(
+                            &self.fonts,
+                            &self.font_registry,
+                            &self.assets,
+                            &caption,
+                        );
+                    } else if caption != view.props.caption && view.packaged_font.is_some() {
+                        let font = view.resolve_text_font(
+                            &self.fonts,
+                            view.packaged_font.as_ref(),
+                            &caption,
+                        );
+                        view.set_text_font(font);
+                    }
+                }
+                view.update(
+                    self.window,
+                    self.font,
+                    Props {
+                        caption,
+                        civil: kind
+                            .civil()
+                            .map(|mode| CivilValue::parse(mode, node.attr("value").unwrap_or("")))
+                            .transpose()?,
+                        label: node.attr("label").unwrap_or("").into(),
+                        placeholder: node.attr("placeholder").unwrap_or("").into(),
+                        enabled: node.attr("enabled").is_none_or(enabled_flag),
+                        check_state: if kind == Control::AggregateCheckbox {
+                            match node.attr("check-state") {
+                                Some("true") => BST_CHECKED,
+                                Some("mixed") => BST_INDETERMINATE,
+                                _ => BST_UNCHECKED,
+                            }
+                        } else {
+                            u32::from(node.attr("checked").is_some_and(enabled_flag))
+                        },
+                        window_default: node.attr("window-default").is_some_and(enabled_flag),
+                        accent: node.attr("emphasis") == Some("accent"),
+                        command_icon: node.attr("command-icon").unwrap_or("").into(),
+                        editable: node.attr("editable").is_some_and(enabled_flag),
+                        ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
+                    },
+                )?;
+                if matches!(kind, Control::Image | Control::ShaderView) || tag == "ui-status-text" {
+                    let role = if tag == "ui-status-text" {
+                        Role::Status {
+                            polite: node.attr("announcement") == Some("polite"),
+                        }
+                    } else {
+                        Role::Graphic {
+                            included: node.attr("graphic-kind") != Some("decorative")
+                                && node.attr("graphic-present") != Some("false")
+                                && !view.props.caption.trim().is_empty(),
+                        }
+                    };
+                    let semantic = Semantics {
+                        name: view.props.caption.clone(),
+                        details: node.attr("graphic-details").unwrap_or("").into(),
+                        role,
+                    };
+                    if let Some(provider) = &view.semantics {
+                        provider.update(semantic);
+                    } else {
+                        view.semantics = Some(ElementProvider::new(view.handle, semantic)?);
+                    }
+                }
+                let keys = node.listens("keydown") || node.listens("keyup");
+                if !view.input_attached && (keys || node.attr("pointer-zone").is_some()) {
+                    surface_input::attach(view.handle, keys)?;
+                    view.input_attached = true;
+                }
+                if kind == Control::Slider {
+                    view.slider.sync(view.handle, node)?;
+                }
+                if let (Some(shader), Some(inputs)) = (&mut view.shader, shader_inputs) {
+                    shader.set_inputs(inputs);
+                    return Ok((Below::Nothing, false));
+                }
+                if kind == Control::ProgressBar {
+                    let requested = Progress::parse(node.attr("progress").unwrap_or("idle"))?;
+                    view.progress
+                        .update(view.handle, requested, self.preferences.animations);
+                }
+                if kind == Control::Button {
+                    view.button_icon.sync(
+                        view.handle,
+                        &self.assets,
+                        &view.props.command_icon,
+                        self.dpi,
+                    );
+                }
+                if let Some(grid) = &mut view.grid {
+                    grid.mount_automation(view.handle, &view.props.label)?;
+                }
+                if !kind.is_collection() {
+                    return Ok((Below::Children, false));
+                }
+                let below = if kind == Control::Tabs {
+                    Below::Page(tab_panel(tree, node).ok_or("tab strip is missing its page")?)
+                } else {
+                    Below::Nothing
+                };
+                let stamp = (
+                    node.subtree_revision(),
+                    self.font as usize,
+                    self.dpi,
+                    view.props.enabled,
+                );
+                if view.collection_synced == Some(stamp) {
+                    return Ok((below, false));
+                }
+                // A delta holds every change since the last sync, so it
+                // serves only a collection that synced before.
+                let delta = delta.filter(|_| view.collection_synced.is_some());
+                view.collection_synced = None;
+                if kind == Control::TreeView {
+                    view.tree.sync(view.handle, tree, key, delta)?;
+                } else if kind.is_choice() {
+                    view.choices
+                        .sync(view.handle, self.font, kind, tree, key, delta)?;
+                } else if let Some(toolbar) = &mut view.toolbar {
+                    toolbar.sync(view.handle, tree, key, &self.assets, self.dpi)?;
+                } else if let Some(grid) = &mut view.grid {
+                    grid.sync(
+                        tree,
+                        key,
+                        view.handle,
+                        self.font,
+                        self.dpi,
+                        view.props.enabled,
+                        delta,
+                    )?;
+                    grid.report_mut()
+                        .sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
+                } else if let Some(report) = &mut view.list_view {
+                    report.sync_tree(view.handle, self.font, self.dpi, tree, key, delta)?;
+                    report.sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
+                }
+                view.collection_synced = Some(stamp);
+                return Ok((below, true));
+            }
+            return Ok((Below::Children, false));
+        }
+        Ok((Below::Nothing, false))
+    }
+    pub(super) fn picture_pixels(&self, tree: &Tree, key: Key) -> Option<Arc<Pixels>> {
+        let node = tree.node(key);
+        match &node.kind {
+            Kind::Element(tag) if tag == "ui-asset-image" => self.raster(key),
+            Kind::Element(tag) if tag == "ui-image" => {
+                node.children.iter().find_map(|&child| self.raster(child))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Record a control's `WM_CTLCOLOR*` colors and, when they change, switch
+/// its native theme class and list colors to match.
+pub(super) fn apply_colors(
+    view: &mut View,
+    colors: (u32, u32, bool),
+    brush: HBRUSH,
+    chrome: HBRUSH,
+    background: u32,
+) {
+    let (fill, text, dark) = colors;
+    let field = view.kind.is_field();
+    let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
+    view.chrome = (chrome, background);
+    theme::set_colors(view.handle, brush, fill, text, dark, field);
+    if let Some(chooser) = chooser {
+        theme::set_colors(chooser, chrome, background, text, dark, false);
+    }
+    // The grid's status line answers WM_CTLCOLORSTATIC from the window
+    // chrome. Restyle it here too: an appearance change may not arrange,
+    // and the next sweep deletes the brush it held.
+    if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status())
+        && !chrome.is_null()
+    {
+        theme::set_colors(status, chrome, background, text, dark, false);
+    }
+    let mut combo = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..COMBOBOXINFO::default()
+    };
+    // SAFETY: The combo box is live and the info struct is writable.
+    let combo = (view.kind == Control::ComboBox
+        && unsafe { GetComboBoxInfo(view.handle, &mut combo) } != 0)
+        .then_some(combo);
+    if let Some(combo) = &combo {
+        for inner in [combo.hwndItem, combo.hwndList] {
+            if !inner.is_null() {
+                theme::set_colors(inner, brush, fill, text, dark, true);
+            }
+        }
+    }
+    if view.colors == Some(colors) {
+        return;
+    }
+    let themed = view.colors.map(|(_, _, dark)| dark);
+    view.colors = Some(colors);
+    // Light is the native default, so a light first style changes no theme.
+    if themed.unwrap_or(false) != dark {
+        theme::control(view.handle, view.kind.theme(), dark);
+        for &radio in view.choices.radios() {
+            theme::control(radio, ControlTheme::Explorer, dark);
+        }
+        if let Some(chooser) = chooser {
+            theme::control(chooser, ControlTheme::Explorer, dark);
+        }
+        if let Some(combo) = &combo {
+            theme::control(combo.hwndList, ControlTheme::Explorer, dark);
+        }
+        if matches!(view.kind, Control::ListView | Control::DataGrid) {
+            // SAFETY: The report view is live on this thread.
+            theme::header(
+                unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND,
+                dark,
+            );
+        }
+    }
+    // SAFETY: The list or tree is live; colors are plain COLORREF values.
+    unsafe {
+        match view.kind {
+            Control::ListView | Control::DataGrid => {
+                native::send_repaint(view.handle, LVM_SETBKCOLOR, 0, fill as isize);
+                native::send_repaint(view.handle, LVM_SETTEXTBKCOLOR, 0, fill as isize);
+                native::send_repaint(view.handle, LVM_SETTEXTCOLOR, 0, text as isize);
+            }
+            Control::TreeView => {
+                native::send_repaint(view.handle, TVM_SETBKCOLOR, 0, fill as isize);
+                native::send_repaint(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
+            }
+            _ => {}
+        }
+        if view.kind == Control::Slider {
+            // Trackbars keep the background brush they last asked for until
+            // their enabled state is reapplied.
+            native::send_repaint(
+                view.handle,
+                WM_ENABLE,
+                usize::from(IsWindowEnabled(view.handle) != 0),
+                0,
+            );
+        }
+        native::invalidate(view.handle, true);
+        for &radio in view.choices.radios() {
+            native::invalidate(radio, true);
+        }
+    }
+}
