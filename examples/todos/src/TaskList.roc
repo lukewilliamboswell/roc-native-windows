@@ -93,8 +93,7 @@ local_date = |zone, now| {
 	micros = (now.to_i128() * 1000).to_i64_try() ? |_| Unprojectable
 	local = FixedOffset.project(
 		FixedOffset.from_seconds(minutes * 60),
-		PosixBoundary.from_microseconds(micros),
-		Gregorian,
+		{ boundary: PosixBoundary.from_microseconds(micros), calendar: Gregorian },
 	) ? |_| Unprojectable
 	fields = Calendar.Date.to_fields(LocalDateTime.date(local))
 	year = fields.year.to_u16_try() ? |_| Unprojectable
