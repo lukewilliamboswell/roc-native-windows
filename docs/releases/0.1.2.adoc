@@ -1,0 +1,64 @@
+= roc-native-windows 0.1.2
+
+This release improves Windows host responsiveness during resizing and large
+control updates, and fixes file-drop validation and window cleanup.
+
+== Roc compiler
+
+Built and tested with Roc `{roc-version}`. Earlier versions may be incompatible.
+Use `roc version` to check your installation.
+https://github.com/roc-lang/nightlies/releases/tag/{roc-version}[Download the tested Roc nightly].
+
+== Known issues
+
+* With this nightly, `--opt=speed` can miscompile `List.map` over UI
+  elements or signals and crash an app while mounting its window
+  (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]).
+  This is the default profile for `build` and `package`. If an app hits
+  the issue, build with `--profile size` or construct the list with a fold.
+
+== Use this release
+
+Use this header in the Reading List starter's `src/main.roc`. Use the
+`pf` declaration to pin the same platform bundle in your own app.
+
+[source,roc]
+----
+app [main, native] {
+    logic: "../logic/main.roc",
+    pf: platform "{platform-url}",
+}
+----
+
+== Getting started
+
+With the tested compiler available as `roc`, run this in PowerShell on Windows x64.
+
+[source,powershell]
+----
+$tool = '{cli-url}'
+roc $tool -- init reading-list
+Set-Location reading-list
+roc windows.roc -- test --target x64mingw
+roc windows.roc -- package --target x64mingw
+----
+
+Packaging writes `dist/reading-list-x64mingw.msi`. Use `--target arm64mingw`
+to package for Windows ARM64.
+
+== Changes
+
+* Window resizing batches child-control moves. Focus traversal, collection
+  updates, and UI Automation grid selection do less work in large views.
+* Passive mouse movement no longer starts the host's periodic update timer.
+  Image and shader views reuse pixel buffers, and GIF recording reuses its
+  capture surface between frames.
+
+== Fixes
+
+* Files dragged from Explorer now go through the same reparse-point checks
+  as files selected in the file picker.
+* File, folder, and save dialogs open outside the host's mutable application
+  state, so messages processed while a dialog is open can safely re-enter
+  the host. Window teardown also clears native control state and waits for
+  the raster worker to exit.
