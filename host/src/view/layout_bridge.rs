@@ -72,7 +72,7 @@ impl Surface {
         // not compare against the fingerprint it had before.
         self.prints.remove(&key);
         if wrapped != height {
-            return self.arrange(tree);
+            return self.relayout_node(tree, key);
         }
         let view = self.views.get_mut(&key).unwrap();
         let grid = view.grid.as_mut().unwrap();
@@ -136,20 +136,31 @@ impl Surface {
         };
         native::scroll_children(self.window, 0, delta, &page);
         let moved = settle_far(self.window, delta, self.page_height);
-        for view in self.views.values_mut() {
-            if let Some(placed) = &mut view.combo_position {
+        for &key in &self.combo_views {
+            if let Some(placed) = self
+                .views
+                .get_mut(&key)
+                .and_then(|view| view.combo_position.as_mut())
+            {
                 placed.2 += delta;
             }
-            if let Some(grid) = &mut view.grid {
-                // A far grid's status line followed the grid's clamped
-                // place, so it follows the grid again once that moves.
-                if moved.contains(&view.handle)
-                    && let Some((_, status_height)) = view.grid_placed
+        }
+        if !self.grid_views.is_empty() {
+            let moved: HashSet<usize> = moved.into_iter().map(|hwnd| hwnd as usize).collect();
+            for &key in &self.grid_views {
+                if let Some(view) = self.views.get_mut(&key)
+                    && let Some(grid) = &mut view.grid
                 {
-                    grid.arrange(view.handle, self.window, self.font, status_height)?;
+                    // A far grid's status line followed the grid's clamped
+                    // place, so it follows the grid again once that moves.
+                    if moved.contains(&(view.handle as usize))
+                        && let Some((_, status_height)) = view.grid_placed
+                    {
+                        grid.arrange(view.handle, self.window, self.font, status_height)?;
+                    }
+                    grid.position_editor(view.handle, self.window);
+                    grid.publish_automation(view.handle);
                 }
-                grid.position_editor(view.handle, self.window);
-                grid.publish_automation(view.handle);
             }
         }
         if let Some(status) = &mut self.status {
@@ -176,6 +187,16 @@ impl Surface {
             font: self.font,
             dpi: self.dpi,
         }
+    }
+
+    /// Lay out after a single local control change (such as a civil draft note
+    /// or a grid status line wrapping) without discarding the rest of `layout_memo`.
+    pub(crate) fn relayout_node(&mut self, tree: &Tree, key: Key) -> Result<()> {
+        if !self.layout_memo.is_empty() {
+            self.invalidate_layout(tree, key);
+        }
+        self.place(tree)?;
+        Ok(())
     }
 
     /// Lay the window out again from scratch, as a resize, a DPI or font

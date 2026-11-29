@@ -231,6 +231,7 @@ struct NativeShaderView {
     size: Option<FrameSize>,
     revision: u64,
     sent: Option<(FrameSize, Inputs)>,
+    awaiting_frame: bool,
 }
 
 impl NativeShaderView {
@@ -262,6 +263,7 @@ impl NativeShaderView {
             size: None,
             revision: 0,
             sent: None,
+            awaiting_frame: false,
         })
     }
 }
@@ -312,6 +314,7 @@ impl ShaderView for NativeShaderView {
             DRIVEN.get() || unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(root) == 0 };
         if !visible || self.size.is_none() {
             if self.sent.take().is_some() {
+                self.awaiting_frame = false;
                 self.retire();
             }
             return;
@@ -319,13 +322,17 @@ impl ShaderView for NativeShaderView {
         let (Some(size), Some(inputs)) = (self.size, self.wanted.as_ref()) else {
             return;
         };
-        let pending = (size, inputs.clone());
-        if self.sent.as_ref() != Some(&pending) {
+        let needs_submit = self
+            .sent
+            .as_ref()
+            .is_none_or(|(sent_size, sent_inputs)| *sent_size != size || sent_inputs != inputs);
+        if needs_submit {
             self.revision = self.revision.wrapping_add(1);
+            let cloned = inputs.clone();
             let request = Snapshot {
                 revision: self.revision,
                 size,
-                inputs: inputs.clone(),
+                inputs: cloned.clone(),
             };
             let result = RENDERER.with_borrow_mut(|worker| {
                 if worker.is_none() {
@@ -334,16 +341,23 @@ impl ShaderView for NativeShaderView {
                 worker.as_ref().unwrap().submit(self.id, request);
                 Ok::<_, String>(())
             });
-            self.sent = Some(pending);
+            self.sent = Some((size, cloned));
             if let Err(error) = result {
+                self.awaiting_frame = false;
                 self.publish(Display::Failed(error, None));
+            } else {
+                self.awaiting_frame = true;
             }
+        }
+        if !self.awaiting_frame {
+            return;
         }
         let frame =
             RENDERER.with_borrow(|worker| worker.as_ref().and_then(|worker| worker.frame(self.id)));
         if let Some((revision, display)) = frame
             && revision == self.revision
         {
+            self.awaiting_frame = false;
             self.publish(display);
         }
     }

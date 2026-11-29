@@ -731,6 +731,16 @@ pub(crate) struct Surface {
     views: BTreeMap<Key, View>,
     raster_inputs: BTreeMap<Key, Arc<Pixels>>,
     handles: BTreeMap<usize, Key>,
+    /// Radio-button child HWNDs indexed to their owning radio-group `Key` for O(1) lookup.
+    radio_handles: HashMap<usize, Key>,
+    /// Views that need periodic polling (semantics, civil editors, or shader views).
+    poll_views: BTreeSet<Key>,
+    /// Mounted data-grid views, for O(G) automation/scroll/keyboard dispatch.
+    grid_views: BTreeSet<Key>,
+    /// Mounted combo-box views, for O(C) scroll tracking.
+    combo_views: BTreeSet<Key>,
+    /// Mounted buttons marked `window-default`, for O(1) lookup and uniqueness checks.
+    default_buttons: BTreeSet<Key>,
     scroll_position: i32,
     last_focus: HWND,
     wheel_delta: i32,
@@ -794,6 +804,11 @@ impl Surface {
             views: BTreeMap::new(),
             raster_inputs: BTreeMap::new(),
             handles: BTreeMap::new(),
+            radio_handles: HashMap::new(),
+            poll_views: BTreeSet::new(),
+            grid_views: BTreeSet::new(),
+            combo_views: BTreeSet::new(),
+            default_buttons: BTreeSet::new(),
             scroll_position: 0,
             last_focus: null_mut(),
             wheel_delta: 0,
@@ -870,12 +885,11 @@ impl Surface {
     }
 
     pub(crate) fn key(&self, handle: HWND) -> Option<Key> {
-        self.handles.get(&(handle as usize)).copied().or_else(|| {
-            self.views
-                .iter()
-                .find(|(_, view)| view.choices.contains_radio(handle))
-                .map(|(&key, _)| key)
-        })
+        let addr = handle as usize;
+        self.handles
+            .get(&addr)
+            .copied()
+            .or_else(|| self.radio_handles.get(&addr).copied())
     }
 
     pub(crate) fn choice_event(
@@ -1004,15 +1018,21 @@ impl Surface {
     }
 
     pub(crate) fn poll_shaders(&mut self) {
-        for view in self.views.values_mut() {
-            if let Some(semantics) = &mut view.semantics {
-                semantics.announce();
-            }
-            if let Some(editor) = &mut view.civil_edit {
-                editor.announce_help();
-            }
-            if let Some(shader) = &mut view.shader {
-                shader.poll(self.window);
+        if self.poll_views.is_empty() {
+            return;
+        }
+        let window = self.window;
+        for &key in &self.poll_views {
+            if let Some(view) = self.views.get_mut(&key) {
+                if let Some(semantics) = &mut view.semantics {
+                    semantics.announce();
+                }
+                if let Some(editor) = &mut view.civil_edit {
+                    editor.announce_help();
+                }
+                if let Some(shader) = &mut view.shader {
+                    shader.poll(window);
+                }
             }
         }
     }
@@ -1067,8 +1087,10 @@ impl Surface {
     }
 
     pub(crate) fn refresh_automation_interaction(&self) {
-        for view in self.views.values() {
-            if let Some(grid) = &view.grid {
+        for &key in &self.grid_views {
+            if let Some(view) = self.views.get(&key)
+                && let Some(grid) = &view.grid
+            {
                 grid.refresh_automation_interaction(view.handle);
             }
         }
@@ -1077,15 +1099,21 @@ impl Surface {
     pub(crate) fn automation_actions(
         &mut self,
     ) -> impl Iterator<Item = (Key, crate::accessibility::grid::Action)> + '_ {
-        self.views.iter_mut().flat_map(|(&key, view)| {
-            let hwnd = view.handle;
-            view.grid.iter_mut().flat_map(move |grid| {
-                grid.refresh_automation_interaction(hwnd);
-                grid.take_automation()
-                    .into_iter()
-                    .map(move |action| (key, action))
-            })
-        })
+        let mut actions = Vec::new();
+        for &key in &self.grid_views {
+            if let Some(view) = self.views.get_mut(&key) {
+                let hwnd = view.handle;
+                if let Some(grid) = &mut view.grid {
+                    grid.refresh_automation_interaction(hwnd);
+                    actions.extend(
+                        grid.take_automation()
+                            .into_iter()
+                            .map(|action| (key, action)),
+                    );
+                }
+            }
+        }
+        actions.into_iter()
     }
 
     pub(crate) fn grid_coordinates(&self) -> (HWND, HFONT) {
@@ -1093,14 +1121,17 @@ impl Surface {
     }
 
     pub(crate) fn grid_key(&self, hwnd: HWND) -> Option<Key> {
+        if self.grid_views.is_empty() {
+            return None;
+        }
         self.key(hwnd)
-            .filter(|&key| self.grid(key).is_some())
+            .filter(|key| self.grid_views.contains(key))
             .or_else(|| {
-                self.views.iter().find_map(|(&key, view)| {
-                    view.grid
-                        .as_ref()
-                        .filter(|grid| grid.editing(hwnd))
-                        .map(|_| key)
+                self.grid_views.iter().copied().find(|key| {
+                    self.views
+                        .get(key)
+                        .and_then(|view| view.grid.as_ref())
+                        .is_some_and(|grid| grid.editing(hwnd))
                 })
             })
     }
@@ -1322,6 +1353,12 @@ impl Surface {
 
     pub(crate) fn clear_children(&mut self) {
         self.views.clear();
+        self.handles.clear();
+        self.radio_handles.clear();
+        self.poll_views.clear();
+        self.grid_views.clear();
+        self.combo_views.clear();
+        self.default_buttons.clear();
         self.status = None;
     }
 }

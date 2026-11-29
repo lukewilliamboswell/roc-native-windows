@@ -115,6 +115,7 @@ impl App {
                 phase: Phase::Cancel,
                 payload: surface_input::pointer_payload(Phase::Cancel, None, 0, modifiers),
             });
+            self.wake();
         }
     }
 
@@ -183,6 +184,7 @@ impl App {
                 phase,
                 payload: surface_input::pointer_payload(phase, located, buttons, modifiers),
             });
+            self.wake();
         } else if phase != Phase::Move {
             self.input.queue.frame(); // Gesture boundaries also order listeners without an up handler.
         }

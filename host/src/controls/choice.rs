@@ -503,10 +503,6 @@ impl Choices {
         &self.radios
     }
 
-    pub(crate) fn contains_radio(&self, hwnd: HWND) -> bool {
-        self.radios.contains(&hwnd)
-    }
-
     pub(crate) fn font(&self, font: HFONT) {
         for &radio in &self.radios {
             // SAFETY: Each radio is a live child of its group.

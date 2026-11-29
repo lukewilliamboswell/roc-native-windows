@@ -381,6 +381,7 @@ pub(crate) struct ElementProvider {
     mount: Mount,
     semantics: Arc<Mutex<Option<Semantics>>>,
     announced: Semantics,
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 impl ElementProvider {
@@ -395,14 +396,19 @@ impl ElementProvider {
             mount: Mount::new(hwnd, provider.into_provider())?,
             semantics,
             announced: initial,
+            dirty: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub(crate) fn update(&self, next: Semantics) {
         *self.semantics.lock().unwrap() = Some(next);
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn announce(&mut self) {
+        if !self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
         let current = self.semantics.lock().unwrap().as_ref().unwrap().clone();
         if current == self.announced {
             return;

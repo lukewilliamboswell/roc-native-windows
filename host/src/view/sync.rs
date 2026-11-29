@@ -526,6 +526,13 @@ impl Surface {
                 if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     self.handles.remove(&(button as usize));
                 }
+                for &radio in view.choices.radios() {
+                    self.radio_handles.remove(&(radio as usize));
+                }
+                self.poll_views.remove(key);
+                self.grid_views.remove(key);
+                self.combo_views.remove(key);
+                self.default_buttons.remove(key);
                 false
             }
         });
@@ -540,18 +547,19 @@ impl Surface {
                 if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     self.handles.remove(&(button as usize));
                 }
+                for &radio in view.choices.radios() {
+                    self.radio_handles.remove(&(radio as usize));
+                }
+                self.poll_views.remove(&key);
+                self.grid_views.remove(&key);
+                self.combo_views.remove(&key);
+                self.default_buttons.remove(&key);
             }
         }
     }
 
     fn check_default_button(&self) -> Result<()> {
-        if self
-            .views
-            .values()
-            .filter(|view| view.props.window_default)
-            .count()
-            > 1
-        {
+        if self.default_buttons.len() > 1 {
             return Err("a window can have only one default button".into());
         }
         Ok(())
@@ -698,6 +706,15 @@ impl Surface {
                     {
                         self.handles.insert(button as usize, key);
                     }
+                    if view.civil_edit.is_some() || view.shader.is_some() {
+                        self.poll_views.insert(key);
+                    }
+                    if view.grid.is_some() {
+                        self.grid_views.insert(key);
+                    }
+                    if kind == Control::ComboBox {
+                        self.combo_views.insert(key);
+                    }
                     slot.insert(view);
                 }
                 let caption = match kind {
@@ -770,6 +787,11 @@ impl Surface {
                         ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
                     },
                 )?;
+                if view.props.window_default {
+                    self.default_buttons.insert(key);
+                } else {
+                    self.default_buttons.remove(&key);
+                }
                 if matches!(kind, Control::Image | Control::ShaderView) || tag == "ui-status-text" {
                     let role = if tag == "ui-status-text" {
                         Role::Status {
@@ -791,6 +813,7 @@ impl Surface {
                         provider.update(semantic);
                     } else {
                         view.semantics = Some(ElementProvider::new(view.handle, semantic)?);
+                        self.poll_views.insert(key);
                     }
                 }
                 let keys = node.listens("keydown") || node.listens("keyup");
@@ -845,8 +868,20 @@ impl Surface {
                 if kind == Control::TreeView {
                     view.tree.sync(view.handle, tree, key, delta)?;
                 } else if kind.is_choice() {
-                    view.choices
-                        .sync(view.handle, self.font, kind, tree, key, delta)?;
+                    if kind == Control::RadioGroup {
+                        for &radio in view.choices.radios() {
+                            self.radio_handles.remove(&(radio as usize));
+                        }
+                    }
+                    let result = view
+                        .choices
+                        .sync(view.handle, self.font, kind, tree, key, delta);
+                    if kind == Control::RadioGroup {
+                        for &radio in view.choices.radios() {
+                            self.radio_handles.insert(radio as usize, key);
+                        }
+                    }
+                    result?;
                 } else if let Some(toolbar) = &mut view.toolbar {
                     toolbar.sync(view.handle, tree, key, &self.assets, self.dpi)?;
                 } else if let Some(grid) = &mut view.grid {

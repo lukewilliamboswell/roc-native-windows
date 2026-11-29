@@ -12,7 +12,8 @@ impl Surface {
     }
 
     pub(crate) fn default_button(&self, focus: HWND, message: Option<&MSG>) -> Option<HWND> {
-        let default = self.views.values().find(|view| view.props.window_default)?;
+        let &default_key = self.default_buttons.iter().next()?;
+        let default = self.views.get(&default_key)?;
         let focused = self.key(focus).and_then(|key| self.views.get(&key));
         if focused.is_some_and(|view| view.kind == Control::TextArea) {
             return None;

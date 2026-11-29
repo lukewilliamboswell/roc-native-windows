@@ -30,7 +30,8 @@ use windows_sys::Win32::UI::Controls::{
     ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_STATE,
     LVIS_SELECTED, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NM_CLICK, NM_CUSTOMDRAW,
     NM_DBLCLK, NM_RETURN, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMTREEVIEWW,
-    TCN_SELCHANGE, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
+    TCN_SELCHANGE, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW, WM_MOUSEHOVER,
+    WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4,
@@ -922,7 +923,7 @@ impl App {
                 // The Roc handler may decline the proposed typed value.
                 surface.civil_cancel(handle);
             }
-            surface.arrange(&self.tree)?;
+            surface.relayout_node(&self.tree, key)?;
             surface.reveal_focus(&self.tree, true)?;
         }
         Ok(true)
@@ -932,9 +933,14 @@ impl App {
         let Some(surface) = self.surface.current_mut() else {
             return Ok(false);
         };
+        let key = surface.key(handle);
         let changed = surface.civil_cancel(handle);
         if changed {
-            surface.arrange(&self.tree)?;
+            if let Some(key) = key {
+                surface.relayout_node(&self.tree, key)?;
+            } else {
+                surface.arrange(&self.tree)?;
+            }
             surface.reveal_focus(&self.tree, true)?;
         }
         Ok(changed)
@@ -1580,9 +1586,21 @@ fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
             if mode == ExecutionMode::Development && reload_requested(&message) {
                 return Ok(RELOAD_EXIT);
             }
-            // Timers (the pump's own, and caret blinks) and paints leave no
-            // work for the pump; any turn they cause rearms it in apply.
-            if !matches!(message.message, WM_TIMER | WM_SYSTIMER | WM_PAINT) {
+            // Timers (the pump's own, and caret blinks), paints, and passive
+            // cursor/hit-test traffic leave no work for the pump; pointer
+            // handlers and turns rearm it directly when work is queued.
+            if !matches!(
+                message.message,
+                WM_TIMER
+                    | WM_SYSTIMER
+                    | WM_PAINT
+                    | WM_MOUSEMOVE
+                    | WM_NCHITTEST
+                    | WM_SETCURSOR
+                    | WM_NCMOUSEMOVE
+                    | WM_MOUSEHOVER
+                    | WM_MOUSELEAVE
+            ) {
                 wake_app();
             }
             let (owner, native, handled) = route_key(&message)?;
