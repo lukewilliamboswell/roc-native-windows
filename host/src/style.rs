@@ -307,6 +307,10 @@ pub(crate) mod native {
         rtl: bool,
         /// Whether the app chose its own accent or palette tokens.
         custom: bool,
+        /// The system field fill when it differs from the background: a
+        /// light dialog paints its face in `COLOR_BTNFACE`, but its edits,
+        /// lists and trees keep `COLOR_WINDOW`.
+        system_field: Option<COLORREF>,
     }
 
     /// Fluent's dark window, layer and text colors.
@@ -326,6 +330,7 @@ pub(crate) mod native {
                         Scheme::Dark => true,
                         Scheme::FollowSystem => system.dark,
                     };
+                let mut system_field = None;
                 let (background, foreground, surface) =
                     if let (false, Some(tokens)) = (high_contrast, appearance.palette) {
                         let tokens = tokens[usize::from(dark)];
@@ -334,6 +339,7 @@ pub(crate) mod native {
                         DARK
                     } else {
                         let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
+                            system_field = Some(GetSysColor(COLOR_WINDOW));
                             (COLOR_BTNFACE, COLOR_BTNTEXT)
                         } else {
                             (COLOR_WINDOW, COLOR_WINDOWTEXT)
@@ -357,6 +363,7 @@ pub(crate) mod native {
                     dark,
                     rtl: system.rtl || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
                     custom: appearance.accent.is_some() || appearance.palette.is_some(),
+                    system_field,
                 }
             }
         }
@@ -379,7 +386,7 @@ pub(crate) mod native {
             if self.dark {
                 self.surface
             } else {
-                self.background
+                self.system_field.unwrap_or(self.background)
             }
         }
 
@@ -1512,6 +1519,7 @@ pub(crate) mod native {
                 dark: luminance(background) < 0.2,
                 rtl: false,
                 custom: true,
+                system_field: None,
             }
         }
 
@@ -1565,6 +1573,7 @@ pub(crate) mod native {
                 dark: false,
                 rtl: true,
                 custom: true,
+                system_field: None,
             };
             let panel = palette.panel(true, true);
             let text = palette.text(panel.background, "accent", "start", false);
@@ -1684,6 +1693,7 @@ pub(crate) mod native {
                 dark: false,
                 rtl: false,
                 custom: true,
+                system_field: None,
             };
             // SAFETY: GetSysColor has no preconditions.
             let system = |index| unsafe { GetSysColor(index) };
