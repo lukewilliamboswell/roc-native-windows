@@ -12,6 +12,11 @@ impl Rng {
         Self(seed)
     }
 
+    /// A generator seeded from `ROC_HOST_SEED` mixed with a per-test salt.
+    pub(crate) fn seeded(salt: u64) -> Self {
+        Self::new(seed() ^ salt)
+    }
+
     pub(crate) fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -58,6 +63,13 @@ impl Rng {
     /// A value in `0..n`, as an index. `n` must be positive.
     pub(crate) fn index(&mut self, n: usize) -> usize {
         self.below(n as u64) as usize
+    }
+
+    /// Fisher-Yates shuffle in place.
+    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) {
+        for index in (1..items.len()).rev() {
+            items.swap(index, self.index(index + 1));
+        }
     }
 
     pub(crate) fn byte(&mut self) -> u8 {
@@ -125,5 +137,18 @@ mod tests {
         assert_eq!(parse("42"), Some(42));
         assert_eq!(parse("0x2a"), Some(42));
         assert_eq!(parse("seed"), None);
+    }
+
+    #[test]
+    fn seeded_and_shuffle_are_deterministic_permutations() {
+        let mut a = Rng::seeded(0x1234);
+        let mut b = Rng::seeded(0x1234);
+        let mut xs = [0, 1, 2, 3, 4, 5, 6, 7];
+        let mut ys = xs;
+        a.shuffle(&mut xs);
+        b.shuffle(&mut ys);
+        assert_eq!(xs, ys);
+        xs.sort();
+        assert_eq!(xs, [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }

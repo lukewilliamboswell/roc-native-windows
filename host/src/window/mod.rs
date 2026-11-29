@@ -1540,6 +1540,7 @@ fn register_window_class() -> Result<()> {
 /// classes on first use; the test binary's own import is version 5.
 #[cfg(test)]
 pub(crate) fn register_test_class() {
+    crate::test_host::common_controls_v6();
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| register_window_class().unwrap());
 }

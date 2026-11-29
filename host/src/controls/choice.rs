@@ -983,39 +983,21 @@ mod tests {
         assert!(edits(&old, &old, true).is_empty());
     }
 
-    /// xorshift64*, enough to vary the model test cases reproducibly.
-    struct Random(u64);
+    use crate::oracle::rng::Rng;
 
-    impl Random {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        }
-
-        fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
-        }
-    }
-
-    const LABELS: [&str; 4] = ["Alpha", "Beta", "", "Ã‰tÃ©"];
+    const LABELS: [&str; 4] = ["Alpha", "Beta", "", "Été"];
 
     /// Distinct keys from a small pool in a random order. Keys found in
     /// `keep` mostly keep their label.
-    fn options_from(random: &mut Random, keep: &[Choice]) -> Vec<Choice> {
-        let pool = 1 + random.below(20);
-        let mut keys: Vec<usize> = (0..pool).filter(|_| random.below(4) != 0).collect();
-        match random.below(4) {
-            0 => {
-                for index in (1..keys.len()).rev() {
-                    keys.swap(index, random.below(index + 1));
-                }
-            }
+    fn options_from(random: &mut Rng, keep: &[Choice]) -> Vec<Choice> {
+        let pool = 1 + random.index(20);
+        let mut keys: Vec<usize> = (0..pool).filter(|_| random.index(4) != 0).collect();
+        match random.index(4) {
+            0 => random.shuffle(&mut keys),
             1 => keys.reverse(),
             2 if !keys.is_empty() => {
-                let key = keys.remove(random.below(keys.len()));
-                keys.insert(random.below(keys.len() + 1), key);
+                let key = keys.remove(random.index(keys.len()));
+                keys.insert(random.index(keys.len() + 1), key);
             }
             _ => {}
         }
@@ -1023,8 +1005,8 @@ mod tests {
             .map(|key| {
                 let old = keep.iter().find(|item| item.key == key.to_string());
                 match old {
-                    Some(old) if random.below(4) != 0 => old.clone(),
-                    _ => choice(key, LABELS[random.below(LABELS.len())]),
+                    Some(old) if random.index(4) != 0 => old.clone(),
+                    _ => choice(key, LABELS[random.index(LABELS.len())]),
                 }
             })
             .collect()
@@ -1035,7 +1017,7 @@ mod tests {
     // never with more messages than that rebuild or the sync it replaced.
     #[test]
     fn random_option_changes_match_a_rebuild_with_fewer_messages() {
-        let mut random = Random(0xD1B5_4A32_D192_ED03);
+        let mut random = Rng::seeded(0xD1B5_4A32_D192_ED03);
         let (mut cleared, mut relabelled, mut cheaper) = (0, 0, 0);
         for _ in 0..20_000 {
             let old = options_from(&mut random, &[]);

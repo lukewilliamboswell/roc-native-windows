@@ -154,6 +154,13 @@ pub(crate) fn begin_tracing() {
     TRACING.with(|on| on.set(true));
 }
 
+/// Stop recording traced calls and discard any buffered entries.
+#[cfg(test)]
+pub(crate) fn end_tracing() {
+    TRACING.with(|on| on.set(false));
+    TRACE.with(|trace| trace.borrow_mut().clear());
+}
+
 /// Take the calls recorded since the last take or mark.
 #[cfg(test)]
 pub(crate) fn take_trace() -> Vec<(Op, usize)> {

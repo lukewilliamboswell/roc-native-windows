@@ -1424,42 +1424,22 @@ mod tests {
         assert!(changes(&old, &remounted).is_empty());
     }
 
-    /// xorshift64*, enough to vary the model test cases reproducibly.
-    struct Random(u64);
-
-    impl Random {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        }
-
-        fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
-        }
-
-        fn shuffle<T>(&mut self, items: &mut [T]) {
-            for index in (1..items.len()).rev() {
-                items.swap(index, self.below(index + 1));
-            }
-        }
-    }
+    use crate::oracle::rng::Rng;
 
     const TEXTS: [&str; 5] = ["", "a", "b", "longer text", "Été 東京"];
 
     /// A random list of distinct keys from a small pool, so old and new
     /// share many rows; `keep` reuses an old row's cells for most of them.
-    fn rows(random: &mut Random, columns: usize, keep: &[Row]) -> Vec<Row> {
-        let pool = 1 + random.below(24);
-        let mut keys: Vec<usize> = (0..pool).filter(|_| random.below(4) != 0).collect();
-        match random.below(4) {
+    fn rows(random: &mut Rng, columns: usize, keep: &[Row]) -> Vec<Row> {
+        let pool = 1 + random.index(24);
+        let mut keys: Vec<usize> = (0..pool).filter(|_| random.index(4) != 0).collect();
+        match random.index(4) {
             0 => random.shuffle(&mut keys),
             1 => keys.reverse(),
             2 if keys.len() > 1 => {
-                let at = random.below(keys.len());
+                let at = random.index(keys.len());
                 let key = keys.remove(at);
-                keys.insert(random.below(keys.len() + 1), key);
+                keys.insert(random.index(keys.len() + 1), key);
             }
             _ => {}
         }
@@ -1467,11 +1447,11 @@ mod tests {
             .map(|key| {
                 let key = key.to_string();
                 if let Some(old) = keep.iter().find(|row| row.key == key)
-                    && random.below(3) != 0
+                    && random.index(3) != 0
                 {
                     let mut row = old.clone();
-                    if random.below(3) == 0 {
-                        row.cells[random.below(columns)] = TEXTS[random.below(TEXTS.len())].into();
+                    if random.index(3) == 0 {
+                        row.cells[random.index(columns)] = TEXTS[random.index(TEXTS.len())].into();
                     }
                     return row;
                 }
@@ -1479,7 +1459,7 @@ mod tests {
                     key,
                     mount: 0,
                     cells: (0..columns)
-                        .map(|_| TEXTS[random.below(TEXTS.len())].into())
+                        .map(|_| TEXTS[random.index(TEXTS.len())].into())
                         .collect(),
                     mounted: Vec::new(),
                 }
@@ -1494,19 +1474,19 @@ mod tests {
     // insert or delete at all.
     #[test]
     fn random_report_changes_match_a_rebuild_with_fewer_messages() {
-        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let mut random = Rng::seeded(0x9E37_79B9_7F4A_7C15);
         let (mut permutations, mut structural, mut cheaper, mut saved) = (0, 0, 0, 0);
         for _ in 0..20_000 {
-            let columns = 1 + random.below(4);
+            let columns = 1 + random.index(4);
             let old = rows(&mut random, columns, &[]);
-            let permuted = random.below(3) == 0;
+            let permuted = random.index(3) == 0;
             let new = if permuted {
                 let mut new = old.clone();
                 random.shuffle(&mut new);
                 if let Some(row) = new.first_mut()
-                    && random.below(2) == 0
+                    && random.index(2) == 0
                 {
-                    row.cells[random.below(columns)] = "edited".into();
+                    row.cells[random.index(columns)] = "edited".into();
                 }
                 new
             } else {
@@ -1551,13 +1531,13 @@ mod tests {
     // and the rewritten rows.
     #[test]
     fn range_plans_match_a_rebuild_and_touch_only_the_range() {
-        let mut random = Random(0x6A09_E667_F3BC_C908);
+        let mut random = Rng::seeded(0x6A09_E667_F3BC_C908);
         let mut ranged = 0;
         for _ in 0..20_000 {
-            let columns = 1 + random.below(4);
+            let columns = 1 + random.index(4);
             let old = rows(&mut random, columns, &[]);
-            let start = random.below(old.len() + 1);
-            let removed = random.below(old.len() - start + 1);
+            let start = random.index(old.len() + 1);
+            let removed = random.index(old.len() - start + 1);
             // New rows for the range, with keys no other row uses.
             let mut middle = rows(&mut random, columns, &old[start..start + removed]);
             for row in &mut middle {
@@ -1579,10 +1559,10 @@ mod tests {
             let mut rewritten = Vec::new();
             for index in (0..new.len()).filter(|&index| !(start..start + inserted).contains(&index))
             {
-                if random.below(4) == 0 {
+                if random.index(4) == 0 {
                     rewritten.push((index, new[index].clone()));
-                    let column = random.below(columns);
-                    new[index].cells[column] = TEXTS[random.below(TEXTS.len())].into();
+                    let column = random.index(columns);
+                    new[index].cells[column] = TEXTS[random.index(TEXTS.len())].into();
                 }
             }
             let whole = start == 0 && removed == old.len() && rewritten.is_empty();

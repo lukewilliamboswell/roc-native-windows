@@ -65,6 +65,13 @@ pub(crate) fn forget(hwnd: HWND) {
     }
 }
 
+/// Reset thread-local tracing shadow state between native unit tests.
+#[cfg(test)]
+pub(crate) fn clear_test_state() {
+    SHADOW.with(|shadow| shadow.borrow_mut().clear());
+    INVALIDATED.with(|rects| rects.borrow_mut().clear());
+}
+
 pub(crate) fn set_window_pos(
     hwnd: HWND,
     after: HWND,

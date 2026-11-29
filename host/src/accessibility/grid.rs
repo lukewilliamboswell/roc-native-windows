@@ -1634,13 +1634,10 @@ mod tests {
                 assert_eq!(linear, 1_574_400);
             }
 
-            let mut random = 0x2545_F491_4F6C_DD1Du64;
+            let mut rng = crate::oracle::rng::Rng::seeded(0x2545_F491_4F6C_DD1D);
             for _ in 0..2000 {
-                random ^= random << 13;
-                random ^= random >> 7;
-                random ^= random << 17;
-                let x = 90.0 + (random % 360) as f64 + 0.5;
-                let y = 190.0 + ((random >> 20) % (40 + 24 * rows as u64)) as f64;
+                let x = 90.0 + rng.below(360) as f64 + 0.5;
+                let y = 190.0 + rng.below(40 + 24 * rows as u64) as f64;
                 let (expected, _) = linear_hit(&s, x, y);
                 let (item, work) = measure(|| s.hit(x, y));
                 assert_eq!(item, expected, "hit at ({x}, {y})");
