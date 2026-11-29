@@ -337,6 +337,7 @@ impl Surface {
         let (changes, everything) = placed?;
         let gone = self.layout_memo.take_gone();
         let mut arranged = Vec::with_capacity(changes.len());
+        let mut batch = WindowPosBatch::with_capacity(changes.len());
         for Change {
             placement: item,
             after,
@@ -366,13 +367,10 @@ impl Surface {
                     set_text(view.label, &title);
                     view.label_text = title;
                 }
-                position_visible(
+                batch.position_visible(
                     view.label,
                     after,
-                    item.x,
-                    y,
-                    item.width,
-                    label_height,
+                    [item.x, y, item.width, label_height],
                     visible || view.progress.steady(),
                 );
                 after = view.label;
@@ -412,9 +410,9 @@ impl Surface {
                 // dropdown, so only restore its place in the order when
                 // another control moved around it.
                 if view.combo_position == Some(placement) {
-                    order_after(view.handle, after);
+                    batch.order_after(view.handle, after);
                 } else {
-                    position(
+                    batch.position(
                         view.handle,
                         after,
                         item.x,
@@ -428,16 +426,13 @@ impl Surface {
                 // A grid's in-place editor paints over the grid, so it sits
                 // just above it in the sibling order and in the chain.
                 if let Some(editor) = view.grid.as_ref().and_then(|grid| grid.editor()) {
-                    order_after(editor, after);
+                    batch.order_after(editor, after);
                     after = editor;
                 }
-                position_visible(
+                batch.position_visible(
                     view.handle,
                     after,
-                    item.x,
-                    control_y,
-                    edit_width,
-                    control_height,
+                    [item.x, control_y, edit_width, control_height],
                     visible,
                 );
             }
@@ -457,10 +452,10 @@ impl Surface {
                     } else {
                         (item.x, control_y + control_height + gap, item.chooser_width)
                     };
-                    position(button, after, x, y, width, control_height);
+                    batch.position(button, after, x, y, width, control_height);
                     after = button;
                 }
-                position(
+                batch.position(
                     editor.note,
                     after,
                     item.x,
@@ -470,6 +465,9 @@ impl Surface {
                 );
             }
             view.tail = if let Some(grid) = &mut view.grid {
+                // `grid.arrange` queries the grid's committed window rect to
+                // position its status bar directly below it.
+                batch.flush();
                 view.grid_placed = Some((item.width, item.detail_height));
                 let status =
                     grid.arrange(view.handle, self.window, self.font, item.detail_height)?;
@@ -483,6 +481,7 @@ impl Surface {
                 view.handle
             };
         }
+        batch.flush();
         // A control layout does not place, such as a panel's second child,
         // shows nothing: hide it rather than leave it where it last was.
         if everything {
@@ -749,6 +748,101 @@ fn scroll_info(window: HWND, mask: u32) -> SCROLLINFO {
     scroll
 }
 
+struct WindowPosBatch {
+    moves: Vec<native::WindowPosMove>,
+    far_updates: Vec<(HWND, i32, i32)>,
+    reordered: HashSet<usize>,
+}
+
+impl WindowPosBatch {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            moves: Vec::with_capacity(capacity),
+            far_updates: Vec::with_capacity(capacity),
+            reordered: HashSet::new(),
+        }
+    }
+
+    fn position(&mut self, hwnd: HWND, after: HWND, x: i32, y: i32, width: i32, height: i32) {
+        self.position_visible(hwnd, after, [x, y, width, height], true);
+    }
+
+    fn position_visible(&mut self, hwnd: HWND, after: HWND, rect: [i32; 4], visible: bool) {
+        let [x, y, width, height] = rect;
+        let visibility = if visible {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW
+        };
+        let after_moved = !after.is_null() && self.reordered.contains(&(after as usize));
+        let z_ok = !after_moved && ordered(hwnd, after);
+        // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
+        unsafe {
+            let bounds = client_rect_in_parent(hwnd);
+            let top = match far(hwnd) {
+                Some(far) if (far.x, far.y) == (x, y) => far.top,
+                _ => y,
+            };
+            if z_ok
+                && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible
+                && (
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                ) == (x, top, width, height)
+            {
+                return;
+            }
+        }
+        let mut flags = SWP_NOACTIVATE | visibility;
+        if z_ok {
+            flags |= SWP_NOZORDER;
+        } else {
+            self.reordered.insert(hwnd as usize);
+        }
+        self.moves.push(native::WindowPosMove {
+            hwnd,
+            after,
+            x,
+            y,
+            width,
+            height,
+            flags,
+        });
+        self.far_updates.push((hwnd, x, y));
+    }
+
+    fn order_after(&mut self, hwnd: HWND, after: HWND) {
+        let after_moved = !after.is_null() && self.reordered.contains(&(after as usize));
+        if after_moved || !ordered(hwnd, after) {
+            self.reordered.insert(hwnd as usize);
+            self.moves.push(native::WindowPosMove {
+                hwnd,
+                after,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                flags: SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            });
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.moves.is_empty() {
+            return;
+        }
+        native::apply_window_pos_batch(&self.moves);
+        for &(hwnd, x, y) in &self.far_updates {
+            track_far(hwnd, x, y);
+        }
+        self.moves.clear();
+        self.far_updates.clear();
+        self.reordered.clear();
+    }
+}
+
 pub(crate) fn position(hwnd: HWND, after: HWND, x: i32, y: i32, width: i32, height: i32) {
     position_visible(hwnd, after, x, y, width, height, true);
 }
@@ -901,6 +995,8 @@ pub(super) fn settle_far(window: HWND, delta: i32, page: i32) -> Vec<HWND> {
             .collect()
     });
     let mut moved = Vec::with_capacity(due.len());
+    let mut moves = Vec::with_capacity(due.len());
+    let mut tracked = Vec::with_capacity(due.len());
     for (hwnd, far) in due {
         let hwnd = hwnd as HWND;
         // SAFETY: Validate the handle before moving it; a destroyed window
@@ -910,17 +1006,21 @@ pub(super) fn settle_far(window: HWND, delta: i32, page: i32) -> Vec<HWND> {
             forget_far(hwnd);
             continue;
         }
-        native::set_window_pos(
+        moves.push(native::WindowPosMove {
             hwnd,
-            null_mut(),
-            far.x,
-            far.y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        track_far(hwnd, far.x, far.y);
+            after: null_mut(),
+            x: far.x,
+            y: far.y,
+            width: 0,
+            height: 0,
+            flags: SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        });
+        tracked.push((hwnd, far.x, far.y));
         moved.push(hwnd);
+    }
+    native::apply_window_pos_batch(&moves);
+    for (hwnd, x, y) in tracked {
+        track_far(hwnd, x, y);
     }
     moved
 }
@@ -935,21 +1035,6 @@ fn ordered(hwnd: HWND, after: HWND) -> bool {
         previous.is_null()
     } else {
         previous == after
-    }
-}
-
-/// Put `hwnd` directly below `after` without moving or resizing it.
-pub(super) fn order_after(hwnd: HWND, after: HWND) {
-    if !ordered(hwnd, after) {
-        native::set_window_pos(
-            hwnd,
-            after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
     }
 }
 

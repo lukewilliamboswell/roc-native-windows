@@ -630,3 +630,51 @@ fn scrolling_keeps_the_status_bar_in_place() {
     ]);
     host.arrange().at_most(&[(Op::SetWindowPos, 0)]);
 }
+
+// Batch-inserting N controls into an existing stack scales linearly
+// (verifies fast preorder sorting and DeferWindowPos batching).
+#[test]
+fn batch_mounting_controls_scales_linearly() {
+    use crate::oracle::scale::{LINEAR, assert_scales};
+    assert_scales("batch mount controls", 40, LINEAR, |n| {
+        let mut host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-vstack");
+        });
+        host.resync();
+        let work = host.apply(|c| {
+            for i in 0..n as u32 {
+                let id = 10 + 2 * i;
+                c.element(id, 3, 0, "ui-text").text(id + 1, id, 0, "Row");
+            }
+        });
+        assert_eq!(work.get(Op::SetWindowPosRedundant), 0, "{work}");
+        work.get(Op::SetWindowPos)
+    });
+}
+
+// Repeated window resizes re-arrange linearly with zero redundant moves.
+#[test]
+fn repeated_window_resizes_scale_linearly_without_redundant_moves() {
+    use crate::oracle::scale::{LINEAR, assert_scales};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER};
+    assert_scales("window resize arrange", 40, LINEAR, |n| {
+        let mut host = TestHost::mount(LIGHT, |c| column(c, n as u32));
+        host.resync();
+        let mut total = 0;
+        for width in [420, 640, 320, 560] {
+            crate::native::set_window_pos(
+                host.window(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                width,
+                400,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let work = host.arrange();
+            assert_eq!(work.get(Op::SetWindowPosRedundant), 0, "{work}");
+            total += work.get(Op::SetWindowPos);
+        }
+        total
+    });
+}

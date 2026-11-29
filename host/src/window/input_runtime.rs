@@ -74,22 +74,31 @@ impl App {
 
     pub(super) fn drain_input(&mut self) -> Result<()> {
         self.input.queue.frame();
-        while !self.exited()
-            && let Some(packet) = self.input.queue.pop()
-        {
-            if !self.input_open(packet.target.key) && packet.phase != Phase::Cancel {
-                continue;
+        let outer = self.coalescing;
+        self.coalescing = true;
+        let result = (|| -> Result<()> {
+            while !self.exited()
+                && let Some(packet) = self.input.queue.pop()
+            {
+                if !self.input_open(packet.target.key) && packet.phase != Phase::Cancel {
+                    continue;
+                }
+                if self.input_target(packet.target.key, packet.phase) == Some(packet.target) {
+                    self.deliver(Event::Turn {
+                        node: packet.target.node,
+                        handler: packet.target.listener.handler,
+                        payload: packet.payload,
+                    })?;
+                    self.drain_private()?;
+                }
             }
-            if self.input_target(packet.target.key, packet.phase) == Some(packet.target) {
-                self.deliver(Event::Turn {
-                    node: packet.target.node,
-                    handler: packet.target.listener.handler,
-                    payload: packet.payload,
-                })?;
-                self.drain_private()?;
-            }
+            Ok(())
+        })();
+        self.coalescing = outer;
+        if !outer && self.unsynced && !self.exited() {
+            self.flush(Vec::new())?;
         }
-        Ok(())
+        result
     }
 
     fn release_drag(&mut self) -> Option<Drag> {

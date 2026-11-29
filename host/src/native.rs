@@ -22,8 +22,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetParent, SCROLLINFO, SW_ERASE, SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_FRAMECHANGED,
-    ScrollWindowEx, SendMessageW, SetPropW, SetWindowPos, SetWindowTextW, WM_SETFONT,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetParent, SCROLLINFO, SW_ERASE,
+    SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_FRAMECHANGED, ScrollWindowEx, SendMessageW, SetPropW,
+    SetWindowPos, SetWindowTextW, WM_SETFONT,
 };
 use windows_sys::core::PCWSTR;
 
@@ -72,15 +73,18 @@ pub(crate) fn clear_test_state() {
     INVALIDATED.with(|rects| rects.borrow_mut().clear());
 }
 
-pub(crate) fn set_window_pos(
-    hwnd: HWND,
-    after: HWND,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    flags: u32,
-) -> bool {
+#[derive(Clone, Copy)]
+pub(crate) struct WindowPosMove {
+    pub(crate) hwnd: HWND,
+    pub(crate) after: HWND,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) flags: u32,
+}
+
+fn record_window_pos(hwnd: HWND, after: HWND, x: i32, y: i32, width: i32, height: i32, flags: u32) {
     touch(Op::SetWindowPos, hwnd as usize);
     if flags & SWP_FRAMECHANGED != 0 {
         count(Op::FrameChanged);
@@ -92,8 +96,76 @@ pub(crate) fn set_window_pos(
         }
         shadow.position = next;
     });
+}
+
+pub(crate) fn set_window_pos(
+    hwnd: HWND,
+    after: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: u32,
+) -> bool {
+    record_window_pos(hwnd, after, x, y, width, height, flags);
     // SAFETY: The caller passes live HWNDs owned by this thread.
     unsafe { SetWindowPos(hwnd, after, x, y, width, height, flags) != 0 }
+}
+
+/// Apply multiple child window moves under the same parent in a single
+/// `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos` transaction,
+/// falling back to direct `SetWindowPos` if Windows cannot extend the HDWP.
+pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
+    if moves.is_empty() {
+        return;
+    }
+    if moves.len() == 1 {
+        let m = moves[0];
+        set_window_pos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
+        return;
+    }
+    for m in moves {
+        record_window_pos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
+    }
+    // SAFETY: Caller guarantees every HWND in `moves` shares one live parent on this thread.
+    let mut hdwp = unsafe { BeginDeferWindowPos(moves.len() as i32) };
+    if hdwp.is_null() {
+        for m in moves {
+            // SAFETY: Live HWNDs on this thread.
+            unsafe {
+                SetWindowPos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
+            }
+        }
+        return;
+    }
+    for (index, m) in moves.iter().enumerate() {
+        // SAFETY: `hdwp` is valid and every HWND shares one live parent on this thread.
+        let next =
+            unsafe { DeferWindowPos(hdwp, m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags) };
+        if next.is_null() {
+            // On failure Windows invalidates `hdwp`; apply remaining moves directly.
+            for rest in &moves[index..] {
+                // SAFETY: Live HWNDs on this thread.
+                unsafe {
+                    SetWindowPos(
+                        rest.hwnd,
+                        rest.after,
+                        rest.x,
+                        rest.y,
+                        rest.width,
+                        rest.height,
+                        rest.flags,
+                    );
+                }
+            }
+            return;
+        }
+        hdwp = next;
+    }
+    // SAFETY: `hdwp` is a live handle returned by BeginDeferWindowPos/DeferWindowPos.
+    unsafe {
+        EndDeferWindowPos(hdwp);
+    }
 }
 
 /// Invalidate the whole client area, erasing first when `erase` is set.
