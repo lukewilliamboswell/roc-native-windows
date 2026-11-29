@@ -22,7 +22,7 @@ use xref:apps.adoc#hot-reloading[`roc windows.roc -- dev`] to rebuild and
 relaunch from the app.
 
 The starter keeps the Roc Signals view in `src/`, pure decisions in a
-separate `logic/` package, and the displayed bitmap in `assets/`.
+separate `logic/` package, and its image, icon and font in `assets/`.
 Edit the view in `src/main.roc` or change the reading-list rules in
 `logic/ReadingList.roc`. Use `init --simple my-app` for a single-file
 counter. From a checkout, run `roc cli/windows.roc -- init my-app` at the
@@ -56,7 +56,12 @@ custom platform, use `init --platform <platform/main.roc-or-bundle-URL>`.
 
 `build`, `run`, and `package` accept `--profile size` and `--profile speed`.
 `speed` is the default and passes `--opt=speed` to Roc. `size` passes
-`--opt=size`. Both profiles strip the linked debug metadata and write the
+`--opt=size`. With the tested nightly, `speed` can miscompile `List.map`
+over a list of UI elements or signals
+(https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]), so an
+app that crashes while mounting under `speed` but not under `size` has
+probably hit it. Use `--profile size`, or build the list with a fold.
+Both profiles strip the linked debug metadata and write the
 selected target to `build/<target>/`. `run` launches the resulting executable
 on Windows. `package` uses the selected executable in the MSI or ZIP.
 

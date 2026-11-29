@@ -2,7 +2,7 @@
 
 Apps follow the Windows light or dark mode, can set their own palette,
 accent and title bar colors, and restyle live. A new Appearance example
-shows every control in each theme, and `Ui.toggle_switch` adds a Fluent
+shows the common controls in each theme, and `Ui.toggle_switch` adds a Fluent
 on/off switch. The host now does native work in proportion to what a
 change touches, so large windows and fast updates stay smooth. Choice
 controls, trees, radios and tabs take their items as children, which
@@ -13,6 +13,18 @@ breaks existing calls; see the migration steps below.
 Built and tested with Roc `{roc-version}`. Earlier versions may be incompatible.
 Use `roc version` to check your installation.
 https://github.com/roc-lang/nightlies/releases/tag/{roc-version}[Download the tested Roc nightly].
+
+== Known issues
+
+* With this nightly, `--opt=speed` can miscompile `List.map` over a list
+  of UI elements or signals
+  (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]). The
+  app then corrupts its heap or crashes while mounting its window.
+  `speed` is the default profile for `build`, `run` and `package`, while
+  `windows.roc test` builds with `size` and `dev` uses the dev backend, so
+  specs can pass while a packaged app fails. The platform avoids the
+  pattern itself. If an app hits it, build with `--profile size`, or build
+  the list with a fold, as the platform does, instead of `List.map`.
 
 == Use this release
 
@@ -157,8 +169,8 @@ Ui.tabs({ label: "Details", selected, on_select }, Ui.tab_list(choices), page)
 * Files keeps its picked files in an `Engine.table`, and its Hex preview
   format is available once the file's bytes are read.
 * The new Appearance example is a theme gallery. Its mode, theme and
-  toggle switches drive one appearance signal, and a preview of every
-  control, text style and surface restyles live.
+  toggle switches drive one appearance signal, and a preview of the
+  common controls, text styles and surfaces restyles live.
 
 == Performance
 
@@ -174,7 +186,7 @@ Ui.tabs({ label: "Details", selected, on_select }, Ui.tab_list(choices), page)
   is out of proportion to its change, naming the counters, the changed
   nodes and the time. Set `ROC_HOST_BUDGET_SENTRY=0` to silence it.
   `(tick-interval MS coalesced)` lets specs budget the one sync that
-  queued completions share, and the spec work report is now JSON lines
+  queued completions share, and specs write a JSON-lines work report
   with span timings and GDI and USER handle counts.
 * A change to one control lays out and moves only what it changed. A
   column places only its changed children, and the ones after them only
