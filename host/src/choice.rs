@@ -2,7 +2,8 @@
 
 use crate::Result;
 use crate::list_view::Delta;
-use crate::view::{Control, wide};
+use crate::view::Control;
+use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
 use crate::work::Op;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -175,7 +176,7 @@ impl Choices {
                 let group_enabled = tree
                     .node(owner)
                     .attr("enabled")
-                    .is_none_or(crate::window::enabled_flag);
+                    .is_none_or(crate::wire::enabled_flag);
                 self.sync_radios(hwnd, font, radios_before, group_enabled)?;
             }
             Control::Tabs => {
@@ -441,7 +442,7 @@ impl Choices {
             }
             for (index, item) in self.items.iter().enumerate() {
                 let style = BS_AUTORADIOBUTTON as u32 | if index == 0 { WS_GROUP } else { 0 };
-                let radio = crate::view::child(group, font, 0, w!("BUTTON"), style)?;
+                let radio = crate::win32::child(group, font, 0, w!("BUTTON"), style)?;
                 let label = wide(&item.label);
                 // This child belongs to group and copies the label.
                 crate::native::set_text(radio, &label);
@@ -795,7 +796,7 @@ fn read_choice(tree: &Tree, key: Key) -> Result<Choice> {
     Ok(Choice {
         key: key.into(),
         label: node.attr("label").unwrap_or("").into(),
-        enabled: node.attr("enabled").is_none_or(crate::window::enabled_flag),
+        enabled: node.attr("enabled").is_none_or(crate::wire::enabled_flag),
     })
 }
 

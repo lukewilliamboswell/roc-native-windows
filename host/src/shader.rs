@@ -4,7 +4,7 @@ mod worker;
 use crate::Result;
 use crate::picture::Picture;
 use crate::raster::Pixels;
-use crate::view::wide;
+use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
 use std::cell::{Cell, RefCell};
 use std::path::Path;

@@ -60,7 +60,7 @@ pub(super) fn secure_random(count: u64) -> Vec<u8> {
         return vec![30, 2];
     }
     let mut bytes = vec![0; count as usize + 1];
-    if regional::random(&mut bytes[1..]) {
+    if crate::win32::crypto::random(&mut bytes[1..]) {
         bytes[0] = 28;
         bytes
     } else {
@@ -73,8 +73,9 @@ pub(super) fn monotonic(code: u8, ticks: u64) -> Vec<u8> {
 }
 
 pub(super) fn regional_settings() -> Vec<u8> {
-    let locale = regional::format_locale()
-        .or_else(|_| regional::locale_setting(windows_sys::Win32::Globalization::LOCALE_SNAME));
+    let locale = regional::format_locale().or_else(|_| {
+        crate::win32::locale::locale_setting(windows_sys::Win32::Globalization::LOCALE_SNAME)
+    });
     match (locale, TimeZone::read()) {
         (Ok(locale), Some(zone)) => regional_answer(0, &locale, zone.name().as_deref()),
         _ => regional_answer(1, "", None),

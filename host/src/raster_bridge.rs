@@ -568,7 +568,7 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
                 height,
                 rgba,
             } => {
-                let digest = crate::effects::raster_digest(&rgba).map(|hash| (width, height, hash));
+                let digest = crate::win32::crypto::sha256(&rgba).map(|hash| (width, height, hash));
                 if let Some(pixels) = digest
                     .as_ref()
                     .and_then(|id| rasters.get(id))

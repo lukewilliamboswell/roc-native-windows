@@ -59,7 +59,7 @@ impl Icon {
         let handle = unsafe {
             LoadImageW(
                 GetModuleHandleW(null()),
-                std::ptr::without_provenance(1),
+                std::ptr::without_provenance(usize::from(crate::win32::resources::APP_ICON)),
                 IMAGE_ICON,
                 GetSystemMetricsForDpi(width, dpi),
                 GetSystemMetricsForDpi(height, dpi),

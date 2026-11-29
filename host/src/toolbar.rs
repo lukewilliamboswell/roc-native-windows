@@ -86,8 +86,9 @@ impl Commands {
 mod native {
     use super::{Commands, Entry, Item, Key, Result};
     use crate::command_icon::Images;
-    use crate::view::{scale, wide};
-    use crate::window::enabled_flag;
+    use crate::layout::scale;
+    use crate::win32::{addr_of as address, wide};
+    use crate::wire::enabled_flag;
     use crate::wire::{Kind, Tree};
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::path::Path;
@@ -399,10 +400,6 @@ mod native {
     fn send(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
         // SAFETY: The caller owns the control and keeps any payload live during this send.
         unsafe { SendMessageW(hwnd, message, wparam, lparam) }
-    }
-
-    fn address<T>(value: &mut T) -> isize {
-        std::ptr::from_mut(value) as isize
     }
 }
 

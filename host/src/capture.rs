@@ -124,6 +124,7 @@ pub(crate) use native::{Recorder, screenshot};
 mod native {
     use super::{Frame, FrameClock, MAX_RECORDING_DURATION, Sample, encode_gif};
     use crate::Result;
+    use crate::win32::last_error;
     use std::ffi::c_void;
     use std::fs::{self, File, OpenOptions};
     use std::io::BufWriter;
@@ -139,15 +140,11 @@ mod native {
         CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
         IWICBitmapEncoder, IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
     };
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize,
-    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::core::PCWSTR;
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, GdiFlush, HBITMAP, HDC, HGDIOBJ, IntersectClipRect,
+        BitBlt, CreateCompatibleDC, DeleteDC, GdiFlush, HBITMAP, HDC, HGDIOBJ, IntersectClipRect,
         MapWindowPoints, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RestoreDC,
         SRCCOPY, SaveDC, SelectObject, SetViewportOrgEx,
     };
@@ -167,7 +164,7 @@ mod native {
             .name("roc-spec-png".into())
             .spawn(move || {
                 with_artifact(&path, |stage| {
-                    let _apartment = Apartment::enter()?;
+                    let _apartment = crate::win32::com::Apartment::mta().map_err(wic_error)?;
                     let encoder = open_png_encoder(stage)?;
                     write_png(&encoder, &frame)?;
                     // SAFETY: Encoding and stream access stay on this thread.
@@ -445,33 +442,25 @@ mod native {
                 previous: null_mut(),
                 bits: null_mut(),
             };
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    biHeight: -(height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    ..BITMAPINFOHEADER::default()
-                },
-                ..BITMAPINFO::default()
-            };
             // SAFETY: A memory DC selects an owned, top-down, 32-bit DIB.
             // This object releases both handles, including on partial failure.
             unsafe {
                 dib.dc = CreateCompatibleDC(null_mut());
                 if dib.dc.is_null() {
-                    return Err(last_error("create a capture device context"));
+                    return Err(crate::win32::last_error("create a capture device context"));
                 }
-                dib.image =
-                    CreateDIBSection(dib.dc, &info, DIB_RGB_COLORS, &mut dib.bits, null_mut(), 0);
-                if dib.image.is_null() || dib.bits.is_null() {
-                    return Err(last_error("create the capture bitmap"));
-                }
+                let Some((image, bits)) = crate::win32::gdi::create_dib_section_32bpp(
+                    dib.dc,
+                    width as i32,
+                    height as i32,
+                ) else {
+                    return Err(crate::win32::last_error("create the capture bitmap"));
+                };
+                dib.image = image;
+                dib.bits = bits;
                 dib.previous = SelectObject(dib.dc, dib.image);
                 if dib.previous.is_null() {
-                    return Err(last_error("select the capture bitmap"));
+                    return Err(crate::win32::last_error("select the capture bitmap"));
                 }
             }
             Ok(dib)
@@ -492,25 +481,6 @@ mod native {
                     DeleteDC(self.dc);
                 }
             }
-        }
-    }
-
-    struct Apartment;
-
-    impl Apartment {
-        fn enter() -> Result<Self> {
-            // SAFETY: Initialize COM on a newly spawned encoder thread.
-            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-                .ok()
-                .map_err(wic_error)?;
-            Ok(Self)
-        }
-    }
-
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            // SAFETY: Balances CoInitializeEx on this same thread.
-            unsafe { CoUninitialize() };
         }
     }
 
@@ -593,10 +563,6 @@ mod native {
 
     fn io_error(error: std::io::Error) -> String {
         format!("write capture: {error}")
-    }
-
-    fn last_error(operation: &str) -> String {
-        format!("{operation}: {}", std::io::Error::last_os_error())
     }
 }
 

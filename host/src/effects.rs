@@ -141,7 +141,7 @@ extern "C" fn roc_windows_register_files() -> u8 {
             Ok((files, flags)) => Outcome::Folder { files, flags },
             Err(_) => Outcome::Bytes(vec![15, 3]),
         },
-        take_drop: crate::window::paths_from_drop,
+        take_drop: crate::win32::paths_from_drop,
         accept_drops: DragAcceptFiles,
     }));
     0
@@ -674,7 +674,7 @@ impl Effects {
                                     Arc::clone(&token),
                                     Outcome::Progress(payload),
                                 ));
-                                crate::window::wake_pump();
+                                crate::win32::wake_pump();
                             }
                         });
                         let _ = sender.send((id, Arc::clone(&token), outcome));
@@ -682,7 +682,7 @@ impl Effects {
                     token.release(&admitted);
                     running.fetch_sub(1, Ordering::Release);
                     // The pump may have stopped its timer while idle.
-                    crate::window::wake_pump();
+                    crate::win32::wake_pump();
                 })
                 .is_err()
             {
@@ -952,7 +952,7 @@ impl Effects {
                 .snapshot(self.simulated.now, span)
                 .or_else(|| boot.then(|| Snapshot::simulated(self.simulated.now, span)))
                 .ok_or("the regional fixture does not cover the wall sample")?;
-            if live_entropy && !regional::random(&mut snapshot.seed) {
+            if live_entropy && !crate::win32::crypto::random(&mut snapshot.seed) {
                 return Err("could not obtain random seed from Windows".into());
             }
             Ok(snapshot)
@@ -1174,7 +1174,7 @@ impl Effects {
                     let _ = failed.send((owner, error));
                 }
                 saving.fetch_sub(1, Ordering::AcqRel);
-                crate::window::wake_pump();
+                crate::win32::wake_pump();
             });
         match spawned {
             Ok(thread) => {
@@ -1218,10 +1218,6 @@ impl Drop for Effects {
         self.report_save_failures();
         files::collect_released();
     }
-}
-
-pub(crate) fn raster_digest(bytes: &[u8]) -> Option<[u8; 32]> {
-    files::sha256(bytes)
 }
 
 pub(crate) fn resolve_raster(

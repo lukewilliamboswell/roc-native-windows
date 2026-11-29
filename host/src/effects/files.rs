@@ -11,10 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_ALG_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider, BCryptHash,
-    BCryptOpenAlgorithmProvider,
-};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_TYPE_DISK, GetFileType,
@@ -360,35 +356,10 @@ impl FileTask {
         };
         match self.operation {
             Operation::Read(tag, _) => tagged(tag, &data),
-            Operation::Digest => {
-                sha256(&data).map_or_else(|| vec![13, 3], |digest| tagged(18, &digest))
-            }
+            Operation::Digest => crate::win32::crypto::sha256(&data)
+                .map_or_else(|| vec![13, 3], |digest| tagged(18, &digest)),
             Operation::Url => unreachable!(),
         }
-    }
-}
-
-pub(super) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
-    let mut provider: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
-    let mut digest = [0; 32];
-    // The provider and buffers are local to this operation and closed on every path.
-    unsafe {
-        if BCryptOpenAlgorithmProvider(&mut provider, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0)
-            < 0
-        {
-            return None;
-        }
-        let status = BCryptHash(
-            provider,
-            std::ptr::null(),
-            0,
-            data.as_ptr(),
-            data.len() as u32,
-            digest.as_mut_ptr(),
-            digest.len() as u32,
-        );
-        BCryptCloseAlgorithmProvider(provider, 0);
-        (status >= 0).then_some(digest)
     }
 }
 

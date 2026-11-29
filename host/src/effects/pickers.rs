@@ -8,10 +8,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND as ComWindow, S_FALSE};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::UI::Shell::{
     FDE_OVERWRITE_RESPONSE, FDE_SHAREVIOLATION_RESPONSE, FDEOR_DEFAULT, FDESVR_DEFAULT,
@@ -62,7 +59,7 @@ fn show_open(
     kind: Kind,
     flags: FILEOPENDIALOGOPTIONS,
 ) -> crate::Result<Option<Choice>> {
-    let _apartment = Apartment::enter().map_err(dialog_error)?;
+    let _apartment = Apartment::sta().map_err(dialog_error)?;
     // SAFETY: The owning UI thread has entered its COM apartment.
     unsafe {
         let dialog: IFileOpenDialog =
@@ -74,7 +71,7 @@ fn show_open(
 }
 
 pub(super) fn save(owner: HWND, suggested_name: &str) -> crate::Result<Option<Destination>> {
-    let _apartment = Apartment::enter().map_err(dialog_error)?;
+    let _apartment = Apartment::sta().map_err(dialog_error)?;
     // Keep the same suggested-name limit as the previous Win32 dialog.
     let name = suggested_name
         .encode_utf16()
@@ -108,23 +105,7 @@ pub(super) fn save(owner: HWND, suggested_name: &str) -> crate::Result<Option<De
 const COMMON_OPTIONS: FILEOPENDIALOGOPTIONS =
     FILEOPENDIALOGOPTIONS(FOS_FORCEFILESYSTEM.0 | FOS_NOCHANGEDIR.0);
 
-struct Apartment;
-
-impl Apartment {
-    fn enter() -> windows::core::Result<Self> {
-        // SAFETY: Balanced by Drop on the same UI thread, including S_FALSE
-        // when the existing apartment already uses this threading model.
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-        Ok(Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: This guard owns one successful CoInitializeEx call.
-        unsafe { CoUninitialize() };
-    }
-}
+use crate::win32::com::Apartment;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -573,7 +554,7 @@ mod tests {
             .chain([0])
             .collect::<Vec<_>>();
 
-        let _apartment = Apartment::enter().unwrap();
+        let _apartment = Apartment::sta().unwrap();
         // SAFETY: The test owns the COM apartment and all string parameters.
         unsafe {
             let folder: IShellItem =

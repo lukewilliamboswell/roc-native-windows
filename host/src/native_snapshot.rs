@@ -17,7 +17,8 @@
 //! (`value`), it does not have focus, and it is not a civil date or time
 //! field, which holds the user's uncommitted draft.
 
-use crate::view::{Surface, window_text};
+use crate::view::Surface;
+use crate::win32::window_text;
 use crate::wire::{Key, Tree};
 use std::collections::BTreeMap;
 

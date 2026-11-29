@@ -1,6 +1,6 @@
 use crate::Result;
 use crate::rooted::{Identity, identity, read_asset};
-use crate::view::wide;
+use crate::win32::wide;
 use crate::wire::Node;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

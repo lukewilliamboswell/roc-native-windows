@@ -91,7 +91,7 @@ impl<'a> Reader<'a> {
 /// a `OnceLock`.
 #[cfg(windows)]
 pub(crate) fn record_command(command: &[u8]) {
-    if !crate::window::allow_corpus_recording() {
+    if !crate::win32::resources::allow_corpus_recording() {
         return;
     }
     use std::io::Write;
@@ -107,6 +107,10 @@ pub(crate) fn record_command(command: &[u8]) {
     {
         let _ = file.write_all(command);
     }
+}
+
+pub(crate) fn enabled_flag(value: &str) -> bool {
+    value.is_empty() || value == "true" || value == "1"
 }
 
 pub(crate) fn put_str(bytes: &mut Vec<u8>, text: &str) {
@@ -1894,5 +1898,14 @@ mod tests {
             keys.extend(body);
         }
         assert_eq!(Declarations::decode(&keys).unwrap().zone_days, 3);
+    }
+
+    #[test]
+    fn enabled_flag_accepts_empty_true_and_one() {
+        assert!(enabled_flag(""));
+        assert!(enabled_flag("true"));
+        assert!(enabled_flag("1"));
+        assert!(!enabled_flag("false"));
+        assert!(!enabled_flag("0"));
     }
 }

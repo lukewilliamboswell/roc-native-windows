@@ -1,5 +1,5 @@
+use crate::layout::scale;
 use crate::rooted::read_asset;
-use crate::view::scale;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;

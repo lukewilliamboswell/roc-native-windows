@@ -9,10 +9,9 @@ use crate::display_preferences::DisplayPreferences;
 use crate::grid::{self, MountedGrid};
 #[cfg(test)]
 use crate::layout::Placement;
-pub(crate) use crate::layout::scale;
 use crate::layout::{
     Cached, Change, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Source,
-    TextCache, TextId,
+    TextCache, TextId, scale,
 };
 use crate::list_view::{Delta, ListView};
 use crate::native;
@@ -30,19 +29,18 @@ use crate::theme::{self, Brushes, ControlTheme};
 use crate::toolbar::Toolbar;
 use crate::tree_view::{TreeIntent, TreeProjection};
 use crate::typeface::{FontRegistry, PackagedFont, Typeface};
-use crate::window::{APPLY_PENDING_EDIT, enabled_flag};
+use crate::win32::{APPLY_PENDING_EDIT, child, set_text, text_width, wide, window_text};
 use crate::window_chrome::{WindowDeclaration, native::StatusBar};
-use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree};
+use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree, enabled_flag};
 use crate::work::{self, Op};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_INDETERMINATE, BST_UNCHECKED, CCM_SETUNICODEFORMAT, CCS_NODIVIDER,
@@ -3605,35 +3603,6 @@ fn apply_colors(
     }
 }
 
-pub(crate) fn child(parent: HWND, font: HFONT, ex: u32, class: PCWSTR, style: u32) -> Result<HWND> {
-    // SAFETY: The parent lives on our thread and the system class is an
-    // internally selected, terminated string.
-    unsafe {
-        let hwnd = CreateWindowExW(
-            ex,
-            class,
-            w!(""),
-            WS_CHILD | WS_CLIPSIBLINGS | style,
-            0,
-            0,
-            0,
-            0,
-            parent,
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        if hwnd.is_null() {
-            return Err(format!(
-                "cannot create Windows control: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        native::set_font(hwnd, font, false);
-        Ok(hwnd)
-    }
-}
-
 pub(crate) fn position(hwnd: HWND, after: HWND, x: i32, y: i32, width: i32, height: i32) {
     position_visible(hwnd, after, x, y, width, height, true);
 }
@@ -3836,33 +3805,6 @@ fn order_after(hwnd: HWND, after: HWND) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
-}
-
-pub(crate) fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16()
-        .map(|word| if word == 0 { 0xfffd } else { word })
-        .chain([0])
-        .collect()
-}
-
-pub(crate) fn set_text(hwnd: HWND, text: &str) {
-    native::set_text(hwnd, &wide(text));
-}
-
-pub(crate) fn window_text(hwnd: HWND) -> String {
-    // SAFETY: The child is on this thread. The count includes space for
-    // Win32 to terminate the string.
-    unsafe {
-        let cap = GetWindowTextLengthW(hwnd) + 1;
-        let mut buffer = vec![0_u16; cap as usize];
-        let len = GetWindowTextW(hwnd, buffer.as_mut_ptr(), cap);
-        String::from_utf16_lossy(&buffer[..len as usize])
-    }
-}
-
-pub(crate) fn text_width(dc: HDC, text: &str) -> i32 {
-    let text = wide(text);
-    native::text_extent(dc, &text[..text.len() - 1]).cx
 }
 
 fn line_height(dc: HDC) -> i32 {

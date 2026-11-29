@@ -155,35 +155,21 @@ impl Drop for Picture {
 
 impl Bitmap {
     fn new(pixels: Arc<Pixels>) -> Result<Self> {
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: pixels.width as i32,
-                biHeight: -(pixels.height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..BITMAPINFOHEADER::default()
-            },
-            ..BITMAPINFO::default()
+        let Some((handle, bits)) = crate::win32::gdi::create_dib_section_32bpp(
+            null_mut(),
+            pixels.width as i32,
+            pixels.height as i32,
+        ) else {
+            return Err(format!(
+                "cannot allocate the native image: {}",
+                std::io::Error::last_os_error()
+            ));
         };
-        let mut bits = null_mut();
         // SAFETY: Pixels is tightly packed BGRA of these validated dimensions.
         unsafe {
-            let handle =
-                CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if handle.is_null() || bits.is_null() {
-                if !handle.is_null() {
-                    crate::native::delete_object(handle);
-                }
-                return Err(format!(
-                    "cannot allocate the native image: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
             std::ptr::copy_nonoverlapping(pixels.bgra.as_ptr(), bits.cast(), pixels.bgra.len());
-            Ok(Self { pixels, handle })
         }
+        Ok(Self { pixels, handle })
     }
 }
 

@@ -3,7 +3,7 @@
 use crate::Result;
 use crate::list_view::Delta;
 use crate::tree_model::{MAX_NODES, TreeItem, TreeModel};
-use crate::view::wide;
+use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
 use crate::work::Op;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};

@@ -17,8 +17,6 @@ mod abi;
 #[cfg(all(test, windows))]
 mod abi_test_app;
 #[cfg(windows)]
-mod app_resource;
-#[cfg(windows)]
 mod asset_catalog;
 #[cfg(any(test, windows))]
 mod capture;
@@ -104,6 +102,8 @@ mod tree_view;
 mod typeface;
 #[cfg(windows)]
 mod view;
+#[cfg(windows)]
+mod win32;
 #[cfg(windows)]
 mod window;
 #[cfg(any(test, windows))]

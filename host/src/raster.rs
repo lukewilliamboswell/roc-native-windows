@@ -280,10 +280,7 @@ mod native {
     use std::ptr::null;
     use std::sync::Arc;
     use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize,
-    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 
     pub(crate) fn decode_asset(root: &Path, name: &str) -> Result<Arc<Pixels>> {
         let operation = || {
@@ -312,7 +309,7 @@ mod native {
             return Err("encoded image exceeds 32 MiB".into());
         }
         let format = Format::content(bytes).ok_or("expected a PNG, JPEG or BMP image")?;
-        let _com = Apartment::enter()?;
+        let _com = crate::win32::com::Apartment::mta().map_err(wic)?;
         // SAFETY: WIC uses this apartment only. The stream borrows bytes that outlive all decoder objects.
         let image = unsafe {
             let factory: IWICImagingFactory =
@@ -364,22 +361,6 @@ mod native {
         Ok(Arc::new(orient(image, orientation)))
     }
 
-    struct Apartment;
-    impl Apartment {
-        fn enter() -> Result<Self> {
-            // SAFETY: This call is balanced on the decoding worker thread.
-            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-                .ok()
-                .map_err(wic)?;
-            Ok(Self)
-        }
-    }
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            // SAFETY: Matches the successful initialization above.
-            unsafe { CoUninitialize() };
-        }
-    }
     fn wic(error: windows::core::Error) -> String {
         error.to_string()
     }

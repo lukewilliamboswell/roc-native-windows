@@ -166,7 +166,7 @@ mod appearance_tests {
 pub(crate) mod native {
     use super::{Appearance, Caption, Scheme};
     use crate::Result;
-    use crate::view::{wide, window_text};
+    use crate::win32::{wide, window_text};
     use std::ptr::null;
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IREADINGLAYOUT};
@@ -663,7 +663,7 @@ pub(crate) mod native {
         hot: bool,
         rtl: bool,
     ) -> SwitchLayout {
-        let dip = |value| crate::view::scale(dpi, value);
+        let dip = |value| crate::layout::scale(dpi, value);
         let (width, height, gap) = (dip(40), dip(20), dip(8));
         let top = client.top + (client.bottom - client.top - height) / 2;
         let left = if rtl {
@@ -1396,8 +1396,14 @@ pub(crate) mod native {
                 ));
                 assert!(!parent.0.is_null());
                 let child = OwnedWindow(
-                    crate::view::child(parent.0, std::ptr::null_mut(), 0, w!("STATIC"), WS_VISIBLE)
-                        .unwrap(),
+                    crate::win32::child(
+                        parent.0,
+                        std::ptr::null_mut(),
+                        0,
+                        w!("STATIC"),
+                        WS_VISIBLE,
+                    )
+                    .unwrap(),
                 );
                 let _style = StyledWindow::new(child.0, Paint::default()).unwrap();
                 crate::view::position(child.0, HWND_TOP, 0, 0, 100, 80);
@@ -1469,8 +1475,14 @@ pub(crate) mod native {
                     null(),
                 ));
                 let child = OwnedWindow(
-                    crate::view::child(parent.0, std::ptr::null_mut(), 0, w!("STATIC"), WS_VISIBLE)
-                        .unwrap(),
+                    crate::win32::child(
+                        parent.0,
+                        std::ptr::null_mut(),
+                        0,
+                        w!("STATIC"),
+                        WS_VISIBLE,
+                    )
+                    .unwrap(),
                 );
                 crate::native::set_text(child.0, &wide("Styled"));
                 let paint = Paint {

@@ -62,7 +62,7 @@ enum NativeProgress {
 pub(crate) mod native {
     use super::{NATIVE_MAX, NativeProgress, Progress};
     use crate::Result;
-    use crate::view::window_text;
+    use crate::win32::window_text;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Controls::{
         PBM_GETPOS, PBM_GETRANGE, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE,

@@ -4,18 +4,13 @@
 
 use crate::Result;
 use crate::accessibility_abi::SimpleAbi;
-use crate::view::wide;
+use crate::win32::com::safe_array_unknown;
+use crate::win32::wide;
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{
-    E_NOINTERFACE, E_OUTOFMEMORY, HWND, LPARAM, VARIANT_BOOL, WPARAM,
-};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
-};
-use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
+use windows::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, VARIANT_BOOL, WPARAM};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::core::{BSTR, Error, HRESULT, IUnknown, Interface, PCWSTR, implement};
@@ -47,23 +42,9 @@ pub(crate) fn disconnect_retired() {
     }
 }
 
-pub(crate) struct Apartment;
-
-impl Apartment {
-    pub(crate) fn new() -> Result<Self> {
-        // SAFETY: Paired with CoUninitialize on the UI thread.
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-            .ok()
-            .map_err(|error| format!("initialize Windows accessibility: {error}"))?;
-        Ok(Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: This guard lives on the thread that initialized the apartment.
-        unsafe { CoUninitialize() };
-    }
+pub(crate) fn enter_apartment() -> Result<crate::win32::com::Apartment> {
+    crate::win32::com::Apartment::sta()
+        .map_err(|error| format!("initialize Windows accessibility: {error}"))
 }
 
 pub(crate) struct NativeName {
@@ -269,21 +250,11 @@ fn related_element(hwnd: RawHwnd, list: bool) -> windows::core::Result<VARIANT> 
             },
         ));
     }
-    // SAFETY: This one-element SAFEARRAY owns a reference to the provider.
-    unsafe {
-        let array = SafeArrayCreateVector(VT_UNKNOWN, 0, 1);
-        if array.is_null() {
-            return Err(Error::from_hresult(E_OUTOFMEMORY));
-        }
-        if let Err(error) = SafeArrayPutElement(array, &0, provider.as_raw().cast_const()) {
-            let _ = SafeArrayDestroy(array);
-            return Err(error);
-        }
-        Ok(variant(
-            VARENUM(VT_ARRAY.0 | VT_UNKNOWN.0),
-            VARIANT_0_0_0 { parray: array },
-        ))
-    }
+    let array = safe_array_unknown([provider])?;
+    Ok(variant(
+        VARENUM(VT_ARRAY.0 | VT_UNKNOWN.0),
+        VARIANT_0_0_0 { parray: array },
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -10,7 +10,7 @@ use crate::style::native::{
     AccentButton, ButtonFace, Canvas, HeaderColors, Palette, RangeColors, Selection, SwitchColors,
     buffered, progress_fill, slider_fill, switch_layout, switch_pixels,
 };
-use crate::view::{wide, window_text};
+use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
@@ -718,7 +718,7 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
         if disabled {
             palette = palette.disabled(colors.background, switch.high_contrast);
         }
-        let stroke = crate::view::scale(dpi, 1).max(1) as f32;
+        let stroke = crate::layout::scale(dpi, 1).max(1) as f32;
         let pixels = switch_pixels(&layout, palette, colors.background, on, stroke);
         let track = layout.track;
         let (width, height) = (track.right - track.left, track.bottom - track.top);
@@ -788,7 +788,7 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
                     focus.right = layout.text.left + width;
                 }
             }
-            let pad = crate::view::scale(dpi, 2);
+            let pad = crate::layout::scale(dpi, 2);
             InflateRect(&mut focus, pad, pad);
             let mut clipped = RECT::default();
             IntersectRect(&mut clipped, &focus, &rect);
@@ -1150,7 +1150,7 @@ unsafe fn paint_list_row(
         fill_rect(dc, &bounds, fill);
         let header = SendMessageW(control, LVM_GETHEADER, 0, 0) as HWND;
         let columns = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
-        let pad = crate::view::scale(dpi(control), 6);
+        let pad = crate::layout::scale(dpi(control), 6);
         let saved = SaveDC(dc);
         let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
         if !font.is_null() {
@@ -1387,7 +1387,7 @@ unsafe fn paint_slider(control: HWND, dc: HDC, colors: Colors, range: RangeColor
     // SAFETY: The trackbar is live and fills the supplied rectangles.
     unsafe {
         let dpi = dpi(control);
-        let dip = |value| crate::view::scale(dpi, value);
+        let dip = |value| crate::layout::scale(dpi, value);
         let mut client = RECT::default();
         let mut channel = RECT::default();
         let mut thumb = RECT::default();
@@ -1477,7 +1477,7 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
         let dc = details.hdc;
         let rect = details.rc;
         let dpi = dpi(control);
-        let dip = |value| crate::view::scale(dpi, value);
+        let dip = |value| crate::layout::scale(dpi, value);
         let state = SendMessageW(control, BM_GETSTATE, 0, 0) as u32;
         let item = details.uItemState;
         let pressed = state & BST_PUSHED != 0 || item & CDIS_SELECTED != 0;
@@ -1650,7 +1650,7 @@ unsafe fn paint_progress(hwnd: HWND, dc: HDC, range: RangeColors) {
     unsafe {
         let background = inherited_colors(hwnd).map_or(0x00ff_ffff, |colors| colors.background);
         let dpi = dpi(hwnd);
-        let dip = |value| crate::view::scale(dpi, value);
+        let dip = |value| crate::layout::scale(dpi, value);
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client);
         let middle = (client.top + client.bottom) / 2;
@@ -1687,7 +1687,7 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
     let (colors, rtl) = header_colors(header)?;
     let dc = details.hdc;
     let dpi = dpi(header);
-    let dip = |value| crate::view::scale(dpi, value);
+    let dip = |value| crate::layout::scale(dpi, value);
     // SAFETY: The DC and rectangles come from the header's paint cycle and
     // the selected font is restored before returning.
     unsafe {
@@ -1898,7 +1898,7 @@ pub(crate) fn draw_item(lparam: LPARAM) -> Option<LRESULT> {
                 if style & WS_EX_RIGHT != 0 {
                     format |= DT_RIGHT;
                 }
-                let pad = crate::view::scale(dpi, if combo { 4 } else { 3 });
+                let pad = crate::layout::scale(dpi, if combo { 4 } else { 3 });
                 let mut text_rect = RECT {
                     left: rect.left + pad,
                     right: rect.right - pad,
@@ -2357,7 +2357,7 @@ mod tests {
         crate::window::register_test_class();
         let window = crate::window::create_window("classes").unwrap();
         let child = |class| {
-            crate::view::child(window.0, std::ptr::null_mut(), 0, class, WS_VISIBLE).unwrap()
+            crate::win32::child(window.0, std::ptr::null_mut(), 0, class, WS_VISIBLE).unwrap()
         };
         let edit = child(w!("Edit"));
         let list = child(w!("SysListView32"));

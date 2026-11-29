@@ -88,9 +88,8 @@ mod format;
 pub(crate) mod native {
     use super::Kind;
     use super::format::CivilFormat;
-    use std::ptr::{null, null_mut};
     use windows_sys::Win32::Globalization::{
-        GetLocaleInfoEx, LOCALE_S1159, LOCALE_S2359, LOCALE_SSHORTDATE, LOCALE_SSHORTTIME,
+        LOCALE_S1159, LOCALE_S2359, LOCALE_SSHORTDATE, LOCALE_SSHORTTIME,
     };
 
     pub(crate) fn format(kind: Kind) -> CivilFormat {
@@ -106,16 +105,7 @@ pub(crate) mod native {
     }
 
     pub(crate) fn locale_setting(kind: u32) -> String {
-        // SAFETY: A null locale selects the current user. A zero-length query
-        // returns the required size including the UTF-16 terminator.
-        let count = unsafe { GetLocaleInfoEx(null(), kind, null_mut(), 0) };
-        if count <= 1 {
-            return String::new();
-        }
-        let mut text = vec![0; count as usize];
-        // SAFETY: The writable buffer contains count UTF-16 units.
-        let written = unsafe { GetLocaleInfoEx(null(), kind, text.as_mut_ptr(), count) };
-        String::from_utf16_lossy(&text[..written.saturating_sub(1).max(0) as usize])
+        crate::win32::locale::locale_setting(kind).unwrap_or_default()
     }
 }
 

@@ -453,7 +453,8 @@ mod native {
         Change, Column, Key, Kind, Report, Result, Row, Tree, check_size, plan_update, read_row,
         tags,
     };
-    use crate::view::{scale, text_width, wide};
+    use crate::layout::scale;
+    use crate::win32::{addr_of, text_width, wide};
     use crate::work::Op;
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::ptr::null_mut;
@@ -1315,10 +1316,6 @@ mod native {
         (send(hwnd, LVM_GETITEMRECT, 0, addr_of(&mut rect)) != 0)
             .then_some(rect.bottom - rect.top)
             .filter(|&height| height > 0)
-    }
-
-    fn addr_of<T>(value: &mut T) -> isize {
-        std::ptr::from_mut(value) as isize
     }
 
     fn send(hwnd: HWND, message: u32, w_param: usize, l_param: isize) -> isize {

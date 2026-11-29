@@ -8,9 +8,10 @@ use crate::wire::Key;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, HWND};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, HWND};
 use windows::Win32::System::Com::SAFEARRAY;
-use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
+#[cfg(test)]
+use windows::Win32::System::Ole::SafeArrayDestroy;
 use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_I4, VT_UNKNOWN};
 use windows::Win32::UI::Accessibility::*;
 use windows::core::{
@@ -661,7 +662,7 @@ impl State {
         if self.actions.len() >= MAX_ACTIONS {
             return Err(Error::from_hresult(HRESULT(UIA_E_TIMEOUT as i32)));
         }
-        crate::window::wake_pump();
+        crate::win32::wake_pump();
         self.actions.push_back(Action {
             cell: key,
             operation,
@@ -1446,10 +1447,7 @@ impl IValueProvider_Impl for Provider_Impl {
 }
 
 fn array_for(values: impl IntoIterator<Item = IUnknown>) -> windows::core::Result<*mut SAFEARRAY> {
-    let values = values.into_iter().collect::<Vec<_>>();
-    array(VT_UNKNOWN, values.len(), |at| {
-        values[at].as_raw().cast_const()
-    })
+    crate::win32::com::safe_array_unknown(values)
 }
 
 fn array(
@@ -1457,23 +1455,7 @@ fn array(
     len: usize,
     value: impl Fn(usize) -> *const std::ffi::c_void,
 ) -> windows::core::Result<*mut SAFEARRAY> {
-    if len == 0 {
-        return Ok(null_mut());
-    }
-    // SAFETY: Each element pointer matches the SAFEARRAY's type for the synchronous call.
-    unsafe {
-        let array = SafeArrayCreateVector(ty, 0, len as u32);
-        if array.is_null() {
-            return Err(Error::from_hresult(E_OUTOFMEMORY));
-        }
-        for index in 0..len {
-            if let Err(error) = SafeArrayPutElement(array, &(index as i32), value(index)) {
-                let _ = SafeArrayDestroy(array);
-                return Err(error);
-            }
-        }
-        Ok(array)
-    }
+    crate::win32::com::safe_array(ty, len, value)
 }
 
 fn provider_list(value: *mut SAFEARRAY) -> VARIANT {

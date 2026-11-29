@@ -126,9 +126,6 @@ mod native {
     use std::time::SystemTime;
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::Globalization::*;
-    use windows_sys::Win32::Security::Cryptography::{
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-    };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Time::*;
     use windows_sys::core::{s, w};
@@ -146,19 +143,7 @@ mod native {
     }
 
     pub(crate) fn random(bytes: &mut [u8]) -> bool {
-        if bytes.is_empty() {
-            return true;
-        }
-        // SAFETY: The system-preferred generator accepts a null algorithm
-        // handle and fills the supplied writable buffer.
-        unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            ) == 0
-        }
+        crate::win32::crypto::random(bytes)
     }
 
     pub(crate) fn snapshot(days: u16, boot: bool, live_entropy: bool) -> Result<Snapshot> {
@@ -213,12 +198,6 @@ mod native {
             return None;
         }
         languages(buffer.get(..size as usize)?)
-    }
-
-    pub(crate) fn locale_setting(kind: u32) -> Result<String> {
-        // SAFETY: A null locale selects user preferences, including overrides.
-        formatted(|buffer, len| unsafe { GetLocaleInfoEx(null(), kind, buffer, len) })
-            .ok_or_else(|| "Windows regional setting unavailable".into())
     }
 
     pub(crate) fn format_locale() -> Result<String> {

@@ -1,5 +1,4 @@
 use crate::abi::Engine;
-use crate::app_resource::embedded_app_data;
 use crate::civil_calendar::native::{Action as CalendarAction, Calendar};
 use crate::civil_edit::Commit as CivilCommit;
 use crate::display_preferences::DisplaySettings;
@@ -9,14 +8,17 @@ use crate::modal;
 use crate::raster_bridge::{Attachment, Bridge as RasterBridge, Update as RasterUpdate};
 use crate::taskbar::native::Taskbar;
 use crate::tree_view::TreeIntent;
-use crate::view::{composing, wide};
+use crate::view::composing;
+use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
+use crate::win32::{
+    APPLY_PENDING_EDIT, WAKE_PUMP, clear_pump_window, last_error, set_pump_window, wide,
+};
 use crate::windows::{OwnedWindow, SpecSurface, SurfaceRegistry};
-use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, Tree};
+use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, Tree, enabled_flag};
 use crate::{Event, Result};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::{OsString, c_void};
-use std::os::windows::ffi::OsStringExt;
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, channel};
@@ -34,7 +36,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4,
     VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
-use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
+use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
@@ -50,8 +52,6 @@ const PUMP: usize = 1;
 const REPORT_EVENTS: u32 = WM_APP + 1;
 const GRID_EVENTS: u32 = WM_APP + 2;
 const CLOSE_EVENTS: u32 = WM_APP + 6;
-/// Posted to the pump by threads that queue UI work, to rearm its timer.
-const WAKE_PUMP: u32 = WM_APP + 7;
 /// Posted to the pump to run a modal shell dialog outside `APP.borrow_mut()`.
 const DIALOG_EVENTS: u32 = WM_APP + 8;
 /// The pump's tick while there is work to poll.
@@ -151,7 +151,7 @@ impl App {
             #[cfg(test)]
             script: None,
         };
-        PUMP_WINDOW.store(app.pump.0 as usize, std::sync::atomic::Ordering::Release);
+        set_pump_window(app.pump.0);
         if let Some(options) = options {
             app.effects.configure_spec(options)?;
         }
@@ -1244,7 +1244,6 @@ impl App {
     }
 }
 
-pub(crate) const APPLY_PENDING_EDIT: u32 = WM_APP + 3;
 const APPLY_TREE_INTENT: u32 = WM_APP + 5;
 
 fn read_reference(op: u8, reader: &mut Reader<'_>) -> Result<()> {
@@ -1326,27 +1325,12 @@ fn full_sync() -> bool {
         .get_or_init(|| std::env::var_os("ROC_WINDOWS_FULL_SYNC").is_some_and(|value| value == "1"))
 }
 
-pub(crate) fn enabled_flag(value: &str) -> bool {
-    value.is_empty() || value == "true" || value == "1"
-}
-
 /// Whether a view command can add, remove or move nodes or listeners.
 /// Those turns sync at once, so raster bindings, exits and window changes
 /// keep their per-turn order; text and attribute turns may share a sync.
 /// Opcode 11 adds a listener. It changes no child list, but routing and
 /// raster binding read listeners, so a turn with one still syncs at once.
 const LISTEN: u8 = 11;
-
-static PUMP_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Rearm the pump from any thread, after queueing work it must poll.
-pub(crate) fn wake_pump() {
-    let pump = PUMP_WINDOW.load(std::sync::atomic::Ordering::Acquire);
-    if pump != 0 {
-        // SAFETY: PostMessageW accepts a stale HWND and then fails.
-        unsafe { PostMessageW(pump as HWND, WAKE_PUMP, 0, 0) };
-    }
-}
 
 fn effect_event(payload: Vec<u8>) -> Event {
     Event::Turn {
@@ -1365,54 +1349,8 @@ fn modifiers() -> u8 {
     }
 }
 
-pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
-    let mut paths = Vec::new();
-    let mut point = POINT::default();
-    let client;
-    // SAFETY: The drop handle came from WM_DROPFILES; each UTF-16 buffer
-    // includes room for the nul terminator, and DragFinish consumes it.
-    unsafe {
-        client = DragQueryPoint(drop, &mut point) != 0;
-        let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
-        for index in 0..count {
-            let len = DragQueryFileW(drop, index, null_mut(), 0);
-            let mut name = vec![0; len as usize + 1];
-            let len = DragQueryFileW(drop, index, name.as_mut_ptr(), name.len() as u32);
-            if len != 0 {
-                paths.push(PathBuf::from(OsString::from_wide(&name[..len as usize])));
-            }
-        }
-        DragFinish(drop);
-    }
-    (client.then_some(point), paths)
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ExecutionMode {
-    Shipping,
-    Scenario,
-    Development,
-}
-
-pub(crate) fn allow_corpus_recording() -> bool {
-    if cfg!(test) {
-        return true;
-    }
-    execution_mode() != Ok(ExecutionMode::Shipping)
-}
-
-fn execution_mode() -> Result<ExecutionMode> {
-    const DEVELOPMENT: &[u8] = b"roc-windows-development-1";
-    match embedded_app_data(504, DEVELOPMENT.len())? {
-        None => Ok(ExecutionMode::Shipping),
-        Some(b"roc-windows-scenario-1") => Ok(ExecutionMode::Scenario),
-        Some(DEVELOPMENT) => Ok(ExecutionMode::Development),
-        Some(_) => Err("invalid embedded execution marker".into()),
-    }
-}
-
 fn app_name() -> String {
-    if let Ok(Some(bytes)) = embedded_app_data(501, 64)
+    if let Ok(Some(bytes)) = embedded_app_data(APP_NAME, 64)
         && bytes.iter().all(|&byte| (b' '..=b'~').contains(&byte))
         && let Ok(title) = std::str::from_utf8(bytes)
     {
@@ -1442,10 +1380,6 @@ pub(crate) fn report_error(error: &str) {
             MB_ICONERROR | MB_OK,
         )
     };
-}
-
-fn last_error(operation: &str) -> String {
-    format!("{operation}: {}", std::io::Error::last_os_error())
 }
 
 pub(crate) fn create_window(title: &str) -> Result<OwnedWindow> {
@@ -1554,7 +1488,7 @@ pub(crate) fn register_test_class() {
 
 fn run() -> Result<i32> {
     let mode = execution_mode()?;
-    let _accessibility = crate::accessibility::Apartment::new()?;
+    let _accessibility = crate::accessibility::enter_apartment()?;
     register_class()?;
     let title = app_name();
     let window = create_window(&title)?;
@@ -1756,6 +1690,7 @@ fn mount(window: OwnedWindow, options: Option<SpecOptions>) -> Result<()> {
 }
 
 fn clear_app() {
+    clear_pump_window();
     APP.with(|state| {
         let mut state = state.borrow_mut();
         drop(state.take());

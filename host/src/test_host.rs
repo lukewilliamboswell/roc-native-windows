@@ -387,7 +387,7 @@ fn common_controls_v6() {
         return;
     }
     let context = *CONTEXT.get_or_init(|| {
-        let manifest = crate::view::wide(concat!(
+        let manifest = crate::win32::wide(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/windows/windows.manifest"
         ));
@@ -895,7 +895,7 @@ mod tests {
             (Op::InvalidateErase, 0),
         ]);
         // Every child moved up one line, including the off-screen last one.
-        let line = crate::view::scale(96, 18);
+        let line = crate::layout::scale(96, 18);
         assert_eq!(host.rect(10), (first.0, first.1 - line, first.2, first.3));
         assert_eq!(
             host.rect(10 + 2 * 59),

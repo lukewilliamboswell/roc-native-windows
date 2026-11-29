@@ -5,7 +5,8 @@ use crate::accessibility_grid::{
 };
 use crate::grid_clipboard::ClipboardText;
 use crate::list_view::{Delta, ListView};
-use crate::view::{child, position, set_text, window_text};
+use crate::view::position;
+use crate::win32::{addr_of as address, child, set_text, window_text};
 use crate::wire::{Key, Listener, Tree};
 use std::cell::Cell as Slot;
 use std::collections::{BTreeMap, VecDeque};
@@ -1286,10 +1287,6 @@ fn range_rect(hwnd: HWND, top: usize, left: usize, bottom: usize, right: usize) 
 /// Send a list view or header message for the grid, counted as list work.
 fn send(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
     crate::native::send(crate::work::Op::ListMessage, hwnd, message, wparam, lparam)
-}
-
-fn address<T>(value: &mut T) -> isize {
-    std::ptr::from_mut(value) as isize
 }
 
 #[cfg(test)]
