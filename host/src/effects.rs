@@ -14,11 +14,13 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::clipboard;
 use crate::regional::{self, Snapshot};
@@ -247,6 +249,9 @@ pub(crate) struct Effects {
     /// Save As copies running off the UI thread, and their failures.
     saving: Arc<AtomicUsize>,
     saved: (mpsc::Sender<SaveFailure>, mpsc::Receiver<SaveFailure>),
+    /// Join handles for the copies, so exit waits for each destination to
+    /// be written in full instead of leaving it truncated.
+    save_threads: Vec<std::thread::JoinHandle<()>>,
     queued: VecDeque<Queued>,
     spec: Option<SpecOptions>,
     pub(crate) simulated: Simulated,
@@ -273,6 +278,7 @@ impl Effects {
             local: storage::Local::discover().map(storage::Store::start),
             saving: Arc::default(),
             saved: mpsc::channel(),
+            save_threads: Vec::new(),
             queued: VecDeque::new(),
             spec: None,
             simulated: Simulated::default(),
@@ -404,13 +410,7 @@ impl Effects {
             true
         });
         files::collect_released();
-        for (owner, error) in self.saved.1.try_iter() {
-            if self.spec.is_some() {
-                eprintln!("spec save failed: {error}");
-            } else {
-                pickers::save_error(owner as HWND, &error);
-            }
-        }
+        self.report_save_failures();
         for (id, token, outcome) in self.completed.try_iter() {
             let Some(flight) = self
                 .flights
@@ -1069,11 +1069,32 @@ impl Effects {
                 saving.fetch_sub(1, Ordering::AcqRel);
                 crate::window::wake_pump();
             });
-        if spawned.is_err() {
-            self.saving.fetch_sub(1, Ordering::AcqRel);
-            return Err("could not start the Save As copy".into());
+        match spawned {
+            Ok(thread) => {
+                self.save_threads.retain(|running| !running.is_finished());
+                self.save_threads.push(thread);
+                Ok(())
+            }
+            Err(_) => {
+                self.saving.fetch_sub(1, Ordering::AcqRel);
+                Err("could not start the Save As copy".into())
+            }
         }
-        Ok(())
+    }
+
+    fn report_save_failures(&self) {
+        for (owner, error) in self.saved.1.try_iter() {
+            if self.spec.is_some() {
+                eprintln!("spec save failed: {error}");
+                continue;
+            }
+            // The owner may have closed while the copy ran; an unowned
+            // message box still tells the user the file was not saved.
+            let owner = owner as HWND;
+            // SAFETY: IsWindow accepts any handle value, including stale ones.
+            let live = unsafe { IsWindow(owner) } != 0;
+            pickers::save_error(if live { owner } else { null_mut() }, &error);
+        }
     }
 }
 
@@ -1082,6 +1103,12 @@ impl Drop for Effects {
         for flight in self.flights.values() {
             flight.cancelled.cancel();
         }
+        // A copy writes straight into the chosen file, so let it finish
+        // before the process exits rather than leave the file truncated.
+        for thread in self.save_threads.drain(..) {
+            let _ = thread.join();
+        }
+        self.report_save_failures();
         files::collect_released();
     }
 }
