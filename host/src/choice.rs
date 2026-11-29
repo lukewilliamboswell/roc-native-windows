@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS,
     TCM_DELETEITEM, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
@@ -462,6 +463,9 @@ impl Choices {
         {
             return Err("radio keys are static for the lifetime of their group".into());
         }
+        // SAFETY: Read this thread's focus window.
+        let focus = unsafe { GetFocus() };
+        let mut stranded = false;
         for (index, (old, new)) in before.iter().zip(&self.items).enumerate() {
             let radio = self.radios[index];
             if old.label != new.label {
@@ -470,9 +474,22 @@ impl Choices {
             }
             let enabled = group_enabled && new.enabled;
             if self.radio_enabled[index] != enabled {
+                stranded |= !enabled && radio == focus;
                 crate::native::enable(radio, enabled);
                 self.radio_enabled[index] = enabled;
             }
+        }
+        if stranded {
+            // A disabled window keeps focus but takes no keys. Move it to the
+            // checked radio while that one is enabled, else to the group's
+            // parent. Never to an unchecked auto radio, which would check
+            // itself on focus and change the selection.
+            let checked = self
+                .selected
+                .filter(|&index| self.radio_enabled.get(index) == Some(&true))
+                .map(|index| self.radios[index]);
+            // SAFETY: The group and its radios are live on this UI thread.
+            unsafe { SetFocus(checked.unwrap_or_else(|| GetParent(group))) };
         }
         Ok(())
     }
