@@ -11,7 +11,7 @@ struct Item {
     icon: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     id: u16,
     item: Item,
@@ -176,13 +176,16 @@ mod native {
             dpi: u32,
         ) -> Result<()> {
             let desired = self.commands.project(read(tree, key)?)?;
+            let images_changed = self.icons.sync(hwnd, &desired, assets, dpi);
+            if !images_changed && desired == self.commands.mounted {
+                return Ok(());
+            }
             let mut live: Vec<_> = self.commands.mounted.iter().map(|entry| entry.id).collect();
             let hot = self
                 .commands
                 .mounted
                 .get(send(hwnd, TB_GETHOTITEM, 0, 0) as usize)
                 .map(|entry| entry.id);
-            let images_changed = self.icons.sync(hwnd, &desired, assets, dpi);
             let mut changed = images_changed;
             let kept: HashSet<u16> = desired.iter().map(|entry| entry.id).collect();
             for index in (0..live.len()).rev() {

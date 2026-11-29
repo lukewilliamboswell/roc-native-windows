@@ -1136,6 +1136,15 @@ impl Surface {
             })
     }
 
+    pub(crate) fn restore_tree_value(&self, key: Key, branch: Option<&str>) -> Result<()> {
+        if let Some(view) = self.views.get(&key)
+            && view.kind == Control::TreeView
+        {
+            view.tree.restore_branch(view.handle, branch)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn restore_controlled_value(&self, key: Key) -> Result<()> {
         let Some(view) = self.views.get(&key) else {
             return Ok(());

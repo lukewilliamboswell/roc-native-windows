@@ -364,6 +364,42 @@ impl Choices {
 impl Choices {
     fn sync_options(&mut self, hwnd: HWND, kind: Control, edits: &[Edit]) -> Result<()> {
         let messages = Messages::of(kind);
+        let bulk = edits.len() > 8;
+        struct RedrawGuard(HWND, bool);
+        impl Drop for RedrawGuard {
+            fn drop(&mut self) {
+                if self.1 {
+                    // SAFETY: Re-enable painting on the live choice control on this thread.
+                    unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+                    crate::native::invalidate(self.0, false);
+                }
+            }
+        }
+        let _redraw = RedrawGuard(hwnd, bulk);
+        if bulk {
+            // SAFETY: Suppress per-item repaints during bulk inserts/deletes.
+            unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+            let inserts: usize = edits
+                .iter()
+                .filter(|edit| matches!(edit, Edit::Insert(_)))
+                .count();
+            if inserts > 8 {
+                let init_msg = if kind == Control::ComboBox {
+                    CB_INITSTORAGE
+                } else {
+                    LB_INITSTORAGE
+                };
+                let bytes: usize = edits
+                    .iter()
+                    .filter_map(|edit| match *edit {
+                        Edit::Insert(index) => Some((self.items[index].label.len() + 1) * 2),
+                        _ => None,
+                    })
+                    .sum();
+                // SAFETY: Pre-allocate item storage for bulk inserts.
+                unsafe { SendMessageW(hwnd, init_msg, inserts, bytes as isize) };
+            }
+        }
         // Option lists cannot relabel an item in place.
         for &edit in edits {
             match edit {
@@ -622,9 +658,9 @@ impl Choices {
             None
         } else {
             Some(
-                self.items
-                    .iter()
-                    .position(|item| item.key == key)
+                self.positions
+                    .get(key)
+                    .copied()
                     .ok_or_else(|| format!("no option has key {key:?}"))?,
             )
         };

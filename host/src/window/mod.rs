@@ -963,8 +963,18 @@ impl App {
     }
 
     fn tree_event(&mut self, key: crate::wire::Key, intent: TreeIntent) -> Result<()> {
+        let branch = match &intent {
+            TreeIntent::Expand { key, .. } => Some(key.clone()),
+            TreeIntent::Select(_) => None,
+        };
         let (event, payload) = intent.event();
-        self.control_event(key, event, payload)
+        self.deliver_control_event(key, event, payload)?;
+        if self.select_key(key)
+            && let Some(surface) = self.surface.current_mut()
+        {
+            surface.restore_tree_value(key, branch.as_deref())?;
+        }
+        Ok(())
     }
 
     fn slider_changed(&mut self, source: HWND) -> Result<()> {
@@ -983,7 +993,7 @@ impl App {
         Ok(())
     }
 
-    fn control_event(
+    fn deliver_control_event(
         &mut self,
         key: crate::wire::Key,
         event_name: &str,
@@ -1003,6 +1013,16 @@ impl App {
             })?;
             self.drain_private()?;
         }
+        Ok(())
+    }
+
+    fn control_event(
+        &mut self,
+        key: crate::wire::Key,
+        event_name: &str,
+        value: String,
+    ) -> Result<()> {
+        self.deliver_control_event(key, event_name, value)?;
         if self.select_key(key)
             && let Some(surface) = self.surface.current_mut()
         {

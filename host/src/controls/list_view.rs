@@ -438,7 +438,7 @@ mod native {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{GetDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SelectObject};
     use windows_sys::Win32::UI::Controls::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SendMessageW, WM_SETREDRAW};
 
     pub(crate) const ROW_DIP: i32 = 24;
     pub(crate) const HEADER_DIP: i32 = 26;
@@ -482,8 +482,8 @@ mod native {
         measured: Measured,
         /// Each mounted row's index by its element.
         rows_at: HashMap<Key, usize>,
-        /// The mounted row keys, so a change refuses a duplicate.
-        keys: HashSet<String>,
+        /// Each mounted row's index by its key, for O(1) duplicate and selection lookups.
+        keys: HashMap<String, usize>,
         /// Whether `items` is the projection of the tree as of the last
         /// sync, so the next sync can read only what changed since.
         current: bool,
@@ -766,7 +766,8 @@ mod native {
                 .chain(update.rewritten.iter().map(|(_, row)| row));
             for row in new {
                 let key = row.key.as_str();
-                if !arriving.insert(key) || (self.keys.contains(key) && !leaving.contains(key)) {
+                if !arriving.insert(key) || (self.keys.contains_key(key) && !leaving.contains(key))
+                {
                     return Err(format!("duplicate report row {key:?}"));
                 }
             }
@@ -863,6 +864,64 @@ mod native {
             let incremental = self.measured.font == Some((font as usize, dpi));
             let mut measure = Measure::new(hwnd, font);
             let desired = &self.items;
+            let has_clear = plan.iter().any(|change| matches!(change, Change::Clear));
+            let structural_edits = plan
+                .iter()
+                .filter(|change| matches!(change, Change::Delete(_) | Change::Insert(_)))
+                .count();
+            let bulk_redraw = structural_edits > 8 || (has_clear && desired.rows.len() > 8);
+            let bulk_measure = incremental && structural_edits > 8 && !has_clear;
+            if bulk_measure {
+                let old_mid_widths: Vec<Vec<i32>> = self
+                    .measured
+                    .rows
+                    .splice(start..start + removed, std::iter::empty())
+                    .collect();
+                let mut reusable: HashMap<&str, (&[String], Vec<i32>)> =
+                    HashMap::with_capacity(old_mid.len());
+                for (row, widths) in old_mid.iter().zip(old_mid_widths) {
+                    for (column, &width) in widths.iter().enumerate() {
+                        self.measured.forget(column, width);
+                    }
+                    reusable.insert(row.key.as_str(), (row.cells.as_slice(), widths));
+                }
+                let mut new_mid_widths = Vec::with_capacity(inserted);
+                for row in &desired.rows[start..start + inserted] {
+                    let widths = match reusable.remove(row.key.as_str()) {
+                        Some((cells, widths)) if cells == row.cells.as_slice() => widths,
+                        _ => measure.row(&desired.columns, row)?,
+                    };
+                    self.measured.count(&widths);
+                    new_mid_widths.push(widths);
+                }
+                self.measured.rows.splice(start..start, new_mid_widths);
+            }
+            struct RedrawGuard(HWND, bool);
+            impl Drop for RedrawGuard {
+                fn drop(&mut self) {
+                    if self.1 {
+                        // SAFETY: Re-enable painting on the live ListView on this thread.
+                        unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+                        crate::native::invalidate(self.0, false);
+                    }
+                }
+            }
+            let _redraw = RedrawGuard(hwnd, bulk_redraw);
+            if bulk_redraw {
+                // SAFETY: Suppress per-row repaints during bulk inserts/deletes.
+                unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+                if desired.rows.len() > old_len {
+                    // SAFETY: Pre-allocate ListView storage for the target row count.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            LVM_SETITEMCOUNT,
+                            desired.rows.len(),
+                            LVSICF_NOINVALIDATEALL as isize,
+                        );
+                    }
+                }
+            }
             for change in &plan {
                 match *change {
                     Change::Clear => {
@@ -874,7 +933,7 @@ mod native {
                     }
                     Change::Delete(index) => {
                         native_ok(send(hwnd, LVM_DELETEITEM, index, 0), "delete a report row")?;
-                        if incremental {
+                        if incremental && !bulk_measure {
                             let widths = self.measured.rows.remove(index);
                             for (column, width) in widths.into_iter().enumerate() {
                                 self.measured.forget(column, width);
@@ -884,7 +943,7 @@ mod native {
                     Change::Insert(index) => {
                         let row = &desired.rows[index];
                         insert(hwnd, index, row)?;
-                        if incremental {
+                        if incremental && !bulk_measure {
                             let widths = measure.row(&desired.columns, row)?;
                             self.measured.count(&widths);
                             self.measured.rows.insert(index, widths);
@@ -893,7 +952,10 @@ mod native {
                     Change::Cell { row, column } => {
                         let text = &desired.rows[row].cells[column];
                         set_cell(hwnd, row, column, text)?;
-                        if incremental && desired.columns[column].fixed_width.is_none() {
+                        if incremental
+                            && (!bulk_measure || !(start..start + inserted).contains(&row))
+                            && desired.columns[column].fixed_width.is_none()
+                        {
                             let width = measure.width(text)?;
                             let old =
                                 std::mem::replace(&mut self.measured.rows[row][column], width);
@@ -904,11 +966,13 @@ mod native {
                 }
             }
             drop(measure);
+            drop(_redraw);
 
             let rows = &self.items.rows;
+            let keys = &self.keys;
             let find = |key: &str, hint: Option<usize>| {
                 hint.filter(|&at| rows.get(at).is_some_and(|row| row.key == key))
-                    .or_else(|| rows.iter().position(|row| row.key == key))
+                    .or_else(|| keys.get(key).copied())
             };
             let anchor = top.as_deref().and_then(|key| find(key, moved(top_index)));
             let focused = focused
@@ -971,14 +1035,15 @@ mod native {
             let rows = &self.items.rows;
             for (index, row) in rows.iter().enumerate().skip(start).take(inserted) {
                 self.rows_at.insert(row.mount, index);
-                self.keys.insert(row.key.clone());
+                self.keys.insert(row.key.clone(), index);
             }
             for (index, _) in rewritten {
-                self.keys.insert(rows[*index].key.clone());
+                self.keys.insert(rows[*index].key.clone(), *index);
             }
             if inserted != old_mid.len() {
                 for (index, row) in rows.iter().enumerate().skip(start + inserted) {
                     self.rows_at.insert(row.mount, index);
+                    self.keys.insert(row.key.clone(), index);
                 }
             }
         }
@@ -1178,7 +1243,7 @@ mod native {
         fn index(&self, key: &str) -> Option<usize> {
             self.controlled_at
                 .filter(|&at| self.items.rows.get(at).is_some_and(|row| row.key == key))
-                .or_else(|| self.items.rows.iter().position(|row| row.key == key))
+                .or_else(|| self.keys.get(key).copied())
         }
     }
 

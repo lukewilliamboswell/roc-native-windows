@@ -9,6 +9,7 @@ use crate::work::Op;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETREDRAW};
 
 pub(crate) enum TreeIntent {
     Select(String),
@@ -187,6 +188,23 @@ impl TreeProjection {
         let first = structure_changed
             .then(|| self.keys.get(&get_item(hwnd, TVGN_FIRSTVISIBLE)).cloned())
             .flatten();
+        let bulk_redraw =
+            (self.model.nodes.len() - retained.len()) + (model.nodes.len() - retained.len()) > 8;
+        struct RedrawGuard(HWND, bool);
+        impl Drop for RedrawGuard {
+            fn drop(&mut self) {
+                if self.1 {
+                    // SAFETY: Re-enable painting on the live TreeView on this thread.
+                    unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+                    crate::native::invalidate(self.0, false);
+                }
+            }
+        }
+        let _redraw = RedrawGuard(hwnd, bulk_redraw);
+        if bulk_redraw {
+            // SAFETY: Suppress per-item repaints during bulk structural edits.
+            unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+        }
 
         for key in &self.model.order {
             let parent = self.model.nodes[key].item.parent.as_deref();
@@ -272,6 +290,15 @@ impl TreeProjection {
     /// Make every branch's native expansion and the caret match the model.
     pub(crate) fn restore(&self, hwnd: HWND) -> Result<()> {
         self.restore_where(hwnd, |_| true)
+    }
+
+    /// Reconcile the caret and at most one touched branch after a user
+    /// selection or expand event, avoiding an O(B) scan of every branch.
+    pub(crate) fn restore_branch(&self, hwnd: HWND, branch: Option<&str>) -> Result<()> {
+        match branch.filter(|key| self.model.is_branch(key)) {
+            Some(key) => self.restore_branches(hwnd, &[key]),
+            None => self.restore_branches(hwnd, &[] as &[&str]),
+        }
     }
 
     /// Make the native expansion of the branches `check` names, and the

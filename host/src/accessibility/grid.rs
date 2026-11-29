@@ -394,6 +394,30 @@ impl Snapshot {
             .is_some_and(|range| contains_cell(range, self.table.row_of(cell), cell.column))
     }
 
+    fn selected_cells(&self) -> Vec<Key> {
+        let Some((top, left, bottom, right)) = self.range else {
+            return Vec::new();
+        };
+        if self.table.rows.is_empty() {
+            return Vec::new();
+        }
+        let row_end = bottom.min(self.table.rows.len() - 1);
+        if top > row_end {
+            return Vec::new();
+        }
+        let mut cells = Vec::new();
+        for row in &self.table.rows[top..=row_end] {
+            if row.cells.is_empty() {
+                continue;
+            }
+            let col_end = right.min(row.cells.len() - 1);
+            if left <= col_end {
+                cells.extend_from_slice(&row.cells[left..=col_end]);
+            }
+        }
+        cells
+    }
+
     fn grid_child(&self, index: usize) -> Option<Item> {
         if index < self.table.headers.len() {
             Some(Item::Header(index))
@@ -1304,12 +1328,9 @@ impl ISelectionProvider_Impl for Provider_Impl {
         self.grid()?;
         self.with(|s| {
             array_for(
-                s.table
-                    .rows
-                    .iter()
-                    .flat_map(|row| row.cells.iter())
-                    .filter(|key| s.selected(&s.table.cells[key]))
-                    .map(|&key| self.other(Item::Cell(key)).into()),
+                s.selected_cells()
+                    .into_iter()
+                    .map(|key| self.other(Item::Cell(key)).into()),
             )
         })
     }
@@ -1934,5 +1955,23 @@ mod tests {
             );
         }
         assert!(state.lock().unwrap().actions.is_empty());
+    }
+
+    #[test]
+    fn selected_cells_slices_only_the_selected_range() {
+        let mut s = grid(1024, 64);
+        s.range = Some((500, 30, 501, 32));
+        let (selected, work) = measure(|| s.selected_cells());
+        assert_eq!(selected.len(), 6);
+        assert_eq!(work.get(Op::UiaLookup), 0);
+        let expected: Vec<Key> = s
+            .table
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter())
+            .filter(|key| s.selected(&s.table.cells[key]))
+            .copied()
+            .collect();
+        assert_eq!(selected, expected);
     }
 }
