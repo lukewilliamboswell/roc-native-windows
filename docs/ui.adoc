@@ -132,6 +132,9 @@ options in one of three ways:
   kept in an `Engine.table`. It draws every row of the table ordered by
   `sort(key, row)` and then by key, so a write to a few rows costs those
   rows. A label change replaces only that option in the native list.
+  The table's keys and the sort values must be ordered, such as numbers or
+  tuples of numbers; `Str` has no order yet. Convert a numeric key for
+  the option with `key.map(U64.to_str)`.
 
 [source,roc]
 ----
@@ -203,7 +206,8 @@ one of three ways:
 
 * `Ui.tree_literal(items, expanded)` for a fixed tree written as nested
   `Branch(key, label, children)` and `Leaf(key, label)` items of
-  `Ui.TreeLiteral`, with the branches in the `expanded` set open.
+  `Ui.TreeLiteral`, with the branches in the `expanded` signal of keys
+  open. Expansion is controlled, so update that set from `on_expand`.
 * `Ui.tree_nodes(nodes, expanded)` for nodes that follow a `Signal` of a
   `List(Ui.TreeNode)` and a `Signal` of the expanded set of keys.
 * `Ui.rows_by(table, sort, template)` with `Ui.tree_node` rows, for nodes
@@ -214,7 +218,7 @@ one of three ways:
 ----
 Ui.tree_view(
     { label: "Folders", selected, on_select, on_expand },
-    Ui.tree_literal([Branch("docs", "Documents", [Leaf("cv", "CV.docx")]), Leaf("notes", "Notes.txt")], Set.from_list(["docs"])),
+    Ui.tree_literal([Branch("docs", "Documents", [Leaf("cv", "CV.docx")]), Leaf("notes", "Notes.txt")], expanded),
 )
 ----
 
@@ -345,7 +349,8 @@ sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Uns
 ----
 
 For rows kept in an `Engine.table`, `Ui.rows_by(table, sort, template)`
-draws every row ordered by `sort(key, row)` and then by key.
+draws every row ordered by `sort(key, row)` and then by key. Keys and sort
+values must be ordered, such as numbers or tuples of numbers.
 
 For a complete report list example, see the Starter app and its specs described in
 xref:apps.adoc#examples[Choose an example].

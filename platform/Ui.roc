@@ -813,10 +813,11 @@ Ui := [].{
 	## and children, and a leaf a key and a label.
 	TreeLiteral := [Branch(Str, Str, List(TreeLiteral)), Leaf(Str, Str)]
 
-	## Fixed tree nodes from a nested literal, with the branches in
-	## `expanded` open.
-	tree_literal : List(TreeLiteral), Set(Str) -> Elem(ctx)
-	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), Engine.const(expanded))
+	## Fixed tree nodes from a nested literal, with the branches whose keys
+	## `expanded` holds open. Expansion is controlled: keep the set in state
+	## and update it from the tree view's `on_expand`.
+	tree_literal : List(TreeLiteral), Signal(ctx, Set(Str)) -> Elem(ctx)
+	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), expanded)
 
 	TreeViewProps(ctx) := {
 		label : Signal(ctx, Str),

@@ -65,8 +65,10 @@ https://lukewilliamboswell.github.io/roc-native-windows/apps.html[App manual].
   the same.
 ** `Ui.combo_box` and `Ui.list_box` take their options as a second
    argument: `Ui.options(list)` for fixed options, `Ui.options_s(signal)`
-   for a signal of a list, or `Ui.rows_by(table, sort, |key, row| Ui.option(label, { key }))`
-   for table rows.
+   for a signal of a list, or
+   `Ui.rows_by(table, sort, |key, row| Ui.option(label, { key: key.map(U64.to_str) }))`
+   for table rows. A table's keys and sort values must be ordered, such
+   as numbers.
 +
 [source,roc]
 ----
