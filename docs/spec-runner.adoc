@@ -362,7 +362,7 @@ verification.
 Native `test` and `record` build a separate executable under
 `build/spec-executables/<target>`. Only an executable with the embedded
 scenario marker accepts the runner's plan and fixture environment.
-Ordinary `build`, `run`, and distribution use the shipping executable
+Ordinary `build` and distribution use the shipping executable
 under `build/<target>`. Shipping executables ignore runner settings,
 and the MSI packager refuses a marked scenario executable.
 

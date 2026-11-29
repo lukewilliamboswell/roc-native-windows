@@ -54,16 +54,19 @@ custom platform, use `init --platform <platform/main.roc-or-bundle-URL>`.
 [#build-profiles]
 == Choose a build profile
 
-`build`, `run`, and `package` accept `--profile size` and `--profile speed`.
-`speed` is the default and passes `--opt=speed` to Roc. `size` passes
-`--opt=size`. With the tested nightly, `speed` can miscompile `List.map`
+`build` and `package` accept `--profile dev`, `--profile size` and
+`--profile speed`. `speed` is the default and passes `--opt=speed` to Roc.
+`size` passes `--opt=size`, and `dev` uses the Roc dev backend, which builds
+in about a second but makes a larger, slower executable. `test` builds its
+scenario executable with `dev` unless you pass `--profile`. With the tested
+nightly, `speed` can miscompile `List.map`
 over a list of UI elements or signals
 (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]), so an
 app that crashes while mounting under `speed` but not under `size` has
 probably hit it. Use `--profile size`, or build the list with a fold.
-Both profiles strip the linked debug metadata and write the
-selected target to `build/<target>/`. `run` launches the resulting executable
-on Windows. `package` uses the selected executable in the MSI or ZIP.
+Every profile strips the linked debug metadata and writes the
+selected target to `build/<target>/`. `package` uses the selected executable
+in the MSI or ZIP.
 
 [source,sh]
 ----
@@ -95,7 +98,8 @@ signals, session storage, and effects. Local app storage on disk survives.
 Close the app normally to end the development session.
 
 Reload uses a rebuilt executable so the current assets and manifest settings
-travel with the new code. Use `run` to preview a shipping build.
+travel with the new code. To preview a shipping build, run `build` and launch
+`build/<target>/<app>.exe`.
 
 [#native-features]
 == Select native features

@@ -278,7 +278,8 @@ Measure : { label : Str, run_ms : U64, work : Try(Work, Str), spans : Work, hand
 
 ## Build the scenario executable and write its plans with the CLI itself.
 stage! = |roc, dir, target| {
-	cmd = command(roc, ["../../cli/windows.roc", "--", "test", "--stage-native", "--skip-expects", "--target", target])
+	# Benchmarks measure the optimized build that apps ship with.
+	cmd = command(roc, ["../../cli/windows.roc", "--", "test", "--stage-native", "--skip-expects", "--profile", "speed", "--target", target])
 		.cwd(Path.utf8(dir))
 		.env(OsStr.from_str("ROC_WINDOWS_ROC"), OsStr.from_str(roc))
 		.stdout(Capture)

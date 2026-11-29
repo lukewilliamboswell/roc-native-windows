@@ -20,9 +20,9 @@ https://github.com/roc-lang/nightlies/releases/tag/{roc-version}[Download the te
   of UI elements or signals
   (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]). The
   app then corrupts its heap or crashes while mounting its window.
-  `speed` is the default profile for `build`, `run` and `package`, while
-  `windows.roc test` builds with `size` and `dev` uses the dev backend, so
-  specs can pass while a packaged app fails. The platform avoids the
+  `speed` is the default profile for `build` and `package`, while
+  `windows.roc test` and `windows.roc dev` use the dev backend, so specs
+  can pass while a packaged app fails. The platform avoids the
   pattern itself. If an app hits it, build with `--profile size`, or build
   the list with a fold, as the platform does, instead of `List.map`.
 
@@ -54,12 +54,12 @@ roc windows.roc -- package --target x64mingw
 
 The `init` command creates the app and writes `windows.roc`. Packaging
 downloads the matching MSI packager and writes `dist/reading-list-x64mingw.msi`.
-Open the installer and launch Reading List from the Start menu, or run
-it directly during development.
+Open the installer and launch Reading List from the Start menu, or start
+it with hot reload during development.
 
 [source,powershell]
 ----
-roc windows.roc -- run --target x64mingw
+roc windows.roc -- dev --target x64mingw
 ----
 
 Use `--target arm64mingw` for Windows ARM64. To start with a single-file
@@ -68,6 +68,11 @@ https://lukewilliamboswell.github.io/roc-native-windows/apps.html[App manual].
 
 == Breaking changes
 
+* `windows.roc run` is gone. Use `windows.roc dev`, which builds with the
+  Roc dev backend and relaunches on Ctrl+R. `build` and `package` still
+  default to `--profile speed` and now also accept `--profile dev`.
+  `windows.roc test` builds its scenario executable with the dev backend
+  by default; pass `--profile size` or `--profile speed` to change it.
 * `Ui.window` takes `appearance` as a signal. Wrap an existing record in
   `Engine.const(...)`. Its encoded attribute replaces `accent`.
 * Choice controls and trees take their items as children, like report
@@ -182,7 +187,7 @@ Ui.tabs({ label: "Details", selected, on_select }, Ui.tab_list(choices), page)
   Appearance gallery, a Volume slider tick visits 2 nodes instead of 90
   and lays nothing out, and an accent hue tick lays nothing out.
   `ROC_WINDOWS_FULL_SYNC=1` restores the full sync for comparison.
-* `windows.roc run` and `windows.roc dev` log any sync whose native work
+* `windows.roc dev` logs any sync whose native work
   is out of proportion to its change, naming the counters, the changed
   nodes and the time. Set `ROC_HOST_BUDGET_SENTRY=0` to silence it.
   `(tick-interval MS coalesced)` lets specs budget the one sync that

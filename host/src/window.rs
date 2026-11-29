@@ -1252,8 +1252,7 @@ struct Sentry {
 }
 
 /// The budget sentry watches real apps, never specs, which assert their
-/// own budgets. It is on in dev builds (`windows.roc dev`) and in
-/// `windows.roc run`, which sets `ROC_HOST_BUDGET_SENTRY=1`, and off in
+/// own budgets. It is on in dev builds (`windows.roc dev`) and off in
 /// a shipped app. `ROC_HOST_BUDGET_SENTRY=0` turns it off and `=1` on.
 fn sentry_enabled(driven: bool) -> bool {
     if driven {
