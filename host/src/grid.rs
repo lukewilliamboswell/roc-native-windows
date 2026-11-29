@@ -286,6 +286,8 @@ pub(crate) trait MountedGrid {
     fn error(&self, row: usize, column: usize) -> &str;
     fn active(&self, row: usize, column: usize) -> bool;
     fn status_text(&self) -> String;
+    /// The status line, once arrange has created it.
+    fn status(&self) -> Option<HWND>;
     fn arrange(
         &mut self,
         hwnd: HWND,
@@ -900,6 +902,10 @@ impl MountedGrid for Grid {
 
     fn active(&self, row: usize, column: usize) -> bool {
         self.active == Some(self.report.projection().rows[row].mounted[column])
+    }
+
+    fn status(&self) -> Option<HWND> {
+        (!self.status.is_null()).then_some(self.status)
     }
 
     fn status_text(&self) -> String {

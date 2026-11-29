@@ -3521,6 +3521,14 @@ fn apply_colors(
     if let Some(chooser) = chooser {
         theme::set_colors(chooser, chrome, background, text, dark, false);
     }
+    // The grid's status line answers WM_CTLCOLORSTATIC from the window
+    // chrome. Restyle it here too: an appearance change may not arrange,
+    // and the next sweep deletes the brush it held.
+    if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status())
+        && !chrome.is_null()
+    {
+        theme::set_colors(status, chrome, background, text, dark, false);
+    }
     let mut combo = COMBOBOXINFO {
         cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
         ..COMBOBOXINFO::default()
