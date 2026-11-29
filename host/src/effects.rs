@@ -340,6 +340,28 @@ pub(crate) struct SpecOptions {
     pub(crate) worker_limit: usize,
 }
 
+pub(crate) struct SpecState {
+    pub(crate) options: SpecOptions,
+    pub(crate) simulated: Simulated,
+    pub(crate) clipboard_writes: usize,
+    pub(crate) clipboard_text: String,
+    pub(crate) clipboard_busy: bool,
+}
+
+impl SpecState {
+    fn new(options: SpecOptions) -> Self {
+        let mut simulated = Simulated::default();
+        simulated.now = options.initial_time;
+        Self {
+            options,
+            simulated,
+            clipboard_writes: 0,
+            clipboard_text: String::new(),
+            clipboard_busy: false,
+        }
+    }
+}
+
 pub(crate) struct Effects {
     started: Instant,
     declarations: Declarations,
@@ -363,11 +385,7 @@ pub(crate) struct Effects {
     /// be written in full instead of leaving it truncated.
     save_threads: Vec<std::thread::JoinHandle<()>>,
     queued: VecDeque<Queued>,
-    spec: Option<SpecOptions>,
-    pub(crate) simulated: Simulated,
-    pub(crate) clipboard_writes: usize,
-    pub(crate) clipboard_text: String,
-    pub(crate) clipboard_busy: bool,
+    spec: Option<SpecState>,
 }
 
 impl Effects {
@@ -391,23 +409,30 @@ impl Effects {
             save_threads: Vec::new(),
             queued: VecDeque::new(),
             spec: None,
-            simulated: Simulated::default(),
-            clipboard_writes: 0,
-            clipboard_text: String::new(),
-            clipboard_busy: false,
         })
+    }
+
+    pub(crate) fn spec(&self) -> Result<&SpecState> {
+        self.spec
+            .as_ref()
+            .ok_or_else(|| "spec simulation is not configured".into())
+    }
+
+    pub(crate) fn spec_mut(&mut self) -> Result<&mut SpecState> {
+        self.spec
+            .as_mut()
+            .ok_or_else(|| "spec simulation is not configured".into())
     }
 
     pub(crate) fn configure_spec(&mut self, mut options: SpecOptions) -> Result<()> {
         self.local = storage::Local::fixture(&options.storage).map(storage::Store::start);
-        self.simulated.now = options.initial_time;
         for (key, value) in std::mem::take(&mut options.local) {
             self.storage(1, &key, Some(value))?;
         }
         for (key, value) in std::mem::take(&mut options.session) {
             self.storage(3, &key, Some(value))?;
         }
-        self.spec = Some(options);
+        self.spec = Some(SpecState::new(options));
         Ok(())
     }
 
@@ -425,7 +450,9 @@ impl Effects {
     }
 
     pub(crate) fn pending(&self) -> usize {
-        self.simulated.pending()
+        self.spec
+            .as_ref()
+            .map_or(0, |spec| spec.simulated.pending())
             + self
                 .timers
                 .values()
@@ -439,7 +466,9 @@ impl Effects {
     }
 
     pub(crate) fn interval_count(&self, ms: u32) -> usize {
-        self.simulated.timers(ms, true).len()
+        self.spec
+            .as_ref()
+            .map_or(0, |spec| spec.simulated.timers(ms, true).len())
             + self
                 .timers
                 .values()
@@ -448,7 +477,7 @@ impl Effects {
     }
 
     pub(crate) fn cancelled(&self, number: usize) -> Result<bool> {
-        self.simulated.cancelled(number)
+        self.spec()?.simulated.cancelled(number)
     }
 
     pub(crate) fn send_simulated(&self, (id, payload): (u32, Vec<u8>)) {
@@ -456,7 +485,11 @@ impl Effects {
     }
 
     pub(crate) fn expire_simulated_http(&mut self) -> bool {
-        if let Some(id) = self.simulated.next_timeout() {
+        if let Some(id) = self
+            .spec
+            .as_mut()
+            .and_then(|spec| spec.simulated.next_timeout())
+        {
             self.answer(id, vec![7]);
             true
         } else {
@@ -476,12 +509,13 @@ impl Effects {
             .0
             .iter()
             .map(|pair| (pair[0], pair[1]));
-        self.simulated
+        self.spec_mut()?
+            .simulated
             .stage(url, http::encode_response(status, headers, body.as_bytes()))
     }
 
     pub(crate) fn http_failure(&mut self, timeout: bool, detail: &str) -> Result<()> {
-        self.simulated.stage(
+        self.spec_mut()?.simulated.stage(
             "",
             if timeout {
                 vec![7]
@@ -499,7 +533,7 @@ impl Effects {
                 return true;
             }
             let payload = match regional::unix_ms(SystemTime::now()) {
-                Ok(timestamp) => spec_effects::tick(timestamp),
+                Ok(timestamp) => crate::wire::timer_tick(timestamp),
                 Err(_) => vec![REFRESH_FAILED],
             };
             answers.push((id, payload));
@@ -639,7 +673,7 @@ impl Effects {
         let limit = self
             .spec
             .as_ref()
-            .map_or(WORKER_LIMIT, |spec| spec.worker_limit);
+            .map_or(WORKER_LIMIT, |spec| spec.options.worker_limit);
         while self.admitted.load(Ordering::Acquire) < limit
             && self.running.load(Ordering::Acquire) < MAX_THREADS
         {
@@ -700,7 +734,9 @@ impl Effects {
     }
 
     pub(crate) fn cancel(&mut self, id: u32) {
-        self.simulated.cancel(id);
+        if let Some(spec) = &mut self.spec {
+            spec.simulated.cancel(id);
+        }
         self.timers.remove(&id);
         if let Some(flight) = self.flights.get_mut(&id) {
             if flight.finish_on_cancel {
@@ -738,8 +774,8 @@ impl Effects {
                     self.answer(id, http::failure("HTTP requires Win.Features.http!"));
                     return Ok(());
                 };
-                if self.spec.as_ref().is_some_and(|spec| !spec.live_http) {
-                    self.simulated
+                if let Some(spec) = self.spec.as_mut().filter(|spec| !spec.options.live_http) {
+                    spec.simulated
                         .hold(id, spec_effects::Kind::Http(request.spec_request()));
                 } else {
                     let policy = self.http_policy.clone();
@@ -766,13 +802,13 @@ impl Effects {
             }
             3 | 4 => {
                 let delay = reader.u32()?;
-                if self.spec.as_ref().is_some_and(|spec| !spec.live_time) {
+                if let Some(spec) = self.spec.as_mut().filter(|spec| !spec.options.live_time) {
                     let effect = if kind == 4 {
                         spec_effects::Kind::Interval(delay.max(1))
                     } else {
                         spec_effects::Kind::Timer(delay)
                     };
-                    self.simulated.hold(id, effect);
+                    spec.simulated.hold(id, effect);
                 } else {
                     let interval = millis(delay.max(1));
                     self.timers.insert(
@@ -790,8 +826,13 @@ impl Effects {
                 let payload = match system::crypto_count(reader)? {
                     Some(count) if count > regional::MAX_RANDOM => vec![30, 2],
                     Some(0) => vec![28],
-                    Some(count) if self.spec.as_ref().is_some_and(|spec| !spec.live_entropy) => {
-                        self.simulated.hold_random(id, count);
+                    Some(count)
+                        if self
+                            .spec
+                            .as_ref()
+                            .is_some_and(|spec| !spec.options.live_entropy) =>
+                    {
+                        self.spec.as_mut().unwrap().simulated.hold_random(id, count);
                         return Ok(());
                     }
                     Some(count) => system::secure_random(count),
@@ -867,8 +908,10 @@ impl Effects {
                     let answer = if !matches!(body, Some("{}" | "null")) {
                         system::monotonic(2, 0)
                     } else {
-                        let mark = if self.spec.as_ref().is_some_and(|spec| !spec.live_time) {
-                            Some(self.simulated.mono)
+                        let mark = if let Some(spec) =
+                            self.spec.as_ref().filter(|spec| !spec.options.live_time)
+                        {
+                            Some(spec.simulated.mono)
                         } else {
                             u64::try_from(self.started.elapsed().as_millis()).ok()
                         };
@@ -880,13 +923,15 @@ impl Effects {
                     let (body, timeout) = system::port_body(reader)?;
                     if !matches!(body, Some("{}" | "null")) {
                         self.answer(id, system::regional_answer(2, "", None));
-                    } else if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.live_time) {
+                    } else if let Some(spec) =
+                        self.spec.as_ref().filter(|spec| !spec.options.live_time)
+                    {
                         self.answer(
                             id,
                             system::regional_answer(
                                 0,
-                                &spec.regional.locale,
-                                spec.regional.name.as_deref(),
+                                &spec.options.regional.locale,
+                                spec.options.regional.name.as_deref(),
                             ),
                         );
                     } else {
@@ -897,8 +942,10 @@ impl Effects {
                     let (body, timeout) = system::port_body(reader)?;
                     match body.map(system::FormatRequest::read) {
                         Some(Ok(Some(request))) => {
-                            if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.live_time) {
-                                let result = spec.regional.format(
+                            if let Some(spec) =
+                                self.spec.as_ref().filter(|spec| !spec.options.live_time)
+                            {
+                                let result = spec.options.regional.format(
                                     &request.instants,
                                     request.local,
                                     request.long,
@@ -945,12 +992,16 @@ impl Effects {
 
     pub(crate) fn snapshot(&self, boot: bool) -> Result<Snapshot> {
         let span = self.declarations.zone_days;
-        let live_entropy = self.spec.as_ref().is_none_or(|spec| spec.live_entropy);
-        if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.live_time) {
+        let live_entropy = self
+            .spec
+            .as_ref()
+            .is_none_or(|spec| spec.options.live_entropy);
+        if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.options.live_time) {
             let mut snapshot = spec
+                .options
                 .regional
-                .snapshot(self.simulated.now, span)
-                .or_else(|| boot.then(|| Snapshot::simulated(self.simulated.now, span)))
+                .snapshot(spec.simulated.now, span)
+                .or_else(|| boot.then(|| Snapshot::simulated(spec.simulated.now, span)))
                 .ok_or("the regional fixture does not cover the wall sample")?;
             if live_entropy && !crate::win32::crypto::random(&mut snapshot.seed) {
                 return Err("could not obtain random seed from Windows".into());
@@ -985,10 +1036,17 @@ impl Effects {
             }
             Err(_) => vec![REFRESH_FAILED],
         };
-        if self.spec.as_ref().is_some_and(|spec| !spec.live_time) {
+        if self
+            .spec
+            .as_ref()
+            .is_some_and(|spec| !spec.options.live_time)
+        {
             self.answer(id, encode(self.snapshot(false)));
         } else {
-            let live_entropy = self.spec.as_ref().is_none_or(|spec| spec.live_entropy);
+            let live_entropy = self
+                .spec
+                .as_ref()
+                .is_none_or(|spec| spec.options.live_entropy);
             let span = self.declarations.zone_days;
             self.system_request(id, 15_000, move || {
                 encode(regional::snapshot(span, false, live_entropy))
@@ -1030,15 +1088,15 @@ impl Effects {
         let Some(copy) = COPY_TEXT.get() else {
             return false;
         };
-        if self.spec.is_none() {
+        let Some(spec) = &mut self.spec else {
             return copy(owner, text);
-        }
-        if std::mem::take(&mut self.clipboard_busy) {
+        };
+        if std::mem::take(&mut spec.clipboard_busy) {
             return false;
         }
-        self.clipboard_writes += 1;
-        self.clipboard_text.clear();
-        self.clipboard_text.push_str(text);
+        spec.clipboard_writes += 1;
+        spec.clipboard_text.clear();
+        spec.clipboard_text.push_str(text);
         true
     }
 
@@ -1147,7 +1205,7 @@ impl Effects {
             if !valid_file_name(&name) {
                 return Err("spec save needs an ordinary file name without a path".into());
             }
-            let saved = spec.output.join("saved");
+            let saved = spec.options.output.join("saved");
             std::fs::create_dir_all(&saved).map_err(storage_error)?;
             let job = files::save_to(token, start, len, saved.join(&name))?;
             self.spawn_save_job(owner, job)?;
@@ -1334,7 +1392,7 @@ mod tests {
             let (send, receive) = mpsc::channel();
             let mut effects = Effects::new(send, Declarations::default()).unwrap();
             if spec {
-                effects.spec = Some(spec_options(32));
+                effects.spec = Some(SpecState::new(spec_options(32)));
             }
             let gate: Gate = Arc::default();
             for id in 1..=100 {
@@ -1363,7 +1421,7 @@ mod tests {
             let (send, receive) = mpsc::channel();
             let mut effects = Effects::new(send, Declarations::default()).unwrap();
             if spec {
-                effects.spec = Some(spec_options(32));
+                effects.spec = Some(SpecState::new(spec_options(32)));
             }
             let gate: Gate = Arc::default();
             for id in 1..=40 {
@@ -1387,7 +1445,7 @@ mod tests {
         roc_windows_register_clipboard();
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
-        effects.spec = Some(SpecOptions {
+        effects.spec = Some(SpecState::new(SpecOptions {
             storage: PathBuf::new(),
             output: PathBuf::new(),
             local: Vec::new(),
@@ -1398,8 +1456,8 @@ mod tests {
             live_entropy: false,
             regional: Default::default(),
             worker_limit: 1,
-        });
-        effects.clipboard_busy = true;
+        }));
+        effects.spec_mut().unwrap().clipboard_busy = true;
         let mut request = Reader::new(b"\x01\0\0\0a\x00\x55");
         effects.start(42, 19, &mut request).unwrap();
         assert_eq!(request.u8().unwrap(), 0x55);
@@ -1413,7 +1471,7 @@ mod tests {
         };
         assert_eq!((node, handler, payload), (EFFECT_NODE, 42, vec![24, 1]));
         assert_eq!(effects.pending(), 0);
-        assert_eq!(effects.clipboard_writes, 0);
+        assert_eq!(effects.spec().unwrap().clipboard_writes, 0);
         assert_eq!(
             effects.copy_from_button(std::ptr::null_mut(), "a"),
             "unavailable"
@@ -1422,6 +1480,6 @@ mod tests {
             effects.copy_from_button(std::ptr::null_mut(), "a"),
             "copied"
         );
-        assert_eq!(effects.clipboard_text, "a");
+        assert_eq!(effects.spec().unwrap().clipboard_text, "a");
     }
 }

@@ -218,9 +218,7 @@ fn index(number: usize) -> Result<usize> {
 }
 
 pub(crate) fn tick(now: i64) -> Vec<u8> {
-    let mut payload = vec![5];
-    payload.extend(now.to_le_bytes());
-    payload
+    crate::wire::timer_tick(now)
 }
 
 #[cfg(test)]

@@ -113,6 +113,12 @@ pub(crate) fn enabled_flag(value: &str) -> bool {
     value.is_empty() || value == "true" || value == "1"
 }
 
+pub(crate) fn timer_tick(now: i64) -> Vec<u8> {
+    let mut payload = vec![5];
+    payload.extend(now.to_le_bytes());
+    payload
+}
+
 pub(crate) fn put_str(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
     bytes.extend_from_slice(text.as_bytes());

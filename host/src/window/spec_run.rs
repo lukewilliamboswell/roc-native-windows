@@ -833,12 +833,13 @@ impl App {
             ("folder", []) => Ok(()),
             ("folder", [name]) => self.spec_folder(name),
             ("clipboard-busy", []) => {
-                self.effects.clipboard_busy = true;
+                self.effects.spec_mut()?.clipboard_busy = true;
                 Ok(())
             }
             ("expect-clipboard", [count, text]) => {
-                expect(self.effects.clipboard_writes, number(count)?)?;
-                expect(self.effects.clipboard_text.as_str(), *text)
+                let spec = self.effects.spec()?;
+                expect(spec.clipboard_writes, number(count)?)?;
+                expect(spec.clipboard_text.as_str(), *text)
             }
             ("stub-http", [url, status, body, count, headers @ ..]) => {
                 let count: usize = number(count)?;
@@ -852,13 +853,14 @@ impl App {
             }
             ("run-effect", [count]) => self.run_simulated(number(count)?),
             ("set-wall-time", [value]) => {
-                self.effects.simulated.now = number(value)?;
+                self.effects.spec_mut()?.simulated.now = number(value)?;
                 Ok(())
             }
             ("random-bytes", [count, path]) => {
                 let bytes = read_regional_fixture(path)?;
                 let answer = self
                     .effects
+                    .spec_mut()?
                     .simulated
                     .answer_random(number(count)?, Ok(bytes))?;
                 self.effects.send_simulated(answer);
@@ -873,17 +875,24 @@ impl App {
                 };
                 let answer = self
                     .effects
+                    .spec_mut()?
                     .simulated
                     .answer_random(number(count)?, Err(code))?;
                 self.effects.send_simulated(answer);
                 self.poll()
             }
             ("expect-random-cancelled", [count]) => expect(
-                self.effects.simulated.random_cancelled(number(count)?)?,
+                self.effects
+                    .spec()?
+                    .simulated
+                    .random_cancelled(number(count)?)?,
                 true,
             ),
             ("advance-time", [milliseconds]) => {
-                self.effects.simulated.advance(number(milliseconds)?)?;
+                self.effects
+                    .spec_mut()?
+                    .simulated
+                    .advance(number(milliseconds)?)?;
                 while self.effects.expire_simulated_http() {
                     self.poll()?;
                 }
@@ -892,24 +901,24 @@ impl App {
             // Deliver every live interval's tick, then pump once, as
             // production does when completions queue between ticks.
             ("tick-interval", [ms, "coalesced"]) => {
-                let effects = self.effects.simulated.timers(number(ms)?, true);
+                let effects = self.effects.spec()?.simulated.timers(number(ms)?, true);
                 if effects.is_empty() {
                     return Err(format!("no {ms} ms interval is live"));
                 }
                 for number in effects {
-                    if let Some(response) = self.effects.simulated.tick_interval(number) {
+                    if let Some(response) = self.effects.spec()?.simulated.tick_interval(number) {
                         self.effects.send_simulated(response);
                     }
                 }
                 self.poll()
             }
             ("tick-interval", [ms]) => {
-                let effects = self.effects.simulated.timers(number(ms)?, true);
+                let effects = self.effects.spec()?.simulated.timers(number(ms)?, true);
                 if effects.is_empty() {
                     return Err(format!("no {ms} ms interval is live"));
                 }
                 for number in effects {
-                    if let Some(response) = self.effects.simulated.tick_interval(number) {
+                    if let Some(response) = self.effects.spec()?.simulated.tick_interval(number) {
                         self.effects.send_simulated(response);
                         self.poll()?;
                     }
@@ -917,7 +926,7 @@ impl App {
                 Ok(())
             }
             ("fire-timer", [ms]) => {
-                let effects = self.effects.simulated.timers(number(ms)?, false);
+                let effects = self.effects.spec()?.simulated.timers(number(ms)?, false);
                 self.run_simulated(
                     *effects
                         .first()
@@ -955,7 +964,7 @@ impl App {
                 if expected_count.checked_mul(2) != Some(fields.len()) {
                     return Err("invalid request field count".into());
                 }
-                let req = self.effects.simulated.request(number(index)?)?;
+                let req = self.effects.spec()?.simulated.request(number(index)?)?;
                 for pair in fields.as_chunks::<2>().0 {
                     let wanted = pair[1];
                     match pair[0] {
@@ -1009,7 +1018,7 @@ impl App {
     }
 
     fn run_simulated(&mut self, number: usize) -> Result<()> {
-        let response = self.effects.simulated.run(number)?;
+        let response = self.effects.spec_mut()?.simulated.run(number)?;
         self.effects.send_simulated(response);
         self.poll()
     }
