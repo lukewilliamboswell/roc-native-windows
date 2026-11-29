@@ -876,6 +876,32 @@ cd examples/counter
 roc ../../cli/windows.roc -- package --target x64mingw
 ----
 
+[#publish-a-packager-release]
+== Publish an MSI packager release
+
+The MSI packager, `roc-windows-msi`, has its own version in
+`packaging/Cargo.toml` and its own GitHub release tagged `msi-<version>`.
+It changes rarely, so several platform releases can share one packager
+release.
+
+To release a new packager, raise the version in `packaging/Cargo.toml`
+and merge that change to `main`. Then run the Release MSI packager
+workflow on `main` with the same version and `publish` enabled. It
+cross-builds the six packagers on macOS, records their SBOMs, license
+notices and `SHA256SUMS`, attests the files and publishes them. The
+release is not marked as the latest, so the newest platform release keeps
+that place. Pull requests that change the packager or the release
+scripts run the same staging as a dry run.
+
+To stage the files locally on Apple Silicon macOS, add the Intel macOS
+and Linux musl Rust targets.
+
+[source,sh]
+----
+rustup target add x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+blueprint run release -- packager 0.1.0 dist/msi
+----
+
 [#stage-a-release]
 == Stage a release
 

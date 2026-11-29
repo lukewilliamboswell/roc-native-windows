@@ -223,9 +223,65 @@ def spdx(file, version, base, commit, created, components, edges, gap):
     file.with_name(file.name + ".spdx.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
 
+def packager_names(version):
+    return {f"roc-windows-msi-{version}-{name}" + (".exe" if name.startswith("windows-") else ""): target for name, target in TARGETS.items()}
+
+
+def staged(directory, expected):
+    assets = {file.name: file for file in directory.iterdir()}
+    if assets.keys() != expected or any(not file.is_file() or file.is_symlink() for file in assets.values()):
+        raise ValueError("release directory must contain exactly the original staged assets")
+    return assets
+
+
+def provenance():
+    commit, created = run("git", "show", "-s", "--format=%H%n%cI", "HEAD").splitlines()
+    return commit, datetime.fromisoformat(created).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def packager_sboms(assets, version, base, commit, created, notices, rust, zig, hosted_windows):
+    for filename, target in packager_names(version).items():
+        root, components, edges = rust_graph("packaging/Cargo.toml", target, notices)
+        components.append(rust)
+        links = [(None, "CONTAINS", root, target), (root, "STATIC_LINK", rust, "Rust standard library for " + target)]
+        if "windows" in target:
+            components += [zig, hosted_windows]
+            links += [(root, "STATIC_LINK", zig, "Windows GNU runtime inputs"), (root, "DEPENDS_ON", hosted_windows, "Windows runtime dependencies")]
+        gap = f"Native MSI compiler for {target}. Cargo's resolved graph identifies component inputs. Native system libraries and post-optimization symbol coverage are incomplete. Contact {REPO}/issues."
+        spdx(assets[filename], version, base, commit, created, components, links + edges, gap)
+
+
+def finish(directory, version, base, commit, created, notices, notice_files, documents):
+    archive = directory / f"DEPENDENCY-LICENSES-{version}.zip"
+    with ZipFile(archive, "x") as out:
+        for name, data in sorted(notices.items()):
+            out.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
+    for file in [archive, *notice_files]:
+        spdx(file, version, base, commit, created, [], [], "License and attribution material distributed alongside the software release.")
+    files = sorted(directory.iterdir())
+    (directory / "SHA256SUMS").write_text("".join(f"{digest(file)}  {file.name}\n" for file in files), encoding="utf-8", newline="\n")
+    print(f"Bound {documents + 1} SPDX documents and recorded SHA-256 for {len(files)} release files.")
+
+
+def hosted_windows_package():
+    return package("Windows system DLLs", "Windows 10 and later", "https://learn.microsoft.com/windows/win32/", comment="Provided by the operating system.")
+
+
+def collect_packager(directory, version, base):
+    """Evidence for an msi-VERSION release: the six packagers and their notices."""
+    notice_names = {f"LICENSE-{version}.txt", f"THIRD_PARTY_LICENSES-{version}.md"}
+    expected = {*packager_names(version), *notice_names}
+    assets = staged(directory, expected)
+    commit, created = provenance()
+    notices = {}
+    rust, zig = toolchain_notices(notices)
+    packager_sboms(assets, version, base, commit, created, notices, rust, zig, hosted_windows_package())
+    finish(directory, version, base, commit, created, notices, [assets[name] for name in sorted(notice_names)], len(expected))
+
+
 def collect(directory, version, base):
     assets = {file.name: file for file in directory.iterdir()}
-    packagers = {f"roc-windows-msi-{version}-{name}" + (".exe" if name.startswith("windows-") else ""): target for name, target in TARGETS.items()}
+    packagers = packager_names(version)
     platform, = directory.glob(f"roc-native-windows-{version.replace('.', '_')}-*.tar.zst")
     tool, = directory.glob(f"windows-{version.replace('.', '_')}-*.tar.zst")
     launcher = f"windows-{version}.roc"
@@ -293,5 +349,6 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("version")
     parser.add_argument("base", help="Public HTTPS location of the release assets")
+    parser.add_argument("--packager", action="store_true", help="Stage evidence for an msi-VERSION packager release")
     args = parser.parse_args()
-    collect(args.directory.resolve(strict=True), args.version, args.base.rstrip("/"))
+    (collect_packager if args.packager else collect)(args.directory.resolve(strict=True), args.version, args.base.rstrip("/"))

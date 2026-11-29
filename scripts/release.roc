@@ -32,7 +32,7 @@ release_parser =
 			{
 				local: Opt.flag({ short: "", long: "local", help: "Stage for HTTP testing at http://127.0.0.1:8000." }),
 				packagers: Opt.str({ short: "", long: "packagers", help: "Directory of six prebuilt release MSI packagers.", default: Value("") }),
-				args: Param.str_list({ name: "release", help: "VERSION PLATFORM_BUNDLE BASE_URL OUTPUT_DIR, or VERSION PLATFORM_BUNDLE OUTPUT_DIR with --local." }),
+				args: Param.str_list({ name: "release", help: "VERSION PLATFORM_BUNDLE BASE_URL OUTPUT_DIR, VERSION PLATFORM_BUNDLE OUTPUT_DIR with --local, or packager VERSION OUTPUT_DIR." }),
 			}.Cli,
 			{
 				name: "release",
@@ -55,9 +55,10 @@ main! = |raw_args| {
 		}
 	}
 	result = match (options.local, options.args) {
+		(Bool.False, ["packager", version, out]) => if (options.packagers.is_empty()) packager_release!(version, out) else Err("A packager release builds its own binaries. Leave out --packagers.")
 		(Bool.True, [version, archive, out]) => release!(version, archive, "http://127.0.0.1:8000", out, options.packagers)
 		(Bool.False, [version, archive, base, out]) => release!(version, archive, base.drop_suffix("/"), out, options.packagers)
-		_ => Err("Usage: blueprint run release -- [--packagers DIR] VERSION PLATFORM_BUNDLE BASE_URL OUTPUT_DIR\n       blueprint run release -- --local [--packagers DIR] VERSION PLATFORM_BUNDLE OUTPUT_DIR")
+		_ => Err("Usage: blueprint run release -- [--packagers DIR] VERSION PLATFORM_BUNDLE BASE_URL OUTPUT_DIR\n       blueprint run release -- --local [--packagers DIR] VERSION PLATFORM_BUNDLE OUTPUT_DIR\n       blueprint run release -- packager VERSION OUTPUT_DIR")
 	}
 	match result {
 		Ok({}) => Ok({})
@@ -88,6 +89,50 @@ release! = |version, archive, base, output, packagers| {
 	result = assemble!(staging, version, base, archive, archive_name, out, packagers)
 	Path.delete_all!(staging) ?? {}
 	result
+}
+
+# Stage the six roc-windows-msi binaries for their own release, tagged
+# msi-VERSION. Platform releases pin these files instead of rebuilding them.
+packager_release! = |version, output| {
+	if (!valid_version(version) or version.starts_with("v")) return Err("Use a packager version such as 0.1.0, without a v prefix")
+	crate = cargo_version!()?
+	if (version != crate) return Err("packaging/Cargo.toml is at ${crate}. Set its version to ${version} before staging that packager release.")
+	target = System.target!()
+	match target.os() {
+		MacOS(_) => {}
+		_ => return Err("Stage packager releases on macOS, which cross-builds all six hosts")
+	}
+	out = absolute!(output)?
+	if (Path.exists!(Path.utf8(out)) ?? Bool.False) return Err("Release output already exists: ${out}")
+	parent = Path.parent(Path.utf8(out)) ? |_| "Release output must have a parent directory"
+	mkdir!(parent.display())?
+	staging = Env.create_temp_dir_in!(parent, ".windows-msi-release-") ? |error| "Could not create the packager staging directory: ${Str.inspect(error)}"
+	result = stage_packagers!(staging.display(), version, out)
+	Path.delete_all!(staging) ?? {}
+	result
+}
+
+stage_packagers! = |work, version, out| {
+	assets = "${work}/assets"
+	mkdir!(assets)?
+	for target in release_targets {
+		build_packager!(target, work)?
+		copy!("packaging/target/${target.rust}/release/roc-windows-msi${target.ext}", "${assets}/${packager_name(version, target)}")?
+	}
+	copy!("LICENSE", "${assets}/LICENSE-${version}.txt")?
+	copy!("THIRD_PARTY_LICENSES.md", "${assets}/THIRD_PARTY_LICENSES-${version}.md")?
+	Path.rename!(Path.utf8(assets), Path.utf8(out)) ? |error| "Could not publish the local packager directory: ${Str.inspect(error)}"
+	Stdout.line!("Packager ${version} staged in ${out} for the msi-${version} release.").map_err(|error| Str.inspect(error))
+}
+
+packager_name = |version, target| "roc-windows-msi-${version}-${target.system}${target.ext}"
+
+cargo_version! = || {
+	manifest = Path.read_utf8!(Path.utf8("packaging/Cargo.toml")) ? |error| "Could not read packaging/Cargo.toml: ${Str.inspect(error)}"
+	match manifest.split_on("\n").keep_if(|line| line.starts_with("version = \"")) {
+		[line, ..] => Ok(line.drop_prefix("version = \"").drop_suffix("\""))
+		[] => Err("packaging/Cargo.toml has no version")
+	}
 }
 
 valid_url = |base|
@@ -127,7 +172,7 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers| {
 	copy!(archive, "${assets}/${platform_name}")?
 	var $packager_entries = []
 	for target in release_targets {
-		name = "roc-windows-msi-${version}-${target.system}${target.ext}"
+		name = packager_name(version, target)
 		destination = "${assets}/${name}"
 		if packagers.is_empty() {
 			build_packager!(target, work)?
