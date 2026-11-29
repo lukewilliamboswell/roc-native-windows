@@ -319,11 +319,20 @@ impl Surface {
         let restyle = self.set_appearance(appearance);
         self.taskbar_progress = wrapper.taskbar_progress;
         let status = self.sync_status(wrapper.status)?;
-        if structure {
-            self.prune(owns);
-            self.prints.retain(|&key, _| tree.contains(key));
-            self.layout_memo.retain(|key| tree.contains(key));
-            self.text_cache.retain(|key| tree.contains(key));
+        if !changes.removed.is_empty() {
+            if changes.removed.len() * 4 < self.views.len() {
+                self.prune_removed(&changes.removed);
+                for &key in &changes.removed {
+                    self.prints.remove(&key);
+                    self.layout_memo.remove(key);
+                    self.text_cache.remove(key);
+                }
+            } else {
+                self.prune(owns);
+                self.prints.retain(|&key, _| tree.contains(key));
+                self.layout_memo.retain(|key| tree.contains(key));
+                self.text_cache.retain(|key| tree.contains(key));
+            }
         }
 
         let mut targets = BTreeMap::new();
@@ -376,8 +385,8 @@ impl Surface {
         // them, since a control that layout never places keeps the
         // z-order it was created in.
         let mut targets: Vec<(Key, Option<Key>)> = targets.into_iter().collect();
-        if targets.iter().any(|(key, _)| !self.views.contains_key(key)) {
-            targets.sort_by_cached_key(|&(key, _)| preorder(tree, key));
+        if targets.len() > 1 && targets.iter().any(|(key, _)| !self.views.contains_key(key)) {
+            sort_by_preorder(tree, &mut targets);
         }
         let epoch = native::font_epoch();
         let mut moved = Vec::new();
@@ -520,6 +529,19 @@ impl Surface {
                 false
             }
         });
+    }
+
+    /// Drop only the removed keys in O(R).
+    fn prune_removed(&mut self, removed: &[Key]) {
+        for &key in removed {
+            self.raster_inputs.remove(&key);
+            if let Some(view) = self.views.remove(&key) {
+                self.handles.remove(&(view.handle as usize));
+                if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
+                    self.handles.remove(&(button as usize));
+                }
+            }
+        }
     }
 
     fn check_default_button(&self) -> Result<()> {

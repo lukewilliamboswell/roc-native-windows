@@ -4,7 +4,7 @@ mod spec;
 mod sync;
 
 pub(crate) use focus::composing;
-use focus::{canonical_lines, edit_is_active, edit_subclass, native_lines, preorder};
+use focus::{canonical_lines, edit_is_active, edit_subclass, native_lines, sort_by_preorder};
 #[cfg(test)]
 use layout_bridge::Hdc;
 pub(crate) use layout_bridge::{far_origin, position};

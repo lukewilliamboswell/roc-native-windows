@@ -194,9 +194,9 @@ impl Bridge {
     /// wire-5).
     pub(crate) fn sync(&mut self, tree: &Tree) -> Result<(Vec<Event>, Vec<Update>)> {
         let first = self.synced.is_none();
-        let (structure, seen) = self.synced.unwrap_or((u64::MAX, 0));
-        if structure != tree.structure_revision() {
-            // Only a structural change can remove a node.
+        let (removed, seen) = self.synced.unwrap_or((u64::MAX, 0));
+        if removed != tree.removed_revision() {
+            // Only a removal can drop a previously live node.
             if let Some(worker) = &self.worker {
                 worker.retain(tree);
             }
@@ -209,7 +209,7 @@ impl Bridge {
             self.pending.retain(|job, _| tree.contains(job.key()));
             self.pending_bytes = self.pending.values().map(|(_, bytes)| bytes).sum();
         }
-        self.synced = Some((tree.structure_revision(), tree.revision()));
+        self.synced = Some((tree.removed_revision(), tree.revision()));
 
         let mut events = Vec::new();
         let mut updates = Vec::new();
@@ -829,8 +829,8 @@ mod tests {
         });
     }
 
-    // A later mount of one more image visits the new one, not the others,
-    // beyond the one removal check every structural change makes.
+    // A later mount of one more image visits only the new image, with no
+    // removal sweep because nothing was removed.
     #[test]
     fn a_new_image_costs_its_own_visit() {
         assert_scales("bridge visits to add one image", 64, CONSTANT, |n| {
@@ -845,7 +845,7 @@ mod tests {
                 .unwrap();
             let ((events, _), work) = measure(|| flush(&mut bridge, &mut tree));
             assert!(matches!(&events[..], [Event::Turn { handler: 6, .. }]));
-            work.get(Op::BridgeVisit) - n as u64
+            work.get(Op::BridgeVisit)
         });
     }
 

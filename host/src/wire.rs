@@ -688,6 +688,8 @@ pub(crate) struct Changes {
     pub(crate) changed: BTreeSet<Key>,
     /// Nodes whose list of children changed.
     pub(crate) structure: BTreeSet<Key>,
+    /// Nodes removed since the last `Tree::take_changes`.
+    pub(crate) removed: Vec<Key>,
 }
 
 #[derive(Clone)]
@@ -806,6 +808,8 @@ pub(crate) struct Tree {
     revision: u64,
     /// The revision of the last child-list change anywhere.
     structure_revision: u64,
+    /// The revision of the last node removal anywhere.
+    removed_revision: u64,
     changes: Changes,
     tagged: BTreeMap<&'static str, BTreeSet<Key>>,
     listening: BTreeMap<&'static str, BTreeSet<Key>>,
@@ -823,6 +827,7 @@ impl Tree {
             next: 1,
             revision: 0,
             structure_revision: 0,
+            removed_revision: 0,
             changes: Changes::default(),
             tagged: BTreeMap::new(),
             listening: BTreeMap::new(),
@@ -861,6 +866,12 @@ impl Tree {
     /// stays the same no node was created, removed or moved.
     pub(crate) fn structure_revision(&self) -> u64 {
         self.structure_revision
+    }
+
+    /// The revision of the last node removal anywhere. While it stays the
+    /// same, every previously live `Key` is still in the tree.
+    pub(crate) fn removed_revision(&self) -> u64 {
+        self.removed_revision
     }
 
     /// Whether any child list changed since `structure_revision` returned
@@ -1092,6 +1103,10 @@ impl Tree {
 
     /// Drop a detached subtree with its ids, refs and index entries.
     fn forget(&mut self, key: Key) {
+        self.forget_subtree(key, true);
+    }
+
+    fn forget_subtree(&mut self, key: Key, record: bool) {
         let mut pending = vec![key];
         while let Some(key) = pending.pop() {
             let node = self.nodes.remove(&key).expect("forgotten nodes are live");
@@ -1116,7 +1131,13 @@ impl Tree {
             }
             self.changes.changed.remove(&key);
             self.changes.structure.remove(&key);
+            if record {
+                self.changes.removed.push(key);
+            }
             pending.extend(&node.children);
+        }
+        if record {
+            self.removed_revision = self.bump();
         }
     }
 
@@ -1167,7 +1188,7 @@ impl Tree {
         self.templates.insert(template_id, template);
         if let Err(error) = filled {
             // Leave the tree as it was: no half-built row, no stray ids or refs.
-            self.forget(row);
+            self.forget_subtree(row, false);
             for (ref_id, old) in displaced.into_iter().rev() {
                 match old {
                     Some(old) if self.nodes.contains_key(&old) => {
@@ -1913,5 +1934,31 @@ mod tests {
         assert!(enabled_flag("1"));
         assert!(!enabled_flag("false"));
         assert!(!enabled_flag("0"));
+    }
+
+    #[test]
+    fn removed_revision_ignores_inserts_and_tracks_removed_keys() {
+        use crate::wire_builder::Commands;
+        let mut tree = Tree::new();
+        Commands::new()
+            .element(1, 0, 0, "ui-vstack")
+            .element(2, 1, 0, "ui-text")
+            .element(3, 1, 0, "ui-text")
+            .apply(&mut tree)
+            .unwrap();
+        let k2 = tree.key(2).unwrap();
+        let rev0 = tree.removed_revision();
+        assert_eq!(rev0, 0);
+        assert!(tree.take_changes().removed.is_empty());
+
+        // Reordering does not advance removed_revision.
+        Commands::new().move_before(3, 2).apply(&mut tree).unwrap();
+        assert_eq!(tree.removed_revision(), rev0);
+        assert!(tree.take_changes().removed.is_empty());
+
+        // Removing node 2 advances removed_revision and records k2.
+        Commands::new().remove(2).apply(&mut tree).unwrap();
+        assert!(tree.removed_revision() > rev0);
+        assert_eq!(tree.take_changes().removed, vec![k2]);
     }
 }

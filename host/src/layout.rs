@@ -265,7 +265,7 @@ enum Dirty {
     /// Its own item changed.
     Whole,
     /// Only these children (or nodes below them) changed.
-    Children(Vec<Key>),
+    Children(std::collections::HashSet<Key>),
 }
 
 /// Measurements and placements kept across layouts, so a layout after a
@@ -319,9 +319,13 @@ impl Memo {
         self.stash(key);
         match self.dirty.get_mut(&key) {
             Some(Dirty::Whole) => {}
-            Some(Dirty::Children(children)) => children.push(child),
+            Some(Dirty::Children(children)) => {
+                children.insert(child);
+            }
             None => {
-                self.dirty.insert(key, Dirty::Children(vec![child]));
+                let mut set = std::collections::HashSet::with_capacity(1);
+                set.insert(child);
+                self.dirty.insert(key, Dirty::Children(set));
             }
         }
     }
@@ -353,6 +357,15 @@ impl Memo {
         self.dirty.retain(|&key, _| keep(key));
         self.stale.retain(|&key, _| keep(key));
         self.evicted.retain(|&key| keep(key));
+    }
+
+    /// Drop one removed node in O(1).
+    pub(crate) fn remove(&mut self, key: Key) {
+        self.entries.remove(&key);
+        self.placed.remove(&key);
+        self.dirty.remove(&key);
+        self.stale.remove(&key);
+        self.evicted.remove(&key);
     }
 
     /// Forget the stale measurements once a layout has measured again
@@ -815,7 +828,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
     fn sparse(
         &mut self,
         key: Key,
-        changed: Vec<Key>,
+        changed: std::collections::HashSet<Key>,
         children: &[Key],
         old: Record,
         padding: i32,
@@ -1498,7 +1511,7 @@ pub(crate) fn switch_width(dpi: u32, text: i32) -> i32 {
 /// font can reuse, so `begin` drops everything when the font epoch moves.
 #[derive(Default)]
 pub(crate) struct TextCache {
-    texts: HashMap<TextId, TextEntry>,
+    texts: HashMap<Key, Vec<(Slot, TextEntry)>>,
     lines: HashMap<Font, i32>,
     epoch: u64,
     generation: u64,
@@ -1531,14 +1544,22 @@ impl TextCache {
     /// nodes' texts.
     pub(crate) fn sweep(&mut self) {
         let generation = self.generation;
-        self.texts.retain(|_, entry| entry.used == generation);
+        self.texts.retain(|_, slots| {
+            slots.retain(|(_, entry)| entry.used == generation);
+            !slots.is_empty()
+        });
     }
 
     /// Keep only the texts of nodes `keep` names. A layout that skips
     /// unchanged nodes reads only some texts, so after one the owner drops
     /// removed nodes' texts this way instead of with `sweep`.
     pub(crate) fn retain(&mut self, keep: impl Fn(Key) -> bool) {
-        self.texts.retain(|id, _| keep(id.key));
+        self.texts.retain(|&key, _| keep(key));
+    }
+
+    /// Drop one removed node's cached text measurements in O(1).
+    pub(crate) fn remove(&mut self, key: Key) {
+        self.texts.remove(&key);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1548,13 +1569,24 @@ impl TextCache {
 
     fn entry(&mut self, id: TextId, font: Font, text: &str) -> &mut TextEntry {
         let generation = self.generation;
-        let entry = self.texts.entry(id).or_insert_with(|| TextEntry {
-            font,
-            text: String::new(),
-            width: None,
-            wraps: Vec::new(),
-            used: generation,
-        });
+        let slots = self.texts.entry(id.key).or_default();
+        let index = match slots.iter().position(|(slot, _)| *slot == id.slot) {
+            Some(index) => index,
+            None => {
+                slots.push((
+                    id.slot,
+                    TextEntry {
+                        font,
+                        text: String::new(),
+                        width: None,
+                        wraps: Vec::new(),
+                        used: generation,
+                    },
+                ));
+                slots.len() - 1
+            }
+        };
+        let entry = &mut slots[index].1;
         if entry.font != font || entry.text != text {
             entry.font = font;
             entry.text.clear();

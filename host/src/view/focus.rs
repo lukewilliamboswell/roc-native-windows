@@ -90,8 +90,9 @@ impl Surface {
         unsafe {
             let first = GetNextDlgTabItem(self.window, null_mut(), 0);
             let mut order = Vec::new();
+            let mut seen = HashSet::new();
             let mut next = first;
-            while !next.is_null() && !order.contains(&next) {
+            while !next.is_null() && seen.insert(next as usize) {
                 order.push(next);
                 next = GetNextDlgTabItem(self.window, next, 0);
             }
@@ -178,16 +179,17 @@ impl Surface {
             focus.handle
         } else {
             let order = self.tab_order();
+            let mut by_key = HashMap::with_capacity(order.len());
+            for &item in &order {
+                if let Some(key) = self.focus_key(item) {
+                    by_key.entry(key).or_insert(item);
+                }
+            }
             focus
                 .owners
                 .into_iter()
                 .chain(focus.nearby)
-                .find_map(|key| {
-                    order
-                        .iter()
-                        .copied()
-                        .find(|&item| self.focus_key(item) == Some(key))
-                })
+                .find_map(|key| by_key.get(&key).copied())
                 .or_else(|| order.first().copied())
                 .unwrap_or(self.window)
         };
@@ -259,23 +261,41 @@ pub(super) struct FocusSnapshot {
     nearby: Vec<Key>,
 }
 
-/// `key`'s position in a preorder walk of the tree: the index of each
-/// node on its path within its parent.
-pub(super) fn preorder(tree: &Tree, key: Key) -> Vec<usize> {
-    let mut path = Vec::new();
-    let mut at = key;
-    while let Some(parent) = tree.parent(at) {
-        path.push(
-            tree.node(parent)
-                .children
-                .iter()
-                .position(|&child| child == at)
-                .unwrap_or(usize::MAX),
-        );
-        at = parent;
+/// Sort `targets` into tree preorder in O(sum of touched parents' children + K * depth * log K)
+/// by indexing each touched parent's children once instead of scanning child lists per target.
+pub(super) fn sort_by_preorder(tree: &Tree, targets: &mut [(Key, Option<Key>)]) {
+    if targets.len() <= 1 {
+        return;
     }
-    path.reverse();
-    path
+    let mut positions: HashMap<Key, HashMap<Key, usize>> = HashMap::new();
+    for &(key, _) in targets.iter() {
+        let mut at = key;
+        while let Some(parent) = tree.parent(at) {
+            positions.entry(parent).or_insert_with(|| {
+                tree.node(parent)
+                    .children
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &child)| (child, index))
+                    .collect()
+            });
+            at = parent;
+        }
+    }
+    targets.sort_by_cached_key(|&(key, _)| {
+        let mut path = Vec::new();
+        let mut at = key;
+        while let Some(parent) = tree.parent(at) {
+            let index = positions
+                .get(&parent)
+                .and_then(|children| children.get(&at).copied())
+                .unwrap_or(usize::MAX);
+            path.push(index);
+            at = parent;
+        }
+        path.reverse();
+        path
+    });
 }
 
 thread_local! {

@@ -113,6 +113,7 @@ struct CachedPlan {
     plan: WindowPlan,
     previous_mode: Option<bool>,
     structure: u64,
+    removed: u64,
     revision: u64,
     /// What the plan read from each of `plan.dependencies`, in order.
     signatures: Vec<u64>,
@@ -135,7 +136,9 @@ impl CachedPlan {
         }
         let since = self.revision;
         let mut scopes = std::mem::take(&mut self.plan.scopes);
-        scopes.retain(|&key, _| tree.contains(key));
+        if self.removed != tree.removed_revision() {
+            scopes.retain(|&key, _| tree.contains(key));
+        }
         let roots: Vec<(Key, Key)> = self
             .plan
             .declarations
@@ -223,6 +226,7 @@ impl PlanCache {
             };
             if mode && read(cached) && (structure || cached.rescope(tree)) {
                 cached.structure = tree.structure_revision();
+                cached.removed = tree.removed_revision();
                 cached.revision = tree.revision();
                 return Ok(());
             }
@@ -248,6 +252,7 @@ impl PlanCache {
             plan,
             previous_mode,
             structure: tree.structure_revision(),
+            removed: tree.removed_revision(),
             revision: tree.revision(),
             signatures,
             shape,
