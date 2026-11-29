@@ -54,7 +54,12 @@ fn corpus() -> Vec<(PathBuf, Vec<u8>)> {
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|error| panic!("read the wire corpus {}: {error}", dir.display()));
+    assert!(
+        !files.is_empty(),
+        "the wire corpus {} is empty",
+        dir.display()
+    );
     files.sort();
     files
         .into_iter()

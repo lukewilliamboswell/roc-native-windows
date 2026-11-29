@@ -979,12 +979,10 @@ mod tests {
     // A scroll blits the client pixels and moves the children instead of
     // repainting them, so what it shows must equal a full repaint at the
     // new position. Screen pixels need a visible, unobscured window on an
-    // interactive desktop, so this runs only with ROC_HOST_VISIBLE=1.
+    // interactive desktop, so it is ignored unless asked for.
     #[test]
+    #[ignore = "needs a visible, unobscured window on an interactive desktop"]
     fn scrolled_pixels_match_a_full_repaint() {
-        if std::env::var_os("ROC_HOST_VISIBLE").is_none() {
-            return;
-        }
         let mut host = TestHost::mount(LIGHT, |c| {
             column(c, 60);
             c.element(400, WINDOW, 0, "ui-status-bar")

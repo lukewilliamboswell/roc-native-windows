@@ -447,7 +447,8 @@ within reach moves it to its place;
 100,000 pixels. `scrolled_pixels_match_a_full_repaint` in
 `host/src/test_host.rs` compares the scrolled screen pixels with a full
 repaint. It needs a visible, unobscured window on an interactive
-desktop, so it runs only with `ROC_HOST_VISIBLE=1`.
+desktop, so it is ignored by default; run it with
+`cargo test scrolled_pixels_match_a_full_repaint -- --ignored`.
 
 A change to layout must keep the reference model unchanged and pass the
 property test. A deliberate change to layout behaviour changes the
