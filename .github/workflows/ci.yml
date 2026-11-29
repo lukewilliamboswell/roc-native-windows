@@ -78,6 +78,9 @@ jobs:
           version: nightly
           nightly-tag: nightly-2026-11-26-890d6c8
           cache: 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
       - name: Install the repository Rust toolchain
         run: rustup show
       - name: Run the source checks
@@ -101,15 +104,18 @@ jobs:
           version: nightly
           nightly-tag: nightly-2026-11-26-890d6c8
           cache: 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: platform-bundle
           path: dist/platform
-      - name: Serve the platform bundle
-        shell: bash
-        run: tests/serve-bundle.sh dist/platform
       - name: Cross-build every app against the bundle
-        run: blueprint run build
+        shell: bash
+        run: |
+          eval "$(tests/serve-bundle.sh dist/platform)"
+          blueprint run build
 
   windows:
     name: Windows x64 behavior
@@ -135,23 +141,28 @@ jobs:
         with:
           name: platform-bundle
           path: dist/platform
-      - name: Serve the platform bundle
-        id: serve
-        shell: pwsh
-        run: tests/serve-bundle.ps1 -Directory dist/platform
       - name: Run Windows host unit tests
         run: cargo test --locked --manifest-path host/Cargo.toml
       - name: Run Windows installer tests
         run: cargo test --locked --manifest-path packaging/Cargo.toml
       - name: Run native Windows scenarios
-        if: ${{ !cancelled() && steps.serve.conclusion == 'success' }}
-        run: blueprint run test-native -- --target x64mingw
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          tests/serve-bundle.ps1 -Directory dist/platform
+          blueprint run test-native -- --target x64mingw
       - name: Verify native scenarios against a fresh mount
-        if: ${{ !cancelled() && steps.serve.conclusion == 'success' }}
-        run: blueprint run test-native-verify -- --target x64mingw
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          tests/serve-bundle.ps1 -Directory dist/platform
+          blueprint run test-native-verify -- --target x64mingw
       - name: Probe Windows UI Automation
-        if: ${{ !cancelled() && inputs.accessibility && steps.serve.conclusion == 'success' }}
-        run: blueprint run test-accessibility -- -FreshStarter -BuildProfile dev
+        if: ${{ !cancelled() && inputs.accessibility }}
+        shell: pwsh
+        run: |
+          tests/serve-bundle.ps1 -Directory dist/platform
+          blueprint run test-accessibility -- -FreshStarter -BuildProfile dev
 
   stage-windows:
     name: Stage Windows validation artifacts
@@ -178,9 +189,6 @@ jobs:
         with:
           name: platform-bundle
           path: dist/platform
-      - name: Serve the platform bundle
-        shell: bash
-        run: tests/serve-bundle.sh dist/platform
       - name: Stage the standalone release preview
         id: preview
         if: ${{ !cancelled() && inputs.standalone && steps.bundle.conclusion == 'success' }}
@@ -205,6 +213,7 @@ jobs:
         env:
           ACCESSIBILITY: ${{ inputs.accessibility }}
         run: |
+          eval "$(tests/serve-bundle.sh dist/platform)"
           staging="$RUNNER_TEMP/windows-arm64-validation"
           # Counter currently has a demo and no test-mode scenario.
           for app in examples/{starter,todos,workers,files,http,appearance} tests/native-input; do
