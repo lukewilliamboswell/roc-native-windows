@@ -76,8 +76,8 @@ impl Request {
         })
     }
 
-    pub(super) fn spec_request(&self) -> crate::spec_effects::Request {
-        crate::spec_effects::Request {
+    pub(super) fn spec_request(&self) -> crate::spec::effects::Request {
+        crate::spec::effects::Request {
             method: self.method.clone(),
             url: self.url.clone(),
             body: self.body.clone(),

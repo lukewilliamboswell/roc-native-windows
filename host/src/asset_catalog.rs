@@ -1,12 +1,11 @@
 //! Asset declarations embedded by the app builder.
 
 use crate::Result;
-use crate::app_resource::embedded_app_data;
+use crate::win32::resources::{ASSET_CATALOG, embedded_app_data};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 const MAX_CATALOG_BYTES: usize = 32 * 1024;
-const ASSET_CATALOG_ID: u16 = 502;
 static CATALOG: OnceLock<BTreeMap<&str, &str>> = OnceLock::new();
 
 pub(crate) fn resolve(name: &str) -> Result<&str> {
@@ -15,7 +14,7 @@ pub(crate) fn resolve(name: &str) -> Result<&str> {
     };
     CATALOG
         .get_or_init(|| {
-            embedded_app_data(ASSET_CATALOG_ID, MAX_CATALOG_BYTES)
+            embedded_app_data(ASSET_CATALOG, MAX_CATALOG_BYTES)
                 .ok()
                 .flatten()
                 .and_then(parse)

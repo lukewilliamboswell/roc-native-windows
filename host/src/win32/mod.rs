@@ -1,0 +1,140 @@
+//! Leaf Win32 primitives shared across UI, controls, effects, and accessibility.
+//!
+//! This module sits at the bottom of the native dependency graph (depending only
+//! on `crate::native`, `crate::work`, and Windows bindings) to prevent upward
+//! cycles into `view` or `window`.
+
+pub(crate) mod com;
+pub(crate) mod crypto;
+pub(crate) mod gdi;
+pub(crate) mod locale;
+pub(crate) mod resources;
+
+use crate::Result;
+use crate::native;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Graphics::Gdi::{HDC, HFONT};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, PostMessageW, WM_APP, WS_CHILD,
+    WS_CLIPSIBLINGS,
+};
+use windows_sys::core::{PCWSTR, w};
+
+/// Posted to the pump window by background threads after queueing UI work.
+pub(crate) const WAKE_PUMP: u32 = WM_APP + 7;
+/// Posted by a multiline edit subclass after focus loss or IME composition end.
+pub(crate) const APPLY_PENDING_EDIT: u32 = WM_APP + 3;
+
+static PUMP_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the active pump window HWND so background threads can wake it.
+pub(crate) fn set_pump_window(hwnd: HWND) {
+    PUMP_WINDOW.store(hwnd as usize, Ordering::Release);
+}
+
+/// Clear the registered pump window HWND on teardown.
+pub(crate) fn clear_pump_window() {
+    PUMP_WINDOW.store(0, Ordering::Release);
+}
+
+/// Rearm the UI pump from any thread after queueing work it must poll.
+pub(crate) fn wake_pump() {
+    let pump = PUMP_WINDOW.load(Ordering::Acquire);
+    if pump != 0 {
+        // SAFETY: PostMessageW accepts a stale HWND and returns an error.
+        unsafe { PostMessageW(pump as HWND, WAKE_PUMP, 0, 0) };
+    }
+}
+
+pub(crate) fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16()
+        .map(|word| if word == 0 { 0xfffd } else { word })
+        .chain([0])
+        .collect()
+}
+
+pub(crate) fn set_text(hwnd: HWND, text: &str) {
+    native::set_text(hwnd, &wide(text));
+}
+
+pub(crate) fn window_text(hwnd: HWND) -> String {
+    // SAFETY: The child is on this thread. The count includes space for
+    // Win32 to terminate the string.
+    unsafe {
+        let cap = GetWindowTextLengthW(hwnd) + 1;
+        let mut buffer = vec![0_u16; cap as usize];
+        let len = GetWindowTextW(hwnd, buffer.as_mut_ptr(), cap);
+        String::from_utf16_lossy(&buffer[..len as usize])
+    }
+}
+
+pub(crate) fn text_width(dc: HDC, text: &str) -> i32 {
+    let text = wide(text);
+    native::text_extent(dc, &text[..text.len() - 1]).cx
+}
+
+pub(crate) fn child(parent: HWND, font: HFONT, ex: u32, class: PCWSTR, style: u32) -> Result<HWND> {
+    // SAFETY: The parent lives on our thread and the system class is an
+    // internally selected, terminated string.
+    unsafe {
+        let hwnd = CreateWindowExW(
+            ex,
+            class,
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS | style,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if hwnd.is_null() {
+            return Err(format!(
+                "cannot create Windows control: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        native::set_font(hwnd, font, false);
+        Ok(hwnd)
+    }
+}
+
+pub(crate) fn last_error(operation: &str) -> String {
+    format!("{operation}: {}", std::io::Error::last_os_error())
+}
+
+pub(crate) fn addr_of<T>(value: &mut T) -> isize {
+    std::ptr::from_mut(value) as isize
+}
+
+pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
+    let mut paths = Vec::new();
+    let mut point = POINT::default();
+    let client;
+    // SAFETY: The drop handle came from WM_DROPFILES; each UTF-16 buffer
+    // includes room for the nul terminator, and DragFinish consumes it.
+    unsafe {
+        client = DragQueryPoint(drop, &mut point) != 0;
+        let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
+        for index in 0..count {
+            let len = DragQueryFileW(drop, index, null_mut(), 0);
+            let mut name = vec![0; len as usize + 1];
+            let len = DragQueryFileW(drop, index, name.as_mut_ptr(), name.len() as u32);
+            if len != 0 {
+                paths.push(PathBuf::from(OsString::from_wide(&name[..len as usize])));
+            }
+        }
+        DragFinish(drop);
+    }
+    (client.then_some(point), paths)
+}

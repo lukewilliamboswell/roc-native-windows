@@ -1,7 +1,7 @@
-use super::{FrameSize, Sampling};
+use super::native::{FrameSize, Sampling};
 use crate::Result;
 use crate::raster::Pixels;
-use crate::shader_bytecode::Reflection;
+use crate::shader::bytecode::Reflection;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use windows::Win32::Foundation::HMODULE;

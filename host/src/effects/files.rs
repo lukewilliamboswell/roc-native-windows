@@ -11,10 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_ALG_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider, BCryptHash,
-    BCryptOpenAlgorithmProvider,
-};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_TYPE_DISK, GetFileType,
@@ -35,7 +31,7 @@ pub(super) struct Entry {
 
 impl Entry {
     fn new(path: PathBuf) -> io::Result<Self> {
-        Self::from_path(&path, File::open(&path)?)
+        Self::open_picked(&path)
     }
 
     pub(super) fn open_picked(path: &Path) -> io::Result<Self> {
@@ -197,21 +193,29 @@ static HANDLES: std::sync::LazyLock<Mutex<Handles>> = std::sync::LazyLock::new(|
     })
 });
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+static LIVE_BOXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(super) fn next_token() -> u64 {
     NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(crate) fn register_handle_box(base: *mut c_void, token: u64) {
-    HANDLES.lock().unwrap().boxes.insert(base as usize, token);
+    let mut handles = HANDLES.lock().unwrap();
+    if handles.boxes.insert(base as usize, token).is_none() {
+        LIVE_BOXES.fetch_add(1, Ordering::Release);
+    }
 }
 
 pub(crate) fn released_box(base: *mut c_void) {
+    if LIVE_BOXES.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut handles = HANDLES.lock().unwrap();
-    if let Some(token) = handles.boxes.remove(&(base as usize))
-        && handles.files.contains_key(&token)
-    {
-        handles.released.push(token);
+    if let Some(token) = handles.boxes.remove(&(base as usize)) {
+        LIVE_BOXES.fetch_sub(1, Ordering::AcqRel);
+        if handles.files.contains_key(&token) {
+            handles.released.push(token);
+        }
     }
 }
 
@@ -352,35 +356,10 @@ impl FileTask {
         };
         match self.operation {
             Operation::Read(tag, _) => tagged(tag, &data),
-            Operation::Digest => {
-                sha256(&data).map_or_else(|| vec![13, 3], |digest| tagged(18, &digest))
-            }
+            Operation::Digest => crate::win32::crypto::sha256(&data)
+                .map_or_else(|| vec![13, 3], |digest| tagged(18, &digest)),
             Operation::Url => unreachable!(),
         }
-    }
-}
-
-pub(super) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
-    let mut provider: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
-    let mut digest = [0; 32];
-    // The provider and buffers are local to this operation and closed on every path.
-    unsafe {
-        if BCryptOpenAlgorithmProvider(&mut provider, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0)
-            < 0
-        {
-            return None;
-        }
-        let status = BCryptHash(
-            provider,
-            std::ptr::null(),
-            0,
-            data.as_ptr(),
-            data.len() as u32,
-            digest.as_mut_ptr(),
-            digest.len() as u32,
-        );
-        BCryptCloseAlgorithmProvider(provider, 0);
-        (status >= 0).then_some(digest)
     }
 }
 
@@ -585,5 +564,34 @@ mod tests {
         write_range(entry, 1, 3, || open_fixture_export(&alias)).unwrap();
 
         assert_eq!(std::fs::read(selected).unwrap(), b"irs");
+    }
+
+    #[test]
+    fn handle_box_tracking_reclaims_entries_and_updates_live_count() {
+        let directory = TestDirectory::new();
+        let file = directory.0.join("tracked.txt");
+        std::fs::write(&file, b"payload").unwrap();
+
+        let (_, tokens) = selection(vec![file]).unwrap();
+        let token = tokens[0];
+        let mut sentinel = 0usize;
+        let ptr = (&mut sentinel as *mut usize).cast::<c_void>();
+
+        let before = LIVE_BOXES.load(Ordering::Acquire);
+        register_handle_box(ptr, token);
+        assert!(LIVE_BOXES.load(Ordering::Acquire) > before);
+        assert!(resolve(token).is_ok());
+
+        released_box(ptr);
+        assert!(LIVE_BOXES.load(Ordering::Acquire) <= before + 1);
+        collect_released();
+        assert!(resolve(token).is_err());
+    }
+
+    #[test]
+    fn entry_new_rejects_directories_consistently_with_open_picked() {
+        let directory = TestDirectory::new();
+        assert!(Entry::new(directory.0.clone()).is_err());
+        assert!(Entry::open_picked(&directory.0).is_err());
     }
 }

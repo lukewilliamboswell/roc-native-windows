@@ -25,7 +25,7 @@
 //!   poll retires pending work, so the counts do not depend on how far
 //!   the worker got.
 
-use crate::picture::Resize;
+use crate::controls::picture::Resize;
 use crate::raster::{self, AssetDecoder, MAX_PIXELS, Pixels, byte_count};
 use crate::wire::{
     ASSET_IMAGE_TAG, ATTACH_RASTER_PORT, Key, Kind, RASTER_BIND_EVENT, Reader, Tree,
@@ -194,9 +194,9 @@ impl Bridge {
     /// wire-5).
     pub(crate) fn sync(&mut self, tree: &Tree) -> Result<(Vec<Event>, Vec<Update>)> {
         let first = self.synced.is_none();
-        let (structure, seen) = self.synced.unwrap_or((u64::MAX, 0));
-        if structure != tree.structure_revision() {
-            // Only a structural change can remove a node.
+        let (removed, seen) = self.synced.unwrap_or((u64::MAX, 0));
+        if removed != tree.removed_revision() {
+            // Only a removal can drop a previously live node.
             if let Some(worker) = &self.worker {
                 worker.retain(tree);
             }
@@ -209,7 +209,7 @@ impl Bridge {
             self.pending.retain(|job, _| tree.contains(job.key()));
             self.pending_bytes = self.pending.values().map(|(_, bytes)| bytes).sum();
         }
-        self.synced = Some((tree.structure_revision(), tree.revision()));
+        self.synced = Some((tree.removed_revision(), tree.revision()));
 
         let mut events = Vec::new();
         let mut updates = Vec::new();
@@ -399,6 +399,8 @@ impl Bridge {
 #[derive(Default)]
 struct Mailbox {
     closing: bool,
+    /// Latest asset decoder registered on the UI thread.
+    decoder: Option<AssetDecoder>,
     /// Waiting jobs by revision, so the worker takes the oldest first.
     queued: BTreeMap<u64, (Job, Source)>,
     /// The revision of each waiting job. A job waits at most once.
@@ -427,24 +429,31 @@ impl Mailbox {
     }
 }
 
-struct Worker(Arc<(Mutex<Mailbox>, Condvar)>);
+struct Worker {
+    shared: Arc<(Mutex<Mailbox>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
 impl Worker {
     fn start() -> Result<Self> {
-        let shared = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
+        let initial = Mailbox {
+            decoder: raster::decoders().map(|(asset, _)| asset),
+            ..Mailbox::default()
+        };
+        let shared = Arc::new((Mutex::new(initial), Condvar::new()));
         let mailbox = Arc::clone(&shared);
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("roc-image-prepare".into())
-            .spawn({
-                let decoder = raster::decoders().map(|(asset, _)| asset);
-                move || work(&mailbox, decoder)
-            })
+            .spawn(move || work(&mailbox))
             .map_err(|error| format!("cannot start the image worker: {error}"))?;
-        Ok(Self(shared))
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
     }
 
     fn retain(&self, tree: &Tree) {
-        let mut mailbox = self.0.0.lock().unwrap();
+        let mut mailbox = self.shared.0.lock().unwrap();
         let state = &mut *mailbox;
         state.queued.retain(|_, (job, _)| tree.contains(job.key()));
         state.index.retain(|job, _| tree.contains(job.key()));
@@ -452,15 +461,19 @@ impl Worker {
     }
 
     fn cancel(&self, job: Job) {
-        let mut state = self.0.0.lock().unwrap();
+        let mut state = self.shared.0.lock().unwrap();
         state.unqueue(job);
         state.completed.remove(&job);
     }
 
     /// Queue `job`, replacing its waiting or unpublished older input.
     fn queue(&self, job: Job, revision: u64, source: Source) {
-        let (state, ready) = &*self.0;
+        let (state, ready) = &*self.shared;
         let mut state = state.lock().unwrap();
+        // Refresh the UI-thread codec registration in case it ran after start.
+        if let Some((asset, _)) = raster::decoders() {
+            state.decoder = Some(asset);
+        }
         // The worker drops a result whose job is queued again.
         state.unqueue(job);
         state.completed.remove(&job);
@@ -472,7 +485,7 @@ impl Worker {
     /// The results of every finished batch in `batches`, or everything
     /// finished once a result has waited `PUBLISH_AFTER`.
     fn take(&self, batches: &mut VecDeque<u64>) -> Vec<(Job, (u64, Result<Prepared>))> {
-        let mut state = self.0.0.lock().unwrap();
+        let mut state = self.shared.0.lock().unwrap();
         let outstanding = state.outstanding();
         let mut through = None;
         while let Some(&end) = batches.front()
@@ -501,26 +514,31 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let (state, ready) = &*self.0;
-        let mut state = state.lock().unwrap();
-        state.closing = true;
-        state.queued.clear();
-        state.index.clear();
-        state.completed.clear();
-        ready.notify_one();
+        {
+            let (state, ready) = &*self.shared;
+            let mut state = state.lock().unwrap();
+            state.closing = true;
+            state.queued.clear();
+            state.index.clear();
+            state.completed.clear();
+            ready.notify_one();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
 type Digest = (u32, u32, [u8; 32]);
 
-fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar), decoder: Option<AssetDecoder>) {
+fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
     let mut rasters = BTreeMap::<Digest, Weak<Pixels>>::new();
     let mut assets = BTreeMap::<(PathBuf, String), Weak<Pixels>>::new();
     // The weak source keeps the allocation identity unique while the cache entry lives.
     let mut scaled = BTreeMap::<(usize, u32, u32), (Weak<Pixels>, Weak<Pixels>)>::new();
     let mut since_prune = 0;
     loop {
-        let (revision, job, source) = {
+        let (revision, job, source, decoder) = {
             let mut state = mailbox.lock().unwrap();
             while state.queued.is_empty() && !state.closing {
                 state = ready.wait(state).unwrap();
@@ -531,7 +549,7 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar), decoder: Option<AssetDecod
             let (revision, (job, source)) = state.queued.pop_first().unwrap();
             state.index.remove(&job);
             state.running = Some(revision);
-            (revision, job, source)
+            (revision, job, source, state.decoder)
         };
         // Drop dead cache entries once per cache-sized run of jobs, so a
         // large batch does not rescan the caches for every image. A dead
@@ -550,7 +568,7 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar), decoder: Option<AssetDecod
                 height,
                 rgba,
             } => {
-                let digest = crate::effects::raster_digest(&rgba).map(|hash| (width, height, hash));
+                let digest = crate::win32::crypto::sha256(&rgba).map(|hash| (width, height, hash));
                 if let Some(pixels) = digest
                     .as_ref()
                     .and_then(|id| rasters.get(id))
@@ -761,12 +779,15 @@ mod tests {
 
     /// A worker with no thread, so a test decides when each job finishes.
     fn idle_worker() -> Worker {
-        Worker(Arc::new((Mutex::new(Mailbox::default()), Condvar::new())))
+        Worker {
+            shared: Arc::new((Mutex::new(Mailbox::default()), Condvar::new())),
+            thread: None,
+        }
     }
 
     /// Finish the oldest waiting job, as the worker thread does.
     fn finish_one(worker: &Worker) {
-        let mut state = worker.0.0.lock().unwrap();
+        let mut state = worker.shared.0.lock().unwrap();
         let (revision, (job, _)) = state.queued.pop_first().unwrap();
         state.index.remove(&job);
         let pixels = Pixels::from_rgba(1, 1, vec![0; 4]).map(Arc::new);
@@ -808,8 +829,8 @@ mod tests {
         });
     }
 
-    // A later mount of one more image visits the new one, not the others,
-    // beyond the one removal check every structural change makes.
+    // A later mount of one more image visits only the new image, with no
+    // removal sweep because nothing was removed.
     #[test]
     fn a_new_image_costs_its_own_visit() {
         assert_scales("bridge visits to add one image", 64, CONSTANT, |n| {
@@ -824,7 +845,7 @@ mod tests {
                 .unwrap();
             let ((events, _), work) = measure(|| flush(&mut bridge, &mut tree));
             assert!(matches!(&events[..], [Event::Turn { handler: 6, .. }]));
-            work.get(Op::BridgeVisit) - n as u64
+            work.get(Op::BridgeVisit)
         });
     }
 
@@ -846,7 +867,7 @@ mod tests {
             }
         });
         assert_eq!((bridge.pending.len(), bridge.pending_bytes), (1000, 4000));
-        let state = bridge.worker.as_ref().unwrap().0.0.lock().unwrap();
+        let state = bridge.worker.as_ref().unwrap().shared.0.lock().unwrap();
         assert_eq!(state.queued.len(), 1000);
         assert!(state.index.values().all(|&revision| revision > 2000));
         assert_eq!(work.get(Op::RasterQueued), 3000);
@@ -879,7 +900,7 @@ mod tests {
         assert_eq!(batches, [5]);
         finish_one(&worker);
         assert!(take(&mut batches).is_empty());
-        worker.0.0.lock().unwrap().since = Instant::now().checked_sub(PUBLISH_AFTER);
+        worker.shared.0.lock().unwrap().since = Instant::now().checked_sub(PUBLISH_AFTER);
         assert!(take(&mut batches) == [Job::Source(4)]);
     }
 

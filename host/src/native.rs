@@ -22,8 +22,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetParent, SCROLLINFO, SW_ERASE, SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_FRAMECHANGED,
-    ScrollWindowEx, SendMessageW, SetPropW, SetWindowPos, SetWindowTextW, WM_SETFONT,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetParent, SCROLLINFO, SW_ERASE,
+    SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_FRAMECHANGED, ScrollWindowEx, SendMessageW, SetPropW,
+    SetWindowPos, SetWindowTextW, WM_SETFONT,
 };
 use windows_sys::core::PCWSTR;
 
@@ -65,15 +66,25 @@ pub(crate) fn forget(hwnd: HWND) {
     }
 }
 
-pub(crate) fn set_window_pos(
-    hwnd: HWND,
-    after: HWND,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    flags: u32,
-) -> bool {
+/// Reset thread-local tracing shadow state between native unit tests.
+#[cfg(test)]
+pub(crate) fn clear_test_state() {
+    SHADOW.with(|shadow| shadow.borrow_mut().clear());
+    INVALIDATED.with(|rects| rects.borrow_mut().clear());
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WindowPosMove {
+    pub(crate) hwnd: HWND,
+    pub(crate) after: HWND,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) flags: u32,
+}
+
+fn record_window_pos(hwnd: HWND, after: HWND, x: i32, y: i32, width: i32, height: i32, flags: u32) {
     touch(Op::SetWindowPos, hwnd as usize);
     if flags & SWP_FRAMECHANGED != 0 {
         count(Op::FrameChanged);
@@ -85,8 +96,76 @@ pub(crate) fn set_window_pos(
         }
         shadow.position = next;
     });
+}
+
+pub(crate) fn set_window_pos(
+    hwnd: HWND,
+    after: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: u32,
+) -> bool {
+    record_window_pos(hwnd, after, x, y, width, height, flags);
     // SAFETY: The caller passes live HWNDs owned by this thread.
     unsafe { SetWindowPos(hwnd, after, x, y, width, height, flags) != 0 }
+}
+
+/// Apply multiple child window moves under the same parent in a single
+/// `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos` transaction,
+/// falling back to direct `SetWindowPos` if Windows cannot extend the HDWP.
+pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
+    if moves.is_empty() {
+        return;
+    }
+    if moves.len() == 1 {
+        let m = moves[0];
+        set_window_pos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
+        return;
+    }
+    for m in moves {
+        record_window_pos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
+    }
+    // SAFETY: Caller guarantees every HWND in `moves` shares one live parent on this thread.
+    let mut hdwp = unsafe { BeginDeferWindowPos(moves.len() as i32) };
+    if hdwp.is_null() {
+        for m in moves {
+            // SAFETY: Live HWNDs on this thread.
+            unsafe {
+                SetWindowPos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
+            }
+        }
+        return;
+    }
+    for (index, m) in moves.iter().enumerate() {
+        // SAFETY: `hdwp` is valid and every HWND shares one live parent on this thread.
+        let next =
+            unsafe { DeferWindowPos(hdwp, m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags) };
+        if next.is_null() {
+            // On failure Windows invalidates `hdwp`; apply remaining moves directly.
+            for rest in &moves[index..] {
+                // SAFETY: Live HWNDs on this thread.
+                unsafe {
+                    SetWindowPos(
+                        rest.hwnd,
+                        rest.after,
+                        rest.x,
+                        rest.y,
+                        rest.width,
+                        rest.height,
+                        rest.flags,
+                    );
+                }
+            }
+            return;
+        }
+        hdwp = next;
+    }
+    // SAFETY: `hdwp` is a live handle returned by BeginDeferWindowPos/DeferWindowPos.
+    unsafe {
+        EndDeferWindowPos(hdwp);
+    }
 }
 
 /// Invalidate the whole client area, erasing first when `erase` is set.
@@ -343,5 +422,95 @@ pub(crate) fn peak_working_set() -> u64 {
         counters.PeakWorkingSetSize as u64
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_host::{CONTENT, TestHost};
+    use crate::win32::wide;
+    use crate::work::measure;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER};
+
+    const LIGHT: &str = "light;0,120,215;system;system";
+
+    #[test]
+    fn shadow_counts_redundant_writes_and_forgets_on_reset() {
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Initial");
+        });
+        let hwnd = host.handle(3);
+        let text = wide("Shadowed");
+
+        let (_, first) = measure(|| {
+            set_text(hwnd, &text);
+            set_window_pos(
+                hwnd,
+                std::ptr::null_mut(),
+                4,
+                6,
+                80,
+                20,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        });
+        assert_eq!(first.get(Op::SetText), 1);
+        assert_eq!(first.get(Op::SetTextRedundant), 0);
+        assert_eq!(first.get(Op::SetWindowPos), 1);
+        assert_eq!(first.get(Op::SetWindowPosRedundant), 0);
+
+        let (_, repeated) = measure(|| {
+            set_text(hwnd, &text);
+            set_window_pos(
+                hwnd,
+                std::ptr::null_mut(),
+                4,
+                6,
+                80,
+                20,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        });
+        assert_eq!(repeated.get(Op::SetTextRedundant), 1);
+        assert_eq!(repeated.get(Op::SetWindowPosRedundant), 1);
+
+        let (_, after_forget) = measure(|| {
+            forget(hwnd);
+            set_text(hwnd, &text);
+            set_window_pos(
+                hwnd,
+                std::ptr::null_mut(),
+                4,
+                6,
+                80,
+                20,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        });
+        assert_eq!(after_forget.get(Op::SetTextRedundant), 0);
+        assert_eq!(after_forget.get(Op::SetWindowPosRedundant), 0);
+    }
+
+    #[test]
+    fn covered_suppresses_whole_window_invalidations_and_restores_outer_state() {
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Covered");
+        });
+        let hwnd = host.handle(3);
+
+        let (_, work) = measure(|| {
+            covered(true, || {
+                invalidate(hwnd, false);
+                invalidate(hwnd, true);
+                covered(false, || {
+                    invalidate(hwnd, false);
+                });
+                invalidate(hwnd, true);
+            });
+            invalidate(hwnd, false);
+        });
+        assert_eq!(work.get(Op::Invalidate), 2);
+        assert_eq!(work.get(Op::InvalidateErase), 0);
     }
 }

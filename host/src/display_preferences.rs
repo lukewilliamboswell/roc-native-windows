@@ -4,7 +4,6 @@ use std::sync::{
 };
 use windows::Foundation::TypedEventHandler;
 use windows::UI::ViewManagement::UISettings;
-use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
@@ -66,7 +65,7 @@ struct Subscription {
 
 impl Subscription {
     fn new(changed: Arc<AtomicBool>) -> Option<Self> {
-        let apartment = Apartment::new()?;
+        let apartment = crate::win32::com::Apartment::winrt_sta()?;
         keep_com_loaded();
         let settings = UISettings::new().ok()?;
         let token = settings
@@ -74,7 +73,7 @@ impl Subscription {
                 // Windows can invoke this on a worker. The existing UI event pump
                 // reads and applies settings, even if a window was replaced.
                 changed.store(true, Ordering::Release);
-                crate::window::wake_pump();
+                crate::win32::wake_pump();
                 Ok(())
             }))
             .ok();
@@ -109,23 +108,7 @@ fn keep_com_loaded() {
     });
 }
 
-struct Apartment;
-
-impl Apartment {
-    fn new() -> Option<Self> {
-        // SAFETY: The UI thread uses a single-threaded apartment, including COM dialogs.
-        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }
-            .ok()
-            .map(|()| Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: Balances successful RoInitialize on this same UI thread.
-        unsafe { RoUninitialize() };
-    }
-}
+use crate::win32::com::Apartment;
 
 #[cfg(test)]
 mod tests {

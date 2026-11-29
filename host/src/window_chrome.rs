@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::progress::Progress;
+use crate::controls::progress::Progress;
 use crate::style::Appearance;
 use crate::wire::{Key, Kind, Tree};
 
@@ -112,7 +112,9 @@ fn pane_edges(
 pub(crate) mod native {
     use super::{StatusDeclaration, pane_edges};
     use crate::Result;
-    use crate::view::{child, position, scale, wide};
+    use crate::layout::scale;
+    use crate::view::position;
+    use crate::win32::{child, wide};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Gdi::HFONT;
     use windows_sys::Win32::UI::Controls::{

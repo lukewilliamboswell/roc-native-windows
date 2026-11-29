@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::progress::Progress;
+use crate::controls::progress::Progress;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
@@ -51,16 +51,12 @@ impl Replay {
 #[cfg(windows)]
 pub(crate) mod native {
     use super::{Command, Replay};
-    use crate::Result;
-    use crate::progress::Progress;
+    use crate::controls::progress::Progress;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeSet;
     use std::sync::OnceLock;
     use windows::Win32::Foundation::HWND as ShellWindow;
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize,
-    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Shell::{
         ITaskbarList3, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TaskbarList,
     };
@@ -152,7 +148,10 @@ pub(crate) mod native {
                     return Ok(());
                 }
                 if self.apartment.is_none() {
-                    self.apartment = Some(Apartment::enter()?);
+                    self.apartment =
+                        Some(crate::win32::com::Apartment::sta().map_err(|error| {
+                            format!("initialize COM for taskbar progress: {error}")
+                        })?);
                 }
                 if self.shell.is_none() {
                     // SAFETY: COM is initialized on this UI thread.
@@ -195,24 +194,7 @@ pub(crate) mod native {
         }
     }
 
-    struct Apartment;
-
-    impl Apartment {
-        fn enter() -> Result<Self> {
-            // SAFETY: The taskbar runs on the host's UI thread.
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-                .ok()
-                .map_err(|error| format!("initialize COM for taskbar progress: {error}"))?;
-            Ok(Self)
-        }
-    }
-
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            // SAFETY: Balance the successful CoInitializeEx on this thread.
-            unsafe { CoUninitialize() };
-        }
-    }
+    use crate::win32::com::Apartment;
 }
 
 #[cfg(test)]

@@ -1,13 +1,12 @@
 //! The published executable grants exact HTTP origins. The same parsed
 //! target is used for policy decisions and WinHTTP connection parameters.
 
-use crate::app_resource::embedded_app_data;
+use crate::win32::resources::{HTTP_POLICY, embedded_app_data};
 use std::collections::BTreeSet;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-const POLICY_RESOURCE: u16 = 503;
 const POLICY_VERSION: &str = "roc-windows-capabilities 1";
 const MAX_URL_BYTES: usize = 16 * 1024;
 
@@ -16,7 +15,7 @@ pub(super) struct Policy(Arc<BTreeSet<Origin>>);
 
 impl Policy {
     pub(super) fn load() -> crate::Result<Self> {
-        match embedded_app_data(POLICY_RESOURCE, 64 * 1024)? {
+        match embedded_app_data(HTTP_POLICY, 64 * 1024)? {
             Some(bytes) => Self::parse(bytes).map_err(|error| error.to_string()),
             None => Ok(Self::default()),
         }

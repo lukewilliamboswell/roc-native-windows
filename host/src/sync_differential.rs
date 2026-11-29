@@ -40,16 +40,19 @@ const APPEARANCES: &[&str] = &[
 const CONTAINERS: &[&str] = &["ui-vstack", "ui-hstack", "ui-panel"];
 const LEAVES: &[&str] = &[
     "ui-text",
-    "ui-text",
+    "ui-status-text",
     "ui-button",
     "ui-checkbox",
     "ui-toggle-switch",
     "ui-slider",
     "ui-text-field",
+    "textarea",
     "ui-progress-bar",
+    "ui-combo-box",
     "ui-list-box",
     "ui-radio-group",
     "ui-list-view",
+    "ui-tree-view",
     "ui-image",
 ];
 const WORDS: &[&str] = &[
@@ -200,10 +203,41 @@ impl Gen {
                     ));
                 }
             }
-            "ui-text" | "ui-button" => {
+            "ui-text" | "ui-status-text" | "ui-button" => {
                 let id = self.id();
                 let word = self.word();
                 shape.children.push((id, Child::Text(word)));
+            }
+            "ui-tree-view" => {
+                shape.attrs.push(("label", "Folders".into()));
+                let branch = self.id();
+                let leaf = self.id();
+                let expanded = if self.rng.chance(50) { "true" } else { "false" };
+                shape.children.push((
+                    branch,
+                    Child::Element(Shape {
+                        tag: "ui-tree-node",
+                        attrs: vec![
+                            ("key", "b0".into()),
+                            ("label", self.word()),
+                            ("parent", String::new()),
+                            ("expanded", expanded.into()),
+                        ],
+                        children: Vec::new(),
+                    }),
+                ));
+                shape.children.push((
+                    leaf,
+                    Child::Element(Shape {
+                        tag: "ui-tree-node",
+                        attrs: vec![
+                            ("key", "l0".into()),
+                            ("label", self.word()),
+                            ("parent", "1b0".into()),
+                        ],
+                        children: Vec::new(),
+                    }),
+                ));
             }
             "ui-image" => {
                 let size = |rng: &mut Rng| rng.range(0, 48).to_string();
@@ -222,7 +256,7 @@ impl Gen {
                     }),
                 ));
             }
-            "ui-list-box" | "ui-radio-group" | "ui-tabs" => {
+            "ui-combo-box" | "ui-list-box" | "ui-radio-group" | "ui-tabs" => {
                 for index in 0..1 + self.rng.below(3) {
                     let id = self.id();
                     shape
@@ -274,28 +308,39 @@ impl Gen {
             ("ui-panel", 0) => ("accent-tint", flag(rng)),
             ("ui-panel", 1) => ("outline", flag(rng)),
             ("ui-panel", 2) => ("padding", number(rng, 0, 16)),
-            ("ui-text", 0) => ("text-tone", pick(rng, &["", "secondary", "accent"])),
-            ("ui-text", 1) => ("text-align", pick(rng, &["", "start", "center", "end"])),
-            ("ui-text", 2) => ("ellipsize-end", flag(rng)),
-            ("ui-text", _) => ("text-style", pick(rng, &["", "title", "caption"])),
+            ("ui-text" | "ui-status-text", 0) => {
+                ("text-tone", pick(rng, &["", "secondary", "accent"]))
+            }
+            ("ui-text" | "ui-status-text", 1) => {
+                ("text-align", pick(rng, &["", "start", "center", "end"]))
+            }
+            ("ui-text" | "ui-status-text", 2) => ("ellipsize-end", flag(rng)),
+            ("ui-text" | "ui-status-text", _) => {
+                ("text-style", pick(rng, &["", "title", "caption"]))
+            }
             ("ui-button", 0) => ("emphasis", pick(rng, &["", "accent"])),
             ("ui-checkbox" | "ui-toggle-switch", 0) => ("title", Some(self.word())),
             ("ui-checkbox" | "ui-toggle-switch", 1) => ("checked", flag(&mut self.rng)),
             ("ui-slider", 0) => ("value", number(rng, -10, 110)),
-            ("ui-slider" | "ui-text-field" | "ui-progress-bar" | "ui-list-box", 1) => {
-                ("label", Some(self.word()))
-            }
-            ("ui-text-field", 0) => ("value", Some(self.word())),
-            ("ui-text-field", 2) => ("placeholder", Some(self.word())),
+            (
+                "ui-slider" | "ui-text-field" | "textarea" | "ui-progress-bar" | "ui-combo-box"
+                | "ui-list-box",
+                1,
+            ) => ("label", Some(self.word())),
+            ("ui-text-field" | "textarea", 0) => ("value", Some(self.word())),
+            ("ui-text-field" | "textarea", 2) => ("placeholder", Some(self.word())),
             ("ui-progress-bar", 2) => ("height", number(rng, 0, 4096)),
             ("ui-progress-bar", 0) => (
                 "progress",
                 pick(rng, &["", "idle", "indeterminate", "3/10", "10/10"]),
             ),
-            ("ui-list-box" | "ui-radio-group" | "ui-tabs", 0) => {
+            ("ui-combo-box" | "ui-list-box" | "ui-radio-group" | "ui-tabs", 0) => {
                 ("selected", pick(rng, &["k0", "k1", "k2"]))
             }
             ("ui-choice", 0 | 1) => ("label", Some(self.word())),
+            ("ui-tree-node", 0) => ("expanded", flag(rng)),
+            ("ui-tree-node", 1) => ("label", Some(self.word())),
+            ("ui-tree-view", 0) => ("selected", pick(rng, &["", "b0", "l0"])),
             ("ui-list-view", 0) => ("sort", pick(rng, &["", "+c0", "-c0"])),
             ("ui-image", 0) => ("width", number(rng, 0, 48)),
             ("ui-image", 1) => ("fit", pick(rng, &["", "contain", "stretch"])),
@@ -393,7 +438,7 @@ fn generate(maker: &mut Gen, live: &mut Live) -> Edit {
                     text: maker.word(),
                 };
             }
-            12 if matches!(tag, Some("ui-text" | "ui-button")) => {
+            12 if matches!(tag, Some("ui-text" | "ui-status-text" | "ui-button")) => {
                 // Replaces the element's text children with one new text.
                 let children: Vec<u32> = live
                     .iter()
@@ -523,7 +568,9 @@ fn encode(tree: &Tree, edit: &Edit, c: &mut Commands) -> bool {
             let Some(key) = key(*id) else { return false };
             let ok = match &tree.node(key).kind {
                 Kind::Text => true,
-                Kind::Element(tag) => tag == "ui-text" || tag == "ui-button",
+                Kind::Element(tag) => {
+                    tag == "ui-text" || tag == "ui-status-text" || tag == "ui-button"
+                }
                 Kind::Comment => false,
             };
             if !ok {

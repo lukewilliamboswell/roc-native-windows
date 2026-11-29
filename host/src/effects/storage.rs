@@ -222,7 +222,7 @@ impl Local {
         // Reserve a fresh sibling. Only the staged handle receives bytes; the
         // atomic replacement updates a single entry under the held parent.
         let mut random = [0; 16];
-        if !crate::regional::random(&mut random) {
+        if !crate::win32::crypto::random(&mut random) {
             return Err(io::Error::other(
                 "could not name a local storage staging file",
             ));
@@ -268,7 +268,7 @@ impl Local {
 }
 
 fn storage_name(key: &str) -> io::Result<String> {
-    let hash = super::files::sha256(key.as_bytes())
+    let hash = crate::win32::crypto::sha256(key.as_bytes())
         .ok_or_else(|| io::Error::other("could not hash a local storage key"))?;
     Ok(hex(&hash))
 }

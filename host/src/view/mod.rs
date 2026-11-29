@@ -1,0 +1,1432 @@
+mod focus;
+mod layout_bridge;
+mod spec;
+mod sync;
+
+pub(crate) use focus::composing;
+use focus::{canonical_lines, edit_is_active, edit_subclass, native_lines, sort_by_preorder};
+#[cfg(test)]
+use layout_bridge::Hdc;
+pub(crate) use layout_bridge::{far_origin, position};
+use layout_bridge::{forget_far, tab_panel};
+
+use crate::Result;
+use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
+use crate::civil::calendar::native::Origin as CalendarOrigin;
+use crate::civil::edit::{CivilEdit, Commit as CivilCommit};
+use crate::civil::{Kind as CivilKind, Value as CivilValue};
+use crate::controls::choice::Choices;
+use crate::controls::collection::Delta;
+use crate::controls::command_icon::ButtonIcon;
+use crate::controls::grid::{self, MountedGrid};
+use crate::controls::list_view::ListView;
+use crate::controls::picture::{Picture, Resize};
+use crate::controls::progress::{Progress, native::ProgressBar};
+use crate::controls::slider::native::Slider;
+use crate::controls::toolbar::Toolbar;
+use crate::controls::tree_view::{TreeIntent, TreeProjection};
+use crate::display_preferences::DisplayPreferences;
+#[cfg(test)]
+use crate::layout::Placement;
+use crate::layout::{
+    Cached, Change, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Source,
+    TextCache, TextId, scale,
+};
+use crate::native;
+use crate::raster::Pixels;
+use crate::shader::{self, Inputs as ShaderInputs, ShaderView};
+use crate::style::{
+    Appearance,
+    native::{FontRole, Fonts, Paint, Palette, StyledWindow},
+};
+use crate::surface_input::native as surface_input;
+use crate::theme::{self, Brushes, ControlTheme};
+use crate::typeface::{FontRegistry, PackagedFont, Typeface};
+use crate::win32::{APPLY_PENDING_EDIT, child, set_text, text_width, wide, window_text};
+use crate::window_chrome::{WindowDeclaration, native::StatusBar};
+use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree, enabled_flag};
+use crate::work::{self, Op};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::sync::Arc;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
+use windows_sys::Win32::UI::Controls::{
+    BST_CHECKED, BST_INDETERMINATE, BST_UNCHECKED, CCM_SETUNICODEFORMAT, CCS_NODIVIDER,
+    CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL,
+    GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_WRAPABLE,
+    TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETTEXTCOLOR,
+    TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    WC_TABCONTROLW, WC_TREEVIEWW,
+};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
+};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::{PCWSTR, w};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Control {
+    Text,
+    Panel,
+    Button,
+    FileButton,
+    FileDropTarget,
+    FolderButton,
+    Checkbox,
+    ToggleSwitch,
+    AggregateCheckbox,
+    Edit,
+    TextArea,
+    Image,
+    ShaderView,
+    ComboBox,
+    ListBox,
+    RadioGroup,
+    ListView,
+    DatePicker,
+    TimePicker,
+    DataGrid,
+    Tabs,
+    ProgressBar,
+    Slider,
+    Toolbar,
+    TreeView,
+}
+
+impl Control {
+    fn from_tag(tag: &str) -> Result<Option<Self>> {
+        let control = match tag {
+            "" | "ui-vstack" | "ui-hstack" | "ui-window-content" | "ui-dialog-content"
+            | "ui-tab-panel" | "ui-image-raster" => {
+                return Ok(None);
+            }
+            "ui-window" => return Err("Ui.window must be the single outermost element".into()),
+            "ui-text" | "ui-status-text" => Self::Text,
+            "ui-panel" => Self::Panel,
+            "ui-button" => Self::Button,
+            "ui-file-button" => Self::FileButton,
+            "ui-file-drop-target" => Self::FileDropTarget,
+            "ui-folder-button" => Self::FolderButton,
+            "ui-checkbox" => Self::Checkbox,
+            "ui-toggle-switch" => Self::ToggleSwitch,
+            "ui-aggregate-checkbox" => Self::AggregateCheckbox,
+            "ui-text-field" => Self::Edit,
+            "textarea" => Self::TextArea,
+            "ui-asset-image" | "ui-image" => Self::Image,
+            "ui-shader-view" => Self::ShaderView,
+            "ui-combo-box" => Self::ComboBox,
+            "ui-list-box" => Self::ListBox,
+            "ui-radio-group" => Self::RadioGroup,
+            "ui-list-view" => Self::ListView,
+            "ui-date-picker" => Self::DatePicker,
+            "ui-time-picker" => Self::TimePicker,
+            "ui-data-grid" => Self::DataGrid,
+            "ui-tabs" => Self::Tabs,
+            "ui-progress-bar" => Self::ProgressBar,
+            "ui-slider" => Self::Slider,
+            "ui-toolbar" => Self::Toolbar,
+            "ui-tree-view" => Self::TreeView,
+            _ => return Err(format!("unsupported native control {tag}")),
+        };
+        Ok(Some(control))
+    }
+
+    pub(crate) fn is_checkbox(self) -> bool {
+        matches!(
+            self,
+            Self::Checkbox | Self::ToggleSwitch | Self::AggregateCheckbox
+        )
+    }
+
+    pub(crate) fn is_choice(self) -> bool {
+        matches!(
+            self,
+            Self::ComboBox | Self::ListBox | Self::RadioGroup | Self::Tabs
+        )
+    }
+
+    /// Whether this control projects rows, options, items, or commands from its subtree.
+    pub(super) fn is_collection(self) -> bool {
+        self.is_choice()
+            || matches!(
+                self,
+                Self::TreeView | Self::Toolbar | Self::DataGrid | Self::ListView
+            )
+    }
+
+    /// Whether changes inside this control's subtree are reconciled by the control itself
+    /// rather than mounted as independent child views.
+    pub(super) fn owns_subtree(self) -> bool {
+        self.is_collection() || self == Self::ShaderView
+    }
+
+    /// Whether incremental sync routes subtree `Delta`s to this control.
+    pub(super) fn accepts_delta(self) -> bool {
+        self.is_collection() && self != Self::Toolbar
+    }
+
+    fn theme(self) -> ControlTheme {
+        match self {
+            Self::Edit | Self::DatePicker | Self::TimePicker | Self::ComboBox => {
+                ControlTheme::Field
+            }
+            // The explorer class also darkens the text area's scrollbar.
+            Self::TextArea
+            | Self::ListBox
+            | Self::Button
+            | Self::FileButton
+            | Self::FolderButton
+            | Self::Checkbox
+            | Self::ToggleSwitch
+            | Self::AggregateCheckbox
+            | Self::ListView
+            | Self::DataGrid
+            | Self::TreeView => ControlTheme::Explorer,
+            _ => ControlTheme::None,
+        }
+    }
+
+    /// Controls filled like an input field rather than their container.
+    fn is_field(self) -> bool {
+        self.is_edit()
+            || matches!(
+                self,
+                Self::ComboBox | Self::ListBox | Self::ListView | Self::DataGrid | Self::TreeView
+            )
+    }
+
+    fn is_edit(self) -> bool {
+        matches!(
+            self,
+            Self::Edit | Self::TextArea | Self::DatePicker | Self::TimePicker
+        )
+    }
+
+    pub(crate) fn civil(self) -> Option<CivilKind> {
+        match self {
+            Self::DatePicker => Some(CivilKind::Date),
+            Self::TimePicker => Some(CivilKind::Time),
+            _ => None,
+        }
+    }
+
+    fn separate_label(self) -> bool {
+        matches!(
+            self,
+            Self::Edit
+                | Self::TextArea
+                | Self::ListView
+                | Self::DataGrid
+                | Self::Tabs
+                | Self::TreeView
+                | Self::ProgressBar
+                | Self::Slider
+                | Self::ListBox
+                | Self::ComboBox
+                | Self::DatePicker
+                | Self::TimePicker
+        )
+    }
+
+    fn class(self) -> (u32, PCWSTR, u32) {
+        match self {
+            Self::Toolbar => (
+                0,
+                TOOLBARCLASSNAMEW,
+                WS_TABSTOP
+                    | (CCS_NODIVIDER | CCS_NOPARENTALIGN | CCS_NORESIZE) as u32
+                    | (TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_WRAPABLE),
+            ),
+            Self::Text => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
+            Self::Panel => (0, w!("STATIC"), 0),
+            Self::Button | Self::FileButton | Self::FolderButton => {
+                (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
+            }
+            Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
+            Self::Checkbox | Self::ToggleSwitch => {
+                (0, w!("BUTTON"), WS_TABSTOP | BS_AUTOCHECKBOX as u32)
+            }
+            Self::AggregateCheckbox => (0, w!("BUTTON"), WS_TABSTOP | BS_3STATE as u32),
+            Self::Edit | Self::DatePicker | Self::TimePicker => (
+                WS_EX_CLIENTEDGE,
+                w!("EDIT"),
+                WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            ),
+            Self::TextArea => (
+                WS_EX_CLIENTEDGE,
+                w!("EDIT"),
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_READONLY) as u32,
+            ),
+            Self::Image | Self::ShaderView => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
+            Self::ComboBox => (
+                0,
+                w!("COMBOBOX"),
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+            ),
+            Self::ListBox => (
+                WS_EX_CLIENTEDGE,
+                w!("LISTBOX"),
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS)
+                        as u32,
+            ),
+            Self::RadioGroup => (WS_EX_CONTROLPARENT, w!("BUTTON"), BS_GROUPBOX as u32),
+            Self::Slider => (0, w!("msctls_trackbar32"), WS_TABSTOP),
+            Self::ProgressBar => (0, w!("msctls_progress32"), 0),
+            Self::ListView | Self::DataGrid => (
+                WS_EX_CLIENTEDGE,
+                w!("SysListView32"),
+                WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            ),
+            Self::Tabs => (0, WC_TABCONTROLW, WS_TABSTOP | WS_CLIPSIBLINGS),
+            Self::TreeView => (
+                WS_EX_CLIENTEDGE,
+                WC_TREEVIEWW,
+                WS_TABSTOP
+                    | TVS_HASLINES
+                    | TVS_LINESATROOT
+                    | TVS_HASBUTTONS
+                    | TVS_SHOWSELALWAYS
+                    | TVS_DISABLEDRAGDROP,
+            ),
+        }
+    }
+}
+
+struct View {
+    handle: HWND,
+    label: HWND,
+    native_name: Option<NativeName>,
+    semantics: Option<ElementProvider>,
+    civil_edit: Option<CivilEdit>,
+    kind: Control,
+    props: Props,
+    styled: Option<StyledWindow>,
+    label_style: Option<StyledWindow>,
+    font_role: FontRole,
+    typeface: Option<Typeface>,
+    packaged_font: Option<PackagedFont>,
+    label_font: HFONT,
+    force_pending: bool,
+    picture: Option<Picture>,
+    shader: Option<Box<dyn ShaderView>>,
+    choices: Choices,
+    tree: TreeProjection,
+    tab_owner: Option<Key>,
+    combo_position: Option<(HWND, i32, i32, i32, i32)>,
+    list_view: Option<ListView>,
+    grid: Option<Box<dyn MountedGrid>>,
+    progress: ProgressBar,
+    slider: Slider,
+    input_attached: bool,
+    toolbar: Option<Toolbar>,
+    button_icon: ButtonIcon,
+    /// The (fill, text, dark) colors last applied to the native control.
+    colors: Option<(u32, u32, bool)>,
+    /// The brush and color of the container the control sits on.
+    chrome: (HBRUSH, u32),
+    /// The text last written to `label`, so arrange never reads it back.
+    label_text: String,
+    /// A data grid's width and status line height at the last arrange.
+    grid_placed: Option<(i32, i32)>,
+    /// An image's size at the last arrange, so a new raster or `fit` can
+    /// be shown without laying the window out again.
+    picture_size: Option<(i32, i32)>,
+    /// The background a panel gives its children, as last styled.
+    surface_color: Option<u32>,
+    /// What a collection last synced from: its subtree revision, font,
+    /// DPI and enabled state. While they hold, its rows are unchanged
+    /// (data-1).
+    collection_synced: Option<(u64, usize, u32, bool)>,
+    /// The last of this view's windows in the sibling order, as its last
+    /// arrange left it, so the next control can be put right after it.
+    tail: HWND,
+}
+
+#[derive(Default)]
+struct Props {
+    caption: String,
+    label: String,
+    placeholder: String,
+    enabled: bool,
+    check_state: u32,
+    window_default: bool,
+    accent: bool,
+    command_icon: String,
+    editable: bool,
+    ellipsize: bool,
+    civil: Option<CivilValue>,
+}
+
+impl View {
+    /// Whether the view reads its rows from its subtree and can sync only
+    /// the rows a batch changed.
+    fn is_collection(&self) -> bool {
+        self.kind.accepts_delta()
+    }
+
+    fn new(window: HWND, font: HFONT, kind: Control) -> Result<Self> {
+        let (ex, class, style) = kind.class();
+        let handle = child(window, font, ex, class, style)?;
+        if kind == Control::TreeView {
+            // SAFETY: Configure wide notifications before inserting any items.
+            unsafe { SendMessageW(handle, CCM_SETUNICODEFORMAT, 1, 0) };
+        }
+        if kind.is_edit() {
+            // SAFETY: The new HWND belongs to this thread, with a static callback.
+            if unsafe {
+                SetWindowSubclass(
+                    handle,
+                    Some(edit_subclass),
+                    1,
+                    usize::from(kind != Control::Edit),
+                )
+            } == 0
+            {
+                unsafe { DestroyWindow(handle) };
+                return Err("could not track input method composition".into());
+            }
+        }
+        if kind == Control::ProgressBar {
+            ProgressBar::initialize(handle);
+            theme::attach_progress(handle);
+        }
+        if matches!(kind, Control::ListView | Control::DataGrid) {
+            ListView::initialize(handle);
+        }
+        let list_view = if kind == Control::ListView {
+            Some(ListView::default())
+        } else {
+            None
+        };
+        let toolbar = (kind == Control::Toolbar).then(|| {
+            Toolbar::initialize(handle);
+            Toolbar::default()
+        });
+        let mount_picture = || -> Result<_> {
+            let picture = (kind == Control::Image)
+                .then(|| Picture::new(handle))
+                .transpose()?;
+            let shader = (kind == Control::ShaderView)
+                .then(|| shader::attach(handle))
+                .transpose()?;
+            let grid = (kind == Control::DataGrid).then(grid::mount).transpose()?;
+            Ok((picture, shader, grid))
+        };
+        let (picture, shader, grid) = mount_picture().inspect_err(|_| {
+            // SAFETY: The failed control mount belongs to this thread.
+            unsafe { DestroyWindow(handle) };
+        })?;
+        let mut view = Self {
+            handle,
+            label: null_mut(),
+            native_name: None,
+            semantics: None,
+            civil_edit: None,
+            kind,
+            styled: None,
+            label_style: None,
+            font_role: FontRole::Body,
+            typeface: None,
+            packaged_font: None,
+            label_font: font,
+            props: Props {
+                enabled: true,
+                ..Props::default()
+            },
+            force_pending: false,
+            picture,
+            shader,
+            choices: Choices::default(),
+            tree: TreeProjection::default(),
+            tab_owner: None,
+            combo_position: None,
+            list_view,
+            progress: ProgressBar::default(),
+            slider: Slider::default(),
+            input_attached: false,
+            grid,
+            toolbar,
+            button_icon: ButtonIcon::default(),
+            colors: None,
+            chrome: (null_mut(), 0),
+            label_text: String::new(),
+            grid_placed: None,
+            picture_size: None,
+            surface_color: None,
+            collection_synced: None,
+            tail: null_mut(),
+        };
+        if kind.is_field()
+            || matches!(
+                kind,
+                Control::RadioGroup | Control::FileDropTarget | Control::Tabs
+            )
+        {
+            theme::attach_painter(handle);
+        }
+        if let Some(mode) = kind.civil() {
+            view.civil_edit = Some(CivilEdit::new(window, handle, font, mode)?);
+        }
+        Ok(view)
+    }
+
+    /// Hide the control and the windows that go with it.
+    fn hide(&self) {
+        let civil = self.civil_edit.as_ref();
+        let parts = [
+            self.handle,
+            self.label,
+            civil
+                .and_then(|editor| editor.chooser)
+                .unwrap_or(null_mut()),
+            civil.map_or(null_mut(), |editor| editor.note),
+        ];
+        for hwnd in parts {
+            // SAFETY: The windows belong to this view on this thread.
+            unsafe {
+                if !hwnd.is_null() && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    fn label_title(&self) -> Cow<'_, str> {
+        if self.progress.steady() {
+            if self.props.label.is_empty() {
+                return Cow::Borrowed("Busy");
+            }
+            return Cow::Owned(format!("{} (busy)", self.props.label));
+        }
+        Cow::Borrowed(&self.props.label)
+    }
+
+    fn font(&self, font: HFONT) {
+        self.choices.font(font);
+        if let Some(civil) = &self.civil_edit {
+            civil.font(font);
+        }
+        native::set_font(self.handle, font, false);
+        if matches!(self.kind, Control::ListBox | Control::ComboBox) {
+            theme::owner_draw_heights(self.handle, font, self.kind == Control::ComboBox);
+        }
+        if !self.label.is_null() {
+            native::set_font(self.label, font, false);
+        }
+    }
+
+    fn rebuild_text_font(
+        &mut self,
+        fonts: &Fonts,
+        registrations: &FontRegistry,
+        assets: &Path,
+        caption: &str,
+    ) {
+        let packaged = self.typeface.as_ref().and_then(|requested| {
+            registrations.borrow_mut().font(
+                self.handle,
+                assets,
+                requested,
+                fonts.packaged_metrics(self.font_role),
+            )
+        });
+        let next = self.resolve_text_font(fonts, packaged.as_ref(), caption);
+        self.set_text_font(next);
+        self.packaged_font = packaged;
+    }
+
+    fn resolve_text_font(
+        &self,
+        fonts: &Fonts,
+        packaged: Option<&PackagedFont>,
+        caption: &str,
+    ) -> HFONT {
+        let fallback = fonts.get(self.font_role);
+        packaged.map_or(fallback, |font| {
+            font.for_caption(self.handle, caption, fallback)
+        })
+    }
+
+    fn set_text_font(&mut self, next: HFONT) {
+        if next != self.label_font {
+            self.font(next);
+            self.label_font = next;
+            // The label remains mounted and owns the current font reference.
+            native::invalidate(self.handle, false);
+        }
+    }
+
+    fn paint(&mut self, paint: Paint) -> Result<()> {
+        if let Some(style) = &mut self.styled {
+            style.update(paint);
+        } else {
+            self.styled = Some(StyledWindow::new(self.handle, paint)?);
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, window: HWND, font: HFONT, desired: Props) -> Result<()> {
+        // Compare the controlled edit value with what's on screen before
+        // writing. Writing the same string can reset the selection and IME.
+        if self.civil_edit.is_none()
+            && !matches!(self.kind, Control::ListBox | Control::ComboBox)
+            && self.props.caption != desired.caption
+        {
+            if self.kind == Control::TextArea {
+                if !desired.editable || !edit_is_active(self.handle) {
+                    self.write_edit(&desired.caption);
+                }
+            } else if self.kind != Control::Edit || window_text(self.handle) != desired.caption {
+                set_text(self.handle, &desired.caption);
+            }
+        }
+        if self.kind.separate_label() && self.props.label != desired.label {
+            NativeName::annotate(self.handle, &desired.label, &mut self.native_name);
+        }
+        if self.kind.separate_label()
+            && self.label.is_null()
+            && (!desired.label.is_empty() || self.kind == Control::ProgressBar)
+        {
+            self.label = child(window, font, 0, w!("STATIC"), SS_LEFT | SS_NOPREFIX)?;
+        }
+
+        // SAFETY: WM_ENABLE, BM_SETCHECK and EM_SETCUEBANNER operate on this
+        // view's live window on its creating thread. The string is retained
+        // until the synchronous cue-banner message returns.
+        unsafe {
+            if self.kind == Control::TextArea && self.props.editable != desired.editable {
+                SendMessageW(
+                    self.handle,
+                    EM_SETREADONLY,
+                    usize::from(!desired.editable),
+                    0,
+                );
+            }
+            if self.kind == Control::Text && self.props.ellipsize != desired.ellipsize {
+                let style = GetWindowLongPtrW(self.handle, GWL_STYLE) as u32;
+                let ellipsis = if desired.ellipsize { SS_ENDELLIPSIS } else { 0 };
+                SetWindowLongPtrW(
+                    self.handle,
+                    GWL_STYLE,
+                    ((style & !SS_ENDELLIPSIS) | ellipsis) as isize,
+                );
+                native::invalidate(self.handle, true);
+            }
+            if self.props.enabled != desired.enabled {
+                native::enable(self.handle, desired.enabled);
+                if let Some(chooser) = self.civil_edit.as_ref().and_then(|editor| editor.chooser) {
+                    native::enable(chooser, desired.enabled);
+                }
+            }
+            if self.kind.is_checkbox() && self.props.check_state != desired.check_state {
+                native::send_repaint(self.handle, BM_SETCHECK, desired.check_state as usize, 0);
+            }
+            if self.kind == Control::Button && self.props.window_default != desired.window_default {
+                let style = if desired.window_default {
+                    BS_DEFPUSHBUTTON
+                } else {
+                    BS_PUSHBUTTON
+                };
+                native::send_repaint(self.handle, BM_SETSTYLE, style as usize, 1);
+            }
+            if self.kind == Control::Edit && self.props.placeholder != desired.placeholder {
+                let placeholder = wide(&desired.placeholder);
+                SendMessageW(
+                    self.handle,
+                    EM_SETCUEBANNER,
+                    0,
+                    placeholder.as_ptr() as isize,
+                );
+            }
+        }
+        if let (Some(editor), Some(value)) = (&mut self.civil_edit, desired.civil) {
+            editor.set_value(self.handle, value);
+        }
+        if let Some(annotation) = &mut self.native_name {
+            annotation.relate(
+                self.label,
+                self.civil_edit.as_ref().map(|editor| editor.note),
+            );
+        }
+        self.props = desired;
+        Ok(())
+    }
+
+    fn read_edit(&self) -> String {
+        let text = window_text(self.handle);
+        if self.kind == Control::TextArea {
+            canonical_lines(&text)
+        } else {
+            text
+        }
+    }
+
+    fn write_edit(&self, value: &str) {
+        if self.read_edit() == value {
+            return;
+        }
+        if self.kind == Control::TextArea {
+            set_text(self.handle, &native_lines(value));
+        } else {
+            set_text(self.handle, value);
+        }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        drop(self.semantics.take());
+        drop(self.native_name.take());
+        drop(self.civil_edit.take());
+        drop(self.picture.take());
+        drop(self.grid.take());
+        // SAFETY: Children are owned by this surface and were created on
+        // this thread. DestroyWindow also tolerates an already closed HWND.
+        unsafe {
+            theme::clear_props(self.handle);
+            DestroyWindow(self.handle);
+            native::forget(self.handle);
+            forget_far(self.handle);
+            if !self.label.is_null() {
+                theme::clear_props(self.label);
+                DestroyWindow(self.label);
+                native::forget(self.label);
+                forget_far(self.label);
+            }
+        }
+    }
+}
+
+pub(crate) struct Surface {
+    window: HWND,
+    content: Key,
+    status: Option<StatusBar>,
+    taskbar_progress: Progress,
+    font: HFONT,
+    fonts: Fonts,
+    font_registry: FontRegistry,
+    appearance: Appearance,
+    palette: Palette,
+    brushes: Brushes,
+    /// The dark state last applied to the window frame.
+    framed: Option<bool>,
+    repaint: bool,
+    dpi: u32,
+    preferences: DisplayPreferences,
+    assets: PathBuf,
+    views: BTreeMap<Key, View>,
+    raster_inputs: BTreeMap<Key, Arc<Pixels>>,
+    handles: BTreeMap<usize, Key>,
+    /// Radio-button child HWNDs indexed to their owning radio-group `Key` for O(1) lookup.
+    radio_handles: HashMap<usize, Key>,
+    /// Views that need periodic polling (semantics, civil editors, or shader views).
+    poll_views: BTreeSet<Key>,
+    /// Mounted data-grid views, for O(G) automation/scroll/keyboard dispatch.
+    grid_views: BTreeSet<Key>,
+    /// Mounted combo-box views, for O(C) scroll tracking.
+    combo_views: BTreeSet<Key>,
+    /// Mounted buttons marked `window-default`, for O(1) lookup and uniqueness checks.
+    default_buttons: BTreeSet<Key>,
+    scroll_position: i32,
+    last_focus: HWND,
+    wheel_delta: i32,
+    /// Text measurements kept across arranges.
+    text_cache: TextCache,
+    /// How far the content scrolls: its height less the page, from the
+    /// last arrange.
+    scroll_extent: i32,
+    /// The client height the content scrolls in, above the status bar.
+    page_height: i32,
+    /// Measurements kept across arranges. An incremental sync invalidates
+    /// the nodes whose layout changed and their ancestors; any other
+    /// arrange starts again.
+    layout_memo: Memo,
+    /// A fingerprint of each node's layout description as last synced, so
+    /// an incremental sync can tell whether a change moves anything.
+    prints: HashMap<Key, u64>,
+    /// Image and shader rasters set since the last sync.
+    raster_changes: BTreeSet<Key>,
+    /// Images shown since the pump last asked for resizes, so it asks only
+    /// them rather than every view.
+    shown_images: BTreeSet<Key>,
+    /// Whether this surface has had its first, full sync.
+    mounted: bool,
+    /// The font epoch `layout_memo` measured in.
+    memo_epoch: u64,
+    /// The placements of the last arrange, for the differential tests.
+    #[cfg(test)]
+    placements: Vec<Placement>,
+}
+
+impl Surface {
+    pub(crate) fn new(
+        window: HWND,
+        preferences: DisplayPreferences,
+        font_registry: FontRegistry,
+    ) -> Result<Self> {
+        // SAFETY: The HWND has been created and lives on this thread.
+        let dpi = unsafe { GetDpiForWindow(window) }.max(96);
+        let assets = std::env::current_exe()
+            .map_err(|error| format!("cannot locate app assets: {error}"))?
+            .with_file_name("assets");
+        let fonts = Fonts::new(dpi, preferences.text_scale)?;
+        let appearance = Appearance::default();
+        Ok(Self {
+            window,
+            content: ROOT,
+            status: None,
+            taskbar_progress: Progress::Idle,
+            font: fonts.get(FontRole::Body),
+            fonts,
+            font_registry,
+            appearance,
+            palette: Palette::new(&appearance, window),
+            brushes: Brushes::default(),
+            framed: None,
+            repaint: false,
+            dpi,
+            preferences,
+            assets,
+            views: BTreeMap::new(),
+            raster_inputs: BTreeMap::new(),
+            handles: BTreeMap::new(),
+            radio_handles: HashMap::new(),
+            poll_views: BTreeSet::new(),
+            grid_views: BTreeSet::new(),
+            combo_views: BTreeSet::new(),
+            default_buttons: BTreeSet::new(),
+            scroll_position: 0,
+            last_focus: null_mut(),
+            wheel_delta: 0,
+            text_cache: TextCache::default(),
+            scroll_extent: 0,
+            page_height: 0,
+            layout_memo: Memo::default(),
+            prints: HashMap::new(),
+            raster_changes: BTreeSet::new(),
+            shown_images: BTreeSet::new(),
+            mounted: false,
+            memo_epoch: 0,
+            #[cfg(test)]
+            placements: Vec::new(),
+        })
+    }
+
+    pub(crate) fn title(&self, title: &str) {
+        set_text(self.window, title);
+    }
+
+    pub(crate) fn raster(&self, key: Key) -> Option<Arc<Pixels>> {
+        self.raster_inputs.get(&key).cloned()
+    }
+
+    pub(crate) fn set_raster(&mut self, key: Key, pixels: Option<Arc<Pixels>>) {
+        let changed = match pixels {
+            Some(pixels) => self
+                .raster_inputs
+                .insert(key, pixels.clone())
+                .is_none_or(|old| !Arc::ptr_eq(&old, &pixels)),
+            None => self.raster_inputs.remove(&key).is_some(),
+        };
+        if changed {
+            self.raster_changes.insert(key);
+        }
+    }
+
+    /// Whether a raster arrived since the last sync, so the next sync
+    /// must show it even if the tree did not change.
+    pub(crate) fn rasters_pending(&self) -> bool {
+        !self.raster_changes.is_empty()
+    }
+
+    /// The resizes the images shown since the last call want, visiting
+    /// only those images.
+    pub(crate) fn image_resizes(&mut self) -> impl Iterator<Item = (Key, Resize)> + '_ {
+        let shown = std::mem::take(&mut self.shown_images);
+        let views = &mut self.views;
+        shown.into_iter().filter_map(move |key| {
+            views
+                .get_mut(&key)?
+                .picture
+                .as_mut()?
+                .take_resize()
+                .map(|resize| (key, resize))
+        })
+    }
+
+    pub(crate) fn accept_image_resize(
+        &mut self,
+        key: Key,
+        source: Arc<Pixels>,
+        image: Arc<Pixels>,
+    ) -> Result<()> {
+        if let Some(picture) = self
+            .views
+            .get_mut(&key)
+            .and_then(|view| view.picture.as_mut())
+        {
+            picture.accept_resize(source, image)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn key(&self, handle: HWND) -> Option<Key> {
+        let addr = handle as usize;
+        self.handles
+            .get(&addr)
+            .copied()
+            .or_else(|| self.radio_handles.get(&addr).copied())
+    }
+
+    pub(crate) fn choice_event(
+        &mut self,
+        key: Key,
+        child: HWND,
+        notification: u32,
+    ) -> Option<String> {
+        let view = self.views.get_mut(&key)?;
+        view.choices
+            .changed(view.handle, view.kind, child, notification)
+    }
+    /// The radio buttons of a radio group, in order; none for another view.
+    pub(crate) fn radio_handles(&self, key: Key) -> Vec<HWND> {
+        self.views
+            .get(&key)
+            .map_or_else(Vec::new, |view| view.choices.radios().to_vec())
+    }
+
+    /// The column a list view or data grid shows a sort arrow on, and
+    /// whether it points up.
+    pub(crate) fn report_sort(&self, key: Key) -> Result<Option<(String, bool)>> {
+        let view = self
+            .views
+            .get(&key)
+            .ok_or("locator is not a native control")?;
+        let report = view
+            .list_view
+            .as_ref()
+            .or_else(|| view.grid.as_ref().map(|grid| grid.report()))
+            .ok_or("expect-sort requires a list view or data grid")?;
+        Ok(report.sort().map(|(column, up)| (column.to_owned(), up)))
+    }
+
+    pub(crate) fn register_file_drop(&self, root_listener: bool) {
+        let accepted = root_listener
+            || self
+                .views
+                .values()
+                .any(|view| view.kind == Control::FileDropTarget);
+        // SAFETY: This is the live app window on the UI thread.
+        unsafe {
+            let style = GetWindowLongPtrW(self.window, GWL_EXSTYLE);
+            if ((style & WS_EX_ACCEPTFILES as isize) != 0) != accepted {
+                crate::effects::accept_drops(self.window, accepted);
+            }
+        }
+    }
+
+    pub(crate) fn drop_target(&self, tree: &Tree, point: POINT) -> Option<Key> {
+        // SAFETY: The point is in the root coordinate system. The lookup
+        // follows the live child HWND in z order, including system controls.
+        let hwnd = unsafe { ChildWindowFromPointEx(self.window, point, CWP_SKIPINVISIBLE) };
+        if hwnd.is_null() || hwnd == self.window {
+            return None;
+        }
+        let mut key = self.key(hwnd).or_else(|| {
+            self.views
+                .iter()
+                .find_map(|(&key, view)| (hwnd == view.label).then_some(key))
+        })?;
+        loop {
+            if self
+                .views
+                .get(&key)
+                .is_some_and(|view| view.kind == Control::FileDropTarget)
+            {
+                return Some(key);
+            }
+            key = tree.parent(key)?;
+        }
+    }
+
+    pub(crate) fn tree_notification(
+        &mut self,
+        key: Key,
+        code: u32,
+        item: isize,
+        action: u32,
+    ) -> bool {
+        self.views
+            .get_mut(&key)
+            .is_some_and(|view| view.tree.capture(code, item, action))
+    }
+
+    pub(crate) fn tree_intent(&mut self, key: Key) -> Option<TreeIntent> {
+        self.views.get_mut(&key)?.tree.take_intent()
+    }
+
+    pub(crate) fn kind(&self, key: Key) -> Control {
+        self.views[&key].kind
+    }
+
+    pub(crate) fn input(&self, key: Key) -> String {
+        let view = &self.views[&key];
+        if view.kind.is_edit() {
+            return view.read_edit();
+        }
+        let checked = self.check_state(key) == "true";
+        (if view.kind == Control::AggregateCheckbox {
+            !checked
+        } else {
+            checked
+        })
+        .to_string()
+    }
+
+    pub(crate) fn check_state(&self, key: Key) -> &str {
+        // SAFETY: The child is a live BUTTON with check-box semantics.
+        match unsafe { SendMessageW(self.views[&key].handle, BM_GETCHECK, 0, 0) } as u32 {
+            BST_CHECKED => "true",
+            BST_INDETERMINATE => "mixed",
+            _ => "false",
+        }
+    }
+
+    pub(crate) fn toolbar(&self, handle: HWND) -> Option<&Toolbar> {
+        let key = self.key(handle)?;
+        self.views.get(&key)?.toolbar.as_ref()
+    }
+
+    pub(crate) fn toolbar_command(&self, node: Key) -> Option<(HWND, u16)> {
+        self.views
+            .values()
+            .find_map(|view| Some((view.handle, view.toolbar.as_ref()?.id(node)?)))
+    }
+
+    pub(crate) fn poll_shaders(&mut self) {
+        if self.poll_views.is_empty() {
+            return;
+        }
+        let window = self.window;
+        for &key in &self.poll_views {
+            if let Some(view) = self.views.get_mut(&key) {
+                if let Some(semantics) = &mut view.semantics {
+                    semantics.announce();
+                }
+                if let Some(editor) = &mut view.civil_edit {
+                    editor.announce_help();
+                }
+                if let Some(shader) = &mut view.shader {
+                    shader.poll(window);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn shader_status(&self, key: Key) -> Result<&'static str> {
+        Ok(self.shader_at(key)?.status())
+    }
+
+    pub(crate) fn shader_pixel(&self, key: Key, x: u32, y: u32) -> Result<[u8; 3]> {
+        self.shader_at(key)?.pixel(x, y)
+    }
+
+    fn shader_at(&self, key: Key) -> Result<&dyn ShaderView> {
+        self.views
+            .get(&key)
+            .and_then(|view| view.shader.as_deref())
+            .ok_or("step requires a shader view".into())
+    }
+
+    pub(crate) fn taskbar_progress(&self) -> Progress {
+        self.taskbar_progress
+    }
+
+    pub(crate) fn status_texts(&self) -> Vec<String> {
+        self.status.as_ref().map_or_else(Vec::new, StatusBar::texts)
+    }
+
+    pub(crate) fn slider_change(&self, key: Key) -> Option<i32> {
+        let view = self
+            .views
+            .get(&key)
+            .filter(|view| view.kind == Control::Slider)?;
+        view.slider.change(view.handle)
+    }
+
+    pub(crate) fn report(&self, key: Key) -> Option<(HWND, &ListView)> {
+        let view = self.views.get(&key)?;
+        Some((view.handle, view.list_view.as_ref()?))
+    }
+
+    pub(crate) fn grid(&self, key: Key) -> Option<(HWND, &dyn MountedGrid)> {
+        let view = self.views.get(&key)?;
+        Some((view.handle, view.grid.as_deref()?))
+    }
+
+    pub(crate) fn grid_mut(
+        &mut self,
+        key: Key,
+    ) -> Option<(HWND, &mut (dyn MountedGrid + 'static))> {
+        let view = self.views.get_mut(&key)?;
+        Some((view.handle, view.grid.as_deref_mut()?))
+    }
+
+    pub(crate) fn refresh_automation_interaction(&self) {
+        for &key in &self.grid_views {
+            if let Some(view) = self.views.get(&key)
+                && let Some(grid) = &view.grid
+            {
+                grid.refresh_automation_interaction(view.handle);
+            }
+        }
+    }
+
+    pub(crate) fn automation_actions(
+        &mut self,
+    ) -> impl Iterator<Item = (Key, crate::accessibility::grid::Action)> + '_ {
+        let mut actions = Vec::new();
+        for &key in &self.grid_views {
+            if let Some(view) = self.views.get_mut(&key) {
+                let hwnd = view.handle;
+                if let Some(grid) = &mut view.grid {
+                    grid.refresh_automation_interaction(hwnd);
+                    actions.extend(
+                        grid.take_automation()
+                            .into_iter()
+                            .map(|action| (key, action)),
+                    );
+                }
+            }
+        }
+        actions.into_iter()
+    }
+
+    pub(crate) fn grid_coordinates(&self) -> (HWND, HFONT) {
+        (self.window, self.font)
+    }
+
+    pub(crate) fn grid_key(&self, hwnd: HWND) -> Option<Key> {
+        if self.grid_views.is_empty() {
+            return None;
+        }
+        self.key(hwnd)
+            .filter(|key| self.grid_views.contains(key))
+            .or_else(|| {
+                self.grid_views.iter().copied().find(|key| {
+                    self.views
+                        .get(key)
+                        .and_then(|view| view.grid.as_ref())
+                        .is_some_and(|grid| grid.editing(hwnd))
+                })
+            })
+    }
+
+    pub(crate) fn restore_tree_value(&self, key: Key, branch: Option<&str>) -> Result<()> {
+        if let Some(view) = self.views.get(&key)
+            && view.kind == Control::TreeView
+        {
+            view.tree.restore_branch(view.handle, branch)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_controlled_value(&self, key: Key) -> Result<()> {
+        let Some(view) = self.views.get(&key) else {
+            return Ok(());
+        };
+        match view.kind {
+            Control::Edit => view.write_edit(&view.props.caption),
+            Control::TextArea if !edit_is_active(view.handle) => {
+                view.write_edit(&view.props.caption);
+            }
+            Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
+                // SAFETY: The handle is a live check box owned by this thread.
+                let actual = unsafe { SendMessageW(view.handle, BM_GETCHECK, 0, 0) } as u32;
+                if actual != view.props.check_state {
+                    native::send_repaint(
+                        view.handle,
+                        BM_SETCHECK,
+                        view.props.check_state as usize,
+                        0,
+                    );
+                }
+            }
+            kind if kind.is_choice() => view.choices.restore(view.handle, kind),
+            Control::TreeView => view.tree.restore(view.handle)?,
+            Control::Slider => view.slider.restore(view.handle),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn calendar_origin(
+        &self,
+        button: HWND,
+    ) -> Option<(CalendarOrigin, &str, CivilValue)> {
+        let field = self.key(button)?;
+        let view = self.views.get(&field)?;
+        let editor = view.civil_edit.as_ref()?;
+        if editor.chooser != Some(button) || !view.props.enabled {
+            return None;
+        }
+        Some((
+            CalendarOrigin {
+                owner: self.window,
+                field,
+                edit: view.handle,
+                button,
+            },
+            &view.props.label,
+            editor.value(),
+        ))
+    }
+
+    pub(crate) fn propose_calendar_date(&self, origin: CalendarOrigin, value: CivilValue) -> bool {
+        let Some((current, _, _)) = self.calendar_origin(origin.button) else {
+            return false;
+        };
+        if current.field != origin.field || current.edit != origin.edit {
+            return false;
+        }
+        self.views[&origin.field].write_edit(&value.to_string());
+        true
+    }
+
+    pub(crate) fn civil_commit(&mut self, handle: HWND) -> Option<(Key, CivilCommit)> {
+        let key = self.key(handle)?;
+        let view = self.views.get_mut(&key)?;
+        if !view.props.enabled || view.handle != handle {
+            return None;
+        }
+        let editor = view.civil_edit.as_mut()?;
+        let commit = editor.commit(handle);
+        // The field's help can change outside a sync.
+        self.prints.remove(&key);
+        Some((key, commit))
+    }
+
+    pub(crate) fn civil_cancel(&mut self, handle: HWND) -> bool {
+        let Some(key) = self.key(handle) else {
+            return false;
+        };
+        let cancelled = self
+            .views
+            .get_mut(&key)
+            .filter(|view| view.handle == handle)
+            .and_then(|view| view.civil_edit.as_mut())
+            .is_some_and(|editor| editor.cancel(handle));
+        if cancelled {
+            self.prints.remove(&key);
+        }
+        cancelled
+    }
+
+    pub(crate) fn reference(&mut self, tree: &Tree, op: u8, key: Key) -> Result<()> {
+        let active = self.active();
+        let Some(view) = self.views.get_mut(&key) else {
+            return Ok(());
+        };
+        let handle = view.handle;
+        let is_edit = view.kind.is_edit();
+        match op {
+            1 | 3 | 5 if active => {
+                if let Some(target) = self
+                    .tab_order()
+                    .into_iter()
+                    .find(|&item| item == handle || self.focus_key(item) == Some(key))
+                {
+                    // SAFETY: The target has a live Tab stop on this active surface.
+                    unsafe {
+                        SetFocus(target);
+                        if op == 3 && is_edit {
+                            SendMessageW(target, EM_SETSEL, 0, -1);
+                        }
+                    }
+                    self.reveal_focus(tree, true)?;
+                }
+            }
+            2 if active => {
+                // SAFETY: The parent is on the current UI thread.
+                unsafe { SetFocus(self.window) };
+            }
+            4 if is_edit => {
+                view.force_pending = composing(handle);
+                if !view.force_pending {
+                    view.write_edit(&view.props.caption);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dpi_changed(&mut self, tree: &Tree) -> Result<()> {
+        // SAFETY: WM_DPICHANGED names our live root HWND.
+        let dpi = unsafe { GetDpiForWindow(self.window) }.max(96);
+        let fonts = Fonts::new(dpi, self.preferences.text_scale)?;
+        let font = fonts.get(FontRole::Body);
+        for view in self.views.values_mut() {
+            if view.kind == Control::Text {
+                let caption = window_text(view.handle);
+                view.rebuild_text_font(&fonts, &self.font_registry, &self.assets, &caption);
+            } else {
+                view.font(font);
+            }
+            if let Some(grid) = &view.grid {
+                grid.font(font);
+            }
+        }
+        if let Some(status) = &self.status {
+            status.font(font);
+        }
+        self.font = font;
+        self.fonts = fonts;
+        for (&key, view) in &mut self.views {
+            if let Some(toolbar) = &mut view.toolbar {
+                toolbar.sync(view.handle, tree, key, &self.assets, dpi)?;
+            }
+            if view.kind == Control::Button {
+                view.button_icon
+                    .sync(view.handle, &self.assets, &view.props.command_icon, dpi);
+            }
+            if let Some(report) = &mut view.list_view {
+                report.measure(view.handle, font, dpi)?;
+            }
+            if let Some(grid) = &mut view.grid {
+                grid.report_mut().measure(view.handle, font, dpi)?;
+            }
+        }
+        self.scroll_position =
+            ((i64::from(self.scroll_position) * i64::from(dpi)) / i64::from(self.dpi)) as i32;
+        self.dpi = dpi;
+        // Icon widths and fonts are part of every layout fingerprint.
+        self.prints.clear();
+        self.arrange(tree)?;
+        self.reveal_focus(tree, true)
+    }
+
+    pub(crate) fn display_preferences(
+        &mut self,
+        tree: &Tree,
+        preferences: DisplayPreferences,
+    ) -> Result<()> {
+        let old = self.preferences;
+        self.preferences = preferences;
+        if old.animations != preferences.animations {
+            for view in self
+                .views
+                .values_mut()
+                .filter(|view| view.kind == Control::ProgressBar)
+            {
+                view.progress.motion(view.handle, preferences.animations);
+            }
+        }
+        if old.text_scale != preferences.text_scale {
+            self.dpi_changed(tree)
+        } else {
+            self.arrange(tree)
+        }
+    }
+
+    pub(crate) fn theme_changed(&mut self, tree: &Tree) -> Result<()> {
+        theme::refresh_policy();
+        self.palette = Palette::new(&self.appearance, self.window);
+        self.repaint = true;
+        for view in self.views.values_mut() {
+            if let Some(editor) = &mut view.civil_edit {
+                editor.refresh_locale(view.handle);
+            }
+        }
+        self.restyle(tree)?;
+        self.dpi_changed(tree)
+    }
+
+    pub(crate) fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
+    pub(crate) fn clear_children(&mut self) {
+        self.views.clear();
+        self.handles.clear();
+        self.radio_handles.clear();
+        self.poll_views.clear();
+        self.grid_views.clear();
+        self.combo_views.clear();
+        self.default_buttons.clear();
+        self.status = None;
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.clear_children();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_feedback_height_accounts_for_the_painted_font_and_wrapping() {
+        let fonts = Fonts::new(96, 2.0).unwrap();
+        let text = "Row 3 Â· Counted: Enter a non-negative whole number";
+        // SAFETY: This private DC uses the same font as a mounted grid.
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let previous = SelectObject(dc, fonts.get(FontRole::Body));
+            let mut metrics = TEXTMETRICW::default();
+            assert_ne!(GetTextMetricsW(dc, &mut metrics), 0);
+            let font = fonts.get(FontRole::Body);
+            let mut measure = Hdc {
+                dc,
+                selected: font,
+                views: &BTreeMap::new(),
+            };
+            let id = TextId::new(0, crate::layout::Slot::Status);
+            let mut status = |width| {
+                crate::layout::grid_status_height(
+                    &mut measure,
+                    id,
+                    Font(font as usize),
+                    text,
+                    width,
+                    96,
+                )
+            };
+            let single = status(1500);
+            let wrapped = status(160);
+            SelectObject(dc, previous);
+            DeleteDC(dc);
+            assert!(single >= metrics.tmHeight);
+            assert!(wrapped >= single + metrics.tmHeight);
+        }
+    }
+
+    #[test]
+    fn multiline_values_preserve_spacing_and_empty_lines() {
+        let draft = "first\n  second\n\n";
+        assert_eq!(native_lines(draft), "first\r\n  second\r\n\r\n");
+        assert_eq!(canonical_lines(&native_lines(draft)), draft);
+        assert_eq!(
+            canonical_lines("first\rsecond\r\nthird"),
+            "first\nsecond\nthird"
+        );
+    }
+}

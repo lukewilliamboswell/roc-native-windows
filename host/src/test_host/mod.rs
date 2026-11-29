@@ -1,0 +1,441 @@
+//! Mount a wire tree in a real, hidden native window and measure the work
+//! each batch does. Budget tests here assert how much native work a change
+//! may cause, while isolating thread-local tracing and ComCtl v6 state.
+
+mod collections;
+mod reconcile;
+
+use crate::display_preferences::DisplayPreferences;
+use crate::surfaces::SurfaceRegistry;
+use crate::view::Surface;
+use crate::wire::{Key, ROOT, Tree};
+use crate::wire_builder::Commands;
+use crate::work::{self, Op, Work};
+use std::collections::{BTreeMap, BTreeSet};
+use windows_sys::Win32::Foundation::HWND;
+
+/// The wire ids of the window declaration and its content root.
+pub(crate) const WINDOW: u32 = 1;
+pub(crate) const CONTENT: u32 = 2;
+
+pub(crate) struct TestHost {
+    pub(crate) tree: Tree,
+    surfaces: SurfaceRegistry,
+    trace: Vec<(Op, usize)>,
+    /// Sync every batch with the full reference walk instead of only what
+    /// changed, as the differential tests' reference does.
+    full: bool,
+}
+
+impl TestHost {
+    /// Mount `build`'s content (children of `CONTENT`) in a window with this
+    /// appearance, exactly as the first `App::apply` does.
+    pub(crate) fn mount(appearance: &str, build: impl FnOnce(&mut Commands)) -> Self {
+        Self::mount_with(appearance, false, build)
+    }
+
+    /// Mount like `mount`, but sync every later batch with the full
+    /// reference walk.
+    pub(crate) fn reference(appearance: &str, build: impl FnOnce(&mut Commands)) -> Self {
+        Self::mount_with(appearance, true, build)
+    }
+
+    fn mount_with(appearance: &str, full: bool, build: impl FnOnce(&mut Commands)) -> Self {
+        crate::window::register_test_class();
+        if ACTIVE_HOSTS.with(|n| {
+            let prev = n.get();
+            n.set(prev + 1);
+            prev == 0
+        }) {
+            work::begin_tracing();
+        }
+        let window = crate::window::create_window("oracle").unwrap();
+        let surfaces = SurfaceRegistry::new(
+            window,
+            "oracle".into(),
+            true,
+            DisplayPreferences {
+                text_scale: 1.0,
+                animations: false,
+            },
+        );
+        let mut host = Self {
+            tree: Tree::new(),
+            surfaces,
+            trace: Vec::new(),
+            full,
+        };
+        host.apply(|c| {
+            c.element(WINDOW, 0, 0, "ui-window")
+                .element(CONTENT, WINDOW, 0, "ui-window-content");
+            if !appearance.is_empty() {
+                c.attr(WINDOW, "appearance", Some(appearance));
+            }
+            build(c);
+        });
+        host
+    }
+
+    /// Apply one batch and sync, as `App::apply` does, and return its work.
+    pub(crate) fn apply(&mut self, edit: impl FnOnce(&mut Commands)) -> Work {
+        let mut batch = Commands::new();
+        edit(&mut batch);
+        work::take_trace();
+        let ((), work) = work::measure(|| {
+            batch.apply(&mut self.tree).unwrap();
+            let changes = self.tree.take_changes();
+            if self.full {
+                self.surfaces.sync(&self.tree).unwrap();
+            } else {
+                self.surfaces.sync_changed(&self.tree, &changes).unwrap();
+            }
+        });
+        self.finish(work)
+    }
+
+    /// Apply a batch of raw commands, failing instead of panicking when
+    /// the tree refuses one.
+    pub(crate) fn try_apply(&mut self, batch: &Commands) -> crate::Result<Work> {
+        self.try_apply_rasters(batch, &[])
+    }
+
+    /// Apply a batch and hand its raster inputs, by wire id, to the
+    /// window before the sync, as `App::flush` does with the batch's
+    /// attachments and finished images. Ids no longer in the tree are
+    /// skipped.
+    pub(crate) fn try_apply_rasters(
+        &mut self,
+        batch: &Commands,
+        rasters: &[(u32, Option<std::sync::Arc<crate::raster::Pixels>>)],
+    ) -> crate::Result<Work> {
+        work::take_trace();
+        let start = Work::now();
+        let applied = batch.apply(&mut self.tree);
+        let changes = self.tree.take_changes();
+        applied?;
+        for (id, pixels) in rasters {
+            if let Some(key) = self.tree.key(*id) {
+                self.surface_mut().set_raster(key, pixels.clone());
+            }
+        }
+        if self.full {
+            self.surfaces.sync(&self.tree)?;
+        } else {
+            self.surfaces.sync_changed(&self.tree, &changes)?;
+        }
+        Ok(self.finish(Work::since(start)))
+    }
+
+    /// Sync again with no change.
+    pub(crate) fn resync(&mut self) -> Work {
+        self.apply(|_| {})
+    }
+
+    /// Scroll the window one line down, as WM_VSCROLL does.
+    pub(crate) fn scroll_line(&mut self) -> Work {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SB_LINEDOWN;
+        work::take_trace();
+        let key = self.window_key();
+        let tree = &self.tree;
+        let surface = self.surfaces.at_mut(key).unwrap();
+        let ((), work) = work::measure(|| surface.scroll(tree, SB_LINEDOWN as u16, None).unwrap());
+        self.finish(work)
+    }
+
+    /// Scroll the window to `position`, as dragging the thumb there does.
+    pub(crate) fn scroll_to(&mut self, position: i32) -> Work {
+        work::take_trace();
+        let key = self.window_key();
+        let surface = self.surfaces.at_mut(key).unwrap();
+        let (_, work) = work::measure(|| surface.scroll_for_tests(position).unwrap());
+        self.finish(work)
+    }
+
+    /// Arrange the window again with no change, as a resize to the same
+    /// size does.
+    pub(crate) fn arrange(&mut self) -> Work {
+        work::take_trace();
+        let key = self.window_key();
+        let tree = &self.tree;
+        let surface = self.surfaces.at_mut(key).unwrap();
+        let ((), work) = work::measure(|| surface.arrange(tree).unwrap());
+        self.finish(work)
+    }
+
+    /// Show the window in front and let it paint.
+    pub(crate) fn show(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+        };
+        // SAFETY: The test window is live on this thread.
+        unsafe {
+            ShowWindow(self.window(), SW_SHOWNORMAL);
+            SetForegroundWindow(self.window());
+        }
+        self.pump();
+    }
+
+    /// Dispatch every queued message, so pending paints happen, and wait
+    /// for the compositor to present them.
+    pub(crate) fn pump(&self) {
+        use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        for _ in 0..3 {
+            let mut message = MSG::default();
+            // SAFETY: Drain this thread's own queue.
+            unsafe {
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                DwmFlush();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+
+    /// Repaint the whole window and every child from scratch.
+    pub(crate) fn repaint(&self) {
+        use windows_sys::Win32::Graphics::Gdi::{
+            RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+        };
+        crate::native::redraw(
+            self.window(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        self.pump();
+    }
+
+    /// The client area's pixels as the screen shows them.
+    pub(crate) fn screen(&self) -> (i32, i32, Vec<u32>) {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+            CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GdiFlush, GetDC, ReleaseDC, SRCCOPY,
+            SelectObject,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        // SAFETY: The window is live; every DC and bitmap is released below.
+        // The scrollbar is outside the client area, so this is the content
+        // and the status bar only.
+        unsafe {
+            GetClientRect(self.window(), &mut client);
+            ClientToScreen(self.window(), &mut origin);
+            let (width, height) = (client.right.max(1), client.bottom.max(1));
+            let screen = GetDC(std::ptr::null_mut());
+            let memory = CreateCompatibleDC(screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..BITMAPINFOHEADER::default()
+                },
+                ..BITMAPINFO::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                memory,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            let previous = SelectObject(memory, bitmap);
+            BitBlt(
+                memory, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY,
+            );
+            GdiFlush();
+            let pixels =
+                std::slice::from_raw_parts(bits.cast::<u32>(), (width * height) as usize).to_vec();
+            SelectObject(memory, previous);
+            crate::native::delete_object(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            (width, height, pixels)
+        }
+    }
+
+    /// The wire ids of the mounted controls among `ids`, in the window's
+    /// sibling z-order (which is also the tab order), topmost first.
+    pub(crate) fn z_order(&self, ids: &[u32]) -> Vec<u32> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT, GetWindow};
+        let by_handle: std::collections::BTreeMap<usize, u32> = ids
+            .iter()
+            .filter_map(|&id| {
+                let key = self.tree.key(id)?;
+                Some((self.surface().spec_handle(key)? as usize, id))
+            })
+            .collect();
+        let mut order = Vec::new();
+        // SAFETY: Walk this thread's live child windows.
+        let mut child = unsafe { GetWindow(self.window(), GW_CHILD) };
+        while !child.is_null() {
+            if let Some(&id) = by_handle.get(&(child as usize)) {
+                order.push(id);
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+        order
+    }
+
+    /// A control's rectangle in its parent's client coordinates.
+    pub(crate) fn rect(&self, id: u32) -> (i32, i32, i32, i32) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::MapWindowPoints;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut rect = RECT::default();
+        // SAFETY: The control is live on this thread; a RECT is two POINTs.
+        unsafe {
+            GetWindowRect(self.handle(id), &mut rect);
+            MapWindowPoints(
+                std::ptr::null_mut(),
+                self.window(),
+                (&mut rect as *mut RECT).cast(),
+                2,
+            );
+        }
+        (
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        )
+    }
+
+    fn finish(&mut self, work: Work) -> Work {
+        self.trace = work::take_trace();
+        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+            eprintln!("work: {work}");
+        }
+        work
+    }
+
+    /// A single `ui-window` declares the app's first window, keyed `ROOT`.
+    fn window_key(&self) -> Key {
+        ROOT
+    }
+
+    /// Every element and text node in the tree.
+    pub(crate) fn nodes(&self) -> u64 {
+        self.tree.nodes().count() as u64
+    }
+
+    pub(crate) fn surface(&self) -> &Surface {
+        self.surfaces.at(self.window_key()).unwrap()
+    }
+
+    pub(crate) fn surface_mut(&mut self) -> &mut Surface {
+        let key = self.window_key();
+        self.surfaces.at_mut(key).unwrap()
+    }
+
+    /// Run `f` and return the work it did, as `apply` does for a batch.
+    pub(crate) fn measure(&mut self, f: impl FnOnce(&mut Self)) -> Work {
+        work::take_trace();
+        let ((), work) = work::measure(|| f(self));
+        self.finish(work)
+    }
+
+    /// The native control mounted for a wire id.
+    pub(crate) fn handle(&self, id: u32) -> HWND {
+        let key = self.tree.key(id).unwrap();
+        self.surface().spec_handle(key).unwrap()
+    }
+
+    pub(crate) fn window(&self) -> HWND {
+        self.surfaces.handle(self.window_key()).unwrap()
+    }
+
+    /// The windows the last batch touched with `op`.
+    pub(crate) fn touched(&self, op: Op) -> BTreeSet<usize> {
+        self.trace
+            .iter()
+            .filter(|(traced, _)| *traced == op)
+            .map(|&(_, hwnd)| hwnd)
+            .collect()
+    }
+}
+
+thread_local! {
+    static ACTIVE_HOSTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for TestHost {
+    fn drop(&mut self) {
+        self.surfaces.shutdown();
+        let last = ACTIVE_HOSTS.with(|n| {
+            let next = n.get().saturating_sub(1);
+            n.set(next);
+            next == 0
+        });
+        if last {
+            work::end_tracing();
+            crate::native::clear_test_state();
+            crate::theme::reset_class_cache();
+            crate::accessibility::disconnect_retired();
+        }
+    }
+}
+
+/// Use the app manifest's Common Controls 6 on this thread, as the
+/// shipped executable does. The test binary carries no manifest.
+pub(crate) fn common_controls_v6() {
+    use std::sync::OnceLock;
+    #[repr(C)]
+    struct ActivationContext {
+        size: u32,
+        flags: u32,
+        source: *const u16,
+        architecture: u16,
+        language: u16,
+        assembly_directory: *const u16,
+        resource_name: *const u16,
+        application_name: *const u16,
+        module: *mut std::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateActCtxW(context: *const ActivationContext) -> isize;
+        fn ActivateActCtx(context: isize, cookie: *mut usize) -> i32;
+    }
+    static CONTEXT: OnceLock<isize> = OnceLock::new();
+    thread_local! {
+        static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if ACTIVE.with(|active| active.replace(true)) {
+        return;
+    }
+    let context = *CONTEXT.get_or_init(|| {
+        let manifest = crate::win32::wide(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/windows/windows.manifest"
+        ));
+        let request = ActivationContext {
+            size: std::mem::size_of::<ActivationContext>() as u32,
+            flags: 0,
+            source: manifest.as_ptr(),
+            architecture: 0,
+            language: 0,
+            assembly_directory: std::ptr::null(),
+            resource_name: std::ptr::null(),
+            application_name: std::ptr::null(),
+            module: std::ptr::null_mut(),
+        };
+        // SAFETY: The request and its path outlive the call.
+        let context = unsafe { CreateActCtxW(&request) };
+        assert_ne!(context, -1, "{}", std::io::Error::last_os_error());
+        context
+    });
+    let mut cookie = 0;
+    // SAFETY: The context lives for the process; the thread never deactivates it.
+    assert_ne!(unsafe { ActivateActCtx(context, &mut cookie) }, 0);
+}

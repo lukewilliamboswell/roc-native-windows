@@ -49,7 +49,7 @@ pub(crate) fn create(owner: HWND, route: WNDPROC, title: &str) -> Result<HWND> {
         class: 0,
         title: 0,
     };
-    let title = crate::view::wide(title);
+    let title = crate::win32::wide(title);
     // SAFETY: The aligned template and title live across the native calls,
     // and the owner and message procedure are on this UI thread.
     unsafe {
@@ -334,9 +334,7 @@ pub(crate) fn takes_escape(focus: HWND, message: &MSG) -> bool {
     }
 }
 
-fn last_error(operation: &str) -> String {
-    format!("{operation}: {}", std::io::Error::last_os_error())
-}
+use crate::win32::last_error;
 
 #[cfg(test)]
 mod tests {
