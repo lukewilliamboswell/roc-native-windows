@@ -706,14 +706,15 @@ pub(crate) mod native {
     }
 
     /// Antialiased BGRA pixels for the track rectangle, composited over the
-    /// background, in top-down rows.
-    pub(crate) fn switch_pixels(
+    /// background, in top-down rows, written into a reusable thread-local buffer.
+    pub(crate) fn with_switch_pixels<R>(
         layout: &SwitchLayout,
         colors: SwitchColors,
         background: COLORREF,
         on: bool,
         stroke: f32,
-    ) -> Vec<u32> {
+        f: impl FnOnce(&[u32]) -> R,
+    ) -> R {
         let track = layout.track;
         let (width, height) = (track.right - track.left, track.bottom - track.top);
         let radius = height as f32 / 2.0;
@@ -734,30 +735,54 @@ pub(crate) mod native {
         };
         let base = background.to_le_bytes().map(f32::from);
         let base = [base[0], base[1], base[2]];
-        let mut pixels = Vec::with_capacity((width.max(0) * height.max(0)) as usize);
-        for row in 0..height {
-            for column in 0..width {
-                let x = (track.left + column) as f32 + 0.5;
-                let y = (track.top + row) as f32 + 0.5;
-                let nearest = x.clamp(ends.0, ends.1);
-                let edge = ((x - nearest).powi(2) + (y - middle).powi(2)).sqrt() - radius;
-                let mut color = if on {
-                    blend(base, colors.on, coverage(edge))
-                } else {
-                    let ring = coverage(edge) - coverage(edge + stroke);
-                    blend(base, colors.off, ring)
-                };
-                let thumb_edge = ((x - thumb_center.0).powi(2) + (y - thumb_center.1).powi(2))
-                    .sqrt()
-                    - thumb_radius;
-                let knob = if on { colors.thumb } else { colors.off };
-                color = blend(color, knob, coverage(thumb_edge));
-                // COLORREF is red-first; a DIB pixel is blue-first.
-                let [red, green, blue] = color.map(|channel| channel.round() as u8);
-                pixels.push(u32::from_le_bytes([blue, green, red, 0]));
+        let count = (width.max(0) * height.max(0)) as usize;
+        CANVAS_BGR.with(|scratch| {
+            let mut pixels = scratch.borrow_mut();
+            pixels.clear();
+            pixels.reserve(count);
+            for row in 0..height {
+                for column in 0..width {
+                    let x = (track.left + column) as f32 + 0.5;
+                    let y = (track.top + row) as f32 + 0.5;
+                    let nearest = x.clamp(ends.0, ends.1);
+                    let edge = ((x - nearest).powi(2) + (y - middle).powi(2)).sqrt() - radius;
+                    let mut color = if on {
+                        blend(base, colors.on, coverage(edge))
+                    } else {
+                        let ring = coverage(edge) - coverage(edge + stroke);
+                        blend(base, colors.off, ring)
+                    };
+                    let thumb_edge = ((x - thumb_center.0).powi(2) + (y - thumb_center.1).powi(2))
+                        .sqrt()
+                        - thumb_radius;
+                    let knob = if on { colors.thumb } else { colors.off };
+                    color = blend(color, knob, coverage(thumb_edge));
+                    // COLORREF is red-first; a DIB pixel is blue-first.
+                    let [red, green, blue] = color.map(|channel| channel.round() as u8);
+                    pixels.push(u32::from_le_bytes([blue, green, red, 0]));
+                }
             }
-        }
-        pixels
+            let result = f(&pixels);
+            if pixels.capacity() > MAX_SCRATCH_PIXELS {
+                pixels.clear();
+                pixels.shrink_to_fit();
+            }
+            result
+        })
+    }
+
+    /// Antialiased BGRA pixels for the track rectangle, for tests.
+    #[cfg(test)]
+    pub(crate) fn switch_pixels(
+        layout: &SwitchLayout,
+        colors: SwitchColors,
+        background: COLORREF,
+        on: bool,
+        stroke: f32,
+    ) -> Vec<u32> {
+        with_switch_pixels(layout, colors, background, on, stroke, |pixels| {
+            pixels.to_vec()
+        })
     }
 
     /// Black or white, whichever reads better on a fill. The better of the
@@ -928,14 +953,20 @@ pub(crate) mod native {
         pixels: Vec<[f32; 3]>,
     }
 
+    const MAX_SCRATCH_PIXELS: usize = 262_144;
+    const MAX_BACKBUFFER_PIXELS: i64 = 1_048_576;
+
     impl Canvas {
         pub(crate) fn new(area: RECT, background: COLORREF) -> Self {
             let (width, height) = (area.right - area.left, area.bottom - area.top);
+            let count = (width.max(0) * height.max(0)) as usize;
             let base = background.to_le_bytes().map(f32::from);
-            Self {
-                area,
-                pixels: vec![[base[0], base[1], base[2]]; (width.max(0) * height.max(0)) as usize],
-            }
+            let mut pixels = CANVAS_PIXELS
+                .with(|pool| pool.borrow_mut().take())
+                .unwrap_or_default();
+            pixels.clear();
+            pixels.resize(count, [base[0], base[1], base[2]]);
+            Self { area, pixels }
         }
 
         /// Fill a rounded rectangle; a radius of half the shorter side makes
@@ -1001,15 +1032,40 @@ pub(crate) mod native {
             u32::from_le_bytes([red, green, blue, 0])
         }
 
-        /// Blue-first DIB pixels in top-down rows.
-        pub(crate) fn bgr(&self) -> Vec<u32> {
-            self.pixels
-                .iter()
-                .map(|pixel| {
+        /// Blue-first DIB pixels in top-down rows, written into a reusable thread-local buffer.
+        pub(crate) fn with_bgr<R>(&self, f: impl FnOnce(&[u32]) -> R) -> R {
+            CANVAS_BGR.with(|scratch| {
+                let mut pixels = scratch.borrow_mut();
+                pixels.clear();
+                pixels.reserve(self.pixels.len());
+                pixels.extend(self.pixels.iter().map(|pixel| {
                     let [red, green, blue] = pixel.map(|channel| channel.round() as u8);
                     u32::from_le_bytes([blue, green, red, 0])
-                })
-                .collect()
+                }));
+                let result = f(&pixels);
+                if pixels.capacity() > MAX_SCRATCH_PIXELS {
+                    pixels.clear();
+                    pixels.shrink_to_fit();
+                }
+                result
+            })
+        }
+
+        /// Blue-first DIB pixels in top-down rows, for tests.
+        #[cfg(test)]
+        pub(crate) fn bgr(&self) -> Vec<u32> {
+            self.with_bgr(|pixels| pixels.to_vec())
+        }
+    }
+
+    impl Drop for Canvas {
+        fn drop(&mut self) {
+            if self.pixels.capacity() <= MAX_SCRATCH_PIXELS {
+                let reused = std::mem::take(&mut self.pixels);
+                CANVAS_PIXELS.with(|pool| {
+                    let _ = pool.borrow_mut().replace(reused);
+                });
+            }
         }
     }
 
@@ -1278,6 +1334,11 @@ pub(crate) mod native {
     thread_local! {
         static BACK_BUFFER: std::cell::RefCell<Option<BackBuffer>> =
             const { std::cell::RefCell::new(None) };
+        /// Reusable pixel scratch buffers for custom-painted controls.
+        static CANVAS_PIXELS: std::cell::RefCell<Option<Vec<[f32; 3]>>> =
+            const { std::cell::RefCell::new(None) };
+        static CANVAS_BGR: std::cell::RefCell<Vec<u32>> =
+            const { std::cell::RefCell::new(Vec::new()) };
         /// The caption being painted, reused so a paint allocates nothing.
         static CAPTION: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1311,6 +1372,14 @@ pub(crate) mod native {
                 (paint.take().unwrap())(memory);
                 BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
                 RestoreDC(memory, saved);
+                // Release an oversized high-water bitmap once normal paints resume.
+                if let Some(existing) = back.as_ref() {
+                    let existing_area = i64::from(existing.width) * i64::from(existing.height);
+                    let used_area = i64::from(width) * i64::from(height);
+                    if existing_area > MAX_BACKBUFFER_PIXELS && used_area * 4 < existing_area {
+                        *back = None;
+                    }
+                }
             });
             if let Some(paint) = paint {
                 paint(dc);

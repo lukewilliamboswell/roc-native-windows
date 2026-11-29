@@ -158,7 +158,8 @@ mod native {
     static NEXT_ARTIFACT: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn screenshot(hwnd: HWND, destination: &Path) -> Result<()> {
-        let frame = grab(hwnd)?;
+        let mut buffers = None;
+        let frame = grab(hwnd, &mut buffers)?;
         let path = destination.to_path_buf();
         let worker = thread::Builder::new()
             .name("roc-spec-png".into())
@@ -180,6 +181,7 @@ mod native {
         sender: Option<SyncSender<Sample>>,
         worker: Option<JoinHandle<Result<()>>>,
         canvas: Option<(u32, u32)>,
+        buffers: Option<(u32, u32, Dib, Dib)>,
     }
 
     impl Recorder {
@@ -201,6 +203,7 @@ mod native {
                 sender: Some(sender),
                 worker: Some(worker),
                 canvas: None,
+                buffers: None,
             })
         }
 
@@ -208,7 +211,7 @@ mod native {
             if !self.clock.due(elapsed)? {
                 return Ok(());
             }
-            let frame = grab(hwnd)?;
+            let frame = grab(hwnd, &mut self.buffers)?;
             let size = (frame.width, frame.height);
             if *self.canvas.get_or_insert(size) != size {
                 return Err("the window changed size during GIF recording".into());
@@ -246,7 +249,7 @@ mod native {
         }
     }
 
-    fn grab(hwnd: HWND) -> Result<Frame> {
+    fn grab(hwnd: HWND, buffers: &mut Option<(u32, u32, Dib, Dib)>) -> Result<Frame> {
         let mut rect = RECT::default();
         // SAFETY: The runner supplies its own HWND, live on the calling thread.
         unsafe {
@@ -263,7 +266,16 @@ mod native {
             .checked_mul(height as usize)
             .filter(|&pixels| (1..=MAX_PIXELS).contains(&pixels))
             .ok_or("capture requires a nonempty client area of at most 2,073,600 pixels")?;
-        let bitmap = Dib::new(width, height)?;
+        if !matches!(buffers, Some((w, h, _, _)) if *w == width && *h == height) {
+            *buffers = None;
+            *buffers = Some((
+                width,
+                height,
+                Dib::new(width, height)?,
+                Dib::new(width, height)?,
+            ));
+        }
+        let (_, _, bitmap, scratch) = buffers.as_ref().unwrap();
         // SAFETY: The compatible DC selects a DIB large enough for this window.
         // Painting is synchronous and GdiFlush completes drawing before reading.
         let mut bgra = unsafe {
@@ -289,7 +301,7 @@ mod native {
             if RestoreDC(bitmap.dc, saved) == 0 {
                 return Err(last_error("restore app capture device context"));
             }
-            paint_children(hwnd, bitmap.dc, width as i32, height as i32)?;
+            paint_children(hwnd, bitmap.dc, scratch, width as i32, height as i32)?;
             if GdiFlush() == 0 {
                 return Err(last_error("flush app window capture"));
             }
@@ -305,15 +317,20 @@ mod native {
         })
     }
 
-    fn paint_children(window: HWND, target: HDC, width: i32, height: i32) -> Result<()> {
-        let scratch = Dib::new(width as u32, height as u32)?;
+    fn paint_children(
+        window: HWND,
+        target: HDC,
+        scratch: &Dib,
+        width: i32,
+        height: i32,
+    ) -> Result<()> {
         let screen = RECT {
             left: 0,
             top: 0,
             right: width,
             bottom: height,
         };
-        paint_descendants(window, window, target, &scratch, screen)
+        paint_descendants(window, window, target, scratch, screen)
     }
 
     /// Print each visible child, then its own children, clipped to every

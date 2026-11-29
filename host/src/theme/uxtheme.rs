@@ -131,6 +131,7 @@ fn allow_dark(hwnd: HWND, dark: bool) {
 
 /// Reread the immersive color policy after Windows changes its app mode.
 pub(crate) fn refresh_policy() {
+    super::paint::clear_button_themes();
     if let Some(refresh) = uxtheme().refresh_policy {
         // SAFETY: The ordinal takes no arguments.
         unsafe { refresh() };

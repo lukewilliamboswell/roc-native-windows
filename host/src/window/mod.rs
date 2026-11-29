@@ -2716,8 +2716,10 @@ mod turn_tests {
         assert_eq!(turn.get(Op::RasterDropped), 0, "{turn}");
         assert_eq!(turn.get(Op::RasterBacklog), n - 64, "{turn}");
         let shown = poll_gallery(&mut app, N, &first);
-        // Every image was published once: one new bitmap each.
-        assert_eq!(shown.get(Op::DeleteObject), u64::from(N), "{shown}");
+        // Every image updated its same-size DIB in place with one invalidation
+        // each and zero GDI bitmap churn.
+        assert_eq!(shown.get(Op::DeleteObject), 0, "{shown}");
+        assert_eq!(shown.get(Op::Invalidate), n, "{shown}");
         assert_eq!(shown.get(Op::SurfaceSync), 1, "{shown}");
         assert_eq!(turn.get(Op::BridgeVisit) + shown.get(Op::BridgeVisit), 0);
 
@@ -2737,7 +2739,8 @@ mod turn_tests {
         assert_eq!(turns.get(Op::RasterQueued), 2 * n, "{turns}");
         assert_eq!(turns.get(Op::RasterDropped), n, "{turns}");
         let shown = poll_gallery(&mut app, N, &first);
-        assert_eq!(shown.get(Op::DeleteObject), n, "{shown}");
+        assert_eq!(shown.get(Op::DeleteObject), 0, "{shown}");
+        assert_eq!(shown.get(Op::Invalidate), n, "{shown}");
         assert_eq!(shown.get(Op::SurfaceSync), 1, "{shown}");
     }
 
@@ -2767,8 +2770,8 @@ mod turn_tests {
                     .unwrap();
                     poll_gallery(&mut app, n, &before);
                     let total = crate::work::Work::since(start);
-                    assert_eq!(total.get(Op::DeleteObject), u64::from(n), "{total}");
-                    assert_eq!(total.get(Op::Invalidate), 2 * u64::from(n), "{total}");
+                    assert_eq!(total.get(Op::DeleteObject), 0, "{total}");
+                    assert_eq!(total.get(Op::Invalidate), u64::from(n), "{total}");
                     syncs.push(total.get(Op::SurfaceSync));
                 }
                 assert!(syncs.iter().all(|&syncs| syncs == 2), "{syncs:?}");

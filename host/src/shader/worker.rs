@@ -3,7 +3,7 @@ use super::native::{Display, Snapshot, Source};
 use crate::Result;
 use crate::raster::{Pixels, decode_asset};
 use crate::shader::bytecode::{MAX_BYTES, Reflection, parameters};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -126,7 +126,11 @@ struct Decoded {
     images: Images,
 }
 
+const MAX_CACHED_ASSETS: usize = 64;
+const MAX_CACHED_PROGRAMS: usize = 64;
+
 fn decode_loop(shared: &Shared) {
+    let mut cache: HashMap<(PathBuf, String), Arc<Pixels>> = HashMap::new();
     loop {
         let (id, job) = {
             let mut state = shared.state.lock().unwrap();
@@ -145,7 +149,21 @@ fn decode_loop(shared: &Shared) {
             if target.is_none() {
                 *target = match &job.sources[index] {
                     Source::NoTexture | Source::Waiting => None,
-                    Source::Asset(name) => Some(decode_asset(&job.assets, name)),
+                    Source::Asset(name) => {
+                        let key = (job.assets.clone(), name.clone());
+                        if let Some(cached) = cache.get(&key) {
+                            Some(Ok(cached.clone()))
+                        } else {
+                            let decoded = decode_asset(&job.assets, name);
+                            if let Ok(pixels) = &decoded {
+                                if cache.len() >= MAX_CACHED_ASSETS {
+                                    cache.clear();
+                                }
+                                cache.insert(key, pixels.clone());
+                            }
+                            Some(decoded)
+                        }
+                    }
                     Source::Raster(data) => Some(Ok(data.clone())),
                 };
             }
@@ -173,8 +191,8 @@ struct View {
 }
 
 impl View {
-    fn new(wanted: Snapshot) -> Self {
-        let program = load_program(&wanted).map(Arc::new);
+    fn new(wanted: Snapshot, programs: &mut HashMap<(PathBuf, String), Arc<Program>>) -> Self {
+        let program = cached_program(&wanted, programs);
         Self {
             wanted,
             preparing: None,
@@ -184,9 +202,13 @@ impl View {
         }
     }
 
-    fn update(&mut self, wanted: Snapshot) {
+    fn update(
+        &mut self,
+        wanted: Snapshot,
+        programs: &mut HashMap<(PathBuf, String), Arc<Program>>,
+    ) {
         if self.wanted.shader != wanted.shader || self.wanted.assets != wanted.assets {
-            self.program = load_program(&wanted).map(Arc::new);
+            self.program = cached_program(&wanted, programs);
         }
         self.wanted = wanted;
     }
@@ -271,8 +293,25 @@ fn take_batch(shared: &Shared) -> Option<(Surfaces<Snapshot>, Surfaces<Decoded>)
     ))
 }
 
+fn cached_program(
+    snapshot: &Snapshot,
+    cache: &mut HashMap<(PathBuf, String), Arc<Program>>,
+) -> Result<Arc<Program>> {
+    let key = (snapshot.assets.clone(), snapshot.shader.clone());
+    if let Some(program) = cache.get(&key) {
+        return Ok(program.clone());
+    }
+    let program = Arc::new(load_program(snapshot)?);
+    if cache.len() >= MAX_CACHED_PROGRAMS {
+        cache.clear();
+    }
+    cache.insert(key, program.clone());
+    Ok(program)
+}
+
 fn render_loop(shared: &Shared) {
     let mut views = Surfaces::<View>::new();
+    let mut programs: HashMap<(PathBuf, String), Arc<Program>> = HashMap::new();
     let mut gpu = None;
     let mut deadline = Instant::now();
     while let Some((mut wanted, mut decoded)) = take_batch(shared) {
@@ -298,9 +337,9 @@ fn render_loop(shared: &Shared) {
             }
             dirty.insert(id);
             if let Some(view) = views.get_mut(&id) {
-                view.update(snapshot);
+                view.update(snapshot, &mut programs);
             } else {
-                views.insert(id, View::new(snapshot));
+                views.insert(id, View::new(snapshot, &mut programs));
             }
         }
         for (id, data) in decoded {

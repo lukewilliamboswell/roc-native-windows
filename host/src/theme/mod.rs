@@ -8,7 +8,7 @@
 
 use crate::style::native::{
     AccentButton, ButtonFace, Canvas, HeaderColors, Palette, RangeColors, Selection, SwitchColors,
-    buffered, progress_fill, slider_fill, switch_layout, switch_pixels,
+    buffered, progress_fill, slider_fill, switch_layout, with_switch_pixels,
 };
 use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};

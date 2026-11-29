@@ -35,6 +35,23 @@ struct Paint {
 struct Bitmap {
     pixels: Arc<Pixels>,
     handle: HBITMAP,
+    bits: *mut std::ffi::c_void,
+}
+
+struct ScratchDc(HDC);
+
+impl Drop for ScratchDc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Thread-local memory DC owned by `ScratchDc`.
+            unsafe { DeleteDC(self.0) };
+        }
+    }
+}
+
+thread_local! {
+    static PICTURE_DC: std::cell::RefCell<Option<ScratchDc>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl Picture {
@@ -71,13 +88,18 @@ impl Picture {
             (Some(current), Some(next)) => !Arc::ptr_eq(current, next),
             _ => true,
         };
+        let mut invalidated = false;
+        let contain_changed = self.state.contain != contain;
         if changed {
             self.state.source = pixels;
-            self.state.image = None;
+            if self.state.source.is_none() {
+                self.state.image = None;
+                self.invalidate();
+                invalidated = true;
+            }
         }
-        if changed || self.state.contain != contain {
+        if contain_changed {
             self.state.contain = contain;
-            self.invalidate();
         }
         let Some(source) = &self.state.source else {
             self.desired = None;
@@ -92,9 +114,13 @@ impl Picture {
                 size,
             });
             if desired.is_none() {
-                self.state.image = Some(Bitmap::new(source.clone())?);
+                self.set_bitmap(source.clone())?;
                 self.invalidate();
+                invalidated = true;
             }
+        }
+        if contain_changed && !invalidated {
+            self.invalidate();
         }
         Ok(())
     }
@@ -111,9 +137,19 @@ impl Picture {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &source))
         {
-            self.state.image = Some(Bitmap::new(image)?);
+            self.set_bitmap(image)?;
             self.invalidate();
         }
+        Ok(())
+    }
+
+    fn set_bitmap(&mut self, pixels: Arc<Pixels>) -> Result<()> {
+        if let Some(existing) = &mut self.state.image
+            && existing.update_in_place(pixels.clone())
+        {
+            return Ok(());
+        }
+        self.state.image = Some(Bitmap::new(pixels)?);
         Ok(())
     }
 
@@ -169,7 +205,30 @@ impl Bitmap {
         unsafe {
             std::ptr::copy_nonoverlapping(pixels.bgra.as_ptr(), bits.cast(), pixels.bgra.len());
         }
-        Ok(Self { pixels, handle })
+        Ok(Self {
+            pixels,
+            handle,
+            bits,
+        })
+    }
+
+    fn update_in_place(&mut self, pixels: Arc<Pixels>) -> bool {
+        if self.pixels.width != pixels.width
+            || self.pixels.height != pixels.height
+            || self.bits.is_null()
+        {
+            return false;
+        }
+        // SAFETY: `self.bits` points to a live 32bpp DIB of identical byte length.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                pixels.bgra.as_ptr(),
+                self.bits.cast(),
+                pixels.bgra.len(),
+            );
+        }
+        self.pixels = pixels;
+        true
     }
 }
 
@@ -236,33 +295,53 @@ unsafe fn paint_image(hwnd: HWND, dc: HDC, state: &Paint, fill: bool) {
         if width <= 0 || height <= 0 {
             return;
         }
-        let source = CreateCompatibleDC(dc);
-        if source.is_null() {
-            return;
+        let blit = |source: HDC| {
+            let previous = SelectObject(source, image.handle);
+            if !previous.is_null() {
+                GdiAlphaBlend(
+                    dc,
+                    x,
+                    y,
+                    width,
+                    height,
+                    source,
+                    0,
+                    0,
+                    image.pixels.width as i32,
+                    image.pixels.height as i32,
+                    BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    },
+                );
+                SelectObject(source, previous);
+            }
+        };
+        let mut painted = false;
+        PICTURE_DC.with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                return;
+            };
+            if slot.is_none() {
+                let created = CreateCompatibleDC(null_mut());
+                if !created.is_null() {
+                    *slot = Some(ScratchDc(created));
+                }
+            }
+            if let Some(scratch) = slot.as_ref() {
+                blit(scratch.0);
+                painted = true;
+            }
+        });
+        if !painted {
+            let source = CreateCompatibleDC(dc);
+            if !source.is_null() {
+                blit(source);
+                DeleteDC(source);
+            }
         }
-        let previous = SelectObject(source, image.handle);
-        if !previous.is_null() {
-            GdiAlphaBlend(
-                dc,
-                x,
-                y,
-                width,
-                height,
-                source,
-                0,
-                0,
-                image.pixels.width as i32,
-                image.pixels.height as i32,
-                BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                },
-            );
-            SelectObject(source, previous);
-        }
-        DeleteDC(source);
     }
 }
 
@@ -285,5 +364,34 @@ mod tests {
             worker_size(&pixels, (16000, 16000), false),
             Some((2048, 2048))
         );
+    }
+
+    #[test]
+    fn same_size_frames_update_dib_in_place_without_reallocating() {
+        let first = Arc::new(Pixels {
+            width: 8,
+            height: 8,
+            bgra: vec![1; 8 * 8 * 4],
+        });
+        let second = Arc::new(Pixels {
+            width: 8,
+            height: 8,
+            bgra: vec![2; 8 * 8 * 4],
+        });
+        let different = Arc::new(Pixels {
+            width: 4,
+            height: 8,
+            bgra: vec![3; 4 * 8 * 4],
+        });
+        let mut bitmap = Bitmap::new(first).unwrap();
+        let handle = bitmap.handle;
+        let (reused, work) = crate::work::measure(|| bitmap.update_in_place(second));
+        assert!(reused);
+        assert_eq!(bitmap.handle, handle);
+        assert_eq!(work.get(crate::work::Op::DeleteObject), 0);
+        // SAFETY: `bitmap.bits` points to the live 8x8x4 DIB buffer.
+        let bytes = unsafe { std::slice::from_raw_parts(bitmap.bits.cast::<u8>(), 8 * 8 * 4) };
+        assert!(bytes.iter().all(|&b| b == 2));
+        assert!(!bitmap.update_in_place(different));
     }
 }

@@ -174,7 +174,7 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
             _ => 0,
         };
         let state = CBS_UNCHECKEDNORMAL + checked + offset;
-        let theme = open(control, w!("Button"));
+        let theme = cached_button_theme(control, colors.dark, open);
         let mut glyph = SIZE { cx: 13, cy: 13 };
         if theme != 0 {
             size_of(theme, dc, part, state, null(), TS_DRAW, &mut glyph);
@@ -188,8 +188,8 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
         };
         if theme != 0 {
             draw(theme, dc, part, state, &box_rect, null());
-            close(theme);
         }
+        let _ = close;
         let mut text_rect = RECT {
             left: box_rect.right + (glyph.cx / 3).max(3),
             ..rect
@@ -255,7 +255,6 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
             palette = palette.disabled(colors.background, switch.high_contrast);
         }
         let stroke = crate::layout::scale(dpi, 1).max(1) as f32;
-        let pixels = switch_pixels(&layout, palette, colors.background, on, stroke);
         let track = layout.track;
         let (width, height) = (track.right - track.left, track.bottom - track.top);
         let info = BITMAPINFO {
@@ -270,20 +269,22 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
             },
             ..BITMAPINFO::default()
         };
-        SetDIBitsToDevice(
-            dc,
-            track.left,
-            track.top,
-            width as u32,
-            height as u32,
-            0,
-            0,
-            0,
-            height as u32,
-            pixels.as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-        );
+        with_switch_pixels(&layout, palette, colors.background, on, stroke, |pixels| {
+            SetDIBitsToDevice(
+                dc,
+                track.left,
+                track.top,
+                width as u32,
+                height as u32,
+                0,
+                0,
+                0,
+                height as u32,
+                pixels.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+            );
+        });
         let text = wide(&window_text(control));
         let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
         let saved = SaveDC(dc);
@@ -353,6 +354,62 @@ fn dpi(hwnd: HWND) -> u32 {
     unsafe { GetDpiForWindow(hwnd) }.max(96)
 }
 
+struct ButtonThemes(BTreeMap<(u32, bool), HTHEME>);
+
+impl Drop for ButtonThemes {
+    fn drop(&mut self) {
+        if let Some(close) = uxtheme::uxtheme().close {
+            for (_, handle) in std::mem::take(&mut self.0) {
+                if handle != 0 {
+                    // SAFETY: Each cached handle came from OpenThemeData on this thread.
+                    unsafe { close(handle) };
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static BUTTON_THEMES: std::cell::RefCell<ButtonThemes> =
+        const { std::cell::RefCell::new(ButtonThemes(BTreeMap::new())) };
+}
+
+pub(super) fn clear_button_themes() {
+    BUTTON_THEMES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(close) = uxtheme::uxtheme().close {
+            for (_, handle) in std::mem::take(&mut cache.0) {
+                if handle != 0 {
+                    // SAFETY: Each cached handle came from OpenThemeData on this thread.
+                    unsafe { close(handle) };
+                }
+            }
+        } else {
+            cache.0.clear();
+        }
+    });
+}
+
+unsafe fn cached_button_theme(
+    control: HWND,
+    dark: bool,
+    open: unsafe extern "system" fn(HWND, PCWSTR) -> HTHEME,
+) -> HTHEME {
+    let key = (dpi(control), dark);
+    BUTTON_THEMES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(&handle) = cache.0.get(&key) {
+            return handle;
+        }
+        // SAFETY: `control` is a live Button HWND on this thread and the class name is static.
+        let handle = unsafe { open(control, w!("Button")) };
+        if handle != 0 {
+            cache.0.insert(key, handle);
+        }
+        handle
+    })
+}
+
 /// Copy a canvas to its area of the DC.
 unsafe fn blit(dc: HDC, canvas: &Canvas) {
     let area = canvas.area;
@@ -360,7 +417,6 @@ unsafe fn blit(dc: HDC, canvas: &Canvas) {
     if width <= 0 || height <= 0 {
         return;
     }
-    let pixels = canvas.bgr();
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -373,23 +429,25 @@ unsafe fn blit(dc: HDC, canvas: &Canvas) {
         },
         ..BITMAPINFO::default()
     };
-    // SAFETY: The pixel buffer holds width * height top-down DIB pixels.
-    unsafe {
-        SetDIBitsToDevice(
-            dc,
-            area.left,
-            area.top,
-            width as u32,
-            height as u32,
-            0,
-            0,
-            0,
-            height as u32,
-            pixels.as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-        );
-    }
+    canvas.with_bgr(|pixels| {
+        // SAFETY: The pixel buffer holds width * height top-down DIB pixels.
+        unsafe {
+            SetDIBitsToDevice(
+                dc,
+                area.left,
+                area.top,
+                width as u32,
+                height as u32,
+                0,
+                0,
+                0,
+                height as u32,
+                pixels.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+            );
+        }
+    });
 }
 
 /// Replace the system-blue selection of a report list view with the
