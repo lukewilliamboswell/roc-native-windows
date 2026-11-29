@@ -384,18 +384,29 @@ pub(super) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
-pub(super) fn save(window: HWND, token: u64, start: u64, len: u64, name: &str) -> Result<()> {
+/// The copy that a Save As runs off the UI thread.
+pub(super) type SaveJob = Box<dyn FnOnce() -> Result<()> + Send>;
+
+/// Ask where to save on the UI thread, and return the copy to run on a
+/// worker, or `None` when the user cancels.
+pub(super) fn save(
+    window: HWND,
+    token: u64,
+    start: u64,
+    len: u64,
+    name: &str,
+) -> Result<Option<SaveJob>> {
     let entry = resolve(token)?;
-    if let Some(destination) = pickers::save(window, name)? {
-        write_range(entry, start, len, || destination.open())?;
-    }
-    Ok(())
+    Ok(pickers::save(window, name)?.map(|destination| -> SaveJob {
+        Box::new(move || write_range(entry, start, len, || destination.open()))
+    }))
 }
 
-pub(super) fn save_to(token: u64, start: u64, len: u64, destination: PathBuf) -> Result<()> {
-    write_range(resolve(token)?, start, len, || {
-        open_fixture_export(&destination)
-    })
+pub(super) fn save_to(token: u64, start: u64, len: u64, destination: PathBuf) -> Result<SaveJob> {
+    let entry = resolve(token)?;
+    Ok(Box::new(move || {
+        write_range(entry, start, len, || open_fixture_export(&destination))
+    }))
 }
 
 fn open_fixture_export(destination: &Path) -> io::Result<File> {

@@ -1,13 +1,13 @@
 use crate::Result;
 use crate::progress::Progress;
-use crate::style::Accent;
+use crate::style::Appearance;
 use crate::wire::{Key, Kind, Tree};
 
 pub(crate) struct WindowDeclaration<'a> {
     pub(crate) content: Key,
     pub(crate) status: Option<StatusDeclaration<'a>>,
     pub(crate) taskbar_progress: Progress,
-    pub(crate) accent: Accent,
+    pub(crate) appearance: Appearance,
 }
 
 pub(crate) struct StatusDeclaration<'a> {
@@ -22,7 +22,7 @@ impl<'a> WindowDeclaration<'a> {
                 content: content_root,
                 status: None,
                 taskbar_progress: Progress::Idle,
-                accent: Accent::default(),
+                appearance: Appearance::default(),
             });
         };
 
@@ -44,7 +44,7 @@ impl<'a> WindowDeclaration<'a> {
             taskbar_progress: Progress::parse(
                 tree.node(wrapper).attr("taskbar-progress").unwrap_or(""),
             )?,
-            accent: Accent::parse(tree.node(wrapper).attr("accent").unwrap_or(""))?,
+            appearance: Appearance::parse(tree.node(wrapper).attr("appearance").unwrap_or(""))?,
         })
     }
 }
@@ -119,9 +119,7 @@ pub(crate) mod native {
         CCS_NOPARENTALIGN, CCS_NORESIZE, SB_GETPARTS, SB_GETTEXTLENGTHW, SB_GETTEXTW, SB_SETPARTS,
         SB_SETTEXTW, STATUSCLASSNAMEW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, HWND_TOP, SendMessageW, WM_SETFONT,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_TOP, SendMessageW};
 
     pub(crate) struct StatusBar {
         pub(crate) handle: HWND,
@@ -140,6 +138,7 @@ pub(crate) mod native {
                 STATUSCLASSNAMEW,
                 (CCS_NORESIZE | CCS_NOPARENTALIGN) as u32,
             )?;
+            crate::theme::attach_painter(handle);
             Ok(Self {
                 handle,
                 primary: String::new(),
@@ -149,9 +148,13 @@ pub(crate) mod native {
             })
         }
 
-        pub(crate) fn update(&mut self, declaration: StatusDeclaration<'_>) {
+        /// Take the declared texts and widths, and say whether any changed.
+        /// They reach the native bar at the next `arrange`.
+        pub(crate) fn update(&mut self, declaration: StatusDeclaration<'_>) -> bool {
+            let mut changed = false;
             if self.primary != declaration.primary {
                 self.primary = declaration.primary.into();
+                changed = true;
             }
             if !self
                 .trailing
@@ -164,12 +167,14 @@ pub(crate) mod native {
                     .into_iter()
                     .map(|(text, width)| (text.into(), width))
                     .collect();
+                changed = true;
             }
+            changed
         }
 
         pub(crate) fn font(&self, font: HFONT) {
             // SAFETY: The child status bar and its new font are live.
-            unsafe { SendMessageW(self.handle, WM_SETFONT, font as usize, 0) };
+            crate::native::set_font(self.handle, font, false);
         }
 
         pub(crate) fn arrange(
@@ -290,8 +295,8 @@ mod tests {
         add_element(&mut tree, 3, 1, "ui-status-bar");
         add_element(&mut tree, 4, 3, "ui-status-part");
         let window = WindowDeclaration::read(&tree, Some(1), ROOT).unwrap();
-        assert_eq!(window.content, tree.node(1).children[0]);
-        assert!(window.accent == Accent::default());
+        assert_eq!(window.content, *tree.node(1).children.first().unwrap());
+        assert_eq!(window.appearance, Appearance::default());
         let status = window.status.unwrap();
         assert_eq!(status.primary, "");
         assert_eq!(status.trailing, vec![("", 128)]);

@@ -59,7 +59,7 @@ pub(crate) fn create(owner: HWND, route: WNDPROC, title: &str) -> Result<HWND> {
             return Err(last_error("create the owned dialog"));
         }
         let previous = GetWindowLongPtrW(dialog, GWLP_WNDPROC);
-        if previous == 0 || SetPropW(dialog, NATIVE_PROC, previous as _) == 0 {
+        if previous == 0 || !crate::native::set_prop(dialog, NATIVE_PROC, previous as _) {
             let error = last_error("remember the native dialog procedure");
             DestroyWindow(dialog);
             return Err(error);
@@ -73,7 +73,7 @@ pub(crate) fn create(owner: HWND, route: WNDPROC, title: &str) -> Result<HWND> {
             DestroyWindow(dialog);
             return Err(error);
         }
-        if SetWindowTextW(dialog, title.as_ptr()) == 0 {
+        if !crate::native::set_text(dialog, &title) {
             let error = last_error("set the native dialog title");
             DestroyWindow(dialog);
             return Err(error);
@@ -146,7 +146,7 @@ pub(crate) fn position(dialog: HWND, owner: HWND, desired_client: (i32, i32)) ->
             info.rcWork,
             (frame.right - frame.left, frame.bottom - frame.top),
         );
-        if SetWindowPos(
+        if !crate::native::set_window_pos(
             dialog,
             null_mut(),
             x,
@@ -154,8 +154,7 @@ pub(crate) fn position(dialog: HWND, owner: HWND, desired_client: (i32, i32)) ->
             width,
             height,
             SWP_NOACTIVATE | SWP_NOZORDER,
-        ) == 0
-        {
+        ) {
             return Err(last_error("place the owned dialog"));
         }
         Ok(())

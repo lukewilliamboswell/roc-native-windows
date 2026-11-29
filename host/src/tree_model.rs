@@ -3,7 +3,7 @@
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const MAX_NODES: usize = 4096;
+pub(crate) const MAX_NODES: usize = 16_384;
 const MAX_DEPTH: usize = 64;
 const MAX_KEY_BYTES: usize = 1024;
 const MAX_LABEL_UNITS: usize = 1024;
@@ -14,6 +14,23 @@ pub(crate) struct TreeItem {
     pub(crate) label: String,
     pub(crate) parent: Option<String>,
     pub(crate) expanded: bool,
+}
+
+impl TreeItem {
+    /// Refuse a key or label the native tree cannot hold.
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.key.is_empty() || self.key.len() > MAX_KEY_BYTES || self.key.contains('\0') {
+            return Err(format!(
+                "tree keys need 1 to {MAX_KEY_BYTES} bytes without NUL"
+            ));
+        }
+        if self.label.encode_utf16().count() > MAX_LABEL_UNITS || self.label.contains('\0') {
+            return Err(format!(
+                "tree labels can have at most {MAX_LABEL_UNITS} UTF-16 units without NUL"
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Node {
@@ -37,16 +54,7 @@ impl TreeModel {
         let mut model = Self::default();
         let mut order = Vec::with_capacity(items.len());
         for item in items {
-            if item.key.is_empty() || item.key.len() > MAX_KEY_BYTES || item.key.contains('\0') {
-                return Err(format!(
-                    "tree keys need 1 to {MAX_KEY_BYTES} bytes without NUL"
-                ));
-            }
-            if item.label.encode_utf16().count() > MAX_LABEL_UNITS || item.label.contains('\0') {
-                return Err(format!(
-                    "tree labels can have at most {MAX_LABEL_UNITS} UTF-16 units without NUL"
-                ));
-            }
+            item.check()?;
             let key = item.key.clone();
             order.push(key.clone());
             if model
@@ -98,6 +106,25 @@ impl TreeModel {
             return Err("tree parents contain a cycle".into());
         }
         Ok(model)
+    }
+
+    /// Give an existing item a new label and expansion in place, as a
+    /// change that keeps every key and parent does (data-8), and return the
+    /// item it replaced.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn update(&mut self, item: TreeItem) -> TreeItem {
+        let node = self.nodes.get_mut(&item.key).expect("a mounted tree item");
+        debug_assert_eq!(node.item.parent, item.parent);
+        std::mem::replace(&mut node.item, item)
+    }
+
+    /// How many ancestors an item has.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn depth(&self, key: &str) -> usize {
+        std::iter::successors(self.nodes[key].item.parent.as_deref(), |key| {
+            self.nodes[*key].item.parent.as_deref()
+        })
+        .count()
     }
 
     pub(crate) fn is_branch(&self, key: &str) -> bool {

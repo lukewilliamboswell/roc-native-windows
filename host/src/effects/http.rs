@@ -1,12 +1,12 @@
 use super::http_policy::{Policy, Target};
-use super::{MAX_TIMEOUT, Result, put_string, tagged};
+use super::{MAX_TIMEOUT, Result, Stop, put_string, tagged};
 use crate::wire::Reader;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::UI::Shell::UrlCombineW;
@@ -15,7 +15,7 @@ const MAX_BODY: usize = 16 << 20;
 const MAX_HEADERS: usize = 256 << 10;
 const MAX_REDIRECTS: usize = 20;
 
-pub(super) type Transport = fn(Request, Target, &Policy, &AtomicBool, &dyn Fn(Vec<u8>)) -> Vec<u8>;
+pub(super) type Transport = fn(Request, Target, &Policy, &Stop, &dyn Fn(Vec<u8>)) -> Vec<u8>;
 
 thread_local! {
     static TRANSPORT: Cell<Option<Transport>> = const { Cell::new(None) };
@@ -103,7 +103,7 @@ impl Request {
         self,
         target: Target,
         policy: &Policy,
-        stop: &AtomicBool,
+        stop: &Stop,
         report: &dyn Fn(Vec<u8>),
     ) -> Vec<u8> {
         match self.fetch(target, policy, stop, report) {
@@ -122,7 +122,7 @@ impl Request {
         &self,
         mut target: Target,
         policy: &Policy,
-        stop: &AtomicBool,
+        stop: &Stop,
         report: &dyn Fn(Vec<u8>),
     ) -> io::Result<Vec<u8>> {
         if !policy.admits(&target) {
@@ -169,7 +169,7 @@ impl Request {
         method: &str,
         deadline: Instant,
         policy: &Policy,
-        stop: &AtomicBool,
+        stop: &Stop,
         report: &dyn Fn(Vec<u8>),
     ) -> io::Result<Hop> {
         let hostname = wide(&target.origin.host)?;
@@ -197,15 +197,18 @@ impl Request {
             } else {
                 0
             };
-            let request = Handle::new(WinHttpOpenRequest(
-                connection.0,
-                wire_method.as_ptr(),
-                path.as_ptr(),
-                null(),
-                null(),
-                null(),
-                secure | refresh,
-            ))?;
+            let request = Guarded::new(
+                Handle::new(WinHttpOpenRequest(
+                    connection.0,
+                    wire_method.as_ptr(),
+                    path.as_ptr(),
+                    null(),
+                    null(),
+                    null(),
+                    secure | refresh,
+                ))?,
+                stop,
+            )?;
             let mut disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
             if self.credentials == 1 {
                 disabled |= WINHTTP_DISABLE_COOKIES;
@@ -391,7 +394,7 @@ fn redirect_method(status: u16, method: &str) -> &str {
     }
 }
 
-fn remaining(deadline: Instant, stop: &AtomicBool) -> io::Result<i32> {
+fn remaining(deadline: Instant, stop: &Stop) -> io::Result<i32> {
     if stop.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -436,6 +439,52 @@ impl Drop for Handle {
             WinHttpCloseHandle(self.0);
         }
     }
+}
+
+/// A request handle that `Stop::cancel` may close from the UI thread to
+/// abort the blocking call using it. Whoever takes the handle back from the
+/// stop closes it, exactly once.
+struct Guarded<'a> {
+    request: std::mem::ManuallyDrop<Handle>,
+    stop: &'a Stop,
+}
+
+impl<'a> Guarded<'a> {
+    fn new(request: Handle, stop: &'a Stop) -> io::Result<Self> {
+        if !stop.guard(request.0 as usize, close_request) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "HTTP request cancelled",
+            ));
+        }
+        Ok(Self {
+            request: std::mem::ManuallyDrop::new(request),
+            stop,
+        })
+    }
+}
+
+impl std::ops::Deref for Guarded<'_> {
+    type Target = Handle;
+
+    fn deref(&self) -> &Handle {
+        &self.request
+    }
+}
+
+impl Drop for Guarded<'_> {
+    fn drop(&mut self) {
+        if self.stop.unguard() {
+            // SAFETY: The stop gave the handle back, so nothing else closes it.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.request) };
+        }
+    }
+}
+
+fn close_request(handle: usize) {
+    // SAFETY: WinHTTP documents closing a request handle from another thread
+    // as the way to cancel a synchronous call blocked on it.
+    unsafe { WinHttpCloseHandle(handle as *mut c_void) };
 }
 
 fn response_headers(request: &Handle) -> io::Result<String> {
@@ -600,7 +649,59 @@ mod tests {
             progress: Duration::ZERO,
         };
         let target = request.target().unwrap();
-        request.run(target, policy, &AtomicBool::new(false), &|_| {})
+        request.run(target, policy, &Stop::default(), &|_| {})
+    }
+
+    // effects-1: cancelling used to set a flag the worker checked only
+    // between blocking WinHTTP calls, so a stalled server held the thread
+    // for the whole request timeout. Closing the request handle wakes it.
+    #[test]
+    fn cancel_unblocks_a_request_the_server_never_answers() {
+        let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin = format!("http://{}", host.local_addr().unwrap());
+        let policy = Policy::parse(
+            format!(
+                "roc-windows-capabilities 1
+{origin}"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let stop = std::sync::Arc::new(Stop::default());
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = {
+            let stop = std::sync::Arc::clone(&stop);
+            thread::spawn(move || {
+                let request = Request {
+                    method: "GET".into(),
+                    url: format!("{origin}/stall"),
+                    headers: Vec::new(),
+                    body: String::new(),
+                    timeout: 20_000,
+                    cache: 1,
+                    credentials: 1,
+                    progress: Duration::ZERO,
+                };
+                let target = request.target().unwrap();
+                let started = Instant::now();
+                let result = request.run(target, &policy, &stop, &|_| {});
+                done.send(started.elapsed()).unwrap();
+                result
+            })
+        };
+        // Accept and read the request, then never answer.
+        let (socket, _) = host.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&socket).read_line(&mut line).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        stop.cancel();
+        let elapsed = finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the cancelled request kept blocking");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        let result = worker.join().unwrap();
+        assert_eq!(result.first(), Some(&2), "{result:?}");
+        drop(socket);
     }
 
     #[test]

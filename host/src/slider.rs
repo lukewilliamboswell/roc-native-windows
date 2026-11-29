@@ -29,6 +29,7 @@ pub(crate) mod native {
     use crate::Result;
     use crate::wire::Node;
     use windows_sys::Win32::Foundation::HWND;
+
     use windows_sys::Win32::UI::Controls::{
         TBM_SETLINESIZE, TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN,
     };
@@ -60,11 +61,11 @@ pub(crate) mod native {
                 // SAFETY: These synchronous messages take signed position values, not pointers.
                 unsafe {
                     if range.min > self.range.map_or(100, |prior| prior.max) {
-                        SendMessageW(hwnd, TBM_SETRANGEMAX, 0, range.max as isize);
-                        SendMessageW(hwnd, TBM_SETRANGEMIN, 1, range.min as isize);
+                        crate::native::send_repaint(hwnd, TBM_SETRANGEMAX, 0, range.max as isize);
+                        crate::native::send_repaint(hwnd, TBM_SETRANGEMIN, 1, range.min as isize);
                     } else {
-                        SendMessageW(hwnd, TBM_SETRANGEMIN, 0, range.min as isize);
-                        SendMessageW(hwnd, TBM_SETRANGEMAX, 1, range.max as isize);
+                        crate::native::send_repaint(hwnd, TBM_SETRANGEMIN, 0, range.min as isize);
+                        crate::native::send_repaint(hwnd, TBM_SETRANGEMAX, 1, range.max as isize);
                     }
                     SendMessageW(hwnd, TBM_SETLINESIZE, 0, range.step as isize);
                 }
@@ -92,8 +93,10 @@ pub(crate) mod native {
         }
 
         pub(crate) fn propose(hwnd: HWND, value: i32) {
-            // SAFETY: The value is a signed position; the control clamps it to its native range.
-            unsafe { SendMessageW(hwnd, TBM_SETPOS, 1, value as isize) };
+            // The value is a signed position; the control clamps it to its native range.
+            crate::native::send_repaint(hwnd, TBM_SETPOS, 1, value as isize);
+            // A custom thumb is wider than the area the trackbar repaints.
+            crate::native::invalidate(hwnd, false);
         }
     }
 }

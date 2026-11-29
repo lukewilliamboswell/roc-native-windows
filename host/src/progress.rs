@@ -81,7 +81,7 @@ pub(crate) mod native {
     impl ProgressBar {
         pub(crate) fn initialize(hwnd: HWND) {
             // SAFETY: The determinate progress bar belongs to this window thread.
-            unsafe { SendMessageW(hwnd, PBM_SETRANGE32, 0, NATIVE_MAX as isize) };
+            crate::native::send_repaint(hwnd, PBM_SETRANGE32, 0, NATIVE_MAX as isize);
         }
 
         pub(crate) fn update(&mut self, hwnd: HWND, requested: Progress, animations: bool) {
@@ -98,17 +98,17 @@ pub(crate) mod native {
             // SAFETY: The style and messages target a live progress bar on its UI thread.
             unsafe {
                 if self.mode == NativeProgress::Marquee {
-                    SendMessageW(hwnd, PBM_SETMARQUEE, 0, 0);
+                    crate::native::send_repaint(hwnd, PBM_SETMARQUEE, 0, 0);
                     let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(PBS_MARQUEE as isize));
                 }
                 if next == NativeProgress::Marquee {
                     let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style | PBS_MARQUEE as isize);
-                    SendMessageW(hwnd, PBM_SETMARQUEE, 1, 0);
+                    crate::native::send_repaint(hwnd, PBM_SETMARQUEE, 1, 0);
                 }
                 if let NativeProgress::Position(pos) = next {
-                    SendMessageW(hwnd, PBM_SETPOS, pos as usize, 0);
+                    crate::native::send_repaint(hwnd, PBM_SETPOS, pos as usize, 0);
                 }
             }
             self.mode = next;

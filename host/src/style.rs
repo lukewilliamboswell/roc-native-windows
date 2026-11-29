@@ -1,28 +1,170 @@
 use crate::Result;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Accent(Option<u32>);
+/// Which color scheme a window asks for before contrast themes apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    #[default]
+    FollowSystem,
+    Light,
+    Dark,
+}
 
-impl Accent {
+/// App-supplied base colors for one scheme, as Win32 COLORREF values.
+/// Only the Windows palette reads them; portable builds only parse.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tokens {
+    pub(crate) window: u32,
+    pub(crate) surface: u32,
+    pub(crate) text: u32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Caption {
+    #[default]
+    System,
+    Accent,
+    Custom(u32),
+}
+
+/// The decoded `appearance` attribute of `Ui.window`.
+///
+/// The wire form is `scheme;accent;palette;caption`. Each field is `system`
+/// or a value: `light` or `dark`; `r,g,b`; six `/`-separated `r,g,b` colors
+/// for the light window, surface and text, then the dark ones; and `accent`
+/// or `r,g,b`. An empty attribute means every field follows the system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Appearance {
+    pub(crate) scheme: Scheme,
+    pub(crate) accent: Option<u32>,
+    pub(crate) palette: Option<[Tokens; 2]>,
+    pub(crate) caption: Caption,
+}
+
+impl Appearance {
     pub(crate) fn parse(value: &str) -> Result<Self> {
         if value.is_empty() {
             return Ok(Self::default());
         }
-        let channels = value
-            .split(',')
-            .map(str::parse::<u8>)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| "invalid window accent")?;
-        let [red, green, blue] = channels[..] else {
-            return Err("a window accent requires red, green and blue".into());
+        let [scheme, accent, palette, caption] = value.split(';').collect::<Vec<_>>()[..] else {
+            return Err("a window appearance needs scheme, accent, palette and caption".into());
         };
-        Ok(Self(Some(u32::from_le_bytes([red, green, blue, 0]))))
+        let scheme = match scheme {
+            "system" => Scheme::FollowSystem,
+            "light" => Scheme::Light,
+            "dark" => Scheme::Dark,
+            _ => return Err(format!("unknown window scheme {scheme:?}")),
+        };
+        let accent = match accent {
+            "system" => None,
+            color => Some(rgb(color)?),
+        };
+        let palette = match palette {
+            "system" => None,
+            colors => {
+                let colors = colors.split('/').map(rgb).collect::<Result<Vec<_>>>()?;
+                let [lw, ls, lt, dw, ds, dt] = colors[..] else {
+                    return Err("a custom palette needs six colors".into());
+                };
+                Some([
+                    Tokens {
+                        window: lw,
+                        surface: ls,
+                        text: lt,
+                    },
+                    Tokens {
+                        window: dw,
+                        surface: ds,
+                        text: dt,
+                    },
+                ])
+            }
+        };
+        let caption = match caption {
+            "system" => Caption::System,
+            "accent" => Caption::Accent,
+            color => Caption::Custom(rgb(color)?),
+        };
+        Ok(Self {
+            scheme,
+            accent,
+            palette,
+            caption,
+        })
+    }
+}
+
+/// Parse `r,g,b` decimal channels into a COLORREF.
+fn rgb(value: &str) -> Result<u32> {
+    let channels = value
+        .split(',')
+        .map(str::parse::<u8>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| format!("invalid appearance color {value:?}"))?;
+    let [red, green, blue] = channels[..] else {
+        return Err("an appearance color requires red, green and blue".into());
+    };
+    Ok(u32::from_le_bytes([red, green, blue, 0]))
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_system_words_follow_the_system() {
+        assert_eq!(Appearance::parse("").unwrap(), Appearance::default());
+        assert_eq!(
+            Appearance::parse("system;system;system;system").unwrap(),
+            Appearance::default()
+        );
+    }
+
+    #[test]
+    fn parses_every_field() {
+        let appearance =
+            Appearance::parse("dark;1,2,3;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6").unwrap();
+        assert_eq!(appearance.scheme, Scheme::Dark);
+        assert_eq!(appearance.accent, Some(0x0003_0201));
+        let [light, dark] = appearance.palette.unwrap();
+        assert_eq!(
+            light,
+            Tokens {
+                window: 0x0009_0909,
+                surface: 0x0000_0009,
+                text: 0x0009_0000
+            }
+        );
+        assert_eq!(dark.window, 0x0008_0808);
+        assert_eq!(appearance.caption, Caption::Custom(0x0006_0504));
+        assert_eq!(
+            Appearance::parse("light;system;system;accent")
+                .unwrap()
+                .caption,
+            Caption::Accent
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_appearance() {
+        for bad in [
+            "dark",
+            "dusk;system;system;system",
+            "light;1,2;system;system",
+            "light;1,2,300;system;system",
+            "light;system;1,2,3/4,5,6;system",
+            "light;system;system;system;extra",
+            "light;system;system;teal",
+        ] {
+            assert!(Appearance::parse(bad).is_err(), "{bad}");
+        }
     }
 }
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::Accent;
+    use super::{Appearance, Caption, Scheme};
     use crate::Result;
     use crate::view::{wide, window_text};
     use std::ptr::null;
@@ -124,17 +266,14 @@ pub(crate) mod native {
                 message_font: metrics.lfMessageFont,
             };
             for role in FontRole::ALL {
-                // SAFETY: GDI reads the role-specific logical metrics synchronously.
-                unsafe {
-                    let font = CreateFontIndirectW(&role.metrics(metrics.lfMessageFont));
-                    if font.is_null() {
-                        return Err(format!(
-                            "cannot create Windows message font: {}",
-                            std::io::Error::last_os_error()
-                        ));
-                    }
-                    fonts.handles.push(font);
+                let font = crate::native::create_font(&role.metrics(metrics.lfMessageFont));
+                if font.is_null() {
+                    return Err(format!(
+                        "cannot create Windows message font: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
+                fonts.handles.push(font);
             }
             Ok(fonts)
         }
@@ -151,8 +290,8 @@ pub(crate) mod native {
     impl Drop for Fonts {
         fn drop(&mut self) {
             for &font in &self.handles {
-                // SAFETY: The callers have discarded all views, or selected the new fonts.
-                unsafe { DeleteObject(font) };
+                // The callers have discarded all views, or selected the new fonts.
+                crate::native::delete_object(font);
             }
         }
     }
@@ -160,51 +299,71 @@ pub(crate) mod native {
     pub(crate) struct Palette {
         background: COLORREF,
         foreground: COLORREF,
+        surface: COLORREF,
         accent: COLORREF,
+        caption: Option<COLORREF>,
         high_contrast: bool,
+        dark: bool,
         rtl: bool,
+        /// Whether the app chose its own accent or palette tokens.
+        custom: bool,
+        /// The system field fill when it differs from the background: a
+        /// light dialog paints its face in `COLOR_BTNFACE`, but its edits,
+        /// lists and trees keep `COLOR_WINDOW`.
+        system_field: Option<COLORREF>,
     }
 
+    /// Fluent's dark window, layer and text colors.
+    const DARK: (COLORREF, COLORREF, COLORREF) = (0x0020_2020, 0x00ff_ffff, 0x002b_2b2b);
+
     impl Palette {
-        pub(crate) fn new(accent: Accent, window: HWND) -> Self {
-            let mut contrast = HIGHCONTRASTW {
-                cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
-                ..HIGHCONTRASTW::default()
-            };
-            let mut argb = 0;
-            let mut opaque = 0;
-            let mut direction = [0; 2];
-            // SAFETY: The out pointers reference the documented writable structures.
+        pub(crate) fn new(appearance: &Appearance, window: HWND) -> Self {
+            let system = System::current();
+            let high_contrast = system.high_contrast;
+            // SAFETY: GetSysColor and GetWindowLongPtrW only read.
             unsafe {
-                let high_contrast = SystemParametersInfoW(
-                    SPI_GETHIGHCONTRAST,
-                    contrast.cbSize,
-                    (&mut contrast as *mut HIGHCONTRASTW).cast(),
-                    0,
-                ) != 0
-                    && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
-                let accent = accent.0.unwrap_or_else(|| {
-                    if DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
-                        let [blue, green, red, _] = argb.to_le_bytes();
-                        u32::from_le_bytes([red, green, blue, 0])
-                    } else {
-                        GetSysColor(COLOR_HIGHLIGHT)
-                    }
-                });
-                GetLocaleInfoEx(null(), LOCALE_IREADINGLAYOUT, direction.as_mut_ptr(), 2);
+                let accent = appearance.accent.unwrap_or(system.accent);
                 let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
-                let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
-                    (COLOR_BTNFACE, COLOR_BTNTEXT)
-                } else {
-                    (COLOR_WINDOW, COLOR_WINDOWTEXT)
-                };
+                let dark = !high_contrast
+                    && match appearance.scheme {
+                        Scheme::Light => false,
+                        Scheme::Dark => true,
+                        Scheme::FollowSystem => system.dark,
+                    };
+                let mut system_field = None;
+                let (background, foreground, surface) =
+                    if let (false, Some(tokens)) = (high_contrast, appearance.palette) {
+                        let tokens = tokens[usize::from(dark)];
+                        (tokens.window, tokens.text, tokens.surface)
+                    } else if dark {
+                        DARK
+                    } else {
+                        let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
+                            system_field = Some(GetSysColor(COLOR_WINDOW));
+                            (COLOR_BTNFACE, COLOR_BTNTEXT)
+                        } else {
+                            (COLOR_WINDOW, COLOR_WINDOWTEXT)
+                        };
+                        let background = GetSysColor(background);
+                        let foreground = GetSysColor(foreground);
+                        (background, foreground, mix(background, foreground, 4))
+                    };
                 Self {
-                    background: GetSysColor(background),
-                    foreground: GetSysColor(foreground),
+                    background,
+                    foreground,
+                    surface,
                     accent,
+                    caption: match appearance.caption {
+                        _ if high_contrast => None,
+                        Caption::System => None,
+                        Caption::Accent => Some(accent),
+                        Caption::Custom(color) => Some(color),
+                    },
                     high_contrast,
-                    rtl: direction[0] == b'1' as u16
-                        || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
+                    dark,
+                    rtl: system.rtl || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
+                    custom: appearance.accent.is_some() || appearance.palette.is_some(),
+                    system_field,
                 }
             }
         }
@@ -213,13 +372,55 @@ pub(crate) mod native {
             self.background
         }
 
+        pub(crate) fn foreground(&self) -> COLORREF {
+            self.foreground
+        }
+
+        /// The text color for a control filled with `fill`: the palette's
+        /// text, or black or white where that would fall below 4.5:1.
+        /// Contrast themes keep their paired system colors.
+        pub(crate) fn foreground_on(&self, fill: COLORREF) -> COLORREF {
+            if self.high_contrast {
+                self.foreground
+            } else {
+                readable(self.foreground, self.foreground, fill, 4.5)
+            }
+        }
+
+        /// Whether controls should use their dark theme classes.
+        pub(crate) fn dark(&self) -> bool {
+            self.dark
+        }
+
+        /// The fill behind editable fields, lists and trees.
+        pub(crate) fn field(&self) -> COLORREF {
+            if self.dark {
+                self.surface
+            } else {
+                self.system_field.unwrap_or(self.background)
+            }
+        }
+
+        /// The title bar color and its readable caption text, if custom.
+        pub(crate) fn caption(&self) -> Option<(COLORREF, COLORREF)> {
+            self.caption.map(|caption| {
+                let ratio = |text| contrast(text, caption);
+                let text = if ratio(0x00ff_ffff) >= ratio(0) {
+                    0x00ff_ffff
+                } else {
+                    0
+                };
+                (caption, text)
+            })
+        }
+
         pub(crate) fn panel(&self, tinted: bool, outlined: bool) -> Paint {
             let background = if self.high_contrast {
                 self.background
             } else if tinted {
                 mix(self.background, self.accent, 13)
             } else {
-                mix(self.background, self.foreground, 4)
+                self.surface
             };
             let border = if outlined {
                 Some(if self.high_contrast {
@@ -310,6 +511,11 @@ pub(crate) mod native {
             .sum()
     }
 
+    fn contrast(first: COLORREF, second: COLORREF) -> f32 {
+        let (first, second) = (luminance(first), luminance(second));
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
+    }
+
     fn readable(
         preferred: COLORREF,
         foreground: COLORREF,
@@ -338,7 +544,583 @@ pub(crate) mod native {
         }
     }
 
-    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    impl Palette {
+        /// The toggle switch colors on a background: the accent fill
+        /// reaches 3:1 against it and the outline uses the secondary tone.
+        pub(crate) fn switch(&self, background: COLORREF) -> SwitchColors {
+            if self.high_contrast {
+                return SwitchColors::system();
+            }
+            SwitchColors::accent(
+                readable(self.accent, self.foreground, background, 3.0),
+                self.text(background, "secondary", "", false).foreground,
+                self.text(background, "primary", "", false).foreground,
+                background,
+            )
+        }
+
+        pub(crate) fn high_contrast(&self) -> bool {
+            self.high_contrast
+        }
+
+        pub(crate) fn rtl(&self) -> bool {
+            self.rtl
+        }
+    }
+
+    /// The colors of a toggle switch. The track is filled with `on` and
+    /// holds a `thumb`; when off, the outline and thumb both use `off`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SwitchColors {
+        pub(crate) on: COLORREF,
+        pub(crate) thumb: COLORREF,
+        pub(crate) off: COLORREF,
+        pub(crate) text: COLORREF,
+    }
+
+    impl SwitchColors {
+        /// A filled track whose thumb is white on light backgrounds and
+        /// black on dark ones, as in Fluent, unless the other reads better
+        /// on the track.
+        pub(crate) fn accent(
+            on: COLORREF,
+            off: COLORREF,
+            text: COLORREF,
+            background: COLORREF,
+        ) -> Self {
+            let (white, black) = (0x00ff_ffff, 0);
+            let (preferred, other) = if contrast(black, background) >= contrast(white, background) {
+                (white, black)
+            } else {
+                (black, white)
+            };
+            let thumb = if contrast(preferred, on) >= 3.0
+                || contrast(preferred, on) >= contrast(other, on)
+            {
+                preferred
+            } else {
+                other
+            };
+            Self {
+                on,
+                thumb,
+                off,
+                text,
+            }
+        }
+
+        /// Contrast themes draw with the paired system colors.
+        pub(crate) fn system() -> Self {
+            // SAFETY: GetSysColor has no preconditions.
+            unsafe {
+                Self {
+                    on: GetSysColor(COLOR_HIGHLIGHT),
+                    thumb: GetSysColor(COLOR_HIGHLIGHTTEXT),
+                    off: GetSysColor(COLOR_WINDOWTEXT),
+                    text: GetSysColor(COLOR_WINDOWTEXT),
+                }
+            }
+        }
+
+        /// Dim every part toward the background, or use the system's gray
+        /// text in a contrast theme.
+        pub(crate) fn disabled(self, background: COLORREF, high_contrast: bool) -> Self {
+            if high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                let gray = unsafe { GetSysColor(COLOR_GRAYTEXT) };
+                return Self {
+                    on: gray,
+                    thumb: background,
+                    off: gray,
+                    text: gray,
+                };
+            }
+            let dim = |color| mix(color, background, 45);
+            Self {
+                on: dim(self.on),
+                thumb: dim(self.thumb),
+                off: dim(self.off),
+                text: dim(self.text),
+            }
+        }
+    }
+
+    /// Where a toggle switch draws its track, thumb and label.
+    #[derive(Clone, Copy)]
+    pub(crate) struct SwitchLayout {
+        pub(crate) track: RECT,
+        pub(crate) thumb: RECT,
+        pub(crate) text: RECT,
+    }
+
+    /// The Fluent switch: a 40×20 DIP pill with a 12 DIP thumb (14 when
+    /// hovered) and the label 8 DIP from the track. Right to left puts the
+    /// track at the right edge and the on position at its left end.
+    pub(crate) fn switch_layout(
+        client: RECT,
+        dpi: u32,
+        on: bool,
+        hot: bool,
+        rtl: bool,
+    ) -> SwitchLayout {
+        let dip = |value| crate::view::scale(dpi, value);
+        let (width, height, gap) = (dip(40), dip(20), dip(8));
+        let top = client.top + (client.bottom - client.top - height) / 2;
+        let left = if rtl {
+            client.right - width
+        } else {
+            client.left
+        };
+        let track = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        let size = dip(if hot { 14 } else { 12 });
+        let inset = (height - size) / 2;
+        let thumb_left = if on != rtl {
+            track.right - inset - size
+        } else {
+            track.left + inset
+        };
+        let thumb = RECT {
+            left: thumb_left,
+            top: top + inset,
+            right: thumb_left + size,
+            bottom: top + inset + size,
+        };
+        let text = if rtl {
+            RECT {
+                left: client.left,
+                right: track.left - gap,
+                ..client
+            }
+        } else {
+            RECT {
+                left: track.right + gap,
+                ..client
+            }
+        };
+        SwitchLayout { track, thumb, text }
+    }
+
+    /// Antialiased BGRA pixels for the track rectangle, composited over the
+    /// background, in top-down rows.
+    pub(crate) fn switch_pixels(
+        layout: &SwitchLayout,
+        colors: SwitchColors,
+        background: COLORREF,
+        on: bool,
+        stroke: f32,
+    ) -> Vec<u32> {
+        let track = layout.track;
+        let (width, height) = (track.right - track.left, track.bottom - track.top);
+        let radius = height as f32 / 2.0;
+        let ends = (track.left as f32 + radius, track.right as f32 - radius);
+        let middle = track.top as f32 + radius;
+        let thumb = layout.thumb;
+        let thumb_radius = (thumb.right - thumb.left) as f32 / 2.0;
+        let thumb_center = (
+            (thumb.left + thumb.right) as f32 / 2.0,
+            (thumb.top + thumb.bottom) as f32 / 2.0,
+        );
+        let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
+        let blend = |under: [f32; 3], color: COLORREF, amount: f32| {
+            let color = color.to_le_bytes();
+            std::array::from_fn(|index| {
+                under[index] + (f32::from(color[index]) - under[index]) * amount
+            })
+        };
+        let base = background.to_le_bytes().map(f32::from);
+        let base = [base[0], base[1], base[2]];
+        let mut pixels = Vec::with_capacity((width.max(0) * height.max(0)) as usize);
+        for row in 0..height {
+            for column in 0..width {
+                let x = (track.left + column) as f32 + 0.5;
+                let y = (track.top + row) as f32 + 0.5;
+                let nearest = x.clamp(ends.0, ends.1);
+                let edge = ((x - nearest).powi(2) + (y - middle).powi(2)).sqrt() - radius;
+                let mut color = if on {
+                    blend(base, colors.on, coverage(edge))
+                } else {
+                    let ring = coverage(edge) - coverage(edge + stroke);
+                    blend(base, colors.off, ring)
+                };
+                let thumb_edge = ((x - thumb_center.0).powi(2) + (y - thumb_center.1).powi(2))
+                    .sqrt()
+                    - thumb_radius;
+                let knob = if on { colors.thumb } else { colors.off };
+                color = blend(color, knob, coverage(thumb_edge));
+                // COLORREF is red-first; a DIB pixel is blue-first.
+                let [red, green, blue] = color.map(|channel| channel.round() as u8);
+                pixels.push(u32::from_le_bytes([blue, green, red, 0]));
+            }
+        }
+        pixels
+    }
+
+    /// Black or white, whichever reads better on a fill. The better of the
+    /// two always reaches at least 4.58:1, so text on any fill passes 4.5:1.
+    pub(crate) fn ink(fill: COLORREF) -> COLORREF {
+        if contrast(0x00ff_ffff, fill) >= contrast(0, fill) {
+            0x00ff_ffff
+        } else {
+            0
+        }
+    }
+
+    /// Selected rows in lists, trees and grids. The focused fill keeps 3:1
+    /// against the field; both fills carry 4.5:1 text.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Selection {
+        pub(crate) fill: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) muted: COLORREF,
+        pub(crate) muted_text: COLORREF,
+    }
+
+    /// An accent (primary) button: the fill keeps 3:1 against its container
+    /// and every state keeps 4.5:1 text.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct AccentButton {
+        pub(crate) fill: COLORREF,
+        pub(crate) hover: COLORREF,
+        pub(crate) pressed: COLORREF,
+        pub(crate) text: COLORREF,
+    }
+
+    /// A flat button face, used for disabled buttons that draw themselves.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ButtonFace {
+        pub(crate) fill: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) text: COLORREF,
+    }
+
+    /// Slider and progress colors: an accent fill over a neutral track, and
+    /// a slider thumb ringed in the track color.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct RangeColors {
+        pub(crate) fill: COLORREF,
+        pub(crate) track: COLORREF,
+        pub(crate) thumb: COLORREF,
+    }
+
+    /// Column headers above a list or grid.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct HeaderColors {
+        pub(crate) fill: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) line: COLORREF,
+    }
+
+    impl Palette {
+        /// Whether lists and dropdowns replace the system selection with the
+        /// accent: the app chose an accent or palette and no contrast theme
+        /// is active.
+        pub(crate) fn accented(&self) -> bool {
+            self.custom && !self.high_contrast
+        }
+
+        /// Whether sliders and progress bars draw themselves: anything but
+        /// the light system palette, outside contrast themes.
+        pub(crate) fn custom_ranges(&self) -> bool {
+            !self.high_contrast && (self.dark || self.custom)
+        }
+
+        fn accent_fill(&self, background: COLORREF) -> COLORREF {
+            readable(self.accent, self.foreground, background, 3.0)
+        }
+
+        pub(crate) fn selection(&self, field: COLORREF) -> Option<Selection> {
+            if !self.accented() {
+                return None;
+            }
+            let fill = self.accent_fill(field);
+            let muted = mix(field, fill, 28);
+            Some(Selection {
+                fill,
+                text: ink(fill),
+                muted,
+                muted_text: readable(self.foreground, self.foreground, muted, 4.5),
+            })
+        }
+
+        pub(crate) fn accent_button(&self, background: COLORREF) -> Option<AccentButton> {
+            if self.high_contrast {
+                return None;
+            }
+            let fill = self.accent_fill(background);
+            let text = ink(fill);
+            // Fluent lightens hover and pressed fills toward the container,
+            // here only as far as the text stays readable.
+            let state = |percent: u16| {
+                (0..=percent)
+                    .rev()
+                    .step_by(2)
+                    .map(|step| mix(fill, background, step))
+                    .find(|&color| contrast(text, color) >= 4.5)
+                    .unwrap_or(fill)
+            };
+            Some(AccentButton {
+                fill,
+                hover: state(10),
+                pressed: state(20),
+                text,
+            })
+        }
+
+        /// A disabled button: a flat, faint face with dimmed text that is
+        /// clearly unlike an enabled button. Disabled text is exempt from the
+        /// contrast minimum, as in Windows.
+        pub(crate) fn disabled_button(&self, background: COLORREF) -> Option<ButtonFace> {
+            (!self.high_contrast).then(|| ButtonFace {
+                fill: mix(background, self.foreground, 5),
+                border: mix(background, self.foreground, 16),
+                text: mix(self.foreground, background, 58),
+            })
+        }
+
+        pub(crate) fn range(&self, background: COLORREF) -> Option<RangeColors> {
+            if !self.custom_ranges() {
+                return None;
+            }
+            let track = readable(
+                mix(background, self.foreground, 40),
+                self.foreground,
+                background,
+                3.0,
+            );
+            let thumb = if luminance(background) < 0.3 {
+                mix(background, 0x00ff_ffff, 18)
+            } else {
+                0x00ff_ffff
+            };
+            Some(RangeColors {
+                fill: self.accent_fill(background),
+                track,
+                thumb,
+            })
+        }
+
+        pub(crate) fn header(&self, field: COLORREF) -> HeaderColors {
+            if self.high_contrast {
+                return HeaderColors {
+                    fill: field,
+                    text: self.foreground,
+                    line: self.foreground,
+                };
+            }
+            let fill = mix(field, self.foreground, 6);
+            HeaderColors {
+                fill,
+                text: readable(self.foreground, self.foreground, fill, 4.5),
+                line: mix(fill, self.foreground, 22),
+            }
+        }
+    }
+
+    /// Antialiased rounded shapes composited over a background, blitted to
+    /// a DC as one top-down 32-bit DIB.
+    pub(crate) struct Canvas {
+        pub(crate) area: RECT,
+        pixels: Vec<[f32; 3]>,
+    }
+
+    impl Canvas {
+        pub(crate) fn new(area: RECT, background: COLORREF) -> Self {
+            let (width, height) = (area.right - area.left, area.bottom - area.top);
+            let base = background.to_le_bytes().map(f32::from);
+            Self {
+                area,
+                pixels: vec![[base[0], base[1], base[2]]; (width.max(0) * height.max(0)) as usize],
+            }
+        }
+
+        /// Fill a rounded rectangle; a radius of half the shorter side makes
+        /// a pill or circle.
+        pub(crate) fn fill(&mut self, shape: RECT, radius: f32, color: COLORREF) {
+            self.shape(shape, radius, color, None);
+        }
+
+        /// Stroke a rounded rectangle's inside edge.
+        pub(crate) fn ring(&mut self, shape: RECT, radius: f32, stroke: f32, color: COLORREF) {
+            self.shape(shape, radius, color, Some(stroke));
+        }
+
+        fn shape(&mut self, shape: RECT, radius: f32, color: COLORREF, stroke: Option<f32>) {
+            let (width, height) = (
+                (shape.right - shape.left) as f32,
+                (shape.bottom - shape.top) as f32,
+            );
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            let radius = radius.clamp(0.0, width.min(height) / 2.0);
+            let center = (
+                (shape.left + shape.right) as f32 / 2.0,
+                (shape.top + shape.bottom) as f32 / 2.0,
+            );
+            let half = (width / 2.0 - radius, height / 2.0 - radius);
+            let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
+            let color = color.to_le_bytes().map(f32::from);
+            let columns = self.area.right - self.area.left;
+            let left = shape.left.max(self.area.left);
+            let right = shape.right.min(self.area.right);
+            let top = shape.top.max(self.area.top);
+            let bottom = shape.bottom.min(self.area.bottom);
+            for y in top..bottom {
+                for x in left..right {
+                    let qx = (x as f32 + 0.5 - center.0).abs() - half.0;
+                    let qy = (y as f32 + 0.5 - center.1).abs() - half.1;
+                    let outside = qx.max(0.0).hypot(qy.max(0.0));
+                    let distance = outside + qx.max(qy).min(0.0) - radius;
+                    let amount = match stroke {
+                        Some(stroke) => coverage(distance) - coverage(distance + stroke),
+                        None => coverage(distance),
+                    };
+                    if amount <= 0.0 {
+                        continue;
+                    }
+                    let index = ((y - self.area.top) * columns + x - self.area.left) as usize;
+                    let pixel = &mut self.pixels[index];
+                    for channel in 0..3 {
+                        pixel[channel] += (color[channel] - pixel[channel]) * amount;
+                    }
+                }
+            }
+        }
+
+        /// The composited color at a point inside the area, for tests.
+        #[cfg(test)]
+        pub(crate) fn at(&self, x: i32, y: i32) -> COLORREF {
+            let columns = self.area.right - self.area.left;
+            let pixel = self.pixels[((y - self.area.top) * columns + x - self.area.left) as usize];
+            let [red, green, blue] = pixel.map(|channel| channel.round() as u8);
+            u32::from_le_bytes([red, green, blue, 0])
+        }
+
+        /// Blue-first DIB pixels in top-down rows.
+        pub(crate) fn bgr(&self) -> Vec<u32> {
+            self.pixels
+                .iter()
+                .map(|pixel| {
+                    let [red, green, blue] = pixel.map(|channel| channel.round() as u8);
+                    u32::from_le_bytes([blue, green, red, 0])
+                })
+                .collect()
+        }
+    }
+
+    /// Where a horizontal slider's accent fill ends: the thumb center, or
+    /// the far end of the track when the range is reversed.
+    pub(crate) fn slider_fill(channel: RECT, thumb: RECT, reversed: bool) -> RECT {
+        let middle = ((thumb.left + thumb.right) / 2).clamp(channel.left, channel.right);
+        if reversed {
+            RECT {
+                left: middle,
+                ..channel
+            }
+        } else {
+            RECT {
+                right: middle,
+                ..channel
+            }
+        }
+    }
+
+    /// The accent bar of a progress bar at `position` of `range`, or, for a
+    /// marquee, a 30% segment that sweeps the track every two seconds.
+    pub(crate) fn progress_fill(track: RECT, position: Option<(i32, i32)>, millis: u64) -> RECT {
+        let width = track.right - track.left;
+        match position {
+            Some((position, range)) => RECT {
+                right: track.left
+                    + (i64::from(width) * i64::from(position.clamp(0, range.max(1)))
+                        / i64::from(range.max(1))) as i32,
+                ..track
+            },
+            None => {
+                let segment = width * 3 / 10;
+                let travel = width + segment;
+                let offset = (millis % 2000) as i64 * i64::from(travel) / 2000;
+                let left = track.left - segment + offset as i32;
+                RECT {
+                    left: left.max(track.left),
+                    right: (left + segment).min(track.right),
+                    ..track
+                }
+            }
+        }
+    }
+
+    /// The system settings a palette derives from. Reading them costs a
+    /// registry read, SPI, DWM and locale calls, so they are read once and
+    /// again only after a theme, colour or settings broadcast.
+    #[derive(Clone, Copy)]
+    struct System {
+        high_contrast: bool,
+        accent: COLORREF,
+        dark: bool,
+        rtl: bool,
+    }
+
+    thread_local! {
+        static SYSTEM: std::cell::Cell<Option<System>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Forget the cached system settings; the next palette reads them.
+    pub(crate) fn system_changed() {
+        SYSTEM.set(None);
+    }
+
+    impl System {
+        fn current() -> Self {
+            if let Some(system) = SYSTEM.get() {
+                return system;
+            }
+            let system = Self::read();
+            SYSTEM.set(Some(system));
+            system
+        }
+
+        fn read() -> Self {
+            crate::work::count(crate::work::Op::SystemQuery);
+            let mut contrast = HIGHCONTRASTW {
+                cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+                ..HIGHCONTRASTW::default()
+            };
+            let mut argb = 0;
+            let mut opaque = 0;
+            let mut direction = [0; 2];
+            // SAFETY: The out pointers reference the documented writable structures.
+            unsafe {
+                let high_contrast = SystemParametersInfoW(
+                    SPI_GETHIGHCONTRAST,
+                    contrast.cbSize,
+                    (&mut contrast as *mut HIGHCONTRASTW).cast(),
+                    0,
+                ) != 0
+                    && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
+                let accent = if DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
+                    let [blue, green, red, _] = argb.to_le_bytes();
+                    u32::from_le_bytes([red, green, blue, 0])
+                } else {
+                    GetSysColor(COLOR_HIGHLIGHT)
+                };
+                GetLocaleInfoEx(null(), LOCALE_IREADINGLAYOUT, direction.as_mut_ptr(), 2);
+                Self {
+                    high_contrast,
+                    accent,
+                    dark: crate::theme::system_dark(),
+                    rtl: direction[0] == b'1' as u16,
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Paint {
         pub(crate) background: COLORREF,
         foreground: COLORREF,
@@ -353,6 +1135,11 @@ pub(crate) mod native {
     }
 
     impl StyledWindow {
+        /// What the window paints with now.
+        pub(crate) fn paint(&self) -> Paint {
+            *self.paint
+        }
+
         pub(crate) fn new(hwnd: HWND, paint: Paint) -> Result<Self> {
             let mut paint = Box::new(paint);
             // SAFETY: The Box address stays live until the subclass is detached.
@@ -374,7 +1161,7 @@ pub(crate) mod native {
             if *self.paint != paint {
                 *self.paint = paint;
                 // SAFETY: The subclass is installed on this UI thread.
-                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+                crate::native::invalidate(self.hwnd, false);
             }
         }
     }
@@ -400,12 +1187,21 @@ pub(crate) mod native {
                 WM_NCDESTROY => {
                     RemoveWindowSubclass(hwnd, Some(styled_proc), id);
                 }
+                WM_NCCALCSIZE if wparam != 0 => {
+                    // Text and panel borders depend on the whole client rectangle.
+                    // Keep the native frame calculation, then repaint instead of
+                    // preserving pixels drawn for the previous size.
+                    DefSubclassProc(hwnd, message, wparam, lparam);
+                    return WVR_REDRAW as LRESULT;
+                }
                 WM_ERASEBKGND => return 1,
                 WM_NCHITTEST if (*(data as *const Paint)).panel => return HTTRANSPARENT as LRESULT,
                 WM_PAINT => {
                     let mut paint = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut paint);
-                    draw(hwnd, dc, *(data as *const Paint));
+                    buffered(hwnd, dc, |target| {
+                        draw(hwnd, target, *(data as *const Paint))
+                    });
                     EndPaint(hwnd, &paint);
                     return 0;
                 }
@@ -419,6 +1215,109 @@ pub(crate) mod native {
         }
     }
 
+    /// Paint a window's client area off screen and copy it in one blit, so
+    /// a repaint never shows its background without its text.
+    /// One off-screen bitmap per UI thread, grown to the largest client
+    /// painted so far and kept selected in its memory DC between paints.
+    struct BackBuffer {
+        dc: HDC,
+        bitmap: HBITMAP,
+        previous: HGDIOBJ,
+        width: i32,
+        height: i32,
+    }
+
+    impl BackBuffer {
+        /// A buffer of at least this size, compatible with `target`.
+        fn ensure(slot: &mut Option<Self>, target: HDC, width: i32, height: i32) -> Option<HDC> {
+            if let Some(back) = slot.as_ref()
+                && back.width >= width
+                && back.height >= height
+            {
+                return Some(back.dc);
+            }
+            let (width, height) = slot.as_ref().map_or((width, height), |back| {
+                (back.width.max(width), back.height.max(height))
+            });
+            *slot = None;
+            // SAFETY: The DC and bitmap are owned by the buffer and freed on drop.
+            unsafe {
+                let dc = CreateCompatibleDC(target);
+                if dc.is_null() {
+                    return None;
+                }
+                let bitmap = CreateCompatibleBitmap(target, width, height);
+                if bitmap.is_null() {
+                    DeleteDC(dc);
+                    return None;
+                }
+                let previous = SelectObject(dc, bitmap);
+                *slot = Some(Self {
+                    dc,
+                    bitmap,
+                    previous,
+                    width,
+                    height,
+                });
+                Some(dc)
+            }
+        }
+    }
+
+    impl Drop for BackBuffer {
+        fn drop(&mut self) {
+            // SAFETY: The buffer owns both objects; deselect before deleting.
+            unsafe {
+                SelectObject(self.dc, self.previous);
+                crate::native::delete_object(self.bitmap);
+                DeleteDC(self.dc);
+            }
+        }
+    }
+
+    thread_local! {
+        static BACK_BUFFER: std::cell::RefCell<Option<BackBuffer>> =
+            const { std::cell::RefCell::new(None) };
+        /// The caption being painted, reused so a paint allocates nothing.
+        static CAPTION: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Paint a window's client area off screen and copy it in one blit, so
+    /// a repaint never shows its background without its text.
+    pub(crate) unsafe fn buffered(hwnd: HWND, dc: HDC, paint: impl FnOnce(HDC)) {
+        if dc.is_null() {
+            return;
+        }
+        // SAFETY: The shared memory DC's state is saved and restored around
+        // each paint; the target is this window's paint DC.
+        unsafe {
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            let (width, height) = (client.right, client.bottom);
+            let mut paint = Some(paint);
+            BACK_BUFFER.with(|back| {
+                // A nested paint draws directly rather than share the buffer.
+                let Ok(mut back) = back.try_borrow_mut() else {
+                    return;
+                };
+                if width <= 0 || height <= 0 {
+                    return;
+                }
+                let Some(memory) = BackBuffer::ensure(&mut back, dc, width, height) else {
+                    return;
+                };
+                let saved = SaveDC(memory);
+                SetLayout(memory, GetLayout(dc));
+                (paint.take().unwrap())(memory);
+                BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+                RestoreDC(memory, saved);
+            });
+            if let Some(paint) = paint {
+                paint(dc);
+            }
+        }
+    }
+
     unsafe fn draw(hwnd: HWND, dc: HDC, paint: Paint) {
         if dc.is_null() {
             return;
@@ -427,18 +1326,15 @@ pub(crate) mod native {
         unsafe {
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
-            let brush = CreateSolidBrush(paint.background);
-            if !brush.is_null() {
-                FillRect(dc, &rect, brush);
-                DeleteObject(brush);
-            }
+            // The DC brush takes any colour without creating a GDI object.
+            let brush = GetStockObject(DC_BRUSH);
+            let prior_color = SetDCBrushColor(dc, paint.background);
+            FillRect(dc, &rect, brush);
             if let Some(border) = paint.border {
-                let brush = CreateSolidBrush(border);
-                if !brush.is_null() {
-                    FrameRect(dc, &rect, brush);
-                    DeleteObject(brush);
-                }
+                SetDCBrushColor(dc, border);
+                FrameRect(dc, &rect, brush);
             }
+            SetDCBrushColor(dc, prior_color);
             if !paint.panel {
                 let prior = SaveDC(dc);
                 if prior == 0 {
@@ -450,8 +1346,24 @@ pub(crate) mod native {
                 }
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, paint.foreground);
-                let text = wide(&window_text(hwnd));
-                DrawTextW(dc, text.as_ptr(), -1, &mut rect, paint.format);
+                CAPTION.with(|caption| {
+                    let Ok(mut text) = caption.try_borrow_mut() else {
+                        let text = wide(&window_text(hwnd));
+                        crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, paint.format);
+                        return;
+                    };
+                    let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+                    text.clear();
+                    text.resize(length + 1, 0);
+                    let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+                    crate::native::draw_text(
+                        dc,
+                        text.as_ptr(),
+                        copied.max(0),
+                        &mut rect,
+                        paint.format,
+                    );
+                });
                 RestoreDC(dc, prior);
             }
         }
@@ -462,27 +1374,199 @@ pub(crate) mod native {
         use super::*;
 
         #[test]
-        fn accent_and_secondary_text_remain_readable_on_tinted_panels() {
-            for background in [0x0020_2020, 0x00f0_f0f0] {
+        fn resizing_a_styled_child_invalidates_its_entire_client_area() {
+            use crate::windows::OwnedWindow;
+            use windows_sys::core::w;
+
+            // SAFETY: Both HWNDs belong to this thread and the test owns them.
+            unsafe {
+                let parent = OwnedWindow(CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    0,
+                    0,
+                    160,
+                    120,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    null(),
+                ));
+                assert!(!parent.0.is_null());
+                let child = OwnedWindow(
+                    crate::view::child(parent.0, std::ptr::null_mut(), 0, w!("STATIC"), WS_VISIBLE)
+                        .unwrap(),
+                );
+                let _style = StyledWindow::new(child.0, Paint::default()).unwrap();
+                crate::view::position(child.0, HWND_TOP, 0, 0, 100, 80);
+                ShowWindow(parent.0, SW_SHOWNOACTIVATE);
+                for (width, height) in [(120, 90), (80, 60)] {
+                    ValidateRect(child.0, null());
+                    crate::view::position(child.0, HWND_TOP, 0, 0, width, height);
+                    let region = CreateRectRgn(0, 0, 0, 0);
+                    assert!(!region.is_null());
+                    let update = GetUpdateRgn(child.0, region, 0);
+                    let mut bounds = RECT::default();
+                    GetRgnBox(region, &mut bounds);
+                    crate::native::delete_object(region);
+                    assert_eq!(update, SIMPLEREGION);
+                    assert_eq!(
+                        (bounds.left, bounds.top, bounds.right, bounds.bottom),
+                        (0, 0, width, height)
+                    );
+                }
+            }
+        }
+
+        // paint-12: every appearance step re-read high contrast, the DWM
+        // colour, the locale layout and the registry. Before: 50 steps
+        // cost 50 of each. Now they are read once until a broadcast.
+        #[test]
+        fn appearance_steps_reuse_the_system_settings() {
+            let window = unsafe { GetDesktopWindow() };
+            system_changed();
+            let ((), work) = crate::work::measure(|| {
+                for hue in 0..50u32 {
+                    let wire = format!("system;{hue},120,215;system;accent");
+                    let appearance = Appearance::parse(&wire).unwrap();
+                    Palette::new(&appearance, window);
+                }
+            });
+            assert_eq!(work.get(crate::work::Op::SystemQuery), 1);
+            system_changed();
+            let appearance = Appearance::parse("light;0,120,215;system;accent").unwrap();
+            let ((), work) = crate::work::measure(|| {
+                Palette::new(&appearance, window);
+            });
+            assert_eq!(work.get(crate::work::Op::SystemQuery), 1);
+        }
+
+        // reconcile-13 / paint-8: every WM_PAINT of a styled Text or Panel
+        // created and deleted a background brush, a border brush and an
+        // off-screen bitmap, and copied the caption through a String.
+        // Before: 100 repaints cost create-brush=200 delete-object=300.
+        #[test]
+        fn repainting_a_styled_window_allocates_no_gdi_objects() {
+            use crate::windows::OwnedWindow;
+            use windows_sys::core::w;
+
+            // SAFETY: Both HWNDs belong to this thread and the test owns them.
+            unsafe {
+                let parent = OwnedWindow(CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    0,
+                    0,
+                    160,
+                    120,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    null(),
+                ));
+                let child = OwnedWindow(
+                    crate::view::child(parent.0, std::ptr::null_mut(), 0, w!("STATIC"), WS_VISIBLE)
+                        .unwrap(),
+                );
+                crate::native::set_text(child.0, &wide("Styled"));
+                let paint = Paint {
+                    background: 0x0000_00ff,
+                    foreground: 0x00ff_ffff,
+                    border: Some(0x0000_ff00),
+                    format: DT_LEFT,
+                    panel: false,
+                };
+                let _style = StyledWindow::new(child.0, paint).unwrap();
+                crate::view::position(child.0, HWND_TOP, 0, 0, 100, 80);
+                ShowWindow(parent.0, SW_SHOWNOACTIVATE);
+                // The first paint may size the shared back buffer.
+                crate::native::redraw(child.0, RDW_INVALIDATE | RDW_UPDATENOW);
+                let ((), work) = crate::work::measure(|| {
+                    for _ in 0..100 {
+                        crate::native::redraw(child.0, RDW_INVALIDATE | RDW_UPDATENOW);
+                    }
+                });
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+
+                // WM_PRINTCLIENT draws the same pixels without allocating.
+                let screen = GetDC(std::ptr::null_mut());
+                let memory = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, 100, 80);
+                let previous = SelectObject(memory, bitmap);
+                let ((), work) = crate::work::measure(|| {
+                    SendMessageW(
+                        child.0,
+                        WM_PRINTCLIENT,
+                        memory as usize,
+                        PRF_CLIENT as isize,
+                    );
+                });
+                assert_eq!(work.get(crate::work::Op::CreateBrush), 0);
+                assert_eq!(GetPixel(memory, 0, 0), 0x0000_ff00);
+                assert_eq!(GetPixel(memory, 50, 70), 0x0000_00ff);
+                SelectObject(memory, previous);
+                crate::native::delete_object(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(std::ptr::null_mut(), screen);
+            }
+        }
+
+        fn palette(tokens: (COLORREF, COLORREF, COLORREF), accent: COLORREF) -> Palette {
+            let (background, foreground, surface) = tokens;
+            Palette {
+                background,
+                foreground,
+                surface,
+                accent,
+                caption: Some(accent),
+                high_contrast: false,
+                dark: luminance(background) < 0.2,
+                rtl: false,
+                custom: true,
+                system_field: None,
+            }
+        }
+
+        #[test]
+        fn text_and_outlines_remain_readable_for_system_and_custom_palettes() {
+            let light = (0x00f0_f0f0, 0, mix(0x00f0_f0f0, 0, 4));
+            let palettes = [
+                DARK,
+                light,
+                // Warm paper and ink, then its dark counterpart.
+                (0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed),
+                (0x0016_1a1e, 0x00da_e6ed, 0x001e_242a),
+                // App tokens that are themselves too close to read.
+                (0x0080_8080, 0x0090_9090, 0x0070_7070),
+                (0x0010_1010, 0x0020_2020, 0x0018_1818),
+            ];
+            for tokens in palettes {
                 for accent in [0, 0x00ff_ffff, 0x0000_80ff, 0x0080_00ff] {
-                    let foreground = if background == 0x0020_2020 {
-                        0x00ff_ffff
-                    } else {
-                        0
-                    };
-                    let palette = Palette {
-                        background,
-                        foreground,
-                        accent,
-                        high_contrast: false,
-                        rtl: false,
-                    };
-                    let panel = palette.panel(true, true);
-                    for tone in ["primary", "secondary", "accent"] {
-                        let fg =
-                            luminance(palette.text(panel.background, tone, "", false).foreground);
-                        let bg = luminance(panel.background);
-                        assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5);
+                    let palette = palette(tokens, accent);
+                    let (_, text) = palette.caption().unwrap();
+                    assert!(contrast(text, accent) >= 4.5);
+                    for tinted in [false, true] {
+                        let panel = palette.panel(tinted, true);
+                        if !tinted {
+                            assert_eq!(panel.background, tokens.2);
+                        }
+                        assert!(contrast(panel.border.unwrap(), panel.background) >= 3.0);
+                        for background in [panel.background, palette.background, palette.field()] {
+                            for tone in ["primary", "secondary", "accent"] {
+                                let text = palette.text(background, tone, "", false);
+                                assert!(
+                                    contrast(text.foreground, background) >= 4.5,
+                                    "{tokens:x?} {accent:x} {tone}"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -493,9 +1577,14 @@ pub(crate) mod native {
             let palette = Palette {
                 background: 0x0012_3456,
                 foreground: 0x0065_4321,
+                surface: 0x0012_3456,
                 accent: 0x00ff_ffff,
+                caption: None,
                 high_contrast: true,
+                dark: false,
                 rtl: true,
+                custom: true,
+                system_field: None,
             };
             let panel = palette.panel(true, true);
             let text = palette.text(panel.background, "accent", "start", false);
@@ -504,6 +1593,311 @@ pub(crate) mod native {
             assert_eq!(panel.border, Some(palette.foreground));
             assert_ne!(text.format & DT_RIGHT, 0);
             assert_ne!(text.format & DT_RTLREADING, 0);
+        }
+
+        fn rect(rect: RECT) -> (i32, i32, i32, i32) {
+            (rect.left, rect.top, rect.right, rect.bottom)
+        }
+
+        #[test]
+        fn switch_track_thumb_and_label_scale_and_mirror() {
+            let client = RECT {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 30,
+            };
+            let off = switch_layout(client, 96, false, false, false);
+            assert_eq!(rect(off.track), (0, 5, 40, 25));
+            assert_eq!(rect(off.thumb), (4, 9, 16, 21));
+            assert_eq!(rect(off.text), (48, 0, 200, 30));
+            let on = switch_layout(client, 96, true, true, false);
+            assert_eq!(rect(on.thumb), (23, 8, 37, 22));
+            let rtl = switch_layout(client, 96, true, false, true);
+            assert_eq!(rect(rtl.track), (160, 5, 200, 25));
+            assert_eq!(rect(rtl.thumb), (164, 9, 176, 21));
+            assert_eq!(rect(rtl.text), (0, 0, 152, 30));
+            let rtl_off = switch_layout(client, 96, false, false, true);
+            assert_eq!(rect(rtl_off.thumb), (184, 9, 196, 21));
+            let wide = RECT {
+                bottom: 45,
+                ..client
+            };
+            let scaled = switch_layout(wide, 144, false, false, false);
+            assert_eq!(rect(scaled.track), (0, 7, 60, 37));
+            assert_eq!(rect(scaled.thumb), (6, 13, 24, 31));
+            assert_eq!(scaled.text.left, 72);
+            let switch_width = crate::layout::switch_width;
+            assert_eq!(switch_width(96, 0), 40);
+            assert_eq!(switch_width(96, 50), 100);
+            assert_eq!(switch_width(144, 50), 125);
+        }
+
+        #[test]
+        fn switch_colors_stay_visible_on_every_palette_and_panel() {
+            let light = (0x00f0_f0f0, 0, mix(0x00f0_f0f0, 0, 4));
+            let palettes = [
+                DARK,
+                light,
+                (0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed),
+                (0x0016_1a1e, 0x00da_e6ed, 0x001e_242a),
+                (0x0080_8080, 0x0090_9090, 0x0070_7070),
+            ];
+            for tokens in palettes {
+                // System blue, white, black, a pale yellow and a dark red.
+                for accent in [0x00d4_7800, 0x00ff_ffff, 0, 0x0080_ffff, 0x0000_0080] {
+                    let palette = palette(tokens, accent);
+                    for tinted in [false, true] {
+                        let panel = palette.panel(tinted, false).background;
+                        for background in [panel, palette.background] {
+                            let colors = palette.switch(background);
+                            let case = format!("{tokens:x?} {accent:x} {background:x}");
+                            assert!(contrast(colors.on, background) >= 3.0, "{case}");
+                            assert!(contrast(colors.thumb, colors.on) >= 3.0, "{case}");
+                            assert!(contrast(colors.off, background) >= 3.0, "{case}");
+                            assert!(contrast(colors.text, background) >= 4.5, "{case}");
+                            assert_eq!(
+                                colors.off,
+                                palette.text(background, "secondary", "", false).foreground
+                            );
+                            let dimmed = colors.disabled(background, false);
+                            assert!(
+                                contrast(dimmed.on, background) < contrast(colors.on, background)
+                                    || colors.on == background
+                            );
+                            assert_eq!(dimmed.off, mix(colors.off, background, 45));
+                        }
+                    }
+                }
+            }
+            // Light backgrounds take a white thumb and dark ones a black thumb.
+            assert_eq!(
+                SwitchColors::accent(0x0080_0000, 0, 0, 0x00f0_f0f0).thumb,
+                0x00ff_ffff
+            );
+            assert_eq!(
+                SwitchColors::accent(0x00e0_a060, 0, 0, 0x0020_2020).thumb,
+                0
+            );
+            // A mid-gray fill reads with either, so the background decides.
+            assert_eq!(
+                SwitchColors::accent(0x0077_7777, 0, 0, 0x00ff_ffff).thumb,
+                0x00ff_ffff
+            );
+            assert_eq!(SwitchColors::accent(0x0077_7777, 0, 0, 0).thumb, 0);
+            // A pale fill on a light background falls back to a black thumb.
+            assert_eq!(
+                SwitchColors::accent(0x00ff_ffc0, 0, 0, 0x00ff_ffff).thumb,
+                0
+            );
+        }
+
+        #[test]
+        fn contrast_theme_switches_use_system_colors() {
+            let palette = Palette {
+                background: 0,
+                foreground: 0x00ff_ffff,
+                surface: 0,
+                accent: 0x0000_80ff,
+                caption: None,
+                high_contrast: true,
+                dark: false,
+                rtl: false,
+                custom: true,
+                system_field: None,
+            };
+            // SAFETY: GetSysColor has no preconditions.
+            let system = |index| unsafe { GetSysColor(index) };
+            let colors = palette.switch(0);
+            assert_eq!(colors.on, system(COLOR_HIGHLIGHT));
+            assert_eq!(colors.thumb, system(COLOR_HIGHLIGHTTEXT));
+            assert_eq!(colors.off, system(COLOR_WINDOWTEXT));
+            assert_eq!(colors.text, system(COLOR_WINDOWTEXT));
+            let disabled = colors.disabled(0x0012_3456, true);
+            assert_eq!(disabled.on, system(COLOR_GRAYTEXT));
+            assert_eq!(disabled.off, system(COLOR_GRAYTEXT));
+            assert_eq!(disabled.text, system(COLOR_GRAYTEXT));
+            assert_eq!(disabled.thumb, 0x0012_3456);
+        }
+
+        #[test]
+        fn switch_pixels_fill_the_track_when_on_and_outline_it_when_off() {
+            let client = RECT {
+                left: 10,
+                top: 0,
+                right: 210,
+                bottom: 30,
+            };
+            let colors = SwitchColors::accent(0x00d4_7800, 0x0060_6060, 0, 0x00f0_f0f0);
+            let background = 0x00f0_f0f0;
+            let bgr = |color: COLORREF| {
+                let [red, green, blue, _] = color.to_le_bytes();
+                u32::from_le_bytes([blue, green, red, 0])
+            };
+            let at = |pixels: &[u32], x: i32, y: i32| pixels[(y * 40 + x) as usize];
+            let on = switch_layout(client, 96, true, false, false);
+            let pixels = switch_pixels(&on, colors, background, true, 1.0);
+            assert_eq!(pixels.len(), 40 * 20);
+            assert_eq!(at(&pixels, 0, 0), bgr(background));
+            assert_eq!(at(&pixels, 10, 10), bgr(colors.on));
+            assert_eq!(at(&pixels, 29, 10), bgr(colors.thumb));
+            let off = switch_layout(client, 96, false, false, false);
+            let pixels = switch_pixels(&off, colors, background, false, 1.0);
+            assert_eq!(at(&pixels, 0, 0), bgr(background));
+            assert_eq!(at(&pixels, 20, 0), bgr(colors.off));
+            assert_eq!(at(&pixels, 30, 10), bgr(background));
+            assert_eq!(at(&pixels, 10, 10), bgr(colors.off));
+        }
+
+        const PALETTES: [(COLORREF, COLORREF, COLORREF); 6] = [
+            DARK,
+            (0x00f0_f0f0, 0, 0x00e6_e6e6),
+            (0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed),
+            (0x0016_1a1e, 0x00da_e6ed, 0x001e_242a),
+            (0x0080_8080, 0x0090_9090, 0x0070_7070),
+            (0x0010_1010, 0x0020_2020, 0x0018_1818),
+        ];
+        // System blue, white, black, pale yellow, dark red and mid gray.
+        const ACCENTS: [COLORREF; 6] = [
+            0x00d4_7800,
+            0x00ff_ffff,
+            0,
+            0x0080_ffff,
+            0x0000_0080,
+            0x0077_7777,
+        ];
+
+        #[test]
+        fn ink_always_reads_on_any_fill() {
+            for value in (0..=255u32).step_by(5) {
+                for fill in [value * 0x0001_0101, value, value << 8, value << 16] {
+                    assert!(contrast(ink(fill), fill) >= 4.5, "{fill:x}");
+                }
+            }
+        }
+
+        #[test]
+        fn accent_selection_buttons_and_ranges_stay_readable() {
+            for tokens in PALETTES {
+                for accent in ACCENTS {
+                    let palette = palette(tokens, accent);
+                    for background in [palette.field(), palette.background, palette.surface] {
+                        let case = format!("{tokens:x?} {accent:x} {background:x}");
+                        let selection = palette.selection(background).unwrap();
+                        assert!(contrast(selection.fill, background) >= 3.0, "{case}");
+                        assert!(contrast(selection.text, selection.fill) >= 4.5, "{case}");
+                        assert!(
+                            contrast(selection.muted_text, selection.muted) >= 4.5,
+                            "{case}"
+                        );
+                        assert_ne!(selection.muted, background, "{case}");
+                        let button = palette.accent_button(background).unwrap();
+                        assert!(contrast(button.fill, background) >= 3.0, "{case}");
+                        for fill in [button.fill, button.hover, button.pressed] {
+                            assert!(contrast(button.text, fill) >= 4.5, "{case}");
+                        }
+                        let disabled = palette.disabled_button(background).unwrap();
+                        assert!(
+                            contrast(disabled.text, background)
+                                < contrast(palette.foreground, background)
+                                || palette.foreground == background,
+                            "{case}"
+                        );
+                        let range = palette.range(background).unwrap();
+                        assert!(contrast(range.fill, background) >= 3.0, "{case}");
+                        assert!(contrast(range.track, background) >= 3.0, "{case}");
+                        let header = palette.header(background);
+                        assert!(contrast(header.text, header.fill) >= 4.5, "{case}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn system_palettes_keep_native_selection_and_light_ranges() {
+            let mut light = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
+            light.custom = false;
+            light.dark = false;
+            assert!(light.selection(0x00ff_ffff).is_none());
+            assert!(light.range(0x00ff_ffff).is_none());
+            assert!(light.accent_button(0x00ff_ffff).is_some());
+            let mut dark = palette(DARK, 0x00d4_7800);
+            dark.custom = false;
+            assert!(dark.selection(dark.field()).is_none());
+            assert!(dark.range(dark.background).is_some());
+            let mut contrast_theme = palette(DARK, 0x00d4_7800);
+            contrast_theme.high_contrast = true;
+            assert!(contrast_theme.selection(0).is_none());
+            assert!(contrast_theme.accent_button(0).is_none());
+            assert!(contrast_theme.disabled_button(0).is_none());
+            assert!(contrast_theme.range(0).is_none());
+            let header = contrast_theme.header(0x0012_3456);
+            assert_eq!(header.text, contrast_theme.foreground);
+            assert_eq!(header.fill, 0x0012_3456);
+        }
+
+        #[test]
+        fn canvas_fills_rounded_shapes_and_rings() {
+            let area = RECT {
+                left: 10,
+                top: 20,
+                right: 50,
+                bottom: 40,
+            };
+            let mut canvas = Canvas::new(area, 0x00ff_ffff);
+            canvas.fill(area, 4.0, 0x0000_00ff);
+            // Corners stay background; edges and the middle are filled.
+            assert_eq!(canvas.at(10, 20), 0x00ff_ffff);
+            assert_eq!(canvas.at(30, 20), 0x0000_00ff);
+            assert_eq!(canvas.at(10, 30), 0x0000_00ff);
+            assert_ne!(canvas.at(11, 21), 0x0000_00ff);
+            let inner = RECT {
+                left: 20,
+                top: 25,
+                right: 30,
+                bottom: 35,
+            };
+            canvas.ring(inner, 5.0, 1.0, 0);
+            // The one-pixel ring's top edge is almost fully covered.
+            assert!(canvas.at(25, 25) & 0xff < 16);
+            assert_eq!(canvas.at(25, 30), 0x0000_00ff);
+            assert_eq!(canvas.bgr().len(), 40 * 20);
+            assert_eq!(canvas.bgr()[20 * 40 / 2], 0x00ff_0000);
+        }
+
+        #[test]
+        fn slider_and_progress_fills_follow_value_direction_and_marquee() {
+            let channel = RECT {
+                left: 10,
+                top: 8,
+                right: 210,
+                bottom: 12,
+            };
+            let thumb = RECT {
+                left: 55,
+                top: 0,
+                right: 65,
+                bottom: 20,
+            };
+            assert_eq!(rect(slider_fill(channel, thumb, false)), (10, 8, 60, 12));
+            assert_eq!(rect(slider_fill(channel, thumb, true)), (60, 8, 210, 12));
+            let past = RECT {
+                left: 300,
+                right: 310,
+                ..thumb
+            };
+            assert_eq!(rect(slider_fill(channel, past, false)), (10, 8, 210, 12));
+            assert_eq!(
+                rect(progress_fill(channel, Some((2500, 10_000)), 0)),
+                (10, 8, 60, 12)
+            );
+            assert_eq!(rect(progress_fill(channel, Some((0, 0)), 0)).2, 10);
+            let start = progress_fill(channel, None, 0);
+            assert_eq!(start.right - start.left, 0);
+            let middle = progress_fill(channel, None, 1000);
+            assert_eq!(rect(middle), (80, 8, 140, 12));
+            let end = progress_fill(channel, None, 1999);
+            assert!(end.left > 200 && end.right == 210);
         }
     }
 }

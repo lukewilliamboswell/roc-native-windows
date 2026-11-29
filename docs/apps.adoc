@@ -3,7 +3,7 @@
 [#get-started]
 == Create and package a starter app
 
-Install the https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8[Roc nightly for 0.0.1] as `roc`.
+Install the https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8[Roc nightly for 0.1.0] as `roc`.
 Use the `windows-VERSION-HASH.tar.zst` CLI bundle URL from a
 https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release].
 Set `$env:WINDOWS_TOOL_URL` to that URL in PowerShell.
@@ -22,7 +22,7 @@ use xref:apps.adoc#hot-reloading[`roc windows.roc -- dev`] to rebuild and
 relaunch from the app.
 
 The starter keeps the Roc Signals view in `src/`, pure decisions in a
-separate `logic/` package, and the displayed bitmap in `assets/`.
+separate `logic/` package, and its image, icon and font in `assets/`.
 Edit the view in `src/main.roc` or change the reading-list rules in
 `logic/ReadingList.roc`. Use `init --simple my-app` for a single-file
 counter. From a checkout, run `roc cli/windows.roc -- init my-app` at the
@@ -46,7 +46,7 @@ consumer build needs Roc. Use `ROC_WINDOWS_ROC` to select a particular
 compiler executable if needed.
 
 An MSI packager's filename identifies the machine running that tool.
-For example, `roc-windows-msi-0.0.1-linux-x64` runs on an x64 Linux
+For example, `roc-windows-msi-0.1.0-linux-x64` runs on an x64 Linux
 machine and can produce either Windows target. The CLI selects the
 packager automatically and checks its SHA-256 before running it. For a
 custom platform, use `init --platform <platform/main.roc-or-bundle-URL>`.
@@ -54,11 +54,19 @@ custom platform, use `init --platform <platform/main.roc-or-bundle-URL>`.
 [#build-profiles]
 == Choose a build profile
 
-`build`, `run`, and `package` accept `--profile size` and `--profile speed`.
-`speed` is the default and passes `--opt=speed` to Roc. `size` passes
-`--opt=size`. Both profiles strip the linked debug metadata and write the
-selected target to `build/<target>/`. `run` launches the resulting executable
-on Windows. `package` uses the selected executable in the MSI or ZIP.
+`build` and `package` accept `--profile dev`, `--profile size` and
+`--profile speed`. `speed` is the default and passes `--opt=speed` to Roc.
+`size` passes `--opt=size`, and `dev` uses the Roc dev backend, which builds
+in about a second but makes a larger, slower executable. `test` builds its
+scenario executable with `dev` unless you pass `--profile`. With the tested
+nightly, `speed` can miscompile `List.map`
+over a list of UI elements or signals
+(https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]), so an
+app that crashes while mounting under `speed` but not under `size` has
+probably hit it. Use `--profile size`, or build the list with a fold.
+Every profile strips the linked debug metadata and writes the
+selected target to `build/<target>/`. `package` uses the selected executable
+in the MSI or ZIP.
 
 [source,sh]
 ----
@@ -90,7 +98,8 @@ signals, session storage, and effects. Local app storage on disk survives.
 Close the app normally to end the development session.
 
 Reload uses a rebuilt executable so the current assets and manifest settings
-travel with the new code. Use `run` to preview a shipping build.
+travel with the new code. To preview a shipping build, run `build` and launch
+`build/<target>/<app>.exe`.
 
 [#native-features]
 == Select native features
@@ -244,7 +253,7 @@ Paths are relative to `assets/`.
 ----
 {
   "logo": "images/logo.png",
-  "display-font": "fonts/IBMPlexSans-Bold.ttf"
+  "title-font": "fonts/CrimsonText-Bold.ttf"
 }
 ----
 
@@ -353,4 +362,5 @@ describes a distinct policy result.
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/workers[Workers] | A stock-count grid with validation and snapshot reconciliation on a Roc worker
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/files[Files] | File selection, text and raster previews, contrast adjustment, image comparison and SHA-256
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/http[HTTP] | WinHTTP requests and bounded response previews
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches
 |===

@@ -11,3 +11,4 @@
 /tests/accessibility/progress/build/
 /tests/native-input/build/
 .zig-cache/
+.claude/

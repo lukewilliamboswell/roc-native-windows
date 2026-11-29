@@ -147,9 +147,9 @@ mod native {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, IntersectClipRect,
-        MapWindowPoints, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
-        RestoreDC, SRCCOPY, SaveDC, SelectObject, SetViewportOrgEx,
+        DIB_RGB_COLORS, DeleteDC, GdiFlush, HBITMAP, HDC, HGDIOBJ, IntersectClipRect,
+        MapWindowPoints, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RestoreDC,
+        SRCCOPY, SaveDC, SelectObject, SetViewportOrgEx,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GW_CHILD, GW_HWNDNEXT, GetClientRect, GetWindow, GetWindowRect, IsIconic, IsWindowVisible,
@@ -273,13 +273,10 @@ mod native {
             // Initialize the unused fourth byte as well as any pixel that a
             // control chooses not to repaint through WM_PRINT.
             bitmap.bits.cast::<u8>().write_bytes(0, pixels * 4);
-            if RedrawWindow(
+            if !crate::native::redraw(
                 hwnd,
-                null(),
-                null_mut(),
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            ) == 0
-            {
+            ) {
                 return Err(last_error("redraw the app window before capture"));
             }
             let saved = SaveDC(bitmap.dc);
@@ -313,12 +310,31 @@ mod native {
 
     fn paint_children(window: HWND, target: HDC, width: i32, height: i32) -> Result<()> {
         let scratch = Dib::new(width as u32, height as u32)?;
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        paint_descendants(window, window, target, &scratch, screen)
+    }
+
+    /// Print each visible child, then its own children, clipped to every
+    /// ancestor's client area. Controls such as group boxes and list views
+    /// do not print their children (radio buttons, headers) themselves.
+    fn paint_descendants(
+        window: HWND,
+        parent: HWND,
+        target: HDC,
+        scratch: &Dib,
+        clip: RECT,
+    ) -> Result<()> {
         // SAFETY: Window and its child HWNDs belong to the runner's UI thread.
         // Child drawing uses a private DIB with a child-relative origin; only
         // the region inside the app is composed back into the result.
         unsafe {
             let mut children = Vec::new();
-            let mut child = GetWindow(window, GW_CHILD);
+            let mut child = GetWindow(parent, GW_CHILD);
             while !child.is_null() {
                 if IsWindowVisible(child) != 0 {
                     children.push(child);
@@ -340,17 +356,16 @@ mod native {
                 MapWindowPoints(null_mut(), window, &mut origin, 1);
                 let mut client_origin = POINT::default();
                 MapWindowPoints(child, window, &mut client_origin, 1);
-                let screen = (width, height);
                 let extent = (bounds.right - bounds.left, bounds.bottom - bounds.top);
                 if extent != (client.right, client.bottom) {
-                    compose(target, &scratch, screen, origin, extent, |dc| {
+                    compose(target, scratch, clip, origin, extent, |dc| {
                         SendMessageW(child, WM_PRINT, dc as usize, PRF_NONCLIENT as isize);
                     })?;
                 }
                 compose(
                     target,
-                    &scratch,
-                    screen,
+                    scratch,
+                    clip,
                     client_origin,
                     (client.right, client.bottom),
                     |dc| {
@@ -362,6 +377,15 @@ mod native {
                         );
                     },
                 )?;
+                let inner = RECT {
+                    left: client_origin.x.max(clip.left),
+                    top: client_origin.y.max(clip.top),
+                    right: (client_origin.x + client.right).min(clip.right),
+                    bottom: (client_origin.y + client.bottom).min(clip.bottom),
+                };
+                if inner.left < inner.right && inner.top < inner.bottom {
+                    paint_descendants(window, child, target, scratch, inner)?;
+                }
             }
         }
         Ok(())
@@ -370,15 +394,15 @@ mod native {
     fn compose(
         target: HDC,
         scratch: &Dib,
-        (width, height): (i32, i32),
+        clip: RECT,
         origin: POINT,
         (patch_width, patch_height): (i32, i32),
         draw: impl FnOnce(HDC),
     ) -> Result<()> {
-        let left = origin.x.max(0);
-        let top = origin.y.max(0);
-        let w = origin.x.saturating_add(patch_width).min(width) - left;
-        let h = origin.y.saturating_add(patch_height).min(height) - top;
+        let left = origin.x.max(clip.left);
+        let top = origin.y.max(clip.top);
+        let w = origin.x.saturating_add(patch_width).min(clip.right) - left;
+        let h = origin.y.saturating_add(patch_height).min(clip.bottom) - top;
         if w <= 0 || h <= 0 {
             return Ok(());
         }
@@ -462,7 +486,7 @@ mod native {
                     SelectObject(self.dc, self.previous);
                 }
                 if !self.image.is_null() {
-                    DeleteObject(self.image);
+                    crate::native::delete_object(self.image);
                 }
                 if !self.dc.is_null() {
                     DeleteDC(self.dc);

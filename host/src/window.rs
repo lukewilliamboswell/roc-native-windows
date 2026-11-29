@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, channel};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW;
+use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HDC};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES,
@@ -50,6 +50,18 @@ const PUMP: usize = 1;
 const REPORT_EVENTS: u32 = WM_APP + 1;
 const GRID_EVENTS: u32 = WM_APP + 2;
 const CLOSE_EVENTS: u32 = WM_APP + 6;
+/// Posted to the pump by threads that queue UI work, to rearm its timer.
+const WAKE_PUMP: u32 = WM_APP + 7;
+/// The pump's tick while there is work to poll.
+const PUMP_MS: u32 = 15;
+/// Idle ticks before the pump stops its timer. Any message, turn or
+/// pending effect rearms it.
+const IDLE_TICKS: u8 = 8;
+/// The undocumented system timer that blinks carets.
+const WM_SYSTIMER: u32 = 0x0118;
+/// A test's stand-in for the Roc engine: one turn's command bytes per event.
+#[cfg(test)]
+type Script = Box<dyn FnMut(&Event) -> Vec<u8>>;
 const WINDOW_CLASS: PCWSTR = w!("RocSignalsWindow");
 // Keep this status in sync with the CLI development supervisor.
 const RELOAD_EXIT: i32 = 82;
@@ -81,6 +93,18 @@ struct App {
     focus_departures: BTreeSet<Key>,
     driven: bool,
     display_settings: DisplaySettings,
+    /// While set, turns that change no tree structure defer their native
+    /// sync to one flush at the end of the pump tick.
+    coalescing: bool,
+    /// A deferred turn changed the tree since the last native sync.
+    unsynced: bool,
+    pump_armed: bool,
+    idle_ticks: u8,
+    /// Names disproportionate syncs in a running app; see `sentry_enabled`.
+    sentry: Option<Sentry>,
+    /// Test turns replace the Roc engine.
+    #[cfg(test)]
+    script: Option<Script>,
 }
 
 impl App {
@@ -113,34 +137,76 @@ impl App {
             focus_departures: BTreeSet::new(),
             driven,
             display_settings,
+            coalescing: false,
+            unsynced: false,
+            pump_armed: true,
+            idle_ticks: 0,
+            sentry: sentry_enabled(driven).then(Sentry::default),
+            #[cfg(test)]
+            script: None,
         };
+        PUMP_WINDOW.store(app.pump.0 as usize, std::sync::atomic::Ordering::Release);
         if let Some(options) = options {
             app.effects.configure_spec(options)?;
         }
         let facts = app.effects.snapshot(true)?;
         let boot =
             declarations.boot(&facts, |session, key| app.effects.boot_value(session, key))?;
-        let output = app.engine.mount(&boot);
+        let output = {
+            let _span = crate::work::span(crate::work::Span::Turn);
+            crate::work::count(crate::work::Op::RocTurn);
+            app.engine.mount(&boot)
+        };
         app.apply(&output)?;
         app.drain_private()?;
         Ok(app)
     }
 
     fn deliver(&mut self, event: Event) -> Result<()> {
-        let output = self.engine.event(event)?;
+        crate::work::count(crate::work::Op::RocTurn);
+        #[cfg(test)]
+        if let Some(script) = &mut self.script {
+            let output = {
+                let _span = crate::work::span(crate::work::Span::Turn);
+                script(&event)
+            };
+            return self.apply(&output);
+        }
+        let output = {
+            let _span = crate::work::span(crate::work::Span::Turn);
+            self.engine.event(event)?
+        };
         self.apply(&output)
     }
 
+    /// Deliver the private turns, such as raster bindings. Like queued
+    /// answers, those that change no structure share one native sync, so
+    /// binding R images costs one sync instead of R (effects-4).
     fn drain_private(&mut self) -> Result<()> {
-        while !self.exited()
-            && let Some(event) = self.private.pop_front()
-        {
-            self.deliver(event)?;
+        let outer = std::mem::replace(&mut self.coalescing, true);
+        let result = self.deliver_private(outer);
+        self.coalescing = outer;
+        result
+    }
+
+    fn deliver_private(&mut self, outer: bool) -> Result<()> {
+        loop {
+            while !self.exited()
+                && let Some(event) = self.private.pop_front()
+            {
+                self.deliver(event)?;
+            }
+            // The flush can bind more images, which queues more turns.
+            if outer || !self.unsynced {
+                return Ok(());
+            }
+            self.flush(Vec::new())?;
         }
-        Ok(())
     }
 
     fn poll(&mut self) -> Result<()> {
+        let _span = crate::work::span(crate::work::Span::Pump);
+        crate::work::count(crate::work::Op::PumpTick);
         crate::accessibility::disconnect_retired();
         if self.exited() {
             return Ok(());
@@ -160,7 +226,10 @@ impl App {
         self.automation_actions()?;
         self.effects.poll();
         let (images, resized) = self.rasters.poll()?;
-        self.publish_rasters(images)?;
+        // Arrived rasters share the tick's one flush with its turns.
+        if self.publish_rasters(images) {
+            self.unsynced = true;
+        }
         for update in resized {
             if let Some(owner) = self.surface.for_key(update.key)
                 && let Some(surface) = self.surface.at_mut(owner)
@@ -174,6 +243,21 @@ impl App {
                 self.rasters.resize(key, resize)?;
             }
         }
+        // Every answer, progress report and timer tick waiting here is its
+        // own turn, delivered in order. Turns that change no structure share
+        // one native sync at the end, so N completions cost one sync.
+        self.coalescing = true;
+        let delivered = self.deliver_queued();
+        self.coalescing = false;
+        delivered?;
+        if self.unsynced {
+            self.flush(Vec::new())?;
+        }
+        self.settle_pump();
+        Ok(())
+    }
+
+    fn deliver_queued(&mut self) -> Result<()> {
         if let Some(generation) = self.opportunity.take() {
             let mut payload = vec![255];
             payload.extend_from_slice(&generation.to_le_bytes());
@@ -189,20 +273,63 @@ impl App {
         Ok(())
     }
 
+    /// Start the pump's timer if it stopped while idle.
+    fn wake(&mut self) {
+        self.idle_ticks = 0;
+        if !self.pump_armed {
+            // SAFETY: The pump HWND lives as long as the app.
+            self.pump_armed = unsafe { SetTimer(self.pump.0, PUMP, PUMP_MS, None) } != 0;
+        }
+    }
+
+    /// Work that only a later pump tick can finish: effect threads and
+    /// timers, image and shader workers, queued private turns.
+    fn busy(&self) -> bool {
+        !self.effects.idle()
+            || !self.rasters.ready()
+            || !crate::shader::ready()
+            || self.opportunity.is_some()
+            || !self.private.is_empty()
+            || self.unsynced
+    }
+
+    /// Stop the timer after a run of idle ticks, so an idle app does not
+    /// wake 64 times a second.
+    fn settle_pump(&mut self) {
+        if self.busy() {
+            self.idle_ticks = 0;
+            return;
+        }
+        self.idle_ticks = self.idle_ticks.saturating_add(1);
+        if self.pump_armed && self.idle_ticks >= IDLE_TICKS {
+            // SAFETY: The pump HWND and its timer id belong to this thread.
+            unsafe { KillTimer(self.pump.0, PUMP) };
+            self.pump_armed = false;
+        }
+    }
+
     fn apply(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
+        let _span = crate::work::span(crate::work::Span::Apply);
+        crate::work::add(crate::work::Op::CommandBytes, bytes.len() as u64);
         let mut reader = Reader::new(bytes);
         let flags = reader.u8()?;
         if flags > 1 {
             return Err(format!("unknown command flags {flags}"));
         }
         let mut references = Vec::new();
-        let mut attachments = Vec::new();
+        // The tree records whether any child list changed, including an
+        // element's text replacing its children (opcode 12).
+        let structure = self.tree.structure_revision();
+        let mut listeners = false;
         while !reader.done() {
+            let start = reader.rest();
             let opcode = reader.u8()?;
             if self.tree.command(opcode, &mut reader)? {
+                listeners |= opcode == LISTEN;
+                crate::wire::record_command(&start[..start.len() - reader.rest().len()]);
                 continue;
             }
             match opcode {
@@ -233,7 +360,7 @@ impl App {
                     read_reference(op, &mut reader)?;
                     references.push((op, id));
                 }
-                19 => attachments.push(Attachment::read(&mut reader)?),
+                19 => self.rasters.defer(Attachment::read(&mut reader)?),
                 20 => {
                     let token = reader.u64()?;
                     let start = reader.u64()?;
@@ -274,17 +401,45 @@ impl App {
                 _ => return Err(format!("unsupported command {opcode}")),
             }
         }
-        self.reconcile_calendars()?;
-        self.surface.sync(&self.tree)?;
-        self.reconcile_input();
-        let (bindings, mut images) = self.rasters.sync(&self.tree)?;
-        self.private.extend(bindings);
-        for attachment in attachments {
-            if let Some(update) = self.rasters.attach(&self.tree, attachment)? {
-                images.push(update);
-            }
+        self.wake();
+        let structural = self.tree.structure_changed_since(structure) || listeners;
+        if self.coalescing && !structural && references.is_empty() {
+            self.unsynced = true;
+            return Ok(());
         }
-        self.publish_rasters(images)?;
+        self.flush(references)
+    }
+
+    /// Bring native windows, calendars, input and rasters up to date with
+    /// the tree, then run the references the last turn asked for.
+    fn flush(&mut self, references: Vec<(u8, u32)>) -> Result<()> {
+        let _span = crate::work::span(crate::work::Span::Sync);
+        let watch = self.sentry.is_some().then(|| {
+            (
+                crate::work::Work::now(),
+                crate::work::Spans::now(),
+                crate::work::ticks(),
+                self.surface.all().len(),
+            )
+        });
+        self.unsynced = false;
+        crate::work::count(crate::work::Op::SurfaceSync);
+        self.reconcile_calendars()?;
+        // Rasters read only the tree, so their inputs, including the
+        // attachments of every turn since the last flush, land before the
+        // one native sync instead of forcing a second one after it.
+        let (bindings, images) = self.rasters.sync(&self.tree)?;
+        self.publish_rasters(images);
+        // The changes of every turn since the last flush, so coalesced
+        // turns sync once with their union.
+        let changes = self.tree.take_changes();
+        if full_sync() {
+            self.surface.sync(&self.tree)?;
+        } else {
+            self.surface.sync_changed(&self.tree, &changes)?;
+        }
+        self.reconcile_input();
+        self.private.extend(bindings);
         for (op, id) in references {
             if let Some(key) = self.tree.reference(id)
                 && let Some(owner) = self.surface.for_key(key)
@@ -294,8 +449,109 @@ impl App {
                 surface.reference(&self.tree, op, key)?;
             }
         }
+        if let Some((work, spans, began, windows)) = watch {
+            self.watch_sync(work, spans, began, windows, &changes);
+        }
         self.finish_exit();
         Ok(())
+    }
+
+    /// Log a sync whose work is out of proportion to its change. See
+    /// docs/contributing.adoc#budget-sentry.
+    fn watch_sync(
+        &mut self,
+        start: crate::work::Work,
+        spans: crate::work::Spans,
+        began: u64,
+        windows: usize,
+        changes: &crate::wire::Changes,
+    ) {
+        use crate::work::{Op, Span, Spans, Work, micros, sentry, ticks};
+        let elapsed = ticks().wrapping_sub(began);
+        let work = Work::since(start);
+        // Spans close as they end, so the turns before this sync are in
+        // the spans before it, and its layout, arrange and paint since.
+        let inside = Spans::since(spans);
+        let opened = windows != self.surface.all().len();
+        let Some(watch) = &mut self.sentry else {
+            return;
+        };
+        let turns = Work::since(watch.work);
+        let before = spans.minus(&watch.spans);
+        watch.work = Work::now();
+        watch.spans = Spans::now();
+        // A window's appearance changing restyles and redraws it whole.
+        let mut restyle = opened;
+        for &key in &changes.changed {
+            if let Some(appearance) = self.tree.node(key).attr("appearance") {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                appearance.hash(&mut hasher);
+                let hash = hasher.finish();
+                restyle |= watch.appearance.insert(key, hash) != Some(hash);
+            }
+        }
+        watch.syncs += 1;
+        // The mount builds every window and is expected to be big.
+        if watch.syncs == 1 {
+            return;
+        }
+        let changed: BTreeSet<Key> = changes
+            .changed
+            .iter()
+            .chain(&changes.structure)
+            .copied()
+            .collect();
+        let findings = sentry::judge(&work, changed.len(), elapsed, restyle);
+        if findings.is_empty() {
+            return;
+        }
+        let Some(held) = watch.limit.allow(micros(ticks())) else {
+            return;
+        };
+        let shown: Vec<String> = changed
+            .iter()
+            .take(6)
+            .map(|&key| describe_node(&self.tree, key))
+            .collect();
+        let more = changed.len() - shown.len();
+        let plural = |n: u64| if n == 1 { "" } else { "s" };
+        let (turn_count, nodes, us) = (
+            turns.get(Op::RocTurn),
+            changed.len() as u64,
+            micros(elapsed),
+        );
+        let mut line = format!(
+            "roc-native-windows: budget: a sync after {turn_count} turn{} ({} command bytes) changed {nodes} node{} and took {}.{} ms: {}; changed: {}",
+            plural(turn_count),
+            turns.get(Op::CommandBytes),
+            plural(nodes),
+            us / 1000,
+            us % 1000 / 100,
+            sentry::describe(&findings, changed.len()),
+            if shown.is_empty() {
+                "nothing".to_owned()
+            } else {
+                shown.join(", ")
+            },
+        );
+        if more > 0 {
+            line.push_str(&format!(" and {more} more"));
+        }
+        let ms = |us: u64| format!("{}.{} ms", us / 1000, us % 1000 / 100);
+        line.push_str(&format!(
+            "; timing: turns {}, sync {} (layout {}, arrange {}, paint {}); work: {work}",
+            ms(before.micros(Span::Turn)),
+            ms(us),
+            ms(inside.micros(Span::Layout)),
+            ms(inside.micros(Span::Arrange)),
+            ms(inside.micros(Span::Paint)),
+        ));
+        if held > 0 {
+            line.push_str(&format!("; {held} more such syncs were not logged"));
+        }
+        eprintln!("{line}");
+        watch.last = Some(line);
     }
 
     fn spec_surfaces(&self) -> Vec<SpecSurface> {
@@ -418,7 +674,9 @@ impl App {
         Ok(())
     }
 
-    fn publish_rasters(&mut self, images: Vec<RasterUpdate>) -> Result<()> {
+    /// Hand raster inputs to their surfaces. The caller syncs once after,
+    /// and reports whether any surface took one.
+    fn publish_rasters(&mut self, images: Vec<RasterUpdate>) -> bool {
         let mut changed = false;
         for (key, pixels) in images {
             if let Some(owner) = self.surface.for_key(key)
@@ -428,10 +686,7 @@ impl App {
                 changed = true;
             }
         }
-        if changed {
-            self.surface.sync(&self.tree)?;
-        }
-        Ok(())
+        changed
     }
 
     fn work_done(&self) -> bool {
@@ -473,9 +728,10 @@ impl App {
                 }
                 ("click", String::new())
             }
-            (Control::Checkbox | Control::AggregateCheckbox, BN_CLICKED) => {
-                ("change", self.surface.input(key))
-            }
+            (
+                Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox,
+                BN_CLICKED,
+            ) => ("change", self.surface.input(key)),
             (kind, code) if kind.is_choice() && kind != Control::Tabs => {
                 let Some(value) = self.surface.choice_event(key, control, code) else {
                     return Ok(());
@@ -832,7 +1088,7 @@ impl App {
                 if let Some(intent) = grid.automation_action(key, hwnd, action)? {
                     self.deliver_grid(intent)?;
                 } else {
-                    self.surface.arrange(&self.tree)?;
+                    self.surface.refresh_grid(&self.tree, key)?;
                 }
             }
         }
@@ -913,7 +1169,7 @@ impl App {
                 _ => return Ok(false),
             }
         }
-        self.surface.arrange(&self.tree)?;
+        self.surface.refresh_grid(&self.tree, grid_key)?;
         Ok(true)
     }
 
@@ -942,7 +1198,7 @@ impl App {
             }
             _ => return Ok(()),
         }
-        self.surface.arrange(&self.tree)
+        self.surface.refresh_grid(&self.tree, key)
     }
 
     fn dropped(&mut self, point: Option<POINT>, paths: Vec<PathBuf>) -> Result<()> {
@@ -978,8 +1234,86 @@ fn read_reference(op: u8, reader: &mut Reader<'_>) -> Result<()> {
     Ok(())
 }
 
+/// `ROC_WINDOWS_FULL_SYNC=1` syncs every batch with the full reference
+/// walk instead of only what changed, to tell an incremental sync bug from
+/// an app bug, or to measure what incremental sync saves.
+/// What the budget sentry remembers between syncs.
+#[derive(Default)]
+struct Sentry {
+    limit: crate::work::sentry::RateLimit,
+    /// The appearance of each window node as of the last sync, by hash.
+    appearance: BTreeMap<Key, u64>,
+    /// Counters and spans at the end of the last sync.
+    work: crate::work::Work,
+    spans: crate::work::Spans,
+    syncs: u64,
+    /// The last line logged, for tests.
+    last: Option<String>,
+}
+
+/// The budget sentry watches real apps, never specs, which assert their
+/// own budgets. It is on in dev builds (`windows.roc dev`) and off in
+/// a shipped app. `ROC_HOST_BUDGET_SENTRY=0` turns it off and `=1` on.
+fn sentry_enabled(driven: bool) -> bool {
+    if driven {
+        return false;
+    }
+    match std::env::var("ROC_HOST_BUDGET_SENTRY").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => execution_mode() == Ok(ExecutionMode::Development),
+    }
+}
+
+/// A node's tag and child-index path from the root: `ui-text [0, 2, 7]`.
+fn describe_node(tree: &Tree, key: Key) -> String {
+    let node = tree.node(key);
+    let tag = match &node.kind {
+        crate::wire::Kind::Element(tag) => tag.as_str(),
+        crate::wire::Kind::Text => "#text",
+        crate::wire::Kind::Comment => "#comment",
+    };
+    let mut path = Vec::new();
+    let mut at = key;
+    while let Some(parent) = tree.parent(at) {
+        let index = tree
+            .node(parent)
+            .children
+            .iter()
+            .position(|&child| child == at);
+        path.push(index.unwrap_or(usize::MAX));
+        at = parent;
+    }
+    path.reverse();
+    format!("{tag} {path:?}")
+}
+
+fn full_sync() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL
+        .get_or_init(|| std::env::var_os("ROC_WINDOWS_FULL_SYNC").is_some_and(|value| value == "1"))
+}
+
 pub(crate) fn enabled_flag(value: &str) -> bool {
     value.is_empty() || value == "true" || value == "1"
+}
+
+/// Whether a view command can add, remove or move nodes or listeners.
+/// Those turns sync at once, so raster bindings, exits and window changes
+/// keep their per-turn order; text and attribute turns may share a sync.
+/// Opcode 11 adds a listener. It changes no child list, but routing and
+/// raster binding read listeners, so a turn with one still syncs at once.
+const LISTEN: u8 = 11;
+
+static PUMP_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Rearm the pump from any thread, after queueing work it must poll.
+pub(crate) fn wake_pump() {
+    let pump = PUMP_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    if pump != 0 {
+        // SAFETY: PostMessageW accepts a stale HWND and then fails.
+        unsafe { PostMessageW(pump as HWND, WAKE_PUMP, 0, 0) };
+    }
 }
 
 fn effect_event(payload: Vec<u8>) -> Event {
@@ -1122,19 +1456,18 @@ fn create_pump() -> Result<OwnedWindow> {
             return Err(last_error("create the Roc event pump"));
         }
         let pump = OwnedWindow(pump);
-        if SetTimer(pump.0, PUMP, 15, None) == 0 {
+        if SetTimer(pump.0, PUMP, PUMP_MS, None) == 0 {
             return Err(last_error("start the Roc event pump"));
         }
         Ok(pump)
     }
 }
 
-fn run() -> Result<i32> {
-    let mode = execution_mode()?;
-    let _accessibility = crate::accessibility::Apartment::new()?;
-    // SAFETY: Register the class once on the UI thread, before mounting.
-    let title = unsafe {
-        let instance = GetModuleHandleW(null());
+/// Register the window class and common controls once, on the UI thread,
+/// before any window is created.
+fn register_class() -> Result<()> {
+    // SAFETY: Initialization copies the control classes it reads.
+    unsafe {
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_STANDARD_CLASSES
@@ -1147,6 +1480,14 @@ fn run() -> Result<i32> {
         if InitCommonControlsEx(&controls) == 0 {
             return Err(last_error("initialize Windows common controls"));
         }
+    }
+    register_window_class()
+}
+
+fn register_window_class() -> Result<()> {
+    // SAFETY: Registration copies the class description.
+    unsafe {
+        let instance = GetModuleHandleW(null());
         let window_class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
@@ -1159,8 +1500,24 @@ fn run() -> Result<i32> {
         if RegisterClassExW(&window_class) == 0 {
             return Err(last_error("register Roc window class"));
         }
-        app_name()
-    };
+        Ok(())
+    }
+}
+
+/// Register the window class for native tests, which run on many threads.
+/// Their activation context loads Common Controls 6, which registers its
+/// classes on first use; the test binary's own import is version 5.
+#[cfg(test)]
+pub(crate) fn register_test_class() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| register_window_class().unwrap());
+}
+
+fn run() -> Result<i32> {
+    let mode = execution_mode()?;
+    let _accessibility = crate::accessibility::Apartment::new()?;
+    register_class()?;
+    let title = app_name();
     let window = create_window(&title)?;
     let result = if mode == ExecutionMode::Scenario {
         let path = std::env::var_os("ROC_WINDOWS_SPEC")
@@ -1191,16 +1548,37 @@ fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
             if mode == ExecutionMode::Development && reload_requested(&message) {
                 return Ok(RELOAD_EXIT);
             }
+            // Timers (the pump's own, and caret blinks) and paints leave no
+            // work for the pump; any turn they cause rearms it in apply.
+            if !matches!(message.message, WM_TIMER | WM_SYSTIMER | WM_PAINT) {
+                wake_app();
+            }
             let (owner, native, handled) = route_key(&message)?;
             if handled {
                 continue;
             }
             if owner.is_null() || native || IsDialogMessageW(owner, &message) == 0 {
+                let _paint = (message.message == WM_PAINT).then(|| {
+                    crate::work::touch(crate::work::Op::Paint, message.hwnd as usize);
+                    crate::work::span(crate::work::Span::Paint)
+                });
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
     }
+}
+
+/// Any message may leave work for the pump: input to drain, a paced move,
+/// a notification. Rearm it unless the app is busy in a nested call.
+fn wake_app() {
+    APP.with(|state| {
+        if let Ok(mut state) = state.try_borrow_mut()
+            && let Some(app) = &mut *state
+        {
+            app.wake();
+        }
+    });
 }
 
 fn reload_requested(message: &MSG) -> bool {
@@ -1382,12 +1760,48 @@ pub(crate) unsafe extern "system" fn window_proc(
         {
             return MA_NOACTIVATEANDEAT as LRESULT;
         }
+        if let Some(result) = crate::theme::ctl_color(message, wparam, lparam) {
+            return result;
+        }
+        if message == WM_ERASEBKGND {
+            crate::work::touch(crate::work::Op::Erase, hwnd as usize);
+            if crate::theme::erase(hwnd, wparam as HDC) {
+                return 1;
+            }
+        }
+        if message == WM_NCPAINT {
+            crate::work::touch(crate::work::Op::NcPaint, hwnd as usize);
+        }
+        if message == WM_DRAWITEM
+            && lparam != 0
+            && let Some(result) = crate::theme::draw_item(lparam)
+        {
+            return result;
+        }
+        if message == WM_MEASUREITEM {
+            // Owner-drawn lists keep the default height until their font
+            // arrives, which then sets native heights.
+            return 1;
+        }
+        if message == WM_HSCROLL && lparam != 0 {
+            // A custom slider thumb is wider than the native thumb rectangle.
+            crate::native::invalidate(lparam as HWND, false);
+        }
         let theme_change = matches!(
             message,
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED
         );
+        if theme_change {
+            // Palettes read the system settings again after a broadcast.
+            crate::style::native::system_changed();
+        }
         if message == WM_NOTIFY && lparam != 0 {
             let header = &*(lparam as *const NMHDR);
+            if header.code == NM_CUSTOMDRAW
+                && let Some(result) = crate::theme::custom_draw(lparam)
+            {
+                return result;
+            }
             if header.code == NM_CUSTOMDRAW {
                 let drawn = APP.with(|state| {
                     let state = state.try_borrow().ok()?;
@@ -1411,6 +1825,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             | REPORT_EVENTS
             | GRID_EVENTS
             | CLOSE_EVENTS
+            | WAKE_PUMP
             | WM_SIZE
             | WM_TIMER
             | WM_DPICHANGED
@@ -1437,6 +1852,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                     if hwnd == app.pump.0 {
                         match message {
                             WM_TIMER if wparam == PUMP => app.poll()?,
+                            WAKE_PUMP => app.wake(),
                             REPORT_EVENTS => app.drain_reports()?,
                             GRID_EVENTS => app.drain_grid()?,
                             CLOSE_EVENTS => app.drain_closes()?,
@@ -1553,7 +1969,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                         }
                         WM_DPICHANGED => {
                             let rect = &*(lparam as *const RECT);
-                            SetWindowPos(
+                            crate::native::set_window_pos(
                                 hwnd,
                                 null_mut(),
                                 rect.left,
@@ -1623,4 +2039,677 @@ fn fail_thread(error: String) {
     });
     // SAFETY: Quit is posted only on the host's UI thread.
     unsafe { PostQuitMessage(1) };
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    use crate::display_preferences::DisplayPreferences;
+    use crate::work::{Op, measure};
+    use std::sync::mpsc::Sender;
+
+    const ROWS: u32 = 20;
+
+    fn element(out: &mut Vec<u8>, id: u32, parent: u32, tag: &str) {
+        out.push(8);
+        for word in [id, parent, 0] {
+            out.extend(word.to_le_bytes());
+        }
+        out.push(0);
+        crate::wire::put_str(out, "");
+        crate::wire::put_str(out, tag);
+        out.push(0);
+    }
+
+    fn text(out: &mut Vec<u8>, op: u8, id: u32, parent: Option<u32>, value: &str) {
+        out.push(op);
+        out.extend(id.to_le_bytes());
+        if let Some(parent) = parent {
+            out.extend(parent.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+        }
+        crate::wire::put_str(out, value);
+    }
+
+    /// An app with a column of texts, driven by a script instead of Roc:
+    /// a turn for handler `i` sets text `i` to its payload.
+    fn scripted_app() -> (App, Sender<Event>) {
+        register_test_class();
+        let window = create_window("turns").unwrap();
+        let pump = create_pump().unwrap();
+        let (send, incoming) = channel();
+        let mut app = App {
+            engine: Engine::default(),
+            tree: Tree::new(),
+            calendars: BTreeMap::new(),
+            surface: SurfaceRegistry::new(
+                window,
+                "turns".into(),
+                true,
+                DisplayPreferences {
+                    text_scale: 1.0,
+                    animations: false,
+                },
+            ),
+            pump,
+            close_requests: VecDeque::new(),
+            input: InputState::default(),
+            quit_posted: false,
+            effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
+            rasters: RasterBridge::default(),
+            incoming,
+            private: VecDeque::new(),
+            opportunity: None,
+            report_selection: BTreeSet::new(),
+            report_actions: VecDeque::new(),
+            grid_intents: VecDeque::new(),
+            focus_departures: BTreeSet::new(),
+            driven: true,
+            display_settings: DisplaySettings::new(),
+            coalescing: false,
+            unsynced: false,
+            pump_armed: true,
+            idle_ticks: 0,
+            sentry: None,
+            script: Some(Box::new(|event| {
+                let mut out = vec![0];
+                if let Event::Turn {
+                    handler, payload, ..
+                } = event
+                {
+                    let value = std::str::from_utf8(payload).unwrap();
+                    text(&mut out, 12, 200 + handler, None, value);
+                }
+                out
+            })),
+        };
+        let mut mount = vec![0];
+        element(&mut mount, 1, 0, "ui-window");
+        element(&mut mount, 2, 1, "ui-window-content");
+        element(&mut mount, 3, 2, "ui-vstack");
+        for i in 0..ROWS {
+            element(&mut mount, 100 + i, 3, "ui-text");
+            text(&mut mount, 10, 200 + i, Some(100 + i), "Waiting");
+        }
+        app.apply(&mount).unwrap();
+        (app, send)
+    }
+
+    fn completions(send: &Sender<Event>) {
+        for i in 0..ROWS {
+            send.send(Event::Turn {
+                node: EFFECT_NODE,
+                handler: i,
+                payload: format!("Done {i}").into_bytes(),
+            })
+            .unwrap();
+        }
+    }
+
+    fn texts(app: &App) -> Vec<String> {
+        (0..ROWS)
+            .map(|i| {
+                app.surface
+                    .spec_text(app.tree.key(100 + i).unwrap())
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    // wire-1 / effects-3: each queued completion was its own turn with its
+    // own full sync. Before: 20 completions in one tick cost 20 surface
+    // syncs and 20 arranges. Now they share one.
+    #[test]
+    fn queued_completions_share_one_native_sync() {
+        let (mut app, send) = scripted_app();
+        completions(&send);
+        let ((), work) = measure(|| app.poll().unwrap());
+        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+            eprintln!("work: {work}");
+        }
+        work.at_most(&[(Op::SurfaceSync, 1), (Op::Arrange, 1)]);
+        assert_eq!(work.get(Op::SurfaceSync), 1);
+
+        // The coalesced result equals delivering and syncing each turn.
+        let (mut reference, send) = scripted_app();
+        completions(&send);
+        while let Ok(event) = reference.incoming.try_recv() {
+            reference.deliver(event).unwrap();
+            reference.drain_private().unwrap();
+        }
+        assert_eq!(texts(&app), texts(&reference));
+        assert_eq!(texts(&app)[ROWS as usize - 1], format!("Done {}", ROWS - 1));
+    }
+
+    // A turn that changes structure syncs at once, so later turns in the
+    // same tick see its native windows, as before.
+    #[test]
+    fn structural_turns_still_sync_in_order() {
+        let (mut app, send) = scripted_app();
+        app.script = Some(Box::new(|event| {
+            let mut out = vec![0];
+            if let Event::Turn { handler, .. } = event {
+                element(&mut out, 300 + handler, 3, "ui-text");
+            }
+            out
+        }));
+        for i in 0..3 {
+            send.send(Event::Turn {
+                node: EFFECT_NODE,
+                handler: i,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        }
+        let ((), work) = measure(|| app.poll().unwrap());
+        assert_eq!(work.get(Op::SurfaceSync), 3);
+    }
+
+    /// Random turn batches over the scripted column: text and attribute
+    /// changes, an element's text replacing its children (opcode 12), and
+    /// rows mounted and removed. Each batch starts with the flags byte.
+    fn random_batches(rng: &mut crate::oracle::rng::Rng, turns: usize) -> Vec<Vec<u8>> {
+        use crate::wire_builder::Commands;
+        let mut extra: Vec<u32> = Vec::new();
+        let mut next = 300;
+        (0..turns)
+            .map(|_| {
+                let mut batch = Commands::new();
+                for _ in 0..rng.index(3) + 1 {
+                    let row = rng.index(ROWS as usize) as u32;
+                    match rng.index(10) {
+                        0..=3 => {
+                            batch.set_text(200 + row, &format!("t{}", rng.index(4)));
+                        }
+                        4 | 5 => {
+                            let value = *rng.pick(&[Some("false"), Some("true"), None]);
+                            batch.attr(100 + row, "enabled", value);
+                        }
+                        6 if !extra.is_empty() => {
+                            let at = rng.index(extra.len());
+                            batch.remove(extra.swap_remove(at));
+                        }
+                        7 => {
+                            next += 1;
+                            extra.push(next);
+                            batch.element(next, 3, 0, "ui-text").text(
+                                next + 10_000,
+                                next,
+                                0,
+                                "New",
+                            );
+                        }
+                        _ if !extra.is_empty() => {
+                            // An element's own text replaces its children
+                            // once, then changes no structure.
+                            batch.set_text(*rng.pick(&extra), "Replaced");
+                        }
+                        _ => {}
+                    }
+                }
+                let mut bytes = vec![0];
+                bytes.extend_from_slice(batch.bytes());
+                bytes
+            })
+            .collect()
+    }
+
+    // An app mounted after another was dropped on the same thread crashed
+    // in UISettings::new until display settings kept COM loaded (2f9d7c6).
+    #[test]
+    fn remounting_after_a_dropped_app() {
+        drop(scripted_app());
+        drop(scripted_app());
+    }
+
+    fn batch_script(batches: Vec<Vec<u8>>) -> Script {
+        Box::new(move |event| match event {
+            Event::Turn { handler, .. } => batches[*handler as usize].clone(),
+            _ => vec![0],
+        })
+    }
+
+    // Coalesced delivery must give the same tree and native windows as
+    // syncing after every turn, for random mixes of structural and value
+    // turns queued in one tick.
+    #[test]
+    fn coalesced_turns_match_per_turn_delivery() {
+        use crate::native_snapshot::NativeSnapshot;
+        use crate::oracle::rng::{self, Rng};
+        let seed = rng::seed();
+        for case in 0..(rng::iterations(300) / 10).max(3) as u64 {
+            let mut rng = Rng::case(seed, case);
+            let turns = rng.index(12) + 1;
+            let batches = random_batches(&mut rng, turns);
+            let events = || {
+                (0..turns as u32).map(|handler| Event::Turn {
+                    node: EFFECT_NODE,
+                    handler,
+                    payload: Vec::new(),
+                })
+            };
+
+            let (mut coalesced, send) = scripted_app();
+            coalesced.script = Some(batch_script(batches.clone()));
+            for event in events() {
+                send.send(event).unwrap();
+            }
+            coalesced.poll().unwrap();
+
+            let (mut reference, _send) = scripted_app();
+            reference.script = Some(batch_script(batches));
+            for event in events() {
+                reference.deliver(event).unwrap();
+                reference.drain_private().unwrap();
+            }
+
+            let context = format!("ROC_HOST_SEED={seed:#x} case {case}");
+            assert!(!coalesced.unsynced, "{context}: a deferred sync was left");
+            assert_eq!(
+                coalesced.tree.canonical(),
+                reference.tree.canonical(),
+                "{context}"
+            );
+            let snapshot = |app: &App| {
+                let surface = app.surface.at(crate::wire::ROOT).unwrap();
+                let window = app.surface.handle(crate::wire::ROOT).unwrap();
+                NativeSnapshot::take(window, surface, &app.tree)
+            };
+            let differences =
+                snapshot(&coalesced).differences(&snapshot(&reference), &coalesced.tree);
+            assert!(differences.is_empty(), "{context}: {differences:#?}");
+        }
+    }
+
+    fn attach_raster(out: &mut Vec<u8>, binding: &str, rgba: [u8; 4]) {
+        out.push(19);
+        crate::wire::put_str(out, crate::wire::ATTACH_RASTER_PORT);
+        crate::wire::put_str(
+            out,
+            &format!(
+                r#"{{"binding":"{binding}","bytes":{{"$bytes":0}},"files":[],"height":2,"width":2}}"#
+            ),
+        );
+        out.extend(1u32.to_le_bytes());
+        out.extend(16u32.to_le_bytes());
+        for _ in 0..4 {
+            out.extend(rgba);
+        }
+        out.extend(0u32.to_le_bytes());
+    }
+
+    fn raster(app: &App) -> Option<std::sync::Arc<crate::raster::Pixels>> {
+        let key = app.tree.key(401).unwrap();
+        app.surface.at(crate::wire::ROOT).unwrap().raster(key)
+    }
+
+    fn poll_until(app: &mut App, done: impl Fn(&App) -> bool) -> crate::work::Work {
+        let begin = std::time::Instant::now();
+        loop {
+            let ((), work) = measure(|| app.poll().unwrap());
+            if done(app) {
+                return work;
+            }
+            assert!(begin.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    // paint-2: a raw raster update removed the current picture until the
+    // worker answered, and the attaching turn synced the whole surface
+    // twice. Before: the picture went blank and the turn cost arrange=2.
+    #[test]
+    fn raster_update_keeps_the_picture_and_syncs_once() {
+        let (mut app, _send) = scripted_app();
+        let binding = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        app.script = Some(Box::new({
+            let binding = binding.clone();
+            move |event| {
+                let mut out = vec![0];
+                if let Event::Turn {
+                    handler, payload, ..
+                } = event
+                {
+                    match handler {
+                        900 => {
+                            *binding.borrow_mut() = String::from_utf8(payload.clone()).unwrap();
+                            attach_raster(&mut out, &binding.borrow(), [255, 0, 0, 255]);
+                        }
+                        _ => attach_raster(&mut out, &binding.borrow(), [0, 0, 255, 255]),
+                    }
+                }
+                out
+            }
+        }));
+        let mut mount = vec![0];
+        element(&mut mount, 400, 3, "ui-image");
+        element(&mut mount, 401, 400, "ui-image-raster");
+        mount.push(11);
+        mount.extend(401u32.to_le_bytes());
+        mount.extend(900u32.to_le_bytes());
+        crate::wire::put_str(&mut mount, "roc-raster-bind");
+        mount.push(0);
+        mount.extend(0u32.to_le_bytes());
+        app.apply(&mount).unwrap();
+        app.drain_private().unwrap();
+        poll_until(&mut app, |app| raster(app).is_some());
+        let first = raster(&app).unwrap();
+
+        let ((), work) = measure(|| {
+            app.deliver(Event::Turn {
+                node: EFFECT_NODE,
+                handler: 901,
+                payload: Vec::new(),
+            })
+            .unwrap()
+        });
+        work.at_most(&[(Op::Arrange, 1)]);
+        let shown = raster(&app).expect("the picture went blank while its update was pending");
+        assert!(std::sync::Arc::ptr_eq(&shown, &first));
+
+        let arrived = poll_until(&mut app, |app| {
+            raster(app).is_some_and(|now| !std::sync::Arc::ptr_eq(&now, &first))
+        });
+        arrived.at_most(&[(Op::Arrange, 1)]);
+    }
+
+    /// The raster child of gallery image `i`.
+    fn gallery_raster(i: u32) -> u32 {
+        10_001 + 2 * i
+    }
+
+    /// The scripted column plus `n` raster images. Each image's bind turn
+    /// attaches a red raster, and turn 901 attaches a new colour to all of
+    /// them at once, as a Roc `update_all` does.
+    fn gallery_app(n: u32) -> (App, Sender<Event>) {
+        let (mut app, send) = scripted_app();
+        let bindings = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let mut round = 0u8;
+        app.script = Some(Box::new(move |event| {
+            let mut out = vec![0];
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                if *handler == 900 {
+                    let binding = String::from_utf8(payload.clone()).unwrap();
+                    attach_raster(&mut out, &binding, [255, 0, 0, 255]);
+                    bindings.borrow_mut().push(binding);
+                } else {
+                    round = round.wrapping_add(1);
+                    for binding in bindings.borrow().iter() {
+                        attach_raster(&mut out, binding, [0, round, 255, 255]);
+                    }
+                }
+            }
+            out
+        }));
+        let mut mount = vec![0];
+        for i in 0..n {
+            element(&mut mount, gallery_raster(i) - 1, 3, "ui-image");
+            element(
+                &mut mount,
+                gallery_raster(i),
+                gallery_raster(i) - 1,
+                "ui-image-raster",
+            );
+            mount.push(11);
+            mount.extend(gallery_raster(i).to_le_bytes());
+            mount.extend(900u32.to_le_bytes());
+            crate::wire::put_str(&mut mount, crate::wire::RASTER_BIND_EVENT);
+            mount.push(0);
+            mount.extend(0u32.to_le_bytes());
+        }
+        app.apply(&mount).unwrap();
+        app.drain_private().unwrap();
+        (app, send)
+    }
+
+    fn gallery_rasters(app: &App, n: u32) -> Vec<Option<std::sync::Arc<crate::raster::Pixels>>> {
+        let surface = app.surface.at(crate::wire::ROOT).unwrap();
+        (0..n)
+            .map(|i| surface.raster(app.tree.key(gallery_raster(i)).unwrap()))
+            .collect()
+    }
+
+    /// Poll until every gallery image shows a raster other than `before`'s.
+    fn poll_gallery(
+        app: &mut App,
+        n: u32,
+        before: &[Option<std::sync::Arc<crate::raster::Pixels>>],
+    ) -> crate::work::Work {
+        let start = crate::work::Work::now();
+        let begin = std::time::Instant::now();
+        loop {
+            app.poll().unwrap();
+            let now = gallery_rasters(app, n);
+            if now
+                .iter()
+                .zip(before)
+                .all(|(now, before)| match (now, before) {
+                    (Some(now), Some(before)) => !std::sync::Arc::ptr_eq(now, before),
+                    (Some(_), None) => true,
+                    _ => false,
+                })
+            {
+                assert!(app.rasters.ready());
+                return crate::work::Work::since(start);
+            }
+            assert!(begin.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    // effects-4 / wire-5: each image's bind turn synced the window and
+    // walked every bound image. Before: mounting R images cost R + 2
+    // surface syncs and (R + 2) * R bridge visits (288, 1088 and 4224 at
+    // 16, 32 and 64 in the images bench). Now the bind turns share one
+    // sync and the bridge visits each image once.
+    #[test]
+    fn mounting_images_binds_them_in_linear_work_and_constant_syncs() {
+        let mut syncs = Vec::new();
+        let visits = crate::oracle::scale::assert_scales(
+            "bridge visits to mount images",
+            16,
+            crate::oracle::scale::LINEAR,
+            |n| {
+                let n = n as u32;
+                let start = crate::work::Work::now();
+                let (mut app, _send) = gallery_app(n);
+                poll_gallery(&mut app, n, &vec![None; n as usize]);
+                let total = crate::work::Work::since(start);
+                syncs.push((n as usize, total.get(Op::SurfaceSync)));
+                total.get(Op::BridgeVisit)
+            },
+        );
+        crate::oracle::scale::check(
+            "surface syncs to mount images",
+            &syncs,
+            crate::oracle::scale::CONSTANT,
+        )
+        .unwrap();
+        // The scripted column, the images, the bind turns' one sync and the
+        // images' one publish.
+        assert!(syncs.iter().all(|&(_, syncs)| syncs == 4), "{syncs:?}");
+        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+            eprintln!("mount: bridge visits {visits:?}, surface syncs {syncs:?}");
+        }
+    }
+
+    // A batch that updated more than 64 rasters failed the app with "too
+    // much pending image work". Now the queue keeps the latest input of
+    // each image, so 1000 images update in one turn, each once, and the
+    // finished batch lands in one sync.
+    #[test]
+    fn a_thousand_images_update_in_one_batch() {
+        const N: u32 = 1000;
+        let (mut app, _send) = gallery_app(N);
+        poll_gallery(&mut app, N, &vec![None; N as usize]);
+        let first = gallery_rasters(&app, N);
+        let ((), turn) = measure(|| {
+            app.deliver(Event::Turn {
+                node: EFFECT_NODE,
+                handler: 901,
+                payload: Vec::new(),
+            })
+            .unwrap()
+        });
+        let n = u64::from(N);
+        assert_eq!(turn.get(Op::RasterQueued), n, "{turn}");
+        assert_eq!(turn.get(Op::RasterDropped), 0, "{turn}");
+        assert_eq!(turn.get(Op::RasterBacklog), n - 64, "{turn}");
+        let shown = poll_gallery(&mut app, N, &first);
+        // Every image was published once: one new bitmap each.
+        assert_eq!(shown.get(Op::DeleteObject), u64::from(N), "{shown}");
+        assert_eq!(shown.get(Op::SurfaceSync), 1, "{shown}");
+        assert_eq!(turn.get(Op::BridgeVisit) + shown.get(Op::BridgeVisit), 0);
+
+        // Two batches before a poll: the second drops the first's jobs, and
+        // each image still publishes once, with the newer input.
+        let first = gallery_rasters(&app, N);
+        let start = crate::work::Work::now();
+        for _ in 0..2 {
+            app.deliver(Event::Turn {
+                node: EFFECT_NODE,
+                handler: 901,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        }
+        let turns = crate::work::Work::since(start);
+        assert_eq!(turns.get(Op::RasterQueued), 2 * n, "{turns}");
+        assert_eq!(turns.get(Op::RasterDropped), n, "{turns}");
+        let shown = poll_gallery(&mut app, N, &first);
+        assert_eq!(shown.get(Op::DeleteObject), n, "{shown}");
+        assert_eq!(shown.get(Op::SurfaceSync), 1, "{shown}");
+    }
+
+    // Raster completions were published by timing, so "Change all" cost
+    // one to several syncs and 16 to 32 bridge visits per image from run
+    // to run. Now a batch publishes once, so its work is the same every
+    // run and constant in syncs.
+    #[test]
+    fn an_image_batch_publishes_once_whatever_its_size() {
+        crate::oracle::scale::assert_scales(
+            "surface syncs to update every image",
+            16,
+            crate::oracle::scale::CONSTANT,
+            |n| {
+                let n = n as u32;
+                let (mut app, _send) = gallery_app(n);
+                poll_gallery(&mut app, n, &vec![None; n as usize]);
+                let mut syncs = Vec::new();
+                for _ in 0..3 {
+                    let before = gallery_rasters(&app, n);
+                    let start = crate::work::Work::now();
+                    app.deliver(Event::Turn {
+                        node: EFFECT_NODE,
+                        handler: 901,
+                        payload: Vec::new(),
+                    })
+                    .unwrap();
+                    poll_gallery(&mut app, n, &before);
+                    let total = crate::work::Work::since(start);
+                    assert_eq!(total.get(Op::DeleteObject), u64::from(n), "{total}");
+                    assert_eq!(total.get(Op::Invalidate), 2 * u64::from(n), "{total}");
+                    syncs.push(total.get(Op::SurfaceSync));
+                }
+                assert!(syncs.iter().all(|&syncs| syncs == 2), "{syncs:?}");
+                syncs.iter().sum()
+            },
+        );
+    }
+
+    // effects-6 / paint-11: the 15 ms pump timer ran forever. Before: an
+    // idle app received a pump WM_TIMER about every 15 ms. Now the timer
+    // stops after IDLE_TICKS idle ticks and a turn rearms it.
+    #[test]
+    fn idle_pump_stops_its_timer_until_work_arrives() {
+        let (mut app, send) = scripted_app();
+        for _ in 0..IDLE_TICKS {
+            app.poll().unwrap();
+        }
+        assert!(!app.pump_armed);
+        let mut message = MSG::default();
+        let mut ticks = 0;
+        let begin = std::time::Instant::now();
+        while begin.elapsed() < std::time::Duration::from_millis(200) {
+            // SAFETY: Reads this thread's queue into a local record.
+            while unsafe { PeekMessageW(&mut message, app.pump.0, WM_TIMER, WM_TIMER, PM_REMOVE) }
+                != 0
+            {
+                ticks += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(ticks, 0);
+
+        completions(&send);
+        app.poll().unwrap();
+        assert!(app.pump_armed);
+        assert_eq!(texts(&app)[0], "Done 0");
+    }
+
+    /// The budget sentry names a turn whose work is out of proportion to
+    /// its change, here moving one text to the front of a long column so
+    /// every row moves, and stays quiet for a one-text change.
+    #[test]
+    fn budget_sentry_names_a_disproportionate_turn_only() {
+        use crate::wire_builder::Commands;
+        const EXTRA: u32 = 400;
+        let (mut app, send) = scripted_app();
+        let mut rows = Commands::new();
+        for i in 0..EXTRA {
+            rows.element(1000 + i, 3, 0, "ui-text")
+                .text(5000 + i, 1000 + i, 0, "Row");
+        }
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(rows.bytes());
+        app.apply(&bytes).unwrap();
+        app.sentry = Some(Sentry {
+            syncs: 1,
+            ..Sentry::default()
+        });
+
+        // One text changes: proportionate.
+        completions_for(&send, &[3]);
+        app.poll().unwrap();
+        let sentry = app.sentry.as_ref().unwrap();
+        assert_eq!(sentry.last, None, "a one-text change was flagged");
+        assert_eq!(sentry.syncs, 2);
+
+        // Handler 99 moves the last row to the front.
+        app.script = Some(Box::new(|event| {
+            let mut out = vec![0];
+            if let Event::Turn { handler: 99, .. } = event {
+                let mut batch = Commands::new();
+                batch.move_before(1000 + EXTRA - 1, 100);
+                out.extend_from_slice(batch.bytes());
+            }
+            out
+        }));
+        completions_for(&send, &[99]);
+        app.poll().unwrap();
+        let line = app.sentry.as_ref().unwrap().last.clone();
+        let line = line.expect("moving one row to the front was not flagged");
+        assert!(
+            line.starts_with("roc-native-windows: budget: a sync after 1 turn"),
+            "{line}"
+        );
+        assert!(line.contains("set-window-pos="), "{line}");
+        assert!(line.contains("per changed node"), "{line}");
+        assert!(line.contains("changed: ui-vstack [0, 0, 0]"), "{line}");
+        assert!(line.contains("; timing: turns "), "{line}");
+    }
+
+    fn completions_for(send: &Sender<Event>, handlers: &[u32]) {
+        for &handler in handlers {
+            send.send(Event::Turn {
+                node: EFFECT_NODE,
+                handler,
+                payload: b"Done".to_vec(),
+            })
+            .unwrap();
+        }
+    }
 }

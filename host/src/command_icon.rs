@@ -1,10 +1,10 @@
 use crate::rooted::read_asset;
 use crate::view::scale;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
-use std::ptr::null;
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::{
     BCM_SETIMAGELIST, BUTTON_IMAGELIST, BUTTON_IMAGELIST_ALIGN_LEFT, HIMAGELIST, ILC_COLOR32,
     ILC_MASK, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
@@ -14,6 +14,62 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub(crate) struct Images(HIMAGELIST);
+
+/// A decoded icon for one asset at one edge length, owned by the cache.
+struct Icon(HICON);
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        // SAFETY: The cache owns the icon; image lists hold their own copies.
+        unsafe { DestroyIcon(self.0) };
+    }
+}
+
+/// Distinct (assets root, asset, edge) pairs this many before the cache
+/// starts over, so a long session cannot grow it without bound.
+const MAX_ICONS: usize = 256;
+
+thread_local! {
+    /// Icons decoded on this UI thread, shared by every button and toolbar.
+    /// A failed load is remembered too, so a missing asset is read once.
+    static ICONS: RefCell<HashMap<(PathBuf, String, i32), Option<Icon>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Read and decode an `.ico` asset once per (asset, edge) on this thread.
+fn cached_icon<T>(
+    root: &Path,
+    name: &str,
+    edge: i32,
+    use_icon: impl FnOnce(HICON) -> T,
+) -> Option<T> {
+    ICONS.with(|icons| {
+        let mut icons = icons.borrow_mut();
+        let key = (root.to_owned(), name.to_owned(), edge);
+        if !icons.contains_key(&key) {
+            if icons.len() >= MAX_ICONS {
+                icons.clear();
+            }
+            crate::work::count(crate::work::Op::IconDecode);
+            icons.insert(key.clone(), load_icon(root, name, edge).map(Icon));
+        }
+        icons[&key].as_ref().map(|icon| use_icon(icon.0))
+    })
+}
+
+fn load_icon(root: &Path, name: &str, edge: i32) -> Option<HICON> {
+    const MAX_ENCODED: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    read_asset(root, name)
+        .ok()?
+        .take(MAX_ENCODED + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_ENCODED {
+        return None;
+    }
+    native_icon(&bytes, edge)
+}
 
 impl Images {
     pub(crate) fn new(dpi: u32, capacity: i32) -> Option<Self> {
@@ -33,23 +89,10 @@ impl Images {
         if !ext.eq_ignore_ascii_case("ico") {
             return None;
         }
-        const MAX_ENCODED: u64 = 16 * 1024 * 1024;
-        let mut bytes = Vec::new();
-        read_asset(root, name)
-            .ok()?
-            .take(MAX_ENCODED + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > MAX_ENCODED {
-            return None;
-        }
-        let icon = native_icon(&bytes, scale(dpi, 16).max(1))?;
-        // SAFETY: ImageList_ReplaceIcon copies the loaded image before destruction.
-        let index = unsafe {
-            let index = ImageList_ReplaceIcon(self.0, -1, icon);
-            DestroyIcon(icon);
-            index
-        };
+        // SAFETY: ImageList_ReplaceIcon copies the cached icon.
+        let index = cached_icon(root, name, scale(dpi, 16).max(1), |icon| unsafe {
+            ImageList_ReplaceIcon(self.0, -1, icon)
+        })?;
         (index >= 0).then_some(index)
     }
 }
@@ -159,7 +202,7 @@ impl ButtonIcon {
         if applied {
             self.list = next;
             // SAFETY: The live button now refers to the new list or no list.
-            unsafe { InvalidateRect(hwnd, null(), 1) };
+            crate::native::invalidate(hwnd, true);
         }
     }
 
@@ -185,5 +228,34 @@ mod tests {
             assert_ne!(unsafe { DestroyIcon(icon) }, 0);
         }
         assert!(native_icon(&sample[..14], 16).is_none());
+    }
+
+    // effects-10: every button and toolbar re-read and re-decoded its icon
+    // file. Before: 50 buttons sharing one icon cost 50 file reads and
+    // decodes. Now one per (asset, DPI).
+    #[test]
+    fn buttons_sharing_an_icon_decode_it_once_per_dpi() {
+        let root = &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("starter")
+            .join("assets");
+        let lists: Vec<_> = (0..50).map(|_| Images::new(96, 1).unwrap()).collect();
+        let ((), work) = crate::work::measure(|| {
+            for list in &lists {
+                assert_eq!(list.add(root, "reading-list.ico", 96), Some(0));
+            }
+        });
+        assert_eq!(work.get(crate::work::Op::IconDecode), 1);
+        let scaled = Images::new(144, 1).unwrap();
+        let ((), work) =
+            crate::work::measure(|| assert_eq!(scaled.add(root, "reading-list.ico", 144), Some(0)));
+        assert_eq!(work.get(crate::work::Op::IconDecode), 1);
+        let ((), work) = crate::work::measure(|| {
+            assert_eq!(lists[0].add(root, "absent.ico", 96), None);
+            assert_eq!(lists[0].add(root, "absent.ico", 96), None);
+        });
+        assert_eq!(work.get(crate::work::Op::IconDecode), 1);
     }
 }

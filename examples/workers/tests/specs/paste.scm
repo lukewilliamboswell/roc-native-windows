@@ -2,6 +2,16 @@
   (steps
     (select-cell-range (data-grid "Stock counts") 2 "counted" 1 "counted")
     (paste-grid (data-grid "Stock counts") "6\n10\n")
+    ; Two cells change: the sync visits and restyles two nodes, the grid
+    ; among them, and measures and places again only the grid, whose size
+    ; holds. The full walk visited 29 nodes, restyled 57 and made 20
+    ; layout visits; before layout reused placements, 12.
+    (expect-work
+      (sync-visit <= 2)
+      (style-visit <= 2)
+      (layout-visit <= 2)
+      (set-window-pos = 0)
+      (list-set-text <= 2))
     (expect-cell-text (data-grid "Stock counts") 1 "counted" "6")
     (expect-cell-text (data-grid "Stock counts") 2 "counted" "10")
     (paste-grid (data-grid "Stock counts") "11\n-2")
@@ -11,6 +21,16 @@
     (paste-grid (data-grid "Stock counts") "9")
     (expect-visible (text "The pasted cells must match the selected rectangle."))
     (focus-cell (data-grid "Stock counts") 2 "counted")
+    ; Moving the active cell rewrites the grid's status line only. The
+    ; window is laid out again only if the status wraps to a new height.
+    (expect-work
+      (sync-visit = 0)
+      (style-visit = 0)
+      (surface-sync = 0)
+      (layout-visit = 0)
+      (arrange = 0)
+      (set-window-pos = 0)
+      (measure-text <= 1))
     (paste-grid (data-grid "Stock counts") "8\n9\n10")
     (expect-visible (text "The paste does not fit the mounted grid."))
     (focus-cell (data-grid "Stock counts") 1 "expected")

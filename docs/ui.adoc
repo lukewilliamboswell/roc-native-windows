@@ -28,6 +28,9 @@ Ui.window({ startup: { position: Centered, state: Maximized } }, content)
   and `Maximized` uses the normal Windows title bar and taskbar work area.
   `Fullscreen` opens borderless at monitor size. Use `At` to choose a
   specific monitor for fullscreen and Alt+F4 to request close.
+* `size` defaults to `SystemSize`. `Size({ width, height })` sets the
+  client area in DIP, from 1 to 16384 each, before centering. A window
+  shows its vertical scrollbar only while content overflows.
 
 Placement is applied when each independent window mounts. Scenario and
 recording windows use the spec's scripted geometry and visibility.
@@ -83,18 +86,19 @@ for state, stores, and worker tasks.
 | `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder` and `enabled`
 | `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `enabled`, `mode` and `reference`
 | `Ui.checkbox` | Check box | Title, `checked`, `on_change`, optional `enabled`
-| `Ui.combo_box` | Selection-only drop-down | `label`, `choices`, `selected`, `on_select`, optional `enabled`
-| `Ui.list_box` | Single-selection list | `label`, `choices`, `selected`, `on_select`, optional `enabled` and `visible_rows` (default 6)
+| `Ui.toggle_switch` | On/off switch (a check box to assistive technology) | Title, `checked`, `on_change`, optional `enabled`
+| `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, and its options as children
+| `Ui.list_box` | Single-selection list | `label`, `selected`, `on_select`, optional `enabled` and `visible_rows` (default 6), and its options as children
 | `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`
 | `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`
 | `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP)
-| `Ui.radio_group` | Labeled radio buttons | `label`, static `choices`, `selected` key, `on_select`, optional `enabled`
-| `Ui.tree_view` | Hierarchical selection | `label`, `nodes`, `selected`, `on_select`, `expanded`, `on_expand`, optional `enabled` and `visible_rows` (default 8)
-| `Ui.tabs` | Tab strip and active page | `label`, static `tabs`, `selected` key, `on_select` and the page element
+| `Ui.radio_group` | Labeled radio buttons | `label`, `selected` key, `on_select`, optional `enabled`, and a fixed list of `Ui.radio` items
+| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled` and `visible_rows` (default 8), and its nodes as children
+| `Ui.tabs` | Tab strip and active page | `label`, `selected` key, `on_select`, a fixed list of `Ui.tab` items and the page element
 | `Ui.file_drop_target` | Labeled Explorer drop area | `label`, `on_files` and content
 | `Ui.file_button` | System file picker | Title, `on_files` handler, and optional `selection` (`SingleFile` or `MultipleFiles`)
-| `Ui.list_view` | Single-selection report | Label, columns, rows, selected key and handlers
-| `Ui.data_grid` | Editable report grid | Label, columns and table rows
+| `Ui.list_view` | Single-selection report | Label, columns, rows, selected key, handlers and optional `sort`
+| `Ui.data_grid` | Editable report grid | Label, columns, table rows and optional `sort`
 | `Ui.asset_image` | Packaged image | Asset path, `description`, `width`, `height` and optional `fit`
 | `Ui.image` | Raster image | Raster source signal, `description`, `width`, `height` and optional `fit`
 | `Ui.shader_view` | Shader-drawn surface | Packaged pixel shader, `description`, size, optional textures and parameter signals
@@ -111,15 +115,54 @@ those names to locate controls.
 See xref:accessibility.adoc#labels-and-graphics[the accessibility chapter]
 for field labels, descriptions and status announcements.
 
-Each `Ui.Choice` contains a string `key` and `label`. Use a nonempty key
-unique within the control and keep it stable when renaming or reordering
-options. Visible labels may repeat. The drop-down and list box take
-choice and selection signals. A selected key that has no corresponding
-choice is shown as an empty selection. Their `on_select` handlers receive
-`Ui.Selection.Selected(key)` or `Ui.Selection.NoSelection`.
+[#choices]
+=== Options, radios and tabs
 
-A radio group needs at least one choice and a selected key from its
-static choices. Its `on_select` handler receives the selected string key.
+A drop-down and a list box take their options as children, like the rows
+of a report list. `Ui.option(label, { key })` is one option. Give it a
+nonempty key unique within the control, and keep the key stable when
+renaming or reordering options. Visible labels may repeat. Build the
+options in one of three ways:
+
+* `Ui.options(choices)` for a fixed `List(Ui.Choice)`. Each `Ui.Choice`
+  holds a string `key` and `label`.
+* `Ui.options_s(signal)` for options that follow a `Signal` of a
+  `List(Ui.Choice)`, matched by key across changes.
+* `Ui.rows_by(table, sort, template)` with `Ui.option` rows, for options
+  kept in an `Engine.table`. It draws every row of the table ordered by
+  `sort(key, row)` and then by key, so a write to a few rows costs those
+  rows. A label change replaces only that option in the native list.
+  The table's keys and the sort values must be ordered, such as numbers or
+  tuples of numbers; `Str` has no order yet. Convert a numeric key for
+  the option with `key.map(U64.to_str)`.
+
+[source,roc]
+----
+Ui.combo_box(
+    { label: "Status filter", selected: filter, on_select: Engine.handle(|value| [cells.filter.set(value)]) },
+    Ui.options([{ key: "all", label: "All statuses" }, { key: "read", label: "Read" }]),
+)
+
+Ui.list_box(
+    { label: "Picked files", selected, on_select },
+    Ui.rows_by(cells.queue, |key, _| key, |key, file| Ui.option(file.signal().map(|f| f.name()), { key: key.map(U64.to_str) })),
+)
+----
+
+A selected key that has no corresponding option is shown as an empty
+selection. The `on_select` handlers receive `Ui.Selection.Selected(key)`
+or `Ui.Selection.NoSelection`.
+
+`Ui.radio_group(props, radios)` shows a fixed list of radio buttons made
+with `Ui.radio(key, label, { enabled })`. A radio's key is fixed for the
+group's lifetime, while its label and `enabled` signal can change. A label
+change renames that radio alone, and a disabled radio cannot be chosen.
+Disabling the group disables every radio. `Ui.radios(choices)` makes
+always-enabled radios from a `List(Ui.Choice)`. A group needs at least one
+radio and a selected key from its radios. Its `on_select` handler receives
+the selected string key. While the checked radio is disabled, Tab reaches
+the first enabled radio instead.
+
 These controls show the selection supplied by the app. A user choice
 becomes the displayed selection when the handler updates that signal.
 
@@ -151,21 +194,54 @@ Both civil types expose `parts()` and `to_iso()`. A date and clock
 reading describe calendar fields. To resolve them to an instant,
 supply an application policy for timezones, offsets and ambiguous times.
 
-`Ui.tree_view` uses keyed nodes with a `label` and a `parent` of
-`Root` or `ChildOf(key)`. Parents can appear anywhere in the node list.
-The list orders siblings. Use unique nonempty keys and existing parents.
-A tree supports up to 4096 nodes, 64 levels, keys of up to 1024 UTF-8 bytes
-and labels of up to 1024 UTF-16 code units.
+[#tree-view]
+=== Tree views
 
-The `expanded` signal is a set of branch keys. `on_expand` receives a key
-and either `Expanded` or `Collapsed`. Write membership and any selection
+`Ui.tree_view(props, nodes)` takes its nodes as flat children. Each
+`Ui.tree_node(label, { key, parent, expanded })` names its parent, `Root`
+or `ChildOf(key)`, and whether it is expanded (default `False`). Parents
+can appear anywhere among the nodes. The order of the children orders
+siblings. Use unique nonempty keys and existing parents. Build the nodes in
+one of three ways:
+
+* `Ui.tree_literal(items, expanded)` for a fixed tree written as nested
+  `Branch(key, label, children)` and `Leaf(key, label)` items of
+  `Ui.TreeLiteral`, with the branches in the `expanded` signal of keys
+  open. Expansion is controlled, so update that set from `on_expand`.
+* `Ui.tree_nodes(nodes, expanded)` for nodes that follow a `Signal` of a
+  `List(Ui.TreeNode)` and a `Signal` of the expanded set of keys.
+* `Ui.rows_by(table, sort, template)` with `Ui.tree_node` rows, for nodes
+  kept in an `Engine.table`. A label or expansion change then updates
+  that one node.
+
+[source,roc]
+----
+Ui.tree_view(
+    { label: "Folders", selected, on_select, on_expand },
+    Ui.tree_literal([Branch("docs", "Documents", [Leaf("cv", "CV.docx")]), Leaf("notes", "Notes.txt")], expanded),
+)
+----
+
+A tree supports up to 16,384 nodes, 64 levels, keys of up to 1024 UTF-8
+bytes and labels of up to 1024 UTF-16 code units. A label or expansion
+change costs the same at any size. A change that adds, removes, moves or
+reparents nodes reads only the nodes between those that kept their place,
+and rebuilds the tree's model in time linear in its nodes.
+
+`on_expand` receives a key and either `Expanded` or `Collapsed`. Write membership and any selection
 change in the same handler. If the app keeps a selected descendant when its
 branch collapses, the native caret moves to the collapsed ancestor and the
 descendant has no visible selection until it is revealed again.
 
-`Ui.tabs(props, page)` displays a native tab strip above the active page.
-Use at least one tab with a unique key and supply one of those keys as
-`selected`. Pass that same signal to `Engine.switch` to mount the matching
+[#tabs]
+=== Tabs
+
+`Ui.tabs(props, tabs, page)` displays a native tab strip above the active
+page. Make each tab with `Ui.tab(key, label)`, or fixed tabs from a
+`List(Ui.Choice)` with `Ui.tab_list(choices)`. A tab's key is fixed for
+the strip's lifetime, and a change of its label signal renames that tab in
+place. Use at least one tab with a unique key and supply one of those keys
+as `selected`. Pass that same signal to `Engine.switch` to mount the matching
 page. If `on_select` declines an intent, the selected tab and page keep
 their previous state. Keep drafts or results that should survive a page
 switch in app state outside the page's scope.
@@ -255,6 +331,27 @@ on a row, even if it is already selected. Use
 `on_column_press: Handle(handler)` to receive a column key and update the
 row order in Roc.
 
+Show the order with `sort`, a signal of `Unsorted`, `Ascending(column)` or
+`Descending(column)`. The header item of that column shows the native sort
+arrow, which the host also draws in dark mode. The arrow does not reorder
+rows: sort them in Roc, for example with the `sort` of `Ui.rows_by` or a
+table view's plan. A change of `sort` writes only the header. UI
+Automation exposes a header item's name and its Invoke pattern, which
+presses the column, but not the arrow: the Win32 header proxy leaves its
+`ItemStatus` empty and ignores annotations of it. When the order matters
+to a screen reader user, also say it in nearby text, such as a status bar.
+Specs check the arrow with `expect-sort`.
+
+[source,roc]
+----
+on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
+sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
+----
+
+For rows kept in an `Engine.table`, `Ui.rows_by(table, sort, template)`
+draws every row ordered by `sort(key, row)` and then by key. Keys and sort
+values must be ordered, such as numbers or tuples of numbers.
+
 For a complete report list example, see the Starter app and its specs described in
 xref:apps.adoc#examples[Choose an example].
 
@@ -293,8 +390,9 @@ before the reset is applied.
 [#data-grid]
 == Editable data grids
 
-Use `Ui.data_grid({ label, columns }, rows)` with `Engine.table_view` over a
-typed table. Column widths and the visible-row budget follow report lists.
+Use `Ui.data_grid({ label, columns }, rows)` with `Engine.table_view` or
+`Ui.rows_by` over a typed table. Column widths, the visible-row budget and
+the `sort` arrow follow report lists.
 A grid can mount up to 1024 rows and 64 columns. Use the table view's window
 to page larger datasets.
 
@@ -330,10 +428,68 @@ Ctrl+V in the open cell editor uses the native EDIT clipboard behavior.
 [#native-styling]
 == Native styling
 
-`Ui.window` accepts an `appearance` record whose `accent` defaults to
-`SystemAccent`. Supply `CustomAccent({ red, green, blue })` using three
-`U8` channels for an app-specific accent. Owned dialogs inherit their
-window's appearance. Windows contrast themes use the system colors.
+`Ui.window` accepts an `appearance` signal. Pass a fixed appearance with
+`Engine.const`, or map app state to restyle the window while it runs.
+Every field defaults to following Windows.
+
+[source,roc]
+----
+Win.Ui.window(
+    {
+        appearance: Engine.const({
+            accent: CustomAccent({ red: 27, green: 101, blue: 91 }),
+            caption: AccentCaption,
+        }),
+    },
+    content,
+)
+----
+
+* `scheme` is `FollowSystem`, `Light` or `Dark`. `FollowSystem` uses the
+  Windows app mode and updates when it changes.
+* `accent` is `SystemAccent` or `CustomAccent(rgb)`, with three `U8`
+  channels.
+* `palette` is `SystemPalette` or `CustomPalette({ light, dark })`. Each
+  `Tokens` record sets the `window` background, the `surface` of `Inset`
+  panels, and the `text` color for that scheme. Dark fields and lists
+  also use `surface`.
+* `caption` is `SystemCaption`, `AccentCaption` or `CustomCaption(rgb)`
+  for the title bar. Windows 11 draws a custom caption.
+
+The host derives tints, outlines and secondary and accent text from these
+colors. Text keeps at least 4.5:1 contrast and outlines 3:1, whatever
+colors the app supplies. Owned dialogs inherit their window's appearance.
+Windows contrast themes use the system colors and ignore the scheme,
+palette and caption.
+
+`Ui.toggle_switch` draws a 40×20 DIP switch. When on, its track fills with
+the accent at 3:1 or better against the background. When off, it is outlined
+in the secondary tone. It mirrors right to left and uses system colors in
+contrast themes. Narrators read a check box with the Toggle pattern, and
+specs find it with `toggle-switch`.
+
+Set `emphasis: Accent` on `Ui.button` for the primary action. It stays a
+native push button, so focus, Enter and narrators behave as before, but
+draws a 4 DIP rounded accent fill with black or white text at 4.5:1, and
+lighter hover and pressed fills. `emphasis` defaults to `Standard`.
+
+Lists, list boxes, trees, grids and dropdowns select rows in the accent
+when the app sets an accent or palette. A focused list fills selected
+rows with the accent at 3:1 against the field, and an unfocused list uses
+a muted mix. Other windows keep the system selection.
+
+Sliders and progress bars draw a Fluent track, an accent fill and a round
+slider thumb unless the window uses the light system palette. Progress
+marquees sweep an accent segment. Column headers, disabled buttons and
+disabled date and time fields use palette colors when dark or custom.
+
+Contrast themes keep native drawing for all of these. Custom drawing
+follows the window DPI, right to left layout, disabled state and focus
+cues.
+
+In dark windows, stock controls use the Windows dark control themes.
+Date picker calendars and toolbar icons keep their light drawing, and
+other controls may differ from the native dark style.
 
 `Ui.text_with` defaults to `Body` style, `PrimaryText` tone and `Start`
 alignment. Other styles are `Caption`, `Heading`, `Title`, `Display` and
@@ -349,8 +505,12 @@ surface, `Outline` for a border, and `Fill` for the width available after
 fixed-width siblings and gaps. A panel uses a single element as its
 content. Use a stack inside it to group several controls.
 
-See Counter for a centered display value and Reading List for a title and
-an accent that carries across the app.
+Counter keeps the default Windows look with a `Display` value in an
+`Inset` card. Reading List and Todos each define a palette, accent and
+caption in an app-owned style record, and tint only their entry panel.
+See Appearance for live theme switching. It derives one appearance signal
+from a mode, a theme preset and toggle switches, and its `Themes` module
+collects the example palettes for reuse.
 
 [#packaged-fonts]
 === Packaged fonts
@@ -360,26 +520,31 @@ single static TrueType face under `assets/`, declare it in
 xref:apps.adoc#packaged-assets[the asset catalog] and define a text style
 your views can share.
 
+Reading List declares `"title-font": "fonts/CrimsonText-Bold.ttf"` and
+uses it for its page title.
+
 [source,roc]
 ----
-count_style : Win.Ui.TextProps
-count_style = {
+page_title : Win.Ui.TextProps
+page_title = {
 	style: Display,
-	align: Center,
+	tone: AccentText,
 	font: PackagedFont({
-		asset: Win.asset("display-font"),
-		family: "IBM Plex Sans",
+		asset: Win.asset("title-font"),
+		family: "Crimson Text",
 		face: Bold,
 	}),
 }
 
-readout = |count| Win.Ui.text_with(count, count_style)
+heading = Win.Ui.text_with("Reading list", page_title)
 ----
 
 `Ui.PackagedFontProps` defaults to `Regular` and also accepts `Bold`,
 `Italic`, or `BoldItalic`. Use a separate asset for each face. The GDI
 family name can differ from the filename and has a maximum of 31 UTF-16
-code units. The text style supplies the size and fallback role. Windows
+code units. The host selects the weight the file declares. `Bold` needs
+the bold style bit or at least SemiBold (600); `Regular` accepts any file
+without the bold bit, such as a Medium or SemiBold family. The text style supplies the size and fallback role. Windows
 registers the font privately for the app process. The host verifies the
 selected face against the file and uses the system role when the face
 cannot be loaded or selected, or when the text needs complex shaping or
@@ -390,9 +555,9 @@ their system fonts.
 
 The ordinary build, ZIP, and MSI asset flow carries the font. Check that
 its license permits redistribution and keep the license text alongside
-the file. Counter bundles IBM Plex Sans Bold and HTTP bundles IBM Plex
-Mono Regular. Reading List and Workers show how to collect typography
-and layout choices in app-owned theme records with system fonts.
+the file. Reading List bundles Crimson Text Bold and HTTP bundles IBM
+Plex Mono Regular. Reading List, Todos and Workers collect colors,
+typography and layout choices in app-owned style records.
 
 [#raster-images]
 == Raster images

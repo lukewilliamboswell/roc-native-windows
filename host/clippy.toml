@@ -1,0 +1,23 @@
+# Native calls that move, repaint, recolour or allocate GDI objects go
+# through crate::native so the work counters see them. Only the wrappers
+# there may call these directly. See docs/contributing.adoc.
+disallowed-methods = [
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos", reason = "use crate::native::set_window_pos so the move is counted" },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::BeginDeferWindowPos", reason = "add a counted wrapper in crate::native" },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::DeferWindowPos", reason = "add a counted wrapper in crate::native" },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::EndDeferWindowPos", reason = "add a counted wrapper in crate::native" },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW", reason = "use crate::native::set_text" },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::SetPropW", reason = "use crate::native::set_prop" },
+  { path = "windows_sys::Win32::Graphics::Gdi::InvalidateRect", reason = "use crate::native::invalidate" },
+  { path = "windows_sys::Win32::Graphics::Gdi::RedrawWindow", reason = "use crate::native::redraw" },
+  { path = "windows_sys::Win32::Graphics::Gdi::CreateSolidBrush", reason = "use crate::native::create_solid_brush or theme::Brushes" },
+  { path = "windows_sys::Win32::Graphics::Gdi::CreateFontIndirectW", reason = "use crate::native::create_font" },
+  { path = "windows_sys::Win32::Graphics::Gdi::CreateFontW", reason = "use crate::native::create_font" },
+  { path = "windows_sys::Win32::Graphics::Gdi::DeleteObject", reason = "use crate::native::delete_object" },
+  { path = "windows_sys::Win32::Graphics::Gdi::DrawTextW", reason = "use crate::native::draw_text so measuring is counted" },
+  { path = "windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W", reason = "use crate::native::text_extent" },
+  { path = "windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute", reason = "use crate::native::dwm_set_dword" },
+  { path = "windows_sys::Win32::UI::Controls::SetScrollInfo", reason = "use crate::native::set_scroll_info" },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::ScrollWindowEx", reason = "use crate::native::scroll_children" },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::ScrollWindow", reason = "use crate::native::scroll_children" },
+]

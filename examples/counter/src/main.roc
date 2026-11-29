@@ -8,30 +8,23 @@ main = Engine.program(|| Engine.state(0.I64, view))
 
 native = Win.Features.use([Win.Features.image_codecs!])
 
+## The plain Windows look: system accent, colors, font and light or dark mode.
 CounterStyle := {
-	appearance : Win.Ui.AppearanceProps ?? { accent: CustomAccent({ red: 33, green: 100, blue: 146 }) },
-	page : Win.Ui.StackProps ?? { padding: 20, spacing: 12 },
+	appearance : Win.Ui.AppearanceProps ?? {},
+	page : Win.Ui.StackProps ?? { padding: 24, spacing: 16 },
 	header : Win.Ui.StackProps ?? { spacing: 12 },
 	commands : Win.Ui.StackProps ?? { spacing: 8, stack_below: 284 },
 	title : Win.Ui.TextProps ?? { style: Title },
-	readout_panel : Win.Ui.PanelProps ?? { surface: AccentTint, border: Outline, width: Fill, padding: 32 },
-	readout : Win.Ui.TextProps ?? {
-		style: Display,
-		tone: AccentText,
-		align: Center,
-		font: PackagedFont({
-			asset: Win.asset("display-font"),
-			family: "IBM Plex Sans",
-			face: Bold,
-		}),
-	},
+	readout_panel : Win.Ui.PanelProps ?? { surface: Inset, border: Outline, width: Fill, padding: 24 },
+	readout_body : Win.Ui.StackProps ?? { spacing: 16 },
+	readout : Win.Ui.TextProps ?? { style: Display },
 }
 
 view : State(In(Root, I64), I64) -> Elem(In(Root, I64))
 view = |count| {
 	design = CounterStyle.{}
 	Win.Ui.window(
-		{ appearance: design.appearance },
+		{ appearance: Engine.const(design.appearance) },
 		Win.Ui.vstack(
 			design.page,
 			[
@@ -44,15 +37,20 @@ view = |count| {
 				),
 				Win.Ui.panel(
 					design.readout_panel,
-					Win.Ui.text_with(count.signal().map(|value| "Count: ${value.to_str()}"), design.readout),
-				),
-				Win.Ui.hstack(
-					design.commands,
-					[
-						Win.Ui.button("Decrease", { on_press: count.update(|value| value - 1) }),
-						Win.Ui.button("Reset", { on_press: count.update(|_| 0) }),
-						Win.Ui.button("Increase", { on_press: count.update(|value| value + 1) }),
-					],
+					Win.Ui.vstack(
+						design.readout_body,
+						[
+							Win.Ui.text_with(count.signal().map(|value| "Count: ${value.to_str()}"), design.readout),
+							Win.Ui.hstack(
+								design.commands,
+								[
+									Win.Ui.button("Decrease", { on_press: count.update(|value| value - 1) }),
+									Win.Ui.button("Reset", { on_press: count.update(|_| 0) }),
+									Win.Ui.button("Increase", { on_press: count.update(|value| value + 1) }),
+								],
+							),
+						],
+					),
 				),
 			],
 		),

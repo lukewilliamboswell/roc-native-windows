@@ -1,5 +1,5 @@
 (demo "A reading list"
-  (setup (window-size 520 470))
+  (setup (window-size 520 530))
   (steps
     (screenshot "empty")
     (wait 400)

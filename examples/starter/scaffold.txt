@@ -1,6 +1,8 @@
 README.md
 assets.json
-assets/reading-list.bmp
+assets/fonts/CrimsonText-Bold.ttf
+assets/fonts/OFL.txt
+assets/reading-list.png
 assets/reading-list.ico
 logic/ReadingList.roc
 logic/main.roc

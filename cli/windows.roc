@@ -24,9 +24,9 @@ import zip.Zip
 
 PackageFormat : [Msi, Zip]
 
-Optimization : [Size, Speed]
+Optimization : [Dev, Size, Speed]
 
-BuildProfile : [Shipping(Optimization), Development, ScenarioRunner]
+BuildProfile : [Shipping(Optimization), Development, ScenarioRunner(Optimization)]
 
 reload_exit = 82
 
@@ -44,11 +44,11 @@ asset_manifest = "assets.json"
 
 AssetCatalog : Dict(Str, Str)
 
-TestOptions : { check : Bool, failure_screenshot : Bool, skip_expects : Bool, stage_native : Bool, target : Str }
+TestOptions : { check : Bool, failure_screenshot : Bool, optimization : Optimization, skip_expects : Bool, stage_native : Bool, target : Str }
 
 RecordFormat : [Gif, Png]
 
-Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Run(BuildOptions), Dev(Str), Test(TestOptions), Record(Str, RecordFormat, Str), Fuzz(Bool), Package(PackageOptions)]
+Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(Str), Test(TestOptions), Record(Str, RecordFormat, Str), Fuzz(Bool), Package(PackageOptions)]
 
 ScaffoldFile : { path : Str, bytes : List(U8) }
 
@@ -99,7 +99,6 @@ parser =
 				SubCmd.optional([
 					init_command,
 					build_command("build", "Build a Windows EXE and copy assets/.", |options| Build(options)),
-					build_command("run", "Build and launch the optimized app on Windows.", |options| Run(options)),
 					SubCmd.finish(target_option, { name: "dev", description: "Launch a Roc dev build on Windows. Press Ctrl+R in the app to rebuild and relaunch.", mapper: |target| Dev(target) }),
 					test_command,
 					record_command,
@@ -120,13 +119,13 @@ parser =
 	)
 
 description =
-	\\Create, build, run, develop, test and package Roc Win32 apps with roc windows.roc.
+	\\Create, build, develop, test and package Roc Win32 apps with roc windows.roc.
 	\\
-	\\Run build, run, dev, test and package from the app directory. The entry point
+	\\Run build, dev, test and package from the app directory. The entry point
 	\\is src/main.roc, or main.roc for an existing single-file application.
 	\\Build, test and package work on Windows, macOS and Linux. You can
 	\\cross-compile for Windows x64 or ARM64 from any of those systems.
-	\\The EXE and installer run on Windows. Run and dev require Windows.
+	\\The EXE and installer run on Windows. Dev requires Windows.
 	\\
 	\\For MSI packaging, the release tool automatically downloads a packager
 	\\for the OS and CPU running Roc. For example, roc-windows-msi-0.1.0-macos-arm64
@@ -137,6 +136,9 @@ description =
 	\\
 	\\Build output goes in build/<target>/. Packages go in dist/.
 	\\Set ROC_WINDOWS_ROC to use a particular Roc compiler instead of roc on PATH.
+	\\Set ROC_WINDOWS_PLATFORM_BUNDLE to a platform bundle URL and
+	\\ROC_WINDOWS_PLATFORM_SOURCE to the platform/main.roc it replaces to build
+	\\against a prebuilt bundle. Set ROC_WINDOWS_STRICT=1 to fail on warnings.
 
 init_command : SubCmd.SubcommandParserConfig(Command)
 init_command =
@@ -160,7 +162,7 @@ init_command =
 
 build_command : Str, Str, (BuildOptions -> Command) -> SubCmd.SubcommandParserConfig(Command)
 build_command = |name, summary, mapper|
-	SubCmd.finish({ target: target_option, optimization: optimization_option }.Cli, { name, description: summary, mapper })
+	SubCmd.finish({ target: target_option, optimization: shipping_profile_option }.Cli, { name, description: summary, mapper })
 
 test_command : SubCmd.SubcommandParserConfig(Command)
 test_command =
@@ -168,6 +170,7 @@ test_command =
 		{
 			check: Opt.flag({ short: "", long: "check", help: "Check source, expects and spec syntax without launching the app." }),
 			failure_screenshot: Opt.flag({ short: "", long: "screenshot-on-failure", help: "Capture the failed step's window under build/specs/ on Windows." }),
+			optimization: profile_option(Dev, "Roc build optimization for the scenario executable. Use dev (default) for the fastest build, or size or speed."),
 			skip_expects: Opt.flag({ short: "", long: "skip-expects", help: "Skip Roc expects while still checking source and Win32 specs." }),
 			stage_native: Opt.flag({ short: "", long: "stage-native", help: "Build the scenario executable and write its plans for a separate Windows test runner. Requires --target." }),
 			target: target_option,
@@ -221,19 +224,22 @@ target_option =
 		default: Value(""),
 	})
 
-optimization_option =
+shipping_profile_option = profile_option(Speed, "Roc build optimization. Use speed (default) for execution speed, size for smaller executables, or dev for the fastest build.")
+
+profile_option = |default, help|
 	Opt.single({
 		short: "",
 		long: "profile",
 		type: "profile",
-		help: "Roc build optimization. Use speed (default) for execution speed or size for smaller executables.",
+		help,
 		parser: |arg| match arg.to_str() {
+			Ok("dev") => Ok(Dev)
 			Ok("size") => Ok(Size)
 			Ok("speed") => Ok(Speed)
-			Ok(_) => Err(InvalidValue("expected size or speed"))
+			Ok(_) => Err(InvalidValue("expected dev, size or speed"))
 			Err(_) => Err(InvalidUtf8)
 		},
-		default: Value(Speed),
+		default: Value(default),
 	})
 
 package_command : SubCmd.SubcommandParserConfig(Command)
@@ -241,7 +247,7 @@ package_command =
 	SubCmd.finish(
 		{
 			target: target_option,
-			optimization: optimization_option,
+			optimization: shipping_profile_option,
 			format: Opt.single({
 				short: "",
 				long: "format",
@@ -276,7 +282,6 @@ execute! = |command|
 		Help => Stdout.line!(help_text)
 		Init(dir, source, simple) => init!(dir, source, simple)
 		Build(options) => build!(options).map_ok(|_| {})
-		Run(options) => run!(options)
 		Dev(target) => dev!(target)
 		Test(options) => test!(options)
 		Record(path, format, target) => record!(path, format, target)
@@ -294,17 +299,14 @@ windows_target! = || {
 	}
 }
 
-run! : BuildOptions => Try({}, _)
-run! = |options| {
-	if (windows_target!().is_empty()) return Err(RunRequiresWindows)
-	built = build!(options)?
-	status = launch!(built)?
-	check_exit(status, "run")
-}
-
+## Dev launches the app with the host's budget sentry on, which logs
+## any sync whose native work is out of proportion to its change. Set
+## ROC_HOST_BUDGET_SENTRY=0 to silence it. See docs/contributing.adoc.
 launch! = |{ dir, name, .. }| {
 	program = Path.absolute!(Path.utf8("${dir}/${name}.exe"))?
-	ran = Cmd.new(program.to_os_str()).cwd(Path.utf8(dir)).inherit_stdio().run!()?
+	chosen = env!("ROC_HOST_BUDGET_SENTRY")
+	sentry = if (chosen.is_empty()) "1" else chosen
+	ran = Cmd.new(program.to_os_str()).cwd(Path.utf8(dir)).env("ROC_HOST_BUDGET_SENTRY", OsStr.from_str(sentry)).inherit_stdio().run!()?
 	Ok(ran.status)
 }
 
@@ -367,9 +369,22 @@ roc! = |args, step| {
 	if !Cmd.check_available!(compiler) {
 		return Err(CompilerMissing(compiler))
 	}
-	outcome = Cmd.new(OsStr.from_str(compiler)).args(args.map(OsStr.from_str)).inherit_stdio().run!()?
-	# The pinned Roc compiler exits 2 when its command succeeded with warnings.
-	if (outcome.status == Exited(2)) Ok({}) else check_exit(outcome.status, step)
+	outcome = Cmd.new(OsStr.from_str(compiler)).args(args.concat(platform_replacement!()).map(OsStr.from_str)).inherit_stdio().run!()?
+	# The pinned Roc compiler exits 2 when its command succeeded with
+	# warnings. ROC_WINDOWS_STRICT=1 treats that as a failure, as the
+	# repository's own checks do.
+	if (outcome.status == Exited(2) and env!("ROC_WINDOWS_STRICT") != "1") Ok({}) else check_exit(outcome.status, step)
+}
+
+## ROC_WINDOWS_PLATFORM_BUNDLE names a platform bundle URL to load in place
+## of the platform source file ROC_WINDOWS_PLATFORM_SOURCE, so every build,
+## check and test uses one prebuilt host. Both are needed; the source path is
+## absolute or relative to the app directory.
+platform_replacement! : () => List(Str)
+platform_replacement! = || {
+	bundle = env!("ROC_WINDOWS_PLATFORM_BUNDLE")
+	source = env!("ROC_WINDOWS_PLATFORM_SOURCE")
+	if (bundle.is_empty() or source.is_empty()) [] else ["--replace-dep", source, bundle]
 }
 
 check_exit = |status, step|
@@ -411,25 +426,23 @@ test! = |options| {
 	Stdout.line!("Validated ${paths.len().to_str()} spec files.")?
 
 	tests = $scenarios.keep_if(|scenario| scenario.mode == TestMode)
+	demos = $scenarios.keep_if(|scenario| scenario.mode == DemoMode)
 	own = windows_target!()
-	if (tests.is_empty()) return Ok({})
 	if options.stage_native {
-		built = build_with_metadata!(options.target, settings, ScenarioRunner)?
-		plans = Path.utf8("${built.dir}/plans")
-		Path.create_all!(plans)?
-		for scenario in tests {
-			name = scenario_filename(scenario.path)
-			if (!valid_asset_name(name)) return Err(SpecProblem(scenario.path, "Expected a Windows-safe scenario file name"))
-			Path.write_bytes!(plans.join("${name}.plan"), spec_encode(scenario))?
-		}
-		return Stdout.line!("Staged ${tests.len().to_str()} Win32 scenarios in ${built.dir}.")
+		if (tests.is_empty() and demos.is_empty()) return Ok({})
+		built = build_with_metadata!(options.target, settings, ScenarioRunner(options.optimization))?
+		# Demos go to their own directory, so a runner of `plans` stays on tests.
+		stage_plans!("${built.dir}/plans", tests)?
+		stage_plans!("${built.dir}/demo-plans", demos)?
+		return Stdout.line!("Staged ${tests.len().to_str()} Win32 scenarios and ${demos.len().to_str()} demos in ${built.dir}.")
 	}
+	if (tests.is_empty()) return Ok({})
 	if options.check or own.is_empty() {
 		return Stdout.line!("${tests.len().to_str()} Win32 scenarios require a native test run on Windows.")
 	}
 
 	target = if (options.target.is_empty()) own else options.target
-	program = spec_executable!(target)?
+	program = spec_executable!(target, options.optimization)?
 	var $failed = 0.U64
 	for scenario in tests {
 		match run_scenario!(program, scenario, "", options.failure_screenshot) {
@@ -449,6 +462,18 @@ test! = |options| {
 	if ($failed == 0) Ok({}) else Err(SpecSuiteFailed($failed))
 }
 
+stage_plans! = |dir, scenarios| {
+	if (scenarios.is_empty()) return Ok({})
+	plans = Path.utf8(dir)
+	Path.create_all!(plans)?
+	for scenario in scenarios {
+		name = scenario_filename(scenario.path)
+		if (!valid_asset_name(name)) return Err(SpecProblem(scenario.path, "Expected a Windows-safe scenario file name"))
+		Path.write_bytes!(plans.join("${name}.plan"), spec_encode(scenario))?
+	}
+	Ok({})
+}
+
 record! : Str, RecordFormat, Str => Try({}, _)
 record! = |path, format, requested| {
 	scenario = read_scenario!(path)?
@@ -456,15 +481,15 @@ record! = |path, format, requested| {
 	own = windows_target!()
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
-	program = spec_executable!(target)?
+	program = spec_executable!(target, Dev)?
 	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False) ? |detail| SpecProblem(path, detail)
 	Stdout.line!("Recorded ${scenario.name} in ${output}.")
 }
 
-spec_executable! : Str => Try(Path.Path, _)
-spec_executable! = |target| {
+spec_executable! : Str, Optimization => Try(Path.Path, _)
+spec_executable! = |target, optimization| {
 	settings = app_metadata!()?
-	built = build_with_metadata!(target, settings, ScenarioRunner)?
+	built = build_with_metadata!(target, settings, ScenarioRunner(optimization))?
 	Path.absolute!(Path.utf8("${built.dir}/${built.name}.exe"))
 }
 
@@ -489,6 +514,7 @@ run_scenario! = |program, scenario, record_format, failure_screenshot| {
 	result = Cmd.new(program.to_os_str())
 		.env("ROC_WINDOWS_SPEC", plan.to_os_str())
 		.env("ROC_WINDOWS_SPEC_OUT", absolute.to_os_str())
+		.env("ROC_WINDOWS_SPEC_FILE", OsStr.from_str(scenario.path))
 		.env("ROC_WINDOWS_SPEC_RECORD", OsStr.from_str(record_format))
 		.env("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT", OsStr.from_str(if (failure_screenshot) "1" else ""))
 		.stdin(Null)
@@ -819,6 +845,16 @@ spec_step = |expr| {
 			encoded = spec_progress(value)?
 			Ok(parts.append(encoded))
 		}
+		("expect-sort", [locator, Quoted("", _)]) => spec_locator(locator).map_ok(|parts| parts.append(""))
+		("expect-sort", [locator, Quoted(column, _), value]) => {
+			parts = spec_locator(locator)?
+			sign = match value {
+				Word("ascending", _) => Ok("+")
+				Word("descending", _) => Ok("-")
+				_ => Err(spec_error(spec_position(value), "Expected ascending or descending"))
+			}?
+			Ok(parts.append("${sign}${column}"))
+		}
 		("expect-expanded", [locator, Quoted(key, _), value]) => {
 			parts = spec_locator(locator)?
 			word = match value {
@@ -892,6 +928,8 @@ spec_step = |expr| {
 			spec_number(value, "effect number", 1, 4294967295).map_ok(|number| [number])
 		("tick-interval", [value]) | ("fire-timer", [value]) =>
 			spec_number(value, "period in milliseconds", 1, 4294967295).map_ok(|number| [number])
+		("tick-interval", [value, Word("coalesced", _)]) =>
+			spec_number(value, "period in milliseconds", 1, 4294967295).map_ok(|number| [number, "coalesced"])
 		("set-wall-time", [value]) =>
 			spec_number(value, "wall clock time", -9223372036854775808, 9223372036854775807).map_ok(|number| [number])
 		("random-bytes", [value, Quoted(path, _)]) =>
@@ -917,6 +955,7 @@ spec_step = |expr| {
 			pairs = spec_request_fields(args.drop_first(1), [])?
 			Ok([index, (pairs.len() // 2).to_str()].concat(pairs))
 		}
+		("expect-work", [_, ..]) => spec_work(args, [])
 		_ => Err(spec_error(at, "Unknown or malformed step ${op}"))
 	}?
 	Ok({ pos: at, op, fields })
@@ -1064,7 +1103,7 @@ spec_screenshot_name = |name, pos|
 
 spec_locator_parts : SpecExpr -> Try(List(Str), SpecIssue)
 spec_locator_parts = |expr| {
-	kinds = ["button", "checkbox", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "toolbar", "toolbar-button", "tree-view", "slider", "shader-view"]
+	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "toolbar", "toolbar-button", "tree-view", "slider", "shader-view"]
 	match expr {
 		Form([Word("within", _), outer, inner], _) => {
 			left = spec_locator_parts(outer)?
@@ -1123,6 +1162,18 @@ spec_request_fields = |options, fields| match options {
 	[first, ..] => Err(spec_error(spec_position(first), "Use :method, :url, :body or :timeout with a value"))
 }
 
+# Each (counter bound limit) becomes three fields. The host owns the counter
+# names, so a new counter needs no CLI change.
+spec_work : List(SpecExpr), List(Str) -> Try(List(Str), SpecIssue)
+spec_work = |budgets, fields| match budgets {
+	[] => Ok(fields)
+	[Form([Word(counter, _), Word(bound, _), limit], _), .. as rest] if ["<=", "=", ">="].contains(bound) => {
+		count = spec_number(limit, "work count", 0, 4294967295)?
+		spec_work(rest, fields.concat([counter, bound, count]))
+	}
+	[first, ..] => Err(spec_error(spec_position(first), "Expected (counter <= N), (counter = N) or (counter >= N)"))
+}
+
 # The CLI and native host exchange a versioned UTF-8 plan, in a file so
 # neither the size nor the quoting of Windows environment variables limits
 # scenarios. A step carries its source line, column, operation and arguments.
@@ -1173,7 +1224,10 @@ build! = |{ target, optimization }| {
 build_with_metadata! = |requested, settings, profile| {
 	own = windows_target!()
 	target = if (!requested.is_empty()) requested else if (own.is_empty()) "x64mingw" else own
-	parent = if (profile == ScenarioRunner) "build/spec-executables" else "build"
+	parent = match profile {
+		ScenarioRunner(_) => "build/spec-executables"
+		Shipping(_) | Development => "build"
+	}
 	build_in!(target, settings, profile, parent)
 }
 
@@ -1207,9 +1261,9 @@ stage_build! = |entry, name, target, stage, dir, settings, profile| {
 	}
 	program = "${fresh}/${name}.exe"
 	optimization = match profile {
-		Shipping(Speed) => "speed"
-		Shipping(Size) | ScenarioRunner => "size"
-		Development => "dev"
+		Shipping(Speed) | ScenarioRunner(Speed) => "speed"
+		Shipping(Size) | ScenarioRunner(Size) => "size"
+		Shipping(Dev) | ScenarioRunner(Dev) | Development => "dev"
 	}
 	roc!(["build", entry, "--target=${target}", "--opt=${optimization}", "--output=${program}"], "build")?
 	image = Path.utf8(program)
@@ -1228,7 +1282,7 @@ stage_build! = |entry, name, target, stage, dir, settings, profile| {
 	asset_resources = if (catalog.keys().is_empty()) app_resources else app_resources.append(asset_catalog_resource(catalog))
 	policy_resources = if (settings.origins.is_empty()) asset_resources else asset_resources.append(capability_resource(settings.origins))
 	resources = match profile {
-		ScenarioRunner => policy_resources.append(execution_resource("roc-windows-scenario-1"))
+		ScenarioRunner(_) => policy_resources.append(execution_resource("roc-windows-scenario-1"))
 		Development => policy_resources.append(execution_resource("roc-windows-development-1"))
 		Shipping(_) => policy_resources
 	}
@@ -2067,7 +2121,6 @@ explain = |problem|
 		MissingFuzz => "Expected a roc-fuzz app at tests/fuzz/main.roc."
 		FuzzHost => "The bundled roc-fuzz suite runs on Apple Silicon macOS or x64 Linux."
 		MissingScaffold => "Use the released tool or run init from the platform checkout. Pass --simple for a minimal counter."
-		RunRequiresWindows => "Run requires a Windows x64 or ARM64 machine. You can use build here."
 		DevRequiresWindows => "Dev requires a Windows x64 or ARM64 machine. You can use build here."
 		CompilerMissing(compiler) => "Could not find ${compiler}. Put Roc on PATH or set ROC_WINDOWS_ROC."
 		PackagerMissing(helper) => "Could not find ${helper}. Put roc-windows-msi on PATH or set ROC_WINDOWS_MSI to its path. From a platform checkout, build it with blueprint run packager."
@@ -2099,6 +2152,11 @@ expect {
 	scenario.map_ok(spec_encode) == Ok(expected)
 }
 
+expect spec_parse("ticks.scm", "(test \"a\" (steps (tick-interval 1000 coalesced) (tick-interval 5)))").map_ok(|scenario| scenario.steps.map(|step| (step.op, step.fields))) ==
+	Ok([("tick-interval", ["1000", "coalesced"]), ("tick-interval", ["5"])])
+
+expect spec_parse("ticks.scm", "(test \"a\" (steps (tick-interval 1000 batched)))").is_err()
+
 expect spec_parse("broken.scm", "(test \"a\"\n  (steps\n    (clik (button \"Add\"))))") ==
 	Err({ pos: { line: 3, column: 5 }, message: "Unknown or malformed step clik" })
 
@@ -2110,6 +2168,7 @@ expect {
 		\\    (expect-checked (within (test-id "row") (checkbox "Read")) #t)
 		\\    (stub-http "OK" :url "http://localhost/" :status 201 :headers (("content-type" "text/plain")))
 		\\    (expect-request 1 :method "GET" :timeout 25)
+		\\    (expect-work (set-window-pos = 0) (invalidate <= 4))
 		\\    (fail-http "refused" :kind network :detail "Connection refused")))
 		\\
 	spec_parse("demo.scm", source).map_ok(
@@ -2125,6 +2184,7 @@ expect {
 			("expect-checked", ["2", "test-id", "row", "checkbox", "Read", "true"]),
 			("stub-http", ["http://localhost/", "201", "", "1", "content-type", "text/plain"]),
 			("expect-request", ["1", "2", "method", "GET", "timeout", "25"]),
+			("expect-work", ["set-window-pos", "=", "0", "invalidate", "<=", "4"]),
 			("fail-http", ["network", "Connection refused"]),
 		],
 	})
@@ -2141,22 +2201,27 @@ expect {
 		"(test \"a\" (steps (files \"\")))",
 		"(test \"a\" (steps (files \"bad\\z\")))",
 		"(test \"a\" (steps (await-work))",
+		"(test \"a\" (steps (expect-work)))",
+		"(test \"a\" (steps (expect-work (invalidate < 1))))",
+		"(test \"a\" (steps (expect-work (invalidate <= -1))))",
+		"(test \"a\" (steps (expect-work invalidate <= 1)))",
 	]
 	invalid.all(|source| spec_parse("invalid.scm", source).is_err())
 }
 
 expect parse_text(["build", "--target", "arm64mingw"]) == Ok(Build({ target: "arm64mingw", optimization: Speed }))
 expect parse_text(["build", "--profile=size"]) == Ok(Build({ target: "", optimization: Size }))
-expect parse_text(["run", "--target=x64mingw"]) == Ok(Run({ target: "x64mingw", optimization: Speed }))
+expect parse_text(["build", "--profile=dev"]) == Ok(Build({ target: "", optimization: Dev }))
+expect parse_text(["run", "--target=x64mingw"]).is_err()
 expect parse_text(["dev"]) == Ok(Dev(""))
 expect parse_text(["dev", "--target=arm64mingw"]) == Ok(Dev("arm64mingw"))
-expect parse_text(["build", "--profile=dev"]).is_err()
-expect parse_text(["test"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, failure_screenshot: Bool.False, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, skip_expects: Bool.True, stage_native: Bool.False, target: "arm64mingw" }))
-expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, skip_expects: Bool.False, stage_native: Bool.True, target: "arm64mingw" }))
+expect parse_text(["test"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.True, stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.True, target: "arm64mingw" }))
+expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Speed, skip_expects: Bool.False, stage_native: Bool.True, target: "x64mingw" }))
 expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record("tests/specs/demo.scm", Png, ""))
-expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.True, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.True, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
 expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record("tests/specs/demo.scm", Gif, "arm64mingw"))
 expect parse_text(["help"]) == Ok(Help)
 expect parse_text([]) == Ok(Help)

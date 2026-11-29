@@ -7,43 +7,55 @@ use crate::civil_edit::{CivilEdit, Commit as CivilCommit};
 use crate::command_icon::ButtonIcon;
 use crate::display_preferences::DisplayPreferences;
 use crate::grid::{self, MountedGrid};
-use crate::list_view::{ListView, Report};
+#[cfg(test)]
+use crate::layout::Placement;
+pub(crate) use crate::layout::scale;
+use crate::layout::{
+    Cached, Change, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Source,
+    TextCache, TextId,
+};
+use crate::list_view::{Delta, ListView};
+use crate::native;
 use crate::picture::{Picture, Resize};
 use crate::progress::{Progress, native::ProgressBar};
 use crate::raster::Pixels;
 use crate::shader::{self, Inputs as ShaderInputs, ShaderView};
 use crate::slider::native::Slider;
 use crate::style::{
-    Accent,
+    Appearance,
     native::{FontRole, Fonts, Paint, Palette, StyledWindow},
 };
 use crate::surface_input::native as surface_input;
+use crate::theme::{self, Brushes, ControlTheme};
 use crate::toolbar::Toolbar;
 use crate::tree_view::{TreeIntent, TreeProjection};
 use crate::typeface::{FontRegistry, PackagedFont, Typeface};
 use crate::window::{APPLY_PENDING_EDIT, enabled_flag};
 use crate::window_chrome::{WindowDeclaration, native::StatusBar};
-use crate::wire::{Key, Kind, Node, ROOT, Tree};
+use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree};
+use crate::work::{self, Op};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_INDETERMINATE, BST_UNCHECKED, CCM_SETUNICODEFORMAT, CCS_NODIVIDER,
-    CCS_NOPARENTALIGN, CCS_NORESIZE, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVS_SINGLESEL, SetScrollInfo, TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_WRAPABLE,
-    TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS,
-    TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
+    CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL,
+    GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_WRAPABLE,
+    TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETTEXTCOLOR,
+    TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    WC_TABCONTROLW, WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
+    GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -58,6 +70,7 @@ pub(crate) enum Control {
     FileDropTarget,
     FolderButton,
     Checkbox,
+    ToggleSwitch,
     AggregateCheckbox,
     Edit,
     TextArea,
@@ -92,6 +105,7 @@ impl Control {
             "ui-file-drop-target" => Self::FileDropTarget,
             "ui-folder-button" => Self::FolderButton,
             "ui-checkbox" => Self::Checkbox,
+            "ui-toggle-switch" => Self::ToggleSwitch,
             "ui-aggregate-checkbox" => Self::AggregateCheckbox,
             "ui-text-field" => Self::Edit,
             "textarea" => Self::TextArea,
@@ -115,7 +129,10 @@ impl Control {
     }
 
     pub(crate) fn is_checkbox(self) -> bool {
-        matches!(self, Self::Checkbox | Self::AggregateCheckbox)
+        matches!(
+            self,
+            Self::Checkbox | Self::ToggleSwitch | Self::AggregateCheckbox
+        )
     }
 
     pub(crate) fn is_choice(self) -> bool {
@@ -123,6 +140,36 @@ impl Control {
             self,
             Self::ComboBox | Self::ListBox | Self::RadioGroup | Self::Tabs
         )
+    }
+
+    fn theme(self) -> ControlTheme {
+        match self {
+            Self::Edit | Self::DatePicker | Self::TimePicker | Self::ComboBox => {
+                ControlTheme::Field
+            }
+            // The explorer class also darkens the text area's scrollbar.
+            Self::TextArea
+            | Self::ListBox
+            | Self::Button
+            | Self::FileButton
+            | Self::FolderButton
+            | Self::Checkbox
+            | Self::ToggleSwitch
+            | Self::AggregateCheckbox
+            | Self::ListView
+            | Self::DataGrid
+            | Self::TreeView => ControlTheme::Explorer,
+            _ => ControlTheme::None,
+        }
+    }
+
+    /// Controls filled like an input field rather than their container.
+    fn is_field(self) -> bool {
+        self.is_edit()
+            || matches!(
+                self,
+                Self::ComboBox | Self::ListBox | Self::ListView | Self::DataGrid | Self::TreeView
+            )
     }
 
     fn is_edit(self) -> bool {
@@ -173,7 +220,9 @@ impl Control {
                 (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
             }
             Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
-            Self::Checkbox => (0, w!("BUTTON"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
+            Self::Checkbox | Self::ToggleSwitch => {
+                (0, w!("BUTTON"), WS_TABSTOP | BS_AUTOCHECKBOX as u32)
+            }
             Self::AggregateCheckbox => (0, w!("BUTTON"), WS_TABSTOP | BS_3STATE as u32),
             Self::Edit | Self::DatePicker | Self::TimePicker => (
                 WS_EX_CLIENTEDGE,
@@ -191,12 +240,17 @@ impl Control {
             Self::ComboBox => (
                 0,
                 w!("COMBOBOX"),
-                WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
             ),
             Self::ListBox => (
                 WS_EX_CLIENTEDGE,
                 w!("LISTBOX"),
-                WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS)
+                        as u32,
             ),
             Self::RadioGroup => (WS_EX_CONTROLPARENT, w!("BUTTON"), BS_GROUPBOX as u32),
             Self::Slider => (0, w!("msctls_trackbar32"), WS_TABSTOP),
@@ -249,6 +303,26 @@ struct View {
     input_attached: bool,
     toolbar: Option<Toolbar>,
     button_icon: ButtonIcon,
+    /// The (fill, text, dark) colors last applied to the native control.
+    colors: Option<(u32, u32, bool)>,
+    /// The brush and color of the container the control sits on.
+    chrome: (HBRUSH, u32),
+    /// The text last written to `label`, so arrange never reads it back.
+    label_text: String,
+    /// A data grid's width and status line height at the last arrange.
+    grid_placed: Option<(i32, i32)>,
+    /// An image's size at the last arrange, so a new raster or `fit` can
+    /// be shown without laying the window out again.
+    picture_size: Option<(i32, i32)>,
+    /// The background a panel gives its children, as last styled.
+    surface_color: Option<u32>,
+    /// What a collection last synced from: its subtree revision, font,
+    /// DPI and enabled state. While they hold, its rows are unchanged
+    /// (data-1).
+    collection_synced: Option<(u64, usize, u32, bool)>,
+    /// The last of this view's windows in the sibling order, as its last
+    /// arrange left it, so the next control can be put right after it.
+    tail: HWND,
 }
 
 #[derive(Default)]
@@ -259,6 +333,7 @@ struct Props {
     enabled: bool,
     check_state: u32,
     window_default: bool,
+    accent: bool,
     command_icon: String,
     editable: bool,
     ellipsize: bool,
@@ -266,6 +341,15 @@ struct Props {
 }
 
 impl View {
+    /// Whether the view reads its rows from its subtree and can sync only
+    /// the rows a batch changed.
+    fn is_collection(&self) -> bool {
+        self.kind == Control::TreeView
+            || self.kind.is_choice()
+            || self.grid.is_some()
+            || self.list_view.is_some()
+    }
+
     fn new(window: HWND, font: HFONT, kind: Control) -> Result<Self> {
         let (ex, class, style) = kind.class();
         let handle = child(window, font, ex, class, style)?;
@@ -290,6 +374,7 @@ impl View {
         }
         if kind == Control::ProgressBar {
             ProgressBar::initialize(handle);
+            theme::attach_progress(handle);
         }
         if matches!(kind, Control::ListView | Control::DataGrid) {
             ListView::initialize(handle);
@@ -348,11 +433,48 @@ impl View {
             grid,
             toolbar,
             button_icon: ButtonIcon::default(),
+            colors: None,
+            chrome: (null_mut(), 0),
+            label_text: String::new(),
+            grid_placed: None,
+            picture_size: None,
+            surface_color: None,
+            collection_synced: None,
+            tail: null_mut(),
         };
+        if kind.is_field()
+            || matches!(
+                kind,
+                Control::RadioGroup | Control::FileDropTarget | Control::Tabs
+            )
+        {
+            theme::attach_painter(handle);
+        }
         if let Some(mode) = kind.civil() {
             view.civil_edit = Some(CivilEdit::new(window, handle, font, mode)?);
         }
         Ok(view)
+    }
+
+    /// Hide the control and the windows that go with it.
+    fn hide(&self) {
+        let civil = self.civil_edit.as_ref();
+        let parts = [
+            self.handle,
+            self.label,
+            civil
+                .and_then(|editor| editor.chooser)
+                .unwrap_or(null_mut()),
+            civil.map_or(null_mut(), |editor| editor.note),
+        ];
+        for hwnd in parts {
+            // SAFETY: The windows belong to this view on this thread.
+            unsafe {
+                if !hwnd.is_null() && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
     }
 
     fn label_title(&self) -> Cow<'_, str> {
@@ -365,26 +487,17 @@ impl View {
         Cow::Borrowed(&self.props.label)
     }
 
-    fn label_height(&self, dc: HDC, dpi: u32, width: i32) -> i32 {
-        let title = self.label_title();
-        if self.label.is_null() || title.is_empty() {
-            0
-        } else {
-            (wrap_height(dc, &title, width) + scale(dpi, 3)).max(scale(dpi, 21))
-        }
-    }
-
     fn font(&self, font: HFONT) {
         self.choices.font(font);
         if let Some(civil) = &self.civil_edit {
             civil.font(font);
         }
-        // SAFETY: Both child windows, when present, are owned by this view.
-        unsafe {
-            SendMessageW(self.handle, WM_SETFONT, font as usize, 0);
-            if !self.label.is_null() {
-                SendMessageW(self.label, WM_SETFONT, font as usize, 0);
-            }
+        native::set_font(self.handle, font, false);
+        if matches!(self.kind, Control::ListBox | Control::ComboBox) {
+            theme::owner_draw_heights(self.handle, font, self.kind == Control::ComboBox);
+        }
+        if !self.label.is_null() {
+            native::set_font(self.label, font, false);
         }
     }
 
@@ -424,8 +537,8 @@ impl View {
         if next != self.label_font {
             self.font(next);
             self.label_font = next;
-            // SAFETY: The label remains mounted and owns the current font reference.
-            unsafe { InvalidateRect(self.handle, null(), 0) };
+            // The label remains mounted and owns the current font reference.
+            native::invalidate(self.handle, false);
         }
     }
 
@@ -483,16 +596,16 @@ impl View {
                     GWL_STYLE,
                     ((style & !SS_ENDELLIPSIS) | ellipsis) as isize,
                 );
-                InvalidateRect(self.handle, null(), 1);
+                native::invalidate(self.handle, true);
             }
             if self.props.enabled != desired.enabled {
-                EnableWindow(self.handle, i32::from(desired.enabled));
+                native::enable(self.handle, desired.enabled);
                 if let Some(chooser) = self.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-                    EnableWindow(chooser, i32::from(desired.enabled));
+                    native::enable(chooser, desired.enabled);
                 }
             }
             if self.kind.is_checkbox() && self.props.check_state != desired.check_state {
-                SendMessageW(self.handle, BM_SETCHECK, desired.check_state as usize, 0);
+                native::send_repaint(self.handle, BM_SETCHECK, desired.check_state as usize, 0);
             }
             if self.kind == Control::Button && self.props.window_default != desired.window_default {
                 let style = if desired.window_default {
@@ -500,7 +613,7 @@ impl View {
                 } else {
                     BS_PUSHBUTTON
                 };
-                SendMessageW(self.handle, BM_SETSTYLE, style as usize, 1);
+                native::send_repaint(self.handle, BM_SETSTYLE, style as usize, 1);
             }
             if self.kind == Control::Edit && self.props.placeholder != desired.placeholder {
                 let placeholder = wide(&desired.placeholder);
@@ -557,8 +670,12 @@ impl Drop for View {
         // this thread. DestroyWindow also tolerates an already closed HWND.
         unsafe {
             DestroyWindow(self.handle);
+            native::forget(self.handle);
+            forget_far(self.handle);
             if !self.label.is_null() {
                 DestroyWindow(self.label);
+                native::forget(self.label);
+                forget_far(self.label);
             }
         }
     }
@@ -572,8 +689,12 @@ pub(crate) struct Surface {
     font: HFONT,
     fonts: Fonts,
     font_registry: FontRegistry,
-    accent: Accent,
+    appearance: Appearance,
     palette: Palette,
+    brushes: Brushes,
+    /// The dark state last applied to the window frame.
+    framed: Option<bool>,
+    repaint: bool,
     dpi: u32,
     preferences: DisplayPreferences,
     assets: PathBuf,
@@ -583,6 +704,52 @@ pub(crate) struct Surface {
     scroll_position: i32,
     last_focus: HWND,
     wheel_delta: i32,
+    /// Text measurements kept across arranges.
+    text_cache: TextCache,
+    /// How far the content scrolls: its height less the page, from the
+    /// last arrange.
+    scroll_extent: i32,
+    /// The client height the content scrolls in, above the status bar.
+    page_height: i32,
+    /// Measurements kept across arranges. An incremental sync invalidates
+    /// the nodes whose layout changed and their ancestors; any other
+    /// arrange starts again.
+    layout_memo: Memo,
+    /// A fingerprint of each node's layout description as last synced, so
+    /// an incremental sync can tell whether a change moves anything.
+    prints: HashMap<Key, u64>,
+    /// Image and shader rasters set since the last sync.
+    raster_changes: BTreeSet<Key>,
+    /// Images shown since the pump last asked for resizes, so it asks only
+    /// them rather than every view.
+    shown_images: BTreeSet<Key>,
+    /// Whether this surface has had its first, full sync.
+    mounted: bool,
+    /// The font epoch `layout_memo` measured in.
+    memo_epoch: u64,
+    /// The placements of the last arrange, for the differential tests.
+    #[cfg(test)]
+    placements: Vec<Placement>,
+}
+
+/// How a sync changed the status bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusChange {
+    None,
+    /// Its texts or pane widths.
+    Parts,
+    /// It appeared or went, which changes the content's height.
+    Presence,
+}
+
+/// How far `Surface::sync_view` leaves the walk to go below a node.
+enum Below {
+    /// Every child is synced as a node of the content.
+    Children,
+    /// Only a tab strip's page is, owned by the strip.
+    Page(Key),
+    /// The node reads its own subtree, such as a list's rows.
+    Nothing,
 }
 
 impl Surface {
@@ -597,7 +764,7 @@ impl Surface {
             .map_err(|error| format!("cannot locate app assets: {error}"))?
             .with_file_name("assets");
         let fonts = Fonts::new(dpi, preferences.text_scale)?;
-        let accent = Accent::default();
+        let appearance = Appearance::default();
         Ok(Self {
             window,
             content: ROOT,
@@ -606,8 +773,11 @@ impl Surface {
             font: fonts.get(FontRole::Body),
             fonts,
             font_registry,
-            accent,
-            palette: Palette::new(accent, window),
+            appearance,
+            palette: Palette::new(&appearance, window),
+            brushes: Brushes::default(),
+            framed: None,
+            repaint: false,
             dpi,
             preferences,
             assets,
@@ -617,6 +787,17 @@ impl Surface {
             scroll_position: 0,
             last_focus: null_mut(),
             wheel_delta: 0,
+            text_cache: TextCache::default(),
+            scroll_extent: 0,
+            page_height: 0,
+            layout_memo: Memo::default(),
+            prints: HashMap::new(),
+            raster_changes: BTreeSet::new(),
+            shown_images: BTreeSet::new(),
+            mounted: false,
+            memo_epoch: 0,
+            #[cfg(test)]
+            placements: Vec::new(),
         })
     }
 
@@ -627,13 +808,20 @@ impl Surface {
         if dc.is_null() {
             return (width, scale(self.dpi, 320));
         }
-        let height = unsafe {
-            let previous = SelectObject(dc, self.font);
-            let (_, height) = self.layout(tree, self.content, dc, width, 0, 0, &mut Vec::new());
+        // SAFETY: Re-select the original font before returning the DC.
+        let previous = unsafe { SelectObject(dc, self.font) };
+        let nodes = self.nodes(tree);
+        let mut measure = Hdc {
+            dc,
+            selected: self.font,
+            views: &self.views,
+        };
+        let (_, height) =
+            Layout::new(&nodes, &mut measure, self.dpi).measure_root(self.content, width);
+        unsafe {
             SelectObject(dc, previous);
             ReleaseDC(self.window, dc);
-            height
-        };
+        }
         (width, height.max(scale(self.dpi, 96)))
     }
 
@@ -646,16 +834,33 @@ impl Surface {
     }
 
     pub(crate) fn set_raster(&mut self, key: Key, pixels: Option<Arc<Pixels>>) {
-        if let Some(pixels) = pixels {
-            self.raster_inputs.insert(key, pixels);
-        } else {
-            self.raster_inputs.remove(&key);
+        let changed = match pixels {
+            Some(pixels) => self
+                .raster_inputs
+                .insert(key, pixels.clone())
+                .is_none_or(|old| !Arc::ptr_eq(&old, &pixels)),
+            None => self.raster_inputs.remove(&key).is_some(),
+        };
+        if changed {
+            self.raster_changes.insert(key);
         }
     }
 
+    /// Whether a raster arrived since the last sync, so the next sync
+    /// must show it even if the tree did not change.
+    pub(crate) fn rasters_pending(&self) -> bool {
+        !self.raster_changes.is_empty()
+    }
+
+    /// The resizes the images shown since the last call want, visiting
+    /// only those images.
     pub(crate) fn image_resizes(&mut self) -> impl Iterator<Item = (Key, Resize)> + '_ {
-        self.views.iter_mut().filter_map(|(&key, view)| {
-            view.picture
+        let shown = std::mem::take(&mut self.shown_images);
+        let views = &mut self.views;
+        shown.into_iter().filter_map(move |key| {
+            views
+                .get_mut(&key)?
+                .picture
                 .as_mut()?
                 .take_resize()
                 .map(|resize| (key, resize))
@@ -705,6 +910,28 @@ impl Surface {
             .filter(|view| view.kind.is_choice())
             .ok_or("select requires a choice control")?;
         view.choices.propose(view.handle, view.kind, selected)
+    }
+
+    /// The radio buttons of a radio group, in order; none for another view.
+    pub(crate) fn radio_handles(&self, key: Key) -> Vec<HWND> {
+        self.views
+            .get(&key)
+            .map_or_else(Vec::new, |view| view.choices.radios().to_vec())
+    }
+
+    /// The column a list view or data grid shows a sort arrow on, and
+    /// whether it points up.
+    pub(crate) fn report_sort(&self, key: Key) -> Result<Option<(String, bool)>> {
+        let view = self
+            .views
+            .get(&key)
+            .ok_or("locator is not a native control")?;
+        let report = view
+            .list_view
+            .as_ref()
+            .or_else(|| view.grid.as_ref().map(|grid| grid.report()))
+            .ok_or("expect-sort requires a list view or data grid")?;
+        Ok(report.sort().map(|(column, up)| (column.to_owned(), up)))
     }
 
     pub(crate) fn spec_selection(&self, key: Key) -> Result<&str> {
@@ -937,6 +1164,34 @@ impl Surface {
         self.views.get(&key).map(|view| view.handle)
     }
 
+    /// The colours a view was last styled with, for snapshots: its fill,
+    /// text and scheme, the background it sits on, and what it and its
+    /// label paint.
+    pub(crate) fn spec_style(&self, key: Key) -> Option<String> {
+        let view = self.views.get(&key)?;
+        Some(format!(
+            "colors {:?} on {:?} paint {:?} label {:?}",
+            view.colors,
+            view.chrome.1,
+            view.styled.as_ref().map(StyledWindow::paint),
+            view.label_style.as_ref().map(StyledWindow::paint),
+        ))
+    }
+
+    /// The placements of the last arrange.
+    #[cfg(test)]
+    pub(crate) fn placements(&self) -> &[Placement] {
+        &self.placements
+    }
+
+    /// Scroll the content to `position`, as dragging the thumb there does,
+    /// and return where it settled and the page height.
+    #[cfg(test)]
+    pub(crate) fn scroll_for_tests(&mut self, position: i32) -> Result<(i32, i32)> {
+        self.scroll_to(position)?;
+        Ok((self.scroll_position, self.page_height))
+    }
+
     pub(crate) fn spec_label(&self, key: Key, kind: &str) -> Option<String> {
         if kind == "toolbar-button" {
             let (handle, id) = self.toolbar_command(key)?;
@@ -1083,10 +1338,10 @@ impl Surface {
             .get(&key)
             .filter(|view| view.kind.is_checkbox())
             .ok_or("toggle requires a checkbox")?;
-        if view.kind == Control::Checkbox {
+        if matches!(view.kind, Control::Checkbox | Control::ToggleSwitch) {
             let checked = self.check_state(key) == "true";
             // SAFETY: Simulate the native auto-checkbox style before BN_CLICKED.
-            unsafe { SendMessageW(view.handle, BM_SETCHECK, usize::from(!checked), 0) };
+            crate::native::send_repaint(view.handle, BM_SETCHECK, usize::from(!checked), 0);
         }
         Ok(view.handle)
     }
@@ -1131,6 +1386,63 @@ impl Surface {
         })
     }
 
+    /// Refresh a data grid after navigation or a click: its status line,
+    /// editor and automation. Only a status line that wraps to a new
+    /// height changes the layout, so only then lay out the window again.
+    pub(crate) fn refresh_grid(&mut self, tree: &Tree, key: Key) -> Result<()> {
+        let Some((view, Some((width, height)))) = self
+            .views
+            .get(&key)
+            .filter(|view| view.grid.is_some())
+            .map(|view| (view, view.grid_placed))
+        else {
+            return self.arrange(tree);
+        };
+        let status = view.grid.as_ref().unwrap().status_text();
+        // SAFETY: The window owns the device context until ReleaseDC below.
+        let dc = unsafe { GetDC(self.window) };
+        if dc.is_null() {
+            return self.arrange(tree);
+        }
+        // SAFETY: Re-select the original font before returning the DC.
+        let previous = unsafe { SelectObject(dc, self.font) };
+        self.text_cache.begin(native::font_epoch());
+        let mut measure = Cached {
+            inner: Hdc {
+                dc,
+                selected: self.font,
+                views: &self.views,
+            },
+            cache: &mut self.text_cache,
+        };
+        let wrapped = crate::layout::grid_status_height(
+            &mut measure,
+            TextId::new(key, crate::layout::Slot::Status),
+            Font(self.font as usize),
+            &status,
+            width,
+            self.dpi,
+        );
+        // SAFETY: Restore the DC's font and return it.
+        unsafe {
+            SelectObject(dc, previous);
+            ReleaseDC(self.window, dc);
+        }
+        // The status text changed outside a sync, so the next sync must
+        // not compare against the fingerprint it had before.
+        self.prints.remove(&key);
+        if wrapped != height {
+            return self.arrange(tree);
+        }
+        let view = self.views.get_mut(&key).unwrap();
+        let grid = view.grid.as_mut().unwrap();
+        let status = grid.arrange(view.handle, self.window, self.font, height)?;
+        if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
+            theme::set_colors(status, view.chrome.0, view.chrome.1, text, dark, false);
+        }
+        Ok(())
+    }
+
     pub(crate) fn grid_coordinates(&self) -> (HWND, HFONT) {
         (self.window, self.font)
     }
@@ -1157,13 +1469,16 @@ impl Surface {
             Control::TextArea if !edit_is_active(view.handle) => {
                 view.write_edit(&view.props.caption);
             }
-            Control::Checkbox | Control::AggregateCheckbox => {
+            Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
                 // SAFETY: The handle is a live check box owned by this thread.
                 let actual = unsafe { SendMessageW(view.handle, BM_GETCHECK, 0, 0) } as u32;
                 if actual != view.props.check_state {
-                    unsafe {
-                        SendMessageW(view.handle, BM_SETCHECK, view.props.check_state as usize, 0)
-                    };
+                    native::send_repaint(
+                        view.handle,
+                        BM_SETCHECK,
+                        view.props.check_state as usize,
+                        0,
+                    );
                 }
             }
             kind if kind.is_choice() => view.choices.restore(view.handle, kind),
@@ -1214,15 +1529,26 @@ impl Surface {
             return None;
         }
         let editor = view.civil_edit.as_mut()?;
-        Some((key, editor.commit(handle)))
+        let commit = editor.commit(handle);
+        // The field's help can change outside a sync.
+        self.prints.remove(&key);
+        Some((key, commit))
     }
 
     pub(crate) fn civil_cancel(&mut self, handle: HWND) -> bool {
-        self.key(handle)
-            .and_then(|key| self.views.get_mut(&key))
+        let Some(key) = self.key(handle) else {
+            return false;
+        };
+        let cancelled = self
+            .views
+            .get_mut(&key)
             .filter(|view| view.handle == handle)
             .and_then(|view| view.civil_edit.as_mut())
-            .is_some_and(|editor| editor.cancel(handle))
+            .is_some_and(|editor| editor.cancel(handle));
+        if cancelled {
+            self.prints.remove(&key);
+        }
+        cancelled
     }
 
     pub(crate) fn spec_civil(
@@ -1346,6 +1672,8 @@ impl Surface {
         self.scroll_position =
             ((i64::from(self.scroll_position) * i64::from(dpi)) / i64::from(self.dpi)) as i32;
         self.dpi = dpi;
+        // Icon widths and fonts are part of every layout fingerprint.
+        self.prints.clear();
         self.arrange(tree)?;
         self.reveal_focus(tree, true)
     }
@@ -1374,21 +1702,77 @@ impl Surface {
     }
 
     pub(crate) fn theme_changed(&mut self, tree: &Tree) -> Result<()> {
-        self.palette = Palette::new(self.accent, self.window);
+        theme::refresh_policy();
+        self.palette = Palette::new(&self.appearance, self.window);
+        self.repaint = true;
         for view in self.views.values_mut() {
             if let Some(editor) = &mut view.civil_edit {
                 editor.refresh_locale(view.handle);
             }
         }
-        self.style_node(tree, self.content, self.palette.background())?;
+        self.restyle(tree)?;
         self.dpi_changed(tree)
     }
 
-    pub(crate) fn accent(&self) -> Accent {
-        self.accent
+    pub(crate) fn appearance(&self) -> Appearance {
+        self.appearance
     }
 
-    fn style_node(&mut self, tree: &Tree, key: Key, mut background: u32) -> Result<()> {
+    /// Carry the palette into the frame, status bar and every control, then
+    /// release brushes that no control uses any more.
+    fn restyle(&mut self, tree: &Tree) -> Result<()> {
+        self.brushes.begin();
+        let background = self.palette.background();
+        let brush = self.brushes.get(background);
+        // A switch between light and dark redraws the frame and every
+        // child, so a control that recolours need not invalidate itself as
+        // well (paint-9).
+        let dark = self.palette.dark();
+        let switched = self.framed.is_some_and(|framed| framed != dark);
+        let repaint = std::mem::take(&mut self.repaint);
+        let redrawn = native::covered(switched || repaint, || {
+            let redrawn = theme::frame(self.window, &self.palette, brush, self.framed);
+            self.style_status();
+            self.style_node(tree, self.content, background, None)
+                .map(|()| redrawn)
+        })?;
+        self.framed = Some(dark);
+        self.brushes.sweep();
+        if repaint && !redrawn {
+            native::redraw(
+                self.window,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+        Ok(())
+    }
+
+    fn style_status(&mut self) {
+        if let Some(status) = &self.status {
+            let palette = &self.palette;
+            let background = palette.background();
+            let brush = self.brushes.get(background);
+            theme::set_colors(
+                status.handle,
+                brush,
+                background,
+                palette.foreground_on(background),
+                palette.dark(),
+                false,
+            );
+        }
+    }
+
+    /// Style `key` and its subtree on `background`, adding each styled
+    /// key to `styled` when given.
+    fn style_node(
+        &mut self,
+        tree: &Tree,
+        key: Key,
+        mut background: u32,
+        mut styled: Option<&mut HashSet<Key>>,
+    ) -> Result<()> {
+        work::count(Op::StyleVisit);
         let node = tree.node(key);
         let Kind::Element(tag) = &node.kind else {
             return Ok(());
@@ -1396,6 +1780,67 @@ impl Surface {
         if tag == "ui-dialog" {
             return Ok(());
         }
+        if self.views.contains_key(&key) {
+            background = self.style_view(tree, key, background)?;
+            if let Some(styled) = styled.as_deref_mut() {
+                styled.insert(key);
+            }
+        }
+        for &child in &node.children {
+            self.style_node(tree, child, background, styled.as_deref_mut())?;
+        }
+        Ok(())
+    }
+
+    /// Restyle one view with the background its ancestors give it, as the
+    /// full walk would. A panel whose background changed restyles its
+    /// subtree, since its descendants inherit it.
+    /// Adds the keys a panel's subtree restyle styled to `styled`.
+    fn style_one(&mut self, tree: &Tree, key: Key, styled: &mut HashSet<Key>) -> Result<()> {
+        let Some(view) = self.views.get(&key) else {
+            return Ok(());
+        };
+        work::count(Op::StyleVisit);
+        let before = view.surface_color;
+        let background = self.inherited_background(tree, key);
+        let below = self.style_view(tree, key, background)?;
+        if self.views[&key].kind == Control::Panel && before != Some(below) {
+            for &child in &tree.node(key).children {
+                self.style_node(tree, child, below, Some(styled))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The background the nearest panel above `key` paints, or the
+    /// window's.
+    fn inherited_background(&self, tree: &Tree, key: Key) -> u32 {
+        let mut at = key;
+        while at != self.content {
+            let Some(parent) = tree.parent(at) else { break };
+            if self
+                .views
+                .get(&parent)
+                .is_some_and(|view| view.kind == Control::Panel)
+            {
+                let node = tree.node(parent);
+                return self
+                    .palette
+                    .panel(
+                        node.attr("accent-tint").is_some_and(enabled_flag),
+                        node.attr("outline").is_some_and(enabled_flag),
+                    )
+                    .background;
+            }
+            at = parent;
+        }
+        self.palette.background()
+    }
+
+    /// Style the view mounted for `key` on `background`, and return the
+    /// background its children sit on.
+    fn style_view(&mut self, tree: &Tree, key: Key, mut background: u32) -> Result<u32> {
+        let node = tree.node(key);
         if let Some(view) = self.views.get_mut(&key) {
             if view.kind == Control::Panel {
                 let panel = self.palette.panel(
@@ -1403,6 +1848,7 @@ impl Surface {
                     node.attr("outline").is_some_and(enabled_flag),
                 );
                 background = panel.background;
+                view.surface_color = Some(background);
                 view.paint(panel)?;
             } else if view.kind == Control::Text {
                 view.paint(self.palette.text(
@@ -1429,37 +1875,335 @@ impl Surface {
             if let Some(shader) = &mut view.shader {
                 shader.set_background(background);
             }
+            let fill = if view.kind.is_field() {
+                self.palette.field()
+            } else {
+                background
+            };
+            let colors = (fill, self.palette.foreground_on(fill), self.palette.dark());
+            let brush = self.brushes.get(fill);
+            let chrome_brush = self.brushes.get(background);
+            apply_colors(view, colors, brush, chrome_brush, background);
+            if view.kind == Control::ToggleSwitch {
+                theme::set_switch(view.handle, &self.palette, background);
+            }
+            self.decorate(key, fill, background);
         }
-        for &child in &node.children {
-            self.style_node(tree, child, background)?;
-        }
-        Ok(())
+        Ok(background)
     }
 
+    /// Record the custom-drawn parts a control paints with: accent
+    /// selection, column headers, accent and disabled buttons, and slider
+    /// and progress fills. Each falls back to native drawing when `None`.
+    fn decorate(&self, key: Key, fill: u32, background: u32) {
+        let Some(view) = self.views.get(&key) else {
+            return;
+        };
+        let palette = &self.palette;
+        // SAFETY: GetSysColor has no preconditions.
+        let custom_text =
+            palette.dark() || palette.foreground() != unsafe { GetSysColor(COLOR_WINDOWTEXT) };
+        match view.kind {
+            Control::ListView
+            | Control::DataGrid
+            | Control::TreeView
+            | Control::ListBox
+            | Control::ComboBox => {
+                theme::set_selection(view.handle, palette.selection(fill));
+                if matches!(view.kind, Control::ListView | Control::DataGrid) {
+                    // SAFETY: The report view is live on this thread.
+                    let header = unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND;
+                    theme::set_header(
+                        header,
+                        custom_text.then(|| palette.header(fill)),
+                        palette.rtl(),
+                    );
+                }
+            }
+            Control::Button | Control::FileButton | Control::FolderButton => {
+                let accent = view
+                    .props
+                    .accent
+                    .then(|| palette.accent_button(background))
+                    .flatten();
+                let disabled = (accent.is_some() || custom_text)
+                    .then(|| palette.disabled_button(background))
+                    .flatten();
+                theme::set_button(view.handle, accent, disabled, palette.rtl());
+            }
+            Control::Slider | Control::ProgressBar => {
+                theme::set_range(view.handle, palette.range(background));
+            }
+            _ => {}
+        }
+    }
+
+    /// Bring the whole window up to date with the tree: visit every node,
+    /// restyle every control and lay the window out again. This is the
+    /// reference that `sync_changed` must match. It runs on a surface's
+    /// first sync, when its content root changes, in the spec verify
+    /// mode's fresh twins, in the differential tests, and for every batch
+    /// under `ROC_WINDOWS_FULL_SYNC=1`.
     pub(crate) fn sync(
         &mut self,
         tree: &Tree,
         wrapper: WindowDeclaration<'_>,
         scopes: &BTreeMap<Key, Key>,
         owner: Key,
-        accent: Accent,
+        appearance: Appearance,
     ) -> Result<()> {
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
         let focus = self.snapshot_focus();
         self.content = wrapper.content;
-        if self.accent != accent {
-            self.accent = accent;
-            self.palette = Palette::new(accent, self.window);
-        }
+        self.set_appearance(appearance);
         self.taskbar_progress = wrapper.taskbar_progress;
-        if let Some(declaration) = wrapper.status {
-            if self.status.is_none() {
-                self.status = Some(StatusBar::new(self.window, self.font)?);
-            }
-            self.status.as_mut().unwrap().update(declaration);
-        } else {
-            self.status = None;
+        self.sync_status(wrapper.status)?;
+        self.prune(owns);
+        self.prints.clear();
+        self.sync_node(tree, self.content, None)?;
+        self.restyle(tree)?;
+        self.check_default_button()?;
+        self.raster_changes.clear();
+        self.mounted = true;
+        self.arrange(tree)?;
+        if let Some(focus) = focus {
+            let reveal = focus.was_in_view;
+            self.restore_focus(focus);
+            self.reveal_focus(tree, reveal)?;
         }
+        Ok(())
+    }
+
+    /// Bring the window up to date with what `changes` records, doing work
+    /// in proportion to the change rather than to the window (reconcile-4):
+    ///
+    /// - Only the changed and created nodes, and the parents whose children
+    ///   changed, are synced. A change inside a node that reads its own
+    ///   subtree, such as a list's rows, syncs that node.
+    /// - Only a new palette restyles every control. Otherwise the synced
+    ///   controls restyle, and a panel whose background changed restyles
+    ///   its subtree (reconcile-5, paint-5).
+    /// - The window is laid out again only when a synced node's layout
+    ///   description changed, and then only the changed nodes and their
+    ///   ancestors are measured again.
+    /// - Focus is saved and restored only when a node's children changed or
+    ///   the focused control or an ancestor of it changed (reconcile-6).
+    ///
+    /// `sync` is the reference: both give the same native state. Returns
+    /// whether the window's set of views may have changed.
+    pub(crate) fn sync_changed(
+        &mut self,
+        tree: &Tree,
+        wrapper: WindowDeclaration<'_>,
+        scopes: &BTreeMap<Key, Key>,
+        owner: Key,
+        appearance: Appearance,
+        changes: &Changes,
+    ) -> Result<bool> {
+        if !self.mounted || wrapper.content != self.content {
+            self.sync(tree, wrapper, scopes, owner, appearance)?;
+            return Ok(true);
+        }
+        let owns = |key: &Key| scopes.get(key) == Some(&owner);
+        let structure = changes.structure.iter().any(owns);
+        // Save focus before any view goes, and only when it could move.
+        let focus = if structure || self.focus_touched(tree, changes) {
+            self.snapshot_focus()
+        } else {
+            None
+        };
+        let restyle = self.set_appearance(appearance);
+        self.taskbar_progress = wrapper.taskbar_progress;
+        let status = self.sync_status(wrapper.status)?;
+        if structure {
+            self.prune(owns);
+            self.prints.retain(|&key, _| tree.contains(key));
+            self.layout_memo.retain(|key| tree.contains(key));
+            self.text_cache.retain(|key| tree.contains(key));
+        }
+
+        let mut targets = BTreeMap::new();
+        // What changed below each mounted collection, so it reads only the
+        // rows those nodes belong to (data-1).
+        let mut deltas: BTreeMap<Key, Delta> = BTreeMap::new();
+        let parents = changes.structure.iter().map(|key| (key, true));
+        for (key, restructured) in changes
+            .changed
+            .iter()
+            .map(|key| (key, false))
+            .chain(parents)
+        {
+            if owns(key)
+                && let Some((target, tab_owner)) = self.sync_target(tree, *key)
+            {
+                targets.insert(target, tab_owner);
+                if self.views.get(&target).is_some_and(View::is_collection) {
+                    let delta = deltas.entry(target).or_default();
+                    if restructured {
+                        delta.structure.push(*key);
+                    } else {
+                        delta.changed.push(*key);
+                    }
+                }
+            }
+        }
+        // A raster shows in its image, or is a shader's input.
+        let mut pictures = BTreeSet::new();
+        for key in std::mem::take(&mut self.raster_changes) {
+            if !tree.contains(key) {
+                continue;
+            }
+            for at in std::iter::once(key).chain(tree.parent(key)) {
+                match self.views.get(&at).map(|view| view.kind) {
+                    Some(Control::Image) => {
+                        pictures.insert(at);
+                    }
+                    Some(Control::ShaderView) => {
+                        if let Some((target, tab_owner)) = self.sync_target(tree, at) {
+                            targets.insert(target, tab_owner);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // New controls are created in tree order, as the full walk creates
+        // them, since a control that layout never places keeps the
+        // z-order it was created in.
+        let mut targets: Vec<(Key, Option<Key>)> = targets.into_iter().collect();
+        if targets.iter().any(|(key, _)| !self.views.contains_key(key)) {
+            targets.sort_by_cached_key(|&(key, _)| preorder(tree, key));
+        }
+        let epoch = native::font_epoch();
+        let mut moved = Vec::new();
+        let mut default_button = false;
+        for &(target, tab_owner) in &targets {
+            let (_, collection) = self.sync_view(tree, target, tab_owner, deltas.get(&target))?;
+            let Some(view) = self.views.get(&target) else {
+                if self.remember_print(tree, target) {
+                    moved.push(target);
+                }
+                continue;
+            };
+            default_button |= view.props.window_default;
+            if view.kind == Control::Image {
+                pictures.insert(target);
+            }
+            // A collection is measured from its native control (row and
+            // header heights, tab pages, toolbar rows) and places its radio
+            // buttons, so one that read its rows again lays out again.
+            if self.remember_print(tree, target) || collection {
+                moved.push(target);
+            }
+        }
+        // A packaged font resolved during the sync can reuse a handle.
+        let relayout = status == StatusChange::Presence || native::font_epoch() != epoch;
+
+        if restyle {
+            self.restyle(tree)?;
+        } else {
+            if status == StatusChange::Presence {
+                self.style_status();
+            }
+            // A panel whose background changed restyles its subtree, so
+            // the targets inside it, such as a remounted panel's children,
+            // need no second visit.
+            let mut styled = HashSet::new();
+            for &(target, _) in &targets {
+                if !styled.contains(&target) {
+                    self.style_one(tree, target, &mut styled)?;
+                }
+            }
+        }
+        if default_button {
+            self.check_default_button()?;
+        }
+
+        if relayout || !moved.is_empty() {
+            if relayout {
+                self.layout_memo.clear();
+            }
+            for key in moved {
+                self.invalidate_layout(tree, key);
+            }
+            let was_in_view = focus.is_none() && self.focus_in_view();
+            // Arranging an image shows its raster at its new size.
+            for key in self.place(tree)? {
+                pictures.remove(&key);
+            }
+            if focus.is_none() {
+                self.reveal_focus(tree, was_in_view)?;
+            }
+        } else if status == StatusChange::Parts {
+            self.arrange_status()?;
+        }
+        for key in pictures {
+            self.refresh_picture(tree, key)?;
+        }
+        if let Some(focus) = focus {
+            let reveal = focus.was_in_view;
+            self.restore_focus(focus);
+            self.reveal_focus(tree, reveal)?;
+        }
+        Ok(structure)
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance) -> bool {
+        if self.appearance == appearance {
+            return false;
+        }
+        // Restyling repaints only the controls whose colors change; a
+        // scheme switch repaints the whole frame in theme::frame.
+        self.appearance = appearance;
+        self.palette = Palette::new(&appearance, self.window);
+        true
+    }
+
+    fn sync_status(
+        &mut self,
+        declaration: Option<crate::window_chrome::StatusDeclaration<'_>>,
+    ) -> Result<StatusChange> {
+        let Some(declaration) = declaration else {
+            return Ok(if self.status.take().is_some() {
+                StatusChange::Presence
+            } else {
+                StatusChange::None
+            });
+        };
+        let created = self.status.is_none();
+        if created {
+            self.status = Some(StatusBar::new(self.window, self.font)?);
+        }
+        let changed = self.status.as_mut().unwrap().update(declaration);
+        Ok(if created {
+            StatusChange::Presence
+        } else if changed {
+            StatusChange::Parts
+        } else {
+            StatusChange::None
+        })
+    }
+
+    /// Show new status texts in place. The bar keeps its height, so the
+    /// content keeps its layout.
+    fn arrange_status(&mut self) -> Result<()> {
+        if let Some(status) = &mut self.status {
+            let mut client = RECT::default();
+            // SAFETY: The client rectangle and app HWND are live.
+            unsafe { GetClientRect(self.window, &mut client) };
+            status.arrange(
+                client.right,
+                client.bottom,
+                self.dpi,
+                self.preferences.text_scale,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Drop the views of nodes this window no longer owns.
+    fn prune(&mut self, owns: impl Fn(&Key) -> bool) {
         self.raster_inputs.retain(|key, _| owns(key));
         self.views.retain(|key, view| {
             if owns(key) {
@@ -1472,8 +2216,9 @@ impl Surface {
                 false
             }
         });
-        self.sync_node(tree, self.content, None)?;
-        self.style_node(tree, self.content, self.palette.background())?;
+    }
+
+    fn check_default_button(&self) -> Result<()> {
         if self
             .views
             .values()
@@ -1483,11 +2228,142 @@ impl Surface {
         {
             return Err("a window can have only one default button".into());
         }
-        self.arrange(tree)?;
-        if let Some(focus) = focus {
-            let reveal = focus.was_in_view;
-            self.restore_focus(focus);
-            self.reveal_focus(tree, reveal)?;
+        Ok(())
+    }
+
+    /// The node whose sync reads `key`, and its tab owner, as the full walk
+    /// from the content root would reach it: a text is read by its parent,
+    /// and a node inside a list, tree, option list, toolbar, grid or shader
+    /// by that control. `None` when the walk never reaches `key`, such as a
+    /// window declaration or a dialog's content. O(depth).
+    fn sync_target(&self, tree: &Tree, key: Key) -> Option<(Key, Option<Key>)> {
+        let mut path = vec![key];
+        let mut at = key;
+        while at != self.content {
+            at = tree.parent(at)?;
+            path.push(at);
+        }
+        let mut tab_owner = None;
+        let mut parent_owner = None;
+        for index in (0..path.len()).rev() {
+            let at = path[index];
+            let node = tree.node(at);
+            let Kind::Element(tag) = &node.kind else {
+                // Text and comments sit only below elements.
+                return path.get(index + 1).map(|&parent| (parent, parent_owner));
+            };
+            if tag == "ui-dialog" {
+                return None;
+            }
+            if index == 0 {
+                return Some((at, tab_owner));
+            }
+            let next = path[index - 1];
+            parent_owner = tab_owner;
+            match Control::from_tag(tag).ok().flatten() {
+                Some(Control::Tabs) if tab_panel(tree, node) == Some(next) => {
+                    tab_owner = Some(at);
+                }
+                Some(kind)
+                    if kind.is_choice()
+                        || matches!(
+                            kind,
+                            Control::ShaderView
+                                | Control::TreeView
+                                | Control::Toolbar
+                                | Control::DataGrid
+                                | Control::ListView
+                        ) =>
+                {
+                    return Some((at, tab_owner));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The focused control and its key, cheaply.
+    fn focused(&self) -> Option<(HWND, Key)> {
+        if !self.active() {
+            return None;
+        }
+        // SAFETY: Read this thread's focus window.
+        let handle = unsafe { GetFocus() };
+        Some((handle, self.focus_key(handle)?))
+    }
+
+    /// Whether `changes` touch the focused control or an ancestor of it,
+    /// which can hide or disable it.
+    fn focus_touched(&self, tree: &Tree, changes: &Changes) -> bool {
+        let Some((_, key)) = self.focused() else {
+            return false;
+        };
+        std::iter::successors(Some(key), |&key| tree.parent(key))
+            .any(|key| changes.changed.contains(&key))
+    }
+
+    /// Whether the focused control is in view, as `reveal_focus` keeps it.
+    fn focus_in_view(&self) -> bool {
+        self.focused().is_some_and(|(handle, _)| {
+            self.focus_bounds(handle).is_some_and(|bounds| {
+                bounds.top >= 0 && bounds.top < self.scroll_info(SIF_PAGE).nPage as i32
+            })
+        })
+    }
+
+    /// A fingerprint of everything layout reads about `key`: its item,
+    /// whether it stretches in a row, and whether it shows.
+    fn print(&self, tree: &Tree, key: Key) -> u64 {
+        use std::hash::{Hash, Hasher};
+        struct Writer<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+        impl std::fmt::Write for Writer<'_> {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0.write(text.as_bytes());
+                Ok(())
+            }
+        }
+        let nodes = self.nodes(tree);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let _ = std::fmt::Write::write_fmt(
+            &mut Writer(&mut hasher),
+            format_args!("{:?}", nodes.item(key)),
+        );
+        nodes.flex(key).hash(&mut hasher);
+        if let Some(view) = self.views.get(&key) {
+            view.progress.visible().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Record `key`'s layout fingerprint and say whether it changed.
+    fn remember_print(&mut self, tree: &Tree, key: Key) -> bool {
+        let print = self.print(tree, key);
+        self.prints.insert(key, print) != Some(print)
+    }
+
+    /// Forget the measurements of `key` and its ancestors.
+    fn invalidate_layout(&mut self, tree: &Tree, key: Key) {
+        self.layout_memo.invalidate(key);
+        let mut child = key;
+        while child != self.content
+            && let Some(parent) = tree.parent(child)
+        {
+            self.layout_memo.invalidate_above(parent, child);
+            child = parent;
+        }
+    }
+
+    /// Show an image's current raster and fit at its arranged size.
+    fn refresh_picture(&mut self, tree: &Tree, key: Key) -> Result<()> {
+        let pixels = self.picture_pixels(tree, key);
+        let Some(view) = self.views.get_mut(&key) else {
+            return Ok(());
+        };
+        if let (Some(picture), Some(size)) = (&mut view.picture, view.picture_size) {
+            let contain = tree.node(key).attr("fit") == Some("contain");
+            picture.update(pixels, contain, size)?;
+            self.shown_images.insert(key);
         }
         Ok(())
     }
@@ -1632,9 +2508,9 @@ impl Surface {
             (bounds.bottom - available).max(0)
         };
         if shift != 0 {
-            self.scroll_position += shift;
-            self.arrange(tree)?;
+            self.scroll_to(self.scroll_position + shift)?;
         }
+        let _ = tree;
         Ok(())
     }
 
@@ -1654,14 +2530,50 @@ impl Surface {
                 2,
             );
         }
+        // A far control reports the clamp, not where its layout puts it.
+        if let Some((_, top)) = far_origin(handle) {
+            bounds.bottom += top - bounds.top;
+            bounds.top = top;
+        }
         Some(bounds)
     }
 
+    /// The full walk: sync `key` and everything below it that the content
+    /// shows, recording each node's layout fingerprint.
     fn sync_node(&mut self, tree: &Tree, key: Key, tab_owner: Option<Key>) -> Result<()> {
+        let (below, _) = self.sync_view(tree, key, tab_owner, None)?;
+        if matches!(tree.node(key).kind, Kind::Element(_)) {
+            self.remember_print(tree, key);
+        }
+        match below {
+            Below::Children => {
+                for &child in &tree.node(key).children {
+                    self.sync_node(tree, child, tab_owner)?;
+                }
+            }
+            Below::Page(panel) => self.sync_node(tree, panel, Some(key))?,
+            Below::Nothing => {}
+        }
+        Ok(())
+    }
+
+    /// Bring one node's view up to date, and say how far the walk goes
+    /// below it and whether a collection read its rows again. A collection
+    /// whose subtree, font, DPI and enabled state are unchanged since it
+    /// last read them skips its rows (data-1). Given `delta`, what changed
+    /// below it since its last sync, it reads only the rows that holds.
+    fn sync_view(
+        &mut self,
+        tree: &Tree,
+        key: Key,
+        tab_owner: Option<Key>,
+        delta: Option<&Delta>,
+    ) -> Result<(Below, bool)> {
+        work::count(Op::SyncVisit);
         let node = tree.node(key);
         if let Kind::Element(tag) = &node.kind {
             if tag == "ui-dialog" {
-                return Ok(());
+                return Ok((Below::Nothing, false));
             }
             if let Some(kind) = Control::from_tag(tag)? {
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(key) {
@@ -1675,7 +2587,7 @@ impl Surface {
                 }
                 let caption = match kind {
                     Control::Panel => String::new(),
-                    Control::Checkbox | Control::AggregateCheckbox => {
+                    Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
                         node.attr("title").unwrap_or("").into()
                     }
                     Control::Edit => node.attr("value").unwrap_or("").into(),
@@ -1737,6 +2649,7 @@ impl Surface {
                             u32::from(node.attr("checked").is_some_and(enabled_flag))
                         },
                         window_default: node.attr("window-default").is_some_and(enabled_flag),
+                        accent: node.attr("emphasis") == Some("accent"),
                         command_icon: node.attr("command-icon").unwrap_or("").into(),
                         editable: node.attr("editable").is_some_and(enabled_flag),
                         ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
@@ -1775,27 +2688,12 @@ impl Surface {
                 }
                 if let (Some(shader), Some(inputs)) = (&mut view.shader, shader_inputs) {
                     shader.set_inputs(inputs);
-                    return Ok(());
+                    return Ok((Below::Nothing, false));
                 }
                 if kind == Control::ProgressBar {
                     let requested = Progress::parse(node.attr("progress").unwrap_or("idle"))?;
                     view.progress
                         .update(view.handle, requested, self.preferences.animations);
-                }
-                if kind == Control::TreeView {
-                    view.tree.sync(view.handle, tree, key)?;
-                    return Ok(());
-                }
-                if kind.is_choice() {
-                    view.choices.sync(view.handle, self.font, kind, tree, key)?;
-                    if kind == Control::Tabs {
-                        let panel = tab_panel(tree, node).ok_or("tab strip is missing its page")?;
-                        self.sync_node(tree, panel, Some(key))?;
-                    }
-                    return Ok(());
-                }
-                if let Some(toolbar) = &mut view.toolbar {
-                    return toolbar.sync(view.handle, tree, key, &self.assets, self.dpi);
                 }
                 if kind == Control::Button {
                     view.button_icon.sync(
@@ -1807,35 +2705,67 @@ impl Surface {
                 }
                 if let Some(grid) = &mut view.grid {
                     grid.mount_automation(view.handle, &view.props.label)?;
-                    return grid.sync(
+                }
+                let collection = kind == Control::TreeView
+                    || kind.is_choice()
+                    || view.toolbar.is_some()
+                    || view.grid.is_some()
+                    || view.list_view.is_some();
+                if !collection {
+                    return Ok((Below::Children, false));
+                }
+                let below = if kind == Control::Tabs {
+                    Below::Page(tab_panel(tree, node).ok_or("tab strip is missing its page")?)
+                } else {
+                    Below::Nothing
+                };
+                let stamp = (
+                    node.subtree_revision(),
+                    self.font as usize,
+                    self.dpi,
+                    view.props.enabled,
+                );
+                if view.collection_synced == Some(stamp) {
+                    return Ok((below, false));
+                }
+                // A delta holds every change since the last sync, so it
+                // serves only a collection that synced before.
+                let delta = delta.filter(|_| view.collection_synced.is_some());
+                view.collection_synced = None;
+                if kind == Control::TreeView {
+                    view.tree.sync(view.handle, tree, key, delta)?;
+                } else if kind.is_choice() {
+                    view.choices
+                        .sync(view.handle, self.font, kind, tree, key, delta)?;
+                } else if let Some(toolbar) = &mut view.toolbar {
+                    toolbar.sync(view.handle, tree, key, &self.assets, self.dpi)?;
+                } else if let Some(grid) = &mut view.grid {
+                    grid.sync(
                         tree,
                         key,
                         view.handle,
                         self.font,
                         self.dpi,
                         view.props.enabled,
-                    );
+                        delta,
+                    )?;
+                    grid.report_mut()
+                        .sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
+                } else if let Some(report) = &mut view.list_view {
+                    report.sync_tree(view.handle, self.font, self.dpi, tree, key, delta)?;
+                    report.sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
                 }
-                if let Some(report) = &mut view.list_view {
-                    return report.sync(
-                        view.handle,
-                        self.font,
-                        self.dpi,
-                        Report::read(tree, key)?,
-                        node.attr("selected"),
-                    );
-                }
+                view.collection_synced = Some(stamp);
+                return Ok((below, true));
             }
-            for &child in &node.children {
-                self.sync_node(tree, child, tab_owner)?;
-            }
+            return Ok((Below::Children, false));
         }
-        Ok(())
+        Ok((Below::Nothing, false))
     }
 
     pub(crate) fn scroll(&mut self, tree: &Tree, request: u16, wheel: Option<i16>) -> Result<()> {
         let scroll = self.scroll_info(SIF_ALL);
-        self.scroll_position = if let Some(wheel) = wheel {
+        let position = if let Some(wheel) = wheel {
             self.wheel_delta += i32::from(wheel);
             let lines = self.wheel_delta / 120;
             self.wheel_delta %= 120;
@@ -1854,78 +2784,235 @@ impl Surface {
                 _ => return Ok(()),
             }
         };
-        self.arrange(tree)
+        let _ = tree;
+        self.scroll_to(position)
     }
 
-    fn scroll_info(&self, mask: u32) -> SCROLLINFO {
-        let mut scroll = SCROLLINFO {
+    /// Scroll the content to `position` without laying it out again. The
+    /// layout and every control's place within it are unchanged, so one
+    /// `ScrollWindowEx` shifts the pixels and moves every child window,
+    /// and only the strip it uncovers repaints. The status bar is a child
+    /// too, so it moves back.
+    fn scroll_to(&mut self, position: i32) -> Result<()> {
+        let position = position.clamp(0, self.scroll_extent);
+        let delta = self.scroll_position - position;
+        if delta == 0 {
+            return Ok(());
+        }
+        self.scroll_position = position;
+        let info = SCROLLINFO {
             cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
-            fMask: mask,
+            fMask: SIF_POS,
+            nPos: position,
             ..SCROLLINFO::default()
         };
-        // SAFETY: scroll is writable and its size accurately describes it.
-        unsafe { GetScrollInfo(self.window, SB_VERT, &mut scroll) };
-        scroll
-    }
-
-    pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
-        let mut placement = Vec::new();
+        native::set_scroll_info(self.window, SB_VERT, &info, true);
         let mut client = RECT::default();
         // SAFETY: The client rectangle and app HWND are live.
         unsafe { GetClientRect(self.window, &mut client) };
-        let reserved = match &mut self.status {
-            Some(status) => status.arrange(
+        let page = RECT {
+            bottom: self.page_height.min(client.bottom),
+            ..client
+        };
+        native::scroll_children(self.window, 0, delta, &page);
+        let moved = settle_far(self.window, delta, self.page_height);
+        for view in self.views.values_mut() {
+            if let Some(placed) = &mut view.combo_position {
+                placed.2 += delta;
+            }
+            if let Some(grid) = &mut view.grid {
+                // A far grid's status line followed the grid's clamped
+                // place, so it follows the grid again once that moves.
+                if moved.contains(&view.handle)
+                    && let Some((_, status_height)) = view.grid_placed
+                {
+                    grid.arrange(view.handle, self.window, self.font, status_height)?;
+                }
+                grid.position_editor(view.handle, self.window);
+                grid.publish_automation(view.handle);
+            }
+        }
+        if let Some(status) = &mut self.status {
+            status.arrange(
                 client.right,
                 client.bottom,
                 self.dpi,
                 self.preferences.text_scale,
-            )?,
-            None => 0,
-        };
-        let content_height = client.bottom - reserved;
+            )?;
+            // The round trip leaves the bar's lowest rows stale.
+            native::invalidate(status.handle, true);
+        }
+        Ok(())
+    }
+
+    fn scroll_info(&self, mask: u32) -> SCROLLINFO {
+        scroll_info(self.window, mask)
+    }
+
+    fn nodes<'a>(&'a self, tree: &'a Tree) -> Nodes<'a> {
+        Nodes {
+            tree,
+            views: &self.views,
+            font: self.font,
+            dpi: self.dpi,
+        }
+    }
+
+    /// Lay the window out again from scratch, as a resize, a DPI or font
+    /// change, or a change made outside a sync needs.
+    pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
+        self.layout_memo.clear();
+        self.place(tree).map(drop)
+    }
+
+    /// Lay the window out, reusing the measurements and placements of
+    /// nodes whose layout did not change, and arrange only the controls
+    /// whose placement changed. Returns the keys it arranged.
+    fn place(&mut self, tree: &Tree) -> Result<Vec<Key>> {
+        let _span = work::span(work::Span::Arrange);
+        work::count(Op::Arrange);
         // SAFETY: The window owns the device context until ReleaseDC below.
         let dc = unsafe { GetDC(self.window) };
         if dc.is_null() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // SAFETY: Re-select the original font before returning the DC.
         let previous = unsafe { SelectObject(dc, self.font) };
-        let height = self
-            .layout(
-                tree,
-                self.content,
+        let epoch = native::font_epoch();
+        if epoch != self.memo_epoch {
+            self.layout_memo.clear();
+            self.memo_epoch = epoch;
+        }
+        self.text_cache.begin(epoch);
+        // A layout from scratch reads every text, so it can drop the rest.
+        let fresh = self.layout_memo.is_empty();
+        let arranged_at = self.scroll_position;
+        let memo = std::mem::take(&mut self.layout_memo);
+        let nodes = Nodes {
+            tree,
+            views: &self.views,
+            font: self.font,
+            dpi: self.dpi,
+        };
+        let mut measure = Cached {
+            inner: Hdc {
                 dc,
-                client.right.max(1),
-                0,
-                0,
-                &mut placement,
-            )
-            .1;
+                selected: self.font,
+                views: &self.views,
+            },
+            cache: &mut self.text_cache,
+        };
+        let mut layout = Layout::resume(&nodes, &mut measure, self.dpi, memo);
+        let window = self.window;
+        let (status, scroll_position) = (&mut self.status, &mut self.scroll_position);
+        let (scroll_extent, page_height) = (&mut self.scroll_extent, &mut self.page_height);
+        let (dpi, text_scale, content) = (self.dpi, self.preferences.text_scale, self.content);
+        // The scrollbar shows only while content overflows. Showing or
+        // hiding it changes the client width, so lay out again at the new
+        // width; the layout keeps its measurements between widths.
+        // Narrower content is never shorter, so this settles.
+        // Returns the last width's changes, and whether an earlier width was
+        // laid out too.
+        let mut place = || -> Result<(Vec<Change>, bool)> {
+            let mut changes = Vec::new();
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    changes.clear();
+                }
+                let mut client = RECT::default();
+                // SAFETY: The client rectangle and app HWND are live.
+                unsafe { GetClientRect(window, &mut client) };
+                let reserved = match status {
+                    Some(status) => status.arrange(client.right, client.bottom, dpi, text_scale)?,
+                    None => 0,
+                };
+                let content_height = client.bottom - reserved;
+                let height = layout
+                    .place_changes(content, client.right.max(1), &mut changes)
+                    .1;
+
+                let height = height.max(1);
+                *scroll_extent = (height - content_height).max(0);
+                *page_height = content_height;
+                *scroll_position = (*scroll_position).clamp(0, *scroll_extent);
+                let scroll = SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                    nMin: 0,
+                    nMax: height - 1,
+                    nPage: content_height.max(0) as u32,
+                    nPos: *scroll_position,
+                    ..SCROLLINFO::default()
+                };
+                let current = scroll_info(window, SIF_RANGE | SIF_PAGE | SIF_POS);
+                let mut after = client;
+                if (current.nMin, current.nMax, current.nPage, current.nPos)
+                    != (scroll.nMin, scroll.nMax, scroll.nPage, scroll.nPos)
+                {
+                    native::set_scroll_info(window, SB_VERT, &scroll, true);
+                    // SAFETY: The window owns its standard scrollbar.
+                    unsafe { GetClientRect(window, &mut after) };
+                }
+                if after.right == client.right && after.bottom == client.bottom {
+                    return Ok((changes, attempt > 0));
+                }
+            }
+            Ok((changes, true))
+        };
+        let placed = place();
+        let memo = layout.into_memo();
+        // A scroll position the content no longer reaches moved every
+        // control, and a scrollbar that came or went laid the window out at
+        // two widths, so every placement is a change.
+        let placed = placed.map(|(changes, resized)| {
+            if self.scroll_position == arranged_at && !resized {
+                return (changes, fresh);
+            }
+            let mut after = None;
+            let all = memo
+                .placements(&nodes, content)
+                .into_iter()
+                .map(|placement| Change {
+                    placement,
+                    after: after.replace(placement.key),
+                })
+                .collect();
+            (all, true)
+        });
+        #[cfg(test)]
+        {
+            self.placements = memo.placements(&nodes, content);
+        }
+        self.layout_memo = memo;
+        // SAFETY: Restore the DC's font and return it.
         unsafe {
             SelectObject(dc, previous);
             ReleaseDC(self.window, dc);
         }
-
-        let height = height.max(1);
-        self.scroll_position = self
-            .scroll_position
-            .clamp(0, (height - content_height).max(0));
-        let scroll = SCROLLINFO {
-            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
-            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
-            nMin: 0,
-            nMax: height - 1,
-            nPage: content_height.max(0) as u32,
-            nPos: self.scroll_position,
-            ..SCROLLINFO::default()
-        };
-        // SAFETY: The window owns its standard scrollbar.
-        unsafe { SetScrollInfo(self.window, SB_VERT, &scroll, 1) };
-        let mut after = self
-            .status
-            .as_ref()
-            .map_or(HWND_TOP, |status| status.handle);
-        for item in placement {
+        if fresh {
+            self.text_cache.sweep();
+        }
+        // `everything` when the changes list every placement.
+        let (changes, everything) = placed?;
+        let gone = self.layout_memo.take_gone();
+        let mut arranged = Vec::with_capacity(changes.len());
+        for Change {
+            placement: item,
+            after,
+        } in changes
+        {
+            // Each control goes right after the last window of the control
+            // before it in tab order, which an earlier change or arrange
+            // left in place.
+            let mut after = match after.and_then(|key| self.views.get(&key)) {
+                Some(view) if !view.tail.is_null() => view.tail,
+                Some(view) => view.handle,
+                None => self
+                    .status
+                    .as_ref()
+                    .map_or(HWND_TOP, |status| status.handle),
+            };
+            arranged.push(item.key);
             let pixels = self.picture_pixels(tree, item.key);
             let view = self.views.get_mut(&item.key).unwrap();
             let y = item.y - self.scroll_position;
@@ -1933,9 +3020,10 @@ impl Surface {
             let mut label_height = 0;
             if item.label_height > 0 {
                 label_height = item.label_height;
-                let title = view.label_title();
-                if window_text(view.label) != title {
+                if view.label_text != *view.label_title() {
+                    let title = view.label_title().into_owned();
                     set_text(view.label, &title);
+                    view.label_text = title;
                 }
                 position_visible(
                     view.label,
@@ -1970,6 +3058,8 @@ impl Surface {
             if let Some(picture) = &mut view.picture {
                 let contain = tree.node(item.key).attr("fit") == Some("contain");
                 picture.update(pixels, contain, (item.width, control_height))?;
+                view.picture_size = Some((item.width, control_height));
+                self.shown_images.insert(item.key);
             }
             if let Some(shader) = &mut view.shader {
                 shader.set_size(item.width, control_height);
@@ -1977,8 +3067,12 @@ impl Surface {
             if view.kind == Control::ComboBox {
                 let dropdown_height = control_height + scale(self.dpi, 200);
                 let placement = (after, item.x, control_y, item.width, dropdown_height);
-                // Repositioning an already laid-out combo can close its dropdown.
-                if view.combo_position != Some(placement) {
+                // Repositioning an already laid-out combo can close its
+                // dropdown, so only restore its place in the order when
+                // another control moved around it.
+                if view.combo_position == Some(placement) {
+                    order_after(view.handle, after);
+                } else {
                     position(
                         view.handle,
                         after,
@@ -1990,6 +3084,12 @@ impl Surface {
                     view.combo_position = Some(placement);
                 }
             } else {
+                // A grid's in-place editor paints over the grid, so it sits
+                // just above it in the sibling order and in the chain.
+                if let Some(editor) = view.grid.as_ref().and_then(|grid| grid.editor()) {
+                    order_after(editor, after);
+                    after = editor;
+                }
                 position_visible(
                     view.handle,
                     after,
@@ -2028,15 +3128,48 @@ impl Surface {
                     item.detail_height,
                 );
             }
-            after = if let Some(grid) = &mut view.grid {
-                grid.arrange(view.handle, self.window, self.font, item.detail_height)?
+            view.tail = if let Some(grid) = &mut view.grid {
+                view.grid_placed = Some((item.width, item.detail_height));
+                let status =
+                    grid.arrange(view.handle, self.window, self.font, item.detail_height)?;
+                if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
+                    theme::set_colors(status, view.chrome.0, view.chrome.1, text, dark, false);
+                }
+                status
             } else if let Some(editor) = &view.civil_edit {
                 editor.note
             } else {
                 view.handle
             };
         }
-        Ok(())
+        // A control layout does not place, such as a panel's second child,
+        // shows nothing: hide it rather than leave it where it last was.
+        if everything {
+            let placed: HashSet<Key> = arranged.iter().copied().collect();
+            for (key, view) in &self.views {
+                if !placed.contains(key) {
+                    view.hide();
+                }
+            }
+        } else {
+            for key in gone {
+                self.hide_subtree(tree, key);
+            }
+        }
+        Ok(arranged)
+    }
+
+    /// Hide the controls of `key` and everything below it.
+    fn hide_subtree(&self, tree: &Tree, key: Key) {
+        if !tree.contains(key) {
+            return;
+        }
+        if let Some(view) = self.views.get(&key) {
+            view.hide();
+        }
+        for &child in &tree.node(key).children {
+            self.hide_subtree(tree, child);
+        }
     }
 
     fn picture_pixels(&self, tree: &Tree, key: Key) -> Option<Arc<Pixels>> {
@@ -2048,315 +3181,6 @@ impl Surface {
             }
             _ => None,
         }
-    }
-
-    /// Measure and place from the same tree so the command order also sets
-    /// the tab order. A measuring pass uses an empty output buffer.
-    #[allow(clippy::too_many_arguments)]
-    fn layout(
-        &self,
-        tree: &Tree,
-        key: Key,
-        dc: HDC,
-        max_width: i32,
-        x: i32,
-        y: i32,
-        placements: &mut Vec<Placement>,
-    ) -> (i32, i32) {
-        let node = tree.node(key);
-        let Kind::Element(tag) = &node.kind else {
-            return (0, 0);
-        };
-        if tag == "ui-dialog" {
-            return (0, 0);
-        }
-        if let Some(view) = self.views.get(&key) {
-            if view.kind == Control::Panel {
-                let padding = scale(self.dpi, number(node, "padding", 12).clamp(0, 4096));
-                let inner = (max_width - padding * 2).max(1);
-                let (width, height) = node.children.first().map_or((0, 0), |&child| {
-                    self.layout(tree, child, dc, inner, x + padding, y + padding, placements)
-                });
-                let width = if node.attr("fill").is_some_and(enabled_flag) {
-                    max_width
-                } else {
-                    (width + padding * 2).min(max_width)
-                };
-                let height = height + padding * 2;
-                // Panels are sibling HWNDs behind their children, in both painting and capture.
-                placements.push(Placement {
-                    key,
-                    x,
-                    y,
-                    width,
-                    height,
-                    label_height: 0,
-                    detail_height: 0,
-                    chooser_width: 0,
-                    chooser_height: 0,
-                });
-                return (width, height);
-            }
-            if view.kind == Control::FileDropTarget {
-                let inset = scale(self.dpi, 12);
-                let header = scale(self.dpi, 24).max(line_height(dc) + scale(self.dpi, 6));
-                let inner = (max_width - inset * 2).max(1);
-                let mut height = header;
-                for &child in &node.children {
-                    height += self
-                        .layout(tree, child, dc, inner, x + inset, y + height, placements)
-                        .1;
-                }
-                height += inset;
-                // Paint the native frame behind the content HWNDs without
-                // changing the tab order of the interactive children.
-                placements.push(Placement {
-                    key,
-                    x,
-                    y,
-                    width: max_width,
-                    height,
-                    label_height: 0,
-                    detail_height: 0,
-                    chooser_width: 0,
-                    chooser_height: 0,
-                });
-                return (max_width, height);
-            }
-            if view.kind == Control::Tabs
-                && let Some(panel) = tab_panel(tree, node)
-            {
-                // The tab strip and page remain siblings, in keyboard order.
-                // Size the strip to the header so it never covers the page.
-                let mut page = RECT {
-                    right: max_width,
-                    bottom: scale(self.dpi, 256),
-                    ..RECT::default()
-                };
-                // SAFETY: The tab is live and the native message fills this rectangle.
-                unsafe {
-                    SendMessageW(
-                        view.handle,
-                        TCM_ADJUSTRECT,
-                        0,
-                        &mut page as *mut _ as LPARAM,
-                    );
-                }
-                let label_height = view.label_height(dc, self.dpi, max_width);
-                let header = page.top.max(line_height(dc) + scale(self.dpi, 5));
-                let inset = scale(self.dpi, 8);
-                placements.push(Placement {
-                    key,
-                    x,
-                    y,
-                    width: max_width,
-                    height: label_height + header,
-                    label_height,
-                    detail_height: 0,
-                    chooser_width: 0,
-                    chooser_height: 0,
-                });
-                let page_width = (page.right - page.left - inset * 2).max(1);
-                let (_, page_height) = self.layout(
-                    tree,
-                    panel,
-                    dc,
-                    page_width,
-                    x + page.left + inset,
-                    y + label_height + header + inset,
-                    placements,
-                );
-                return (max_width, label_height + header + page_height + inset * 2);
-            }
-            let previous = if view.kind == Control::Text {
-                // SAFETY: Layout holds a live DC and the font belongs to this surface.
-                unsafe { SelectObject(dc, view.label_font) }
-            } else {
-                null_mut()
-            };
-            let label_height = view.label_height(dc, self.dpi, max_width);
-            let detail_height = match view.kind {
-                Control::RadioGroup => {
-                    scale(self.dpi, 24).max(line_height(dc) + scale(self.dpi, 6))
-                }
-                Control::DataGrid => grid_status_height(
-                    dc,
-                    &view.grid.as_ref().unwrap().status_text(),
-                    max_width,
-                    self.dpi,
-                ),
-                _ => 0,
-            };
-            let (width, height) = natural(view, node, dc, self.dpi, max_width, detail_height);
-            let note_height = view.civil_edit.as_ref().map_or(0, |editor| {
-                (wrap_height(dc, editor.help(), width) + scale(self.dpi, 3))
-                    .max(scale(self.dpi, 21))
-            });
-            let (chooser_width, chooser_height) = if view
-                .civil_edit
-                .as_ref()
-                .and_then(|editor| editor.chooser)
-                .is_some()
-            {
-                let button_width = (text_width(dc, "Choose date") + scale(self.dpi, 24)).min(width);
-                let minimum = text_width(dc, "00/00/0000") + scale(self.dpi, 16);
-                let stack_height = if width - button_width < minimum {
-                    height + scale(self.dpi, 6)
-                } else {
-                    0
-                };
-                (button_width, stack_height)
-            } else {
-                (0, 0)
-            };
-            let height = height + label_height + note_height + chooser_height;
-            if !previous.is_null() {
-                unsafe { SelectObject(dc, previous) };
-            }
-            placements.push(Placement {
-                key,
-                x,
-                y,
-                width,
-                height,
-                label_height,
-                detail_height: detail_height + note_height,
-                chooser_width,
-                chooser_height,
-            });
-            return (width, height);
-        }
-
-        let padding = scale(self.dpi, number(node, "padding", 0));
-        let default_spacing = if tag == "ui-tab-panel" { 0 } else { 8 };
-        let spacing = scale(self.dpi, number(node, "spacing", default_spacing));
-        let inner = (max_width - padding * 2).max(1);
-        let children: Vec<Key> = node
-            .children
-            .iter()
-            .copied()
-            .filter(
-                |&child| matches!(&tree.node(child).kind, Kind::Element(tag) if tag != "ui-dialog"),
-            )
-            .collect();
-        let mut width = 0;
-        let mut height = 0;
-        let breakpoint = scale(self.dpi, number(node, "stack-below", 0).clamp(0, 4096));
-        if tag == "ui-hstack" && max_width >= breakpoint {
-            let count = i32::try_from(children.len()).unwrap_or(i32::MAX);
-            let mut room = (inner - spacing.saturating_mul((count - 1).max(0))).max(1);
-            // Place fixed-size controls before distributing the leftover
-            // width to edit boxes, which benefit from stretching.
-            let is_flex = |key| {
-                tree.node(key).attr("fill").is_some_and(enabled_flag)
-                    || self
-                        .views
-                        .get(&key)
-                        .is_some_and(|view| view.kind.is_edit() || view.kind.civil().is_some())
-            };
-            let flex_count = children.iter().filter(|&&key| is_flex(key)).count() as i32;
-            let preferred = children
-                .iter()
-                .map(|&child| {
-                    if let Some(view) = self.views.get(&child)
-                        && view.kind == Control::Text
-                    {
-                        // SAFETY: This DC and the resolved label font belong to the current layout.
-                        let previous = unsafe { SelectObject(dc, view.label_font) };
-                        let width = view
-                            .props
-                            .caption
-                            .lines()
-                            .map(|line| text_width(dc, line))
-                            .max()
-                            .unwrap_or(1);
-                        if !previous.is_null() {
-                            unsafe { SelectObject(dc, previous) };
-                        }
-                        return width.clamp(1, inner);
-                    }
-                    let mut measured = Vec::new();
-                    self.layout(tree, child, dc, inner, 0, 0, &mut measured).0
-                })
-                .collect::<Vec<_>>();
-            let fixed: i32 = children
-                .iter()
-                .zip(&preferred)
-                .filter(|&(&child, _)| !is_flex(child))
-                .map(|(_, &width)| width)
-                .fold(0, i32::saturating_add);
-            if fixed.saturating_add(flex_count.saturating_mul(scale(self.dpi, 44))) > room {
-                return self.layout_column(
-                    tree, dc, &children, placements, inner, padding, spacing, x, y,
-                );
-            }
-            let flex_width = if flex_count > 0 {
-                ((room - fixed) / flex_count).max(scale(self.dpi, 44))
-            } else {
-                0
-            };
-            for (child, preferred) in children.into_iter().zip(preferred) {
-                let available = if is_flex(child) {
-                    flex_width
-                } else {
-                    preferred
-                }
-                .min(room)
-                .max(1);
-                let (used, child_height) = self.layout(
-                    tree,
-                    child,
-                    dc,
-                    available,
-                    x + padding + width,
-                    y + padding,
-                    placements,
-                );
-                width += used + spacing;
-                room = (room - used).max(1);
-                height = height.max(child_height);
-            }
-            width = (width - spacing).max(0);
-        } else {
-            return self.layout_column(
-                tree, dc, &children, placements, inner, padding, spacing, x, y,
-            );
-        }
-        (width + padding * 2, height.saturating_add(padding * 2))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn layout_column(
-        &self,
-        tree: &Tree,
-        dc: HDC,
-        children: &[Key],
-        placements: &mut Vec<Placement>,
-        inner: i32,
-        padding: i32,
-        spacing: i32,
-        x: i32,
-        y: i32,
-    ) -> (i32, i32) {
-        let mut width = 0;
-        let mut height: i32 = 0;
-        for &child in children {
-            let (child_width, child_height) = self.layout(
-                tree,
-                child,
-                dc,
-                inner,
-                x + padding,
-                y + padding + height,
-                placements,
-            );
-            height = height.saturating_add(child_height + spacing);
-            width = width.max(child_width);
-        }
-        (
-            width + padding * 2,
-            (height - spacing).max(0).saturating_add(padding * 2),
-        )
     }
 }
 
@@ -2375,26 +3199,29 @@ struct FocusSnapshot {
     nearby: Vec<Key>,
 }
 
-struct Placement {
-    key: Key,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    label_height: i32,
-    detail_height: i32,
-    chooser_width: i32,
-    chooser_height: i32,
+/// `key`'s position in a preorder walk of the tree: the index of each
+/// node on its path within its parent.
+fn preorder(tree: &Tree, key: Key) -> Vec<usize> {
+    let mut path = Vec::new();
+    let mut at = key;
+    while let Some(parent) = tree.parent(at) {
+        path.push(
+            tree.node(parent)
+                .children
+                .iter()
+                .position(|&child| child == at)
+                .unwrap_or(usize::MAX),
+        );
+        at = parent;
+    }
+    path.reverse();
+    path
 }
 
 fn tab_panel(tree: &Tree, node: &Node) -> Option<Key> {
     node.children.iter().copied().find(
         |&child| matches!(&tree.node(child).kind, Kind::Element(tag) if tag == "ui-tab-panel"),
     )
-}
-
-pub(crate) fn scale(dpi: u32, value: i32) -> i32 {
-    ((i64::from(value) * i64::from(dpi) + 48) / 96) as i32
 }
 
 fn number(node: &Node, key: &str, fallback: i32) -> i32 {
@@ -2404,92 +3231,226 @@ fn number(node: &Node, key: &str, fallback: i32) -> i32 {
         .clamp(0, 4096)
 }
 
-fn natural(
-    view: &View,
-    node: &Node,
-    dc: HDC,
+/// The wire tree and its mounted views, described for `crate::layout`.
+struct Nodes<'a> {
+    tree: &'a Tree,
+    views: &'a BTreeMap<Key, View>,
+    font: HFONT,
     dpi: u32,
-    max_width: i32,
-    detail_height: i32,
-) -> (i32, i32) {
-    let dip = |value| scale(dpi, value);
-    let single_line = dip(30).max(line_height(dc) + dip(10));
-    let (width, height) = match view.kind {
-        Control::Text if view.props.ellipsize => (max_width, line_height(dc)),
-        Control::Text => (
-            max_width,
-            wrap_height(dc, &view.props.caption, max_width).max(dip(20)),
-        ),
-        Control::Button | Control::FileButton | Control::FolderButton => (
-            (text_width(dc, &view.props.caption) + dip(30) + view.button_icon.width(dpi))
-                .max(dip(80)),
-            single_line,
-        ),
-        Control::Checkbox | Control::AggregateCheckbox => {
-            (text_width(dc, &view.props.caption) + dip(26), single_line)
+}
+
+impl Source for Nodes<'_> {
+    fn item(&self, key: Key) -> Item<'_> {
+        let node = self.tree.node(key);
+        let Kind::Element(tag) = &node.kind else {
+            return Item::Skip;
+        };
+        if tag == "ui-dialog" {
+            return Item::Skip;
         }
-        Control::Edit | Control::DatePicker | Control::TimePicker | Control::ComboBox => {
-            (max_width, single_line)
+        let surface = Font(self.font as usize);
+        let Some(view) = self.views.get(&key) else {
+            let default_spacing = if tag == "ui-tab-panel" { 0 } else { 8 };
+            return Item::Stack {
+                row: tag == "ui-hstack",
+                padding: number(node, "padding", 0),
+                spacing: number(node, "spacing", default_spacing),
+                stack_below: number(node, "stack-below", 0),
+                children: node.children.as_slice(),
+            };
+        };
+        let label = || {
+            let title = view.label_title();
+            (!view.label.is_null() && !title.is_empty()).then_some(title)
+        };
+        match view.kind {
+            Control::Panel => {
+                return Item::Panel {
+                    padding: number(node, "padding", 12),
+                    fill: node.attr("fill").is_some_and(enabled_flag),
+                    child: node.children.first().copied(),
+                };
+            }
+            Control::FileDropTarget => {
+                return Item::DropTarget {
+                    font: surface,
+                    children: node.children.as_slice(),
+                };
+            }
+            Control::Tabs => {
+                if let Some(panel) = tab_panel(self.tree, node) {
+                    return Item::Tabs {
+                        font: surface,
+                        label: label(),
+                        panel,
+                    };
+                }
+            }
+            _ => {}
         }
-        Control::Slider => (max_width, dip(34)),
-        Control::ProgressBar => (
-            max_width,
-            if view.progress.steady() {
-                0
-            } else {
-                dip(number(node, "height", 16).max(1))
+        let natural = match view.kind {
+            Control::Text => Natural::Text {
+                ellipsize: view.props.ellipsize,
             },
-        ),
-        Control::ListBox => {
-            // SAFETY: The HWND is a live fixed-height native list box.
-            let row_height = unsafe { SendMessageW(view.handle, LB_GETITEMHEIGHT, 0, 0) };
-            let row_height = i32::try_from(row_height)
-                .ok()
-                .filter(|&height| height > 0)
-                .unwrap_or(dip(20));
-            let rows = number(node, "visible-rows", 6).clamp(1, 20);
-            (max_width, rows * row_height + dip(4))
+            Control::Button | Control::FileButton | Control::FolderButton => Natural::Button {
+                icon: view.button_icon.width(self.dpi),
+            },
+            Control::Checkbox | Control::AggregateCheckbox => Natural::Checkbox,
+            Control::ToggleSwitch => Natural::Toggle,
+            Control::Edit | Control::DatePicker | Control::TimePicker | Control::ComboBox => {
+                Natural::Field
+            }
+            Control::Slider => Natural::Slider,
+            Control::ProgressBar => Natural::Progress {
+                steady: view.progress.steady(),
+                height: number(node, "height", 16),
+            },
+            Control::ListBox => Natural::ListBox {
+                rows: number(node, "visible-rows", 6),
+            },
+            Control::RadioGroup => Natural::Radio {
+                choices: view.choices.count() as i32,
+            },
+            Control::TextArea => Natural::TextArea {
+                rows: number(node, "rows", 5),
+            },
+            Control::Toolbar => Natural::Toolbar,
+            Control::ListView | Control::DataGrid => Natural::Report {
+                rows: number(node, "visible-rows", 8),
+            },
+            Control::TreeView => Natural::Tree {
+                rows: number(node, "visible-rows", 8),
+            },
+            Control::Image | Control::ShaderView => Natural::Fixed {
+                width: number(node, "width", 128),
+                height: number(node, "height", 96),
+            },
+            Control::Tabs | Control::Panel | Control::FileDropTarget => Natural::Container,
+        };
+        let detail = match (view.kind, &view.grid) {
+            (Control::RadioGroup, _) => Detail::Radio,
+            (Control::DataGrid, Some(grid)) => Detail::Grid(grid.status_text()),
+            _ => Detail::None,
+        };
+        Item::Leaf(Leaf {
+            // A text paints and measures in its own resolved font.
+            font: if view.kind == Control::Text {
+                Font(view.label_font as usize)
+            } else {
+                surface
+            },
+            natural,
+            caption: &view.props.caption,
+            label: label(),
+            detail,
+            civil: view.civil_edit.as_ref().map(|editor| Civil {
+                help: editor.help(),
+                chooser: editor.chooser.is_some(),
+            }),
+        })
+    }
+
+    fn flex(&self, key: Key) -> bool {
+        self.tree.node(key).attr("fill").is_some_and(enabled_flag)
+            || self
+                .views
+                .get(&key)
+                .is_some_and(|view| view.kind.is_edit() || view.kind.civil().is_some())
+    }
+}
+
+/// Text metrics from a DC, and control metrics from the mounted controls.
+struct Hdc<'a> {
+    dc: HDC,
+    /// The font now selected into `dc`.
+    selected: HFONT,
+    views: &'a BTreeMap<Key, View>,
+}
+
+impl Hdc<'_> {
+    fn select(&mut self, font: Font) {
+        let font = font.0 as HFONT;
+        if font != self.selected {
+            // SAFETY: The DC is live for the layout, and arrange restores
+            // its original font before releasing it.
+            unsafe { SelectObject(self.dc, font) };
+            self.selected = font;
         }
-        Control::RadioGroup => (
-            max_width,
-            detail_height * (view.choices.count() as i32 + 1) + dip(8),
-        ),
-        Control::TextArea => (
-            max_width,
-            line_height(dc) * number(node, "rows", 5).clamp(1, 100) + dip(8),
-        ),
-        Control::Toolbar => (
-            max_width,
-            view.toolbar
-                .as_ref()
-                .unwrap()
-                .height(view.handle, max_width, dpi),
-        ),
-        Control::ListView | Control::DataGrid => (
-            max_width,
-            view.list_view
-                .as_ref()
-                .or_else(|| view.grid.as_ref().map(|grid| grid.report()))
-                .unwrap()
-                .height(view.handle, number(node, "visible-rows", 8), dpi)
-                + detail_height,
-        ),
-        Control::Tabs | Control::Panel | Control::FileDropTarget => {
-            unreachable!("containers lay out their content separately")
+    }
+}
+
+impl Measure for Hdc<'_> {
+    fn text_width(&mut self, _: TextId, font: Font, text: &str) -> i32 {
+        self.select(font);
+        text_width(self.dc, text)
+    }
+
+    fn wrap_height(&mut self, _: TextId, font: Font, text: &str, width: i32) -> i32 {
+        self.select(font);
+        wrap_height(self.dc, text, width)
+    }
+
+    fn line_height(&mut self, font: Font) -> i32 {
+        self.select(font);
+        line_height(self.dc)
+    }
+
+    fn tab_page(&mut self, key: Key, width: i32, height: i32) -> (i32, i32, i32) {
+        let mut page = RECT {
+            right: width,
+            bottom: height,
+            ..RECT::default()
+        };
+        // SAFETY: The tab is live and the native message fills this rectangle.
+        unsafe {
+            SendMessageW(
+                self.views[&key].handle,
+                TCM_ADJUSTRECT,
+                0,
+                &mut page as *mut _ as LPARAM,
+            );
         }
-        Control::TreeView => (
-            max_width,
-            // SAFETY: This measures a live native tree using the current UI font.
-            (unsafe { SendMessageW(view.handle, TVM_GETITEMHEIGHT, 0, 0) } as i32).max(dip(16))
-                * number(node, "visible-rows", 8).clamp(1, 100)
-                + dip(4),
-        ),
-        Control::Image | Control::ShaderView => (
-            dip(number(node, "width", 128)).max(1),
-            dip(number(node, "height", 96)).max(1),
-        ),
+        (page.left, page.top, page.right)
+    }
+
+    fn list_row_height(&mut self, key: Key) -> Option<i32> {
+        // SAFETY: The HWND is a live fixed-height native list box.
+        let height = unsafe { SendMessageW(self.views[&key].handle, LB_GETITEMHEIGHT, 0, 0) };
+        i32::try_from(height).ok().filter(|&height| height > 0)
+    }
+
+    fn tree_row_height(&mut self, key: Key) -> i32 {
+        // SAFETY: This measures a live native tree using the current UI font.
+        unsafe { SendMessageW(self.views[&key].handle, TVM_GETITEMHEIGHT, 0, 0) as i32 }
+    }
+
+    fn toolbar_height(&mut self, key: Key, width: i32, dpi: u32) -> i32 {
+        let view = &self.views[&key];
+        view.toolbar
+            .as_ref()
+            .unwrap()
+            .height(view.handle, width, dpi)
+    }
+
+    fn report_height(&mut self, key: Key, rows: i32, dpi: u32) -> i32 {
+        let view = &self.views[&key];
+        view.list_view
+            .as_ref()
+            .or_else(|| view.grid.as_ref().map(|grid| grid.report()))
+            .unwrap()
+            .height(view.handle, rows, dpi)
+    }
+}
+
+fn scroll_info(window: HWND, mask: u32) -> SCROLLINFO {
+    let mut scroll = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: mask,
+        ..SCROLLINFO::default()
     };
-    (width.min(max_width), height)
+    // SAFETY: scroll is writable and its size accurately describes it.
+    unsafe { GetScrollInfo(window, SB_VERT, &mut scroll) };
+    scroll
 }
 
 thread_local! {
@@ -2543,6 +3504,102 @@ unsafe extern "system" fn edit_subclass(
     }
 }
 
+/// Record a control's `WM_CTLCOLOR*` colors and, when they change, switch
+/// its native theme class and list colors to match.
+fn apply_colors(
+    view: &mut View,
+    colors: (u32, u32, bool),
+    brush: HBRUSH,
+    chrome: HBRUSH,
+    background: u32,
+) {
+    let (fill, text, dark) = colors;
+    let field = view.kind.is_field();
+    let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
+    view.chrome = (chrome, background);
+    theme::set_colors(view.handle, brush, fill, text, dark, field);
+    if let Some(chooser) = chooser {
+        theme::set_colors(chooser, chrome, background, text, dark, false);
+    }
+    // The grid's status line answers WM_CTLCOLORSTATIC from the window
+    // chrome. Restyle it here too: an appearance change may not arrange,
+    // and the next sweep deletes the brush it held.
+    if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status())
+        && !chrome.is_null()
+    {
+        theme::set_colors(status, chrome, background, text, dark, false);
+    }
+    let mut combo = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..COMBOBOXINFO::default()
+    };
+    // SAFETY: The combo box is live and the info struct is writable.
+    let combo = (view.kind == Control::ComboBox
+        && unsafe { GetComboBoxInfo(view.handle, &mut combo) } != 0)
+        .then_some(combo);
+    if let Some(combo) = &combo {
+        for inner in [combo.hwndItem, combo.hwndList] {
+            if !inner.is_null() {
+                theme::set_colors(inner, brush, fill, text, dark, true);
+            }
+        }
+    }
+    if view.colors == Some(colors) {
+        return;
+    }
+    let themed = view.colors.map(|(_, _, dark)| dark);
+    view.colors = Some(colors);
+    // Light is the native default, so a light first style changes no theme.
+    if themed.unwrap_or(false) != dark {
+        theme::control(view.handle, view.kind.theme(), dark);
+        for &radio in view.choices.radios() {
+            theme::control(radio, ControlTheme::Explorer, dark);
+        }
+        if let Some(chooser) = chooser {
+            theme::control(chooser, ControlTheme::Explorer, dark);
+        }
+        if let Some(combo) = &combo {
+            theme::control(combo.hwndList, ControlTheme::Explorer, dark);
+        }
+        if matches!(view.kind, Control::ListView | Control::DataGrid) {
+            // SAFETY: The report view is live on this thread.
+            theme::header(
+                unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND,
+                dark,
+            );
+        }
+    }
+    // SAFETY: The list or tree is live; colors are plain COLORREF values.
+    unsafe {
+        match view.kind {
+            Control::ListView | Control::DataGrid => {
+                native::send_repaint(view.handle, LVM_SETBKCOLOR, 0, fill as isize);
+                native::send_repaint(view.handle, LVM_SETTEXTBKCOLOR, 0, fill as isize);
+                native::send_repaint(view.handle, LVM_SETTEXTCOLOR, 0, text as isize);
+            }
+            Control::TreeView => {
+                native::send_repaint(view.handle, TVM_SETBKCOLOR, 0, fill as isize);
+                native::send_repaint(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
+            }
+            _ => {}
+        }
+        if view.kind == Control::Slider {
+            // Trackbars keep the background brush they last asked for until
+            // their enabled state is reapplied.
+            native::send_repaint(
+                view.handle,
+                WM_ENABLE,
+                usize::from(IsWindowEnabled(view.handle) != 0),
+                0,
+            );
+        }
+        native::invalidate(view.handle, true);
+        for &radio in view.choices.radios() {
+            native::invalidate(radio, true);
+        }
+    }
+}
+
 pub(crate) fn child(parent: HWND, font: HFONT, ex: u32, class: PCWSTR, style: u32) -> Result<HWND> {
     // SAFETY: The parent lives on our thread and the system class is an
     // internally selected, terminated string.
@@ -2567,7 +3624,7 @@ pub(crate) fn child(parent: HWND, font: HFONT, ex: u32, class: PCWSTR, style: u3
                 std::io::Error::last_os_error()
             ));
         }
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 0);
+        native::set_font(hwnd, font, false);
         Ok(hwnd)
     }
 }
@@ -2592,14 +3649,186 @@ fn position_visible(
     };
     // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
     unsafe {
-        SetWindowPos(
+        // A control that keeps its place, order and visibility is left
+        // alone so nothing repaints. A far control is where its last move
+        // left it while it still wants the same place.
+        let bounds = client_rect_in_parent(hwnd);
+        let top = match far(hwnd) {
+            Some(far) if (far.x, far.y) == (x, y) => far.top,
+            _ => y,
+        };
+        if ordered(hwnd, after)
+            && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible
+            && (
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+            ) == (x, top, width, height)
+        {
+            return;
+        }
+    }
+    native::set_window_pos(
+        hwnd,
+        after,
+        x,
+        y,
+        width,
+        height,
+        SWP_NOACTIVATE | visibility,
+    );
+    track_far(hwnd, x, y);
+}
+
+/// The tops `SetWindowPos` can give a child. It clamps any other top into
+/// this range, so in content taller than about 32,000 pixels every control
+/// beyond it would sit at the clamp, and the next scroll would carry them
+/// all to the same wrong place. `ScrollWindowEx` moves children by any
+/// amount, so a scrolled control can be beyond it.
+const NATIVE_TOPS: std::ops::RangeInclusive<i32> = -32_768..=32_767;
+
+/// How near the visible page a far control may drift, as scrolling carries
+/// it, before it is parked again at the clamp.
+const FAR_MARGIN: i32 = 16_384;
+
+/// A child window whose layout wants a top outside `NATIVE_TOPS`.
+#[derive(Clone, Copy, Debug)]
+struct Far {
+    parent: usize,
+    /// Its wanted left and top, in the parent's client area.
+    x: i32,
+    y: i32,
+    /// Where its top really is.
+    top: i32,
+}
+
+thread_local! {
+    /// Far windows, by handle. Every far window is off the page: a scroll
+    /// that brings one's wanted top within reach moves it there.
+    static FAR: RefCell<HashMap<usize, Far>> = RefCell::new(HashMap::new());
+}
+
+fn far(hwnd: HWND) -> Option<Far> {
+    FAR.with(|far| far.borrow().get(&(hwnd as usize)).copied())
+}
+
+fn forget_far(hwnd: HWND) {
+    FAR.with(|far| far.borrow_mut().remove(&(hwnd as usize)));
+}
+
+/// Where a far window's layout wants its left and top in its parent's
+/// client area, which the window itself cannot report.
+pub(crate) fn far_origin(hwnd: HWND) -> Option<(i32, i32)> {
+    far(hwnd).map(|far| (far.x, far.y))
+}
+
+/// Record whether `hwnd`, just moved to `(x, y)`, is far.
+fn track_far(hwnd: HWND, x: i32, y: i32) {
+    if NATIVE_TOPS.contains(&y) {
+        forget_far(hwnd);
+        return;
+    }
+    // SAFETY: The window was just positioned and is live.
+    let (parent, top) = unsafe { (GetParent(hwnd), client_rect_in_parent(hwnd).top) };
+    FAR.with(|far| {
+        far.borrow_mut().insert(
+            hwnd as usize,
+            Far {
+                parent: parent as usize,
+                x,
+                y,
+                top,
+            },
+        )
+    });
+}
+
+/// A child window's rectangle in its parent's client area.
+///
+/// # Safety
+/// `hwnd` must be a live window on this thread.
+unsafe fn client_rect_in_parent(hwnd: HWND) -> RECT {
+    let mut bounds = RECT::default();
+    // SAFETY: The caller guarantees the window; a RECT is two POINTs.
+    unsafe {
+        GetWindowRect(hwnd, &mut bounds);
+        MapWindowPoints(
+            null_mut(),
+            GetParent(hwnd),
+            (&mut bounds as *mut RECT).cast(),
+            2,
+        );
+    }
+    bounds
+}
+
+/// Follow a scroll of `window`'s children by `delta`: every far child moved
+/// with it. Move each one whose wanted top is now within reach there, and
+/// park again each one the scroll carried near the page. Returns the
+/// windows moved.
+fn settle_far(window: HWND, delta: i32, page: i32) -> Vec<HWND> {
+    let near = -FAR_MARGIN..=page.saturating_add(FAR_MARGIN);
+    let due: Vec<(usize, Far)> = FAR.with(|far| {
+        let mut far = far.borrow_mut();
+        far.iter_mut()
+            .filter(|(_, far)| far.parent == window as usize)
+            .filter_map(|(&hwnd, far)| {
+                far.y = far.y.saturating_add(delta);
+                far.top = far.top.saturating_add(delta);
+                (NATIVE_TOPS.contains(&far.y) || near.contains(&far.top)).then_some((hwnd, *far))
+            })
+            .collect()
+    });
+    let mut moved = Vec::with_capacity(due.len());
+    for (hwnd, far) in due {
+        let hwnd = hwnd as HWND;
+        // SAFETY: Validate the handle before moving it; a destroyed window
+        // fails both checks.
+        let live = unsafe { IsWindow(hwnd) != 0 && GetParent(hwnd) == window };
+        if !live {
+            forget_far(hwnd);
+            continue;
+        }
+        native::set_window_pos(
+            hwnd,
+            null_mut(),
+            far.x,
+            far.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        track_far(hwnd, far.x, far.y);
+        moved.push(hwnd);
+    }
+    moved
+}
+
+/// Whether `hwnd` sits directly below `after` among its siblings.
+/// Arrange places each control below the one before it, so checking each
+/// against its predecessor keeps the whole order equal to a fresh mount's.
+fn ordered(hwnd: HWND, after: HWND) -> bool {
+    // SAFETY: Both are live sibling HWNDs on this thread.
+    let previous = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+    if after == HWND_TOP {
+        previous.is_null()
+    } else {
+        previous == after
+    }
+}
+
+/// Put `hwnd` directly below `after` without moving or resizing it.
+fn order_after(hwnd: HWND, after: HWND) {
+    if !ordered(hwnd, after) {
+        native::set_window_pos(
             hwnd,
             after,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | visibility,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }
@@ -2612,9 +3841,7 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
 }
 
 pub(crate) fn set_text(hwnd: HWND, text: &str) {
-    let text = wide(text);
-    // SAFETY: SetWindowTextW reads the terminated string before returning.
-    unsafe { SetWindowTextW(hwnd, text.as_ptr()) };
+    native::set_text(hwnd, &wide(text));
 }
 
 pub(crate) fn window_text(hwnd: HWND) -> String {
@@ -2630,17 +3857,11 @@ pub(crate) fn window_text(hwnd: HWND) -> String {
 
 pub(crate) fn text_width(dc: HDC, text: &str) -> i32 {
     let text = wide(text);
-    let mut size = SIZE::default();
-    // SAFETY: Text length excludes only the terminator, and size is writable.
-    unsafe { GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32 - 1, &mut size) };
-    size.cx
-}
-
-fn grid_status_height(dc: HDC, text: &str, width: i32, dpi: u32) -> i32 {
-    (wrap_height(dc, text, width) + scale(dpi, 4)).max(scale(dpi, 22))
+    native::text_extent(dc, &text[..text.len() - 1]).cx
 }
 
 fn line_height(dc: HDC) -> i32 {
+    work::count(Op::MeasureText);
     let mut metrics = TEXTMETRICW::default();
     // SAFETY: The DC contains the control font and metrics is writable.
     unsafe { GetTextMetricsW(dc, &mut metrics) };
@@ -2653,9 +3874,9 @@ fn wrap_height(dc: HDC, text: &str, width: i32) -> i32 {
         right: width,
         ..RECT::default()
     };
-    // SAFETY: The flags do not modify the text. The rect is writable.
+    // SAFETY: The text is terminated and the flags do not modify it.
     unsafe {
-        DrawTextW(
+        native::draw_text(
             dc,
             text.as_ptr(),
             -1,
@@ -2681,8 +3902,25 @@ mod tests {
             let previous = SelectObject(dc, fonts.get(FontRole::Body));
             let mut metrics = TEXTMETRICW::default();
             assert_ne!(GetTextMetricsW(dc, &mut metrics), 0);
-            let single = grid_status_height(dc, text, 1500, 96);
-            let wrapped = grid_status_height(dc, text, 160, 96);
+            let font = fonts.get(FontRole::Body);
+            let mut measure = Hdc {
+                dc,
+                selected: font,
+                views: &BTreeMap::new(),
+            };
+            let id = TextId::new(0, crate::layout::Slot::Status);
+            let mut status = |width| {
+                crate::layout::grid_status_height(
+                    &mut measure,
+                    id,
+                    Font(font as usize),
+                    text,
+                    width,
+                    96,
+                )
+            };
+            let single = status(1500);
+            let wrapped = status(160);
             SelectObject(dc, previous);
             DeleteDC(dc);
             assert!(single >= metrics.tmHeight);

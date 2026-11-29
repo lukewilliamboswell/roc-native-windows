@@ -30,7 +30,7 @@ $tool = '{cli-url}'
 roc $tool -- init reading-list
 Set-Location reading-list
 roc windows.roc -- package --target x64mingw
-roc windows.roc -- run --target x64mingw
+roc windows.roc -- dev --target x64mingw
 ----
 
 Packaging downloads the matching MSI packager and writes

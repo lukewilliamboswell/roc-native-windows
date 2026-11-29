@@ -5,12 +5,14 @@ use crate::Result;
 use crate::capture::{self, Recorder};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
 use crate::effects::SpecOptions;
+use crate::native_snapshot::NativeSnapshot;
 use crate::progress::Progress;
 use crate::spec_plan::{Locator, MAX_PLAN_BYTES, Mode, PROTOCOL, Plan, Step, valid_file_name};
 use crate::surface_input::Phase;
 use crate::view::Control;
-use crate::windows::OwnedWindow;
+use crate::windows::{OwnedWindow, SurfaceRegistry};
 use crate::wire::{Key, Kind};
+use crate::work::Op;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fs::File;
@@ -42,7 +44,21 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
     let failure_picture =
         std::env::var("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT").is_ok_and(|value| value == "1");
     let recording = std::env::var("ROC_WINDOWS_SPEC_RECORD").unwrap_or_default();
+    let verify = match std::env::var("ROC_WINDOWS_SPEC_VERIFY").as_deref() {
+        Ok("fresh") => true,
+        Ok("") | Err(_) => false,
+        Ok(other) => {
+            return Err(format!(
+                "unknown ROC_WINDOWS_SPEC_VERIFY mode {other:?}; use fresh"
+            ));
+        }
+    };
     let mut capture = Capture::new(&recording, &plan.mode, output)?;
+    capture.ledger.spec = std::env::var("ROC_WINDOWS_SPEC_FILE")
+        .ok()
+        .filter(|file| !file.is_empty())
+        .unwrap_or_else(|| plan.name.to_owned());
+    capture.ledger.test = plan.name.to_owned();
     size_window(window.0, size)?;
     mount(window, Some(options))?;
     let visible = plan.mode == Mode::Demo
@@ -50,6 +66,7 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         || plan.steps.iter().any(|step| step.command == "screenshot");
     let mut windows = Windows::new(size, visible);
     windows.refresh()?;
+    crate::work::begin_tracing();
 
     let started = Instant::now();
     if let Some(window) = windows.recording_window() {
@@ -61,6 +78,7 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         .filter(|step| !step.command.starts_with("setup-"))
         .peekable();
     let mut index = 0;
+    let mut measuring = false;
     while let Some(step) = steps.next() {
         index += 1;
         // The close request in the preceding step can post WM_QUIT before
@@ -69,8 +87,28 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
             || steps
                 .peek()
                 .is_some_and(|next| next.command == "expect-exit");
+        // An expect-work step reads the work done since the previous
+        // step began: its input, sync and the pump that followed. An
+        // await-work right after another step extends that step, so the
+        // reading covers the input and all the work it started, however
+        // worker timing splits it between the two steps.
+        let extends = step.command == "await-work" && measuring;
+        if step.command != "expect-work" && !extends {
+            crate::work::mark();
+            capture.ledger.mark(step);
+        }
+        measuring = step.command != "expect-work";
         let result = perform(&mut windows, step, &mut capture, started)
             .and_then(|()| pump(&mut windows, &mut capture, started))
+            .and_then(|()| match verify {
+                true => {
+                    let spans = crate::work::Spans::now();
+                    let verified = verify_fresh(&windows);
+                    capture.ledger.exclude(spans);
+                    verified
+                }
+                false => Ok(()),
+            })
             .and_then(|()| match windows.recording_window() {
                 Some(window) => capture.checkpoint(window, started, index),
                 None => Ok(()),
@@ -182,7 +220,7 @@ fn size_window(window: HWND, (width, height): (i32, i32)) -> Result<()> {
         }
         let frame_width = outer.right - outer.left - client.right;
         let frame_height = outer.bottom - outer.top - client.bottom;
-        if SetWindowPos(
+        if !crate::native::set_window_pos(
             window,
             std::ptr::null_mut(),
             0,
@@ -190,12 +228,138 @@ fn size_window(window: HWND, (width, height): (i32, i32)) -> Result<()> {
             dip(width) + frame_width,
             dip(height) + frame_height,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        ) == 0
-        {
+        ) {
             return Err(last_error("size the spec window"));
         }
     }
     Ok(())
+}
+
+/// `ROC_WINDOWS_SPEC_VERIFY=fresh`: mount the app's current tree fresh in
+/// hidden twin windows and require the same native state as the windows
+/// the spec has been syncing incrementally. Its work is left out of the
+/// step's `expect-work` counts.
+fn verify_fresh(windows: &Windows) -> Result<()> {
+    if windows.exited {
+        return Ok(());
+    }
+    let start = crate::work::Work::now();
+    // The twin creates and deletes only its own fonts. Keep the synced
+    // window's text measurements, which the font epoch would discard.
+    let epoch = crate::native::font_epoch();
+    let result = with_app(|app| {
+        let window = crate::window::create_window("verify")?;
+        let mut twin =
+            SurfaceRegistry::new(window, "verify".into(), true, app.display_settings.read());
+        twin.sync(&app.tree)?;
+        // Client size and decoded images come from outside the tree.
+        let surfaces = app.surface.all();
+        for surface in &surfaces {
+            if let (Some(source), Some(target)) =
+                (app.surface.at(surface.id), twin.at_mut(surface.id))
+            {
+                for (key, _) in app.tree.nodes() {
+                    if let Some(pixels) = source.raster(key) {
+                        target.set_raster(key, Some(pixels));
+                    }
+                }
+            }
+        }
+        // A scroll bar that appears or goes changes the frame, so size and
+        // re-sync until the client areas agree.
+        for _ in 0..3 {
+            let mut resized = false;
+            for surface in surfaces.iter().filter(|surface| !surface.is_dialog) {
+                if let Some(fresh) = twin.handle(surface.id) {
+                    resized |= match_client(fresh, surface.handle)?;
+                }
+            }
+            twin.sync(&app.tree)?;
+            if !resized {
+                break;
+            }
+        }
+        let mut problems = Vec::new();
+        for surface in &surfaces {
+            match (
+                app.surface.at(surface.id),
+                twin.at(surface.id),
+                twin.handle(surface.id),
+            ) {
+                (Some(incremental), Some(fresh), Some(fresh_window)) => {
+                    let ours = NativeSnapshot::take(surface.handle, incremental, &app.tree);
+                    let theirs = NativeSnapshot::take(fresh_window, fresh, &app.tree);
+                    let lines = ours.differences(&theirs, &app.tree);
+                    if !lines.is_empty() {
+                        problems.push(format!(
+                            "window {}: synced {}; fresh {}",
+                            surface.id,
+                            crate::native_snapshot::geometry(surface.handle),
+                            crate::native_snapshot::geometry(fresh_window)
+                        ));
+                    }
+                    problems.extend(
+                        lines
+                            .into_iter()
+                            .map(|line| format!("window {}: {line}", surface.id)),
+                    );
+                }
+                _ => problems.push(format!("window {} does not mount fresh", surface.id)),
+            }
+        }
+        if twin.all().len() != surfaces.len() {
+            problems.push(format!(
+                "{} windows mount fresh but {} are open",
+                twin.all().len(),
+                surfaces.len()
+            ));
+        }
+        twin.shutdown();
+        Ok(problems)
+    });
+    crate::work::exclude_since(start);
+    crate::native::restore_font_epoch(epoch);
+    let problems = result?;
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ROC_WINDOWS_SPEC_VERIFY=fresh: the synced window differs from a fresh mount of the same tree:\n  {}",
+            problems.join("\n  ")
+        ))
+    }
+}
+
+/// Give `window` the client size of `like`, saying whether it had to.
+fn match_client(window: HWND, like: HWND) -> Result<bool> {
+    // SAFETY: Both HWNDs are live on the UI thread and the rects are writable.
+    unsafe {
+        let (mut outer, mut client, mut target) =
+            (RECT::default(), RECT::default(), RECT::default());
+        if GetWindowRect(window, &mut outer) == 0
+            || GetClientRect(window, &mut client) == 0
+            || GetClientRect(like, &mut target) == 0
+        {
+            return Err(last_error("measure the verify window"));
+        }
+        if (client.right, client.bottom) == (target.right, target.bottom) {
+            return Ok(false);
+        }
+        let width = outer.right - outer.left - client.right + target.right;
+        let height = outer.bottom - outer.top - client.bottom + target.bottom;
+        if !crate::native::set_window_pos(
+            window,
+            std::ptr::null_mut(),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) {
+            return Err(last_error("size the verify window"));
+        }
+    }
+    Ok(true)
 }
 
 fn with_app<T>(run: impl FnOnce(&mut App) -> Result<T>) -> Result<T> {
@@ -303,6 +467,10 @@ impl Windows {
                 // Spec steps deliver input directly. Keep system and app
                 // messages flowing without applying queued desktop input.
                 if !desktop_input(message.message) {
+                    let _paint = (message.message == WM_PAINT).then(|| {
+                        crate::work::touch(Op::Paint, message.hwnd as usize);
+                        crate::work::span(crate::work::Span::Paint)
+                    });
                     DispatchMessageW(&message);
                 }
             }
@@ -322,6 +490,16 @@ fn desktop_input(message: u32) -> bool {
             | WM_NCMOUSEHOVER
             | WM_NCMOUSELEAVE
     )
+}
+
+/// Wait for the next message, such as the wake-up an effect thread posts
+/// when it finishes, for at most 10 ms. A fixed sleep made every step that
+/// waits on work at least 10 ms slower and hid how soon answers arrive.
+fn settle() {
+    // SAFETY: No handles are passed; this only waits on the thread's queue.
+    unsafe {
+        MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+    };
 }
 
 fn pump(windows: &mut Windows, capture: &mut Capture, started: Instant) -> Result<()> {
@@ -357,7 +535,7 @@ fn perform(
             let begin = Instant::now();
             while begin.elapsed() < duration && !windows.exited {
                 pump(windows, capture, started)?;
-                std::thread::sleep(Duration::from_millis(10));
+                settle();
             }
             Ok(())
         }
@@ -379,7 +557,7 @@ fn perform(
                 if begin.elapsed() >= WORK_LIMIT {
                     return Err("work did not finish within 30 seconds".into());
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                settle();
             }
         }
         ("expect-exit", []) => {
@@ -392,9 +570,39 @@ fn perform(
                 if begin.elapsed() >= EXIT_LIMIT {
                     return Err("the application did not exit within five seconds".into());
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                settle();
             }
             Ok(())
+        }
+        ("expect-work", triples) => {
+            // Let the previous step's work settle before reading it. Images
+            // the step queued count as its work, so wait for them: when the
+            // worker finishes is timing, what it does is not.
+            pump(windows, capture, started)?;
+            let begin = Instant::now();
+            while !windows.exited
+                && !with_app(|app| Ok(app.rasters.ready()))?
+                && begin.elapsed() < WORK_LIMIT
+            {
+                settle();
+                pump(windows, capture, started)?;
+            }
+            let work = crate::work::since_mark();
+            // The CLI keeps a passing spec's output to itself, so the report
+            // goes next to the step's other artifacts.
+            if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+                use std::io::Write;
+                let line = capture.ledger.line(&work);
+                let report = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(capture.output.join("work.txt"))
+                    .and_then(|mut file| writeln!(file, "{line}"));
+                if let Err(error) = report {
+                    eprintln!("could not write the work report: {error}");
+                }
+            }
+            crate::work::check(&work, triples)
         }
         ("screenshot", [stem]) => {
             capture.screenshot(windows.default.ok_or("no live window to capture")?, stem)
@@ -415,6 +623,118 @@ struct Capture {
     output: PathBuf,
     recorder: Option<Recorder>,
     png_sequence: bool,
+    ledger: Ledger,
+}
+
+/// What a `work.txt` line needs beyond the counters: the step being
+/// measured, and the handles and spans as that step began.
+struct Ledger {
+    spec: String,
+    test: String,
+    /// Line, column, command and arguments of the step since the mark.
+    step: Option<(usize, usize, String, Vec<String>)>,
+    handles: (u32, u32),
+    spans: crate::work::Spans,
+    /// Spans the verify mode spent since the mark.
+    excluded: crate::work::Spans,
+}
+
+impl Ledger {
+    fn new() -> Self {
+        Self {
+            spec: String::new(),
+            test: String::new(),
+            step: None,
+            // The mount's report counts from before the app started.
+            handles: crate::native::gui_handles(),
+            spans: crate::work::Spans::default(),
+            excluded: crate::work::Spans::default(),
+        }
+    }
+
+    fn mark(&mut self, step: &Step<'_>) {
+        self.step = Some((
+            step.line,
+            step.column,
+            step.command.to_owned(),
+            step.args.iter().map(|arg| (*arg).to_owned()).collect(),
+        ));
+        self.handles = crate::native::gui_handles();
+        self.spans = crate::work::Spans::now();
+        self.excluded = crate::work::Spans::default();
+    }
+
+    fn exclude(&mut self, start: crate::work::Spans) {
+        self.excluded = self.excluded.plus(&crate::work::Spans::since(start));
+    }
+
+    /// One JSON object for `work.txt`. See docs/spec-runner.adoc#work-report.
+    fn line(&self, work: &crate::work::Work) -> String {
+        use crate::work::{Op, Span};
+        use std::fmt::Write;
+        let spans = crate::work::Spans::since(self.spans).minus(&self.excluded);
+        let (gdi, user) = crate::native::gui_handles();
+        let mut line = String::from("{\"v\": 1, \"work\": {");
+        for (index, &op) in Op::ALL.iter().enumerate() {
+            let comma = if index == 0 { "" } else { ", " };
+            let _ = write!(line, "{comma}\"{}\": {}", op.name(), work.get(op));
+        }
+        line.push_str("}, \"spans_us\": {");
+        for (index, &span) in Span::ALL.iter().enumerate() {
+            let comma = if index == 0 { "" } else { ", " };
+            let _ = write!(line, "{comma}\"{}\": {}", span.name(), spans.micros(span));
+        }
+        line.push_str("}, \"span_calls\": {");
+        for (index, &span) in Span::ALL.iter().enumerate() {
+            let comma = if index == 0 { "" } else { ", " };
+            let _ = write!(line, "{comma}\"{}\": {}", span.name(), spans.calls(span));
+        }
+        let _ = write!(
+            line,
+            "}}, \"gdi_before\": {}, \"gdi_after\": {gdi}, \"user_before\": {}, \"user_after\": {user}, \"peak_working_set\": {}, \"roc_turns\": {}, \"command_bytes\": {}, \"raster_queued\": {}, \"raster_dropped\": {}",
+            self.handles.0,
+            self.handles.1,
+            crate::native::peak_working_set(),
+            work.get(Op::RocTurn),
+            work.get(Op::CommandBytes),
+            work.get(Op::RasterQueued),
+            work.get(Op::RasterDropped),
+        );
+        let (at, column, name, args) = match &self.step {
+            Some((at, column, name, args)) => (*at, *column, name.as_str(), args.as_slice()),
+            None => (0, 0, "mount", &[][..]),
+        };
+        let _ = write!(
+            line,
+            ", \"line\": {at}, \"column\": {column}, \"spec\": {}, \"test\": {}, \"step\": {}, \"args\": [{}]}}",
+            json_str(&self.spec),
+            json_str(&self.test),
+            json_str(name),
+            args.iter()
+                .map(|arg| json_str(arg))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        line
+    }
+}
+
+fn json_str(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 impl Capture {
@@ -432,6 +752,7 @@ impl Capture {
             output,
             recorder,
             png_sequence,
+            ledger: Ledger::new(),
         })
     }
 
@@ -547,6 +868,20 @@ impl App {
                 }
                 Ok(())
             }
+            // Deliver every live interval's tick, then pump once, as
+            // production does when completions queue between ticks.
+            ("tick-interval", [ms, "coalesced"]) => {
+                let effects = self.effects.simulated.timers(number(ms)?, true);
+                if effects.is_empty() {
+                    return Err(format!("no {ms} ms interval is live"));
+                }
+                for number in effects {
+                    if let Some(response) = self.effects.simulated.tick_interval(number) {
+                        self.effects.send_simulated(response);
+                    }
+                }
+                self.poll()
+            }
             ("tick-interval", [ms]) => {
                 let effects = self.effects.simulated.timers(number(ms)?, true);
                 if effects.is_empty() {
@@ -627,7 +962,8 @@ impl App {
                 | "activate-row"
                 | "press-column"
                 | "expect-row-selected"
-                | "expect-list-rows",
+                | "expect-list-rows"
+                | "expect-sort",
                 _,
             ) => self.control_step(step),
             (
@@ -896,6 +1232,13 @@ impl App {
                     self.command(handle, notification as u16)
                 }
             }
+            ("expect-sort", [expected]) => {
+                let observed = match self.surface.report_sort(key)? {
+                    None => String::new(),
+                    Some((column, up)) => format!("{}{column}", if up { "+" } else { "-" }),
+                };
+                expect(observed.as_str(), *expected)
+            }
             (
                 "select-row"
                 | "activate-row"
@@ -952,13 +1295,13 @@ impl App {
                 if command == "begin-cell" {
                     grid.begin(hwnd, root, font)?;
                 }
-                self.surface.arrange(&self.tree)
+                self.surface.refresh_grid(&self.tree, key)
             }
             ("select-cell-range", [first_row, first_column, last_row, last_column]) => {
                 let first = cell(grid, first_row, first_column)?;
                 let last = cell(grid, last_row, last_column)?;
                 grid.select_range(hwnd, first, last)?;
-                self.surface.arrange(&self.tree)
+                self.surface.refresh_grid(&self.tree, key)
             }
             ("paste-grid", [text]) => {
                 let clipboard = crate::grid_clipboard::ClipboardText::from_text(text);
@@ -1153,7 +1496,7 @@ impl App {
             let mut walk = if index == 0 {
                 vec![origin]
             } else {
-                self.tree.node(origin).children.clone()
+                self.tree.node(origin).children.to_vec()
             };
             found.clear();
             while let Some(key) = walk.pop() {

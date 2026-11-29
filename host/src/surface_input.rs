@@ -177,7 +177,7 @@ pub(crate) mod native {
     use crate::Result;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        ClientToScreen, DrawFocusRect, GetDC, InvalidateRect, ReleaseDC, ScreenToClient,
+        ClientToScreen, DrawFocusRect, GetDC, ReleaseDC, ScreenToClient,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetFocus, GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -218,7 +218,7 @@ pub(crate) mod native {
                     crate::window::queue_surface_mouse(hwnd, message, wparam, lparam);
                 }
                 WM_SETFOCUS | WM_KILLFOCUS if keys != 0 => {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    crate::native::invalidate(hwnd, false);
                 }
                 WM_NCDESTROY => {
                     RemoveWindowSubclass(hwnd, Some(subclass), id);

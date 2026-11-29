@@ -21,7 +21,7 @@ function New-ReadingListInstallers($target, $destination) {
     Push-Location -LiteralPath $project
     try {
         foreach ($version in @('1.0.0', '1.0.1')) {
-            & $compiler windows.roc -- package --target $target --profile size --id $identity --app-version $version
+            & $compiler windows.roc -- package --target $target --profile dev --id $identity --app-version $version
             if ($LASTEXITCODE -ne 0) { throw "Could not package Reading List $version for $target." }
             Move-Item -LiteralPath "dist/reading-list-$target.msi" -Destination (Join-Path $destination "reading-list-$target-$version.msi")
             (Get-FileHash -LiteralPath "build/$target/reading-list.exe").Hash |

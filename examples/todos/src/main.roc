@@ -1,11 +1,12 @@
 app [main, native] {
 	pf: platform "../../../platform/main.roc",
-	time: "https://github.com/lukewilliamboswell/roc-time/releases/download/0.4.0/roc-time-5uLL89o7nJvrtgHt1NamZMgjp76Tb5AaoMzzE8F2xfqD.tar.zst",
+	time: "https://github.com/lukewilliamboswell/roc-time/releases/download/0.6.0/roc-time-EPUCLzWt4R5qArvySKHuGM1HM5Hc5q1X7pQwoQzx93jd.tar.zst",
 }
 
 import pf.Engine exposing [Elem, Signal]
 import pf.Win
 import TaskList exposing [Task]
+import TodoStyle
 
 main : Engine.Program(_)
 main = Engine.program_store({ zone_days: 366 }, |boot| store.with_initial(cells.clock, { now: boot.now_ms, zone: boot.zone }), |_boot| view())
@@ -41,6 +42,7 @@ cells = store.cells()
 
 view : () -> Elem(Engine.StoreRoot(_))
 view = || {
+	design = TodoStyle.{}
 	draft = cells.draft.signal()
 	due_date = cells.due_date.signal()
 	due_time = cells.due_time.signal()
@@ -51,19 +53,19 @@ view = || {
 		|{ draft: text, due_date: date, due_time: time, id }| { id, title: text.trim(), done: Bool.False, notes: "", due_date: date, due_time: time },
 	)
 	content = Win.Ui.vstack(
-		{ padding: 20, spacing: 12 },
+		design.page,
 		[
 			Win.Ui.hstack(
-				{ spacing: 12 },
+				design.header,
 				[
 					Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Decorative, width: 32, height: 32 }),
-					Win.Ui.text_with("To-do list", { style: Title }),
+					Win.Ui.text_with("To-do list", design.title),
 				],
 			),
 			Win.Ui.hstack(
-				{ spacing: 16, stack_below: 304 },
+				design.summary,
 				[
-					Win.Ui.text_with(todos.map(TaskList.remaining), { style: Heading, tone: AccentText }),
+					Win.Ui.text_with(todos.map(TaskList.remaining), design.remaining),
 					Win.Ui.aggregate_checkbox(
 						"Complete all visible tasks",
 						{
@@ -75,19 +77,19 @@ view = || {
 				],
 			),
 			Win.Ui.panel(
-				{ surface: AccentTint, border: Outline, width: Fill },
+				design.entry_panel,
 				Win.Ui.vstack(
-					{ spacing: 8 },
+					design.entry,
 					[
 						Win.Ui.hstack(
-							{ stack_below: 280 },
+							design.entry_title,
 							[
 								Win.Ui.text_field(draft, { label: "New to-do", placeholder: "What needs doing?", on_input: Engine.handle(|text| [cells.draft.set(text)]) }),
 								Win.Ui.button("Add", { enabled: new_todo.map(|t| !t.title.is_empty()), on_press: Engine.handle_by(new_todo, |todo, _| add(todo)) }),
 							],
 						),
 						Win.Ui.hstack(
-							{ stack_below: 420 },
+							design.entry_due,
 							[
 								Win.Ui.date_field(due_date, { label: "New due date", on_change: Engine.handle(draft_date) }),
 								Win.Ui.time_field(due_time, { label: "New due time", enabled: due_date.map(TaskList.has_due_date), on_change: Engine.handle(|time| [cells.due_time.set(time)]) }),
@@ -124,18 +126,19 @@ view = || {
 			),
 		],
 	)
-	Win.Ui.window({ appearance: { accent: CustomAccent({ red: 35, green: 106, blue: 84 }) } }, content)
+	Win.Ui.window({ appearance: Engine.const(design.appearance) }, content)
 }
 
 todo_row = |item| {
+	design = TodoStyle.{}
 	today = cells.clock.signal().map(|sample| TaskList.project_date(sample.zone, sample.now))
 	date = item.map(|todo| todo.due_date)
 	detail = { item, today }.Signal.map(|reading| TaskList.due_summary(reading.item, reading.today))
 	content = Win.Ui.vstack(
-		{ spacing: 6 },
+		design.task,
 		[
 			Win.Ui.hstack(
-				{ stack_below: 400 },
+				design.task_commands,
 				[
 					Win.Ui.checkbox(
 						item.map(|todo| todo.title),
@@ -149,7 +152,7 @@ todo_row = |item| {
 				],
 			),
 			Win.Ui.hstack(
-				{ stack_below: 420 },
+				design.task_due,
 				[
 					Win.Ui.date_field(
 						date,
@@ -168,14 +171,15 @@ todo_row = |item| {
 					),
 				],
 			),
-			Win.Ui.text_with(detail, { style: Caption, tone: SecondaryText }),
+			Win.Ui.text_with(detail, design.task_detail),
 		],
 	)
-	Win.Ui.panel({ border: Outline, width: Fill, padding: 10 }, content)
+	Win.Ui.panel(design.task_panel, content)
 }
 
 notes_panel : () -> Elem(Engine.StoreRoot(_))
 notes_panel = || {
+	design = TodoStyle.{}
 	editor = cells.note_editor.signal()
 	is_open = editor.map(
 		|current| match current {
@@ -198,13 +202,13 @@ notes_panel = || {
 	Win.Ui.dialog(
 		{ title, open: is_open, on_close_request: Engine.handle(|_| [cells.note_editor.set(Closed)]) },
 		Win.Ui.panel(
-			{ surface: AccentTint, width: Fill },
+			design.notes_panel,
 			Win.Ui.vstack(
-				{},
+				design.notes,
 				[
 					Win.Ui.text_area(draft, { label: "Notes", rows: 4, mode: Editable(Engine.handle(write_note)) }),
 					Win.Ui.hstack(
-						{},
+						design.notes_commands,
 						[
 							Win.Ui.button("Save notes", { enter_action: WindowDefault, on_press: Engine.handle_by(editor, |current, _| save_note(current)) }),
 							Win.Ui.button("Cancel", { on_press: Engine.handle(|_| [cells.note_editor.set(Closed)]) }),

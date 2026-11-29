@@ -39,6 +39,8 @@ config = [
 	Shell("default", [Use("dev")]),
 	Task("check", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "check"])]),
 	Task("test-native", [Use("release"), Run(["roc-stable", "scripts/build.roc", "--", "test-native"])]),
+	Task("test-native-verify", [Use("release"), Run(["roc-stable", "scripts/build.roc", "--", "test-native-verify"])]),
+	Task("bench", [Use("release"), Run(["roc-stable", "scripts/bench.roc", "--"])]),
 	Task("test-accessibility", [Use("release"), Run(["roc-stable", "scripts/build.roc", "--", "test-accessibility"])]),
 	Task("build", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "build"])]),
 	Task("bundle", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "bundle"])]),

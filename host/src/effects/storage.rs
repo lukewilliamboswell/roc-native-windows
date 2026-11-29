@@ -1,9 +1,11 @@
 //! Local key/value storage confined to a host-selected Windows directory.
 
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
 
@@ -12,6 +14,156 @@ use crate::rooted::{self, Directory, single_link};
 pub(super) struct Local {
     root: PathBuf,
     layout: Vec<OsString>,
+}
+
+/// Write one key to disk, or remove it when `value` is `None`.
+pub(super) type Persist = fn(&Local, &str, Option<&str>) -> io::Result<()>;
+
+fn persist(local: &Local, key: &str, value: Option<&str>) -> io::Result<()> {
+    match value {
+        Some(value) => local.write(key, value),
+        None => local.remove(key),
+    }
+}
+
+/// Local storage whose writes and removals run on one background thread,
+/// so the UI thread never waits for a file system flush.
+///
+/// Ordering and durability: a read sees the latest write at once, from an
+/// in-memory overlay. The thread persists keys in the order of their last
+/// update, and several updates to one key while it is busy write only the
+/// last value. Each persisted write is staged, flushed to disk and renamed
+/// into place, as before. Dropping the store, which happens when the app
+/// exits normally, waits for every queued write. A process that is killed
+/// can lose writes from the last moments. A failed write is reported on
+/// stderr; its value stays visible to reads for the rest of the session.
+pub(super) struct Store {
+    local: Arc<Local>,
+    shared: Arc<(Mutex<Queue>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    next: u64,
+    /// Updates not yet on disk, by key: the update's sequence and value.
+    pending: BTreeMap<String, (u64, Option<String>)>,
+    /// Updates that failed to persist, still shown to reads.
+    failed: HashMap<String, Option<String>>,
+    closing: bool,
+}
+
+impl Store {
+    pub(super) fn start(local: Local) -> Self {
+        Self::with_persist(local, persist)
+    }
+
+    pub(super) fn with_persist(local: Local, persist: Persist) -> Self {
+        let local = Arc::new(local);
+        let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let thread = std::thread::Builder::new()
+            .name("roc-storage".into())
+            .spawn({
+                let local = Arc::clone(&local);
+                let shared = Arc::clone(&shared);
+                move || write_queued(&local, &shared, persist)
+            })
+            .ok();
+        Self {
+            local,
+            shared,
+            thread,
+        }
+    }
+
+    /// Queue a write, or a removal when `value` is `None`.
+    pub(super) fn set(&self, key: &str, value: Option<String>) {
+        if self.thread.is_none() {
+            // No writer thread: persist here, as before.
+            if let Err(error) = persist(&self.local, key, value.as_deref()) {
+                eprintln!("could not update local storage: {error}");
+            }
+            return;
+        }
+        let (queue, wake) = &*self.shared;
+        let mut queue = queue.lock().unwrap();
+        queue.next += 1;
+        let sequence = queue.next;
+        queue.failed.remove(key);
+        queue.pending.insert(key.to_owned(), (sequence, value));
+        wake.notify_all();
+    }
+
+    pub(super) fn read(&self, key: &str) -> io::Result<String> {
+        {
+            let queue = self.shared.0.lock().unwrap();
+            if let Some(value) = queue
+                .pending
+                .get(key)
+                .map(|(_, value)| value)
+                .or_else(|| queue.failed.get(key))
+            {
+                return value.clone().ok_or_else(|| io::ErrorKind::NotFound.into());
+            }
+        }
+        self.local.read(key)
+    }
+
+    /// Every queued update is on disk or has failed.
+    pub(super) fn idle(&self) -> bool {
+        self.shared.0.lock().unwrap().pending.is_empty()
+    }
+
+    /// Wait until `idle`.
+    #[cfg(test)]
+    pub(super) fn flush(&self) {
+        let (queue, wake) = &*self.shared;
+        let mut queue = queue.lock().unwrap();
+        while !queue.pending.is_empty() {
+            queue = wake.wait(queue).unwrap();
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.shared.0.lock().unwrap().closing = true;
+        self.shared.1.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn write_queued(local: &Local, shared: &(Mutex<Queue>, Condvar), persist: Persist) {
+    let (queue, wake) = shared;
+    let mut state = queue.lock().unwrap();
+    loop {
+        let Some((key, (sequence, value))) = state
+            .pending
+            .iter()
+            .min_by_key(|(_, (sequence, _))| *sequence)
+            .map(|(key, entry)| (key.clone(), entry.clone()))
+        else {
+            if state.closing {
+                return;
+            }
+            state = wake.wait(state).unwrap();
+            continue;
+        };
+        drop(state);
+        let result = persist(local, &key, value.as_deref());
+        state = queue.lock().unwrap();
+        // A newer update to this key stays queued and is written next.
+        if state.pending.get(&key).map(|(current, _)| *current) == Some(sequence) {
+            state.pending.remove(&key);
+            if let Err(error) = result {
+                eprintln!("could not update local storage: {error}");
+                state.failed.insert(key, value);
+            }
+        }
+        wake.notify_all();
+    }
 }
 
 impl Local {
@@ -154,6 +306,56 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn slow(local: &Local, key: &str, value: Option<&str>) -> io::Result<()> {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        persist(local, key, value)
+    }
+
+    // effects-5: StorageSet ran the staged write, fsync and rename on the
+    // UI thread. Before: 10 writes to a store whose disk takes 100 ms each
+    // blocked the caller for about 1 s. Now they queue at once, reads see
+    // them immediately and only the latest value per key is written.
+    #[test]
+    fn writes_return_at_once_and_persist_the_last_value_per_key_in_order() {
+        let fixture = Fixture::new("writer");
+        let store = Store::with_persist(fixture.storage(), slow);
+        let begin = std::time::Instant::now();
+        for index in 0..10 {
+            store.set("drag", Some(format!("{index}")));
+        }
+        store.set("other", Some("kept".into()));
+        store.set("gone", Some("soon".into()));
+        store.set("gone", None);
+        assert!(
+            begin.elapsed() < std::time::Duration::from_millis(50),
+            "{:?}",
+            begin.elapsed()
+        );
+        assert_eq!(store.read("drag").unwrap(), "9");
+        assert_eq!(store.read("other").unwrap(), "kept");
+        assert_eq!(
+            store.read("gone").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!store.idle());
+        store.flush();
+        let disk = fixture.storage();
+        assert_eq!(disk.read("drag").unwrap(), "9");
+        assert_eq!(disk.read("other").unwrap(), "kept");
+        assert!(disk.read("gone").is_err());
+        // At most the first value and the last were written to "drag".
+        assert!(begin.elapsed() < std::time::Duration::from_millis(900));
+    }
+
+    #[test]
+    fn dropping_the_store_waits_for_queued_writes() {
+        let fixture = Fixture::new("drop");
+        let store = Store::with_persist(fixture.storage(), slow);
+        store.set("key", Some("durable".into()));
+        drop(store);
+        assert_eq!(fixture.storage().read("key").unwrap(), "durable");
     }
 
     #[test]

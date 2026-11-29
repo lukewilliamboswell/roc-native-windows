@@ -1,15 +1,18 @@
 use crate::Result;
 use crate::accessibility::{Mount, NativeName};
-use crate::accessibility_grid::{self as automation, Action, Operation, Projection, Snapshot};
+use crate::accessibility_grid::{
+    self as automation, Action, Geometry, Operation, Projection, Snapshot, Table,
+};
 use crate::grid_clipboard::ClipboardText;
-use crate::list_view::{ListView, Report};
+use crate::list_view::{Delta, ListView};
 use crate::view::{child, position, set_text, window_text};
 use crate::wire::{Key, Listener, Tree};
 use std::cell::Cell as Slot;
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::null_mut;
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::{DrawFocusRect, HFONT, InvalidateRect, MapWindowPoints};
+use windows_sys::Win32::Graphics::Gdi::{DrawFocusRect, HFONT, MapWindowPoints};
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::Ime::{
@@ -30,7 +33,10 @@ struct Cell {
 
 #[derive(PartialEq, Eq)]
 struct Metadata {
-    position: (usize, usize),
+    /// The cell's row element and column. The row's index follows from
+    /// the report, so a row moving does not touch its cells.
+    row: Key,
+    column: usize,
     commit: Option<(u32, Listener)>,
     feedback: String,
 }
@@ -88,9 +94,15 @@ struct Grid {
     editing: Option<Editing>,
     edit_generation: u64,
     status: HWND,
+    /// The text last written to `status`, so arrange never reads it back.
+    status_written: String,
     enabled: bool,
     automation: Option<Projection>,
     automation_name: String,
+    /// The automation table of the mounted rows, patched by each sync with
+    /// only the rows and cells it changed, and the last geometry.
+    table: Option<Arc<Table>>,
+    geometry: Option<Arc<Geometry>>,
 }
 
 impl Grid {
@@ -99,23 +111,50 @@ impl Grid {
             return None;
         }
         let meta = self.cells.get(&key)?;
+        let (row, column) = self.place(meta);
         Some(Cell {
             key,
             listener: meta.commit?,
-            value: self.text(meta.position.0, meta.position.1).into(),
+            value: self.text(row, column).into(),
         })
     }
 
     fn range(&self) -> Option<automation::Range> {
         let (anchor, end) = self.selection?;
-        let (row, column) = self.cells[&end].position;
-        let (anchor_row, anchor_column) = self.cells[&anchor].position;
+        let (row, column) = self.place(&self.cells[&end]);
+        let (anchor_row, anchor_column) = self.place(&self.cells[&anchor]);
         Some((
             row.min(anchor_row),
             column.min(anchor_column),
             row.max(anchor_row),
             column.max(anchor_column),
         ))
+    }
+
+    /// The client rectangle the focus rectangle covers for the current range.
+    fn range_rect(&self, hwnd: HWND) -> Option<RECT> {
+        let (top, left, bottom, right) = self.range()?;
+        range_rect(hwnd, top, left, bottom, right)
+    }
+
+    /// Repaint where the focus rectangle was and where it is now. A scroll
+    /// moves the painted pixels with the rows, so `before` is the old
+    /// range's rectangle measured after any scroll.
+    fn repaint_range(&self, hwnd: HWND, before: Option<RECT>) {
+        let after = self.range_rect(hwnd);
+        let edges = |rect: RECT| (rect.left, rect.top, rect.right, rect.bottom);
+        if before.is_some() && before.map(edges) == after.map(edges) {
+            return;
+        }
+        for rect in [before, after].into_iter().flatten() {
+            let rect = RECT {
+                left: rect.left - 1,
+                top: rect.top - 1,
+                right: rect.right + 1,
+                bottom: rect.bottom + 1,
+            };
+            crate::native::invalidate_rect(hwnd, &rect, false);
+        }
     }
 
     fn move_to(&mut self, hwnd: HWND, row: usize, column: usize) -> Result<()> {
@@ -132,6 +171,12 @@ impl Grid {
         Ok(())
     }
 
+    /// The row and column of a mounted cell.
+    fn place(&self, meta: &Metadata) -> (usize, usize) {
+        let row = self.report.row_index(meta.row).expect("a mounted grid row");
+        (row, meta.column)
+    }
+
     fn interaction_enabled(&self, hwnd: HWND) -> bool {
         // SAFETY: These checks run on the UI thread with the mounted grid HWND.
         self.enabled
@@ -146,7 +191,7 @@ impl Grid {
 fn reveal_cell(hwnd: HWND, row: usize, column: usize) {
     // SAFETY: The live report is owned by this grid on the UI thread.
     unsafe {
-        SendMessageW(hwnd, LVM_ENSUREVISIBLE, row, 0);
+        send(hwnd, LVM_ENSUREVISIBLE, row, 0);
         if let Some(rect) = subitem_rect(hwnd, row, column) {
             let mut client = RECT::default();
             GetClientRect(hwnd, &mut client);
@@ -156,10 +201,9 @@ fn reveal_cell(hwnd: HWND, row: usize, column: usize) {
                 (rect.right - client.right).clamp(0, rect.left)
             };
             if scroll != 0 {
-                SendMessageW(hwnd, LVM_SCROLL, scroll as usize, 0);
+                send(hwnd, LVM_SCROLL, scroll as usize, 0);
             }
         }
-        InvalidateRect(hwnd, null_mut(), 0);
     }
 }
 
@@ -200,6 +244,7 @@ impl Grid {
 pub(crate) trait MountedGrid {
     fn report(&self) -> &ListView;
     fn report_mut(&mut self) -> &mut ListView;
+    #[allow(clippy::too_many_arguments)] // The subtree, its native list, the surface font and state.
     fn sync(
         &mut self,
         tree: &Tree,
@@ -208,6 +253,7 @@ pub(crate) trait MountedGrid {
         font: HFONT,
         dpi: u32,
         enabled: bool,
+        delta: Option<&Delta>,
     ) -> Result<()>;
     fn resolve(&self, intent: Intent) -> Option<(u32, Listener, String)>;
     fn accepts_paste(&self) -> bool;
@@ -240,6 +286,8 @@ pub(crate) trait MountedGrid {
     fn error(&self, row: usize, column: usize) -> &str;
     fn active(&self, row: usize, column: usize) -> bool;
     fn status_text(&self) -> String;
+    /// The status line, once arrange has created it.
+    fn status(&self) -> Option<HWND>;
     fn arrange(
         &mut self,
         hwnd: HWND,
@@ -248,7 +296,13 @@ pub(crate) trait MountedGrid {
         status_height: i32,
     ) -> Result<HWND>;
     fn position_editor(&mut self, hwnd: HWND, window: HWND);
+    /// The in-place editor while a cell is being edited.
+    fn editor(&self) -> Option<HWND>;
     fn draw(&self, hwnd: HWND, details: &NMCUSTOMDRAW) -> isize;
+    /// Check that the patched automation table holds exactly what a table
+    /// built from every mounted cell would.
+    #[cfg(test)]
+    fn check_automation(&self) -> std::result::Result<(), String>;
 }
 
 type GridFactory = fn() -> Box<dyn MountedGrid>;
@@ -261,6 +315,12 @@ thread_local! {
 extern "C" fn roc_windows_register_grid() -> u8 {
     FACTORY.set(Some(|| Box::new(Grid::default())));
     0
+}
+
+/// Enable data grids on this thread, as `Win.Features.grid!` does.
+#[cfg(test)]
+pub(crate) fn enable_for_tests() {
+    roc_windows_register_grid();
 }
 
 pub(crate) fn mount() -> Result<Box<dyn MountedGrid>> {
@@ -287,49 +347,118 @@ impl MountedGrid for Grid {
         font: HFONT,
         dpi: u32,
         enabled: bool,
+        delta: Option<&Delta>,
     ) -> Result<()> {
-        let desired = Report::read_grid(tree, key)?;
-        let mut cells = BTreeMap::new();
+        let update = self.report.read(tree, key, true, delta)?;
         let paste = tree.mounted_event(key, "grid-paste");
-        for (row, data) in desired.rows.iter().enumerate() {
-            for (column, &cell) in data.mounted.iter().enumerate() {
+        let old = &self.report.projection().rows;
+        let full = update.columns.is_some();
+        // The rows read again, and the rows they replace.
+        let replaced = &old[update.start..update.start + update.removed];
+        let rewritten_old = update.rewritten.iter().map(|(index, row)| {
+            let at = if *index < update.start {
+                *index
+            } else {
+                *index + update.removed - update.rows.len()
+            };
+            (&old[at], row)
+        });
+        let rows_moved = replaced.len() != update.rows.len()
+            || replaced
+                .iter()
+                .zip(&update.rows)
+                .chain(rewritten_old.clone())
+                .any(|(before, after)| {
+                    before.mount != after.mount || before.mounted != after.mounted
+                });
+        let gone: Vec<Key> = replaced
+            .iter()
+            .chain(rewritten_old.map(|(before, _)| before))
+            .flat_map(|row| row.mounted.iter().copied())
+            .collect();
+        let mut fresh = Vec::new();
+        let read = update
+            .rows
+            .iter()
+            .chain(update.rewritten.iter().map(|(_, row)| row));
+        for row in read {
+            for (column, &cell) in row.mounted.iter().enumerate() {
                 let feedback = tree.node(cell).attr("feedback").unwrap_or("");
                 if feedback.contains('\0') {
                     return Err("grid feedback contains a NUL".into());
                 }
-                cells.insert(
+                fresh.push((
                     cell,
                     Metadata {
-                        position: (row, column),
+                        row: row.mount,
+                        column,
                         commit: tree.mounted_event(cell, "grid-commit"),
                         feedback: feedback.into(),
                     },
-                );
+                ));
             }
         }
-        if self.report.projection() != &desired
-            || self.cells != cells
-            || self.paste != paste
-            || self.enabled != enabled
-        {
-            self.revision = self.revision.wrapping_add(1);
+        // The first row once the update applies, for a default active cell.
+        let first = update
+            .rewritten
+            .iter()
+            .find(|(index, _)| *index == 0)
+            .map(|(_, row)| row)
+            .or_else(|| match update.start {
+                0 => update.rows.first().or_else(|| old.get(update.removed)),
+                _ => old.first(),
+            })
+            .and_then(|row| row.mounted.first().copied());
+
+        let painted = self.range_rect(hwnd);
+        let mut left: BTreeMap<Key, Metadata> = gone
+            .iter()
+            .filter_map(|cell| Some((*cell, self.cells.remove(cell)?)))
+            .collect();
+        let mut meta_changed = false;
+        let mut read_cells = Vec::with_capacity(fresh.len());
+        for (cell, meta) in fresh {
+            meta_changed |= left.remove(&cell).as_ref() != Some(&meta);
+            self.cells.insert(cell, meta);
+            read_cells.push(cell);
         }
-        self.cells = cells;
-        self.paste = paste;
+        meta_changed |= !left.is_empty();
         self.active = self
             .active
             .filter(|key| self.cells.contains_key(key))
-            .or_else(|| desired.rows.first()?.mounted.first().copied());
+            .or(first);
         self.selection = self
             .selection
             .filter(|(anchor, end)| self.cells.contains_key(anchor) && self.cells.contains_key(end))
             .or_else(|| self.active.map(|active| (active, active)));
+        // A grid row's key is its element's key.
         let selected = self
             .active
             .and_then(|key| self.cells.get(&key))
-            .map(|meta| desired.rows[meta.position.0].key.clone());
-        self.report
-            .sync(hwnd, font, dpi, desired, selected.as_deref())?;
+            .map(|meta| meta.row.to_string());
+        let native_changed = self
+            .report
+            .apply(hwnd, font, dpi, update, selected.as_deref())?;
+        let restructured = native_changed || meta_changed || rows_moved;
+        if restructured || self.paste != paste || self.enabled != enabled {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.paste = paste;
+        // A full read may have changed the headers, so the table is built
+        // again; otherwise only the rows and cells read are patched in.
+        if full {
+            if restructured {
+                self.table = None;
+            }
+        } else if let Some(table) = &self.table
+            && let Some(patched) =
+                self.patch_table(table, rows_moved, &read_cells, left.into_keys())
+        {
+            self.table = Some(patched);
+        }
+        if restructured {
+            self.repaint_range(hwnd, painted);
+        }
         self.enabled = enabled;
         if let Some(editing) = &self.editing
             && self.editable(editing.cell.key).as_ref() != Some(&editing.cell)
@@ -431,14 +560,11 @@ impl MountedGrid for Grid {
     }
 
     fn font(&self, font: HFONT) {
-        // SAFETY: These optional surface windows live on the UI thread.
-        unsafe {
-            if let Some(editing) = &self.editing {
-                SendMessageW(editing.handle, WM_SETFONT, font as usize, 1);
-            }
-            if !self.status.is_null() {
-                SendMessageW(self.status, WM_SETFONT, font as usize, 1);
-            }
+        if let Some(editing) = &self.editing {
+            crate::native::set_font(editing.handle, font, true);
+        }
+        if !self.status.is_null() {
+            crate::native::set_font(self.status, font, true);
         }
     }
 
@@ -454,7 +580,10 @@ impl MountedGrid for Grid {
     ) -> Result<()> {
         let anchor = self.report.projection().rows[start.0].mounted[start.1];
         self.move_to(hwnd, end.0, end.1)?;
+        // Measure the old range after any scroll the move made.
+        let before = self.range_rect(hwnd);
         self.selection = self.active.map(|end| (anchor, end));
+        self.repaint_range(hwnd, before);
         Ok(())
     }
 
@@ -490,7 +619,7 @@ impl MountedGrid for Grid {
         else {
             return Ok(None);
         };
-        let (row, column) = cell.position;
+        let (row, column) = self.place(cell);
         match action.operation {
             Operation::SetValue(text) => {
                 return Ok(self
@@ -536,88 +665,51 @@ impl MountedGrid for Grid {
                 let vertical = scroll_axis(hwnd, SB_VERT);
                 let row_height =
                     subitem_rect(hwnd, 0, 0).map_or(1, |rect| (rect.bottom - rect.top).max(1));
-                // SAFETY: Report-mode horizontal scrolling uses device pixels and vertical scrolling uses row heights.
-                unsafe {
-                    SendMessageW(
-                        hwnd,
-                        LVM_SCROLL,
-                        (x - horizontal.position) as usize,
-                        ((y - vertical.position) * row_height) as isize,
-                    )
-                };
+                // Report-mode horizontal scrolling uses device pixels and
+                // vertical scrolling uses row heights.
+                send(
+                    hwnd,
+                    LVM_SCROLL,
+                    (x - horizontal.position) as usize,
+                    ((y - vertical.position) * row_height) as isize,
+                );
             }
         }
         Ok(None)
     }
 
     fn publish_automation(&mut self, hwnd: HWND) {
-        let Some(automation) = &self.automation else {
+        if self.automation.is_none() {
             return;
-        };
-        let report = self.report.projection();
-        // SAFETY: This native control and its header live on our UI thread.
-        let (header, first, limit, focus) = unsafe {
-            let first = SendMessageW(hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-            let count = SendMessageW(hwnd, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize;
-            (
-                SendMessageW(hwnd, LVM_GETHEADER, 0, 0) as HWND,
-                first,
-                first.saturating_add(count).saturating_add(1),
-                GetFocus(),
-            )
-        };
-        let headers = report
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(column, info)| {
-                let mut rect = RECT::default();
-                // SAFETY: The header fills this RECT for its current column.
-                unsafe {
-                    if SendMessageW(header, HDM_GETITEMRECT, column, address(&mut rect)) != 0 {
-                        MapWindowPoints(header, null_mut(), (&mut rect as *mut RECT).cast(), 2);
-                    }
-                }
-                (info.heading.clone(), rect_to_uia(rect))
-            })
-            .collect();
-        let mut rows = Vec::with_capacity(report.rows.len());
-        let mut cells = BTreeMap::new();
-        for (row, rendered) in report.rows.iter().enumerate() {
-            rows.push(automation::Row {
-                key: rendered.mount,
-                cells: rendered.mounted.clone(),
-            });
-            for (column, &key) in rendered.mounted.iter().enumerate() {
-                let meta = &self.cells[&key];
-                let mut bounds = windows::Win32::UI::Accessibility::UiaRect::default();
-                if (first..limit).contains(&row)
-                    && let Some(mut rect) = visible_rect(hwnd, row, column)
-                {
-                    // SAFETY: Map the live cell's client RECT to screen coordinates.
-                    unsafe {
-                        MapWindowPoints(hwnd, null_mut(), (&mut rect as *mut RECT).cast(), 2)
-                    };
-                    bounds = rect_to_uia(rect);
-                }
-                cells.insert(
-                    key,
-                    automation::Cell {
-                        row,
-                        column,
-                        value: rendered.cells[column].clone(),
-                        feedback: meta.feedback.clone(),
-                        read_only: meta.commit.is_none(),
-                        bounds,
-                    },
-                );
-            }
         }
-        automation.update(Snapshot {
+        // The table changes only with the grid's rows, cells, values and
+        // feedback, and each sync patches it with only what changed.
+        // Geometry is a handful of queries per column.
+        let table = match &self.table {
+            Some(table) => table.clone(),
+            None => {
+                let table = Arc::new(self.automation_table());
+                self.table = Some(table.clone());
+                table
+            }
+        };
+        let columns = self.report.projection().columns.len();
+        let rows = self.report.projection().rows.len();
+        let geometry = geometry(hwnd, columns, rows);
+        let geometry = match &self.geometry {
+            Some(last) if **last == geometry => last.clone(),
+            _ => {
+                let geometry = Arc::new(geometry);
+                self.geometry = Some(geometry.clone());
+                geometry
+            }
+        };
+        // SAFETY: GetFocus reads this UI thread's focus.
+        let focus = unsafe { GetFocus() };
+        let snapshot = Snapshot {
             name: self.automation_name.clone(),
-            headers,
-            rows,
-            cells,
+            table,
+            geometry,
             bounds: rect_to_uia(win_rect(hwnd)),
             active: self.active,
             range: self.range(),
@@ -628,7 +720,10 @@ impl MountedGrid for Grid {
                 .as_ref()
                 .map(|editing| editing.automation(focus)),
             scroll: [scroll_axis(hwnd, SB_HORZ), scroll_axis(hwnd, SB_VERT)],
-        });
+        };
+        if let Some(automation) = &self.automation {
+            automation.update(snapshot);
+        }
     }
 
     fn refresh_automation_interaction(&self, hwnd: HWND) {
@@ -648,7 +743,8 @@ impl MountedGrid for Grid {
         let Some(meta) = self.active.and_then(|id| self.cells.get(&id)) else {
             return Ok(());
         };
-        let (row, column) = meta.position;
+        let position = self.place(meta);
+        let (row, column) = position;
         let (row, column) = match key {
             VK_LEFT => (row, column.saturating_sub(1)),
             VK_RIGHT => (row, (column + 1).min(report.columns.len() - 1)),
@@ -658,7 +754,7 @@ impl MountedGrid for Grid {
         };
         let start = if extend {
             self.selection
-                .map_or(meta.position, |(anchor, _)| self.cells[&anchor].position)
+                .map_or(position, |(anchor, _)| self.place(&self.cells[&anchor]))
         } else {
             (row, column)
         };
@@ -670,8 +766,8 @@ impl MountedGrid for Grid {
             pt: point,
             ..LVHITTESTINFO::default()
         };
-        // SAFETY: The report reads the point and writes the provided hit record.
-        let index = unsafe { SendMessageW(hwnd, LVM_SUBITEMHITTEST, 0, address(&mut hit)) };
+        // The report reads the point and writes the provided hit record.
+        let index = send(hwnd, LVM_SUBITEMHITTEST, 0, address(&mut hit));
         if index < 0 || hit.iSubItem < 0 {
             return Ok(false);
         }
@@ -699,7 +795,7 @@ impl MountedGrid for Grid {
             SendMessageW(handle, EM_LIMITTEXT, TEXT_LIMIT, 0);
             SendMessageW(handle, EM_SETSEL, 0, -1);
         }
-        let (_, column) = self.cells[&cell.key].position;
+        let column = self.cells[&cell.key].column;
         let mut name = None;
         NativeName::annotate(
             handle,
@@ -794,9 +890,8 @@ impl MountedGrid for Grid {
             cchTextMax: size as i32,
             ..LVITEMW::default()
         };
-        // SAFETY: The report writes within the buffer described by this LVITEMW.
-        let used =
-            unsafe { SendMessageW(hwnd, LVM_GETITEMTEXTW, row, address(&mut item)) } as usize;
+        // The report writes within the buffer described by this LVITEMW.
+        let used = send(hwnd, LVM_GETITEMTEXTW, row, address(&mut item)) as usize;
         String::from_utf16_lossy(&utf16[..used.min(utf16.len())])
     }
 
@@ -809,9 +904,13 @@ impl MountedGrid for Grid {
         self.active == Some(self.report.projection().rows[row].mounted[column])
     }
 
+    fn status(&self) -> Option<HWND> {
+        (!self.status.is_null()).then_some(self.status)
+    }
+
     fn status_text(&self) -> String {
         let mut status = if let Some(meta) = self.active.and_then(|key| self.cells.get(&key)) {
-            let (row, column) = meta.position;
+            let (row, column) = self.place(meta);
             let heading = &self.report.projection().columns[column].heading;
             if meta.feedback.is_empty() {
                 format!("Row {} · {heading}", row + 1)
@@ -847,17 +946,15 @@ impl MountedGrid for Grid {
         // SAFETY: A RECT contains two adjacent POINT values.
         unsafe { MapWindowPoints(null_mut(), window, (&mut rect as *mut RECT).cast(), 2) };
         let status = self.status_text();
-        if window_text(self.status) != status {
+        if self.status_written != status {
             set_text(self.status, &status);
+            self.status_written = status;
         }
-        let after = if self.editing.is_some() {
-            HWND_TOP
-        } else {
-            hwnd
-        };
+        // The status line follows the grid in the sibling (and tab) order
+        // so the surface's arrange chain stays intact while editing too.
         position(
             self.status,
-            after,
+            hwnd,
             rect.left,
             rect.bottom,
             rect.right - rect.left,
@@ -872,24 +969,34 @@ impl MountedGrid for Grid {
         let Some(editing) = &self.editing else {
             return;
         };
-        let rect = self
-            .cells
-            .get(&editing.cell.key)
-            .and_then(|meta| visible_rect(hwnd, meta.position.0, meta.position.1));
+        let rect = self.cells.get(&editing.cell.key).and_then(|meta| {
+            let (row, column) = self.place(meta);
+            visible_rect(hwnd, row, column)
+        });
         let Some(mut rect) = rect else {
             self.cancel(hwnd, true);
             return;
         };
         // SAFETY: Both windows are on this thread, and the RECT contains two POINTs.
         unsafe { MapWindowPoints(hwnd, window, (&mut rect as *mut RECT).cast(), 2) };
+        // Keep the editor directly above the grid, where arrange expects it.
+        // SAFETY: The grid and editor are live siblings on this thread.
+        let above = match unsafe { GetWindow(hwnd, GW_HWNDPREV) } {
+            previous if previous == editing.handle => unsafe { GetWindow(previous, GW_HWNDPREV) },
+            previous => previous,
+        };
         position(
             editing.handle,
-            self.status,
+            if above.is_null() { HWND_TOP } else { above },
             rect.left,
             rect.top,
             rect.right - rect.left,
             rect.bottom - rect.top,
         );
+    }
+
+    fn editor(&self) -> Option<HWND> {
+        self.editing.as_ref().map(|editing| editing.handle)
     }
 
     fn draw(&self, hwnd: HWND, details: &NMCUSTOMDRAW) -> isize {
@@ -909,6 +1016,42 @@ impl MountedGrid for Grid {
             _ => CDRF_DODEFAULT as isize,
         }
     }
+
+    #[cfg(test)]
+    fn check_automation(&self) -> std::result::Result<(), String> {
+        let Some(table) = &self.table else {
+            return Ok(());
+        };
+        let fresh = self.automation_table();
+        if table.headers != fresh.headers {
+            return Err("the patched table's headers differ".into());
+        }
+        if table.rows != fresh.rows {
+            return Err(format!(
+                "patched rows {:?}, fresh rows {:?}",
+                table.rows, fresh.rows
+            ));
+        }
+        let cells = |table: &Table| -> Vec<(Key, automation::Cell)> {
+            table
+                .cells
+                .iter()
+                .map(|(key, cell)| (key, cell.clone()))
+                .collect()
+        };
+        let (patched, fresh) = (cells(table), cells(&fresh));
+        if patched != fresh {
+            return Err(format!("patched cells {patched:?}, fresh cells {fresh:?}"));
+        }
+        for (row, data) in table.rows.iter().enumerate() {
+            for &cell in data.cells.iter() {
+                if table.row_of(&table.cells[&cell]) != row {
+                    return Err(format!("cell {cell} is not in row {row}"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Grid {
@@ -919,6 +1062,166 @@ impl Drop for Grid {
             unsafe { DestroyWindow(self.status) };
         }
     }
+}
+
+impl Grid {
+    fn automation_table(&self) -> Table {
+        let report = self.report.projection();
+        let headers = report
+            .columns
+            .iter()
+            .map(|column| column.heading.clone())
+            .collect();
+        let mut rows = Vec::with_capacity(report.rows.len());
+        let mut cells = BTreeMap::new();
+        for rendered in &report.rows {
+            rows.push(automation::Row {
+                key: rendered.mount,
+                cells: rendered.mounted.as_slice().into(),
+            });
+            for &key in &rendered.mounted {
+                crate::work::count(crate::work::Op::UiaSnapshot);
+                cells.insert(key, self.automation_cell(key));
+            }
+        }
+        Table::new(headers, rows, cells)
+    }
+
+    /// The automation cell of a mounted cell.
+    fn automation_cell(&self, key: Key) -> automation::Cell {
+        let meta = &self.cells[&key];
+        let (row, column) = self.place(meta);
+        automation::Cell {
+            row_key: meta.row,
+            column,
+            value: self.text(row, column).into(),
+            feedback: meta.feedback.clone(),
+            read_only: meta.commit.is_none(),
+        }
+    }
+
+    /// The automation table with the cells a sync read again, the cells
+    /// that left and, when rows moved, the new row order. Only cells whose
+    /// value, feedback or editability changed are copied (data-3). None
+    /// when nothing the table holds changed.
+    fn patch_table(
+        &self,
+        table: &Table,
+        rows_moved: bool,
+        read: &[Key],
+        left: impl Iterator<Item = Key>,
+    ) -> Option<Arc<Table>> {
+        let rows = rows_moved.then(|| {
+            self.report
+                .projection()
+                .rows
+                .iter()
+                .map(|row| automation::Row {
+                    key: row.mount,
+                    cells: table
+                        .row_cells(row.mount)
+                        .filter(|cells| cells[..] == row.mounted[..])
+                        .cloned()
+                        .unwrap_or_else(|| row.mounted.as_slice().into()),
+                })
+                .collect()
+        });
+        let mut edits: Vec<_> = left.map(|key| (key, None)).collect();
+        for &key in read {
+            let cell = self.automation_cell(key);
+            if table.cells.get(&key) != Some(&cell) {
+                edits.push((key, Some(cell)));
+            }
+        }
+        (rows.is_some() || !edits.is_empty()).then(|| Arc::new(table.patch(rows, edits)))
+    }
+}
+
+/// Read where the grid's columns, rows and headers are: two queries per
+/// column and a few for the whole list.
+fn geometry(hwnd: HWND, columns: usize, rows: usize) -> Geometry {
+    let header = send(hwnd, LVM_GETHEADER, 0, 0) as HWND;
+    let headers = (0..columns)
+        .map(|column| {
+            let mut rect = RECT::default();
+            if send(header, HDM_GETITEMRECT, column, address(&mut rect)) != 0 {
+                // SAFETY: The header and RECT are live; two points map a RECT.
+                unsafe { MapWindowPoints(header, null_mut(), (&mut rect as *mut RECT).cast(), 2) };
+            }
+            (rect.left, rect.top, rect.right, rect.bottom)
+        })
+        .collect();
+    let first = send(hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    let mut client = RECT::default();
+    // SAFETY: The report is a live HWND and the RECT is writable.
+    unsafe { GetClientRect(hwnd, &mut client) };
+    let header_rect = win_rect(header);
+    // Map one point at a time: two points would be read as a RECT and
+    // reordered in a mirrored window.
+    let mut origin = [POINT::default(), POINT { x: 1, y: 0 }];
+    for point in &mut origin {
+        // SAFETY: The POINT is writable and both windows are on this thread.
+        unsafe { MapWindowPoints(hwnd, null_mut(), point, 1) };
+    }
+    let spans: Vec<RECT> = if first < rows {
+        (0..columns)
+            .map_while(|column| subitem_rect(hwnd, first, column))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (top, height) = spans
+        .first()
+        .map_or((0, 0), |rect| (rect.top, rect.bottom - rect.top));
+    Geometry {
+        origin: (origin[0].x, origin[0].y, origin[1].x - origin[0].x),
+        client: (client.left, client.right, client.bottom),
+        header: header_rect.bottom - header_rect.top,
+        first,
+        top,
+        height,
+        columns: spans.iter().map(|rect| (rect.left, rect.right)).collect(),
+        headers,
+    }
+}
+
+/// Compare each cell's rectangle derived from `geometry` with the one the
+/// grid used to query per cell (data-3's eager snapshot), and return how
+/// many cells were on screen.
+#[cfg(test)]
+pub(crate) fn derived_bounds_match_queried(
+    hwnd: HWND,
+    rows: usize,
+    columns: usize,
+) -> std::result::Result<usize, String> {
+    let derived = geometry(hwnd, columns, rows);
+    let first = send(hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    let count = send(hwnd, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize;
+    let limit = first.saturating_add(count).saturating_add(1);
+    let edges = |r: windows::Win32::UI::Accessibility::UiaRect| (r.left, r.top, r.width, r.height);
+    let mut visible = 0;
+    for row in 0..rows {
+        for column in 0..columns {
+            let mut queried = windows::Win32::UI::Accessibility::UiaRect::default();
+            if (first..limit).contains(&row)
+                && let Some(mut rect) = visible_rect(hwnd, row, column)
+            {
+                // SAFETY: Map the live cell's client RECT to screen coordinates.
+                unsafe { MapWindowPoints(hwnd, null_mut(), (&mut rect as *mut RECT).cast(), 2) };
+                queried = rect_to_uia(rect);
+                visible += 1;
+            }
+            let cell = derived.cell(row, column);
+            if edges(cell) != edges(queried) {
+                return Err(format!(
+                    "cell ({row}, {column}) with top row {first}: derived {:?}, queried {:?}",
+                    edges(cell),
+                    edges(queried)
+                ));
+            }
+        }
+    }
+    Ok(visible)
 }
 
 fn win_rect(hwnd: HWND) -> RECT {
@@ -934,14 +1237,12 @@ fn subitem_rect(hwnd: HWND, row: usize, column: usize) -> Option<RECT> {
         left: LVIR_BOUNDS as i32,
         ..RECT::default()
     };
-    // SAFETY: The report takes a row index and writable RECT with input members.
-    unsafe {
-        if SendMessageW(hwnd, LVM_GETSUBITEMRECT, row, address(&mut rect)) == 0 {
-            return None;
-        }
-        if column == 0 {
-            rect.right = rect.left + SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
-        }
+    // The report takes a row index and writable RECT with input members.
+    if send(hwnd, LVM_GETSUBITEMRECT, row, address(&mut rect)) == 0 {
+        return None;
+    }
+    if column == 0 {
+        rect.right = rect.left + send(hwnd, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
     }
     Some(rect)
 }
@@ -952,7 +1253,7 @@ fn visible_rect(hwnd: HWND, row: usize, column: usize) -> Option<RECT> {
     // SAFETY: The report is a live HWND and the RECT is writable.
     let header = unsafe {
         GetClientRect(hwnd, &mut client);
-        SendMessageW(hwnd, LVM_GETHEADER, 0, 0) as HWND
+        send(hwnd, LVM_GETHEADER, 0, 0) as HWND
     };
     let header = win_rect(header);
     rect.left = rect.left.max(client.left);
@@ -970,7 +1271,7 @@ fn range_rect(hwnd: HWND, top: usize, left: usize, bottom: usize, right: usize) 
     // SAFETY: The report HWND is live and provides a writable client RECT.
     let header = unsafe {
         GetClientRect(hwnd, &mut client);
-        SendMessageW(hwnd, LVM_GETHEADER, 0, 0) as HWND
+        send(hwnd, LVM_GETHEADER, 0, 0) as HWND
     };
     let header = win_rect(header);
     let rect = RECT {
@@ -980,6 +1281,11 @@ fn range_rect(hwnd: HWND, top: usize, left: usize, bottom: usize, right: usize) 
         bottom: last.bottom.min(client.bottom),
     };
     (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+}
+
+/// Send a list view or header message for the grid, counted as list work.
+fn send(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
+    crate::native::send(crate::work::Op::ListMessage, hwnd, message, wparam, lparam)
 }
 
 fn address<T>(value: &mut T) -> isize {

@@ -43,9 +43,18 @@ mod grid;
 #[cfg(windows)]
 mod grid_clipboard;
 #[cfg(any(test, windows))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod layout;
+#[cfg(any(test, windows))]
 mod list_view;
 #[cfg(windows)]
 mod modal;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+mod native_snapshot;
+#[cfg(test)]
+mod oracle;
 #[cfg(windows)]
 mod picture;
 #[cfg(any(test, windows))]
@@ -77,8 +86,14 @@ mod spec_regional;
 mod style;
 #[cfg(any(test, windows))]
 mod surface_input;
+#[cfg(all(test, windows))]
+mod sync_differential;
 #[cfg(any(test, windows))]
 mod taskbar;
+#[cfg(all(test, windows))]
+mod test_host;
+#[cfg(windows)]
+mod theme;
 #[cfg(any(test, windows))]
 mod toolbar;
 #[cfg(any(test, windows))]
@@ -99,6 +114,11 @@ mod window_icons;
 mod windows;
 #[cfg(any(test, windows))]
 pub(crate) mod wire;
+#[cfg(test)]
+mod wire_builder;
+#[cfg(any(test, windows))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod work;
 
 #[cfg(any(test, windows))]
 pub(crate) type Result<T> = std::result::Result<T, String>;

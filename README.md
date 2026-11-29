@@ -6,7 +6,7 @@ The platform targets Windows x64 and ARM64. See the [Windows validation checklis
 
 ## Create an app
 
-Install the [Roc nightly for 0.0.1](https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8) as `roc`. From the [platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases), copy the URL of the `windows-VERSION-HASH.tar.zst` CLI bundle and set `$env:WINDOWS_TOOL_URL` to it in PowerShell.
+Install the [Roc nightly for 0.1.0](https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8) as `roc`. From the [platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases), copy the URL of the `windows-VERSION-HASH.tar.zst` CLI bundle and set `$env:WINDOWS_TOOL_URL` to it in PowerShell.
 
 ```powershell
 roc $env:WINDOWS_TOOL_URL -- init my-app
@@ -59,6 +59,15 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       <a href="examples/workers/"><strong>Workers</strong></a><br>
       Reconcile stock counts in a background worker.
     </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="examples/appearance/"><img src="docs/images/appearance.gif" width="100%" alt="Appearance switches between light and dark mode and the example themes"></a><br>
+      <a href="examples/appearance/"><strong>Appearance</strong></a><br>
+      Switch mode and theme and watch the window restyle.
+    </td>
+    <td width="33%" valign="top"></td>
+    <td width="33%" valign="top"></td>
   </tr>
 </table>
 

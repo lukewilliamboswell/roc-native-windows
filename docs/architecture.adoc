@@ -21,6 +21,110 @@ worker retains textures and coalesces pending changes for each view.
 It reads back the committed frame for compositing in the native child
 window. Screenshots and recordings use that same frame.
 
+[#incremental-sync]
+=== Incremental sync
+
+The wire tree records what each batch of commands changed
+(`Tree::changes`): the nodes created or changed in value, and the parents
+whose children changed. Every node also carries the newest revision of
+any change below it. After a batch, `SurfaceRegistry::sync_changed`
+skips every window whose declaration has no newer change, so editing one
+window leaves the others alone. In a window it changes, `Surface::sync_changed`
+does work in proportion to the change:
+
+* It syncs only the changed and created nodes and the parents whose
+  children changed. A text change syncs the control that shows the text.
+  A change inside a list, grid, tree, option list, toolbar or shader
+  syncs that control, which reads its own rows. A collection whose
+  subtree revision is unchanged since its last read skips its rows.
+* It restyles every control only when the palette changes. Otherwise it
+  restyles the synced controls. A panel whose background changes
+  restyles its subtree too, since its children sit on that colour.
+* It lays the window out again only when a synced node's layout
+  description changes: its text, label, children, visibility, size
+  attributes, font or native metrics. The layout then reuses every
+  measurement and placement except those of the changed nodes and their
+  ancestors. A column places only its changed children, and the children
+  after them only while a height change moves them. A changed leaf outside
+  a row that measures as it did changes nothing above it, so only the leaf
+  is placed. Arrange then moves only the controls whose placement or place
+  in tab order changed. A resize, a DPI or font change, or a change made
+  outside a sync, such as a data grid's status line, lays the window out
+  from scratch.
+* `SetWindowPos` clamps a child's top to 16 bits, so in content taller
+  than about 32,000 pixels a control far from the page is parked at the
+  clamp. The surface records where its layout wants it, and a scroll that
+  brings it within reach moves it there.
+* It saves and restores focus only when a node's children change or the
+  focused control or one of its ancestors changes.
+
+Raster updates land before the batch's one sync. An image whose pixels
+arrive shows them at its laid-out size, and the sync visits nothing else
+in the window.
+
+The full walk, `Surface::sync`, is the reference. It visits every node,
+restyles every control and lays the window out again. A surface's first
+sync uses it, and so do the spec verify mode's fresh twins.
+`ROC_WINDOWS_FULL_SYNC=1` makes every batch use it, to tell an
+incremental sync bug from an app bug or to measure what incremental sync
+saves. The differential test in `host/src/sync_differential.rs` and the
+spec verify mode check that both give the same native state. See
+xref:contributing.adoc#host-oracles[Check the host against oracles].
+
+[#event-pump]
+=== The event pump
+
+Effect answers, progress reports, timer ticks and worker results queue
+for the UI thread, and a pump on a 15 ms timer delivers them. Each one
+is still its own Roc turn, delivered in order. A turn that only changes
+text, attributes or effects defers its native sync, so all such turns in
+one pump tick share one sync at the end of the tick. A turn that adds,
+removes or moves nodes or listeners, asks for a reference, or attaches a
+raster syncs at once, as before. The tree and the native windows end in
+the same state either way. Turns from user input still sync one by one.
+
+The pump stops its timer after a few idle ticks. Any window message,
+turn, running effect, timer, queued storage write, image or shader job
+keeps it running or starts it again. Effect threads post a wake-up when
+they finish.
+
+Effects run on their own threads, at most 32 admitted at once. More wait
+in a queue, and only a full queue of 1024 refuses one. Specs use the same
+policy, with the pool size from `setup-worker-pool`. Cancelling an effect
+frees its slot at once. A cancelled HTTP request closes its WinHTTP
+request handle, so its thread stops instead of waiting out the timeout.
+
+A raster update keeps the current picture until the replacement is
+ready, and a shader keeps its last frame while a new texture renders.
+
+The image queue never refuses work, so no number of images can fail an
+app. Each image has at most one pending source and one pending resize.
+A newer input for an image replaces its older one before the worker
+shows it, so the queue holds only the latest input of each mounted
+image. The worker takes jobs oldest first. The jobs one native sync
+queues form a batch, and the pump publishes a batch once the worker has
+finished all of it. Each image then shows once, and the whole batch
+lands in one native sync however the worker's timing falls. A batch
+still running after 100 ms shows what is ready, so a very large batch
+still makes progress. The bind turns of newly mounted images share one
+sync, like queued answers do, so mounting R images costs a fixed number
+of syncs and O(R) bridge work.
+
+[#local-storage]
+=== Local storage and Save As
+
+Local storage writes and removals run on one background thread. A read
+sees the latest write at once. The thread writes keys in the order of
+their last update, and writes only the last value of a key that changed
+several times while it was busy. Each write is staged, flushed and
+renamed into place. Normal exit waits for queued writes, so a killed
+process can lose the last moments' writes. A failed write is reported on
+stderr instead of stopping the app, and its value stays visible to reads
+for the rest of the session.
+
+Save As shows its picker on the UI thread and copies the file on a
+worker. A failed copy shows its error once the copy ends.
+
 [#native-linking]
 == Link native features at startup
 

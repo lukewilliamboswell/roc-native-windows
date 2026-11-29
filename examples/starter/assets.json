@@ -1,4 +1,5 @@
 {
-  "app-art": "reading-list.bmp",
-  "app-icon": "reading-list.ico"
+  "app-art": "reading-list.png",
+  "app-icon": "reading-list.ico",
+  "title-font": "fonts/CrimsonText-Bold.ttf"
 }

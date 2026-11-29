@@ -30,10 +30,29 @@ enum StartupState {
 struct Startup {
     position: StartupPosition,
     state: StartupState,
+    /// The client width and height in DIP, or the system's default size.
+    size: Option<(u32, u32)>,
 }
 
+/// The largest startup client side in DIP.
+const MAX_STARTUP_SIDE: u32 = 16_384;
+
 impl Startup {
-    fn read(position: Option<&str>, state: Option<&str>) -> Result<Self> {
+    fn read(position: Option<&str>, state: Option<&str>, size: Option<&str>) -> Result<Self> {
+        let size = match size {
+            None | Some("system") => None,
+            Some(value) => {
+                let invalid = || "invalid startup window size".to_owned();
+                let (width, height) = value.split_once(',').ok_or_else(invalid)?;
+                let side = |text: &str| {
+                    text.parse::<u32>()
+                        .ok()
+                        .filter(|side| (1..=MAX_STARTUP_SIDE).contains(side))
+                        .ok_or_else(invalid)
+                };
+                Some((side(width)?, side(height)?))
+            }
+        };
         let position = match position {
             None | Some("system") => StartupPosition::System,
             Some("centered") => StartupPosition::Centered,
@@ -53,11 +72,15 @@ impl Startup {
             Some("fullscreen") => StartupState::Fullscreen,
             Some(_) => return Err("invalid startup window state".into()),
         };
-        Ok(Self { position, state })
+        Ok(Self {
+            position,
+            state,
+            size,
+        })
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Declaration {
     id: Key,
     wrapper: Option<Key>,
@@ -68,10 +91,179 @@ struct Declaration {
     startup: Startup,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct WindowPlan {
     managed: bool,
     declarations: Vec<Declaration>,
     scopes: BTreeMap<Key, Key>,
+    /// The nodes whose attributes or listeners the plan read. Tags and
+    /// child lists are covered by the tree's structure revision.
+    dependencies: Vec<Key>,
+}
+
+/// The last window plan, reused while every node the plan read is
+/// unchanged, so a batch that edits only content costs no plan walk
+/// (reconcile-9, wire-6). A batch that adds, removes or moves content
+/// nodes, and leaves the child lists of the declarations alone, updates
+/// the plan's scopes from the changed subtrees instead of reading it again.
+#[derive(Default)]
+pub(crate) struct PlanCache(Option<CachedPlan>);
+
+struct CachedPlan {
+    plan: WindowPlan,
+    previous_mode: Option<bool>,
+    structure: u64,
+    revision: u64,
+    /// What the plan read from each of `plan.dependencies`, in order.
+    signatures: Vec<u64>,
+    /// The child lists the plan's shape depends on: the root's, and every
+    /// dependency's but a window's content root.
+    shape: Vec<(Key, Vec<Key>)>,
+}
+
+impl CachedPlan {
+    /// Bring the scopes up to date after a structural change that kept the
+    /// plan's shape, visiting only subtrees changed since the plan was
+    /// current. `false` when the change needs a fresh read: a declaration
+    /// child list changed, or a window or dialog appeared in content.
+    fn rescope(&mut self, tree: &Tree) -> bool {
+        let shape_kept = self.shape.iter().all(|(key, children)| {
+            tree.contains(*key) && tree.node(*key).children.iter().eq(children.iter())
+        });
+        if !shape_kept || !self.plan.dependencies.iter().all(|&key| tree.contains(key)) {
+            return false;
+        }
+        let since = self.revision;
+        let mut scopes = std::mem::take(&mut self.plan.scopes);
+        scopes.retain(|&key, _| tree.contains(key));
+        let roots: Vec<(Key, Key)> = self
+            .plan
+            .declarations
+            .iter()
+            .map(|declaration| (declaration.content, declaration.id))
+            .collect();
+        let dependencies = &self.plan.dependencies;
+        let fits = roots.into_iter().all(|(content, owner)| {
+            rescope(tree, content, owner, since, dependencies, &mut scopes)
+        });
+        self.plan.scopes = scopes;
+        fits
+    }
+}
+
+/// Give every node below `key` changed since `since` the scope `owner`,
+/// as `WindowPlan::visit` would. `false` on a window or dialog the plan
+/// does not know.
+fn rescope(
+    tree: &Tree,
+    key: Key,
+    owner: Key,
+    since: u64,
+    dependencies: &[Key],
+    scopes: &mut BTreeMap<Key, Key>,
+) -> bool {
+    let node = tree.node(key);
+    if node.subtree_revision() <= since {
+        return true;
+    }
+    crate::work::count(crate::work::Op::PlanVisit);
+    if let Kind::Element(tag) = &node.kind {
+        match tag.as_str() {
+            "ui-window" | "ui-windows" => return false,
+            // A known dialog's body is its own declaration's content.
+            "ui-dialog" => return dependencies.contains(&key),
+            _ => {}
+        }
+    }
+    scopes.insert(key, owner);
+    node.children
+        .iter()
+        .all(|&child| rescope(tree, child, owner, since, dependencies, scopes))
+}
+
+/// What a window plan reads from a declaration node: every attribute but
+/// the appearance, which only the window's own sync reads, and its
+/// close-request listener. Tags and children are covered by the
+/// structure revision.
+fn signature(tree: &Tree, key: Key) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let node = tree.node(key);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (name, value) in &node.attrs {
+        if name != "appearance" {
+            (name, value).hash(&mut hasher);
+        }
+    }
+    format!("{:?}", tree.mounted_event(key, "close-request")).hash(&mut hasher);
+    hasher.finish()
+}
+
+impl PlanCache {
+    /// Make the cached plan current for `tree`, reading it again only when
+    /// something it depends on changed. A dependency newer than the plan
+    /// still counts as unchanged while what the plan reads from it is, so
+    /// an appearance change reads no plan. On error the old plan stays.
+    fn refresh(&mut self, tree: &Tree, previous_mode: Option<bool>) -> Result<()> {
+        if let Some(cached) = &mut self.0 {
+            // A plan read as the first one is stricter than a later read.
+            let mode = cached.previous_mode == previous_mode
+                || (cached.previous_mode.is_none() && previous_mode == Some(cached.plan.managed));
+            let structure = cached.structure == tree.structure_revision();
+            let read = |cached: &CachedPlan| {
+                cached
+                    .plan
+                    .dependencies
+                    .iter()
+                    .zip(&cached.signatures)
+                    .all(|(&key, &read)| {
+                        tree.contains(key)
+                            && (tree.node(key).revision() <= cached.revision
+                                || signature(tree, key) == read)
+                    })
+            };
+            if mode && read(cached) && (structure || cached.rescope(tree)) {
+                cached.structure = tree.structure_revision();
+                cached.revision = tree.revision();
+                return Ok(());
+            }
+        }
+        let plan = WindowPlan::read(tree, previous_mode)?;
+        let signatures = plan
+            .dependencies
+            .iter()
+            .map(|&key| signature(tree, key))
+            .collect();
+        let contents: BTreeSet<Key> = plan
+            .declarations
+            .iter()
+            .map(|declaration| declaration.content)
+            .collect();
+        let shape = std::iter::once(ROOT)
+            .chain(elements(tree, ROOT).map(|(key, _)| key))
+            .chain(plan.dependencies.iter().copied())
+            .filter(|key| !contents.contains(key))
+            .map(|key| (key, tree.node(key).children.iter().copied().collect()))
+            .collect();
+        self.0 = Some(CachedPlan {
+            plan,
+            previous_mode,
+            structure: tree.structure_revision(),
+            revision: tree.revision(),
+            signatures,
+            shape,
+        });
+        Ok(())
+    }
+
+    /// The plan of the last successful refresh.
+    fn plan(&self) -> Option<&WindowPlan> {
+        self.0.as_ref().map(|cached| &cached.plan)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn scopes(&self) -> Option<&BTreeMap<Key, Key>> {
+        self.plan().map(|plan| &plan.scopes)
+    }
 }
 
 impl WindowPlan {
@@ -89,6 +281,7 @@ impl WindowPlan {
             managed,
             declarations: Vec::new(),
             scopes: BTreeMap::new(),
+            dependencies: Vec::new(),
         };
         if let Some(collection) = collection {
             if roots.len() != 1 {
@@ -126,6 +319,18 @@ impl WindowPlan {
     }
 
     fn window(&mut self, tree: &Tree, id: Key, wrapper: Option<Key>, managed: bool) -> Result<()> {
+        if let Some(wrapper) = wrapper {
+            // The wrapper's own attributes and listeners, and its status bar
+            // and panes, which WindowDeclaration::read checks.
+            self.dependencies.push(wrapper);
+            for (child, tag) in elements(tree, wrapper) {
+                self.dependencies.push(child);
+                if tag == "ui-status-bar" {
+                    self.dependencies
+                        .extend(elements(tree, child).map(|(part, _)| part));
+                }
+            }
+        }
         let content = WindowDeclaration::read(tree, wrapper, ROOT)?.content;
         let title = match wrapper.and_then(|key| tree.node(key).attr("window-title")) {
             None | Some("app") => Title::App,
@@ -139,6 +344,7 @@ impl WindowPlan {
         let startup = Startup::read(
             wrapper.and_then(|key| tree.node(key).attr("startup-position")),
             wrapper.and_then(|key| tree.node(key).attr("startup-state")),
+            wrapper.and_then(|key| tree.node(key).attr("startup-size")),
         )?;
         self.declarations.push(Declaration {
             id,
@@ -160,6 +366,7 @@ impl WindowPlan {
         in_dialog: bool,
         dialogs: &mut BTreeSet<Key>,
     ) -> Result<()> {
+        crate::work::count(crate::work::Op::PlanVisit);
         let node = tree.node(key);
         match &node.kind {
             Kind::Element(tag) if tag == "ui-window" || tag == "ui-windows" => {
@@ -185,6 +392,7 @@ impl WindowPlan {
                         .into(),
                 );
                 let request = close_request(tree, key, true)?;
+                self.dependencies.push(key);
                 self.declarations.push(Declaration {
                     id: key,
                     wrapper: None,
@@ -218,7 +426,7 @@ fn close_request(tree: &Tree, key: Key, required: bool) -> Result<Option<Key>> {
 
 #[cfg(windows)]
 mod native {
-    use super::{Declaration, Startup, StartupPosition, StartupState, Title, WindowPlan};
+    use super::{Declaration, PlanCache, Startup, StartupPosition, StartupState, Title};
     use crate::Result;
     use crate::display_preferences::DisplayPreferences;
     use crate::modal::{self, Modal};
@@ -228,21 +436,28 @@ mod native {
     use crate::window::{create_window, window_proc};
     use crate::window_chrome::WindowDeclaration;
     use crate::window_icons::WindowIcons;
-    use crate::wire::{Key, ROOT, Tree};
+    use crate::wire::{Changes, Key, ROOT, Tree};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ops::{Deref, DerefMut};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
+    use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, GA_ROOT, GWL_STYLE, GetAncestor, GetWindowLongPtrW, GetWindowRect, IsWindow,
-        SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetWindowLongPtrW,
+        GetWindowRect, IsWindow, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, ShowWindow,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
     };
 
     fn place_startup(hwnd: HWND, startup: Startup) -> Result<()> {
+        if let Some((width, height)) = startup.size
+            && startup.state != StartupState::Fullscreen
+        {
+            size_client(hwnd, width, height)?;
+        }
         if startup.position == StartupPosition::System && startup.state != StartupState::Fullscreen
         {
             return Ok(());
@@ -296,7 +511,7 @@ mod native {
                 bounds.right = bounds.left + width;
                 bounds.bottom = bounds.top + height;
             }
-            if SetWindowPos(
+            if !crate::native::set_window_pos(
                 hwnd,
                 null_mut(),
                 bounds.left,
@@ -304,9 +519,39 @@ mod native {
                 bounds.right - bounds.left,
                 bounds.bottom - bounds.top,
                 flags,
-            ) == 0
-            {
+            ) {
                 return Err("could not place the startup window".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Give a window a client area of `width` by `height` DIP at its DPI.
+    fn size_client(hwnd: HWND, width: u32, height: u32) -> Result<()> {
+        // SAFETY: The validated HWND belongs to this thread and has yet to be shown.
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let scale = |value: u32| crate::view::scale(dpi, value as i32);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: scale(width),
+                bottom: scale(height),
+            };
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if AdjustWindowRectExForDpi(&mut rect, style & !WS_VSCROLL, 0, extended, dpi) == 0
+                || !crate::native::set_window_pos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            {
+                return Err("could not size the startup window".into());
             }
         }
         Ok(())
@@ -315,8 +560,9 @@ mod native {
     #[cfg(test)]
     #[test]
     fn startup_placement_respects_work_area_and_fullscreen_bounds() {
-        use windows_sys::Win32::Foundation::RECT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, IsWindowVisible};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, GetClientRect, IsWindowVisible,
+        };
         use windows_sys::core::w;
 
         // SAFETY: The test creates and checks a hidden HWND on this thread.
@@ -367,6 +613,36 @@ mod native {
             let x = work.left + (work.right - work.left - width) / 2;
             let y = work.top + (work.bottom - work.top - height) / 2;
             assert_eq!(rect(), (x, y, x + width, y + height));
+
+            place_startup(
+                hwnd,
+                Startup {
+                    size: Some((300, 200)),
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            let scale = |value| crate::view::scale(GetDpiForWindow(hwnd).max(96), value);
+            assert_eq!((client.right, client.bottom), (scale(300), scale(200)));
+            place_startup(
+                hwnd,
+                Startup {
+                    size: None,
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            crate::native::set_window_pos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                360,
+                280,
+                SWP_NOMOVE | SWP_NOZORDER,
+            );
 
             place_startup(
                 hwnd,
@@ -430,6 +706,9 @@ mod native {
         modal: Option<Modal>,
         title: String,
         window: OwnedWindow,
+        /// The tree revision this window last synced at. While its
+        /// declaration's subtree is no newer, nothing it shows changed.
+        synced: u64,
     }
 
     impl Drop for Mounted {
@@ -443,7 +722,7 @@ mod native {
     pub(crate) struct SurfaceRegistry {
         mounted: BTreeMap<Key, Mounted>,
         handles: BTreeMap<usize, Key>,
-        scope: BTreeMap<Key, Key>,
+        plans: PlanCache,
         order: Vec<Key>,
         pending_legacy: Option<OwnedWindow>,
         selected: Key,
@@ -466,7 +745,7 @@ mod native {
             Self {
                 mounted: BTreeMap::new(),
                 handles: BTreeMap::new(),
-                scope: BTreeMap::new(),
+                plans: PlanCache::default(),
                 order: Vec::new(),
                 pending_legacy: Some(window),
                 selected: ROOT,
@@ -495,11 +774,13 @@ mod native {
         }
 
         pub(crate) fn retiring_calendars(
-            &self,
+            &mut self,
             tree: &Tree,
             open: impl Iterator<Item = (Key, Key)>,
         ) -> Result<Vec<Key>> {
-            let plan = WindowPlan::read(tree, self.managed)?;
+            // The sync that follows in the same batch reuses this plan (wire-6).
+            self.plans.refresh(tree, self.managed)?;
+            let plan = self.plans.plan().expect("a refreshed plan");
             let blocked: BTreeSet<_> = plan
                 .declarations
                 .iter()
@@ -518,18 +799,34 @@ mod native {
                 .collect())
         }
 
+        /// Sync every window with the whole tree: the reference for
+        /// `sync_changed`, and what a fresh mount does.
         pub(crate) fn sync(&mut self, tree: &Tree) -> Result<()> {
+            self.sync_with(tree, None)
+        }
+
+        /// Sync the windows `changes` touch, each with only what changed in
+        /// it. A window whose declaration's subtree did not change since its
+        /// last sync, and whose appearance and rasters did not either, is
+        /// not visited at all (reconcile-9).
+        pub(crate) fn sync_changed(&mut self, tree: &Tree, changes: &Changes) -> Result<()> {
+            self.sync_with(tree, Some(changes))
+        }
+
+        fn sync_with(&mut self, tree: &Tree, changes: Option<&Changes>) -> Result<()> {
             if self.exited {
                 return Ok(());
             }
-            let plan = WindowPlan::read(tree, self.managed)?;
-            self.managed = Some(plan.managed);
-            if plan.managed {
+            self.plans.refresh(tree, self.managed)?;
+            let plan = self.plans.plan().expect("a refreshed plan");
+            let managed = plan.managed;
+            let declarations = plan.declarations.clone();
+            self.managed = Some(managed);
+            if managed {
                 self.pending_legacy.take();
             }
-            let live: BTreeSet<_> = plan.declarations.iter().map(|wanted| wanted.id).collect();
-            let modal_owners: BTreeSet<_> = plan
-                .declarations
+            let live: BTreeSet<_> = declarations.iter().map(|wanted| wanted.id).collect();
+            let modal_owners: BTreeSet<_> = declarations
                 .iter()
                 .filter_map(|wanted| wanted.owner)
                 .collect();
@@ -559,14 +856,13 @@ mod native {
                 }
                 drop(dead);
             }
-            self.scope = plan.scopes;
             let mut opened = Vec::new();
             self.order.clear();
-            for wanted in plan.declarations {
+            for wanted in declarations {
                 let id = wanted.id;
-                let inherited_accent = wanted
+                let inherited_appearance = wanted
                     .owner
-                    .map(|owner| self.mounted[&owner].surface.accent());
+                    .map(|owner| self.mounted[&owner].surface.appearance());
                 let title = self.title_for(&wanted).to_owned();
                 if !self.mounted.contains_key(&id) {
                     let window = if let Some(owner) = wanted.owner {
@@ -602,6 +898,7 @@ mod native {
                             modal: None,
                             title: String::new(),
                             window,
+                            synced: 0,
                         },
                     );
                     opened.push(id);
@@ -611,24 +908,50 @@ mod native {
                     window.surface.title(&title);
                     window.title = title;
                 }
+                let redeclared = window.declaration != wanted;
                 window.declaration = wanted;
+                let scope = window
+                    .declaration
+                    .wrapper
+                    .unwrap_or(window.declaration.content);
+                let stale = changes.is_none()
+                    || redeclared
+                    || opened.contains(&id)
+                    || tree.node(id).subtree_revision() > window.synced
+                    || window.surface.rasters_pending()
+                    || inherited_appearance
+                        .is_some_and(|appearance| appearance != window.surface.appearance());
+                if !stale {
+                    self.order.push(id);
+                    continue;
+                }
                 let chrome = WindowDeclaration::read(
                     tree,
                     window.declaration.wrapper,
                     window.declaration.content,
                 )?;
-                let accent = inherited_accent.unwrap_or(chrome.accent);
-                window.surface.sync(tree, chrome, &self.scope, id, accent)?;
+                let appearance = inherited_appearance.unwrap_or(chrome.appearance);
+                let scopes = self.plans.scopes().unwrap();
+                let views_changed = match changes {
+                    Some(changes) => window
+                        .surface
+                        .sync_changed(tree, chrome, scopes, id, appearance, changes)?,
+                    None => {
+                        window.surface.sync(tree, chrome, scopes, id, appearance)?;
+                        true
+                    }
+                };
+                window.synced = tree.revision();
                 if let Some(taskbar) = &mut window.taskbar {
                     taskbar.update(window.surface.taskbar_progress());
                 }
-                let scope = window
-                    .declaration
-                    .wrapper
-                    .unwrap_or(window.declaration.content);
-                window
-                    .surface
-                    .register_file_drop(tree.event(scope, "drop").is_some());
+                if views_changed || changes.is_some_and(|changes| changes.changed.contains(&scope))
+                {
+                    window
+                        .surface
+                        .register_file_drop(tree.event(scope, "drop").is_some());
+                }
+                window.surface.refresh_automation_interaction();
                 self.order.push(id);
             }
             if self.order.is_empty() {
@@ -667,7 +990,6 @@ mod native {
                     }
                 }
             }
-            self.refresh_automation_interaction();
             Ok(())
         }
 
@@ -745,8 +1067,9 @@ mod native {
         }
 
         pub(crate) fn for_key(&self, key: Key) -> Option<Key> {
-            self.scope
-                .get(&key)
+            self.plans
+                .scopes()
+                .and_then(|scopes| scopes.get(&key))
                 .copied()
                 .filter(|id| self.mounted.contains_key(id))
         }
@@ -820,7 +1143,7 @@ mod native {
                 }
             }
             self.order.clear();
-            self.scope.clear();
+            self.plans = PlanCache::default();
             self.exited = true;
         }
 
@@ -875,50 +1198,31 @@ pub(crate) use native::{OwnedWindow, SpecSurface, SurfaceRegistry};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{Reader, put_str};
-
-    fn apply(tree: &mut Tree, code: u8, buffer: Vec<u8>) {
-        assert!(tree.command(code, &mut Reader::new(&buffer)).unwrap());
-    }
-
-    fn words(numbers: &[u32]) -> Vec<u8> {
-        numbers
-            .iter()
-            .flat_map(|number| number.to_le_bytes())
-            .collect()
-    }
-
-    fn name(buffer: &mut Vec<u8>, value: &str) {
-        buffer.push(0);
-        put_str(buffer, "");
-        put_str(buffer, value);
-    }
+    use crate::wire_builder::Commands;
 
     fn element(tree: &mut Tree, id: u32, parent: u32, tag: &str) -> Key {
-        let mut buffer = words(&[id, parent, 0]);
-        name(&mut buffer, tag);
-        buffer.push(0);
-        apply(tree, 8, buffer);
+        Commands::new()
+            .element(id, parent, 0, tag)
+            .apply(tree)
+            .unwrap();
         // These fixtures allocate element nodes in their wire ID order.
         let key = id as Key;
-        assert!(tree.contains(key));
+        assert_eq!(tree.key(id), Some(key));
         key
     }
 
     fn listen(tree: &mut Tree, id: u32) {
-        let mut buffer = words(&[id, id]);
-        put_str(&mut buffer, "close-request");
-        buffer.push(1);
-        buffer.extend_from_slice(&0u32.to_le_bytes());
-        apply(tree, 11, buffer);
+        Commands::new()
+            .listen(id, id, "close-request")
+            .apply(tree)
+            .unwrap();
     }
 
     fn attr(tree: &mut Tree, id: u32, attribute: &str, value: &str) {
-        let mut buffer = words(&[id]);
-        name(&mut buffer, attribute);
-        buffer.push(1);
-        put_str(&mut buffer, value);
-        apply(tree, 9, buffer);
+        Commands::new()
+            .attr(id, attribute, Some(value))
+            .apply(tree)
+            .unwrap();
     }
 
     #[test]
@@ -936,20 +1240,20 @@ mod tests {
         assert_eq!(plan.declarations[0].request, Some(first));
         assert_eq!(plan.scopes[&content], first);
 
-        apply(&mut tree, 5, words(&[2]));
+        Commands::new().remove(2).apply(&mut tree).unwrap();
         let replacement_plan = WindowPlan::read(&tree, Some(true)).unwrap();
         assert!(replacement_plan.managed);
         assert!(replacement_plan.declarations.is_empty());
 
-        let mut buffer = words(&[4, 1, 0]);
-        name(&mut buffer, "ui-window");
-        buffer.push(0);
-        apply(&mut tree, 8, buffer);
+        Commands::new()
+            .element(4, 1, 0, "ui-window")
+            .apply(&mut tree)
+            .unwrap();
         let replacement = *tree.node(collection).children.last().unwrap();
-        let mut buffer = words(&[5, 4, 0]);
-        name(&mut buffer, "ui-window-content");
-        buffer.push(0);
-        apply(&mut tree, 8, buffer);
+        Commands::new()
+            .element(5, 4, 0, "ui-window-content")
+            .apply(&mut tree)
+            .unwrap();
         listen(&mut tree, 4);
         attr(&mut tree, 4, "window-title", "text:Replacement");
         let plan = WindowPlan::read(&tree, Some(true)).unwrap();
@@ -981,19 +1285,207 @@ mod tests {
 
         attr(&mut tree, 1, "startup-position", "-720,18");
         attr(&mut tree, 1, "startup-state", "maximized");
+        attr(&mut tree, 1, "startup-size", "720,480");
         assert_eq!(
             read(&tree),
             Startup {
                 position: StartupPosition::At(-720, 18),
-                state: StartupState::Maximized
+                state: StartupState::Maximized,
+                size: Some((720, 480)),
             }
         );
+        attr(&mut tree, 1, "startup-size", "system");
+        assert_eq!(read(&tree).size, None);
+        for invalid in ["0,480", "720", "720,16385", "-1,2", "a,b"] {
+            attr(&mut tree, 1, "startup-size", invalid);
+            assert!(WindowPlan::read(&tree, None).is_err(), "{invalid}");
+        }
+        attr(&mut tree, 1, "startup-size", "system");
 
         attr(&mut tree, 1, "startup-position", "2147483648,18");
         assert!(WindowPlan::read(&tree, None).is_err());
         attr(&mut tree, 1, "startup-position", "centered");
         attr(&mut tree, 1, "startup-state", "unknown");
         assert!(WindowPlan::read(&tree, None).is_err());
+    }
+
+    /// A window holding `n` texts, keyed so text `i` has wire id `10 + i`.
+    fn window_of_texts(n: usize) -> Tree {
+        let mut tree = Tree::new();
+        let mut batch = Commands::new();
+        batch
+            .element(1, 0, 0, "ui-window")
+            .element(2, 1, 0, "ui-window-content")
+            .element(3, 2, 0, "ui-vstack");
+        for i in 0..n as u32 {
+            batch.element(10 + i, 3, 0, "ui-text");
+        }
+        batch.apply(&mut tree).unwrap();
+        tree
+    }
+
+    // reconcile-9 / wire-6: every batch re-reads the plan, so a change to
+    // one leaf visits every node of every window.
+    #[test]
+    fn leaf_change_reads_the_window_plan_in_constant_work() {
+        use crate::oracle::scale::{CONSTANT, assert_scales};
+        use crate::work::{Op, measure};
+        let points = assert_scales("plan visits per leaf batch", 200, CONSTANT, |n| {
+            let mut tree = window_of_texts(n);
+            let mut plans = PlanCache::default();
+            plans.refresh(&tree, None).unwrap();
+            let mut total = 0;
+            for round in 0..4 {
+                attr(&mut tree, 10, "text", &round.to_string());
+                let (_, work) = measure(|| plans.refresh(&tree, Some(false)).unwrap());
+                total += work.get(Op::PlanVisit);
+            }
+            assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
+            total
+        });
+        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+            eprintln!("plan visits: {points:?}");
+        }
+    }
+
+    // layout-9 (fixed): any structural change read the whole plan again,
+    // so moving one row to the front of a 420-row column visited 842
+    // nodes. Now a change that keeps the declarations' child lists only
+    // rescopes the subtrees it changed.
+    #[test]
+    fn moving_a_content_row_reads_the_window_plan_in_constant_work() {
+        use crate::oracle::scale::{CONSTANT, assert_scales};
+        use crate::work::{Op, measure};
+        assert_scales("plan visits per row move", 200, CONSTANT, |n| {
+            let mut tree = window_of_texts(n);
+            let mut plans = PlanCache::default();
+            plans.refresh(&tree, None).unwrap();
+            let mut total = 0;
+            for round in 0..4u32 {
+                let mut batch = Commands::new();
+                batch.move_before(10 + (n as u32 - 1 - round), 10);
+                batch.element(5000 + round, 3, 0, "ui-text");
+                batch.apply(&mut tree).unwrap();
+                let (_, work) = measure(|| plans.refresh(&tree, Some(false)).unwrap());
+                total += work.get(Op::PlanVisit);
+            }
+            assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
+            total
+        });
+    }
+
+    // reconcile-9: the cached plan always equals a fresh read, through
+    // random declaration, dialog, status bar and content edits.
+    #[test]
+    fn cached_plan_matches_a_fresh_read() {
+        use crate::oracle::rng::{self, Rng};
+        let seed = rng::seed();
+        for case in 0..rng::iterations(300) as u64 {
+            let mut rng = Rng::case(seed, case);
+            let mut tree = window_of_texts(4);
+            let mut plans = PlanCache::default();
+            let mut mode = None;
+            let mut next = 100;
+            for step in 0..40 {
+                let mut batch = Commands::new();
+                let pick = |rng: &mut Rng, items: &[&'static str]| *rng.pick(items);
+                match rng.index(12) {
+                    // Content structure: a nested subtree, a dialog inside
+                    // one, an edit inside the dialog, and a removal.
+                    9 => {
+                        next += 2;
+                        batch.element(next - 1, 3, 0, "ui-hstack").element(
+                            next,
+                            next - 1,
+                            0,
+                            "ui-text",
+                        );
+                        if tree.key(50).is_none() && rng.chance(30) {
+                            batch
+                                .element(50, next - 1, 0, "ui-dialog")
+                                .element(51, 50, 0, "ui-dialog-content")
+                                .attr(50, "dialog-title", Some("Inner"))
+                                .listen(50, 9, "close-request");
+                        }
+                    }
+                    10 if tree.key(51).is_some() => {
+                        next += 1;
+                        batch.element(next, 51, 0, "ui-checkbox");
+                    }
+                    11 if next > 100 => {
+                        let victim = 101 + rng.index((next - 100) as usize) as u32;
+                        if tree.key(victim).is_some() {
+                            batch.remove(victim);
+                        }
+                    }
+                    0 => {
+                        let title = pick(&mut rng, &["app", "text:One", "text:Two", "bad"]);
+                        batch.attr(1, "window-title", Some(title));
+                    }
+                    1 => {
+                        let size = pick(&mut rng, &["720,480", "system", "0,1"]);
+                        batch.attr(1, "startup-size", Some(size));
+                    }
+                    2 => {
+                        let leaf = 10 + rng.index(4) as u32;
+                        batch.attr(leaf, "text", Some(pick(&mut rng, &["a", "b"])));
+                    }
+                    3 if tree.key(50).is_none() => {
+                        batch
+                            .element(50, 3, 0, "ui-dialog")
+                            .element(51, 50, 0, "ui-dialog-content")
+                            .element(52, 51, 0, "ui-button")
+                            .attr(50, "dialog-title", Some("Notes"));
+                        if rng.chance(80) {
+                            batch.listen(50, 9, "close-request");
+                        }
+                    }
+                    4 if tree.key(50).is_some() => {
+                        if rng.chance(50) {
+                            batch.remove(50);
+                        } else {
+                            let title = pick(&mut rng, &["Notes", "Other"]);
+                            batch.attr(50, "dialog-title", Some(title));
+                        }
+                    }
+                    5 if tree.key(4).is_none() => {
+                        batch.element(4, 1, 0, "ui-status-bar");
+                    }
+                    5 => {
+                        next += 1;
+                        batch.element(next, 4, 0, "ui-status-part").attr(
+                            next,
+                            "width",
+                            Some(pick(&mut rng, &["64", "x"])),
+                        );
+                    }
+                    6 if tree.key(4).is_some() => {
+                        batch.remove(4);
+                    }
+                    7 => {
+                        next += 1;
+                        batch.element(next, 3, 0, "ui-text");
+                    }
+                    _ => {
+                        let leaf = 10 + rng.index(4) as u32;
+                        batch.move_before(leaf, 0);
+                    }
+                }
+                batch.apply(&mut tree).unwrap();
+                let fresh = WindowPlan::read(&tree, mode);
+                let cached = plans.refresh(&tree, mode);
+                let context = format!("ROC_HOST_SEED={seed:#x} case {case} step {step}");
+                assert_eq!(
+                    fresh.is_ok(),
+                    cached.is_ok(),
+                    "{context}: {fresh:?} {cached:?}"
+                );
+                if let Ok(fresh) = fresh {
+                    assert_eq!(plans.plan(), Some(&fresh), "{context}");
+                    mode = Some(fresh.managed);
+                }
+            }
+        }
     }
 
     #[test]

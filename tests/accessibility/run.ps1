@@ -1,8 +1,8 @@
 param(
     [string] $Roc = "roc",
     [ValidateSet("x64mingw", "arm64mingw")] [string] $Target,
-    [ValidateSet("speed", "size")] [string] $BuildProfile = "speed",
-    [ValidateSet("counter", "starter", "todos", "files", "http", "workers", "progress")] [string[]] $Example,
+    [ValidateSet("dev", "size", "speed")] [string] $BuildProfile = "dev",
+    [ValidateSet("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress")] [string[]] $Example,
     [string] $Starter,
     [switch] $FreshStarter,
     [string] $BuiltApps,
@@ -37,7 +37,7 @@ if (-not $Target) {
     $Target = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "arm64mingw" } else { "x64mingw" }
 }
 if (-not $Example) {
-    $Example = @("counter", "starter", "todos", "files", "http", "workers", "progress")
+    $Example = @("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress")
 }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 if ($BuiltApps) {

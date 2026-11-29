@@ -321,7 +321,12 @@ mod tests {
         assert_eq!(compare.textures, [true, true]);
         assert!(
             compare
-                .constants(&parameters("divider=0.25").unwrap())
+                .constants(
+                    &parameters(
+                        "divider=0.25\nline_red=1\nline_green=0.5\nline_blue=0\nedge_red=0\nedge_green=0\nedge_blue=0",
+                    )
+                    .unwrap(),
+                )
                 .is_ok()
         );
     }
@@ -335,7 +340,12 @@ mod tests {
         assert_eq!(meter.textures, [false, false]);
         assert!(
             meter
-                .constants(&parameters("mismatch=0.25").unwrap())
+                .constants(
+                    &parameters(
+                        "mismatch=0.25\nfill_red=1\nfill_green=0.5\nfill_blue=0\ntrack_opacity=0.3",
+                    )
+                    .unwrap(),
+                )
                 .is_ok()
         );
     }

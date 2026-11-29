@@ -19,7 +19,10 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "todos", "workers", "files", "http"]
+# `bench` is the host benchmark app (scripts/bench.roc). It is checked and
+# built with the examples but not shipped or listed in the README. Its
+# scenarios run only through the local `bench` task, never in test-native.
+examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "bench"]
 
 windows_targets = [
 	{ roc: "x64mingw", rust: "x86_64-pc-windows-gnullvm", zig: "x86_64-windows-gnu" },
@@ -42,15 +45,19 @@ dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
 	["build"] => build!(roc)
 	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
-		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options)
+		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.False)
 		_ => Err("Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]")
+	}
+	["test-native-verify", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
+		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.True)
+		_ => Err("Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]")
 	}
 	["test-accessibility", .. as options] => test_accessibility!(roc, options)
 	["bundle"] => {
 		hosts!()?
 		bundle!(roc)
 	}
-	_ => Err("Usage: scripts/build.roc -- check | build | bundle | test-native [--target TARGET] [--skip-expects] | test-accessibility")
+	_ => Err("Usage: scripts/build.roc -- check | build | bundle | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility")
 }
 
 bundle! = |roc| {
@@ -83,7 +90,7 @@ check! = |roc| {
 	step!("roc-stable", ["fmt", "--check", "scripts"])?
 	step!(roc, ["fmt", "--check", "platform", "examples", "cli"])?
 	step!(roc, ["fmt", "--check", "tests/native-input/src"])?
-	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/release.roc", "scripts/serve.roc"] {
+	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/release.roc", "scripts/serve.roc", "scripts/bench.roc"] {
 		step!("roc-stable", ["test", file])?
 	}
 	check_glue!(roc)?
@@ -111,25 +118,47 @@ check! = |roc| {
 			app_tool!(roc, "examples/${example}", ["fuzz", "--check"])?
 		}
 	}
-	app_tool!(roc, "tests/native-input", ["test", "--check"])?
-	build!(roc)
+	app_tool!(roc, "tests/native-input", ["test", "--check"])
 }
 
-app_tool! = |roc, dir, args| {
-	cmd = command(roc, ["../../cli/windows.roc", "--"].concat(args)).cwd(Path.utf8(dir)).env("ROC_WINDOWS_ROC", OsStr.from_str(roc))
-	run!(cmd, "${dir}: ${Str.join_with(args, " ")}")
+# Every app command fails on Roc warnings (ROC_WINDOWS_STRICT). When
+# ROC_WINDOWS_PLATFORM_BUNDLE names a bundle URL, it replaces this
+# checkout's platform source, so apps build against one prebuilt host.
+app_tool! = |roc, dir, args| run!(app_command!(roc, dir, args), "${dir}: ${Str.join_with(args, " ")}")
+
+app_command! = |roc, dir, args| {
+	cmd = command(roc, ["../../cli/windows.roc", "--"].concat(args))
+		.cwd(Path.utf8(dir))
+		.env("ROC_WINDOWS_ROC", OsStr.from_str(roc))
+		.env("ROC_WINDOWS_STRICT", OsStr.from_str("1"))
+	if bundle_url!().is_empty() {
+		cmd
+	} else {
+		source = Path.absolute!(Path.utf8("platform/main.roc")).map_ok(Path.display) ?? "platform/main.roc"
+		cmd.env("ROC_WINDOWS_PLATFORM_SOURCE", OsStr.from_str(source))
+	}
 }
 
-test_native! = |roc, options| {
+bundle_url! = || Env.var_str!("ROC_WINDOWS_PLATFORM_BUNDLE") ?? ""
+
+# With `verify`, every spec step is also compared with a fresh mount of the
+# same tree (ROC_WINDOWS_SPEC_VERIFY=fresh). See docs/contributing.adoc.
+test_native! = |roc, options, verify| {
 	system = System.target!()
 	match system.os() {
 		Windows(_) => {}
 		_ => return Err("Run the test-native task on Windows")
 	}
-	for example in examples {
-		app_tool!(roc, "examples/${example}", ["test"].concat(options))?
+	mode = if (verify) "fresh" else ""
+	for example in examples.drop_if(|name| name == "bench") {
+		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
 	}
-	app_tool!(roc, "tests/native-input", ["test"].concat(options))
+	spec_tool!(roc, "tests/native-input", ["test"].concat(options), mode)
+}
+
+spec_tool! = |roc, dir, args, mode| {
+	cmd = app_command!(roc, dir, args).env("ROC_WINDOWS_SPEC_VERIFY", OsStr.from_str(mode))
+	run!(cmd, "${dir}: ${Str.join_with(args, " ")}")
 }
 
 test_accessibility! = |roc, options| {
@@ -145,15 +174,25 @@ check_glue! = |roc| {
 	step!("roc-stable", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
 }
 
+# Cross-build every app with the Roc dev backend. With a bundle URL in
+# ROC_WINDOWS_PLATFORM_BUNDLE the apps use its hosts, so none are built here.
 build! = |roc| {
-	hosts!()?
+	if bundle_url!().is_empty() {
+		hosts!()?
+	}
 	for target in windows_targets {
-		for example in examples {
-			app_tool!(roc, "examples/${example}", ["build", "--target", target.roc])?
-			check_linked_features!("examples/${example}/build/${target.roc}/${example}.exe", example)?
+		# The benchmark runs only locally on x64, so it is not built for ARM64.
+		for example in examples.drop_if(|name| name == "bench" and target.roc != "x64mingw") {
+			app_tool!(roc, "examples/${example}", ["build", "--target", target.roc, "--profile", "dev"])?
 		}
-		app_tool!(roc, "tests/native-input", ["build", "--target", target.roc])?
-		check_linked_features!("tests/native-input/build/${target.roc}/native-input.exe", "native-input")?
+		app_tool!(roc, "tests/native-input", ["build", "--target", target.roc, "--profile", "dev"])?
+	}
+	# The dev backend links every host feature, so feature gating is checked
+	# on optimized builds: one app without optional features, one with
+	# WinHTTP and one with Direct3D.
+	for example in ["starter", "http", "files"] {
+		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
+		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
 	Ok({})
 }
@@ -169,7 +208,7 @@ check_linked_features! = |path, example| {
 	if dlls.contains("winhttp.dll") != (example == "http") {
 		return Err("Unexpected WinHTTP import configuration: ${path}")
 	}
-	if dlls.contains("d3d11.dll") != ["files", "workers"].contains(example) {
+	if dlls.contains("d3d11.dll") != ["files", "workers", "bench"].contains(example) {
 		return Err("Unexpected Direct3D import configuration: ${path}")
 	}
 	Ok({})

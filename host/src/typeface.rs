@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use windows_sys::Win32::Foundation::{HANDLE, HWND, S_FALSE};
 use windows_sys::Win32::Globalization::{
     CSTR_EQUAL, CompareStringOrdinal, SIC_COMPLEX, ScriptIsComplex,
@@ -41,30 +41,29 @@ impl Typeface {
         {
             return Err("font family must be 1 to 31 UTF-16 units".into());
         }
-        let (weight, italic) = match self.face.as_str() {
-            "regular" => (FW_NORMAL, false),
-            "bold" => (FW_BOLD, false),
-            "italic" => (FW_NORMAL, true),
-            "bold-italic" => (FW_BOLD, true),
+        let (bold, italic) = match self.face.as_str() {
+            "regular" => (false, false),
+            "bold" => (true, false),
+            "italic" => (false, true),
+            "bold-italic" => (true, true),
             _ => return Err("unknown packaged face".into()),
         };
-        Ok(Selection {
-            name,
-            weight: weight as i32,
-            italic,
-        })
+        Ok(Selection { name, bold, italic })
     }
 }
 
 struct Selection {
     name: Vec<u16>,
-    weight: i32,
+    bold: bool,
     italic: bool,
 }
 
+/// The lightest declared weight a bold face may use: semibold.
+const BOLD_WEIGHT: u16 = 600;
+
 impl Selection {
-    fn metrics(&self, mut base: LOGFONTW) -> LOGFONTW {
-        base.lfWeight = self.weight;
+    fn metrics(&self, mut base: LOGFONTW, weight: i32) -> LOGFONTW {
+        base.lfWeight = weight;
         base.lfItalic = u8::from(self.italic);
         base.lfCharSet = DEFAULT_CHARSET;
         base.lfPitchAndFamily = DEFAULT_PITCH;
@@ -74,26 +73,31 @@ impl Selection {
         base
     }
 
-    fn check(&self, bytes: &[u8]) -> Result<()> {
+    /// Accept the weight the file declares. A regular face is any static
+    /// file without the bold style bit, such as a Medium or SemiBold family;
+    /// a bold face sets the bit or declares at least semibold.
+    fn check(&self, bytes: &[u8]) -> Result<i32> {
         let os2 = table(bytes, b"OS/2").ok_or("font has no OS/2 metrics")?;
         let weight = u16_at(os2, 4).ok_or("font has invalid OS/2 weight")?;
         let flags = u16_at(os2, 62).ok_or("font has invalid OS/2 style")?;
-        if i32::from(weight) != self.weight
+        let bold = flags & 0x0020 != 0;
+        if !(1..=1000).contains(&weight)
             || (flags & 0x0001 != 0) != self.italic
-            || (flags & 0x0020 != 0) != (self.weight == FW_BOLD as i32)
+            || (self.bold && !bold && weight < BOLD_WEIGHT)
+            || (!self.bold && bold)
         {
             return Err("file does not contain the requested weight and slant".into());
         }
-        Ok(())
+        Ok(i32::from(weight))
     }
 
-    fn matches(&self, dc: HDC, bytes: &[u8]) -> bool {
+    fn matches(&self, dc: HDC, bytes: &[u8], weight: i32) -> bool {
         let mut metrics = TEXTMETRICW::default();
         let mut family = [0_u16; LF_FACESIZE as usize];
         // SAFETY: The selected HFONT is live and both buffers are valid.
         unsafe {
             GetTextMetricsW(dc, &mut metrics) != 0
-                && metrics.tmWeight == self.weight
+                && metrics.tmWeight == weight
                 && (metrics.tmItalic != 0) == self.italic
                 && GetTextFaceW(dc, family.len() as i32, family.as_mut_ptr()) > 0
                 && CompareStringOrdinal(family.as_ptr(), -1, self.name.as_ptr(), -1, 1)
@@ -103,11 +107,31 @@ impl Selection {
     }
 }
 
+/// A checked logical font: the request and the role metrics it was made
+/// from. Equal keys share one HFONT, so a font is opened, created and
+/// verified once however many texts use it.
+type FontKey = (Typeface, Vec<u8>);
+
 #[derive(Default)]
 pub(crate) struct Registrations {
     files: BTreeMap<Identity, Rc<Registration>>,
     claimed: BTreeMap<(String, String), Identity>,
     diagnostics: BTreeSet<Typeface>,
+    /// Live fonts by request and metrics. A DPI or text-scale change asks
+    /// with new metrics, and a font dies with the last view using it.
+    fonts: BTreeMap<FontKey, Weak<Font>>,
+}
+
+/// The role metrics as bytes, which order and compare like the LOGFONTW.
+fn metrics_key(base: &LOGFONTW) -> Vec<u8> {
+    // SAFETY: LOGFONTW is plain old data with no padding; this reads it.
+    unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::from_ref(base).cast::<u8>(),
+            std::mem::size_of::<LOGFONTW>(),
+        )
+    }
+    .to_vec()
 }
 
 pub(crate) type FontRegistry = Rc<RefCell<Registrations>>;
@@ -141,6 +165,23 @@ impl Registrations {
         requested: &Typeface,
         base: LOGFONTW,
     ) -> Result<PackagedFont> {
+        let key = (requested.clone(), metrics_key(&base));
+        if let Some(font) = self.fonts.get(&key).and_then(Weak::upgrade) {
+            return Ok(PackagedFont(font));
+        }
+        let font = Rc::new(self.create(window, assets, requested, base)?);
+        self.fonts.retain(|_, font| font.strong_count() > 0);
+        self.fonts.insert(key, Rc::downgrade(&font));
+        Ok(PackagedFont(font))
+    }
+
+    fn create(
+        &mut self,
+        window: HWND,
+        assets: &Path,
+        requested: &Typeface,
+        base: LOGFONTW,
+    ) -> Result<Font> {
         let selection = requested.selection()?;
         let name = crate::asset_catalog::resolve(&requested.asset)?;
         let file = read_asset(assets, name)?;
@@ -154,22 +195,22 @@ impl Registrations {
             return Err("another app asset already supplied this family and face".into());
         }
         let registration = if let Some(registered) = self.files.get(&asset) {
-            selection.check(&registered.bytes)?;
             Rc::clone(registered)
         } else {
             Rc::new(Registration::open(file, &selection)?)
         };
+        let weight = selection.check(&registration.bytes)?;
         // SAFETY: A complete initialized LOGFONTW is read synchronously.
-        let handle = unsafe { CreateFontIndirectW(&selection.metrics(base)) };
+        let handle = crate::native::create_font(&selection.metrics(base, weight));
         if handle.is_null() {
             return Err("Windows could not create the logical font".into());
         }
-        let font = PackagedFont {
+        let font = Font {
             handle,
             _registration: Rc::clone(&registration),
         };
         if !with_font(window, handle, |dc| {
-            selection.matches(dc, &registration.bytes)
+            selection.matches(dc, &registration.bytes, weight)
         })
         .unwrap_or(false)
         {
@@ -232,9 +273,22 @@ impl Drop for Registration {
     }
 }
 
-pub(crate) struct PackagedFont {
+/// A packaged face at one size, shared by every view that asked for it.
+#[derive(Clone)]
+pub(crate) struct PackagedFont(Rc<Font>);
+
+pub(crate) struct Font {
     handle: HFONT,
+    /// Keeps the private face registered while the font lives.
     _registration: Rc<Registration>,
+}
+
+impl std::ops::Deref for PackagedFont {
+    type Target = Font;
+
+    fn deref(&self) -> &Font {
+        &self.0
+    }
 }
 
 impl PackagedFont {
@@ -281,10 +335,10 @@ impl PackagedFont {
     }
 }
 
-impl Drop for PackagedFont {
+impl Drop for Font {
     fn drop(&mut self) {
         // SAFETY: All DC selections have been restored and the view detached or destroyed.
-        unsafe { DeleteObject(self.handle) };
+        crate::native::delete_object(self.handle);
     }
 }
 
@@ -307,6 +361,7 @@ fn with_font<T>(window: HWND, font: HFONT, use_dc: impl FnOnce(HDC) -> T) -> Opt
 }
 
 fn selected_data_matches(dc: HDC, bytes: &[u8]) -> bool {
+    crate::work::count(crate::work::Op::FontVerify);
     // SAFETY: The DC holds the candidate font. A null buffer queries its file size.
     let len = unsafe { GetFontData(dc, 0, 0, null_mut(), 0) };
     if len as usize != bytes.len() {
@@ -349,7 +404,7 @@ mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
-    const SANS: &[u8] = include_bytes!("../../examples/counter/assets/fonts/IBMPlexSans-Bold.ttf");
+    const SANS: &[u8] = include_bytes!("../tests/fixtures/fonts/IBMPlexSans-Bold.ttf");
     const MONO: &[u8] = include_bytes!("../../examples/http/assets/fonts/IBMPlexMono-Regular.ttf");
 
     fn request(asset: &str, family: &str, face: &str) -> Typeface {
@@ -364,6 +419,54 @@ mod tests {
         LOGFONTW {
             lfHeight: height,
             ..LOGFONTW::default()
+        }
+    }
+
+    /// A table directory holding only an OS/2 table with the given weight
+    /// class and fsSelection flags.
+    fn os2_only(weight: u16, flags: u16) -> Vec<u8> {
+        let mut bytes = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        bytes.extend_from_slice(b"OS/2");
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&28_u32.to_be_bytes());
+        bytes.extend_from_slice(&64_u32.to_be_bytes());
+        let mut os2 = [0_u8; 64];
+        os2[4..6].copy_from_slice(&weight.to_be_bytes());
+        os2[62..64].copy_from_slice(&flags.to_be_bytes());
+        bytes.extend_from_slice(&os2);
+        bytes
+    }
+
+    #[test]
+    fn faces_take_the_weight_their_file_declares() {
+        let face = |face| request("x.ttf", "Family", face).selection().unwrap();
+        let (regular, bold, italic) = (0x0040, 0x0020, 0x0001);
+        // Medium and SemiBold families are regular in their own name.
+        for weight in [300, 400, 500, 600] {
+            assert_eq!(
+                face("regular").check(&os2_only(weight, regular)),
+                Ok(i32::from(weight))
+            );
+        }
+        assert_eq!(face("bold").check(&os2_only(600, regular)), Ok(600));
+        assert_eq!(face("bold").check(&os2_only(700, bold)), Ok(700));
+        assert_eq!(
+            face("bold-italic").check(&os2_only(800, bold | italic)),
+            Ok(800)
+        );
+        assert_eq!(face("italic").check(&os2_only(500, italic)), Ok(500));
+        for (requested, weight, flags) in [
+            ("regular", 700, bold),
+            ("bold", 500, regular),
+            ("italic", 400, regular),
+            ("regular", 400, italic),
+            ("regular", 0, regular),
+            ("regular", 1001, regular),
+        ] {
+            assert!(
+                face(requested).check(&os2_only(weight, flags)).is_err(),
+                "{requested} {weight}"
+            );
         }
     }
 
@@ -438,6 +541,45 @@ mod tests {
         drop(larger);
         drop(loaded);
         assert!(private_face.upgrade().is_none());
+        std::fs::remove_dir_all(assets).unwrap();
+    }
+
+    // paint-4 / reconcile-8: every Text with a packaged font reopened the
+    // asset, created its own HFONT and read the whole font back through
+    // GetFontData. Before: 50 texts cost create-font=50 font-verify=50.
+    // Now one font per (asset, face, metrics), shared by all of them.
+    #[test]
+    fn texts_sharing_a_packaged_font_open_and_verify_it_once() {
+        let assets = std::env::temp_dir().join(format!("roc-font-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("sans.ttf"), SANS).unwrap();
+        let window = unsafe { GetDesktopWindow() };
+        let mut loaded = Registrations::default();
+        let wanted = request("sans.ttf", "IBM Plex Sans", "bold");
+        let (fonts, work) = crate::work::measure(|| {
+            (0..50)
+                .map(|_| loaded.open(window, &assets, &wanted, metrics(-28)).unwrap())
+                .collect::<Vec<_>>()
+        });
+        work.at_most(&[
+            (crate::work::Op::CreateFont, 1),
+            (crate::work::Op::FontVerify, 1),
+        ]);
+        assert!(fonts.iter().all(|font| font.handle == fonts[0].handle));
+
+        // A new DPI asks with new metrics and gets its own checked font.
+        let (scaled, work) =
+            crate::work::measure(|| loaded.open(window, &assets, &wanted, metrics(-42)).unwrap());
+        assert_eq!(work.get(crate::work::Op::CreateFont), 1);
+        assert_ne!(scaled.handle, fonts[0].handle);
+
+        // The last view to drop a font frees it; asking again recreates it.
+        let deleted = crate::work::measure(|| drop(fonts)).1;
+        assert_eq!(deleted.get(crate::work::Op::DeleteObject), 1);
+        let again = crate::work::measure(|| loaded.open(window, &assets, &wanted, metrics(-28))).1;
+        assert_eq!(again.get(crate::work::Op::CreateFont), 1);
+        drop(scaled);
+        drop(loaded);
         std::fs::remove_dir_all(assets).unwrap();
     }
 }

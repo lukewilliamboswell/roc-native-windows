@@ -9,7 +9,6 @@ use crate::wire::{Key, Kind, Tree};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::path::PathBuf;
-use std::ptr::null;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -215,10 +214,20 @@ impl Display {
     }
 }
 
+/// What the paint subclass reads: the committed display and the palette
+/// background the placeholder fills with.
+#[derive(Default)]
+struct Painted {
+    display: RefCell<Display>,
+    background: Cell<Option<u32>>,
+}
+
 struct NativeShaderView {
     hwnd: HWND,
     id: u64,
-    display: Box<RefCell<Display>>,
+    display: Box<Painted>,
+    /// New inputs are rendering while the last frame stays on screen.
+    stale: bool,
     picture: Picture,
     wanted: Option<Inputs>,
     size: Option<FrameSize>,
@@ -238,7 +247,7 @@ impl NativeShaderView {
             Ok::<_, String>(current)
         })?;
         let picture = Picture::new(hwnd)?;
-        let display = Box::new(RefCell::new(Display::Pending));
+        let display = Box::new(Painted::default());
         // SAFETY: Box keeps the paint data stable until this HWND stops
         // using the subclass. No worker accesses this pointer.
         let address = std::ptr::from_ref(display.as_ref()) as usize;
@@ -249,6 +258,7 @@ impl NativeShaderView {
             hwnd,
             id,
             display,
+            stale: false,
             picture,
             wanted: None,
             size: None,
@@ -265,12 +275,23 @@ impl ShaderView for NativeShaderView {
             .as_ref()
             .is_some_and(|previous| previous.sources != wanted.sources)
         {
-            self.publish(Display::Pending);
+            // Keep the last frame on screen until the new one is ready;
+            // the status still reports pending until it commits.
+            if self.display.display.borrow().pixels().is_some() {
+                self.stale = true;
+            } else {
+                self.publish(Display::Pending);
+            }
         }
         self.wanted = Some(wanted);
     }
 
     fn set_background(&mut self, color: u32) {
+        if self.display.background.replace(Some(color)) != Some(color)
+            && self.display.display.borrow().pixels().is_none()
+        {
+            crate::native::invalidate(self.hwnd, false);
+        }
         self.picture.set_background(color);
     }
 
@@ -330,13 +351,17 @@ impl ShaderView for NativeShaderView {
     }
 
     fn status(&self) -> &'static str {
-        self.display.borrow().status()
+        if self.stale {
+            return Display::Pending.status();
+        }
+        self.display.display.borrow().status()
     }
 
     fn pixel(&self, x: u32, y: u32) -> Result<[u8; 3]> {
-        let display = self.display.borrow();
+        let display = self.display.display.borrow();
         let frame = display
             .pixels()
+            .filter(|_| !self.stale)
             .ok_or("shader frame has not been committed")?;
         if x >= frame.width || y >= frame.height {
             return Err("shader pixel is outside the committed frame".into());
@@ -372,9 +397,10 @@ impl NativeShaderView {
         } else {
             display
         };
-        self.display.replace(display);
+        self.stale = false;
+        self.display.display.replace(display);
         // SAFETY: Only painting on the UI thread reads the published pixels.
-        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        crate::native::invalidate(self.hwnd, false);
     }
 }
 
@@ -400,8 +426,9 @@ unsafe extern "system" fn paint(
         match message {
             WM_ERASEBKGND => 1,
             WM_PAINT | WM_PRINTCLIENT => {
-                let state = &*(data as *const RefCell<Display>);
-                let Ok(display) = state.try_borrow() else {
+                let state = &*(data as *const Painted);
+                let background = state.background.get();
+                let Ok(display) = state.display.try_borrow() else {
                     return DefSubclassProc(hwnd, message, wparam, lparam);
                 };
                 if display.pixels().is_some() {
@@ -410,10 +437,10 @@ unsafe extern "system" fn paint(
                 if message == WM_PAINT {
                     let mut painting = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut painting);
-                    draw_placeholder(hwnd, dc, &display);
+                    draw_placeholder(hwnd, dc, &display, background);
                     EndPaint(hwnd, &painting);
                 } else {
-                    draw_placeholder(hwnd, wparam as HDC, &display);
+                    draw_placeholder(hwnd, wparam as HDC, &display, background);
                 }
                 0
             }
@@ -426,7 +453,9 @@ unsafe extern "system" fn paint(
     }
 }
 
-fn draw_placeholder(hwnd: HWND, dc: HDC, display: &Display) {
+/// Fill with the palette background, or the system window colour before
+/// the first sync, and write the status in a readable colour.
+fn draw_placeholder(hwnd: HWND, dc: HDC, display: &Display, background: Option<u32>) {
     if dc.is_null() {
         return;
     }
@@ -439,11 +468,73 @@ fn draw_placeholder(hwnd: HWND, dc: HDC, display: &Display) {
     // SAFETY: GDI owns the DC throughout this callback and reads live UTF-16.
     unsafe {
         GetClientRect(hwnd, &mut rect);
-        FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
+        let fill = background.unwrap_or_else(|| GetSysColor(COLOR_WINDOW));
+        SetDCBrushColor(dc, fill);
+        FillRect(dc, &rect, GetStockObject(DC_BRUSH));
         rect.left += 8;
         rect.top += 8;
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-        DrawTextW(dc, text.as_ptr(), -1, &mut rect, DT_WORDBREAK | DT_NOPREFIX);
+        SetTextColor(dc, placeholder_text(fill));
+        crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, DT_WORDBREAK | DT_NOPREFIX);
+    }
+}
+
+/// Black or white, whichever reads better on `background` (a COLORREF).
+fn placeholder_text(background: u32) -> u32 {
+    let [red, green, blue, _] = background.to_le_bytes();
+    let luma = 299 * u32::from(red) + 587 * u32::from(green) + 114 * u32::from(blue);
+    if luma >= 128_000 { 0 } else { 0x00ff_ffff }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs(source: Source) -> Inputs {
+        Inputs {
+            assets: PathBuf::new(),
+            shader: "tint".into(),
+            parameters: String::new(),
+            sampling: Sampling::Linear,
+            sources: [source, Source::NoTexture],
+        }
+    }
+
+    fn pixels() -> Arc<Pixels> {
+        Arc::new(Pixels {
+            width: 1,
+            height: 1,
+            bgra: vec![0, 0, 255, 255],
+        })
+    }
+
+    // paint-3: a texture change published Display::Pending, which dropped
+    // the committed frame and painted the "Preparing shader preview"
+    // placeholder until the worker answered. Before: pixels() was None
+    // after the change. Now the frame stays and only the status is pending.
+    #[test]
+    fn texture_change_keeps_the_last_frame_on_screen() {
+        crate::window::register_test_class();
+        let window = crate::window::create_window("shader").unwrap();
+        let mut view = NativeShaderView::attach(window.0).unwrap();
+        view.set_inputs(inputs(Source::Raster(pixels())));
+        view.publish(Display::Rendered(pixels()));
+        assert_eq!(view.status(), "rendered");
+
+        view.set_inputs(inputs(Source::Raster(pixels())));
+        assert!(view.display.display.borrow().pixels().is_some());
+        assert_eq!(view.status(), "pending");
+        assert!(view.pixel(0, 0).is_err());
+
+        view.publish(Display::Rendered(pixels()));
+        assert_eq!(view.status(), "rendered");
+        assert_eq!(view.pixel(0, 0).unwrap(), [255, 0, 0]);
+        drop(view);
+    }
+
+    #[test]
+    fn placeholder_text_contrasts_with_its_background() {
+        assert_eq!(placeholder_text(0x00ff_ffff), 0);
+        assert_eq!(placeholder_text(0x0020_2020), 0x00ff_ffff);
     }
 }
