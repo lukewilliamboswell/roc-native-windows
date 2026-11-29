@@ -1756,7 +1756,7 @@ impl Surface {
                 status.handle,
                 brush,
                 background,
-                palette.foreground(),
+                palette.foreground_on(background),
                 palette.dark(),
                 false,
             );
@@ -1880,7 +1880,7 @@ impl Surface {
             } else {
                 background
             };
-            let colors = (fill, self.palette.foreground(), self.palette.dark());
+            let colors = (fill, self.palette.foreground_on(fill), self.palette.dark());
             let brush = self.brushes.get(fill);
             let chrome_brush = self.brushes.get(background);
             apply_colors(view, colors, brush, chrome_brush, background);

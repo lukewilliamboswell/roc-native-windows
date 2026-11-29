@@ -210,7 +210,7 @@ pub(crate) fn frame(
         window,
         brush,
         palette.background(),
-        palette.foreground(),
+        palette.foreground_on(palette.background()),
         dark,
         false,
     );

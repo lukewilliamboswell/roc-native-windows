@@ -376,6 +376,17 @@ pub(crate) mod native {
             self.foreground
         }
 
+        /// The text color for a control filled with `fill`: the palette's
+        /// text, or black or white where that would fall below 4.5:1.
+        /// Contrast themes keep their paired system colors.
+        pub(crate) fn foreground_on(&self, fill: COLORREF) -> COLORREF {
+            if self.high_contrast {
+                self.foreground
+            } else {
+                readable(self.foreground, self.foreground, fill, 4.5)
+            }
+        }
+
         /// Whether controls should use their dark theme classes.
         pub(crate) fn dark(&self) -> bool {
             self.dark
