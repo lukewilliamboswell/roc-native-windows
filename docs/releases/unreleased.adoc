@@ -2,3 +2,12 @@
 
 // Record user-visible changes here as they land on the integration branch.
 // When cutting a release, fold these entries into the versioned notes.
+
+The latest release is
+https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.1.2[0.1.2].
+It improved Windows host responsiveness during resizing and large control
+updates, and fixed file-drop validation, dialog handling, and window cleanup.
+
+== Unreleased changes
+
+No user-visible changes have landed since 0.1.2.
