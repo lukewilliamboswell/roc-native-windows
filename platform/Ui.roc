@@ -904,20 +904,31 @@ Ui := [].{
 			[content],
 		)
 
+	## A display label and allowed file extensions (without leading dots) for a file picker.
+	FileFilter : Files.FileFilter
+
 	## Receive handles for the files selected by the user.
 	FileButtonProps(ctx) := {
 		on_files : Engine.FilesHandler(ctx),
 		selection : [SingleFile, MultipleFiles] ?? SingleFile,
+		filters : List(FileFilter) ?? [],
 	}
 
 	## Open the system file picker.
 	file_button : Signal(ctx, Str), FileButtonProps(ctx) -> Elem(ctx)
-	file_button = |title, props|
-		Engine.element(
-			"ui-file-button",
-			[Engine.attr("multiple", bool_word(props.selection == MultipleFiles)), Engine.on_files(Change, props.on_files)],
-			[Engine.text_s(title)],
-		)
+	file_button = |title, props| {
+		base = [
+			Engine.attr("multiple", bool_word(props.selection == MultipleFiles)),
+			Engine.on_files(Change, props.on_files),
+		]
+		encoded = encode_file_filters(props.filters)
+		attrs = if encoded.is_empty() {
+			base
+		} else {
+			base.append(Engine.attr("filters", encoded))
+		}
+		Engine.element("ui-file-button", attrs, [Engine.text_s(title)])
+	}
 
 	FolderButtonProps(ctx) : Files.FolderButtonProps(ctx)
 
@@ -1589,4 +1600,84 @@ font_attrs = |font| match font {
 			},
 		),
 	]
+}
+
+encode_file_filters : List(Ui.FileFilter) -> Str
+encode_file_filters = |filters| {
+	var $lines = []
+	for filter in filters {
+		label = sanitize_filter_label(filter.label)
+		extensions = sanitize_filter_extensions(filter.extensions)
+		if !label.is_empty() and !extensions.is_empty() {
+			$lines = $lines.append("${label}\t${Str.join_with(extensions, ",")}")
+		}
+	}
+	Str.join_with($lines, "\n")
+}
+
+sanitize_filter_label : Str -> Str
+sanitize_filter_label = |label|
+	label
+		.replace_each("\r", " ")
+		.replace_each("\n", " ")
+		.replace_each("\t", " ")
+		.trim()
+
+sanitize_filter_extensions : List(Str) -> List(Str)
+sanitize_filter_extensions = |extensions| {
+	var $clean = []
+	for raw in extensions {
+		ext = strip_leading_dots(raw.trim())
+		if is_filter_extension(ext) {
+			$clean = $clean.append(ext)
+		}
+	}
+	$clean
+}
+
+strip_leading_dots : Str -> Str
+strip_leading_dots = |text| {
+	var $current = text
+	while $current.starts_with(".") {
+		$current = $current.drop_prefix(".")
+	}
+	$current
+}
+
+is_filter_extension : Str -> Bool
+is_filter_extension = |ext|
+	!ext.is_empty()
+		and ext.to_utf8().all(
+			|byte|
+				(byte >= 'a' and byte <= 'z')
+					or (byte >= 'A' and byte <= 'Z')
+					or (byte >= '0' and byte <= '9')
+					or byte == '-'
+					or byte == '_',
+		)
+
+## File filters encode as tab-separated labels and comma-separated extensions, stripping leading dots and control characters.
+expect {
+	actual = encode_file_filters([
+		{ label: "Spreadsheets\t(Excel)\n", extensions: [".xlsx", "xls", ".csv"] },
+		{ label: "Data_Files", extensions: ["json-ld", "my_ext"] },
+	])
+	actual == "Spreadsheets (Excel)\txlsx,xls,csv\nData_Files\tjson-ld,my_ext"
+}
+
+## Empty or invalid file filters are omitted from the encoded attribute.
+expect {
+	actual =
+		\\empty-list: ${encode_file_filters([])}
+		\\blank-label: ${encode_file_filters([{ label: " \t\n ", extensions: ["csv"] }])}
+		\\no-exts: ${encode_file_filters([{ label: "Empty", extensions: [] }])}
+		\\bad-exts: ${encode_file_filters([{ label: "Bad", extensions: ["", ".", "*.csv", "a;b", "dir/ext"] }])}
+		\\mixed: ${encode_file_filters([{ label: "Valid", extensions: ["*.bad", ".txt", ""] }])}
+	expected =
+		\\empty-list: 
+		\\blank-label: 
+		\\no-exts: 
+		\\bad-exts: 
+		\\mixed: Valid	txt
+	actual == expected
 }

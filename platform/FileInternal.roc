@@ -378,6 +378,11 @@ FileInternal := [].{
 		Ok(decoded.file)
 	}
 
+	## Decode a file-selection payload (`count:u32 refused:u32 (size:u64 name:str mime:str)*count`)
+	## with matching host handles and no trailing bytes.
+	decode_received : List(U8), List(EngineHost.HostHandle) -> Try(Received, Str)
+	decode_received = decode_files
+
 	## Listener payload kind for files delivered by a native picker or drop event.
 	event_kind : U8
 	event_kind = 2

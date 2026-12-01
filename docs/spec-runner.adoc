@@ -215,7 +215,18 @@ Pass several paths to simulate a multi-file picker. The app reads or
 hashes files through the production file adapter.
 `(folder "tests/fixtures/photos")` supplies a directory to a folder picker
 and runs the same bounded listing as a live selection. `(folder)`
-simulates cancelling the dialog. Fixture paths are relative to the app.
+simulates cancelling the dialog. When more than one picker button is live
+(or a picker lives inside a dialog or window), pass a button locator as the
+first argument:
+
+[source,scheme]
+----
+(files (file-button "Add Import Files") "tests/fixtures/orders.csv")
+(folder (within (dialog "Link Master Data") (folder-button "Pick Master Folder")) "tests/fixtures/master")
+(folder (folder-button "Pick Master Folder"))
+----
+
+Fixture paths are relative to the app.
 `(await-work)` waits for file, Roc worker, image and shader work to settle with a
 real-time bound. Use `(setup (live-effects http))` to exercise the real
 HTTP adapter or `(setup (live-effects time))` for real timers. Use a

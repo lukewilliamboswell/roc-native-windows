@@ -351,6 +351,48 @@ Files := [].{
 		read_open_file_at,
 	)
 
+	## A display label and allowed file extensions (without leading dots) for a file picker.
+	FileFilter := { label : Str, extensions : List(Str) }
+
+	## Options for opening the native Windows file picker programmatically.
+	PickFilesProps := {
+		selection : [SingleFile, MultipleFiles] ?? SingleFile,
+		filters : List(FileFilter) ?? [],
+	}
+
+	## The user either confirmed one or more files or dismissed the file picker.
+	PickFilesResult : [PickedFiles(Engine.Received), Canceled]
+
+	## The user either confirmed a directory or dismissed the folder picker.
+	PickFolderResult : [PickedFolder(Folder), Canceled]
+
+	## Open the native Windows file picker programmatically (for toolbar actions,
+	## menus, or keyboard shortcuts).
+	pick_files : PickFilesProps -> Engine.Ask(PickFilesResult, [Unavailable, Refused])
+	pick_files = |props| EngineHost.service_ask(
+		{
+			kind: pick_files_kind,
+			payload: encode_pick_files(props),
+			handles: [],
+			policy: one_shot_policy,
+			local_refusal: None,
+		},
+		read_pick_files,
+	)
+
+	## Open the native Windows folder picker programmatically.
+	pick_folder : {} -> Engine.Ask(PickFolderResult, [Unavailable, Refused])
+	pick_folder = |{}| EngineHost.service_ask(
+		{
+			kind: pick_folder_kind,
+			payload: [],
+			handles: [],
+			policy: one_shot_policy,
+			local_refusal: None,
+		},
+		read_pick_folder,
+	)
+
 	## How a builder starts: the new file's `name`, its media `mime` type
 	## (`Auto`: the type of the file it starts from, or none), and what it
 	## starts with: nothing (`Empty`), or the bytes of a file the job holds
@@ -408,6 +450,12 @@ folder_rename_file_kind = 57
 
 folder_delete_file_kind : U16
 folder_delete_file_kind = 58
+
+pick_files_kind : U16
+pick_files_kind = 59
+
+pick_folder_kind : U16
+pick_folder_kind = 60
 
 max_inline_write_bytes : U64
 max_inline_write_bytes = 33_554_432
@@ -482,6 +530,55 @@ read_write_error = |err_tag, outcome| match outcome {
 	LocalRefused([5]) => TooLarge
 	Answered({ tag, payload: [code], handles: [] }) if tag == err_tag => decode_write_error(code)
 	_ => Unavailable
+}
+
+encode_pick_files : Files.PickFilesProps -> List(U8)
+encode_pick_files = |props| {
+	multiple : U8
+	multiple = match props.selection {
+		SingleFile => 0
+		MultipleFiles => 1
+	}
+	if props.filters.len() > 4294967295 {
+		crash "contract: file filter count exceeds wire width"
+	}
+	header = ServiceWire.put_u32([multiple], props.filters.len().to_u32_wrap())
+	props.filters.fold(
+		header,
+		|bytes, filter| {
+			if filter.extensions.len() > 4294967295 {
+				crash "contract: file filter extension count exceeds wire width"
+			}
+			with_label = ServiceWire.put_u32(ServiceWire.put_str(bytes, filter.label), filter.extensions.len().to_u32_wrap())
+			filter.extensions.fold(with_label, |out, ext| ServiceWire.put_str(out, ext))
+		},
+	)
+}
+
+read_pick_files : EngineHost.ServiceOutcome -> Try(Files.PickFilesResult, [Unavailable, Refused])
+read_pick_files = |outcome| match outcome {
+	Refused => Err(Refused)
+	Answered({ tag: 75, payload, handles }) =>
+		match FileInternal.decode_received(payload, handles) {
+			Ok(received) => Ok(PickedFiles(received))
+			Err(_) => Err(Unavailable)
+		}
+	Answered({ tag: 76, payload: [], handles: [] }) => Ok(Canceled)
+	Answered({ tag: 77, payload: [], handles: [] }) => Err(Unavailable)
+	_ => Err(Unavailable)
+}
+
+read_pick_folder : EngineHost.ServiceOutcome -> Try(Files.PickFolderResult, [Unavailable, Refused])
+read_pick_folder = |outcome| match outcome {
+	Refused => Err(Refused)
+	Answered({ tag: 78, payload, handles: [handle] }) =>
+		match FileInternal.decode_single_snapshot(payload, handle) {
+			Ok(file) => Ok(PickedFolder(Files.Folder.{ file }))
+			Err(_) => Err(Unavailable)
+		}
+	Answered({ tag: 79, payload: [], handles: [] }) => Ok(Canceled)
+	Answered({ tag: 80, payload: [], handles: [] }) => Err(Unavailable)
+	_ => Err(Unavailable)
 }
 
 read_folder_files : EngineHost.ServiceOutcome -> Try(Files.FolderListing, Files.FolderFailure)
@@ -947,5 +1044,79 @@ expect {
 		\\extra_handle: Err(Unavailable)
 		\\wrong_tag: Err(Unavailable)
 		\\refused: Err(Refused)
+	actual == expected
+}
+
+## Programmatic file picker encodes selection mode and filters on the wire.
+expect {
+	actual = encode_pick_files({
+		selection: MultipleFiles,
+		filters: [{ label: "CSV", extensions: ["csv", "tsv"] }],
+	})
+	expected =
+		ServiceWire.put_u32([1], 1)
+			|> ServiceWire.put_str("CSV")
+			|> ServiceWire.put_u32(2)
+			|> ServiceWire.put_str("csv")
+			|> ServiceWire.put_str("tsv")
+	actual == expected
+}
+
+## Default file picker request uses single-file selection and no filters.
+expect encode_pick_files({}) == [0, 0, 0, 0, 0]
+
+## Programmatic file picker decodes picked files, cancellation, refusal, and malformed payloads.
+expect {
+	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
+	one = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 9), "data.csv"), "text/csv")
+	picked_payload = ServiceWire.put_u32(ServiceWire.put_u32([], 1), 2).concat(one)
+	describe = |outcome| match read_pick_files(outcome) {
+		Ok(PickedFiles({ files: [file], refused })) => "picked:${file.name()}:${file.size().to_str()}:${refused.to_str()}"
+		Ok(PickedFiles(_)) => "picked:other"
+		Ok(Canceled) => "canceled"
+		Err(Unavailable) => "unavailable"
+		Err(Refused) => "refused"
+	}
+	actual =
+		\\picked: ${describe(Answered({ tag: 75, payload: picked_payload, handles: [blob] }))}
+		\\canceled: ${describe(Answered({ tag: 76, payload: [], handles: [] }))}
+		\\unavailable: ${describe(Answered({ tag: 77, payload: [], handles: [] }))}
+		\\refused: ${describe(Refused)}
+		\\bad-handles: ${describe(Answered({ tag: 75, payload: picked_payload, handles: [] }))}
+		\\bad-cancel: ${describe(Answered({ tag: 76, payload: [1], handles: [] }))}
+	expected =
+		\\picked: picked:data.csv:9:2
+		\\canceled: canceled
+		\\unavailable: unavailable
+		\\refused: refused
+		\\bad-handles: unavailable
+		\\bad-cancel: unavailable
+	actual == expected
+}
+
+## Programmatic folder picker decodes a chosen folder, cancellation, refusal, and malformed payloads.
+expect {
+	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
+	folder_payload = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 0), "Master"), "")
+	describe = |outcome| match read_pick_folder(outcome) {
+		Ok(PickedFolder(folder)) => "folder:${folder.name()}"
+		Ok(Canceled) => "canceled"
+		Err(Unavailable) => "unavailable"
+		Err(Refused) => "refused"
+	}
+	actual =
+		\\picked: ${describe(Answered({ tag: 78, payload: folder_payload, handles: [blob] }))}
+		\\canceled: ${describe(Answered({ tag: 79, payload: [], handles: [] }))}
+		\\unavailable: ${describe(Answered({ tag: 80, payload: [], handles: [] }))}
+		\\refused: ${describe(Refused)}
+		\\missing-handle: ${describe(Answered({ tag: 78, payload: folder_payload, handles: [] }))}
+		\\trailing-byte: ${describe(Answered({ tag: 78, payload: folder_payload.append(0), handles: [blob] }))}
+	expected =
+		\\picked: folder:Master
+		\\canceled: canceled
+		\\unavailable: unavailable
+		\\refused: refused
+		\\missing-handle: unavailable
+		\\trailing-byte: unavailable
 	actual == expected
 }

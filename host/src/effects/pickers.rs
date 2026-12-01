@@ -10,6 +10,7 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND as ComWindow, S_FALSE};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Ole::IOleWindow;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FDE_OVERWRITE_RESPONSE, FDE_SHAREVIOLATION_RESPONSE, FDEOR_DEFAULT, FDESVR_DEFAULT,
     FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
@@ -26,13 +27,75 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::files::{Entry, MAX_HANDLES, Selection, remaining_handles};
 use crate::rooted::{Directory, single_link};
 
-pub(super) fn open(owner: HWND, multiple: bool) -> crate::Result<Option<Selection>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileFilter {
+    pub(crate) label: String,
+    pub(crate) extensions: Vec<String>,
+}
+
+pub(crate) fn sanitize_label(raw: &str) -> String {
+    raw.replace(['\0', '\r', '\n', '\t'], " ").trim().to_owned()
+}
+
+pub(crate) fn sanitize_extension(raw: &str) -> Option<String> {
+    let ext = raw.trim().trim_start_matches('.');
+    (!ext.is_empty()
+        && ext
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
+    .then(|| ext.to_owned())
+}
+
+pub(crate) fn parse_filters(attr: &str) -> Vec<FileFilter> {
+    let mut filters = Vec::new();
+    for line in attr.split('\n') {
+        let line = line.trim_end_matches('\r');
+        let Some((raw_label, raw_exts)) = line.split_once('\t') else {
+            continue;
+        };
+        let label = sanitize_label(raw_label);
+        if label.is_empty() {
+            continue;
+        }
+        let extensions: Vec<String> = raw_exts.split(',').filter_map(sanitize_extension).collect();
+        if !extensions.is_empty() {
+            filters.push(FileFilter { label, extensions });
+        }
+    }
+    filters
+}
+
+fn filter_specs(filters: &[FileFilter]) -> Vec<(String, String)> {
+    filters
+        .iter()
+        .filter_map(|filter| {
+            let label = sanitize_label(&filter.label);
+            if label.is_empty() {
+                return None;
+            }
+            let pattern = filter
+                .extensions
+                .iter()
+                .filter_map(|ext| sanitize_extension(ext))
+                .map(|ext| format!("*.{ext}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            (!pattern.is_empty()).then_some((label, pattern))
+        })
+        .collect()
+}
+
+pub(super) fn open(
+    owner: HWND,
+    multiple: bool,
+    filters: &[FileFilter],
+) -> crate::Result<Option<Selection>> {
     let flags = if multiple {
         FOS_ALLOWMULTISELECT
     } else {
         FILEOPENDIALOGOPTIONS::default()
     };
-    match show_open(owner, Kind::Open, flags)? {
+    match show_open(owner, Kind::Open, flags, filters)? {
         Some(Choice::Open(selection)) => Ok(Some(selection)),
         None => Ok(None),
         _ => unreachable!("an Open dialog always binds an open selection"),
@@ -46,7 +109,7 @@ pub(super) enum FolderChoice {
 }
 
 pub(super) fn folder(owner: HWND) -> FolderChoice {
-    match show_open(owner, Kind::Folder, FOS_PICKFOLDERS) {
+    match show_open(owner, Kind::Folder, FOS_PICKFOLDERS, &[]) {
         Ok(Some(Choice::Folder(Some(entry)))) => FolderChoice::Chosen(entry),
         Ok(Some(Choice::Folder(None))) | Err(_) => FolderChoice::Refused,
         Ok(None) => FolderChoice::Canceled,
@@ -58,14 +121,35 @@ fn show_open(
     owner: HWND,
     kind: Kind,
     flags: FILEOPENDIALOGOPTIONS,
+    filters: &[FileFilter],
 ) -> crate::Result<Option<Choice>> {
     let _apartment = Apartment::sta().map_err(dialog_error)?;
-    // SAFETY: The owning UI thread has entered its COM apartment.
+    let wide_filters: Vec<(Vec<u16>, Vec<u16>)> = filter_specs(filters)
+        .into_iter()
+        .map(|(label, pattern)| {
+            (
+                label.encode_utf16().chain([0]).collect(),
+                pattern.encode_utf16().chain([0]).collect(),
+            )
+        })
+        .collect();
+    let specs: Vec<COMDLG_FILTERSPEC> = wide_filters
+        .iter()
+        .map(|(label, pattern)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(label.as_ptr()),
+            pszSpec: PCWSTR(pattern.as_ptr()),
+        })
+        .collect();
+    // SAFETY: The owning UI thread has entered its COM apartment, and
+    // `wide_filters` and `specs` remain live through SetFileTypes and Show.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(dialog_error)?;
         let options = dialog.GetOptions().map_err(dialog_error)? | COMMON_OPTIONS | flags;
         dialog.SetOptions(options).map_err(dialog_error)?;
+        if !specs.is_empty() {
+            dialog.SetFileTypes(&specs).map_err(dialog_error)?;
+        }
         show(owner, &dialog, kind)
     }
 }
@@ -668,5 +752,44 @@ mod tests {
         let error = Error::from_hresult(S_FALSE);
         let result: windows::core::Result<()> = Err(error);
         assert_eq!(HRESULT::from(result), S_FALSE);
+    }
+
+    #[test]
+    fn parse_filters_accepts_valid_specs_and_skips_invalid_entries() {
+        let attr = concat!(
+            "Spreadsheets\t.xlsx,xls,csv\n",
+            "Data\tjson-ld,my_ext\n",
+            "MissingTab\n",
+            "\tcsv\n",
+            "BadExts\t*.csv,a;b,dir/ext,.,\n",
+            "Mixed\t*.bad,.txt, \n",
+        );
+        let parsed = parse_filters(attr);
+        assert_eq!(
+            parsed,
+            vec![
+                FileFilter {
+                    label: "Spreadsheets".into(),
+                    extensions: vec!["xlsx".into(), "xls".into(), "csv".into()],
+                },
+                FileFilter {
+                    label: "Data".into(),
+                    extensions: vec!["json-ld".into(), "my_ext".into()],
+                },
+                FileFilter {
+                    label: "Mixed".into(),
+                    extensions: vec!["txt".into()],
+                },
+            ]
+        );
+        assert_eq!(
+            filter_specs(&parsed),
+            vec![
+                ("Spreadsheets".into(), "*.xlsx;*.xls;*.csv".into()),
+                ("Data".into(), "*.json-ld;*.my_ext".into()),
+                ("Mixed".into(), "*.txt".into()),
+            ]
+        );
+        assert!(parse_filters("").is_empty());
     }
 }

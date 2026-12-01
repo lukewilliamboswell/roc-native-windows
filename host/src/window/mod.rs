@@ -337,7 +337,11 @@ impl App {
                 continue;
             }
             match opcode {
-                14 => self.effects.cancel(reader.u32()?),
+                14 => {
+                    let id = reader.u32()?;
+                    self.effects.cancel(id);
+                    self.dialogs.retain(|dialog| dialog.ask_id() != Some(id));
+                }
                 18 => {
                     let op = reader.u8()?;
                     let id = reader.u32()?;
@@ -381,8 +385,22 @@ impl App {
                     }
                     let len = reader.u32()? as usize;
                     let mut body = Reader::new(reader.raw(len)?);
-                    self.effects
-                        .start(id, kind, progress_ms, &handles, &mut body)?;
+                    if matches!(kind, 59 | 60) {
+                        let owner = self
+                            .surface
+                            .handle(self.surface.selected())
+                            .or_else(|| self.surface.legacy_handle())
+                            .unwrap_or(null_mut());
+                        if let Some(dialog) = self
+                            .effects
+                            .prepare_picker(id, kind, owner, &handles, &mut body)?
+                        {
+                            self.queue_dialog(dialog);
+                        }
+                    } else {
+                        self.effects
+                            .start(id, kind, progress_ms, &handles, &mut body)?;
+                    }
                     if !body.done() {
                         return Err(format!("trailing bytes in service request {kind}"));
                     }
@@ -795,6 +813,12 @@ impl App {
                         .node(key)
                         .attr("multiple")
                         .is_some_and(enabled_flag);
+                    let filters = self
+                        .tree
+                        .node(key)
+                        .attr("filters")
+                        .map(crate::effects::parse_filters)
+                        .unwrap_or_default();
                     let Some(owner) = self.surface.handle(selected) else {
                         return Ok(());
                     };
@@ -803,6 +827,7 @@ impl App {
                         node,
                         handler: listener.handler,
                         multiple,
+                        filters,
                     });
                 }
                 return Ok(());
@@ -2902,5 +2927,108 @@ mod turn_tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn located_files_and_folder_steps_target_specific_picker_buttons() {
+        use crate::spec::plan::Step;
+        use crate::wire_builder::Commands;
+        use std::rc::Rc;
+
+        crate::effects::register_files_for_tests();
+        let (mut app, _send) = scripted_app();
+        let received = Rc::new(RefCell::new(Vec::<(u32, usize)>::new()));
+        let sink = Rc::clone(&received);
+        app.script = Some(Box::new(move |event| {
+            if let Event::Files {
+                handler, handles, ..
+            } = event
+            {
+                sink.borrow_mut().push((*handler, handles.len()));
+            }
+            vec![0]
+        }));
+
+        let mut cmds = Commands::new();
+        cmds.element(401, 3, 0, "ui-file-button")
+            .attr(401, "multiple", Some("false"))
+            .listen(401, 11, "change")
+            .text(402, 401, 0, "Import A")
+            .element(403, 3, 0, "ui-file-button")
+            .attr(403, "multiple", Some("true"))
+            .listen(403, 12, "change")
+            .text(404, 403, 0, "Import B")
+            .element(405, 3, 0, "ui-folder-button")
+            .listen(405, 21, "change")
+            .text(406, 405, 0, "Master Folder")
+            .element(407, 3, 0, "ui-folder-button")
+            .listen(407, 22, "change")
+            .text(408, 407, 0, "Output Folder")
+            .element(409, 3, 0, "ui-button")
+            .listen(409, 31, "click")
+            .text(410, 409, 0, "Regular");
+        let mut batch = vec![0];
+        batch.extend_from_slice(cmds.bytes());
+        app.apply(&batch).unwrap();
+
+        let step = |command: &'static str, args: Vec<&'static str>| Step {
+            line: 1,
+            column: 1,
+            command,
+            args,
+        };
+
+        // Ambiguous bare steps fail when multiple pickers exist.
+        assert!(app.spec_step(&step("files", vec!["Cargo.toml"])).is_err());
+        assert!(app.spec_step(&step("folder", vec!["src"])).is_err());
+
+        // Located files-at hits only Import B and supports multiple files.
+        app.spec_step(&step(
+            "files-at",
+            vec!["1", "file-button", "Import B", "Cargo.toml", "Cargo.toml"],
+        ))
+        .unwrap();
+        assert_eq!(*received.borrow(), vec![(12, 2)]);
+
+        // Import A is single-file, so multiple files fail.
+        assert!(
+            app.spec_step(&step(
+                "files-at",
+                vec!["1", "file-button", "Import A", "Cargo.toml", "Cargo.toml"],
+            ))
+            .is_err()
+        );
+
+        // Located folder-at cancel form succeeds without firing any handler.
+        app.spec_step(&step(
+            "folder-at",
+            vec!["1", "folder-button", "Master Folder"],
+        ))
+        .unwrap();
+        assert_eq!(*received.borrow(), vec![(12, 2)]);
+
+        // Located folder-at with directory hits only Master Folder.
+        app.spec_step(&step(
+            "folder-at",
+            vec!["1", "folder-button", "Master Folder", "src"],
+        ))
+        .unwrap();
+        assert_eq!(*received.borrow(), vec![(12, 2), (21, 1)]);
+
+        // Wrong control kind is rejected cleanly.
+        assert!(
+            app.spec_step(&step(
+                "files-at",
+                vec!["1", "button", "Regular", "Cargo.toml"],
+            ))
+            .is_err()
+        );
+        assert!(
+            app.spec_step(&step(
+                "folder-at",
+                vec!["1", "file-button", "Import A", "src"],
+            ))
+            .is_err()
+        );
     }
 }
