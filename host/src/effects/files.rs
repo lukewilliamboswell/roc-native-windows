@@ -2,9 +2,10 @@ use super::{Result, folders::Folder, pickers, put_string};
 use crate::rooted::identity;
 use crate::wire::{Reader, service_answer};
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_TYPE_DISK, GetFileType,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType,
+    GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
 
 const MAX_FILE_BYTES: u64 = 256 << 20;
@@ -24,6 +26,7 @@ pub(super) struct Entry {
     pub(super) size: u64,
     name: String,
     mime: String,
+    pub(super) path: Option<PathBuf>,
     pub(super) folder: Option<Arc<Folder>>,
     file: Option<Arc<Mutex<File>>>,
     pub(super) image: Option<Arc<crate::raster::Pixels>>,
@@ -40,6 +43,47 @@ impl Entry {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         Self::from_path(path, file)
+    }
+
+    pub(super) fn open_file_at(path: &Path) -> io::Result<Self> {
+        if remaining_handles() == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reparse points are not allowed",
+            ));
+        }
+        if meta.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::IsADirectory));
+        }
+        Self::from_path(path, file)
+    }
+
+    pub(super) fn open_folder_at(path: PathBuf) -> io::Result<Self> {
+        match Self::for_folder(path.clone()) {
+            Ok(entry) => Ok(entry),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                if let Ok(meta) = std::fs::symlink_metadata(&path)
+                    && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    && !meta.is_dir()
+                {
+                    return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn from_path(path: &Path, file: File) -> io::Result<Self> {
@@ -63,6 +107,7 @@ impl Entry {
             size: meta.len(),
             name,
             mime,
+            path: Some(clean_win32_path(path.to_path_buf())),
             folder: None,
             file: Some(Arc::new(Mutex::new(file))),
             image: None,
@@ -83,6 +128,7 @@ impl Entry {
             size: 0,
             name,
             mime: String::new(),
+            path: Some(clean_win32_path(path)),
             folder: Some(folder),
             file: None,
             image: None,
@@ -90,12 +136,22 @@ impl Entry {
     }
 
     pub(super) fn folder_file(path: PathBuf, file: File, size: u64) -> Self {
-        let name = path.to_string_lossy().into_owned();
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
         let mime = mime(&path).into();
+        let resolved_path = if path.is_absolute() {
+            Some(clean_win32_path(path))
+        } else {
+            final_path(&file)
+        };
         Self {
             size,
             name,
             mime,
+            path: resolved_path,
             folder: None,
             file: Some(Arc::new(Mutex::new(file))),
             image: None,
@@ -119,6 +175,7 @@ impl Entry {
             size: bytes.len() as u64,
             name: name.into(),
             mime: mime.into(),
+            path: None,
             folder: None,
             file: Some(Arc::new(Mutex::new(file))),
             image: None,
@@ -130,6 +187,7 @@ impl Entry {
             size: 0,
             name: "Image".into(),
             mime: "application/x-roc-windows-raster".into(),
+            path: None,
             folder: None,
             file: None,
             image: Some(pixels),
@@ -446,6 +504,52 @@ fn write_range(
 fn is_disk_file(file: &File) -> bool {
     // SAFETY: The handle is live for the duration of the Win32 call.
     unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
+}
+
+fn final_path(file: &File) -> Option<PathBuf> {
+    // SAFETY: Query the required UTF-16 buffer length (including NUL) for the live handle.
+    let required = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    if required == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; required as usize];
+    // SAFETY: `buffer` holds `required` UTF-16 code units for the live handle.
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    if written == 0 || written as usize >= buffer.len() {
+        return None;
+    }
+    Some(clean_win32_path(PathBuf::from(OsString::from_wide(
+        &buffer[..written as usize],
+    ))))
+}
+
+fn clean_win32_path(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str() {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 fn file_error(error: io::Error) -> String {

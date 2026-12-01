@@ -11,6 +11,7 @@ use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath}
 
 use crate::rooted::{self, Directory, single_link};
 
+#[derive(Clone)]
 pub(super) struct Local {
     root: PathBuf,
     layout: Vec<OsString>,
@@ -202,7 +203,11 @@ impl Local {
 
     pub(super) fn read(&self, key: &str) -> io::Result<String> {
         let name = storage_name(key)?;
-        let mut file = self.directory(false)?.read(OsStr::new(&name))?;
+        self.read_named(OsStr::new(&name))
+    }
+
+    pub(super) fn read_named(&self, name: &OsStr) -> io::Result<String> {
+        let mut file = self.directory(false)?.read(name)?;
         single_link(&file)?;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
@@ -211,7 +216,10 @@ impl Local {
 
     pub(super) fn write(&self, key: &str, value: &str) -> io::Result<()> {
         let name = storage_name(key)?;
-        let name = OsStr::new(&name);
+        self.write_named(OsStr::new(&name), value)
+    }
+
+    pub(super) fn write_named(&self, name: &OsStr, value: &str) -> io::Result<()> {
         let directory = self.directory(true)?;
         match directory.read(name) {
             Ok(existing) => single_link(&existing)?,
