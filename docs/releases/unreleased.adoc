@@ -10,4 +10,8 @@ updates, and fixed file-drop validation, dialog handling, and window cleanup.
 
 == Unreleased changes
 
-No user-visible changes have landed since 0.1.2.
+* Upgraded the platform and host to
+  https://github.com/lukewilliamboswell/roc-signals/releases/tag/0.8.0[Roc Signals 0.8.0]
+  (wire protocol 24), adding `Engine.OrderedTable`, `Engine.ordered_view`,
+  `Engine.keyed_maybe`, `Engine.keyed_table`, and `Engine.ViewRow` for
+  table-view row callbacks.

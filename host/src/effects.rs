@@ -26,7 +26,7 @@ use crate::clipboard;
 use crate::regional::{self, Snapshot};
 use crate::spec::effects::{self as spec_effects, Simulated};
 use crate::spec::plan::valid_file_name;
-use crate::wire::{self, Declarations, Reader};
+use crate::wire::{Declarations, Reader, service_answer};
 use crate::{Event, Result};
 
 pub(crate) use files::{register_handle_box, released_box};
@@ -35,7 +35,7 @@ const EFFECT_NODE: u32 = u32::MAX;
 const MAX_TIMEOUT: u32 = 600_000;
 // The pinned environment adapter maps any non-environment result to Refused.
 // Timeout is the supported empty wire result for an unsuccessful refresh.
-const REFRESH_FAILED: u8 = 7;
+const REFRESH_FAILED: u16 = 7;
 /// The most jobs admitted at once, unless a spec sets its own pool size.
 const WORKER_LIMIT: usize = 32;
 /// The most effect threads alive at once. A cancelled job gives back its
@@ -139,7 +139,7 @@ extern "C" fn roc_windows_register_files() -> u8 {
         run: files::FileTask::run,
         list: |request, stop| match request.folder.list(request.limit, stop) {
             Ok((files, flags)) => Outcome::Folder { files, flags },
-            Err(_) => Outcome::Bytes(vec![15, 3]),
+            Err(_) => Outcome::Bytes(service_answer(true, 41, 0, &[])),
         },
         take_drop: crate::win32::paths_from_drop,
         accept_drops: DragAcceptFiles,
@@ -288,7 +288,7 @@ pub(crate) fn accept_drops(window: HWND, accept: bool) {
 
 struct WorkOptions {
     timeout: u32,
-    timeout_tag: u8,
+    timeout_tag: u16,
     finish_on_cancel: bool,
     unavailable: Vec<u8>,
 }
@@ -322,7 +322,7 @@ struct Timer {
 
 struct Flight {
     cancelled: Arc<Stop>,
-    deadline: Option<(Instant, u8)>,
+    deadline: Option<(Instant, u16)>,
     finish_on_cancel: bool,
     delivers: bool,
 }
@@ -490,7 +490,7 @@ impl Effects {
             .as_mut()
             .and_then(|spec| spec.simulated.next_timeout())
         {
-            self.answer(id, vec![7]);
+            self.answer(id, service_answer(true, 7, 0, &[]));
             true
         } else {
             false
@@ -518,7 +518,7 @@ impl Effects {
         self.spec_mut()?.simulated.stage(
             "",
             if timeout {
-                vec![7]
+                service_answer(true, 7, 0, &[])
             } else {
                 http::failure(detail)
             },
@@ -533,8 +533,8 @@ impl Effects {
                 return true;
             }
             let payload = match regional::unix_ms(SystemTime::now()) {
-                Ok(timestamp) => crate::wire::timer_tick(timestamp),
-                Err(_) => vec![REFRESH_FAILED],
+                Ok(timestamp) => crate::wire::timer_tick(timestamp, timer.recurring),
+                Err(_) => service_answer(true, REFRESH_FAILED, 0, &[]),
             };
             answers.push((id, payload));
             timer.next = now + timer.interval;
@@ -547,7 +547,7 @@ impl Effects {
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
                 if flight.delivers {
-                    answers.push((id, vec![tag]));
+                    answers.push((id, service_answer(true, tag, 0, &[])));
                 }
                 return false;
             }
@@ -573,26 +573,34 @@ impl Effects {
                         answers.push((id, payload))
                     }
                     Outcome::Work { output, files } => {
-                        let mut record = vec![10];
-                        record.extend((files.len() as u32).to_le_bytes());
-                        self.file_answer(id, record, files, &output, vec![11, 2]);
+                        let prefix = (files.len() as u32).to_le_bytes().to_vec();
+                        self.file_answer(
+                            id,
+                            10,
+                            prefix,
+                            files,
+                            &output,
+                            service_answer(true, 11, 0, &[2]),
+                        );
                     }
                     Outcome::Raster(pixels) => {
                         self.file_answer(
                             id,
-                            images::answer(0, true),
+                            42,
+                            Vec::new(),
                             vec![files::Entry::image(pixels)],
                             &[],
-                            images::answer(5, false),
+                            images::error(5),
                         );
                     }
                     Outcome::Folder { flags, files } => {
                         self.file_answer(
                             id,
-                            folders::answer_prefix(files.len(), flags),
+                            40,
+                            folders::answer_body(files.len(), flags),
                             files,
                             &[],
-                            vec![15, 2],
+                            service_answer(true, 41, 0, &[]),
                         );
                     }
                 }
@@ -607,16 +615,18 @@ impl Effects {
     fn file_answer(
         &self,
         id: u32,
-        mut record: Vec<u8>,
+        tag: u16,
+        mut body: Vec<u8>,
         entries: Vec<files::Entry>,
         suffix: &[u8],
         unavailable: Vec<u8>,
     ) {
-        let Some(handles) = files::mint_entries(entries, &mut record) else {
+        let Some(handles) = files::mint_entries(entries, &mut body) else {
             self.answer(id, unavailable);
             return;
         };
-        record.extend_from_slice(suffix);
+        body.extend_from_slice(suffix);
+        let record = service_answer(true, tag, handles.len(), &body);
         if handles.is_empty() {
             self.answer(id, record);
         } else {
@@ -755,10 +765,20 @@ impl Effects {
         }
     }
 
-    pub(crate) fn start(&mut self, id: u32, kind: u8, reader: &mut Reader<'_>) -> Result<()> {
+    pub(crate) fn start(
+        &mut self,
+        id: u32,
+        kind: u16,
+        progress_ms: u32,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<()> {
         match kind {
             1 => {
-                let request = http::Request::read(reader)?;
+                if !handles.is_empty() {
+                    return Err("HTTP request takes no handles".into());
+                }
+                let request = http::Request::read(progress_ms, reader)?;
                 let target = match request.target() {
                     Ok(target) => target,
                     Err(error) => {
@@ -795,9 +815,10 @@ impl Effects {
             }
             2 | 17 => {
                 let key = reader.string()?;
-                let payload = self
-                    .boot_value(kind == 17, key)
-                    .map_or_else(|| vec![4], |value| tagged(3, value.as_bytes()));
+                let payload = self.boot_value(kind == 17, key).map_or_else(
+                    || service_answer(true, 4, 0, &[]),
+                    |value| service_answer(true, 3, 0, value.as_bytes()),
+                );
                 self.answer(id, payload);
             }
             3 | 4 => {
@@ -821,11 +842,13 @@ impl Effects {
                     );
                 }
             }
-            5..=7 | 20 => {}
+            20 => {}
             21 => {
-                let payload = match system::crypto_count(reader)? {
-                    Some(count) if count > regional::MAX_RANDOM => vec![30, 2],
-                    Some(0) => vec![28],
+                let payload = match system::crypto_count(handles, reader)? {
+                    Some(count) if count > regional::MAX_RANDOM => {
+                        service_answer(true, 30, 0, &[2])
+                    }
+                    Some(0) => service_answer(true, 28, 0, &[]),
                     Some(count)
                         if self
                             .spec
@@ -836,7 +859,7 @@ impl Effects {
                         return Ok(());
                     }
                     Some(count) => system::secure_random(count),
-                    None => vec![30, 1],
+                    None => service_answer(true, 30, 0, &[1]),
                 };
                 self.answer(id, payload);
             }
@@ -845,12 +868,12 @@ impl Effects {
                 // A raw request carries no native Copy gesture. Consume the
                 // whole frame and deny it before the simulator or clipboard.
                 clipboard::request(reader)?;
-                self.answer(id, vec![24, 1]);
+                self.answer(id, service_answer(true, 24, 0, &[1]));
             }
             8 => {
-                let order = workers::Order::read(reader)?;
+                let order = workers::Order::read(handles, reader)?;
                 let Some(run) = WORKER_RUN.get() else {
-                    self.answer(id, vec![11, 1]);
+                    self.answer(id, service_answer(true, 11, 0, &[1]));
                     return Ok(());
                 };
                 self.spawn(
@@ -859,116 +882,109 @@ impl Effects {
                         timeout: order.timeout,
                         timeout_tag: 7,
                         finish_on_cancel: order.finish_on_cancel,
-                        unavailable: vec![11, 6],
+                        unavailable: service_answer(true, 11, 0, &[6]),
                     },
                     move |stop, _| run(order, stop),
                 );
             }
-            9 => match reader.string()? {
-                crate::wire::FOLDER_PORT => {
-                    if let (Some(request), Some(operations)) =
-                        (folders::request(reader)?, FILES.get())
-                    {
-                        self.spawn(
-                            id,
-                            WorkOptions {
-                                timeout: request.timeout,
-                                timeout_tag: 7,
-                                finish_on_cancel: false,
-                                unavailable: vec![15, 2],
-                            },
-                            move |stop, _| (operations.list)(request, stop),
-                        );
-                    } else {
-                        self.answer(id, vec![15, 3]);
-                    }
-                }
-                crate::wire::DECODE_IMAGE_PORT => {
-                    let request = images::Request::read(reader)?;
-                    let Some((_, decoder)) = crate::raster::decoders() else {
-                        self.answer(id, images::answer(5, false));
-                        return Ok(());
-                    };
+            40 => {
+                if let (Some(request), Some(operations)) =
+                    (folders::request(handles, reader)?, FILES.get())
+                {
                     self.spawn(
                         id,
                         WorkOptions {
-                            timeout: request.timeout,
-                            timeout_tag: 7,
+                            timeout: folders::TIMEOUT_MS,
+                            timeout_tag: 41,
                             finish_on_cancel: false,
-                            unavailable: images::answer(5, false),
+                            unavailable: service_answer(true, 41, 0, &[]),
                         },
-                        move |_, _| match request.decode(decoder) {
-                            Ok(pixels) => Outcome::Raster(pixels),
-                            Err(code) => Outcome::Bytes(images::answer(code, false)),
-                        },
+                        move |stop, _| (operations.list)(request, stop),
                     );
+                } else {
+                    self.answer(id, service_answer(true, 41, 0, &[]));
                 }
-                wire::MONOTONIC_PORT => {
-                    let (body, _) = system::port_body(reader)?;
-                    let answer = if !matches!(body, Some("{}" | "null")) {
-                        system::monotonic(2, 0)
+            }
+            41 => {
+                let request = images::Request::read(handles, reader)?;
+                let Some((_, decoder)) = crate::raster::decoders() else {
+                    self.answer(id, images::error(5));
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: images::TIMEOUT_MS,
+                        timeout_tag: 7,
+                        finish_on_cancel: false,
+                        unavailable: images::error(5),
+                    },
+                    move |_, _| match request.decode(decoder) {
+                        Ok(pixels) => Outcome::Raster(pixels),
+                        Err(code) => Outcome::Bytes(images::error(code)),
+                    },
+                );
+            }
+            42 => {
+                if !handles.is_empty() {
+                    return Err("monotonic clock request takes no handles".into());
+                }
+                let mark =
+                    if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.options.live_time) {
+                        Some(spec.simulated.mono)
                     } else {
-                        let mark = if let Some(spec) =
+                        u64::try_from(self.started.elapsed().as_millis()).ok()
+                    };
+                let answer = system::monotonic(u8::from(mark.is_none()), mark.unwrap_or_default());
+                self.answer(id, answer);
+            }
+            43 => {
+                if !handles.is_empty() {
+                    return Err("regional settings request takes no handles".into());
+                }
+                if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.options.live_time) {
+                    self.answer(
+                        id,
+                        system::regional_answer(
+                            0,
+                            &spec.options.regional.locale,
+                            spec.options.regional.name.as_deref(),
+                        ),
+                    );
+                } else {
+                    self.system_request(id, system::TIMEOUT_MS, system::regional_settings);
+                }
+            }
+            44 => {
+                if !handles.is_empty() {
+                    return Err("timestamp format request takes no handles".into());
+                }
+                match system::FormatRequest::read(reader)? {
+                    Some(request) => {
+                        if let Some(spec) =
                             self.spec.as_ref().filter(|spec| !spec.options.live_time)
                         {
-                            Some(spec.simulated.mono)
+                            let result = spec.options.regional.format(
+                                &request.instants,
+                                request.local,
+                                request.long,
+                            );
+                            let answer = match result {
+                                Ok(parts) => system::formatted_answer(0, &parts),
+                                Err(code) => system::formatted_answer(code, &[]),
+                            };
+                            self.answer(id, answer);
                         } else {
-                            u64::try_from(self.started.elapsed().as_millis()).ok()
-                        };
-                        system::monotonic(u8::from(mark.is_none()), mark.unwrap_or_default())
-                    };
-                    self.answer(id, answer);
-                }
-                wire::REGIONAL_PORT => {
-                    let (body, timeout) = system::port_body(reader)?;
-                    if !matches!(body, Some("{}" | "null")) {
-                        self.answer(id, system::regional_answer(2, "", None));
-                    } else if let Some(spec) =
-                        self.spec.as_ref().filter(|spec| !spec.options.live_time)
-                    {
-                        self.answer(
-                            id,
-                            system::regional_answer(
-                                0,
-                                &spec.options.regional.locale,
-                                spec.options.regional.name.as_deref(),
-                            ),
-                        );
-                    } else {
-                        self.system_request(id, timeout, system::regional_settings);
-                    }
-                }
-                wire::FORMAT_TIME_PORT => {
-                    let (body, timeout) = system::port_body(reader)?;
-                    match body.map(system::FormatRequest::read) {
-                        Some(Ok(Some(request))) => {
-                            if let Some(spec) =
-                                self.spec.as_ref().filter(|spec| !spec.options.live_time)
-                            {
-                                let result = spec.options.regional.format(
-                                    &request.instants,
-                                    request.local,
-                                    request.long,
-                                );
-                                let answer = match result {
-                                    Ok(parts) => system::formatted_answer(0, &parts),
-                                    Err(code) => system::formatted_answer(code, &[]),
-                                };
-                                self.answer(id, answer);
-                            } else {
-                                self.system_request(id, timeout, move || request.format());
-                            }
+                            self.system_request(id, system::TIMEOUT_MS, move || request.format());
                         }
-                        Some(Ok(None)) => self.answer(id, system::formatted_answer(3, &[])),
-                        _ => self.answer(id, system::formatted_answer(2, &[])),
                     }
+                    None => self.answer(id, system::formatted_answer(3, &[])),
                 }
-                port => return Err(format!("unsupported native port {port:?}")),
-            },
+            }
             11 | 13 | 14 => {
-                let task = files::FileTask::read(kind, reader)?;
+                let task = files::FileTask::read(kind, handles, reader)?;
                 let Some(operations) = FILES.get() else {
-                    self.answer(id, vec![13, 3]);
+                    self.answer(id, service_answer(true, 13, 0, &[3]));
                     return Ok(());
                 };
                 self.spawn(
@@ -977,7 +993,7 @@ impl Effects {
                         timeout: 0,
                         timeout_tag: 0,
                         finish_on_cancel: false,
-                        unavailable: vec![13, 3],
+                        unavailable: service_answer(true, 13, 0, &[3]),
                     },
                     move |stop, _| Outcome::Bytes((operations.run)(task, stop)),
                 );
@@ -1023,18 +1039,17 @@ impl Effects {
         let session = sampled(true, &declarations.session_keys);
         let encode = move |facts: Result<Snapshot>| match facts {
             Ok(facts) => {
-                let mut payload = vec![31];
-                payload.extend(declarations.environment(&facts, |is_session, key| {
+                let body = declarations.environment(&facts, |is_session, key| {
                     if is_session {
                         session.get(key)
                     } else {
                         local.get(key)
                     }
                     .cloned()
-                }));
-                payload
+                });
+                service_answer(true, 31, 0, &body)
             }
-            Err(_) => vec![REFRESH_FAILED],
+            Err(_) => service_answer(true, REFRESH_FAILED, 0, &[]),
         };
         if self
             .spec
@@ -1066,7 +1081,7 @@ impl Effects {
                 timeout,
                 timeout_tag: REFRESH_FAILED,
                 finish_on_cancel: false,
-                unavailable: vec![REFRESH_FAILED],
+                unavailable: service_answer(true, REFRESH_FAILED, 0, &[]),
             },
             move |_, _| Outcome::Bytes(work()),
         );
@@ -1297,12 +1312,6 @@ fn storage_error(error: io::Error) -> String {
 fn millis(ms: u32) -> Duration {
     Duration::from_millis(u64::from(ms))
 }
-fn tagged(tag: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(1 + bytes.len());
-    output.push(tag);
-    output.extend(bytes);
-    output
-}
 fn put_string(output: &mut Vec<u8>, string: &str) {
     output.extend((string.len() as u32).to_le_bytes());
     output.extend(string.as_bytes());
@@ -1459,7 +1468,7 @@ mod tests {
         }));
         effects.spec_mut().unwrap().clipboard_busy = true;
         let mut request = Reader::new(b"\x01\0\0\0a\x00\x55");
-        effects.start(42, 19, &mut request).unwrap();
+        effects.start(42, 19, 0, &[], &mut request).unwrap();
         assert_eq!(request.u8().unwrap(), 0x55);
         let Event::Turn {
             node,
@@ -1469,7 +1478,10 @@ mod tests {
         else {
             panic!("expected a clipboard denial");
         };
-        assert_eq!((node, handler, payload), (EFFECT_NODE, 42, vec![24, 1]));
+        assert_eq!(
+            (node, handler, payload),
+            (EFFECT_NODE, 42, service_answer(true, 24, 0, &[1]))
+        );
         assert_eq!(effects.pending(), 0);
         assert_eq!(effects.spec().unwrap().clipboard_writes, 0);
         assert_eq!(

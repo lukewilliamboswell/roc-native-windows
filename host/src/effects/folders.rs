@@ -32,55 +32,38 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 const MAX_RESULTS: usize = 16;
 const MAX_SCANNED: usize = 4096;
+pub(super) const TIMEOUT_MS: u32 = 10_000;
 
 pub(super) struct Folder(Mutex<File>);
 
 pub(super) struct Request {
     pub(super) folder: Arc<Folder>,
     pub(super) limit: usize,
-    pub(super) timeout: u32,
 }
 
-pub(super) fn request(reader: &mut Reader<'_>) -> Result<Option<Request>> {
-    let json = reader.string()?;
-    // The private typed record's PortJson codec emits ordered, compact keys.
-    let limit = json
-        .strip_prefix("{\"folder\":{\"$file\":0},\"limit\":")
-        .and_then(|rest| rest.strip_suffix('}'))
-        .and_then(|value| value.parse().ok())
-        .filter(|limit| (1..=MAX_RESULTS).contains(limit));
-    if reader.u32()? != 0 || reader.u32()? != 1 {
-        return Err("folder port expects one file attachment and no blobs".into());
+pub(super) fn request(handles: &[u64], reader: &mut Reader<'_>) -> Result<Option<Request>> {
+    if handles.len() != 1 {
+        return Err("folder service expects one folder handle".into());
     }
-    let token = reader.u64()?;
     let start = reader.u64()?;
     let len = reader.u64()?;
-    let timeout = reader.u32()?;
-    let folder = files::resolve(token).ok().and_then(|entry| entry.folder);
+    let limit = usize::from(reader.u8()?);
+    let valid_limit = (1..=MAX_RESULTS).contains(&limit).then_some(limit);
+    let folder = files::resolve(handles[0])
+        .ok()
+        .and_then(|entry| entry.folder);
     Ok(if start == 0 && len == 0 {
-        folder.zip(limit).map(|(folder, limit)| Request {
-            folder,
-            limit,
-            timeout,
-        })
+        folder
+            .zip(valid_limit)
+            .map(|(folder, limit)| Request { folder, limit })
     } else {
         None
     })
 }
 
-pub(super) fn answer_prefix(count: usize, flags: u8) -> Vec<u8> {
-    use std::fmt::Write;
-    let mut json = String::from("{\"files\":[");
-    for index in 0..count {
-        if index != 0 {
-            json.push(',');
-        }
-        let _ = write!(json, "{{\"$file\":{index}}}");
-    }
-    let _ = write!(json, "],\"flags\":{flags}}}");
-    let mut record = vec![14];
-    super::put_string(&mut record, &json);
-    record.extend(0u32.to_le_bytes());
+pub(super) fn answer_body(count: usize, flags: u8) -> Vec<u8> {
+    let mut record = Vec::with_capacity(5);
+    record.push(flags);
     record.extend((count as u32).to_le_bytes());
     record
 }

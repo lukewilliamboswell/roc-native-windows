@@ -1227,59 +1227,59 @@ unsafe impl<T> RocRelease<*mut T> for RocBoxSpineRelease<T> {
     }
 }
 
-/// Element type for __AnonStruct_b5d81caf03d08956
+/// Element type for __AnonStruct_7a0276c81cf30b48
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct AnonStructB5d81caf03d08956 {
-    pub held: *mut CoreKept,
+pub struct AnonStruct7a0276c81cf30b48 {
+    pub held: *mut WorkerRuntimeKept,
     pub out: RocListWith<u8, false>,
 }
 
-/// Element type for __AnonStruct_b5d81caf03d08956
+/// Element type for __AnonStruct_7a0276c81cf30b48
 #[cfg(not(target_pointer_width = "32"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct AnonStructB5d81caf03d08956 {
-    pub held: *mut CoreKept,
+pub struct AnonStruct7a0276c81cf30b48 {
+    pub held: *mut WorkerRuntimeKept,
     pub out: RocListWith<u8, false>,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<AnonStructB5d81caf03d08956>() == 32, "AnonStructB5d81caf03d08956 size mismatch");
+const _: () = assert!(core::mem::size_of::<AnonStruct7a0276c81cf30b48>() == 32, "AnonStruct7a0276c81cf30b48 size mismatch");
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::align_of::<AnonStructB5d81caf03d08956>() == 8, "AnonStructB5d81caf03d08956 alignment mismatch");
+const _: () = assert!(core::mem::align_of::<AnonStruct7a0276c81cf30b48>() == 8, "AnonStruct7a0276c81cf30b48 alignment mismatch");
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<AnonStructB5d81caf03d08956>() == 16, "AnonStructB5d81caf03d08956 size mismatch");
+const _: () = assert!(core::mem::size_of::<AnonStruct7a0276c81cf30b48>() == 16, "AnonStruct7a0276c81cf30b48 size mismatch");
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::align_of::<AnonStructB5d81caf03d08956>() == 4, "AnonStructB5d81caf03d08956 alignment mismatch");
+const _: () = assert!(core::mem::align_of::<AnonStruct7a0276c81cf30b48>() == 4, "AnonStruct7a0276c81cf30b48 alignment mismatch");
 
-/// Element type for Core.Kept
+/// Element type for WorkerRuntime.Kept
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct CoreKept {
+pub struct WorkerRuntimeKept {
     pub ask_bang: RocErasedCallable,
     pub prep: RocStr,
 }
 
-/// Element type for Core.Kept
+/// Element type for WorkerRuntime.Kept
 #[cfg(not(target_pointer_width = "32"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct CoreKept {
+pub struct WorkerRuntimeKept {
     pub ask_bang: RocErasedCallable,
     pub prep: RocStr,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<CoreKept>() == 32, "CoreKept size mismatch");
+const _: () = assert!(core::mem::size_of::<WorkerRuntimeKept>() == 32, "WorkerRuntimeKept size mismatch");
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::align_of::<CoreKept>() == 8, "CoreKept alignment mismatch");
+const _: () = assert!(core::mem::align_of::<WorkerRuntimeKept>() == 8, "WorkerRuntimeKept alignment mismatch");
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<CoreKept>() == 16, "CoreKept size mismatch");
+const _: () = assert!(core::mem::size_of::<WorkerRuntimeKept>() == 16, "WorkerRuntimeKept size mismatch");
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::align_of::<CoreKept>() == 4, "CoreKept alignment mismatch");
+const _: () = assert!(core::mem::align_of::<WorkerRuntimeKept>() == 4, "WorkerRuntimeKept alignment mismatch");
 
 /// Element type for __AnonStruct_f29a1b847614096c
 #[cfg(target_pointer_width = "32")]
@@ -1378,25 +1378,25 @@ pub struct HostedSizeArgs {
 
 // Platform Type Aliases
 
-pub type AskForHostArg0 = CoreKept;
-pub type AskForHost = AnonStructB5d81caf03d08956;
-pub type AskForHostHeld = CoreKept;
+pub type AskForHostArg0 = WorkerRuntimeKept;
+pub type AskForHost = AnonStruct7a0276c81cf30b48;
+pub type AskForHostHeld = WorkerRuntimeKept;
 pub type EventForHost = AnonStructF29a1b847614096c;
 pub type FilesForHost = AnonStructF29a1b847614096c;
-pub type ForgetForHostArg0 = CoreKept;
+pub type ForgetForHostArg0 = WorkerRuntimeKept;
 pub type InitForHost = AnonStructF29a1b847614096c;
-pub type PrepareForHost = CoreKept;
+pub type PrepareForHost = WorkerRuntimeKept;
 
 // Generated Refcount Helpers
 
-impl AnonStructB5d81caf03d08956 {
+impl AnonStruct7a0276c81cf30b48 {
     /// Recursively decrement Roc-owned fields.
     ///
     /// # Safety
     /// `self` must own one live Roc reference for each refcounted field.
     pub unsafe fn decref(self, roc_host: &RocHost) {
         let value = self;
-        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<CoreKept>(), true, Some(decref_box_payload_type7), roc_host); }
+        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type7), roc_host); }
         unsafe { value.out.decref(roc_host); }
     }
 
@@ -1412,15 +1412,15 @@ impl AnonStructB5d81caf03d08956 {
     }
 }
 
-pub struct AnonStructB5d81caf03d08956Release;
+pub struct AnonStruct7a0276c81cf30b48Release;
 
-unsafe impl RocRelease<AnonStructB5d81caf03d08956> for AnonStructB5d81caf03d08956Release {
-    unsafe fn release(value: AnonStructB5d81caf03d08956, roc_host: &RocHost) {
+unsafe impl RocRelease<AnonStruct7a0276c81cf30b48> for AnonStruct7a0276c81cf30b48Release {
+    unsafe fn release(value: AnonStruct7a0276c81cf30b48, roc_host: &RocHost) {
         unsafe { value.decref(roc_host); }
     }
 }
 
-impl CoreKept {
+impl WorkerRuntimeKept {
     /// Recursively decrement Roc-owned fields.
     ///
     /// # Safety
@@ -1443,10 +1443,10 @@ impl CoreKept {
     }
 }
 
-pub struct CoreKeptRelease;
+pub struct WorkerRuntimeKeptRelease;
 
-unsafe impl RocRelease<CoreKept> for CoreKeptRelease {
-    unsafe fn release(value: CoreKept, roc_host: &RocHost) {
+unsafe impl RocRelease<WorkerRuntimeKept> for WorkerRuntimeKeptRelease {
+    unsafe fn release(value: WorkerRuntimeKept, roc_host: &RocHost) {
         unsafe { value.decref(roc_host); }
     }
 }
@@ -1495,7 +1495,7 @@ unsafe extern "C" fn decref_box_payload_type7(data_ptr: *mut c_void, roc_host: *
     if data_ptr.is_null() || roc_host.is_null() {
         return;
     }
-    let payload = unsafe { *(data_ptr as *const CoreKept) };
+    let payload = unsafe { *(data_ptr as *const WorkerRuntimeKept) };
     let roc_host = unsafe { &*roc_host };
     unsafe { payload.decref(roc_host); }
 }
@@ -1790,7 +1790,7 @@ pub fn make_roc_host(env: *mut c_void) -> RocHost {
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     /// Entrypoint: ask_for_host!
-    pub fn roc_engine_ask(arg0: *mut CoreKept, arg1: RocListWith<u8, false>, arg2: RocList<*mut u64>) -> AnonStructB5d81caf03d08956;
+    pub fn roc_engine_ask(arg0: *mut WorkerRuntimeKept, arg1: RocListWith<u8, false>, arg2: RocList<*mut u64>) -> AnonStruct7a0276c81cf30b48;
 
     /// Entrypoint: drop_for_host
     pub fn roc_engine_drop(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>);
@@ -1802,7 +1802,7 @@ unsafe extern "C" {
     pub fn roc_engine_files(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u32, arg4: u32, arg5: RocListWith<u8, false>, arg6: RocList<*mut u64>) -> AnonStructF29a1b847614096c;
 
     /// Entrypoint: forget_for_host
-    pub fn roc_engine_forget(arg0: *mut CoreKept);
+    pub fn roc_engine_forget(arg0: *mut WorkerRuntimeKept);
 
     /// Entrypoint: init_for_host!
     pub fn roc_engine_init(arg0: RocListWith<u8, false>) -> AnonStructF29a1b847614096c;
@@ -1811,7 +1811,7 @@ unsafe extern "C" {
     pub fn roc_engine_keys() -> RocListWith<u8, false>;
 
     /// Entrypoint: prepare_for_host!
-    pub fn roc_engine_prepare(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> *mut CoreKept;
+    pub fn roc_engine_prepare(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> *mut WorkerRuntimeKept;
 
     /// Entrypoint: version_for_host
     pub fn roc_engine_version() -> u32;
@@ -1821,15 +1821,15 @@ unsafe extern "C" {
 
 }
 
-const _: () = assert!(core::mem::size_of::<RocOwned<AnonStructB5d81caf03d08956, AnonStructB5d81caf03d08956Release>>() == core::mem::size_of::<AnonStructB5d81caf03d08956>(), "roc_engine_ask owned result size mismatch");
-const _: () = assert!(core::mem::align_of::<RocOwned<AnonStructB5d81caf03d08956, AnonStructB5d81caf03d08956Release>>() == core::mem::align_of::<AnonStructB5d81caf03d08956>(), "roc_engine_ask owned result alignment mismatch");
+const _: () = assert!(core::mem::size_of::<RocOwned<AnonStruct7a0276c81cf30b48, AnonStruct7a0276c81cf30b48Release>>() == core::mem::size_of::<AnonStruct7a0276c81cf30b48>(), "roc_engine_ask owned result size mismatch");
+const _: () = assert!(core::mem::align_of::<RocOwned<AnonStruct7a0276c81cf30b48, AnonStruct7a0276c81cf30b48Release>>() == core::mem::align_of::<AnonStruct7a0276c81cf30b48>(), "roc_engine_ask owned result alignment mismatch");
 
 /// Owning wrapper for `roc_engine_ask`. The returned value is recursively
 /// released on Drop with no runtime descriptor or extra storage.
 ///
 /// # Safety
 /// The raw entrypoint and its arguments must satisfy the generated host ABI.
-pub unsafe fn roc_engine_ask_owned(arg0: *mut CoreKept, arg1: RocListWith<u8, false>, arg2: RocList<*mut u64>) -> RocOwned<AnonStructB5d81caf03d08956, AnonStructB5d81caf03d08956Release> {
+pub unsafe fn roc_engine_ask_owned(arg0: *mut WorkerRuntimeKept, arg1: RocListWith<u8, false>, arg2: RocList<*mut u64>) -> RocOwned<AnonStruct7a0276c81cf30b48, AnonStruct7a0276c81cf30b48Release> {
     let value = unsafe { roc_engine_ask(arg0, arg1, arg2) };
     unsafe { RocOwned::from_raw(value) }
 }
@@ -1847,15 +1847,15 @@ pub unsafe fn roc_engine_keys_owned() -> RocOwned<RocListWith<u8, false>, RocLis
     unsafe { RocOwned::from_raw(value) }
 }
 
-const _: () = assert!(core::mem::size_of::<RocOwned<*mut CoreKept, RocBoxRelease<CoreKept, CoreKeptRelease>>>() == core::mem::size_of::<*mut CoreKept>(), "roc_engine_prepare owned result size mismatch");
-const _: () = assert!(core::mem::align_of::<RocOwned<*mut CoreKept, RocBoxRelease<CoreKept, CoreKeptRelease>>>() == core::mem::align_of::<*mut CoreKept>(), "roc_engine_prepare owned result alignment mismatch");
+const _: () = assert!(core::mem::size_of::<RocOwned<*mut WorkerRuntimeKept, RocBoxRelease<WorkerRuntimeKept, WorkerRuntimeKeptRelease>>>() == core::mem::size_of::<*mut WorkerRuntimeKept>(), "roc_engine_prepare owned result size mismatch");
+const _: () = assert!(core::mem::align_of::<RocOwned<*mut WorkerRuntimeKept, RocBoxRelease<WorkerRuntimeKept, WorkerRuntimeKeptRelease>>>() == core::mem::align_of::<*mut WorkerRuntimeKept>(), "roc_engine_prepare owned result alignment mismatch");
 
 /// Owning wrapper for `roc_engine_prepare`. The returned value is recursively
 /// released on Drop with no runtime descriptor or extra storage.
 ///
 /// # Safety
 /// The raw entrypoint and its arguments must satisfy the generated host ABI.
-pub unsafe fn roc_engine_prepare_owned(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> RocOwned<*mut CoreKept, RocBoxRelease<CoreKept, CoreKeptRelease>> {
+pub unsafe fn roc_engine_prepare_owned(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> RocOwned<*mut WorkerRuntimeKept, RocBoxRelease<WorkerRuntimeKept, WorkerRuntimeKeptRelease>> {
     let value = unsafe { roc_engine_prepare(arg0, arg1) };
     unsafe { RocOwned::from_raw(value) }
 }

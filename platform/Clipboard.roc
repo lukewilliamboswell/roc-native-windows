@@ -1,23 +1,32 @@
+import engine.EngineHost
 import Engine
+import ServiceWire
 
 ## App-authored clipboard requests. Windows denies requests without native
 ## clipboard authority. Use Win.Ui.copy_button for an explicit Copy action.
 Clipboard := [].{
 	text : Str -> Engine.Ask({}, [NotAllowed, Unavailable, Refused])
-	text = |value| Engine.ask_of(CopyText.{}, value)
+	text = |value| EngineHost.service_ask(
+		{
+			kind: 19,
+			payload: ServiceWire.put_str([], value).append(0),
+			handles: [],
+			policy: { dispose: Keep, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 },
+			local_refusal: None,
+		},
+		read_copy,
+	)
 }
 
-CopyText := {}.{
-	request : CopyText, Str -> Engine.Request
-	request = |_, text| ClipboardWrite({ text, html: Plain })
-
-	result : CopyText, Engine.Result -> Try({}, [NotAllowed, Unavailable, Refused])
-	result = |_, answer|
-		match answer {
-			Copied => Ok({})
-			ClipboardFailed(reason) => Err(reason)
-			_ => Err(Refused)
-		}
+read_copy : EngineHost.ServiceOutcome -> Try({}, [NotAllowed, Unavailable, Refused])
+read_copy = |result| match result {
+	Answered({ tag: 23, payload: [], handles: [] }) => Ok({})
+	Answered({ tag: 24, payload: [1], handles: [] }) => Err(NotAllowed)
+	Answered({ tag: 24, payload: [2], handles: [] }) => Err(Unavailable)
+	_ => Err(Refused)
 }
 
-expect Clipboard.text("hello").sent() == ClipboardWrite({ text: "hello", html: Plain })
+expect match Clipboard.text("hello").sent() {
+	ServiceRequest(req) => req.kind() == 19 and req.payload() == [5, 0, 0, 0, 'h', 'e', 'l', 'l', 'o', 0]
+	_ => False
+}

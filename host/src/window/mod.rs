@@ -337,51 +337,12 @@ impl App {
                 continue;
             }
             match opcode {
-                13 => {
-                    let id = reader.u32()?;
-                    let kind = reader.u8()?;
-                    self.effects.start(id, kind, &mut reader)?;
-                }
                 14 => self.effects.cancel(reader.u32()?),
-                15 => {
-                    reader.u8()?;
-                    reader.str()?;
-                }
-                16 => {
-                    let op = reader.u8()?;
-                    let key = reader.string()?;
-                    let value = if op == 1 || op == 3 {
-                        Some(reader.str()?)
-                    } else {
-                        None
-                    };
-                    self.effects.storage(op, key, value)?;
-                }
-                17 => self.surface.set_legacy_title(reader.str()?),
                 18 => {
                     let op = reader.u8()?;
                     let id = reader.u32()?;
                     read_reference(op, &mut reader)?;
                     references.push((op, id));
-                }
-                19 => self.rasters.defer(Attachment::read(&mut reader)?),
-                20 => {
-                    let token = reader.u64()?;
-                    let start = reader.u64()?;
-                    let length = reader.u64()?;
-                    let owner = self
-                        .surface
-                        .legacy_handle()
-                        .ok_or("Save As needs an explicit owner in a managed window collection")?;
-                    if let Some(dialog) = self.effects.prepare_save(
-                        owner,
-                        token,
-                        start,
-                        length,
-                        reader.string()?.to_owned(),
-                    )? {
-                        self.queue_dialog(dialog);
-                    }
                 }
                 24 => {
                     for _ in 0..reader.u32()? {
@@ -407,6 +368,76 @@ impl App {
                         0 => {}
                         1 => self.opportunity = Some(generation),
                         _ => return Err(format!("unknown opportunity action {action}")),
+                    }
+                }
+                32 => {
+                    let id = reader.u32()?;
+                    let kind = reader.u16()?;
+                    let progress_ms = reader.u32()?;
+                    let count = reader.u32()? as usize;
+                    let mut handles = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        handles.push(reader.u64()?);
+                    }
+                    let len = reader.u32()? as usize;
+                    let mut body = Reader::new(reader.raw(len)?);
+                    self.effects
+                        .start(id, kind, progress_ms, &handles, &mut body)?;
+                    if !body.done() {
+                        return Err(format!("trailing bytes in service request {kind}"));
+                    }
+                }
+                33 => {
+                    let kind = reader.u16()?;
+                    let count = reader.u32()? as usize;
+                    let mut handles = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        handles.push(reader.u64()?);
+                    }
+                    let len = reader.u32()? as usize;
+                    let mut body = Reader::new(reader.raw(len)?);
+                    match kind {
+                        63 => {
+                            if handles.len() != 1 {
+                                return Err("download command requires one file handle".into());
+                            }
+                            let start = body.u64()?;
+                            let length = body.u64()?;
+                            let name = body.string()?.to_owned();
+                            let owner = self.surface.legacy_handle().ok_or(
+                                "Save As needs an explicit owner in a managed window collection",
+                            )?;
+                            if let Some(dialog) = self
+                                .effects
+                                .prepare_save(owner, handles[0], start, length, name)?
+                            {
+                                self.queue_dialog(dialog);
+                            }
+                        }
+                        102 => self.surface.set_legacy_title(body.str()?),
+                        103 => {
+                            let key = body.string()?;
+                            let value = body.str()?;
+                            self.effects.storage(1, key, Some(value))?;
+                        }
+                        104 => {
+                            let key = body.string()?;
+                            self.effects.storage(2, key, None)?;
+                        }
+                        105 => {
+                            let key = body.string()?;
+                            let value = body.str()?;
+                            self.effects.storage(3, key, Some(value))?;
+                        }
+                        106 => {
+                            let key = body.string()?;
+                            self.effects.storage(4, key, None)?;
+                        }
+                        120 => self.rasters.defer(Attachment::read(&handles, &mut body)?),
+                        _ => return Err(format!("unsupported service command {kind}")),
+                    }
+                    if !body.done() {
+                        return Err(format!("trailing bytes in service command {kind}"));
                     }
                 }
                 _ => return Err(format!("unsupported command {opcode}")),
@@ -2479,20 +2510,20 @@ mod turn_tests {
     }
 
     fn attach_raster(out: &mut Vec<u8>, binding: &str, rgba: [u8; 4]) {
-        out.push(19);
-        crate::wire::put_str(out, crate::wire::ATTACH_RASTER_PORT);
-        crate::wire::put_str(
-            out,
-            &format!(
-                r#"{{"binding":"{binding}","bytes":{{"$bytes":0}},"files":[],"height":2,"width":2}}"#
-            ),
-        );
-        out.extend(1u32.to_le_bytes());
-        out.extend(16u32.to_le_bytes());
+        let mut body = Vec::new();
+        body.extend(binding.parse::<u64>().unwrap().to_le_bytes());
+        body.push(1);
+        body.extend(2u32.to_le_bytes());
+        body.extend(2u32.to_le_bytes());
+        body.extend(16u32.to_le_bytes());
         for _ in 0..4 {
-            out.extend(rgba);
+            body.extend(rgba);
         }
+        out.push(33);
+        out.extend(120u16.to_le_bytes());
         out.extend(0u32.to_le_bytes());
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
     }
 
     fn raster(app: &App) -> Option<std::sync::Arc<crate::raster::Pixels>> {

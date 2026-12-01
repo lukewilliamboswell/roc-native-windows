@@ -3,31 +3,26 @@
 use super::files::{self, Entry};
 use crate::Result;
 use crate::raster::{BytesDecoder, MAX_ENCODED_BYTES, Pixels, supports};
-use crate::wire::Reader;
+use crate::wire::{Reader, service_answer};
 use std::sync::Arc;
+
+pub(super) const TIMEOUT_MS: u32 = 15_000;
 
 pub(super) struct Request {
     file: Option<Entry>,
     start: u64,
     len: u64,
-    pub(super) timeout: u32,
 }
 
 impl Request {
-    pub(super) fn read(reader: &mut Reader<'_>) -> Result<Self> {
-        if reader.string()? != r#"{"$file":0}"# || reader.u32()? != 0 || reader.u32()? != 1 {
-            return Err("decode-image expects exactly one file attachment".into());
+    pub(super) fn read(handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
+        if handles.len() != 1 {
+            return Err("decode-image expects exactly one file handle".into());
         }
-        let file = files::resolve(reader.u64()?).ok();
+        let file = files::resolve(handles[0]).ok();
         let start = reader.u64()?;
         let len = reader.u64()?;
-        let timeout = reader.u32()?;
-        Ok(Self {
-            file,
-            start,
-            len,
-            timeout,
-        })
+        Ok(Self { file, start, len })
     }
 
     pub(super) fn decode(self, decode_bytes: BytesDecoder) -> std::result::Result<Arc<Pixels>, u8> {
@@ -49,12 +44,6 @@ impl Request {
     }
 }
 
-pub(super) fn answer(code: u8, with_file: bool) -> Vec<u8> {
-    let files = if with_file { r#"[{"$file":0}]"# } else { "[]" };
-    let json = format!(r#"{{"code":{code},"files":{files}}}"#);
-    let mut record = vec![14];
-    super::put_string(&mut record, &json);
-    record.extend(0u32.to_le_bytes());
-    record.extend(u32::from(with_file).to_le_bytes());
-    record
+pub(super) fn error(code: u8) -> Vec<u8> {
+    service_answer(true, 43, 0, &[code])
 }

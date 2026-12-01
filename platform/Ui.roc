@@ -1,7 +1,8 @@
-import engine.Port
-import engine.Wire as ImageWire
+import engine.EngineHost
 import Engine exposing [Elem, Handler, HandlerOf, Signal]
+import FileInternal
 import Files
+import ServiceWire
 
 ## Native Windows controls backed by the roc-signals engine.
 Ui := [].{
@@ -667,7 +668,7 @@ Ui := [].{
 	## A write to some rows costs those rows. Use it for the options of a
 	## combo box or list box, the rows of a list view or data grid, and the
 	## nodes of a tree view.
-	rows_by : Engine.Cell(st, Engine.Table(k, v)), (k, v -> s), (Signal(Engine.Row(ctx, k), k), Engine.State(Engine.Row(ctx, k), v) -> Elem(Engine.Row(ctx, k))) -> Elem(ctx)
+	rows_by : Engine.Cell(st, Engine.Table(k, v)), (k, v -> s), (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Elem(Engine.ViewRow(ctx, k))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, k.order_relative_to : k, k -> [Before, Same, After], s.order_relative_to : s, s -> [Before, Same, After]]
 	rows_by = |table, sort, template|
 		Engine.table_view(
@@ -1134,7 +1135,19 @@ Ui := [].{
 
 	## Decode a selected file capability on a Windows worker.
 	decode_image : Engine.File -> Engine.Ask(Raster, RasterError)
-	decode_image = |file| Engine.ask_of(DecodeImage.{}, file)
+	decode_image = |file| {
+		{ start, len, .. } = FileInternal.file_ref(file)
+		EngineHost.service_ask(
+			{
+				kind: decode_image_kind,
+				payload: ServiceWire.put_u64(ServiceWire.put_u64([], start), len),
+				handles: [FileInternal.blob_handle(file)],
+				policy: { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 },
+				local_refusal: None,
+			},
+			read_decoded_image,
+		)
+	}
 
 	ImageSource : [NoImage, RasterImage(Raster)]
 	ImageProps(ctx) := {
@@ -1154,7 +1167,7 @@ Ui := [].{
 		Engine.element("ui-image", attrs.append(present).concat(graphic_attributes(props.description)).concat(Ui.surface_input(props.input)), [raster_input])
 	}
 
-	## The input identity crosses as a private typed port attachment.
+	## Bind raster data to a native image or shader slot through a host service command.
 	with_raster_binding : Signal(ctx, ImageSource), (Engine.Attr(Engine.In(ctx, U64)), Elem(Engine.In(ctx, U64)) -> Elem(Engine.In(ctx, U64))) -> Elem(ctx)
 	with_raster_binding = |source, build| Engine.state(
 		0.U64,
@@ -1163,15 +1176,12 @@ Ui := [].{
 			bind = Engine.on("roc-raster-bind", local.set_value(|_, token| U64.from_str(token) ?? 0))
 			attachment = Engine.watch(
 				update,
-				|{ binding, source: current }| if (binding == 0) [] else [Engine.command(attach_raster.send(raster_payload(binding, current)))],
+				|{ binding, source: current }| if (binding == 0) [] else [Engine.command(bind_raster_command(binding, current))],
 				Engine.ignore({}),
 			)
 			build(bind, attachment)
 		},
 	)
-
-	image_ports : {} -> List(Engine.PortRegistration)
-	image_ports = |_| Port.registrations({ attach: attach_raster, decode: decode_image_port })
 
 }
 
@@ -1200,42 +1210,46 @@ graphic_attributes = |description| match description {
 	]
 }
 
-RasterAttachment : { binding : U64, bytes : ImageWire.Bytes, files : List(Engine.File), height : U32, width : U32 }
+decode_image_kind : U16
+decode_image_kind = 41
 
-attach_raster : Port.Command(RasterAttachment)
-attach_raster = Port.command({ name: "roc-native-windows/bind-raster" })
+bind_raster_kind : U16
+bind_raster_kind = 120
 
-raster_payload : U64, Ui.ImageSource -> RasterAttachment
-raster_payload = |binding, source| {
-	empty = { binding, bytes: ImageWire.Bytes.from_list([]), files: [], height: 0, width: 0 }
-	match source {
-		NoImage => empty
-		RasterImage(Ui.Raster.{ data }) => match data {
-			Raw({ width, height, rgba }) => { ..empty, width, height, bytes: ImageWire.Bytes.from_list(rgba) }
-			Decoded(file) => { ..empty, files: [file] }
-		}
+bind_raster_command : U64, Ui.ImageSource -> Engine.Command
+bind_raster_command = |binding, source| match source {
+	NoImage => EngineHost.service_command({
+		kind: bind_raster_kind,
+		payload: ServiceWire.put_u64([], binding).append(0),
+		handles: [],
+	})
+	RasterImage(Ui.Raster.{ data: Raw({ width, height, rgba }) }) => EngineHost.service_command({
+		kind: bind_raster_kind,
+		payload: ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u64([], binding).append(1), width), height), rgba.len().to_u32_wrap()).concat(rgba),
+		handles: [],
+	})
+	RasterImage(Ui.Raster.{ data: Decoded(file) }) => {
+		{ start, len, .. } = FileInternal.file_ref(file)
+		EngineHost.service_command({
+			kind: bind_raster_kind,
+			payload: ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([], binding).append(2), start), len),
+			handles: [FileInternal.blob_handle(file)],
+		})
 	}
 }
 
-decode_image_port : Port.Call(Engine.File, { code : U8, files : List(Engine.File) })
-decode_image_port = Port.call({ name: "roc-native-windows/decode-image", timeout: Ms(15000) })
-
-DecodeImage := {}.{
-	request : DecodeImage, Engine.File -> Engine.Request
-	request = |_, file| decode_image_port.request(file)
-
-	result : DecodeImage, Engine.Result -> Try(Ui.Raster, Ui.RasterError)
-	result = |_, answer| match answer {
-		PortAnswer(_) => match decode_image_port.result(answer) {
-			Ok({ code: 0, files: [file] }) => Ok(Ui.Raster.{ data: Decoded(file) })
-			Ok({ code: 1, .. }) => Err(Unreadable)
-			Ok({ code: 2, .. }) => Err(UnsupportedFormat)
-			Ok({ code: 3, .. }) => Err(TooLarge)
-			Ok({ code: 4, .. }) => Err(DecodeFailed)
-			_ => Err(Unavailable)
+read_decoded_image : EngineHost.ServiceOutcome -> Try(Ui.Raster, Ui.RasterError)
+read_decoded_image = |outcome| match outcome {
+	Answered({ tag: 42, payload, handles: [handle] }) =>
+		match FileInternal.decode_single_snapshot(payload, handle) {
+			Ok(file) => Ok(Ui.Raster.{ data: Decoded(file) })
+			Err(_) => Err(Unavailable)
 		}
-		_ => Err(Unavailable)
-	}
+	Answered({ tag: 43, payload: [1], handles: [] }) => Err(Unreadable)
+	Answered({ tag: 43, payload: [2], handles: [] }) => Err(UnsupportedFormat)
+	Answered({ tag: 43, payload: [3], handles: [] }) => Err(TooLarge)
+	Answered({ tag: 43, payload: [4], handles: [] }) => Err(DecodeFailed)
+	_ => Err(Unavailable)
 }
 
 stack : Engine.Tag, Ui.StackProps, List(Elem(ctx)) -> Elem(ctx)

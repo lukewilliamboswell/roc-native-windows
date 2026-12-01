@@ -4,15 +4,9 @@ use crate::{Result, regional::Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(windows)]
-pub(crate) const VERSION: u32 = 23;
+pub(crate) const VERSION: u32 = 24;
 #[cfg(windows)]
 pub(crate) const EFFECT_NODE: u32 = u32::MAX;
-pub(crate) const FOLDER_PORT: &str = "roc-native-windows/folder-files";
-pub(crate) const ATTACH_RASTER_PORT: &str = "roc-native-windows/bind-raster";
-pub(crate) const DECODE_IMAGE_PORT: &str = "roc-native-windows/decode-image";
-pub(crate) const MONOTONIC_PORT: &str = "roc-native-windows/monotonic";
-pub(crate) const REGIONAL_PORT: &str = "roc-native-windows/regional";
-pub(crate) const FORMAT_TIME_PORT: &str = "roc-native-windows/format-time";
 const MAX_DEPTH: usize = 256;
 
 pub(crate) struct Reader<'a> {
@@ -57,6 +51,11 @@ impl<'a> Reader<'a> {
     #[cfg(windows)]
     pub(crate) fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.raw(8)?.try_into().unwrap()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.raw(8)?.try_into().unwrap()))
     }
 
     pub(crate) fn string(&mut self) -> Result<&'a str> {
@@ -113,10 +112,19 @@ pub(crate) fn enabled_flag(value: &str) -> bool {
     value.is_empty() || value == "true" || value == "1"
 }
 
-pub(crate) fn timer_tick(now: i64) -> Vec<u8> {
-    let mut payload = vec![5];
-    payload.extend(now.to_le_bytes());
+pub(crate) fn service_answer(ends: bool, tag: u16, handles: usize, body: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(12 + body.len());
+    payload.push(32);
+    payload.push(u8::from(ends));
+    payload.extend_from_slice(&tag.to_le_bytes());
+    payload.extend_from_slice(&(handles as u32).to_le_bytes());
+    payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    payload.extend_from_slice(body);
     payload
+}
+
+pub(crate) fn timer_tick(now: i64, recurring: bool) -> Vec<u8> {
+    service_answer(!recurring, 5, 0, &now.to_le_bytes())
 }
 
 pub(crate) fn put_str(bytes: &mut Vec<u8>, text: &str) {
@@ -137,7 +145,7 @@ impl Declarations {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let mut out = Self::default();
         let mut reader = Reader::new(bytes);
-        for expected in [2, 5, 6, 10, 11, 14] {
+        for expected in [2, 6, 10, 11, 14] {
             let tag = reader.u8()?;
             let len = reader.u32()? as usize;
             let section = reader.raw(len)?;
@@ -147,35 +155,6 @@ impl Declarations {
             }
             match tag {
                 2 => out.local_keys = read_strings(&mut body)?,
-                5 => {
-                    let count = body.u32()?;
-                    if count > 6 {
-                        return Err("too many native port declarations".into());
-                    }
-                    let mut seen = Vec::new();
-                    for _ in 0..count {
-                        let port = body.string()?;
-                        let kind = body.u8()?;
-                        if seen.contains(&port)
-                            || !matches!(
-                                (port, kind),
-                                (
-                                    FOLDER_PORT
-                                        | DECODE_IMAGE_PORT
-                                        | MONOTONIC_PORT
-                                        | REGIONAL_PORT
-                                        | FORMAT_TIME_PORT,
-                                    2
-                                ) | (ATTACH_RASTER_PORT, 1)
-                            )
-                            || body.u8()? != 0
-                            || body.u32()? != 0
-                        {
-                            return Err("unsupported native port declaration".into());
-                        }
-                        seen.push(port);
-                    }
-                }
                 6 => out.media_queries = read_strings(&mut body)?,
                 10 => out.zone_days = body.u16()?,
                 11 => out.session_keys = read_strings(&mut body)?,
@@ -1914,7 +1893,6 @@ mod tests {
         let mut keys = Vec::new();
         for (tag, body) in [
             (2_u8, vec![0; 4]),
-            (5, vec![0; 4]),
             (6, vec![0; 4]),
             (10, vec![3, 0]),
             (11, vec![0; 4]),

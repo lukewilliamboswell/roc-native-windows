@@ -2,8 +2,9 @@
 //! covered by size and field-offset assertions below.
 
 use crate::roc_platform_abi::{
-    self as glue, AskForHost as Ask, CoreKept, InitForHost as Step, RocListWith, roc_engine_drop,
-    roc_engine_event, roc_engine_files, roc_engine_init, roc_engine_keys, roc_engine_version,
+    self as glue, AskForHost as Ask, InitForHost as Step, RocListWith, WorkerRuntimeKept,
+    roc_engine_drop, roc_engine_event, roc_engine_files, roc_engine_init, roc_engine_keys,
+    roc_engine_version,
 };
 use crate::{Event, Result, effects};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
@@ -135,12 +136,16 @@ pub(crate) unsafe fn roc_engine_work(task: RocList, files: RocList) -> RocList {
     unsafe { glue::roc_engine_work(task, handles(files)) }
 }
 
-pub(crate) unsafe fn roc_engine_prepare(task: RocList, files: RocList) -> *mut CoreKept {
+pub(crate) unsafe fn roc_engine_prepare(task: RocList, files: RocList) -> *mut WorkerRuntimeKept {
     // SAFETY: The worker owns these Roc lists and gives them to this turn.
     unsafe { glue::roc_engine_prepare(task, handles(files)) }
 }
 
-pub(crate) unsafe fn roc_engine_ask(held: *mut CoreKept, task: RocList, files: RocList) -> Ask {
+pub(crate) unsafe fn roc_engine_ask(
+    held: *mut WorkerRuntimeKept,
+    task: RocList,
+    files: RocList,
+) -> Ask {
     // SAFETY: All input values belong to the worker instance on this thread.
     unsafe { glue::roc_engine_ask(held, task, handles(files)) }
 }

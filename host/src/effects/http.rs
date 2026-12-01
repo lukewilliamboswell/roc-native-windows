@@ -1,6 +1,6 @@
 use super::http_policy::{Policy, Target};
-use super::{MAX_TIMEOUT, Result, Stop, put_string, tagged};
-use crate::wire::Reader;
+use super::{MAX_TIMEOUT, Result, Stop, put_string};
+use crate::wire::{Reader, service_answer};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -49,7 +49,7 @@ pub(super) struct Request {
 }
 
 impl Request {
-    pub(super) fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(super) fn read(progress_ms: u32, reader: &mut Reader<'_>) -> Result<Self> {
         let method = reader.string()?.to_owned();
         let url = reader.string()?.to_owned();
         let mut headers = Vec::new();
@@ -60,7 +60,6 @@ impl Request {
         let timeout = reader.u32()?.min(MAX_TIMEOUT);
         let cache = reader.u8()?;
         let credentials = reader.u8()?;
-        let progress_ms = reader.u32()?;
         if !(1..=5).contains(&cache) || !(1..=2).contains(&credentials) {
             return Err("invalid HTTP cache or credentials policy".into());
         }
@@ -112,7 +111,7 @@ impl Request {
                 if error.kind() == io::ErrorKind::TimedOut
                     || error.raw_os_error() == Some(ERROR_WINHTTP_TIMEOUT as i32) =>
             {
-                vec![7]
+                service_answer(true, 7, 0, &[])
             }
             Err(error) => failure(&error.to_string()),
         }
@@ -546,7 +545,7 @@ fn wide(text: &str) -> io::Result<Vec<u16>> {
     Ok(text.encode_utf16().chain([0]).collect())
 }
 pub(super) fn failure(message: &str) -> Vec<u8> {
-    tagged(2, message.as_bytes())
+    service_answer(true, 2, 0, message.as_bytes())
 }
 
 pub(super) fn policy_denied() -> Vec<u8> {
@@ -571,7 +570,7 @@ pub(super) fn encode_response<'a>(
             })
             .or_insert_with(|| value.to_owned());
     }
-    let mut payload = vec![1];
+    let mut payload = Vec::new();
     payload.extend(status.to_le_bytes());
     payload.extend((fields.len() as u32).to_le_bytes());
     for (name, value) in fields {
@@ -581,7 +580,7 @@ pub(super) fn encode_response<'a>(
     payload.extend(
         String::from_utf8_lossy(body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body)).as_bytes(),
     );
-    payload
+    service_answer(true, 1, 0, &payload)
 }
 
 #[cfg(test)]
@@ -700,7 +699,7 @@ mod tests {
             .expect("the cancelled request kept blocking");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         let result = worker.join().unwrap();
-        assert_eq!(result.first(), Some(&2), "{result:?}");
+        assert!(result.starts_with(&[32, 1, 2, 0]), "{result:?}");
         drop(socket);
     }
 
@@ -722,7 +721,9 @@ mod tests {
         );
         let result = get(&origin, &policy);
         assert!(
-            result.starts_with(&[1, 200, 0]) && result.ends_with(b"ok"),
+            result.starts_with(&[32, 1, 1, 0])
+                && result.get(12..14) == Some(&[200, 0])
+                && result.ends_with(b"ok"),
             "{result:?}"
         );
         server.join().unwrap();
@@ -744,7 +745,10 @@ mod tests {
             let server = serve(first, vec![("/start", redirect(&format!("{other}/other")))]);
             let result = get(&origin, &policy);
             if allowed {
-                assert!(result.starts_with(&[1, 46, 1]), "{result:?}");
+                assert!(
+                    result.starts_with(&[32, 1, 1, 0]) && result.get(12..14) == Some(&[46, 1]),
+                    "{result:?}"
+                );
             } else {
                 assert_eq!(result, policy_denied());
             }

@@ -1,6 +1,6 @@
-use super::{Result, folders::Folder, pickers, put_string, tagged};
+use super::{Result, folders::Folder, pickers, put_string};
 use crate::rooted::identity;
-use crate::wire::Reader;
+use crate::wire::{Reader, service_answer};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -196,7 +196,9 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static LIVE_BOXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(super) fn next_token() -> u64 {
-    NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
+    let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    // Bits 16..24 carry handle kind 1 (Blob), matching FileInternal.handle_kind.
+    ((id & !0xffff) << 8) | (1 << 16) | (id & 0xffff)
 }
 
 pub(crate) fn register_handle_box(base: *mut c_void, token: u64) {
@@ -317,9 +319,12 @@ pub(super) struct FileTask {
 }
 
 impl FileTask {
-    pub(super) fn read(kind: u8, reader: &mut Reader<'_>) -> Result<Self> {
+    pub(super) fn read(kind: u16, handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
+        if handles.len() != 1 {
+            return Err("file effect requires one file handle".into());
+        }
         let mode = if kind == 14 { 0 } else { reader.u8()? };
-        let entry = resolve(reader.u64()?)?;
+        let entry = resolve(handles[0])?;
         let start = reader.u64()?;
         let len = reader.u64()?;
         let operation = match (kind, mode) {
@@ -339,25 +344,27 @@ impl FileTask {
     pub(super) fn run(self, stop: &AtomicBool) -> Vec<u8> {
         if let Operation::Url = self.operation {
             // A file URL would give the pathname rather than the opened object.
-            return vec![13, 3];
+            return service_answer(true, 13, 0, &[3]);
         }
         let limit = match self.operation {
             Operation::Read(_, limit) => limit,
             _ => MAX_FILE_BYTES,
         };
         if self.len > limit.min(MAX_FILE_BYTES) {
-            return vec![13, 2];
+            return service_answer(true, 13, 0, &[2]);
         }
         if stop.load(Ordering::Relaxed) {
-            return vec![13, 3];
+            return service_answer(true, 13, 0, &[3]);
         }
         let Ok(data) = self.entry.read_range(self.start, self.len) else {
-            return vec![13, 1];
+            return service_answer(true, 13, 0, &[1]);
         };
         match self.operation {
-            Operation::Read(tag, _) => tagged(tag, &data),
-            Operation::Digest => crate::win32::crypto::sha256(&data)
-                .map_or_else(|| vec![13, 3], |digest| tagged(18, &digest)),
+            Operation::Read(tag, _) => service_answer(true, u16::from(tag), 0, &data),
+            Operation::Digest => crate::win32::crypto::sha256(&data).map_or_else(
+                || service_answer(true, 13, 0, &[3]),
+                |digest| service_answer(true, 18, 0, &digest),
+            ),
             Operation::Url => unreachable!(),
         }
     }
@@ -524,7 +531,10 @@ mod tests {
             len: 5,
             operation: Operation::Url,
         };
-        assert_eq!(url.run(&AtomicBool::new(false)), [13, 3]);
+        assert_eq!(
+            url.run(&AtomicBool::new(false)),
+            service_answer(true, 13, 0, &[3])
+        );
         write_range(entry, 1, 3, || open_fixture_export(&exported)).unwrap();
         assert_eq!(std::fs::read(exported).unwrap(), b"irs");
         assert_eq!(std::fs::read(selected).unwrap(), b"other");

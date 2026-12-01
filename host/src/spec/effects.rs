@@ -85,12 +85,10 @@ impl Simulated {
         }
         let bytes = match reply {
             Ok(bytes) if bytes.len() as u64 == *count => {
-                let mut record = vec![28];
-                record.extend(bytes);
-                record
+                crate::wire::service_answer(true, 28, 0, &bytes)
             }
             Ok(_) => return Err("fixture length does not match the random request".into()),
-            Err(code) => vec![30, code],
+            Err(code) => crate::wire::service_answer(true, 30, 0, &[code]),
         };
         *status = Status::Answered;
         Ok((*id, bytes))
@@ -120,7 +118,7 @@ impl Simulated {
             return Err(format!("effect #{number} is {:?}", entry.status));
         }
         let payload = match &entry.kind {
-            Kind::Timer(_) => tick(self.now),
+            Kind::Timer(_) => tick(self.now, false),
             Kind::Interval(_) => return Err("fire an interval with tick-interval".into()),
             Kind::Http(request) => {
                 let (url, _) = self.staged.as_ref().ok_or("no HTTP answer is staged")?;
@@ -154,7 +152,7 @@ impl Simulated {
     pub(crate) fn tick_interval(&self, number: usize) -> Option<(u32, Vec<u8>)> {
         let entry = self.effects.get(number.checked_sub(1)?)?;
         (entry.status == Status::Pending && matches!(entry.kind, Kind::Interval(_)))
-            .then(|| (entry.id, tick(self.now)))
+            .then(|| (entry.id, tick(self.now, true)))
     }
 
     pub(crate) fn advance(&mut self, duration: i64) -> Result<()> {
@@ -217,8 +215,8 @@ fn index(number: usize) -> Result<usize> {
         .ok_or_else(|| "effect numbers start at 1".into())
 }
 
-pub(crate) fn tick(now: i64) -> Vec<u8> {
-    crate::wire::timer_tick(now)
+pub(crate) fn tick(now: i64, recurring: bool) -> Vec<u8> {
+    crate::wire::timer_tick(now, recurring)
 }
 
 #[cfg(test)]
@@ -236,10 +234,13 @@ mod tests {
         assert!(sim.answer_random(2, Ok(vec![1])).is_err());
         assert_eq!(
             sim.answer_random(2, Ok(vec![1, 2])).unwrap(),
-            (8, vec![28, 1, 2])
+            (8, crate::wire::service_answer(true, 28, 0, &[1, 2]))
         );
         sim.hold_random(9, 2);
-        assert_eq!(sim.answer_random(3, Err(5)).unwrap(), (9, vec![30, 5]));
+        assert_eq!(
+            sim.answer_random(3, Err(5)).unwrap(),
+            (9, crate::wire::service_answer(true, 30, 0, &[5]))
+        );
         sim.hold(
             10,
             Kind::Http(Request {
@@ -294,10 +295,10 @@ mod tests {
         assert_eq!(sim.run(1).unwrap(), (1, vec![1, 2, 3]));
         sim.advance(10).unwrap();
         assert_eq!(sim.timers(10, false), [2]);
-        assert_eq!(sim.run(2).unwrap(), (2, tick(10)));
+        assert_eq!(sim.run(2).unwrap(), (2, tick(10, false)));
         assert!(sim.timers(10, false).is_empty());
         assert_eq!(sim.timers(10, true), [3]);
-        assert_eq!(sim.tick_interval(3), Some((3, tick(10))));
+        assert_eq!(sim.tick_interval(3), Some((3, tick(10, true))));
         assert_eq!(sim.pending(), 0);
         sim.cancel(3);
         assert_eq!(sim.tick_interval(3), None);
