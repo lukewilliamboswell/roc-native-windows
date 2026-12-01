@@ -86,26 +86,16 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
                     // SAFETY: The paint DC and client rectangle are live.
                     unsafe { FillRect(details.hdc, &details.rc, colors.brush) };
                 }
-                if colors.custom() {
+                if !colors.high_contrast {
                     CDRF_NOTIFYITEMDRAW as LRESULT
                 } else {
                     CDRF_DODEFAULT as LRESULT
                 }
             }
-            CDDS_ITEMPREPAINT => {
-                // SAFETY: Toolbars send the extended custom-draw payload.
-                let toolbar = unsafe { &mut *(lparam as *mut NMTBCUSTOMDRAW) };
-                toolbar.clrText = if details.uItemState & CDIS_DISABLED != 0 {
-                    mix(colors.foreground, colors.background, 45)
-                } else {
-                    colors.foreground
-                };
-                toolbar.clrTextHighlight = colors.foreground;
-                toolbar.clrBtnFace = colors.background;
-                toolbar.clrBtnHighlight = mix(colors.background, colors.foreground, 12);
-                toolbar.clrHighlightHotTrack = mix(colors.background, colors.foreground, 12);
-                // Themed toolbars draw system text unless told to use these.
-                (CDRF_DODEFAULT | TBCDRF_USECDCOLORS) as LRESULT
+            CDDS_ITEMPREPAINT if !colors.high_contrast => {
+                // SAFETY: The paint DC and item rectangle belong to this live toolbar.
+                unsafe { paint_toolbar_item(control, details, colors) };
+                CDRF_SKIPDEFAULT as LRESULT
             }
             _ => CDRF_DODEFAULT as LRESULT,
         });
@@ -125,7 +115,7 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
         // SAFETY: As above.
         let enabled = unsafe { IsWindowEnabled(control) } != 0;
         let face = if enabled {
-            accent_button(control).map(ButtonPaint::Accent)
+            button_palette(control).map(ButtonPaint::Enabled)
         } else {
             disabled_face(control).map(ButtonPaint::Disabled)
         }?;
@@ -825,12 +815,13 @@ unsafe fn paint_slider(control: HWND, dc: HDC, colors: Colors, range: RangeColor
 }
 
 pub(crate) enum ButtonPaint {
-    Accent((AccentButton, bool)),
+    Enabled((ButtonPalette, bool)),
     Disabled((ButtonFace, bool)),
 }
 
-/// A Fluent push button over the native BUTTON: 4 DIP corners, accent or
-/// disabled fill, centered icon and text, and an inner focus ring.
+/// A Fluent push button over the native BUTTON: 4 DIP corners, standard/accent/
+/// subtle or disabled fill, optional elevation stroke, centered icon and text,
+/// and an inner focus ring.
 unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, face: ButtonPaint) {
     // SAFETY: The DC and rectangle come from the button's paint cycle and
     // the selected font is restored before returning.
@@ -843,20 +834,23 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
         let item = details.uItemState;
         let pressed = state & BST_PUSHED != 0 || item & CDIS_SELECTED != 0;
         let hot = state & BST_HOT != 0 || item & CDIS_HOT != 0;
-        let (fill, border, text, rtl) = match face {
-            ButtonPaint::Accent((accent, rtl)) => (
+        let (fill, border, bottom_border, text, rtl) = match face {
+            ButtonPaint::Enabled((palette, rtl)) => (
                 if pressed {
-                    accent.pressed
+                    palette.pressed
                 } else if hot {
-                    accent.hover
+                    palette.hover
                 } else {
-                    accent.fill
+                    palette.fill
                 },
-                None,
-                accent.text,
+                palette.border,
+                if pressed { None } else { palette.bottom_border },
+                palette.text,
                 rtl,
             ),
-            ButtonPaint::Disabled((face, rtl)) => (face.fill, Some(face.border), face.text, rtl),
+            ButtonPaint::Disabled((face, rtl)) => {
+                (face.fill, Some(face.border), None, face.text, rtl)
+            }
         };
         let mut canvas = Canvas::new(rect, colors.background);
         let mut shape = rect;
@@ -866,6 +860,9 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
         canvas.fill(shape, radius, fill);
         if let Some(border) = border {
             canvas.ring(shape, radius, stroke, border);
+        }
+        if let Some(bottom) = bottom_border {
+            canvas.bottom_stroke(shape, radius, stroke, bottom);
         }
         if item & CDIS_FOCUS != 0 && focus_cues(control) {
             let inset = dip(2) + 1;
@@ -948,6 +945,174 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
                 ..rect
             };
             crate::native::draw_text(dc, caption.as_ptr(), -1, &mut text_rect, format);
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
+/// A Fluent toolbar item: subtle 1px divider for separators, or a transparent
+/// command with antialiased 4 DIP rounded hover/pressed pills, focus ring,
+/// optional icon, and `DT_NOPREFIX` centered text.
+unsafe fn paint_toolbar_item(control: HWND, details: &NMCUSTOMDRAW, colors: Colors) {
+    // SAFETY: The DC and item rectangle belong to this live toolbar's paint cycle.
+    unsafe {
+        let dc = details.hdc;
+        let rect = details.rc;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let mut info = TBBUTTONINFOW {
+            cbSize: std::mem::size_of::<TBBUTTONINFOW>() as u32,
+            dwMask: TBIF_STYLE | TBIF_IMAGE | TBIF_STATE,
+            ..TBBUTTONINFOW::default()
+        };
+        let found = SendMessageW(
+            control,
+            TB_GETBUTTONINFOW,
+            details.dwItemSpec,
+            (&mut info as *mut TBBUTTONINFOW) as LPARAM,
+        );
+        if found >= 0 && (u32::from(info.fsStyle) & BTNS_SEP) != 0 {
+            fill_rect(dc, &rect, colors.background);
+            let inset = dip(5)
+                .min(((rect.bottom - rect.top) / 2).saturating_sub(1))
+                .max(0);
+            let mid = (rect.left + rect.right) / 2;
+            let divider = RECT {
+                left: mid,
+                top: rect.top + inset,
+                right: mid + 1,
+                bottom: (rect.bottom - inset).max(rect.top + inset + 1),
+            };
+            fill_rect(dc, &divider, mix(colors.background, colors.foreground, 22));
+            return;
+        }
+        let item = details.uItemState;
+        let disabled = item & CDIS_DISABLED != 0
+            || (found >= 0 && u32::from(info.fsState) & TBSTATE_ENABLED == 0);
+        let pressed = !disabled
+            && (item & (CDIS_SELECTED | CDIS_CHECKED) != 0
+                || (found >= 0
+                    && u32::from(info.fsState) & (TBSTATE_PRESSED | TBSTATE_CHECKED) != 0));
+        let hot = !disabled && item & CDIS_HOT != 0;
+        let focused = item & CDIS_FOCUS != 0 && focus_cues(control);
+        let mut pill = rect;
+        let pad_x = dip(2).min((rect.right - rect.left) / 4);
+        let pad_y = dip(1).min((rect.bottom - rect.top) / 4);
+        InflateRect(&mut pill, -pad_x, -pad_y);
+        if pressed || hot || focused {
+            let mut canvas = Canvas::new(rect, colors.background);
+            let radius = dip(4) as f32;
+            let stroke = dip(1).max(1) as f32;
+            if pressed {
+                canvas.fill(pill, radius, mix(colors.background, colors.foreground, 13));
+            } else if hot {
+                canvas.fill(pill, radius, mix(colors.background, colors.foreground, 7));
+            }
+            if focused {
+                canvas.ring(pill, radius, stroke, colors.foreground);
+            }
+            blit(dc, &canvas);
+        } else {
+            fill_rect(dc, &rect, colors.background);
+        }
+
+        let himl = SendMessageW(control, TB_GETIMAGELIST, 0, 0) as HIMAGELIST;
+        let (mut icon_width, mut icon_height) = (0, 0);
+        let has_icon = himl != 0 && found >= 0 && info.iImage >= 0;
+        if has_icon {
+            ImageList_GetIconSize(himl, &mut icon_width, &mut icon_height);
+        }
+
+        let saved = SaveDC(dc);
+        let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(
+            dc,
+            if disabled {
+                mix(colors.foreground, colors.background, 45)
+            } else {
+                colors.foreground
+            },
+        );
+        let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        if colors.rtl {
+            format |= DT_RTLREADING;
+        }
+        let text_len = SendMessageW(control, TB_GETBUTTONTEXTW, details.dwItemSpec, 0);
+        let caption = if text_len > 0 {
+            let mut buffer = vec![0u16; text_len as usize + 1];
+            let written = SendMessageW(
+                control,
+                TB_GETBUTTONTEXTW,
+                details.dwItemSpec,
+                buffer.as_mut_ptr() as LPARAM,
+            );
+            let actual = written.clamp(0, text_len) as usize;
+            buffer.truncate(actual);
+            buffer.push(0);
+            buffer
+        } else {
+            vec![0]
+        };
+        let text_width = if caption.len() > 1 {
+            let mut measured = pill;
+            crate::native::draw_text(
+                dc,
+                caption.as_ptr(),
+                -1,
+                &mut measured,
+                format | DT_CALCRECT,
+            );
+            measured.right - measured.left
+        } else {
+            0
+        };
+        let gap = if icon_width > 0 && text_width > 0 {
+            dip(5)
+        } else {
+            0
+        };
+        let total = icon_width + gap + text_width;
+        let available = (pill.right - pill.left).max(0);
+        let mut left = if total <= available {
+            pill.left + (available - total) / 2
+        } else {
+            pill.left + dip(2)
+        };
+        let mirrored = GetLayout(dc) & LAYOUT_RTL != 0;
+        let icon_first = !colors.rtl || mirrored;
+        if icon_width > 0 {
+            let x = if icon_first {
+                left
+            } else {
+                (left + text_width + gap).min(pill.right - icon_width)
+            };
+            let y = pill.top + (pill.bottom - pill.top - icon_height) / 2;
+            let blend = if disabled { ILD_BLEND50 } else { 0 };
+            ImageList_Draw(himl, info.iImage, dc, x, y, ILD_TRANSPARENT | blend);
+            if icon_first {
+                left += icon_width + gap;
+            }
+        }
+        if text_width > 0 {
+            let mut text_rect = RECT {
+                left,
+                right: (left + text_width).min(pill.right),
+                ..pill
+            };
+            crate::native::draw_text(
+                dc,
+                caption.as_ptr(),
+                -1,
+                &mut text_rect,
+                format | DT_END_ELLIPSIS,
+            );
         }
         RestoreDC(dc, saved);
     }
@@ -1494,7 +1659,7 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
                 caption.as_ptr(),
                 -1,
                 &mut measured,
-                DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX,
+                DT_SINGLELINE | DT_CALCRECT | DT_HIDEPREFIX,
             );
             let height = (measured.bottom - measured.top).max(1);
             let frame = RECT {
@@ -1517,7 +1682,7 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
                     caption.as_ptr(),
                     -1,
                     &mut label,
-                    DT_SINGLELINE | DT_NOPREFIX,
+                    DT_SINGLELINE | DT_HIDEPREFIX,
                 );
             }
         }

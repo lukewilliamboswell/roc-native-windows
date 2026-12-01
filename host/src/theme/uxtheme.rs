@@ -164,6 +164,8 @@ pub(crate) fn frame(
         palette.foreground_on(palette.background()),
         dark,
         false,
+        palette.high_contrast(),
+        palette.rtl(),
     );
     // Light is the native default, so a light first frame changes nothing.
     if previous.unwrap_or(false) != dark {

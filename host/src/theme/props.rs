@@ -7,8 +7,9 @@ const COLORS: PCWSTR = w!("RocWindows.ThemeColors");
 const SWITCH: PCWSTR = w!("RocWindows.SwitchColors");
 const SELECTION: PCWSTR = w!("RocWindows.Selection");
 const SELECTION_MUTED: PCWSTR = w!("RocWindows.SelectionMuted");
-const ACCENT: PCWSTR = w!("RocWindows.Accent");
-const ACCENT_STATES: PCWSTR = w!("RocWindows.AccentStates");
+const BUTTON: PCWSTR = w!("RocWindows.Button");
+const BUTTON_STATES: PCWSTR = w!("RocWindows.ButtonStates");
+const BUTTON_BORDER: PCWSTR = w!("RocWindows.ButtonBorder");
 const FACE: PCWSTR = w!("RocWindows.DisabledFace");
 const FACE_BORDER: PCWSTR = w!("RocWindows.DisabledBorder");
 const RANGE: PCWSTR = w!("RocWindows.Range");
@@ -19,14 +20,15 @@ pub(super) const CAPTION: PCWSTR = w!("RocWindows.Caption");
 const STATUS_CLASS: &str = "msctls_statusbar32";
 const TAB_CLASS: &str = "SysTabControl32";
 const BUTTON_CLASS: &str = "Button";
-const ALL_PROPS: [PCWSTR; 14] = [
+const ALL_PROPS: [PCWSTR; 15] = [
     BRUSH,
     COLORS,
     SWITCH,
     SELECTION,
     SELECTION_MUTED,
-    ACCENT,
-    ACCENT_STATES,
+    BUTTON,
+    BUTTON_STATES,
+    BUTTON_BORDER,
     FACE,
     FACE_BORDER,
     RANGE,
@@ -36,6 +38,8 @@ const ALL_PROPS: [PCWSTR; 14] = [
     CAPTION,
 ];
 const RTL_FLAG: usize = 1;
+const BORDER_FLAG: usize = 2;
+const BOTTOM_BORDER_FLAG: usize = 4;
 
 /// Remove every window property installed by `theme` before HWND destruction.
 pub(crate) fn clear_props(hwnd: HWND) {
@@ -56,6 +60,7 @@ const _: () = assert!(
 
 /// Record the colors a control's parent returns for `WM_CTLCOLOR*`.
 /// A field is an edit, list or tree filled with the palette's field color.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_colors(
     hwnd: HWND,
     brush: HBRUSH,
@@ -63,12 +68,16 @@ pub(crate) fn set_colors(
     foreground: COLORREF,
     dark: bool,
     field: bool,
+    high_contrast: bool,
+    rtl: bool,
 ) {
     let packed = (background as usize & 0xff_ffff)
         | ((foreground as usize & 0xff_ffff) << 24)
         | (usize::from(dark) << 48)
         | (1 << 49)
-        | (usize::from(field) << 50);
+        | (usize::from(field) << 50)
+        | (usize::from(high_contrast) << 51)
+        | (usize::from(rtl) << 52);
     // SAFETY: The HWND is live; the properties hold plain values, and the
     // surface keeps the brush alive while any of its controls reference it.
     unsafe {
@@ -96,6 +105,8 @@ pub(super) struct Colors {
     pub(super) foreground: COLORREF,
     pub(super) dark: bool,
     pub(super) field: bool,
+    pub(super) high_contrast: bool,
+    pub(super) rtl: bool,
 }
 
 impl Colors {
@@ -123,6 +134,8 @@ pub(super) fn colors(hwnd: HWND) -> Option<Colors> {
         foreground: ((packed >> 24) & 0xff_ffff) as u32,
         dark: packed & (1 << 48) != 0,
         field: packed & (1 << 50) != 0,
+        high_contrast: packed & (1 << 51) != 0,
+        rtl: packed & (1 << 52) != 0,
     })
 }
 
@@ -303,48 +316,75 @@ pub(super) fn selection(hwnd: HWND) -> Option<Selection> {
     })
 }
 
-/// Paint a push button as an accent button and, when disabled, as a flat
-/// disabled face. `None` keeps the native drawing.
+/// Paint a push button in Fluent rounded style and, when disabled, as a flat
+/// disabled face. `None` keeps native drawing (used in High Contrast themes).
 pub(crate) fn set_button(
     hwnd: HWND,
-    accent: Option<AccentButton>,
+    button: Option<ButtonPalette>,
     disabled: Option<ButtonFace>,
     rtl: bool,
 ) {
-    let flags = if rtl { RTL_FLAG } else { 0 };
+    let rtl_flag = if rtl { RTL_FLAG } else { 0 };
+    let button_flags = button.map_or(0, |colors| {
+        rtl_flag
+            | if colors.border.is_some() {
+                BORDER_FLAG
+            } else {
+                0
+            }
+            | if colors.bottom_border.is_some() {
+                BOTTOM_BORDER_FLAG
+            } else {
+                0
+            }
+    });
     let changes = [
         set_pair(
             hwnd,
-            ACCENT,
-            accent.map(|colors| (colors.fill, colors.text)),
-            flags,
+            BUTTON,
+            button.map(|colors| (colors.fill, colors.text)),
+            button_flags,
         ),
         set_pair(
             hwnd,
-            ACCENT_STATES,
-            accent.map(|colors| (colors.hover, colors.pressed)),
+            BUTTON_STATES,
+            button.map(|colors| (colors.hover, colors.pressed)),
+            0,
+        ),
+        set_pair(
+            hwnd,
+            BUTTON_BORDER,
+            button.map(|colors| {
+                (
+                    colors.border.unwrap_or(0),
+                    colors.bottom_border.unwrap_or(0),
+                )
+            }),
             0,
         ),
         set_pair(
             hwnd,
             FACE,
             disabled.map(|face| (face.fill, face.text)),
-            flags,
+            rtl_flag,
         ),
         set_pair(hwnd, FACE_BORDER, disabled.map(|face| (face.border, 0)), 0),
     ];
     repaint_if(hwnd, changes.contains(&true));
 }
 
-pub(super) fn accent_button(hwnd: HWND) -> Option<(AccentButton, bool)> {
-    let (fill, text, flags) = pair(hwnd, ACCENT)?;
-    let (hover, pressed, _) = pair(hwnd, ACCENT_STATES)?;
+pub(super) fn button_palette(hwnd: HWND) -> Option<(ButtonPalette, bool)> {
+    let (fill, text, flags) = pair(hwnd, BUTTON)?;
+    let (hover, pressed, _) = pair(hwnd, BUTTON_STATES)?;
+    let (border_color, bottom_color, _) = pair(hwnd, BUTTON_BORDER)?;
     Some((
-        AccentButton {
+        ButtonPalette {
             fill,
             hover,
             pressed,
             text,
+            border: (flags & BORDER_FLAG != 0).then_some(border_color),
+            bottom_border: (flags & BOTTOM_BORDER_FLAG != 0).then_some(bottom_color),
         },
         flags & RTL_FLAG != 0,
     ))

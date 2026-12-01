@@ -21,6 +21,34 @@ pub(crate) struct Tokens {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ButtonEmphasis {
+    #[default]
+    Standard,
+    Accent,
+    Subtle,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ButtonEmphasis {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("accent") => Self::Accent,
+            Some("subtle") => Self::Subtle,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// A packaged TrueType font requested for a window's chrome and controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AppearanceFont {
+    pub(crate) asset: String,
+    pub(crate) family: String,
+    pub(crate) face: String,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Caption {
     #[default]
     System,
@@ -30,16 +58,19 @@ pub(crate) enum Caption {
 
 /// The decoded `appearance` attribute of `Ui.window`.
 ///
-/// The wire form is `scheme;accent;palette;caption`. Each field is `system`
-/// or a value: `light` or `dark`; `r,g,b`; six `/`-separated `r,g,b` colors
+/// The wire form is `scheme;accent;palette;caption` with an optional fifth
+/// field `system` or `packaged|face|family|asset` (with `%`, `;`, `|`
+/// percent-encoded in `family` and `asset`). Each field is `system` or a
+/// value: `light` or `dark`; `r,g,b`; six `/`-separated `r,g,b` colors
 /// for the light window, surface and text, then the dark ones; and `accent`
 /// or `r,g,b`. An empty attribute means every field follows the system.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Appearance {
     pub(crate) scheme: Scheme,
     pub(crate) accent: Option<u32>,
     pub(crate) palette: Option<[Tokens; 2]>,
     pub(crate) caption: Caption,
+    pub(crate) font: Option<AppearanceFont>,
 }
 
 impl Appearance {
@@ -47,8 +78,15 @@ impl Appearance {
         if value.is_empty() {
             return Ok(Self::default());
         }
-        let [scheme, accent, palette, caption] = value.split(';').collect::<Vec<_>>()[..] else {
-            return Err("a window appearance needs scheme, accent, palette and caption".into());
+        let parts = value.split(';').collect::<Vec<_>>();
+        let (scheme, accent, palette, caption, font_part) = match parts[..] {
+            [scheme, accent, palette, caption] => (scheme, accent, palette, caption, None),
+            [scheme, accent, palette, caption, font] => {
+                (scheme, accent, palette, caption, Some(font))
+            }
+            _ => {
+                return Err("a window appearance needs scheme, accent, palette and caption".into());
+            }
         };
         let scheme = match scheme {
             "system" => Scheme::FollowSystem,
@@ -86,12 +124,69 @@ impl Appearance {
             "accent" => Caption::Accent,
             color => Caption::Custom(rgb(color)?),
         };
+        let font = match font_part {
+            None | Some("system") => None,
+            Some(encoded) => Some(parse_appearance_font(encoded)?),
+        };
         Ok(Self {
             scheme,
             accent,
             palette,
             caption,
+            font,
         })
+    }
+}
+
+fn parse_appearance_font(encoded: &str) -> Result<AppearanceFont> {
+    let parts = encoded.split('|').collect::<Vec<_>>();
+    let ["packaged", face, family, asset] = parts[..] else {
+        return Err(format!("invalid appearance font {encoded:?}"));
+    };
+    if !matches!(face, "regular" | "bold" | "italic" | "bold-italic") {
+        return Err(format!("unknown appearance font face {face:?}"));
+    }
+    let family = unescape_appearance_part(family)?;
+    let asset = unescape_appearance_part(asset)?;
+    if family.is_empty() || asset.is_empty() || family.contains('\0') || asset.contains('\0') {
+        return Err("appearance font family and asset must be nonempty without NUL".into());
+    }
+    Ok(AppearanceFont {
+        asset,
+        family,
+        face: face.to_owned(),
+    })
+}
+
+fn unescape_appearance_part(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(format!("truncated percent escape in {value:?}"));
+            }
+            let hi = hex_nibble(bytes[index + 1])
+                .ok_or_else(|| format!("invalid percent escape in {value:?}"))?;
+            let lo = hex_nibble(bytes[index + 2])
+                .ok_or_else(|| format!("invalid percent escape in {value:?}"))?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("invalid UTF-8 in appearance field {value:?}"))
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -147,6 +242,40 @@ mod appearance_tests {
     }
 
     #[test]
+    fn parses_packaged_appearance_font_and_escapes() {
+        assert_eq!(
+            Appearance::parse("light;system;system;system;system")
+                .unwrap()
+                .font,
+            None
+        );
+        let plain = Appearance::parse(
+            "dark;system;system;system;packaged|regular|App Sans|fonts/App-Regular.ttf",
+        )
+        .unwrap();
+        assert_eq!(
+            plain.font,
+            Some(AppearanceFont {
+                asset: "fonts/App-Regular.ttf".into(),
+                family: "App Sans".into(),
+                face: "regular".into(),
+            })
+        );
+        let escaped = Appearance::parse(
+            "system;system;system;system;packaged|bold-italic|A%7CB%3BC%25D|fonts/100%25%7Csemi%3Bbold.ttf",
+        )
+        .unwrap();
+        assert_eq!(
+            escaped.font,
+            Some(AppearanceFont {
+                asset: "fonts/100%|semi;bold.ttf".into(),
+                family: "A|B;C%D".into(),
+                face: "bold-italic".into(),
+            })
+        );
+    }
+
+    #[test]
     fn rejects_malformed_appearance() {
         for bad in [
             "dark",
@@ -156,6 +285,14 @@ mod appearance_tests {
             "light;system;1,2,3/4,5,6;system",
             "light;system;system;system;extra",
             "light;system;system;teal",
+            "light;system;system;system;system;extra",
+            "light;system;system;system;packaged|regular|App",
+            "light;system;system;system;packaged|thin|App|a.ttf",
+            "light;system;system;system;packaged|regular||a.ttf",
+            "light;system;system;system;packaged|regular|App|",
+            "light;system;system;system;packaged|regular|A%2|a.ttf",
+            "light;system;system;system;packaged|regular|A%ZZ|a.ttf",
+            "light;system;system;system;packaged|regular|A%00|a.ttf",
         ] {
             assert!(Appearance::parse(bad).is_err(), "{bad}");
         }
@@ -164,7 +301,7 @@ mod appearance_tests {
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::{Appearance, Caption, Scheme};
+    use super::{Appearance, ButtonEmphasis, Caption, Scheme};
     use crate::Result;
     use crate::win32::{wide, window_text};
     use std::ptr::null;
@@ -795,6 +932,19 @@ pub(crate) mod native {
         }
     }
 
+    fn button_text(preferred: COLORREF, fills: [COLORREF; 3]) -> COLORREF {
+        let candidate = readable(preferred, preferred, fills[0], 4.5);
+        if fills.iter().all(|&bg| contrast(candidate, bg) >= 4.5) {
+            candidate
+        } else if fills.iter().all(|&bg| contrast(0, bg) >= 4.5) {
+            0
+        } else if fills.iter().all(|&bg| contrast(0x00ff_ffff, bg) >= 4.5) {
+            0x00ff_ffff
+        } else {
+            ink(fills[0])
+        }
+    }
+
     /// Selected rows in lists, trees and grids. The focused fill keeps 3:1
     /// against the field; both fills carry 4.5:1 text.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -805,14 +955,16 @@ pub(crate) mod native {
         pub(crate) muted_text: COLORREF,
     }
 
-    /// An accent (primary) button: the fill keeps 3:1 against its container
-    /// and every state keeps 4.5:1 text.
+    /// A Fluent push button's colors across rest, hover, and pressed states.
+    /// Every state keeps at least 4.5:1 text contrast.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct AccentButton {
+    pub(crate) struct ButtonPalette {
         pub(crate) fill: COLORREF,
         pub(crate) hover: COLORREF,
         pub(crate) pressed: COLORREF,
         pub(crate) text: COLORREF,
+        pub(crate) border: Option<COLORREF>,
+        pub(crate) bottom_border: Option<COLORREF>,
     }
 
     /// A flat button face, used for disabled buttons that draw themselves.
@@ -872,28 +1024,94 @@ pub(crate) mod native {
             })
         }
 
-        pub(crate) fn accent_button(&self, background: COLORREF) -> Option<AccentButton> {
+        pub(crate) fn button(
+            &self,
+            background: COLORREF,
+            emphasis: ButtonEmphasis,
+            window_default: bool,
+        ) -> Option<ButtonPalette> {
             if self.high_contrast {
                 return None;
             }
-            let fill = self.accent_fill(background);
-            let text = ink(fill);
-            // Fluent lightens hover and pressed fills toward the container,
-            // here only as far as the text stays readable.
-            let state = |percent: u16| {
-                (0..=percent)
-                    .rev()
-                    .step_by(2)
-                    .map(|step| mix(fill, background, step))
-                    .find(|&color| contrast(text, color) >= 4.5)
-                    .unwrap_or(fill)
-            };
-            Some(AccentButton {
-                fill,
-                hover: state(10),
-                pressed: state(20),
-                text,
+            Some(match emphasis {
+                ButtonEmphasis::Accent => {
+                    let fill = self.accent_fill(background);
+                    let text = ink(fill);
+                    // Fluent lightens hover and pressed fills toward the container,
+                    // here only as far as the text stays readable.
+                    let state = |percent: u16| {
+                        (0..=percent)
+                            .rev()
+                            .step_by(2)
+                            .map(|step| mix(fill, background, step))
+                            .find(|&color| contrast(text, color) >= 4.5)
+                            .unwrap_or(fill)
+                    };
+                    ButtonPalette {
+                        fill,
+                        hover: state(10),
+                        pressed: state(20),
+                        text,
+                        border: None,
+                        bottom_border: None,
+                    }
+                }
+                ButtonEmphasis::Standard => {
+                    let dark = self.dark || luminance(background) < 0.2;
+                    let (fill, hover, pressed, border, bottom_border) = if dark {
+                        (
+                            mix(background, 0x00ff_ffff, 7),
+                            mix(background, 0x00ff_ffff, 11),
+                            mix(background, 0x00ff_ffff, 4),
+                            Some(if window_default {
+                                self.accent_fill(background)
+                            } else {
+                                mix(background, 0x00ff_ffff, 14)
+                            }),
+                            None,
+                        )
+                    } else {
+                        let fill = mix(background, 0x00ff_ffff, 70);
+                        (
+                            fill,
+                            mix(fill, self.foreground, 4),
+                            mix(fill, self.foreground, 8),
+                            Some(if window_default {
+                                self.accent_fill(background)
+                            } else {
+                                mix(background, self.foreground, 14)
+                            }),
+                            (!window_default).then(|| mix(background, self.foreground, 22)),
+                        )
+                    };
+                    ButtonPalette {
+                        fill,
+                        hover,
+                        pressed,
+                        text: button_text(self.foreground, [fill, hover, pressed]),
+                        border,
+                        bottom_border,
+                    }
+                }
+                ButtonEmphasis::Subtle => {
+                    let fill = background;
+                    let hover = mix(background, self.foreground, 6);
+                    let pressed = mix(background, self.foreground, 11);
+                    ButtonPalette {
+                        fill,
+                        hover,
+                        pressed,
+                        text: button_text(self.foreground, [fill, hover, pressed]),
+                        border: None,
+                        bottom_border: None,
+                    }
+                }
             })
+        }
+
+        #[cfg(test)]
+        pub(crate) fn accent_button(&self, background: COLORREF) -> Option<ButtonPalette> {
+            self.button(background, ButtonEmphasis::Accent, false)
         }
 
         /// A disabled button: a flat, faint face with dimmed text that is
@@ -972,15 +1190,35 @@ pub(crate) mod native {
         /// Fill a rounded rectangle; a radius of half the shorter side makes
         /// a pill or circle.
         pub(crate) fn fill(&mut self, shape: RECT, radius: f32, color: COLORREF) {
-            self.shape(shape, radius, color, None);
+            self.shape(shape, radius, color, None, None);
         }
 
         /// Stroke a rounded rectangle's inside edge.
         pub(crate) fn ring(&mut self, shape: RECT, radius: f32, stroke: f32, color: COLORREF) {
-            self.shape(shape, radius, color, Some(stroke));
+            self.shape(shape, radius, color, Some(stroke), None);
         }
 
-        fn shape(&mut self, shape: RECT, radius: f32, color: COLORREF, stroke: Option<f32>) {
+        /// Stroke only the bottom inside edge of a rounded rectangle (Fluent
+        /// standard button elevation stroke).
+        pub(crate) fn bottom_stroke(
+            &mut self,
+            shape: RECT,
+            radius: f32,
+            stroke: f32,
+            color: COLORREF,
+        ) {
+            let min_y = (shape.bottom - stroke.ceil().max(1.0) as i32).max(shape.top);
+            self.shape(shape, radius, color, Some(stroke), Some(min_y));
+        }
+
+        fn shape(
+            &mut self,
+            shape: RECT,
+            radius: f32,
+            color: COLORREF,
+            stroke: Option<f32>,
+            min_y: Option<i32>,
+        ) {
             let (width, height) = (
                 (shape.right - shape.left) as f32,
                 (shape.bottom - shape.top) as f32,
@@ -999,7 +1237,10 @@ pub(crate) mod native {
             let columns = self.area.right - self.area.left;
             let left = shape.left.max(self.area.left);
             let right = shape.right.min(self.area.right);
-            let top = shape.top.max(self.area.top);
+            let top = shape
+                .top
+                .max(self.area.top)
+                .max(min_y.unwrap_or(self.area.top));
             let bottom = shape.bottom.min(self.area.bottom);
             for y in top..bottom {
                 for x in left..right {
@@ -1877,6 +2118,17 @@ pub(crate) mod native {
                         for fill in [button.fill, button.hover, button.pressed] {
                             assert!(contrast(button.text, fill) >= 4.5, "{case}");
                         }
+                        for emphasis in [ButtonEmphasis::Standard, ButtonEmphasis::Subtle] {
+                            for default in [false, true] {
+                                let styled = palette.button(background, emphasis, default).unwrap();
+                                for fill in [styled.fill, styled.hover, styled.pressed] {
+                                    assert!(
+                                        contrast(styled.text, fill) >= 4.5,
+                                        "{case} {emphasis:?} default={default}"
+                                    );
+                                }
+                            }
+                        }
                         let disabled = palette.disabled_button(background).unwrap();
                         assert!(
                             contrast(disabled.text, background)
@@ -1910,11 +2162,77 @@ pub(crate) mod native {
             contrast_theme.high_contrast = true;
             assert!(contrast_theme.selection(0).is_none());
             assert!(contrast_theme.accent_button(0).is_none());
+            assert!(
+                contrast_theme
+                    .button(0, ButtonEmphasis::Standard, false)
+                    .is_none()
+            );
+            assert!(
+                contrast_theme
+                    .button(0, ButtonEmphasis::Subtle, false)
+                    .is_none()
+            );
             assert!(contrast_theme.disabled_button(0).is_none());
             assert!(contrast_theme.range(0).is_none());
             let header = contrast_theme.header(0x0012_3456);
             assert_eq!(header.text, contrast_theme.foreground);
             assert_eq!(header.fill, 0x0012_3456);
+
+            // Light standard non-default has a border and bottom elevation stroke;
+            // default replaces it with an accent ring; subtle has no border and
+            // matches container at rest. Non-default Standard and Subtle are
+            // unaffected by accent hue changes.
+            let light_a = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
+            let light_b = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x0038_c800);
+            let std_a = light_a
+                .button(0x00ff_ffff, ButtonEmphasis::Standard, false)
+                .unwrap();
+            let std_b = light_b
+                .button(0x00ff_ffff, ButtonEmphasis::Standard, false)
+                .unwrap();
+            assert_eq!(std_a, std_b);
+            assert!(std_a.border.is_some());
+            assert!(std_a.bottom_border.is_some());
+            let std_def = light_a
+                .button(0x00ff_ffff, ButtonEmphasis::Standard, true)
+                .unwrap();
+            assert_ne!(std_def.border, std_a.border);
+            assert!(std_def.bottom_border.is_none());
+            let subtle_a = light_a
+                .button(0x00ff_ffff, ButtonEmphasis::Subtle, false)
+                .unwrap();
+            let subtle_b = light_b
+                .button(0x00ff_ffff, ButtonEmphasis::Subtle, false)
+                .unwrap();
+            assert_eq!(subtle_a, subtle_b);
+            assert_eq!(subtle_a.fill, 0x00ff_ffff);
+            assert_ne!(subtle_a.hover, subtle_a.fill);
+            assert_ne!(subtle_a.pressed, subtle_a.hover);
+            assert!(subtle_a.border.is_none());
+            assert!(subtle_a.bottom_border.is_none());
+            let dark_std = palette(DARK, 0x00d4_7800)
+                .button(DARK.0, ButtonEmphasis::Standard, false)
+                .unwrap();
+            assert!(dark_std.border.is_some());
+            assert!(dark_std.bottom_border.is_none());
+        }
+
+        #[test]
+        fn canvas_bottom_stroke_paints_only_the_bottom_edge() {
+            let area = RECT {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 20,
+            };
+            let mut canvas = Canvas::new(area, 0x00ff_ffff);
+            canvas.fill(area, 4.0, 0x00f0_f0f0);
+            canvas.bottom_stroke(area, 4.0, 1.0, 0x0010_1010);
+            // Top edge stays fill; bottom edge middle gets the bottom stroke; corner stays bg.
+            assert_eq!(canvas.at(20, 0), 0x00f0_f0f0);
+            assert_eq!(canvas.at(0, 0), 0x00ff_ffff);
+            assert_eq!(canvas.at(0, 19), 0x00ff_ffff);
+            assert_eq!(canvas.at(20, 19), 0x0010_1010);
         }
 
         #[test]

@@ -25,6 +25,14 @@ pub(crate) struct Typeface {
 }
 
 impl Typeface {
+    pub(crate) fn new(asset: String, family: String, face: String) -> Self {
+        Self {
+            asset,
+            family,
+            face,
+        }
+    }
+
     pub(crate) fn read(node: &Node) -> Option<Self> {
         Some(Self {
             asset: node.attr("font-asset")?.into(),
@@ -292,6 +300,10 @@ impl std::ops::Deref for PackagedFont {
 }
 
 impl PackagedFont {
+    pub(crate) fn handle(&self) -> HFONT {
+        self.handle
+    }
+
     pub(crate) fn for_caption(&self, window: HWND, caption: &str, fallback: HFONT) -> HFONT {
         // Tabs and line breaks are handled by DrawText, independent of glyph coverage.
         let units = caption

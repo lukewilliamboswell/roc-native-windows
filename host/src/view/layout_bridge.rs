@@ -78,7 +78,16 @@ impl Surface {
         let grid = view.grid.as_mut().unwrap();
         let status = grid.arrange(view.handle, self.window, self.font, height)?;
         if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
-            theme::set_colors(status, view.chrome.0, view.chrome.1, text, dark, false);
+            theme::set_colors(
+                status,
+                view.chrome.0,
+                view.chrome.1,
+                text,
+                dark,
+                false,
+                self.palette.high_contrast(),
+                self.palette.rtl(),
+            );
         }
         Ok(())
     }
@@ -472,7 +481,16 @@ impl Surface {
                 let status =
                     grid.arrange(view.handle, self.window, self.font, item.detail_height)?;
                 if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
-                    theme::set_colors(status, view.chrome.0, view.chrome.1, text, dark, false);
+                    theme::set_colors(
+                        status,
+                        view.chrome.0,
+                        view.chrome.1,
+                        text,
+                        dark,
+                        false,
+                        self.palette.high_contrast(),
+                        self.palette.rtl(),
+                    );
                 }
                 status
             } else if let Some(editor) = &view.civil_edit {

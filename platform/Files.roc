@@ -284,7 +284,12 @@ Files := [].{
 		completeness : [Complete, Partial({ limit_reached : Bool, skipped_entries : Bool })],
 	}
 
-	FolderButtonProps(ctx) := { on_folder : Engine.HandlerOf(ctx, FolderSelection) }
+	FolderButtonProps(ctx) := {
+		on_folder : Engine.HandlerOf(ctx, FolderSelection),
+		enabled : Engine.Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Engine.Signal(ctx, [NoIcon, IconAsset(Str)]) ?? Engine.const(NoIcon),
+		emphasis : [Standard, Accent, Subtle] ?? Standard,
+	}
 
 	folder_button : Engine.Signal(ctx, Str), FolderButtonProps(ctx) -> Engine.Elem(ctx)
 	folder_button = |title, props| {
@@ -295,7 +300,16 @@ Files := [].{
 				_ => FolderRefused(Unavailable)
 			},
 		)
-		Engine.element("ui-folder-button", [Engine.on_files(Change, handler)], [Engine.text_s(title)])
+		Engine.element(
+			"ui-folder-button",
+			[
+				Engine.attr_s("enabled", props.enabled.map(folder_bool_word)),
+				Engine.attr("emphasis", folder_emphasis_word(props.emphasis)),
+				Engine.attr_s("command-icon", props.icon.map(folder_icon_path)),
+				Engine.on_files(Change, handler),
+			],
+			[Engine.text_s(title)],
+		)
 	}
 
 	## Request the native filesystem path of a held file.
@@ -1092,6 +1106,54 @@ expect {
 		\\bad-handles: unavailable
 		\\bad-cancel: unavailable
 	actual == expected
+}
+
+folder_bool_word : Bool -> Str
+folder_bool_word = |value| if (value) "true" else "false"
+
+folder_emphasis_word : [Standard, Accent, Subtle] -> Str
+folder_emphasis_word = |emphasis| match emphasis {
+	Standard => "standard"
+	Accent => "accent"
+	Subtle => "subtle"
+}
+
+folder_icon_path : [NoIcon, IconAsset(Str)] -> Str
+folder_icon_path = |icon| match icon {
+	NoIcon => ""
+	IconAsset(path) => path
+}
+
+## Folder button wire helpers encode enabled state, emphasis, and optional icon asset paths.
+expect {
+	emphases = [Standard, Accent, Subtle].map(folder_emphasis_word)
+	icons = [NoIcon, IconAsset("folder.ico")].map(folder_icon_path)
+	flags = [Bool.True, Bool.False].map(folder_bool_word)
+	emphases == ["standard", "accent", "subtle"]
+		and icons == ["", "folder.ico"]
+		and flags == ["true", "false"]
+}
+
+## Folder button accepts defaulted props as well as explicit enabled, icon, and emphasis options.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_folder = local.set_value(|_, _| {})
+			defaulted = Files.folder_button(Engine.const("Pick folder"), { on_folder: on_folder })
+			styled = Files.folder_button(
+				Engine.const("Choose & Open"),
+				{
+					on_folder,
+					enabled: Engine.const(Bool.False),
+					icon: Engine.const(IconAsset("folder.ico")),
+					emphasis: Subtle,
+				},
+			)
+			Engine.element("ui-vstack", [], [defaulted, styled])
+		},
+	)
+	Bool.True
 }
 
 ## Programmatic folder picker decodes a chosen folder, cancellation, refusal, and malformed payloads.

@@ -63,6 +63,8 @@ impl Surface {
                 palette.foreground_on(background),
                 palette.dark(),
                 false,
+                palette.high_contrast(),
+                palette.rtl(),
             );
         }
     }
@@ -187,7 +189,15 @@ impl Surface {
             let colors = (fill, self.palette.foreground_on(fill), self.palette.dark());
             let brush = self.brushes.get(fill);
             let chrome_brush = self.brushes.get(background);
-            apply_colors(view, colors, brush, chrome_brush, background);
+            apply_colors(
+                view,
+                colors,
+                brush,
+                chrome_brush,
+                background,
+                self.palette.high_contrast(),
+                self.palette.rtl(),
+            );
             if view.kind == Control::ToggleSwitch {
                 theme::set_switch(view.handle, &self.palette, background);
             }
@@ -197,7 +207,7 @@ impl Surface {
     }
 
     /// Record the custom-drawn parts a control paints with: accent
-    /// selection, column headers, accent and disabled buttons, and slider
+    /// selection, column headers, Fluent push buttons, and slider
     /// and progress fills. Each falls back to native drawing when `None`.
     fn decorate(&self, key: Key, fill: u32, background: u32) {
         let Some(view) = self.views.get(&key) else {
@@ -225,15 +235,17 @@ impl Surface {
                 }
             }
             Control::Button | Control::FileButton | Control::FolderButton => {
-                let accent = view
-                    .props
-                    .accent
-                    .then(|| palette.accent_button(background))
-                    .flatten();
-                let disabled = (accent.is_some() || custom_text)
-                    .then(|| palette.disabled_button(background))
-                    .flatten();
-                theme::set_button(view.handle, accent, disabled, palette.rtl());
+                let button =
+                    palette.button(background, view.props.emphasis, view.props.window_default);
+                let disabled = palette.disabled_button(background);
+                theme::set_button(view.handle, button, disabled, palette.rtl());
+            }
+            Control::DatePicker => {
+                if let Some(chooser) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
+                    let button = palette.button(background, ButtonEmphasis::Standard, false);
+                    let disabled = palette.disabled_button(background);
+                    theme::set_button(chooser, button, disabled, palette.rtl());
+                }
             }
             Control::Slider | Control::ProgressBar => {
                 theme::set_range(view.handle, palette.range(background));
@@ -259,7 +271,7 @@ impl Surface {
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
         let focus = self.snapshot_focus();
         self.content = wrapper.content;
-        self.set_appearance(appearance);
+        self.set_appearance(appearance)?;
         self.taskbar_progress = wrapper.taskbar_progress;
         self.sync_status(wrapper.status)?;
         self.prune(owns);
@@ -316,7 +328,7 @@ impl Surface {
         } else {
             None
         };
-        let restyle = self.set_appearance(appearance);
+        let (restyle, font_relayout) = self.set_appearance(appearance)?;
         self.taskbar_progress = wrapper.taskbar_progress;
         let status = self.sync_status(wrapper.status)?;
         if !changes.removed.is_empty() {
@@ -411,7 +423,8 @@ impl Surface {
             }
         }
         // A packaged font resolved during the sync can reuse a handle.
-        let relayout = status == StatusChange::Presence || native::font_epoch() != epoch;
+        let relayout =
+            font_relayout || status == StatusChange::Presence || native::font_epoch() != epoch;
 
         if restyle {
             self.restyle(tree)?;
@@ -462,15 +475,70 @@ impl Surface {
         Ok(structure)
     }
 
-    fn set_appearance(&mut self, appearance: Appearance) -> bool {
+    fn set_appearance(&mut self, appearance: Appearance) -> Result<(bool, bool)> {
         if self.appearance == appearance {
-            return false;
+            return Ok((false, false));
         }
+        let font_changed = self.appearance.font != appearance.font;
         // Restyling repaints only the controls whose colors change; a
         // scheme switch repaints the whole frame in theme::frame.
         self.appearance = appearance;
-        self.palette = Palette::new(&appearance, self.window);
-        true
+        self.palette = Palette::new(&self.appearance, self.window);
+        let mut relayout = false;
+        if font_changed {
+            let ui_fonts = self.appearance.font.as_ref().and_then(|requested| {
+                AppFonts::resolve(
+                    self.window,
+                    &self.assets,
+                    &self.fonts,
+                    &self.font_registry,
+                    requested,
+                )
+            });
+            let font = ui_fonts
+                .as_ref()
+                .map_or_else(|| self.fonts.get(FontRole::Body), AppFonts::body);
+            let effective_change =
+                font != self.font || ui_fonts.is_some() || self.ui_fonts.is_some();
+            if effective_change {
+                for view in self.views.values_mut() {
+                    if view.kind == Control::Text {
+                        let caption = view.props.caption.clone();
+                        view.rebuild_text_font(
+                            &self.fonts,
+                            ui_fonts.as_ref(),
+                            &self.font_registry,
+                            &self.assets,
+                            &caption,
+                        );
+                    } else {
+                        view.font(font);
+                    }
+                    if let Some(grid) = &view.grid {
+                        grid.font(font);
+                    }
+                }
+                if let Some(status) = &self.status {
+                    status.font(font);
+                }
+                self.font = font;
+                self.ui_fonts = ui_fonts;
+                for view in self.views.values_mut() {
+                    if let Some(report) = &mut view.list_view {
+                        report.measure(view.handle, font, self.dpi)?;
+                    }
+                    if let Some(grid) = &mut view.grid {
+                        grid.report_mut().measure(view.handle, font, self.dpi)?;
+                    }
+                }
+                self.layout_memo.clear();
+                self.text_cache.clear();
+                self.prints.clear();
+                self.repaint = true;
+                relayout = true;
+            }
+        }
+        Ok((true, relayout))
     }
 
     fn sync_status(
@@ -699,6 +767,7 @@ impl Surface {
                 return Ok((Below::Nothing, false));
             }
             if let Some(kind) = Control::from_tag(tag)? {
+                let mut created = false;
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(key) {
                     let view = View::new(self.window, self.font, kind)?;
                     self.handles.insert(view.handle as usize, key);
@@ -716,6 +785,7 @@ impl Surface {
                         self.combo_views.insert(key);
                     }
                     slot.insert(view);
+                    created = true;
                 }
                 let caption = match kind {
                     Control::Panel => String::new(),
@@ -741,11 +811,15 @@ impl Surface {
                 if kind == Control::Text {
                     let role = FontRole::read(node.attr("text-style").unwrap_or(""));
                     let typeface = Typeface::read(node);
-                    if role != view.font_role || typeface != view.typeface {
+                    if (created && self.ui_fonts.is_some())
+                        || role != view.font_role
+                        || typeface != view.typeface
+                    {
                         view.font_role = role;
                         view.typeface = typeface;
                         view.rebuild_text_font(
                             &self.fonts,
+                            self.ui_fonts.as_ref(),
                             &self.font_registry,
                             &self.assets,
                             &caption,
@@ -781,7 +855,7 @@ impl Surface {
                             u32::from(node.attr("checked").is_some_and(enabled_flag))
                         },
                         window_default: node.attr("window-default").is_some_and(enabled_flag),
-                        accent: node.attr("emphasis") == Some("accent"),
+                        emphasis: ButtonEmphasis::parse(node.attr("emphasis")),
                         command_icon: node.attr("command-icon").unwrap_or("").into(),
                         editable: node.attr("editable").is_some_and(enabled_flag),
                         ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
@@ -833,7 +907,7 @@ impl Surface {
                     view.progress
                         .update(view.handle, requested, self.preferences.animations);
                 }
-                if kind == Control::Button {
+                if kind.is_push_button() {
                     view.button_icon.sync(
                         view.handle,
                         &self.assets,
@@ -927,14 +1001,34 @@ pub(super) fn apply_colors(
     brush: HBRUSH,
     chrome: HBRUSH,
     background: u32,
+    high_contrast: bool,
+    rtl: bool,
 ) {
     let (fill, text, dark) = colors;
     let field = view.kind.is_field();
     let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
     view.chrome = (chrome, background);
-    theme::set_colors(view.handle, brush, fill, text, dark, field);
+    theme::set_colors(
+        view.handle,
+        brush,
+        fill,
+        text,
+        dark,
+        field,
+        high_contrast,
+        rtl,
+    );
     if let Some(chooser) = chooser {
-        theme::set_colors(chooser, chrome, background, text, dark, false);
+        theme::set_colors(
+            chooser,
+            chrome,
+            background,
+            text,
+            dark,
+            false,
+            high_contrast,
+            rtl,
+        );
     }
     // The grid's status line answers WM_CTLCOLORSTATIC from the window
     // chrome. Restyle it here too: an appearance change may not arrange,
@@ -942,7 +1036,16 @@ pub(super) fn apply_colors(
     if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status())
         && !chrome.is_null()
     {
-        theme::set_colors(status, chrome, background, text, dark, false);
+        theme::set_colors(
+            status,
+            chrome,
+            background,
+            text,
+            dark,
+            false,
+            high_contrast,
+            rtl,
+        );
     }
     let mut combo = COMBOBOXINFO {
         cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
@@ -955,7 +1058,7 @@ pub(super) fn apply_colors(
     if let Some(combo) = &combo {
         for inner in [combo.hwndItem, combo.hwndList] {
             if !inner.is_null() {
-                theme::set_colors(inner, brush, fill, text, dark, true);
+                theme::set_colors(inner, brush, fill, text, dark, true, high_contrast, rtl);
             }
         }
     }
