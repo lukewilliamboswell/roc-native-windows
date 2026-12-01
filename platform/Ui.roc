@@ -198,7 +198,7 @@ Ui := [].{
 	TextProps := {
 		overflow : [Wrap, EllipsizeEnd] ?? Wrap,
 		style : [Body, Caption, Heading, Title, Display, Monospace] ?? Body,
-		tone : [PrimaryText, SecondaryText, AccentText] ?? PrimaryText,
+		tone : [PrimaryText, SecondaryText, AccentText, PositiveText, WarningText, CriticalText] ?? PrimaryText,
 		align : [Start, Center, End] ?? Start,
 		font : TextFont ?? SystemFont,
 		width : [Natural, Fill] ?? Natural,
@@ -972,8 +972,24 @@ Ui := [].{
 	folder_button : Signal(ctx, Str), FolderButtonProps(ctx) -> Elem(ctx)
 	folder_button = Files.folder_button
 
+	## How a report column chooses its width.
+	ColumnWidth : [Auto, Fixed(U32), Fill, Weighted(U32)]
+
 	## A report column. Fixed widths are in device-independent pixels.
-	Column := { key : Str, heading : Str, width : [Auto, Fixed(U32)] ?? Auto }
+	Column := {
+		key : Str,
+		heading : Str,
+		width : ColumnWidth ?? Auto,
+	}
+
+	## Vertical spacing for report rows.
+	RowDensity : [Compact, Standard, Comfortable]
+
+	## Semantic tone for a report cell's text or pill badge.
+	SemanticTone : [Primary, Secondary, Accent, Positive, Warning, Critical]
+
+	## Presentation for a report cell's text.
+	CellPresentation : [Plain, Pill]
 
 	## The column whose header shows a sort arrow, and its direction. The
 	## app sorts the rows; the arrow only shows the order it chose.
@@ -990,6 +1006,7 @@ Ui := [].{
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		density : RowDensity ?? Standard,
 	}
 
 	## Display rows in their engine order. Row and column keys are unique and nonempty.
@@ -1010,6 +1027,7 @@ Ui := [].{
 				Engine.attr_s("selected", props.selected.map(selection_key)),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr("visible-rows", props.visible_rows.to_str()),
+				Engine.attr("row-density", density_word(props.density)),
 				Engine.attr_s("sort", props.sort.map(sort_word)),
 				Engine.on("change", props.on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
 			].concat(activate).concat(press),
@@ -1023,11 +1041,24 @@ Ui := [].{
 	list_row : ListRowProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	list_row = |props, cells| Engine.element("ui-list-row", [Engine.attr_s("list-key", props.key)], cells)
 
-	ListCellProps := { column : Str }
+	ListCellProps(ctx) := {
+		column : Str,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
+		presentation : Signal(ctx, CellPresentation) ?? Engine.const(Plain),
+	}
 
 	## A report cell. Its column names its position regardless of declaration order.
-	list_cell : Signal(ctx, Str), ListCellProps -> Elem(ctx)
-	list_cell = |value, props| Engine.element("ui-list-cell", [Engine.attr("list-key", props.column)], [Engine.text_s(value)])
+	list_cell : Signal(ctx, Str), ListCellProps(ctx) -> Elem(ctx)
+	list_cell = |value, props|
+		Engine.element(
+			"ui-list-cell",
+			[
+				Engine.attr("list-key", props.column),
+				Engine.attr_s("cell-tone", props.tone.map(semantic_tone_word)),
+				Engine.attr_s("cell-presentation", props.presentation.map(cell_presentation_word)),
+			],
+			[Engine.text_s(value)],
+		)
 
 	## A rectangular paste, in mounted view order with a one-based starting row.
 	GridPaste := { first_row : U64, columns : List(Str), rows : List(List(Str)) }
@@ -1041,6 +1072,7 @@ Ui := [].{
 		columns : List(Column),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		density : RowDensity ?? Standard,
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPaste, GridPasteError)))] ?? Ignore,
 	}
@@ -1052,6 +1084,7 @@ Ui := [].{
 			Engine.attr_s("label", props.label),
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
 			Engine.attr("visible-rows", props.visible_rows.to_str()),
+			Engine.attr("row-density", density_word(props.density)),
 			Engine.attr_s("sort", props.sort.map(sort_word)),
 		]
 		with_paste = match props.on_paste {
@@ -1071,6 +1104,8 @@ Ui := [].{
 		column : Str,
 		editor : [ReadOnly, TextEditor(HandlerOf(ctx, CellEdit))] ?? ReadOnly,
 		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
+		presentation : Signal(ctx, CellPresentation) ?? Engine.const(Plain),
 	}
 
 	## Place one cell per declared column in each rendered row.
@@ -1083,6 +1118,8 @@ Ui := [].{
 		attrs = [
 			Engine.attr("list-key", props.column),
 			Engine.attr_s("feedback", props.feedback.map(feedback_text)),
+			Engine.attr_s("cell-tone", props.tone.map(semantic_tone_word)),
+			Engine.attr_s("cell-presentation", props.presentation.map(cell_presentation_word)),
 		]
 		edit = match props.editor {
 			ReadOnly => []
@@ -1444,14 +1481,77 @@ sort_word = |sort| match sort {
 expect sort_word(Descending("size")) == "-size"
 expect flatten_tree([Branch("docs", "Docs", [Leaf("a", "A"), Branch("b", "B", [Leaf("c", "C")])]), Leaf("d", "D")], Root).map(|node| (node.key, node.parent)) == [("docs", Root), ("a", ChildOf("docs")), ("b", ChildOf("docs")), ("c", ChildOf("b")), ("d", Root)]
 
-list_column : Ui.Column -> Elem(ctx)
-list_column = |column| {
-	width = match column.width {
-		Auto => "auto"
-		Fixed(dip) => dip.to_str()
-	}
-	Engine.element("ui-list-column", [Engine.attr("list-key", column.key), Engine.attr("list-width", width)], [Engine.text_s(Engine.const(column.heading))])
+column_width_word : Ui.ColumnWidth -> Str
+column_width_word = |width| match width {
+	Auto => "auto"
+	Fixed(dip) => dip.to_str()
+	Fill => "fill"
+	Weighted(weight) => "fill:${weight.max(1).to_str()}"
 }
+
+density_word : Ui.RowDensity -> Str
+density_word = |density| match density {
+	Compact => "compact"
+	Standard => "standard"
+	Comfortable => "comfortable"
+}
+
+semantic_tone_word : Ui.SemanticTone -> Str
+semantic_tone_word = |tone| match tone {
+	Primary => "primary"
+	Secondary => "secondary"
+	Accent => "accent"
+	Positive => "positive"
+	Warning => "warning"
+	Critical => "critical"
+}
+
+cell_presentation_word : Ui.CellPresentation -> Str
+cell_presentation_word = |presentation| match presentation {
+	Plain => "plain"
+	Pill => "pill"
+}
+
+## Column width attributes encode Auto, Fixed DIP, Fill, and Weighted (clamping zero weight to 1).
+expect {
+	actual = [
+		column_width_word(Auto),
+		column_width_word(Fixed(120)),
+		column_width_word(Fill),
+		column_width_word(Weighted(3)),
+		column_width_word(Weighted(0)),
+	]
+	actual == ["auto", "120", "fill", "fill:3", "fill:1"]
+}
+
+## Row density attributes encode Compact, Standard, and Comfortable.
+expect [density_word(Compact), density_word(Standard), density_word(Comfortable)] == ["compact", "standard", "comfortable"]
+
+## Cell semantic tones and presentations encode their host attribute words.
+expect {
+	tones = [
+		semantic_tone_word(Primary),
+		semantic_tone_word(Secondary),
+		semantic_tone_word(Accent),
+		semantic_tone_word(Positive),
+		semantic_tone_word(Warning),
+		semantic_tone_word(Critical),
+	]
+	presentations = [cell_presentation_word(Plain), cell_presentation_word(Pill)]
+	tones == ["primary", "secondary", "accent", "positive", "warning", "critical"]
+		and presentations == ["plain", "pill"]
+}
+
+list_column : Ui.Column -> Elem(ctx)
+list_column = |column|
+	Engine.element(
+		"ui-list-column",
+		[
+			Engine.attr("list-key", column.key),
+			Engine.attr("list-width", column_width_word(column.width)),
+		],
+		[Engine.text_s(Engine.const(column.heading))],
+	)
 
 two_digits : U8 -> Str
 two_digits = |n| if (n < 10) "0${n.to_str()}" else n.to_str()
@@ -1763,6 +1863,9 @@ text_attributes = |props| [
 			PrimaryText => "primary"
 			SecondaryText => "secondary"
 			AccentText => "accent"
+			PositiveText => "positive"
+			WarningText => "warning"
+			CriticalText => "critical"
 		},
 	),
 	Engine.attr(

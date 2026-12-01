@@ -440,33 +440,42 @@ unsafe fn blit(dc: HDC, canvas: &Canvas) {
     });
 }
 
-/// Replace the system-blue selection of a report list view with the
-/// accent. The grid's focus rectangle still draws after paint.
+/// Modern Fluent report row custom draw: rounded selection + accent bar,
+/// hover highlight, subtle row hairlines, semantic tones, and pill badges.
+/// The grid's focus rectangle still draws after paint (`CDDS_POSTPAINT`).
 fn list_draw(lparam: LPARAM, control: HWND) -> Option<LRESULT> {
-    let selection = selection(control)?;
+    let list = list_colors(control)?;
 
     // SAFETY: List views send the extended custom-draw payload.
     let draw = unsafe { &mut *(lparam as *mut NMLVCUSTOMDRAW) };
     match draw.nmcd.dwDrawStage {
         CDDS_PREPAINT => Some((CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT),
         CDDS_ITEMPREPAINT => {
+            let row = draw.nmcd.dwItemSpec;
             // SAFETY: The list view is live and the item index is its own.
             let state = unsafe {
                 SendMessageW(
                     control,
                     LVM_GETITEMSTATE,
-                    draw.nmcd.dwItemSpec,
+                    row,
                     (LVIS_SELECTED | LVIS_FOCUSED) as LPARAM,
                 )
             } as u32;
-            if state & LVIS_SELECTED == 0 {
-                return Some(CDRF_DODEFAULT as LRESULT);
+            let selected = state & LVIS_SELECTED != 0;
+            let focused = state & LVIS_FOCUSED != 0;
+            if list.high_contrast {
+                if !row_has_pill(control, row) {
+                    return Some(CDRF_DODEFAULT as LRESULT);
+                }
+                // SAFETY: The DC belongs to the list view's paint cycle.
+                unsafe { paint_high_contrast_list_row(control, &draw.nmcd, selected, focused) };
+                return Some(CDRF_SKIPDEFAULT as LRESULT);
             }
-            // The themed selection ignores custom colors, so selected rows
-            // draw themselves.
-            let (fill, text) = selected_colors(control, selection);
+            let hovered = hovered_row(control) == Some(row);
             // SAFETY: The DC belongs to the list view's paint cycle.
-            unsafe { paint_list_row(control, &draw.nmcd, fill, text, state & LVIS_FOCUSED != 0) };
+            unsafe {
+                paint_fluent_list_row(control, &draw.nmcd, list, selected, focused, hovered);
+            }
             Some(CDRF_SKIPDEFAULT as LRESULT)
         }
         // Let the grid draw its range after the rows.
@@ -475,66 +484,155 @@ fn list_draw(lparam: LPARAM, control: HWND) -> Option<LRESULT> {
     }
 }
 
-/// Paint one report row: the fill, each column's text in its column
-/// alignment, and the focus rectangle when cues show.
-unsafe fn paint_list_row(
+/// Paint one modern Fluent report row: field background, 1px hairline divider,
+/// rounded selection/hover highlight + accent indicator bar, per-cell semantic
+/// foregrounds, antialiased pill badges, and focus cue.
+unsafe fn paint_fluent_list_row(
     control: HWND,
     details: &NMCUSTOMDRAW,
-    fill: COLORREF,
-    text: COLORREF,
+    list: ListColors,
+    selected: bool,
     focused: bool,
+    hovered: bool,
 ) {
-    // SAFETY: The list view is live; buffers are sized for each message.
+    // SAFETY: The list view is live; buffers and RECTs are valid for each message.
     unsafe {
         let dc = details.hdc;
         let row = details.dwItemSpec;
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
         let mut bounds = RECT {
             left: LVIR_BOUNDS as i32,
             ..RECT::default()
         };
-        SendMessageW(
+        if SendMessageW(
             control,
             LVM_GETITEMRECT,
             row,
             (&mut bounds as *mut RECT) as LPARAM,
-        );
-        fill_rect(dc, &bounds, fill);
+        ) == 0
+        {
+            return;
+        }
+        let mut client = RECT::default();
+        GetClientRect(control, &mut client);
+        let row_right = bounds.right.max(client.right);
+        let full_row = RECT {
+            right: row_right,
+            ..bounds
+        };
+        fill_rect(dc, &full_row, list.field);
+
+        let content_bottom = (bounds.bottom - 1).max(bounds.top);
+        let divider = RECT {
+            left: bounds.left,
+            top: content_bottom,
+            right: row_right,
+            bottom: bounds.bottom,
+        };
+        fill_rect(dc, &divider, list.divider);
+
+        let control_focused = GetFocus() == control;
+        let rtl =
+            list.rtl || (GetWindowLongPtrW(control, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING != 0);
+        let inset_x = dip(4);
+        let inset_y = dip(2);
+        let highlight = RECT {
+            left: bounds.left + inset_x,
+            top: bounds.top + inset_y,
+            right: (row_right - inset_x).max(bounds.left + inset_x),
+            bottom: (content_bottom - inset_y).max(bounds.top + inset_y),
+        };
+        let row_bg = if selected
+            && highlight.right > highlight.left
+            && highlight.bottom > highlight.top
+        {
+            let fill = if control_focused {
+                list.selected_fill
+            } else {
+                list.selected_inactive
+            };
+            let mut canvas = Canvas::new(highlight, list.field);
+            canvas.fill(highlight, dip(4) as f32, fill);
+            let bar_w = dip(3).max(2);
+            let highlight_h = highlight.bottom - highlight.top;
+            let bar_h = ((highlight_h * 56) / 100).max(dip(12).min(highlight_h));
+            let bar_top = highlight.top + (highlight_h - bar_h) / 2;
+            let bar = if rtl {
+                RECT {
+                    left: highlight.right - bar_w,
+                    top: bar_top,
+                    right: highlight.right,
+                    bottom: bar_top + bar_h,
+                }
+            } else {
+                RECT {
+                    left: highlight.left,
+                    top: bar_top,
+                    right: highlight.left + bar_w,
+                    bottom: bar_top + bar_h,
+                }
+            };
+            canvas.fill(bar, bar_w as f32 / 2.0, list.accent_bar);
+            blit(dc, &canvas);
+            fill
+        } else if hovered && highlight.right > highlight.left && highlight.bottom > highlight.top {
+            let mut canvas = Canvas::new(highlight, list.field);
+            canvas.fill(highlight, dip(4) as f32, list.hover);
+            blit(dc, &canvas);
+            list.hover
+        } else {
+            list.field
+        };
+
         let header = SendMessageW(control, LVM_GETHEADER, 0, 0) as HWND;
         let columns = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
-        let pad = crate::layout::scale(dpi(control), 6);
         let saved = SaveDC(dc);
         let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
         if !font.is_null() {
             SelectObject(dc, font);
         }
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, text);
-        let rtl = GetWindowLongPtrW(control, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING != 0;
+
+        let semantic = if selected && control_focused {
+            &list.selected_semantic
+        } else {
+            &list.semantic
+        };
+        let pad = dip(10);
+        let row_h = (content_bottom - bounds.top).max(1);
+
         for column in 0..columns {
             let mut cell = RECT {
                 top: column as i32,
-                left: LVIR_LABEL as i32,
+                left: LVIR_BOUNDS as i32,
                 ..RECT::default()
             };
-            let found = if column == 0 {
-                cell.left = LVIR_LABEL as i32;
-                SendMessageW(
-                    control,
-                    LVM_GETITEMRECT,
-                    row,
-                    (&mut cell as *mut RECT) as LPARAM,
-                )
-            } else {
-                SendMessageW(
-                    control,
-                    LVM_GETSUBITEMRECT,
-                    row,
-                    (&mut cell as *mut RECT) as LPARAM,
-                )
-            };
-            if found == 0 {
+            if SendMessageW(
+                control,
+                LVM_GETSUBITEMRECT,
+                row,
+                (&mut cell as *mut RECT) as LPARAM,
+            ) == 0
+            {
                 continue;
             }
+            if column == 0 {
+                cell.right = cell.left + SendMessageW(control, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
+            }
+            cell.bottom = content_bottom;
+            let lead = if column == 0 { dip(12) } else { pad };
+            if rtl {
+                cell.left += pad;
+                cell.right -= lead;
+            } else {
+                cell.left += lead;
+                cell.right -= pad;
+            }
+            if cell.right <= cell.left {
+                continue;
+            }
+
             let mut buffer = [0u16; 512];
             let mut item = LVITEMW {
                 iSubItem: column as i32,
@@ -542,12 +640,14 @@ unsafe fn paint_list_row(
                 cchTextMax: buffer.len() as i32,
                 ..LVITEMW::default()
             };
-            SendMessageW(
+            let len = SendMessageW(
                 control,
                 LVM_GETITEMTEXTW,
                 row,
                 (&mut item as *mut LVITEMW) as LPARAM,
-            );
+            )
+            .clamp(0, buffer.len() as isize) as usize;
+
             let mut info = LVCOLUMNW {
                 mask: LVCF_FMT,
                 ..LVCOLUMNW::default()
@@ -558,19 +658,248 @@ unsafe fn paint_list_row(
                 column,
                 (&mut info as *mut LVCOLUMNW) as LPARAM,
             );
-            let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-            format |= match info.fmt & LVCFMT_JUSTIFYMASK {
-                LVCFMT_RIGHT => DT_RIGHT,
-                LVCFMT_CENTER => DT_CENTER,
-                _ => DT_LEFT,
-            };
-            if rtl {
-                format |= DT_RTLREADING;
+            let justify = info.fmt & LVCFMT_JUSTIFYMASK;
+            let style = list_cell_style(control, row, column);
+
+            if style.pill && len > 0 {
+                let mut measured = RECT::default();
+                crate::native::draw_text(
+                    dc,
+                    buffer.as_ptr(),
+                    len as i32,
+                    &mut measured,
+                    DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                );
+                let text_w = (measured.right - measured.left).max(0);
+                let text_h = (measured.bottom - measured.top).max(1);
+                let avail_w = (cell.right - cell.left).max(0);
+                let pill_h = (text_h + dip(6))
+                    .min((row_h - dip(6)).max(text_h))
+                    .min(row_h)
+                    .max(1);
+                let pill_w = (text_w + dip(16)).min(avail_w).max(0);
+                if pill_w > 0 {
+                    let pill_left = match justify {
+                        LVCFMT_RIGHT => cell.right - pill_w,
+                        LVCFMT_CENTER => cell.left + (avail_w - pill_w) / 2,
+                        _ if rtl => cell.right - pill_w,
+                        _ => cell.left,
+                    };
+                    let pill_top = bounds.top + (row_h - pill_h) / 2;
+                    let pill_rect = RECT {
+                        left: pill_left,
+                        top: pill_top,
+                        right: pill_left + pill_w,
+                        bottom: pill_top + pill_h,
+                    };
+                    let pill_colors = semantic.pill[style.tone.index()];
+                    let mut canvas = Canvas::new(pill_rect, row_bg);
+                    canvas.fill(pill_rect, pill_h as f32 / 2.0, pill_colors.fill);
+                    blit(dc, &canvas);
+
+                    SetTextColor(dc, pill_colors.text);
+                    let h_inset = dip(8).min(pill_w / 4);
+                    let mut label_rect = RECT {
+                        left: pill_rect.left + h_inset,
+                        right: pill_rect.right - h_inset,
+                        ..pill_rect
+                    };
+                    let mut pill_fmt =
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+                    if rtl {
+                        pill_fmt |= DT_RTLREADING;
+                    }
+                    crate::native::draw_text(
+                        dc,
+                        buffer.as_ptr(),
+                        len as i32,
+                        &mut label_rect,
+                        pill_fmt,
+                    );
+                }
+            } else {
+                SetTextColor(dc, semantic.text[style.tone.index()]);
+                let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+                format |= match justify {
+                    LVCFMT_RIGHT => DT_RIGHT,
+                    LVCFMT_CENTER => DT_CENTER,
+                    _ => DT_LEFT,
+                };
+                if rtl {
+                    format |= DT_RTLREADING;
+                }
+                crate::native::draw_text(dc, buffer.as_ptr(), len as i32, &mut cell, format);
             }
-            let lead = if column == 0 { pad / 3 } else { pad };
-            cell.left += lead;
+        }
+        RestoreDC(dc, saved);
+        if focused && control_focused && focus_cues(control) {
+            SetTextColor(dc, semantic.text[0]);
+            SetBkColor(dc, row_bg);
+            DrawFocusRect(dc, &highlight);
+        }
+    }
+}
+
+/// High Contrast report row containing pill cells: uses paired system colors
+/// (`COLOR_WINDOW`/`COLOR_WINDOWTEXT` and `COLOR_HIGHLIGHT`/`COLOR_HIGHLIGHTTEXT`)
+/// and draws a crisp 1px pill outline instead of a colored tint.
+unsafe fn paint_high_contrast_list_row(
+    control: HWND,
+    details: &NMCUSTOMDRAW,
+    selected: bool,
+    focused: bool,
+) {
+    // SAFETY: The list view is live; buffers and RECTs are valid for each message.
+    unsafe {
+        let dc = details.hdc;
+        let row = details.dwItemSpec;
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let mut bounds = RECT {
+            left: LVIR_BOUNDS as i32,
+            ..RECT::default()
+        };
+        if SendMessageW(
+            control,
+            LVM_GETITEMRECT,
+            row,
+            (&mut bounds as *mut RECT) as LPARAM,
+        ) == 0
+        {
+            return;
+        }
+        let (fill, text) = if selected {
+            (
+                GetSysColor(COLOR_HIGHLIGHT),
+                GetSysColor(COLOR_HIGHLIGHTTEXT),
+            )
+        } else {
+            (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT))
+        };
+        fill_rect(dc, &bounds, fill);
+
+        let header = SendMessageW(control, LVM_GETHEADER, 0, 0) as HWND;
+        let columns = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+        let pad = dip(10);
+        let saved = SaveDC(dc);
+        let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, text);
+        let rtl = GetWindowLongPtrW(control, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING != 0;
+        let row_h = (bounds.bottom - bounds.top).max(1);
+
+        for column in 0..columns {
+            let mut cell = RECT {
+                top: column as i32,
+                left: LVIR_BOUNDS as i32,
+                ..RECT::default()
+            };
+            if SendMessageW(
+                control,
+                LVM_GETSUBITEMRECT,
+                row,
+                (&mut cell as *mut RECT) as LPARAM,
+            ) == 0
+            {
+                continue;
+            }
+            if column == 0 {
+                cell.right = cell.left + SendMessageW(control, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
+            }
+            cell.left += pad;
             cell.right -= pad;
-            crate::native::draw_text(dc, item.pszText, -1, &mut cell, format);
+            if cell.right <= cell.left {
+                continue;
+            }
+            let mut buffer = [0u16; 512];
+            let mut item = LVITEMW {
+                iSubItem: column as i32,
+                pszText: buffer.as_mut_ptr(),
+                cchTextMax: buffer.len() as i32,
+                ..LVITEMW::default()
+            };
+            let len = SendMessageW(
+                control,
+                LVM_GETITEMTEXTW,
+                row,
+                (&mut item as *mut LVITEMW) as LPARAM,
+            )
+            .clamp(0, buffer.len() as isize) as usize;
+            let mut info = LVCOLUMNW {
+                mask: LVCF_FMT,
+                ..LVCOLUMNW::default()
+            };
+            SendMessageW(
+                control,
+                LVM_GETCOLUMNW,
+                column,
+                (&mut info as *mut LVCOLUMNW) as LPARAM,
+            );
+            let justify = info.fmt & LVCFMT_JUSTIFYMASK;
+            let style = list_cell_style(control, row, column);
+            if style.pill && len > 0 {
+                let mut measured = RECT::default();
+                crate::native::draw_text(
+                    dc,
+                    buffer.as_ptr(),
+                    len as i32,
+                    &mut measured,
+                    DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                );
+                let text_w = (measured.right - measured.left).max(0);
+                let text_h = (measured.bottom - measured.top).max(1);
+                let avail_w = (cell.right - cell.left).max(0);
+                let pill_h = (text_h + dip(6))
+                    .min((row_h - dip(6)).max(text_h))
+                    .min(row_h)
+                    .max(1);
+                let pill_w = (text_w + dip(16)).min(avail_w).max(0);
+                if pill_w > 0 {
+                    let pill_left = match justify {
+                        LVCFMT_RIGHT => cell.right - pill_w,
+                        LVCFMT_CENTER => cell.left + (avail_w - pill_w) / 2,
+                        _ if rtl => cell.right - pill_w,
+                        _ => cell.left,
+                    };
+                    let pill_top = bounds.top + (row_h - pill_h) / 2;
+                    let pill_rect = RECT {
+                        left: pill_left,
+                        top: pill_top,
+                        right: pill_left + pill_w,
+                        bottom: pill_top + pill_h,
+                    };
+                    let mut canvas = Canvas::new(pill_rect, fill);
+                    canvas.ring(pill_rect, pill_h as f32 / 2.0, dip(1).max(1) as f32, text);
+                    blit(dc, &canvas);
+                    let h_inset = dip(8).min(pill_w / 4);
+                    let mut label_rect = RECT {
+                        left: pill_rect.left + h_inset,
+                        right: pill_rect.right - h_inset,
+                        ..pill_rect
+                    };
+                    crate::native::draw_text(
+                        dc,
+                        buffer.as_ptr(),
+                        len as i32,
+                        &mut label_rect,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
+            } else {
+                let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+                format |= match justify {
+                    LVCFMT_RIGHT => DT_RIGHT,
+                    LVCFMT_CENTER => DT_CENTER,
+                    _ => DT_LEFT,
+                };
+                if rtl {
+                    format |= DT_RTLREADING;
+                }
+                crate::native::draw_text(dc, buffer.as_ptr(), len as i32, &mut cell, format);
+            }
         }
         RestoreDC(dc, saved);
         if focused && GetFocus() == control && focus_cues(control) {
@@ -583,12 +912,7 @@ unsafe fn paint_list_row(
 
 /// The dark list view theme rules every column through the body; Fluent
 /// lists have no column lines, so paint them over with the field.
-unsafe fn erase_column_lines(
-    control: HWND,
-    dc: HDC,
-    background: COLORREF,
-    selected: Option<COLORREF>,
-) {
+unsafe fn erase_column_lines(control: HWND, dc: HDC, background: COLORREF) {
     // SAFETY: The list view and its header are live on this thread.
     unsafe {
         let header = SendMessageW(control, LVM_GETHEADER, 0, 0) as HWND;
@@ -598,6 +922,25 @@ unsafe fn erase_column_lines(
         let mut frame = RECT::default();
         if !header.is_null() && GetWindowRect(header, &mut frame) != 0 {
             top += frame.bottom - frame.top;
+        }
+        let rows = SendMessageW(control, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+        if rows > 0 {
+            let mut last = RECT {
+                left: LVIR_BOUNDS as i32,
+                ..RECT::default()
+            };
+            if SendMessageW(
+                control,
+                LVM_GETITEMRECT,
+                rows - 1,
+                (&mut last as *mut RECT) as LPARAM,
+            ) != 0
+            {
+                top = top.max(last.bottom);
+            }
+        }
+        if top >= client.bottom {
+            return;
         }
         let columns = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
         for column in 0..columns {
@@ -611,55 +954,15 @@ unsafe fn erase_column_lines(
             {
                 continue;
             }
-            // The rule sits just inside each column's right edge.
             let line = RECT {
                 left: item.right - 2,
                 top,
                 right: item.right + 1,
                 bottom: client.bottom,
             };
-            // Cover the rule only where the theme drew one: sample first.
             let pixel = GetPixel(dc, item.right - 2, client.bottom - 1);
-            {
-                if pixel != background && pixel != CLR_INVALID {
-                    fill_rect(dc, &line, background);
-                    if let Some(fill) = selected {
-                        restore_selected(control, dc, &line, fill);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Repaint the selected rows' share of an erased column line.
-unsafe fn restore_selected(control: HWND, dc: HDC, line: &RECT, fill: COLORREF) {
-    // SAFETY: The list view is live; the RECT is writable.
-    unsafe {
-        let mut row = -1isize;
-        loop {
-            row = SendMessageW(
-                control,
-                LVM_GETNEXTITEM,
-                row as usize,
-                LVNI_SELECTED as LPARAM,
-            );
-            if row < 0 {
-                break;
-            }
-            let mut bounds = RECT {
-                left: LVIR_BOUNDS as i32,
-                ..RECT::default()
-            };
-            SendMessageW(
-                control,
-                LVM_GETITEMRECT,
-                row as usize,
-                (&mut bounds as *mut RECT) as LPARAM,
-            );
-            let mut segment = RECT::default();
-            if IntersectRect(&mut segment, line, &bounds) != 0 {
-                fill_rect(dc, &segment, fill);
+            if pixel != background && pixel != CLR_INVALID {
+                fill_rect(dc, &line, background);
             }
         }
     }
@@ -1206,8 +1509,51 @@ unsafe fn paint_progress(hwnd: HWND, dc: HDC, range: RangeColors) {
     }
 }
 
-/// Column headers in palette colors: a flat fill, dividers, aligned text
-/// and a sort chevron.
+/// Subclass a list view's header control so it keeps Fluent 32 DIP height
+/// and releases its theme properties on destroy.
+pub(crate) fn attach_header(hwnd: HWND) {
+    // SAFETY: The callback is static and the header HWND belongs to this thread.
+    unsafe { SetWindowSubclass(hwnd, Some(header_proc), 0x6864, 0) };
+}
+
+unsafe extern "system" fn header_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: Windows invokes this on the UI thread with valid payloads.
+    unsafe {
+        if message == WM_NCDESTROY {
+            clear_props(hwnd);
+            RemoveWindowSubclass(hwnd, Some(header_proc), id);
+            return DefSubclassProc(hwnd, message, wparam, lparam);
+        }
+        if message == HDM_LAYOUT && lparam != 0 && header_colors(hwnd).is_some() {
+            let result = DefSubclassProc(hwnd, message, wparam, lparam);
+            if result != 0 {
+                let layout = &mut *(lparam as *mut HDLAYOUT);
+                if !layout.pwpos.is_null() && !layout.prc.is_null() {
+                    let min_h = crate::layout::scale(dpi(hwnd), 32);
+                    let pwpos = &mut *layout.pwpos;
+                    let prc = &mut *layout.prc;
+                    if pwpos.cy < min_h {
+                        let delta = min_h - pwpos.cy;
+                        pwpos.cy = min_h;
+                        prc.top += delta;
+                    }
+                }
+            }
+            return result;
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// Column headers in Fluent colors: a flat fill, subtle dividers, generous
+/// padding and a crisp sort chevron.
 unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
     let header = details.hdr.hwndFrom;
     let (colors, rtl) = header_colors(header)?;
@@ -1228,7 +1574,8 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
                 Some((CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT)
             }
             CDDS_POSTPAINT => {
-                // The header fills the space past its last column itself.
+                // Fill any remaining space past the last column flatly with
+                // the header fill and bottom hairline (no sunken bevel).
                 let count = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
                 let mut end = details.rc.left;
                 for index in 0..count {
@@ -1250,6 +1597,12 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
                         ..details.rc
                     };
                     fill_rect(dc, &rest, colors.fill);
+                    let rule = RECT {
+                        left: end,
+                        top: details.rc.bottom - 1,
+                        ..details.rc
+                    };
+                    fill_rect(dc, &rule, colors.line);
                 }
                 Some(CDRF_DODEFAULT as LRESULT)
             }
@@ -1257,9 +1610,9 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
                 let rect = details.rc;
                 let item = details.uItemState;
                 let fill = if item & CDIS_SELECTED != 0 {
-                    mix(colors.fill, colors.text, 14)
+                    mix(colors.fill, colors.text, 10)
                 } else if item & CDIS_HOT != 0 {
-                    mix(colors.fill, colors.text, 7)
+                    mix(colors.fill, colors.text, 5)
                 } else {
                     colors.fill
                 };
@@ -1271,13 +1624,22 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
                     },
                     fill,
                 );
-                let divider = RECT {
-                    left: rect.right - 1,
-                    top: rect.top + dip(4),
-                    right: rect.right,
-                    bottom: rect.bottom - dip(4),
+                let rule = RECT {
+                    top: rect.bottom - 1,
+                    ..rect
                 };
-                fill_rect(dc, &divider, colors.line);
+                fill_rect(dc, &rule, colors.line);
+                let mut header_client = RECT::default();
+                GetClientRect(header, &mut header_client);
+                if rect.right < header_client.right {
+                    let divider = RECT {
+                        left: rect.right - 1,
+                        top: rect.top + dip(6),
+                        right: rect.right,
+                        bottom: (rect.bottom - dip(6)).max(rect.top + dip(6)),
+                    };
+                    fill_rect(dc, &divider, colors.line);
+                }
                 let mut text = [0u16; 260];
                 let mut info = HDITEMW {
                     mask: HDI_TEXT | HDI_FORMAT,
@@ -1310,17 +1672,31 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
                 if rtl {
                     format_flags |= DT_RTLREADING;
                 }
-                let mut label = RECT {
-                    left: rect.left + dip(8),
-                    right: rect.right - dip(8),
-                    ..rect
+                let pad = dip(10);
+                let lead = if details.dwItemSpec == 0 {
+                    dip(12)
+                } else {
+                    pad
+                };
+                let mut label = if rtl {
+                    RECT {
+                        left: rect.left + pad,
+                        right: rect.right - lead,
+                        ..rect
+                    }
+                } else {
+                    RECT {
+                        left: rect.left + lead,
+                        right: rect.right - pad,
+                        ..rect
+                    }
                 };
                 crate::native::draw_text(dc, text.as_ptr(), -1, &mut label, format_flags);
                 if format & (HDF_SORTUP | HDF_SORTDOWN) != 0 {
                     // A small chevron centered above the label, as in Explorer.
                     let center = (rect.left + rect.right) / 2;
                     let (width, height) = (dip(4), dip(2).max(2));
-                    let top = rect.top + dip(1);
+                    let top = rect.top + dip(2);
                     let up = format & HDF_SORTUP != 0;
                     let (tip, base) = if up {
                         (top, top + height)
@@ -1479,6 +1855,29 @@ pub(crate) fn attach_painter(hwnd: HWND) {
     unsafe { SetWindowSubclass(hwnd, Some(painter), 0x7468, 0) };
 }
 
+unsafe fn invalidate_list_row(hwnd: HWND, row: usize) {
+    let mut bounds = RECT {
+        left: LVIR_BOUNDS as i32,
+        ..RECT::default()
+    };
+    // SAFETY: The live ListView writes the row's client bounding rectangle.
+    if unsafe {
+        SendMessageW(
+            hwnd,
+            LVM_GETITEMRECT,
+            row,
+            (&mut bounds as *mut RECT) as LPARAM,
+        )
+    } != 0
+    {
+        let mut client = RECT::default();
+        // SAFETY: `hwnd` is live on this thread.
+        unsafe { GetClientRect(hwnd, &mut client) };
+        bounds.right = bounds.right.max(client.right);
+        crate::native::invalidate_rect(hwnd, &bounds, false);
+    }
+}
+
 unsafe extern "system" fn painter(
     hwnd: HWND,
     message: u32,
@@ -1492,6 +1891,44 @@ unsafe extern "system" fn painter(
         if message == WM_NCDESTROY {
             clear_props(hwnd);
             RemoveWindowSubclass(hwnd, Some(painter), id);
+        } else if message == WM_MOUSEMOVE && has_fluent_list(hwnd) {
+            let mut hit = LVHITTESTINFO {
+                pt: POINT {
+                    x: (lparam as i16) as i32,
+                    y: ((lparam >> 16) as i16) as i32,
+                },
+                ..LVHITTESTINFO::default()
+            };
+            let index = SendMessageW(
+                hwnd,
+                LVM_HITTEST,
+                0,
+                (&mut hit as *mut LVHITTESTINFO) as LPARAM,
+            );
+            let next = usize::try_from(index).ok();
+            if let Some((previous, arm_leave)) = update_hover(hwnd, next) {
+                if previous != next {
+                    if let Some(row) = previous {
+                        invalidate_list_row(hwnd, row);
+                    }
+                    if let Some(row) = next {
+                        invalidate_list_row(hwnd, row);
+                    }
+                }
+                if arm_leave {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut track);
+                }
+            }
+        } else if message == WM_MOUSELEAVE && has_fluent_list(hwnd) {
+            if let Some(previous) = leave_hover(hwnd) {
+                invalidate_list_row(hwnd, previous);
+            }
         } else if !matches!(
             message,
             WM_NOTIFY | WM_NCPAINT | WM_PAINT | WM_PRINTCLIENT | WM_PRINT | WM_ERASEBKGND
@@ -1510,6 +1947,8 @@ unsafe extern "system" fn painter(
             // filled in both schemes. Status bars and tabs only when dark.
             let group = class == Class::Button;
             let painted = group || (colors.custom() && matches!(class, Class::Status | Class::Tab));
+            let fluent_list = class == Class::ListView && has_fluent_list(hwnd);
+            let flat_edge = !painted && (colors.dark || fluent_list);
             let draw = |dc: HDC| {
                 if colors.custom() {
                     paint_custom(hwnd, dc, colors);
@@ -1521,19 +1960,19 @@ unsafe extern "system" fn painter(
                 }
             };
             match message {
-                WM_NCPAINT if colors.dark && !painted => {
+                WM_NCPAINT if flat_edge => {
                     crate::work::touch(crate::work::Op::NcPaint, hwnd as usize);
                     DefSubclassProc(hwnd, message, wparam, lparam);
                     let dc = GetWindowDC(hwnd);
                     if !dc.is_null() {
-                        paint_edge(hwnd, dc, colors);
+                        paint_edge(hwnd, dc, colors, fluent_list);
                         ReleaseDC(hwnd, dc);
                     }
                     return 0;
                 }
                 WM_PAINT | WM_PRINTCLIENT if colors.dark && class == Class::ListView => {
-                    // The dark list theme rules every column after custom
-                    // draw ends, so render first and then erase the rules.
+                    // The dark list theme rules every column below items after
+                    // custom draw ends, so render first and then erase the rules.
                     let render = |dc: HDC| {
                         DefSubclassProc(
                             hwnd,
@@ -1541,12 +1980,7 @@ unsafe extern "system" fn painter(
                             dc as WPARAM,
                             (PRF_CLIENT | PRF_ERASEBKGND) as LPARAM,
                         );
-                        erase_column_lines(
-                            hwnd,
-                            dc,
-                            colors.background,
-                            selection(hwnd).map(|selection| selected_colors(hwnd, selection).0),
-                        );
+                        erase_column_lines(hwnd, dc, colors.background);
                     };
                     if message == WM_PAINT {
                         let mut paint = PAINTSTRUCT::default();
@@ -1558,10 +1992,10 @@ unsafe extern "system" fn painter(
                     }
                     return 0;
                 }
-                WM_PRINT if colors.dark && !painted && lparam & PRF_NONCLIENT as LPARAM != 0 => {
+                WM_PRINT if flat_edge && lparam & PRF_NONCLIENT as LPARAM != 0 => {
                     // Captures print the frame without WM_NCPAINT.
                     let result = DefSubclassProc(hwnd, message, wparam, lparam);
-                    paint_edge(hwnd, wparam as HDC, colors);
+                    paint_edge(hwnd, wparam as HDC, colors, fluent_list);
                     return result;
                 }
                 WM_PAINT | WM_PRINTCLIENT if colors.dark && colors.field && disabled_edit(hwnd) => {
@@ -1690,9 +2124,9 @@ unsafe fn paint_custom(hwnd: HWND, dc: HDC, colors: Colors) {
     }
 }
 
-/// Replace the light sunken client edge with a flat outline, on a DC
-/// whose origin is the window's top-left corner.
-unsafe fn paint_edge(hwnd: HWND, dc: HDC, colors: Colors) {
+/// Replace the sunken 3D client edge with a crisp 1px flat hairline outline,
+/// on a DC whose origin is the window's top-left corner.
+unsafe fn paint_edge(hwnd: HWND, dc: HDC, colors: Colors, fluent_list: bool) {
     // SAFETY: The DC is live for this paint cycle; DC_BRUSH is a stock object.
     unsafe {
         if dc.is_null() || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_CLIENTEDGE == 0 {
@@ -1701,7 +2135,12 @@ unsafe fn paint_edge(hwnd: HWND, dc: HDC, colors: Colors) {
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect);
         OffsetRect(&mut rect, -rect.left, -rect.top);
-        frame_rect(dc, &rect, mix(colors.background, colors.foreground, 35));
+        let weight = if fluent_list {
+            if colors.dark { 22 } else { 16 }
+        } else {
+            35
+        };
+        frame_rect(dc, &rect, mix(colors.background, colors.foreground, weight));
         InflateRect(&mut rect, -1, -1);
         FrameRect(dc, &rect, colors.brush);
     }

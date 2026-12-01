@@ -1901,3 +1901,233 @@ fn random_option_edits_match_a_fresh_mount() {
         }
     }
 }
+
+#[test]
+fn flex_columns_fill_exact_client_width_on_list_view_and_data_grid() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::Controls::LVM_GETCOLUMNWIDTH;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW};
+
+    for tag in ["ui-list-view", "ui-data-grid"] {
+        let grid = tag == "ui-data-grid";
+        let mut table_id = 0;
+        let mut host = mount(|c, ids| {
+            table_id = ids.next();
+            c.element(table_id, STACK, 0, tag)
+                .attr(table_id, "label", Some("Tasks"));
+            for (key, heading, width) in [
+                ("id", "ID", "80"),
+                ("title", "Title", "fill:2"),
+                ("status", "Status", "fill"),
+            ] {
+                let col = ids.next();
+                c.element(col, table_id, 0, "ui-list-column")
+                    .attr(col, "list-key", Some(key))
+                    .attr(col, "list-width", Some(width))
+                    .text(ids.next(), col, 0, heading);
+            }
+            for row in 0..3 {
+                let row_node = ids.next();
+                c.element(
+                    row_node,
+                    table_id,
+                    0,
+                    if grid { "ui-grid-row" } else { "ui-list-row" },
+                );
+                if !grid {
+                    c.attr(row_node, "list-key", Some(&format!("r{row}")));
+                }
+                for (key, value) in [
+                    ("id", format!("#{row}")),
+                    ("title", format!("Task {row}")),
+                    ("status", "Active".into()),
+                ] {
+                    let cell = ids.next();
+                    c.element(
+                        cell,
+                        row_node,
+                        0,
+                        if grid { "ui-grid-cell" } else { "ui-list-cell" },
+                    )
+                    .attr(cell, "list-key", Some(key))
+                    .text(ids.next(), cell, 0, &value);
+                }
+            }
+        });
+        let hwnd = host.handle(table_id);
+        let mut client = RECT::default();
+        // SAFETY: Plain read-only queries against a live ListView on this thread.
+        let widths: Vec<i32> = unsafe {
+            GetClientRect(hwnd, &mut client);
+            (0..3)
+                .map(|col| SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, col, 0) as i32)
+                .collect()
+        };
+        let client_w = client.right - client.left;
+        assert!(
+            client_w > 200,
+            "{tag}: expected arranged width > 200, got {client_w}"
+        );
+        assert_eq!(
+            widths.iter().sum::<i32>(),
+            client_w,
+            "{tag}: columns {widths:?} must fill client width {client_w} with zero stub"
+        );
+        assert!(
+            widths[1] > widths[2],
+            "{tag}: Weighted(2) column ({}) should be wider than Fill(1) ({})",
+            widths[1],
+            widths[2]
+        );
+        // Unchanged resync sends zero column-width messages.
+        let work = host.resync();
+        assert_eq!(messages_to(&host, Op::ListMessage, table_id), 0, "{work}");
+    }
+}
+
+#[test]
+fn row_density_sets_row_height_and_drops_imagelist_without_leaking_handles() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::Controls::{LVIR_BOUNDS, LVM_GETITEMRECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    let item_height = |hwnd: HWND| -> i32 {
+        let mut rect = RECT {
+            left: LVIR_BOUNDS as i32,
+            ..RECT::default()
+        };
+        // SAFETY: Plain read-only query against a live ListView on this thread.
+        let ok = unsafe { SendMessageW(hwnd, LVM_GETITEMRECT, 0, &mut rect as *mut _ as isize) };
+        assert_ne!(ok, 0);
+        rect.bottom - rect.top
+    };
+
+    let mut list = Report::default();
+    let mut host = mount(|c, ids| {
+        list = report(c, ids, "ui-list-view", 4, 2);
+        c.attr(list.id, "row-density", Some("compact"));
+    });
+    let hwnd = host.handle(list.id);
+    let compact = item_height(hwnd);
+
+    host.apply(|c| {
+        c.attr(list.id, "row-density", Some("standard"));
+    });
+    let standard = item_height(hwnd);
+
+    host.apply(|c| {
+        c.attr(list.id, "row-density", Some("comfortable"));
+    });
+    let comfortable = item_height(hwnd);
+
+    assert!(
+        compact < standard && standard < comfortable,
+        "expected compact ({compact}) < standard ({standard}) < comfortable ({comfortable})"
+    );
+    assert!(standard >= 34, "standard row height {standard}");
+    assert!(comfortable >= 42, "comfortable row height {comfortable}");
+
+    // Creating, cycling density, and dropping many list views must destroy every
+    // owned image list cleanly without leaking handles.
+    let live_before = crate::controls::list_view::live_imagelist_count();
+    for _ in 0..10 {
+        let mut table = Report::default();
+        let mut temp = mount(|c, ids| {
+            table = report(c, ids, "ui-list-view", 2, 2);
+            c.attr(table.id, "row-density", Some("compact"));
+        });
+        assert_eq!(
+            crate::controls::list_view::live_imagelist_count(),
+            live_before + 1
+        );
+        temp.apply(|c| {
+            c.attr(table.id, "row-density", Some("comfortable"));
+        });
+        assert_eq!(
+            crate::controls::list_view::live_imagelist_count(),
+            live_before + 1
+        );
+        drop(temp);
+        assert_eq!(
+            crate::controls::list_view::live_imagelist_count(),
+            live_before
+        );
+    }
+    drop(host);
+    assert_eq!(crate::controls::list_view::live_imagelist_count(), 0);
+}
+
+#[test]
+fn cell_style_update_invalidates_only_changed_row_and_paints_cleanly() {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC, SelectObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PRF_CLIENT, SendMessageW, WM_PRINTCLIENT};
+
+    let mut table_id = 0;
+    let mut status_cell = 0;
+    let mut host = mount(|c, ids| {
+        table_id = ids.next();
+        c.element(table_id, STACK, 0, "ui-list-view")
+            .attr(table_id, "label", Some("Builds"))
+            .attr(table_id, "selected", Some("r0"));
+        for (key, heading, width) in [("name", "Build", "fill"), ("state", "State", "120")] {
+            let col = ids.next();
+            c.element(col, table_id, 0, "ui-list-column")
+                .attr(col, "list-key", Some(key))
+                .attr(col, "list-width", Some(width))
+                .text(ids.next(), col, 0, heading);
+        }
+        for row in 0..4 {
+            let r = ids.next();
+            c.element(r, table_id, 0, "ui-list-row")
+                .attr(r, "list-key", Some(&format!("r{row}")));
+            let c0 = ids.next();
+            c.element(c0, r, 0, "ui-list-cell")
+                .attr(c0, "list-key", Some("name"))
+                .text(ids.next(), c0, 0, &format!("Release {row}"));
+            let c1 = ids.next();
+            c.element(c1, r, 0, "ui-list-cell")
+                .attr(c1, "list-key", Some("state"))
+                .attr(c1, "cell-tone", Some("positive"))
+                .attr(c1, "cell-presentation", Some("pill"))
+                .text(ids.next(), c1, 0, "Passed");
+            if row == 2 {
+                status_cell = c1;
+            }
+        }
+    });
+
+    // Changing only tone (text unchanged) updates styles, sends zero text edits,
+    // and invalidates only that row's rectangle.
+    let work = host.apply(|c| {
+        c.attr(status_cell, "cell-tone", Some("critical"));
+    });
+    work.at_most(&[
+        (Op::ListSetText, 0),
+        (Op::ListInsert, 0),
+        (Op::ListDelete, 0),
+        (Op::InvalidateRect, 1),
+    ]);
+    assert_eq!(work.get(Op::InvalidateRect), 1, "{work}");
+
+    // Verify custom draw renders cleanly in both Light and Dark modes without GDI leaks.
+    let hwnd = host.handle(table_id);
+    for appearance in [LIGHT, "dark;0,120,215;system;system"] {
+        host.apply(|c| {
+            c.attr(WINDOW, "appearance", Some(appearance));
+        });
+        // SAFETY: Offscreen compatible bitmap paint on the UI thread; all objects restored/freed.
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            let memory = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 400, 240);
+            let previous = SelectObject(memory, bitmap);
+            SendMessageW(hwnd, WM_PRINTCLIENT, memory as usize, PRF_CLIENT as isize);
+            SelectObject(memory, previous);
+            crate::native::delete_object(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+}

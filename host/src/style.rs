@@ -303,6 +303,7 @@ mod appearance_tests {
 pub(crate) mod native {
     use super::{Appearance, ButtonEmphasis, Caption, Scheme};
     use crate::Result;
+    use crate::controls::list_view::CellTone;
     use crate::win32::{wide, window_text};
     use std::ptr::null;
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -663,16 +664,7 @@ pub(crate) mod native {
             align: &str,
             ellipsis: bool,
         ) -> Paint {
-            let foreground = if self.high_contrast {
-                self.foreground
-            } else {
-                let preferred = match tone {
-                    "secondary" => mix(self.foreground, background, 34),
-                    "accent" => self.accent,
-                    _ => self.foreground,
-                };
-                readable(preferred, self.foreground, background, 4.5)
-            };
+            let foreground = self.semantic_text(CellTone::parse(Some(tone)), background);
             let horizontal = match align {
                 "center" => DT_CENTER,
                 "end" if !self.rtl => DT_RIGHT,
@@ -697,6 +689,126 @@ pub(crate) mod native {
                 elevation: None,
             }
         }
+
+        /// Semantic plain text foreground on `background`, guaranteed >= 4.5:1
+        /// outside High Contrast.
+        pub(crate) fn semantic_text(&self, tone: CellTone, background: COLORREF) -> COLORREF {
+            if self.high_contrast {
+                return self.foreground;
+            }
+            let dark_bg = luminance(background) < 0.2;
+            let preferred = match tone {
+                CellTone::Primary => self.foreground,
+                CellTone::Secondary => mix(self.foreground, background, 34),
+                CellTone::Accent => self.accent,
+                CellTone::Positive => {
+                    if dark_bg {
+                        color(0x6C, 0xCB, 0x5F)
+                    } else {
+                        color(0x0F, 0x7B, 0x0F)
+                    }
+                }
+                CellTone::Warning => {
+                    if dark_bg {
+                        color(0xFC, 0xE1, 0x00)
+                    } else {
+                        color(0x9D, 0x5D, 0x00)
+                    }
+                }
+                CellTone::Critical => {
+                    if dark_bg {
+                        color(0xFF, 0x99, 0xA4)
+                    } else {
+                        color(0xC4, 0x2B, 0x1C)
+                    }
+                }
+            };
+            readable(preferred, self.foreground, background, 4.5)
+        }
+
+        /// Tinted pill badge fill and WCAG AA >= 4.5:1 foreground text for `tone`
+        /// sitting on `field`. High Contrast uses system foreground + outline.
+        pub(crate) fn pill(&self, tone: CellTone, field: COLORREF) -> PillColors {
+            if self.high_contrast {
+                return PillColors {
+                    fill: field,
+                    text: self.foreground,
+                };
+            }
+            let dark_bg = luminance(field) < 0.2;
+            let fill = match tone {
+                CellTone::Primary => mix(field, self.foreground, if dark_bg { 16 } else { 10 }),
+                CellTone::Secondary => mix(field, self.foreground, if dark_bg { 12 } else { 8 }),
+                CellTone::Accent => mix(field, self.accent, if dark_bg { 22 } else { 14 }),
+                CellTone::Positive => {
+                    if dark_bg {
+                        color(0x1C, 0x3B, 0x1E)
+                    } else {
+                        color(0xDF, 0xF6, 0xDD)
+                    }
+                }
+                CellTone::Warning => {
+                    if dark_bg {
+                        color(0x43, 0x35, 0x19)
+                    } else {
+                        color(0xFF, 0xF4, 0xCE)
+                    }
+                }
+                CellTone::Critical => {
+                    if dark_bg {
+                        color(0x44, 0x27, 0x26)
+                    } else {
+                        color(0xFD, 0xE7, 0xE9)
+                    }
+                }
+            };
+            let dark_pill = luminance(fill) < 0.2;
+            let preferred = match tone {
+                CellTone::Primary => self.foreground,
+                CellTone::Secondary => mix(self.foreground, fill, 24),
+                CellTone::Accent => self.accent,
+                CellTone::Positive => {
+                    if dark_pill {
+                        color(0x6C, 0xCB, 0x5F)
+                    } else {
+                        color(0x0F, 0x7B, 0x0F)
+                    }
+                }
+                CellTone::Warning => {
+                    if dark_pill {
+                        color(0xFC, 0xE1, 0x00)
+                    } else {
+                        color(0x9D, 0x5D, 0x00)
+                    }
+                }
+                CellTone::Critical => {
+                    if dark_pill {
+                        color(0xFF, 0x99, 0xA4)
+                    } else {
+                        color(0xC4, 0x2B, 0x1C)
+                    }
+                }
+            };
+            PillColors {
+                fill,
+                text: readable(preferred, self.foreground, fill, 4.5),
+            }
+        }
+
+        pub(crate) fn semantic_colors(
+            &self,
+            background: COLORREF,
+            field: COLORREF,
+        ) -> SemanticColors {
+            SemanticColors {
+                text: CellTone::ALL.map(|tone| self.semantic_text(tone, background)),
+                pill: CellTone::ALL.map(|tone| self.pill(tone, field)),
+            }
+        }
+    }
+
+    const fn color(red: u8, green: u8, blue: u8) -> COLORREF {
+        u32::from_le_bytes([red, green, blue, 0])
     }
 
     fn mix(from: COLORREF, toward: COLORREF, percent: u16) -> COLORREF {
@@ -1069,6 +1181,35 @@ pub(crate) mod native {
         pub(crate) line: COLORREF,
     }
 
+    /// Tinted pill badge fill and foreground text.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct PillColors {
+        pub(crate) fill: COLORREF,
+        pub(crate) text: COLORREF,
+    }
+
+    /// Resolved semantic foreground and pill badge colors for every `CellTone`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SemanticColors {
+        pub(crate) text: [COLORREF; 6],
+        pub(crate) pill: [PillColors; 6],
+    }
+
+    /// Modern Fluent colors for report tables (`ListView` and `DataGrid`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ListColors {
+        pub(crate) field: COLORREF,
+        pub(crate) hover: COLORREF,
+        pub(crate) divider: COLORREF,
+        pub(crate) selected_fill: COLORREF,
+        pub(crate) selected_inactive: COLORREF,
+        pub(crate) accent_bar: COLORREF,
+        pub(crate) semantic: SemanticColors,
+        pub(crate) selected_semantic: SemanticColors,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
     impl Palette {
         /// Whether lists and dropdowns replace the system selection with the
         /// accent: the app chose an accent or palette and no contrast theme
@@ -1232,11 +1373,46 @@ pub(crate) mod native {
                     line: self.foreground,
                 };
             }
-            let fill = mix(field, self.foreground, 6);
+            let fill = mix(field, self.foreground, 4);
             HeaderColors {
                 fill,
-                text: readable(self.foreground, self.foreground, fill, 4.5),
-                line: mix(fill, self.foreground, 22),
+                text: readable(mix(self.foreground, fill, 22), self.foreground, fill, 4.5),
+                line: mix(fill, self.foreground, 14),
+            }
+        }
+
+        /// Modern Fluent report table colors for both Light and Dark mode.
+        pub(crate) fn list(&self, field: COLORREF) -> ListColors {
+            if self.high_contrast {
+                let semantic = self.semantic_colors(field, field);
+                return ListColors {
+                    field,
+                    hover: field,
+                    divider: self.foreground,
+                    selected_fill: field,
+                    selected_inactive: field,
+                    accent_bar: self.foreground,
+                    semantic,
+                    selected_semantic: semantic,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let dark_bg = luminance(field) < 0.2;
+            let accent_bar = self.accent_fill(field);
+            let selected_fill = mix(field, accent_bar, if dark_bg { 20 } else { 12 });
+            let selected_inactive = mix(field, self.foreground, if dark_bg { 9 } else { 6 });
+            ListColors {
+                field,
+                hover: mix(field, self.foreground, 5),
+                divider: mix(field, self.foreground, 7),
+                selected_fill,
+                selected_inactive,
+                accent_bar,
+                semantic: self.semantic_colors(field, field),
+                selected_semantic: self.semantic_colors(selected_fill, field),
+                high_contrast: false,
+                rtl: self.rtl,
             }
         }
     }
@@ -2336,7 +2512,14 @@ pub(crate) mod native {
                         }
                         assert!(contrast(panel.border.unwrap(), panel.background) >= 3.0);
                         for background in [panel.background, palette.background, palette.field()] {
-                            for tone in ["primary", "secondary", "accent"] {
+                            for tone in [
+                                "primary",
+                                "secondary",
+                                "accent",
+                                "positive",
+                                "warning",
+                                "critical",
+                            ] {
                                 let text = palette.text(background, tone, "", false);
                                 assert!(
                                     contrast(text.foreground, background) >= 4.5,
@@ -2947,6 +3130,92 @@ pub(crate) mod native {
                 DeleteDC(memory);
                 ReleaseDC(std::ptr::null_mut(), screen);
             }
+        }
+
+        #[test]
+        fn semantic_table_and_pill_colors_meet_wcag_aa_across_light_and_dark_themes() {
+            for tokens in PALETTES {
+                for accent in ACCENTS {
+                    let palette = palette(tokens, accent);
+                    for field in [palette.field(), palette.background, palette.surface] {
+                        let list = palette.list(field);
+                        assert!(!list.high_contrast);
+                        assert!(
+                            contrast(list.accent_bar, field) >= 3.0,
+                            "{tokens:x?} {accent:x} {field:x}"
+                        );
+                        for tone in CellTone::ALL {
+                            let idx = tone.index();
+                            assert!(
+                                contrast(list.semantic.text[idx], field) >= 4.5,
+                                "plain text {tone:?} on {field:x} ({tokens:x?})"
+                            );
+                            assert!(
+                                contrast(list.selected_semantic.text[idx], list.selected_fill)
+                                    >= 4.5,
+                                "selected text {tone:?} on {:x} ({tokens:x?})",
+                                list.selected_fill
+                            );
+                            let pill = list.semantic.pill[idx];
+                            assert!(
+                                contrast(pill.text, pill.fill) >= 4.5,
+                                "pill {tone:?} text {:x} on fill {:x} ({tokens:x?})",
+                                pill.text,
+                                pill.fill
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Standard Light and Dark pill tint colors match Fluent specification.
+            let light = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
+            let light_list = light.list(0x00ff_ffff);
+            assert_eq!(
+                light_list.semantic.pill[CellTone::Positive.index()].fill,
+                color(0xDF, 0xF6, 0xDD)
+            );
+            assert_eq!(
+                light_list.semantic.pill[CellTone::Warning.index()].fill,
+                color(0xFF, 0xF4, 0xCE)
+            );
+            assert_eq!(
+                light_list.semantic.pill[CellTone::Critical.index()].fill,
+                color(0xFD, 0xE7, 0xE9)
+            );
+
+            let dark = palette(DARK, 0x00d4_7800);
+            let dark_list = dark.list(dark.field());
+            assert_eq!(
+                dark_list.semantic.pill[CellTone::Positive.index()].fill,
+                color(0x1C, 0x3B, 0x1E)
+            );
+            assert_eq!(
+                dark_list.semantic.pill[CellTone::Warning.index()].fill,
+                color(0x43, 0x35, 0x19)
+            );
+            assert_eq!(
+                dark_list.semantic.pill[CellTone::Critical.index()].fill,
+                color(0x44, 0x27, 0x26)
+            );
+
+            // High Contrast preserves system colors and sets high_contrast flag.
+            let mut hc = palette(DARK, 0x00d4_7800);
+            hc.high_contrast = true;
+            let hc_list = hc.list(0x0012_3456);
+            assert!(hc_list.high_contrast);
+            assert_eq!(
+                hc_list.semantic.text[CellTone::Positive.index()],
+                hc.foreground
+            );
+            assert_eq!(
+                hc_list.semantic.pill[CellTone::Critical.index()].fill,
+                0x0012_3456
+            );
+            assert_eq!(
+                hc_list.semantic.pill[CellTone::Critical.index()].text,
+                hc.foreground
+            );
         }
     }
 }

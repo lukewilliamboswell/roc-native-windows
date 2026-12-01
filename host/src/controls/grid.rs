@@ -1,5 +1,5 @@
 use super::collection::Delta;
-use super::list_view::ListView;
+use super::list_view::{ListView, RowDensity};
 use crate::Result;
 use crate::accessibility::grid::{
     self as automation, Action, Geometry, Operation, Projection, Snapshot, Table,
@@ -14,7 +14,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ptr::null_mut;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::{DrawFocusRect, HFONT, MapWindowPoints};
+use windows_sys::Win32::Graphics::Gdi::{
+    DrawFocusRect, GetDC, GetTextMetricsW, HFONT, MapWindowPoints, ReleaseDC, SelectObject,
+    TEXTMETRICW,
+};
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::Ime::{
@@ -351,6 +354,8 @@ impl MountedGrid for Grid {
         enabled: bool,
         delta: Option<&Delta>,
     ) -> Result<()> {
+        let density = RowDensity::parse(tree.node(key).attr("row-density"));
+        self.report.sync_density(hwnd, dpi, density);
         let update = self.report.read(tree, key, true, delta)?;
         let paste = tree.mounted_event(key, "grid-paste");
         let old = &self.report.projection().rows;
@@ -987,13 +992,16 @@ impl MountedGrid for Grid {
             previous if previous == editing.handle => unsafe { GetWindow(previous, GW_HWNDPREV) },
             previous => previous,
         };
+        let row_height = (rect.bottom - rect.top).max(1);
+        let editor_height = editor_height(editing.handle, row_height);
+        let top = rect.top + (row_height - editor_height) / 2;
         position(
             editing.handle,
             if above.is_null() { HWND_TOP } else { above },
             rect.left,
-            rect.top,
+            top,
             rect.right - rect.left,
-            rect.bottom - rect.top,
+            editor_height,
         );
     }
 
@@ -1224,6 +1232,33 @@ pub(crate) fn derived_bounds_match_queried(
         }
     }
     Ok(visible)
+}
+
+fn editor_height(editor: HWND, row_height: i32) -> i32 {
+    // SAFETY: The in-place EDIT is live on this thread; the DC and font are restored.
+    unsafe {
+        let dc = GetDC(editor);
+        if dc.is_null() {
+            return row_height;
+        }
+        let font = SendMessageW(editor, WM_GETFONT, 0, 0) as HFONT;
+        let previous = if !font.is_null() {
+            SelectObject(dc, font)
+        } else {
+            null_mut()
+        };
+        let mut metrics = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(dc, &mut metrics) != 0;
+        if !font.is_null() {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(editor, dc);
+        if ok && metrics.tmHeight > 0 {
+            (metrics.tmHeight + 8).min(row_height).max(1)
+        } else {
+            row_height
+        }
+    }
 }
 
 fn win_rect(hwnd: HWND) -> RECT {

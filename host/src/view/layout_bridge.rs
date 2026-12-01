@@ -346,6 +346,7 @@ impl Surface {
         let (changes, everything) = placed?;
         let gone = self.layout_memo.take_gone();
         let mut arranged = Vec::with_capacity(changes.len());
+        let mut arranged_lists = Vec::new();
         let mut batch = WindowPosBatch::with_capacity(changes.len());
         for Change {
             placement: item,
@@ -473,10 +474,14 @@ impl Surface {
                     item.detail_height,
                 );
             }
+            if view.list_view.is_some() {
+                arranged_lists.push(item.key);
+            }
             view.tail = if let Some(grid) = &mut view.grid {
                 // `grid.arrange` queries the grid's committed window rect to
                 // position its status bar directly below it.
                 batch.flush();
+                grid.report_mut().layout_columns(view.handle, self.dpi)?;
                 view.grid_placed = Some((item.width, item.detail_height));
                 let status =
                     grid.arrange(view.handle, self.window, self.font, item.detail_height)?;
@@ -500,6 +505,13 @@ impl Surface {
             };
         }
         batch.flush();
+        for key in arranged_lists {
+            if let Some(view) = self.views.get_mut(&key)
+                && let Some(report) = &mut view.list_view
+            {
+                report.layout_columns(view.handle, self.dpi)?;
+            }
+        }
         // A control layout does not place, such as a panel's second child,
         // shows nothing: hide it rather than leave it where it last was.
         if everything {
