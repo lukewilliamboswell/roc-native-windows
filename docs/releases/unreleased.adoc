@@ -15,3 +15,18 @@ updates, and fixed file-drop validation, dialog handling, and window cleanup.
   (wire protocol 24), adding `Engine.OrderedTable`, `Engine.ordered_view`,
   `Engine.keyed_maybe`, `Engine.keyed_table`, and `Engine.ViewRow` for
   table-view row callbacks.
+* Expanded `Win.Files` folder capabilities with subdirectory traversal
+  (`Folder.subdirectory`, `Folder.file`, `Folder.children`), paginated
+  listings up to 256 items per page (`after: After(name)`), and an increased
+  512-handle table ceiling.
+* Added filesystem path queries (`Folder.path`, `Files.file_path`),
+  persisted folder capability bookmarks (`Folder.bookmark`,
+  `Files.open_bookmark`), and desktop path-based open (`Files.open_folder_at`,
+  `Files.open_file_at`) for local drive and UNC paths.
+* Added scoped in-place directory writes on `Folder` (`create_dir`,
+  `write_bytes`, `write_file`, `copy_file`, `rename_file`, `delete_file`)
+  using directory-relative Win32 NT operations with atomic replacement.
+* Added native extension filters (`Ui.FileFilter`) on `Ui.file_button`,
+  programmatic pickers (`Files.pick_files`, `Files.pick_folder`), and
+  optional button locators on `(files ...)` and `(folder ...)` steps in the
+  `.scm` spec runner.

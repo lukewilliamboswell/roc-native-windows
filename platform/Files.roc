@@ -138,11 +138,11 @@ Files := [].{
 		## Create nested subdirectories relative to this folder, returning a
 		## capability to the final directory. Succeeds if the directory already exists.
 		create_dir : Folder, Str -> Engine.Ask(Folder, FolderWriteError)
-		create_dir = |folder, path| {
+		create_dir = |folder, rel_path| {
 			EngineHost.service_ask(
 				{
 					kind: folder_create_dir_kind,
-					payload: open_payload(folder.file, path),
+					payload: open_payload(folder.file, rel_path),
 					handles: [FileInternal.blob_handle(folder.file)],
 					policy: one_shot_policy,
 					local_refusal: None,
@@ -242,11 +242,11 @@ Files := [].{
 
 		## Delete an ordinary single-link file at a relative path inside this folder.
 		delete_file : Folder, Str -> Engine.Ask({}, FolderWriteError)
-		delete_file = |folder, path| {
+		delete_file = |folder, rel_path| {
 			EngineHost.service_ask(
 				{
 					kind: folder_delete_file_kind,
-					payload: open_payload(folder.file, path),
+					payload: open_payload(folder.file, rel_path),
 					handles: [FileInternal.blob_handle(folder.file)],
 					policy: one_shot_policy,
 					local_refusal: None,

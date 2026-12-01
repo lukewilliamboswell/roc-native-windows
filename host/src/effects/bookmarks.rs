@@ -591,7 +591,7 @@ mod tests {
             .folder
             .as_ref()
             .unwrap()
-            .list(16, &std::sync::atomic::AtomicBool::new(false))
+            .list(16, &[], &std::sync::atomic::AtomicBool::new(false))
             .unwrap();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].path().map(path_key), Some(path_key(&file_path)));

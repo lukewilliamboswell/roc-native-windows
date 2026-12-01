@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(written.size, 8);
         assert_eq!(written.read_range(0, 8).unwrap(), b"a,b\n1,2\n");
 
-        let (listed, flags) = child.list(16, &stop).unwrap();
+        let (listed, flags) = child.list(16, &[], &stop).unwrap();
         assert_eq!(flags, 0);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].read_range(0, 8).unwrap(), b"a,b\n1,2\n");

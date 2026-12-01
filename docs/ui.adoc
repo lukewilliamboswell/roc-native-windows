@@ -259,8 +259,10 @@ refusal count as the file picker. Keep a file picker in the area so users
 can also open files with the keyboard.
 
 The Windows Open dialog binds each accepted file to a read handle before
-it closes. A multi-file confirmation delivers its files and refusal count
-in one event. Cancelling leaves the app's selection alone.
+it closes. Pass `filters` (`List(Ui.FileFilter)`, each with a `label` and
+`extensions` without leading dots) on `Ui.file_button` to narrow the native
+Windows file-type filter. A multi-file confirmation delivers its files and
+refusal count in one event. Cancelling leaves the app's selection alone.
 Reads, hashes, image decoding, and export use the held file even if its
 name changes. Windows may still allow another program to edit that file
 in place.
@@ -275,14 +277,30 @@ leaves existing files alone. Save As supports ordinary files in
 drive-letter paths and refuses reparse points and multiply linked targets.
 
 `Ui.folder_button` delivers either `FolderChosen(folder)` or
-`FolderRefused(Unavailable)`. The picker retains the chosen directory
-before it closes. Cancelling keeps the previous selection. Use
-`folder.name()` for display and `folder.files({})` in an engine request to obtain up to 16 immediate
-ordinary files. Set `limit` to request fewer. Results are ordered by
-UTF-16 filename and report a partial listing when the scan or result
-limit is reached or an entry is skipped. Enumeration skips subdirectories
-and reports reparse points as skipped entries. The returned files support
-reading, hashing, and saving a copy. The host keeps their paths private.
+`FolderRefused(Unavailable)`. Toolbar actions, menus, and keyboard shortcuts
+can also open the native pickers programmatically with `Files.pick_files`
+and `Files.pick_folder`. The picker retains the chosen directory before it
+closes. Cancelling keeps the previous selection. Use `folder.name()` for
+display and:
+
+* `folder.files({ limit, after })` to list up to 256 immediate ordinary files
+  per page in UTF-16 filename order (default `limit: 16`), resuming with
+  `after: After(last_name)`.
+* `folder.children({ limit, after })` to list both immediate ordinary files
+  (`ChildFile`) and subdirectories (`ChildFolder`), up to 256 per page
+  (default `limit: 64`).
+* `folder.subdirectory(rel_path)` and `folder.file(rel_path)` to open nested
+  subdirectories or files relative to the held folder handle, rejecting
+  traversal segments (`..`), invalid Windows names, and reparse points.
+* `folder.create_dir`, `folder.write_bytes`, `folder.write_file`,
+  `folder.copy_file`, `folder.rename_file`, and `folder.delete_file` for
+  scoped in-place directory writes anchored to the held folder handle with
+  explicit `on_conflict` (`Overwrite` or `FailIfExists`).
+* `folder.path()` / `Files.file_path(file)` to query the native filesystem
+  path when backed by disk, `folder.bookmark()` / `Files.open_bookmark` to
+  persist and reopen folder capabilities across sessions, and
+  `Files.open_folder_at` / `Files.open_file_at` to open local drive or UNC
+  paths directly.
 
 [#toolbar]
 == Command toolbars
