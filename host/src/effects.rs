@@ -2,6 +2,7 @@
 
 mod bookmarks;
 mod files;
+mod folder_write;
 mod folders;
 mod http;
 mod http_policy;
@@ -107,6 +108,7 @@ type WorkerRun = fn(workers::Order, &AtomicBool) -> Outcome;
 type NativeSave = fn(HWND, u64, u64, u64, &str) -> Result<Option<files::SaveJob>>;
 type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
 type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
+type FolderWrite = fn(folder_write::Request, &AtomicBool) -> Outcome;
 type CopyText = fn(HWND, &str) -> bool;
 type DroppedPaths = (Option<POINT>, Vec<PathBuf>);
 
@@ -120,6 +122,7 @@ struct FileOperations {
     entries: FolderList,
     subdirectory: FolderOpen,
     open_file: FolderOpen,
+    write: FolderWrite,
     take_drop: fn(HDROP) -> DroppedPaths,
     accept_drops: unsafe extern "system" fn(HWND, i32),
 }
@@ -177,6 +180,7 @@ extern "C" fn roc_windows_register_files() -> u8 {
             },
             Err(error) => Outcome::Bytes(service_answer(true, 50, 0, &[error.code()])),
         },
+        write: folder_write::Request::run,
         take_drop: crate::win32::paths_from_drop,
         accept_drops: DragAcceptFiles,
     }));
@@ -372,6 +376,11 @@ enum Outcome {
         tag: u16,
         entry: files::Entry,
         unavailable: Vec<u8>,
+    },
+    FolderWrite {
+        tag: u16,
+        err_tag: u16,
+        entry: files::Entry,
     },
 }
 
@@ -710,6 +719,20 @@ impl Effects {
                         unavailable,
                     } => {
                         self.file_answer(id, tag, Vec::new(), vec![entry], &[], unavailable);
+                    }
+                    Outcome::FolderWrite {
+                        tag,
+                        err_tag,
+                        entry,
+                    } => {
+                        self.file_answer(
+                            id,
+                            tag,
+                            Vec::new(),
+                            vec![entry],
+                            &[],
+                            folder_write::error(err_tag, folder_write::WriteError::Unavailable),
+                        );
                     }
                 }
             }
@@ -1060,6 +1083,37 @@ impl Effects {
                 } else {
                     self.answer(id, service_answer(true, 52, 0, &[]));
                 }
+            }
+            53..=58 => {
+                let err_tag = folder_write::error_tag(kind);
+                let parsed = folder_write::Request::read(kind, handles, reader)?;
+                let Some(operations) = FILES.get() else {
+                    self.answer(
+                        id,
+                        folder_write::error(err_tag, folder_write::WriteError::Unavailable),
+                    );
+                    return Ok(());
+                };
+                let request = match parsed {
+                    Ok(request) => request,
+                    Err(code) => {
+                        self.answer(id, folder_write::error(err_tag, code));
+                        return Ok(());
+                    }
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 0,
+                        timeout_tag: 0,
+                        finish_on_cancel: false,
+                        unavailable: folder_write::error(
+                            err_tag,
+                            folder_write::WriteError::Unavailable,
+                        ),
+                    },
+                    move |stop, _| (operations.write)(request, stop),
+                );
             }
             41 => {
                 let request = images::Request::read(handles, reader)?;

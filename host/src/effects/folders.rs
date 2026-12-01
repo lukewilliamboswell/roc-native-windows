@@ -149,6 +149,18 @@ impl Folder {
         Ok(Self(Mutex::new(handle)))
     }
 
+    pub(super) fn from_directory(directory: crate::rooted::Directory) -> Self {
+        Self(Mutex::new(directory.into_file()))
+    }
+
+    pub(super) fn clone_directory(&self) -> io::Result<crate::rooted::Directory> {
+        let handle = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("folder handle lock poisoned"))?;
+        crate::rooted::Directory::from_cloned(&handle)
+    }
+
     pub(super) fn list(
         &self,
         limit: usize,

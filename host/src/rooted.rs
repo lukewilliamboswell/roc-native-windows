@@ -11,15 +11,18 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_DISPOSITION_INFORMATION, FILE_NON_DIRECTORY_FILE,
     FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
-    FILE_SYNCHRONOUS_IO_NONALERT, FileDispositionInformation, FileRenameInformation, NtCreateFile,
-    NtSetInformationFile,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileDispositionInformation, FileDispositionInformationEx,
+    FileRenameInformation, FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
 };
-use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{
+    RtlNtStatusToDosError, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_SUPPORTED, UNICODE_STRING,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
-    GetFileType, SYNCHRONIZE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_TYPE_DISK, GetFileType, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -27,6 +30,10 @@ const NAME_LIMIT: usize = 255;
 const DIRECTORY_ACCESS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const SHARE_FILE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 const SHARE_ALL: u32 = SHARE_FILE | FILE_SHARE_DELETE;
+const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
+const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
 
 pub(crate) struct Directory(File);
 
@@ -58,6 +65,16 @@ impl Directory {
         Ok(directory)
     }
 
+    pub(crate) fn from_cloned(handle: &File) -> io::Result<Self> {
+        let cloned = handle.try_clone()?;
+        checked(&cloned, true)?;
+        Ok(Self(cloned))
+    }
+
+    pub(crate) fn into_file(self) -> File {
+        self.0
+    }
+
     pub(crate) fn id(&self) -> io::Result<Identity> {
         identity(&self.0)
     }
@@ -70,6 +87,17 @@ impl Directory {
     pub(crate) fn create_subdir(&self, name: &OsStr) -> io::Result<Self> {
         self.open_relative(name, true, DIRECTORY_ACCESS, SHARE_ALL, FILE_OPEN_IF)
             .map(Self)
+    }
+
+    pub(crate) fn create_folder_subdir(&self, name: &OsStr) -> io::Result<Self> {
+        self.open_relative(
+            name,
+            true,
+            DIRECTORY_ACCESS | FILE_LIST_DIRECTORY,
+            SHARE_ALL,
+            FILE_OPEN_IF,
+        )
+        .map(Self)
     }
 
     pub(crate) fn read(&self, name: &OsStr) -> io::Result<File> {
@@ -101,6 +129,10 @@ impl Directory {
     }
 
     pub(crate) fn replace(&self, staged: &File, name: &OsStr) -> io::Result<()> {
+        self.rename_into(staged, name, true)
+    }
+
+    pub(crate) fn rename_into(&self, file: &File, name: &OsStr, replace: bool) -> io::Result<()> {
         const HEADER: usize = std::mem::size_of::<FILE_RENAME_INFORMATION>();
         const NAME_OFFSET: usize = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
         const BUFFER: usize = NAME_LIMIT + (HEADER - NAME_OFFSET).div_ceil(2);
@@ -114,7 +146,11 @@ impl Directory {
 
         let name = checked_name(name)?;
         let mut request = Rename {
-            replace: 1,
+            replace: if replace {
+                FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+            } else {
+                0
+            },
             root: self.0.as_raw_handle(),
             length: (name.len() * 2) as u32,
             name: [0; BUFFER],
@@ -123,11 +159,32 @@ impl Directory {
         const _: () = assert!(NAME_OFFSET == std::mem::offset_of!(Rename, name));
         let length = (HEADER + name.len() * 2) as u32;
         let mut status = IO_STATUS_BLOCK::default();
+        if replace {
+            // SAFETY: Both handles and the aligned rename buffer are live for
+            // this synchronous call. POSIX rename semantics allow replacing a
+            // target that still has open read handles with FILE_SHARE_DELETE.
+            let ex = unsafe {
+                NtSetInformationFile(
+                    file.as_raw_handle(),
+                    &mut status,
+                    std::ptr::from_ref(&request).cast(),
+                    length,
+                    FileRenameInformationEx,
+                )
+            };
+            if !matches!(
+                ex,
+                STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
+            ) {
+                return checked_status(ex);
+            }
+            request.replace = 1;
+        }
         // SAFETY: Both handles and the aligned rename buffer are live for this
         // synchronous call. The destination is one validated child of root.
         checked_status(unsafe {
             NtSetInformationFile(
-                staged.as_raw_handle(),
+                file.as_raw_handle(),
                 &mut status,
                 std::ptr::from_ref(&request).cast(),
                 length,
@@ -219,8 +276,28 @@ pub(crate) fn single_link(file: &File) -> io::Result<()> {
 }
 
 pub(crate) fn remove(file: &File) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    let flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
     let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: The file was opened for deletion, and the input and output
+    // storage stay live for this synchronous call. POSIX unlink semantics
+    // remove the directory entry immediately even if open read handles hold
+    // FILE_SHARE_DELETE, falling back to classic disposition when unsupported.
+    let ex = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            std::ptr::from_ref(&flags).cast(),
+            std::mem::size_of_val(&flags) as u32,
+            FileDispositionInformationEx,
+        )
+    };
+    if !matches!(
+        ex,
+        STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
+    ) {
+        return checked_status(ex);
+    }
+    let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
     // SAFETY: The file was opened for deletion, and the input and output
     // storage stay live for this synchronous call.
     checked_status(unsafe {
@@ -286,7 +363,7 @@ pub(crate) fn identity(file: &File) -> io::Result<Identity> {
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
-fn checked_name(name: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn checked_name(name: &OsStr) -> io::Result<Vec<u16>> {
     let units = name.encode_wide().take(NAME_LIMIT + 1).collect::<Vec<_>>();
     if !(1..=NAME_LIMIT).contains(&units.len())
         || matches!(units.last(), Some(32 | 46))

@@ -18,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
 
-const MAX_FILE_BYTES: u64 = 256 << 20;
+pub(super) const MAX_FILE_BYTES: u64 = 256 << 20;
 pub(super) const MAX_HANDLES: usize = 512;
 
 #[derive(Clone)]
@@ -218,7 +218,7 @@ impl Entry {
         read_range(&mut file, start, len)
     }
 
-    fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
+    pub(super) fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
         let file = self.file.as_ref().ok_or_else(|| {
             if self.folder.is_some() {
                 io::Error::from(io::ErrorKind::IsADirectory)
