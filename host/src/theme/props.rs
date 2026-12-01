@@ -42,6 +42,9 @@ pub(crate) fn clear_props(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    TABLE_STATES.with(|states| {
+        states.borrow_mut().remove(&(hwnd as usize));
+    });
     // SAFETY: RemovePropW tolerates absent properties on live HWNDs.
     unsafe {
         for prop in ALL_PROPS {
@@ -412,6 +415,137 @@ pub(super) fn header_colors(hwnd: HWND) -> Option<(HeaderColors, bool)> {
 pub(super) fn colors_of_root(hwnd: HWND) -> Option<Colors> {
     // SAFETY: GetAncestor only reads the window hierarchy.
     colors(unsafe { GetAncestor(hwnd, GA_ROOT) })
+}
+
+#[derive(Default)]
+struct TableState {
+    colors: Option<ListColors>,
+    styles: Option<TableStyles>,
+    hovered: Option<usize>,
+    tracking_leave: bool,
+}
+
+thread_local! {
+    /// Per-HWND Fluent report table colors, shared cell style table, and hover state.
+    static TABLE_STATES: std::cell::RefCell<std::collections::HashMap<usize, TableState>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Record modern Fluent colors for a report table (`ListView` or `DataGrid`).
+pub(crate) fn set_list_colors(hwnd: HWND, colors: Option<ListColors>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let changed = TABLE_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let entry = states.entry(hwnd as usize).or_default();
+        if entry.colors == colors {
+            return false;
+        }
+        entry.colors = colors;
+        if entry.colors.is_none() && entry.styles.is_none() {
+            states.remove(&(hwnd as usize));
+        }
+        true
+    });
+    repaint_if(hwnd, changed);
+}
+
+/// Attach or detach a shared cell style table for `hwnd`'s custom draw.
+pub(crate) fn set_list_styles(hwnd: HWND, styles: Option<TableStyles>) {
+    if hwnd.is_null() {
+        return;
+    }
+    TABLE_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let entry = states.entry(hwnd as usize).or_default();
+        entry.styles = styles;
+        if entry.colors.is_none() && entry.styles.is_none() {
+            states.remove(&(hwnd as usize));
+        }
+    });
+}
+
+pub(super) fn list_colors(hwnd: HWND) -> Option<ListColors> {
+    TABLE_STATES.with(|states| states.borrow().get(&(hwnd as usize))?.colors)
+}
+
+pub(super) fn has_fluent_list(hwnd: HWND) -> bool {
+    TABLE_STATES.with(|states| {
+        states
+            .borrow()
+            .get(&(hwnd as usize))
+            .and_then(|state| state.colors)
+            .is_some_and(|colors| !colors.high_contrast)
+    })
+}
+
+pub(super) fn list_cell_style(hwnd: HWND, row: usize, column: usize) -> CellStyle {
+    TABLE_STATES.with(|states| {
+        let states = states.borrow();
+        let Some(styles) = states
+            .get(&(hwnd as usize))
+            .and_then(|state| state.styles.as_ref())
+        else {
+            return CellStyle::default();
+        };
+        styles
+            .borrow()
+            .get(row)
+            .and_then(|cells| cells.get(column))
+            .copied()
+            .unwrap_or_default()
+    })
+}
+
+pub(super) fn row_has_pill(hwnd: HWND, row: usize) -> bool {
+    TABLE_STATES.with(|states| {
+        let states = states.borrow();
+        let Some(styles) = states
+            .get(&(hwnd as usize))
+            .and_then(|state| state.styles.as_ref())
+        else {
+            return false;
+        };
+        styles
+            .borrow()
+            .get(row)
+            .is_some_and(|cells| cells.iter().any(|cell| cell.pill))
+    })
+}
+
+pub(super) fn hovered_row(hwnd: HWND) -> Option<usize> {
+    TABLE_STATES.with(|states| states.borrow().get(&(hwnd as usize))?.hovered)
+}
+
+/// Update hovered row for a Fluent table. Returns `(previous_row, should_track_leave)`
+/// when the hovered row changed or mouse-leave tracking must be armed.
+pub(super) fn update_hover(hwnd: HWND, next: Option<usize>) -> Option<(Option<usize>, bool)> {
+    TABLE_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let state = states.get_mut(&(hwnd as usize))?;
+        if state.colors.is_none_or(|colors| colors.high_contrast) {
+            return None;
+        }
+        let changed = state.hovered != next;
+        let previous = state.hovered;
+        state.hovered = next;
+        let arm_leave = !state.tracking_leave && next.is_some();
+        if arm_leave {
+            state.tracking_leave = true;
+        }
+        (changed || arm_leave).then_some((previous, arm_leave))
+    })
+}
+
+/// Clear hover state on `WM_MOUSELEAVE` and return the previously hovered row.
+pub(super) fn leave_hover(hwnd: HWND) -> Option<usize> {
+    TABLE_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let state = states.get_mut(&(hwnd as usize))?;
+        state.tracking_leave = false;
+        state.hovered.take()
+    })
 }
 
 #[cfg(test)]

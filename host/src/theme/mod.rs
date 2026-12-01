@@ -6,9 +6,10 @@
 //! app state. Paint and color messages arrive while the app state is
 //! borrowed during sync, so they must not depend on it.
 
+use crate::controls::list_view::{CellStyle, TableStyles};
 use crate::style::native::{
-    AccentButton, ButtonFace, Canvas, HeaderColors, Palette, RangeColors, Selection, SwitchColors,
-    buffered, progress_fill, slider_fill, switch_layout, with_switch_pixels,
+    AccentButton, ButtonFace, Canvas, HeaderColors, ListColors, Palette, RangeColors, Selection,
+    SwitchColors, buffered, progress_fill, slider_fill, switch_layout, with_switch_pixels,
 };
 use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,7 +29,9 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, IsWindowEnabled};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetFocus, IsWindowEnabled, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, PCWSTR, w};
@@ -40,12 +43,14 @@ mod uxtheme;
 
 pub(crate) use brushes::Brushes;
 pub(crate) use paint::{
-    attach_painter, attach_progress, ctl_color, custom_draw, draw_item, erase, owner_draw_heights,
+    attach_header, attach_painter, attach_progress, ctl_color, custom_draw, draw_item, erase,
+    owner_draw_heights,
 };
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
-    clear_props, set_button, set_colors, set_header, set_range, set_selection, set_switch,
+    clear_props, set_button, set_colors, set_header, set_list_colors, set_list_styles, set_range,
+    set_selection, set_switch,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
 

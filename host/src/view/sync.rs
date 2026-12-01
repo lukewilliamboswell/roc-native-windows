@@ -208,21 +208,18 @@ impl Surface {
         let custom_text =
             palette.dark() || palette.foreground() != unsafe { GetSysColor(COLOR_WINDOWTEXT) };
         match view.kind {
-            Control::ListView
-            | Control::DataGrid
-            | Control::TreeView
-            | Control::ListBox
-            | Control::ComboBox => {
+            Control::ListView | Control::DataGrid => {
+                theme::set_list_colors(view.handle, Some(palette.list(fill)));
+                // SAFETY: The report view is live on this thread.
+                let header = unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND;
+                theme::set_header(
+                    header,
+                    (!palette.high_contrast()).then(|| palette.header(fill)),
+                    palette.rtl(),
+                );
+            }
+            Control::TreeView | Control::ListBox | Control::ComboBox => {
                 theme::set_selection(view.handle, palette.selection(fill));
-                if matches!(view.kind, Control::ListView | Control::DataGrid) {
-                    // SAFETY: The report view is live on this thread.
-                    let header = unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND;
-                    theme::set_header(
-                        header,
-                        custom_text.then(|| palette.header(fill)),
-                        palette.rtl(),
-                    );
-                }
             }
             Control::Button | Control::FileButton | Control::FolderButton => {
                 let accent = view
