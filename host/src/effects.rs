@@ -30,6 +30,7 @@ use crate::wire::{Declarations, Reader, service_answer};
 use crate::{Event, Result};
 
 pub(crate) use files::{register_handle_box, released_box};
+pub(crate) use pickers::parse_filters;
 
 const EFFECT_NODE: u32 = u32::MAX;
 const MAX_TIMEOUT: u32 = 600_000;
@@ -110,7 +111,7 @@ type DroppedPaths = (Option<POINT>, Vec<PathBuf>);
 
 #[derive(Clone, Copy)]
 struct FileOperations {
-    open: fn(HWND, bool) -> Result<Option<files::Selection>>,
+    open: fn(HWND, bool, &[pickers::FileFilter]) -> Result<Option<files::Selection>>,
     folder: fn(HWND) -> pickers::FolderChoice,
     save: NativeSave,
     run: fn(files::FileTask, &AtomicBool) -> Vec<u8>,
@@ -169,17 +170,33 @@ pub(crate) fn require_file_operations() -> Result<()> {
     file_operations().map(|_| ())
 }
 
+#[cfg(test)]
+pub(crate) fn register_files_for_tests() {
+    roc_windows_register_files();
+}
+
 pub(crate) enum ModalDialog {
     Open {
         owner: HWND,
         node: u32,
         handler: u32,
         multiple: bool,
+        filters: Vec<pickers::FileFilter>,
     },
     Folder {
         owner: HWND,
         node: u32,
         handler: u32,
+    },
+    OpenAsk {
+        owner: HWND,
+        id: u32,
+        multiple: bool,
+        filters: Vec<pickers::FileFilter>,
+    },
+    FolderAsk {
+        owner: HWND,
+        id: u32,
     },
     Save {
         owner: HWND,
@@ -213,6 +230,11 @@ pub(crate) enum ModalOutcome {
         record: Vec<u8>,
         handles: FileHandles,
     },
+    AskFiles {
+        id: u32,
+        record: Vec<u8>,
+        handles: FileHandles,
+    },
     Save {
         owner: HWND,
         job: files::SaveJob,
@@ -221,6 +243,13 @@ pub(crate) enum ModalOutcome {
 }
 
 impl ModalDialog {
+    pub(crate) fn ask_id(&self) -> Option<u32> {
+        match *self {
+            Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } => Some(id),
+            Self::Open { .. } | Self::Folder { .. } | Self::Save { .. } => None,
+        }
+    }
+
     /// Run a modal shell dialog on the UI thread with no `App` borrow held,
     /// so paint, resize, timer, and sibling-window messages stay responsive.
     pub(crate) fn run(self) -> Result<ModalOutcome> {
@@ -231,8 +260,9 @@ impl ModalDialog {
                 node,
                 handler,
                 multiple,
+                filters,
             } => {
-                let selection = (operations.open)(owner, multiple)?;
+                let selection = (operations.open)(owner, multiple, &filters)?;
                 Ok(match selection.and_then(files::selection_record) {
                     Some((record, handles)) => ModalOutcome::Files {
                         node,
@@ -261,6 +291,67 @@ impl ModalDialog {
                     handles: FileHandles(handles),
                 })
             }
+            Self::OpenAsk {
+                owner,
+                id,
+                multiple,
+                filters,
+            } => Ok(match (operations.open)(owner, multiple, &filters) {
+                Ok(Some(selection)) if selection.requested == 0 => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 76, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+                Ok(Some(selection)) => match files::selection_record(selection) {
+                    Some((body, handles)) => ModalOutcome::AskFiles {
+                        id,
+                        record: service_answer(true, 75, handles.len(), &body),
+                        handles: FileHandles(handles),
+                    },
+                    None => ModalOutcome::AskFiles {
+                        id,
+                        record: service_answer(true, 77, 0, &[]),
+                        handles: FileHandles(Vec::new()),
+                    },
+                },
+                Ok(None) => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 76, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+                Err(_) => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 77, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+            }),
+            Self::FolderAsk { owner, id } => Ok(match (operations.folder)(owner) {
+                pickers::FolderChoice::Chosen(entry) => {
+                    let mut body = Vec::new();
+                    match files::mint_entries(vec![entry], &mut body) {
+                        Some(handles) => ModalOutcome::AskFiles {
+                            id,
+                            record: service_answer(true, 78, handles.len(), &body),
+                            handles: FileHandles(handles),
+                        },
+                        None => ModalOutcome::AskFiles {
+                            id,
+                            record: service_answer(true, 80, 0, &[]),
+                            handles: FileHandles(Vec::new()),
+                        },
+                    }
+                }
+                pickers::FolderChoice::Canceled => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 79, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+                pickers::FolderChoice::Refused => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 80, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+            }),
             Self::Save {
                 owner,
                 token,
@@ -1157,8 +1248,82 @@ impl Effects {
                 record,
                 handles,
             } => self.send_files(node, handler, record, handles.take()),
+            ModalOutcome::AskFiles {
+                id,
+                record,
+                handles,
+            } => {
+                let handles = handles.take();
+                if handles.is_empty() {
+                    self.answer(id, record);
+                    Ok(())
+                } else {
+                    self.send_files(EFFECT_NODE, id, record, handles)
+                }
+            }
             ModalOutcome::Save { owner, job } => self.spawn_save_job(owner, job),
             ModalOutcome::Canceled => Ok(()),
+        }
+    }
+
+    /// Decode a programmatic file or folder picker service ask (kinds 59 and 60).
+    /// Returns `Ok(None)` and answers Unavailable cleanly in spec mode or when
+    /// `Win.Features.files!` is not registered.
+    pub(crate) fn prepare_picker(
+        &mut self,
+        id: u32,
+        kind: u16,
+        owner: HWND,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<Option<ModalDialog>> {
+        match kind {
+            59 => {
+                if !handles.is_empty() {
+                    return Err("pick files request takes no handles".into());
+                }
+                let multiple = match reader.u8()? {
+                    0 => false,
+                    1 => true,
+                    other => return Err(format!("invalid pick files selection mode {other}")),
+                };
+                let filter_count = reader.u32()? as usize;
+                let mut filters = Vec::new();
+                for _ in 0..filter_count {
+                    let label = pickers::sanitize_label(reader.string()?);
+                    let ext_count = reader.u32()? as usize;
+                    let mut extensions = Vec::new();
+                    for _ in 0..ext_count {
+                        if let Some(ext) = pickers::sanitize_extension(reader.string()?) {
+                            extensions.push(ext);
+                        }
+                    }
+                    if !label.is_empty() && !extensions.is_empty() {
+                        filters.push(pickers::FileFilter { label, extensions });
+                    }
+                }
+                if self.spec.is_some() || FILES.get().is_none() {
+                    self.answer(id, service_answer(true, 77, 0, &[]));
+                    return Ok(None);
+                }
+                Ok(Some(ModalDialog::OpenAsk {
+                    owner,
+                    id,
+                    multiple,
+                    filters,
+                }))
+            }
+            60 => {
+                if !handles.is_empty() {
+                    return Err("pick folder request takes no handles".into());
+                }
+                if self.spec.is_some() || FILES.get().is_none() {
+                    self.answer(id, service_answer(true, 80, 0, &[]));
+                    return Ok(None);
+                }
+                Ok(Some(ModalDialog::FolderAsk { owner, id }))
+            }
+            _ => Err(format!("unsupported picker effect kind {kind}")),
         }
     }
 
@@ -1493,5 +1658,119 @@ mod tests {
             "copied"
         );
         assert_eq!(effects.spec().unwrap().clipboard_text, "a");
+    }
+
+    #[test]
+    fn programmatic_pickers_return_unavailable_without_files_or_in_spec_mode() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        let mut payload = vec![1];
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        put_string(&mut payload, "CSV Files");
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        put_string(&mut payload, ".csv");
+        put_string(&mut payload, "*.bad");
+
+        // Unregistered FILES feature answers Unavailable cleanly for both kinds.
+        FILES.set(None);
+        let mut reader = Reader::new(&payload);
+        assert!(
+            effects
+                .prepare_picker(10, 59, null_mut(), &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        assert!(reader.done());
+        let mut empty = Reader::new(&[]);
+        assert!(
+            effects
+                .prepare_picker(11, 60, null_mut(), &[], &mut empty)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            node: 0xffff_ffff,
+            handler: 10,
+            payload: files_answer,
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected pick_files unavailable answer");
+        };
+        assert_eq!(files_answer, service_answer(true, 77, 0, &[]));
+        let Event::Turn {
+            node: 0xffff_ffff,
+            handler: 11,
+            payload: folder_answer,
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected pick_folder unavailable answer");
+        };
+        assert_eq!(folder_answer, service_answer(true, 80, 0, &[]));
+
+        // Registered FILES feature queues modal dialogs in live mode.
+        roc_windows_register_files();
+        let mut reader = Reader::new(&payload);
+        let Some(ModalDialog::OpenAsk {
+            id: 12,
+            multiple: true,
+            filters,
+            ..
+        }) = effects
+            .prepare_picker(12, 59, null_mut(), &[], &mut reader)
+            .unwrap()
+        else {
+            panic!("expected queued OpenAsk modal dialog");
+        };
+        assert!(reader.done());
+        assert_eq!(
+            filters,
+            vec![pickers::FileFilter {
+                label: "CSV Files".into(),
+                extensions: vec!["csv".into()],
+            }]
+        );
+        let mut empty = Reader::new(&[]);
+        let Some(ModalDialog::FolderAsk { id: 13, .. }) = effects
+            .prepare_picker(13, 60, null_mut(), &[], &mut empty)
+            .unwrap()
+        else {
+            panic!("expected queued FolderAsk modal dialog");
+        };
+
+        // Spec mode answers Unavailable without blocking even when FILES is registered.
+        effects.spec = Some(SpecState::new(spec_options(1)));
+        let mut reader = Reader::new(&payload);
+        assert!(
+            effects
+                .prepare_picker(14, 59, null_mut(), &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let mut empty = Reader::new(&[]);
+        assert!(
+            effects
+                .prepare_picker(15, 60, null_mut(), &[], &mut empty)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 14,
+            payload: spec_files,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec pick_files unavailable answer");
+        };
+        assert_eq!(spec_files, service_answer(true, 77, 0, &[]));
+        let Event::Turn {
+            handler: 15,
+            payload: spec_folder,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec pick_folder unavailable answer");
+        };
+        assert_eq!(spec_folder, service_answer(true, 80, 0, &[]));
     }
 }

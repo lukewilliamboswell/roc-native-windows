@@ -810,7 +810,7 @@ impl Capture {
 }
 
 impl App {
-    fn spec_step(&mut self, step: &Step<'_>) -> Result<()> {
+    pub(super) fn spec_step(&mut self, step: &Step<'_>) -> Result<()> {
         match (step.command, step.args.as_slice()) {
             ("files", _) => self.spec_files(&step.args),
             ("drop-files-outside", _) => {
@@ -987,7 +987,7 @@ impl App {
                 | "expect-text" | "expect-checked" | "expect-disabled" | "select"
                 | "expect-selection" | "set-date" | "expect-date" | "set-time" | "expect-time"
                 | "press-escape" | "expect-invalid" | "expect-progress" | "expand" | "collapse"
-                | "expect-expanded" | "drop-files",
+                | "expect-expanded" | "drop-files" | "files-at" | "folder-at",
                 _,
             ) => self.control_step(step),
             (
@@ -1025,6 +1025,13 @@ impl App {
 
     fn spec_files(&mut self, args: &[&str]) -> Result<()> {
         let key = self.spec_picker("file-button")?;
+        self.spec_files_on(key, args)
+    }
+
+    fn spec_files_on(&mut self, key: Key, args: &[&str]) -> Result<()> {
+        if !matches!(&self.tree.node(key).kind, Kind::Element(tag) if tag == "ui-file-button") {
+            return Err("files requires a file-button".into());
+        }
         if self.surface.active()?.spec_disabled(key)? {
             return Err("the file picker is disabled".into());
         }
@@ -1061,9 +1068,19 @@ impl App {
 
     fn spec_folder(&mut self, fixture: &str) -> Result<()> {
         let key = self.spec_picker("folder-button")?;
+        self.spec_folder_on(key, Some(fixture))
+    }
+
+    fn spec_folder_on(&mut self, key: Key, fixture: Option<&str>) -> Result<()> {
+        if !matches!(&self.tree.node(key).kind, Kind::Element(tag) if tag == "ui-folder-button") {
+            return Err("folder requires a folder-button".into());
+        }
         if self.surface.active()?.spec_disabled(key)? {
             return Err("the folder picker is disabled".into());
         }
+        let Some(fixture) = fixture else {
+            return Ok(());
+        };
         let (node, listener) = self
             .tree
             .event(key, "change")
@@ -1171,6 +1188,9 @@ impl App {
             }
             ("expect-visible", []) => Ok(()),
             ("drop-files", files) => self.spec_drop(Some(key), files),
+            ("files-at", files) => self.spec_files_on(key, files),
+            ("folder-at", []) => self.spec_folder_on(key, None),
+            ("folder-at", [name]) => self.spec_folder_on(key, Some(name)),
             ("expect-text", [expected]) => {
                 expect(self.surface.active()?.spec_text(key)?.as_str(), *expected)
             }

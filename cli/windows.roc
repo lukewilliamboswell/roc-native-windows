@@ -760,6 +760,23 @@ spec_step = |expr| {
 		Form([Word(name, _), .. as arguments], _) => Ok((name, arguments))
 		_ => Err(spec_error(at, "Expected a scenario step"))
 	}?
+	match (op, args) {
+		("files", [Form(items, form_pos), .. as rest]) => {
+			parts = spec_locator(Form(items, form_pos))?
+			fixtures = spec_texts(rest, "Expected a fixture path in quotes")?
+			return Ok({ pos: at, op: "files-at", fields: parts.concat(fixtures) })
+		}
+		("folder", [Form(items, form_pos)]) => {
+			parts = spec_locator(Form(items, form_pos))?
+			return Ok({ pos: at, op: "folder-at", fields: parts })
+		}
+		("folder", [Form(items, form_pos), Quoted(dir, dir_pos)]) => {
+			parts = spec_locator(Form(items, form_pos))?
+			fixture = spec_texts([Quoted(dir, dir_pos)], "Expected a fixture directory in quotes")?
+			return Ok({ pos: at, op: "folder-at", fields: parts.concat(fixture) })
+		}
+		_ => {}
+	}
 	fields = match (op, args) {
 		("click", [locator])
 		| ("toggle", [locator])
@@ -2731,4 +2748,46 @@ expect {
 		"(test \"a\" (steps (set-slider (slider \"Value\") 2147483648)))",
 	]
 	invalid.all(|source| spec_parse("input.scm", source).is_err())
+}
+
+## Bare and located files/folder steps lower to the expected operations and locator fields.
+expect {
+	source =
+		\\(test "pickers"
+		\\  (steps
+		\\    (files "tests/fixtures/a.txt" "tests/fixtures/b.txt")
+		\\    (files (file-button "Add Import Files") "tests/fixtures/a.csv")
+		\\    (files (within (dialog "Import") (file-button "Choose")) "tests/fixtures/x.csv" "tests/fixtures/y.csv")
+		\\    (folder)
+		\\    (folder "tests/fixtures/photos")
+		\\    (folder (folder-button "Pick Master Folder"))
+		\\    (folder (within (dialog "Link Master Data") (folder-button "Pick Master Folder")) "tests/fixtures/master")))
+	actual = match spec_parse("pickers.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	expected = [
+		("files", ["tests/fixtures/a.txt", "tests/fixtures/b.txt"]),
+		("files-at", ["1", "file-button", "Add Import Files", "tests/fixtures/a.csv"]),
+		("files-at", ["2", "dialog", "Import", "file-button", "Choose", "tests/fixtures/x.csv", "tests/fixtures/y.csv"]),
+		("folder", []),
+		("folder", ["tests/fixtures/photos"]),
+		("folder-at", ["1", "folder-button", "Pick Master Folder"]),
+		("folder-at", ["2", "dialog", "Link Master Data", "folder-button", "Pick Master Folder", "tests/fixtures/master"]),
+	]
+	actual == expected
+}
+
+## Malformed located files/folder steps are rejected during spec parsing.
+expect {
+	invalid = [
+		"(test \"a\" (steps (files (file-button \"Add\") \"\")))",
+		"(test \"a\" (steps (files (file-button \"Add\") (file-button \"Other\"))))",
+		"(test \"a\" (steps (files (unknown-kind \"Add\") \"tests/fixtures/a.txt\")))",
+		"(test \"a\" (steps (folder (folder-button \"Pick\") \"\")))",
+		"(test \"a\" (steps (folder (folder-button \"Pick\") \"a\" \"b\")))",
+		"(test \"a\" (steps (folder (folder-button \"Pick\") 123)))",
+		"(test \"a\" (steps (folder (within (folder-button \"Pick\") (dialog \"D\")) \"dir\")))",
+	]
+	invalid.keep_if(|source| spec_parse("bad-pickers.scm", source).is_ok()) == []
 }
