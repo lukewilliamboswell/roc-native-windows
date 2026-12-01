@@ -1,17 +1,20 @@
 //! Native projection of stable choice keys onto control-local indexes.
 
 use super::collection::{Delta, common_ends};
+use super::command_icon::Images;
 use crate::Result;
 use crate::view::Control;
 use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
 use crate::work::Op;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, BST_UNCHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS,
-    TCM_DELETEITEM, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE,
+    BST_CHECKED, BST_UNCHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_IMAGE, TCIF_TEXT, TCITEMW,
+    TCM_DELETEALLITEMS, TCM_DELETEITEM, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL,
+    TCM_SETIMAGELIST, TCM_SETITEMW, TCM_SETPADDING, TCN_SELCHANGE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -24,6 +27,10 @@ struct Choice {
     label: String,
     /// A radio's own availability; options and tabs are always enabled.
     enabled: bool,
+    /// Optional pill badge text (tabs only).
+    badge: String,
+    /// Optional ICO asset path (tabs only).
+    icon: String,
 }
 
 #[derive(Default)]
@@ -35,6 +42,12 @@ pub(crate) struct Choices {
     radio_enabled: Vec<bool>,
     selected: Option<usize>,
     dropdown_open: bool,
+    /// Tab strip icon image list, last applied icon spec, per-tab image
+    /// indices, and last applied `TCM_SETPADDING`.
+    tab_icons: Option<Images>,
+    tab_icon_state: Option<(Vec<String>, u32)>,
+    tab_icon_indices: Vec<i32>,
+    tab_padding: Option<(i32, i32)>,
     /// The option elements in wire order, each element's index, and each
     /// option key's index, so a change reads only the options it touched.
     flat: Vec<Key>,
@@ -118,18 +131,32 @@ impl OptionUpdate {
     }
 }
 
+/// Native handles and display metrics needed to sync a choice control.
+pub(crate) struct ChoiceContext<'a> {
+    pub(crate) hwnd: HWND,
+    pub(crate) font: HFONT,
+    pub(crate) kind: Control,
+    pub(crate) assets: &'a Path,
+    pub(crate) dpi: u32,
+}
+
 impl Choices {
     /// Project the options under `owner`, reading only the options `delta`
     /// names when the last sync left them current (data-7).
     pub(crate) fn sync(
         &mut self,
-        hwnd: HWND,
-        font: HFONT,
-        kind: Control,
+        ctx: ChoiceContext<'_>,
         tree: &Tree,
         owner: Key,
         delta: Option<&Delta>,
     ) -> Result<()> {
+        let ChoiceContext {
+            hwnd,
+            font,
+            kind,
+            assets,
+            dpi,
+        } = ctx;
         let current = std::mem::take(&mut self.current);
         let update = match delta.filter(|_| current) {
             Some(delta) => self.read_changes(tree, owner, kind, delta)?,
@@ -181,7 +208,7 @@ impl Choices {
             }
             Control::Tabs => {
                 required_tab_selection(&self.items, selected)?;
-                self.sync_tabs(hwnd, &edits)?;
+                self.sync_tabs(hwnd, &edits, assets, dpi)?;
             }
             _ if changed => {
                 self.sync_options(hwnd, kind, &edits)?;
@@ -303,7 +330,7 @@ impl Choices {
             .collect();
         for (index, item) in &update.rewritten {
             let before = &self.items[update.old_index(*index)];
-            if before == item {
+            if before.key == item.key && before.label == item.label {
                 continue;
             }
             if relabel && before.key == item.key {
@@ -424,7 +451,86 @@ impl Choices {
         Ok(())
     }
 
-    fn sync_tabs(&self, hwnd: HWND, edits: &[Edit]) -> Result<()> {
+    fn sync_tab_icons(&mut self, hwnd: HWND, assets: &Path, dpi: u32) -> bool {
+        let names: Vec<String> = self.items.iter().map(|item| item.icon.clone()).collect();
+        if self
+            .tab_icon_state
+            .as_ref()
+            .is_some_and(|(current, scale)| *current == names && *scale == dpi)
+        {
+            return false;
+        }
+        self.tab_icon_state = Some((names.clone(), dpi));
+        let any_requested = names.iter().any(|name| !name.is_empty());
+        let mut indices = vec![-1; self.items.len()];
+        let next = if any_requested {
+            Images::new(dpi, self.items.len().max(1) as i32).and_then(|list| {
+                let mut loaded = false;
+                for (index, name) in names.iter().enumerate() {
+                    if !name.is_empty()
+                        && let Some(image) = list.add(assets, name, dpi)
+                    {
+                        indices[index] = image;
+                        loaded = true;
+                    }
+                }
+                loaded.then_some(list)
+            })
+        } else {
+            None
+        };
+        let changed =
+            self.tab_icons.is_some() || next.is_some() || self.tab_icon_indices != indices;
+        self.tab_icon_indices = indices;
+        if self.tab_icons.is_some() || next.is_some() {
+            let himl = next.as_ref().map_or(0, Images::handle);
+            send(hwnd, TCM_SETIMAGELIST, 0, himl as LPARAM);
+            self.tab_icons = next;
+        }
+        changed
+    }
+
+    fn sync_tab_padding(&mut self, hwnd: HWND, dpi: u32) {
+        let max_badge = self
+            .items
+            .iter()
+            .map(|item| item.badge.chars().count())
+            .max()
+            .unwrap_or(0);
+        let badge_extra = if max_badge > 0 {
+            crate::layout::scale(dpi, 12 + (max_badge as i32 * 4).min(48))
+        } else {
+            0
+        };
+        let cx = crate::layout::scale(dpi, 14) + badge_extra;
+        let cy = crate::layout::scale(dpi, 8);
+        if self.tab_padding != Some((cx, cy)) {
+            self.tab_padding = Some((cx, cy));
+            let packed = ((cy as u32 & 0xffff) << 16) | (cx as u32 & 0xffff);
+            send(hwnd, TCM_SETPADDING, 0, packed as LPARAM);
+        }
+    }
+
+    /// Re-scale tab icons and padding after a DPI change.
+    pub(crate) fn sync_tab_metrics(&mut self, hwnd: HWND, assets: &Path, dpi: u32) {
+        let icons_changed = self.sync_tab_icons(hwnd, assets, dpi);
+        if icons_changed && self.tab_icons.is_some() {
+            for index in 0..self.items.len() {
+                let native = TCITEMW {
+                    mask: TCIF_IMAGE,
+                    iImage: self.tab_icon_indices.get(index).copied().unwrap_or(-1),
+                    ..TCITEMW::default()
+                };
+                send(hwnd, TCM_SETITEMW, index, &native as *const _ as LPARAM);
+            }
+        }
+        self.sync_tab_padding(hwnd, dpi);
+    }
+
+    fn sync_tabs(&mut self, hwnd: HWND, edits: &[Edit], assets: &Path, dpi: u32) -> Result<()> {
+        let icons_changed = self.sync_tab_icons(hwnd, assets, dpi);
+        let mut touched = HashSet::new();
+        let has_icons = self.tab_icons.is_some();
         for &edit in edits {
             let (message, index) = match edit {
                 Edit::Clear => {
@@ -444,8 +550,9 @@ impl Choices {
             };
             let mut title = wide(&self.items[index].label);
             let native = TCITEMW {
-                mask: TCIF_TEXT,
+                mask: TCIF_TEXT | if has_icons { TCIF_IMAGE } else { 0 },
                 pszText: title.as_mut_ptr(),
+                iImage: self.tab_icon_indices.get(index).copied().unwrap_or(-1),
                 ..TCITEMW::default()
             };
             // The tab strip copies the item text synchronously.
@@ -455,7 +562,24 @@ impl Choices {
             {
                 return Err("could not update a native tab".into());
             }
+            touched.insert(index);
         }
+        if icons_changed && has_icons {
+            for index in 0..self.items.len() {
+                if touched.contains(&index) {
+                    continue;
+                }
+                let native = TCITEMW {
+                    mask: TCIF_IMAGE,
+                    iImage: self.tab_icon_indices.get(index).copied().unwrap_or(-1),
+                    ..TCITEMW::default()
+                };
+                send(hwnd, TCM_SETITEMW, index, &native as *const _ as LPARAM);
+            }
+        }
+        self.sync_tab_padding(hwnd, dpi);
+        let badges: Vec<String> = self.items.iter().map(|item| item.badge.clone()).collect();
+        crate::theme::set_tab_badges(hwnd, badges);
         Ok(())
     }
 
@@ -831,6 +955,8 @@ fn read_choice(tree: &Tree, key: Key) -> Result<Choice> {
         key: key.into(),
         label: node.attr("label").unwrap_or("").into(),
         enabled: node.attr("enabled").is_none_or(crate::wire::enabled_flag),
+        badge: node.attr("badge").unwrap_or("").into(),
+        icon: node.attr("command-icon").unwrap_or("").into(),
     })
 }
 
@@ -885,6 +1011,8 @@ mod tests {
             key: "preview".into(),
             label: "Preview".into(),
             enabled: true,
+            badge: String::new(),
+            icon: String::new(),
         }];
         assert_eq!(
             required_tab_selection(&items, None).unwrap_err(),
@@ -940,6 +1068,8 @@ mod tests {
             key: key.to_string(),
             label: label.into(),
             enabled: true,
+            badge: String::new(),
+            icon: String::new(),
         }
     }
 

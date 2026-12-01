@@ -158,6 +158,8 @@ pub(crate) enum Item<'a> {
     /// A file drop target's frame around its children.
     DropTarget {
         font: Font,
+        borderless: bool,
+        show_label: bool,
         children: &'a [Key],
     },
     /// A tab strip above its page.
@@ -1030,11 +1032,24 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 });
                 (size, none, own)
             }
-            &Item::DropTarget { font, children } => {
-                let inset = self.dip(12);
-                let header = self
-                    .dip(24)
-                    .max(self.measure.line_height(font) + self.dip(6));
+            &Item::DropTarget {
+                font,
+                borderless,
+                show_label,
+                children,
+            } => {
+                let (inset, header, bottom_pad) = if borderless {
+                    (0, 0, 0)
+                } else {
+                    let inset = self.dip(12);
+                    let header = if show_label {
+                        self.dip(24)
+                            .max(self.measure.line_height(font) + self.dip(6))
+                    } else {
+                        inset
+                    };
+                    (inset, header, inset)
+                };
                 let inner = (max_width - inset * 2).max(1);
                 let mut height = header;
                 for (index, &child) in children.iter().enumerate() {
@@ -1046,7 +1061,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         .child(child, link, inner, x + inset, y + height, &mut out)
                         .height;
                 }
-                height += inset;
+                height += bottom_pad;
                 let own = out.map(|out| {
                     let placement = Placement {
                         key,

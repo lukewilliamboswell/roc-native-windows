@@ -555,6 +555,9 @@ impl Source for Nodes<'_> {
             };
         };
         let label = || {
+            if view.props.hide_label {
+                return None;
+            }
             let title = view.label_title();
             (!view.label.is_null() && !title.is_empty()).then_some(title)
         };
@@ -569,6 +572,8 @@ impl Source for Nodes<'_> {
             Control::FileDropTarget => {
                 return Item::DropTarget {
                     font: surface,
+                    borderless: node.attr("drop-style") == Some("borderless"),
+                    show_label: !view.props.hide_label && !view.props.label.is_empty(),
                     children: node.children.as_slice(),
                 };
             }

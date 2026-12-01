@@ -95,7 +95,10 @@ enum Shape {
         padding: i32,
         fill: bool,
     },
-    DropTarget,
+    DropTarget {
+        borderless: bool,
+        show_label: bool,
+    },
     Tabs {
         label: Option<String>,
     },
@@ -173,8 +176,13 @@ impl Source for Tree {
                 fill,
                 child: children.first().copied(),
             },
-            Shape::DropTarget => Item::DropTarget {
+            &Shape::DropTarget {
+                borderless,
+                show_label,
+            } => Item::DropTarget {
                 font: Font(0),
+                borderless,
+                show_label,
                 children,
             },
             Shape::Tabs { label } => match children.first() {
@@ -330,7 +338,7 @@ fn grow(
     let key = *next;
     *next += 1;
     let fanout = match &shape {
-        Shape::Stack { .. } | Shape::DropTarget => rng.range(0, 5),
+        Shape::Stack { .. } | Shape::DropTarget { .. } => rng.range(0, 5),
         Shape::Panel { .. } => rng.range(0, 2),
         Shape::Tabs { .. } => 1,
         _ => 0,
@@ -372,7 +380,10 @@ fn grow(
                 11 => Shape::Tabs {
                     label: rng.chance(40).then(|| sentence(rng)),
                 },
-                12 => Shape::DropTarget,
+                12 => Shape::DropTarget {
+                    borderless: rng.chance(40),
+                    show_label: rng.chance(60),
+                },
                 13 => Shape::Skip,
                 _ => leaf(rng),
             }
@@ -820,7 +831,10 @@ fn mutate(rng: &mut Rng, specs: &mut Vec<Spec>, next: &mut Key) -> Key {
     let index = rng.index(specs.len());
     let key = specs[index].key;
     let parent = specs[index].parent;
-    let holds = matches!(specs[index].shape, Shape::Stack { .. } | Shape::DropTarget);
+    let holds = matches!(
+        specs[index].shape,
+        Shape::Stack { .. } | Shape::DropTarget { .. }
+    );
     match rng.below(10) {
         // A new leaf, first or after the node's last descendant.
         0 if holds => {

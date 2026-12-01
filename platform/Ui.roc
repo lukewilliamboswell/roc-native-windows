@@ -822,6 +822,10 @@ Ui := [].{
 	tree_literal : List(TreeLiteral), Signal(ctx, Set(Str)) -> Elem(ctx)
 	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), expanded)
 
+	## Whether a control's label renders visibly above it or serves assistive
+	## technology and specs only.
+	LabelVisibility : [Visible, AccessibleOnly]
+
 	TreeViewProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Selection),
@@ -829,6 +833,7 @@ Ui := [].{
 		on_expand : HandlerOf(ctx, TreeExpansion),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		label_visibility : LabelVisibility ?? Visible,
 	}
 
 	## A tree with controlled selection and expansion. Its nodes are its
@@ -839,6 +844,7 @@ Ui := [].{
 			"ui-tree-view",
 			[
 				Engine.attr_s("label", props.label),
+				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
 				Engine.attr("visible-rows", props.visible_rows.to_str()),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr_s("selected", props.selected.map(selection_key)),
@@ -857,22 +863,50 @@ Ui := [].{
 			[nodes],
 		)
 
-	## One tab: a key fixed for the strip's lifetime and a label that can change.
-	Tab(ctx) := { key : Str, label : Signal(ctx, Str) }
+	## An optional pill badge shown beside a tab's label.
+	TabBadge : [NoBadge, Badge(Str)]
+
+	## Optional count badge and icon for one tab.
+	TabProps(ctx) := {
+		badge : Signal(ctx, TabBadge) ?? Engine.const(NoBadge),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+	}
+
+	## One tab: a key fixed for the strip's lifetime and a label, badge and icon that can change.
+	Tab(ctx) := {
+		key : Str,
+		label : Signal(ctx, Str),
+		badge : Signal(ctx, TabBadge),
+		icon : Signal(ctx, CommandIcon),
+	}
 
 	## A tab for `tabs`. A label change renames only this tab.
 	tab : Str, Signal(ctx, Str) -> Tab(ctx)
-	tab = |key, label| Tab.{ key, label }
+	tab = |key, label| Ui.tab_with(key, label, {})
+
+	## A tab with an optional count badge and/or icon.
+	tab_with : Str, Signal(ctx, Str), TabProps(ctx) -> Tab(ctx)
+	tab_with = |key, label, props| Tab.{
+		key,
+		label,
+		badge: props.badge,
+		icon: props.icon,
+	}
 
 	## Tabs with fixed labels.
 	tab_list : List(Choice) -> List(Tab(ctx))
 	tab_list = |choices| fresh_map(choices, |choice| Ui.tab(choice.key, Engine.const(choice.label)))
+
+	## Visual style for a native tab strip.
+	TabStyle : [Underline, Segmented]
 
 	## A native tab strip with an app-owned selection and active page.
 	TabsProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Str),
 		on_select : HandlerOf(ctx, Str),
+		style : TabStyle ?? Underline,
+		label_visibility : LabelVisibility ?? Visible,
 	}
 
 	## Use the selected key to mount the active page, for example with Engine.switch.
@@ -882,15 +916,38 @@ Ui := [].{
 			"ui-tabs",
 			[
 				Engine.attr_s("label", props.label),
+				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
+				Engine.attr("tab-style", tab_style_word(props.style)),
 				Engine.attr_s("selected", props.selected),
 				Engine.on("change", props.on_select),
 			],
-			fresh_map(items, |item| Engine.element("ui-choice", [Engine.attr("key", item.key), Engine.attr_s("label", item.label)], []))
+			fresh_map(
+				items,
+				|item| Engine.element(
+					"ui-choice",
+					[
+						Engine.attr("key", item.key),
+						Engine.attr_s("label", item.label),
+						Engine.attr_s("badge", item.badge.map(tab_badge_word)),
+						Engine.attr_s("command-icon", item.icon.map(command_icon_path)),
+					],
+					[],
+				),
+			)
 				.append(Engine.element("ui-tab-panel", [], [page])),
 		)
 
+	## Visual style for a file drop target.
+	DropTargetStyle : [DropZone, Borderless]
+
 	## A labeled area that receives Explorer file drops.
-	FileDropTargetProps(ctx) := { label : Signal(ctx, Str), on_files : Engine.FilesHandler(ctx) }
+	FileDropTargetProps(ctx) := {
+		label : Signal(ctx, Str),
+		on_files : Engine.FilesHandler(ctx),
+		style : DropTargetStyle ?? DropZone,
+		label_visibility : LabelVisibility ?? Visible,
+		radius : U32 ?? 8,
+	}
 
 	## Mount content inside a native file drop target.
 	file_drop_target : FileDropTargetProps(ctx), Elem(ctx) -> Elem(ctx)
@@ -899,6 +956,9 @@ Ui := [].{
 			"ui-file-drop-target",
 			[
 				Engine.attr_s("label", props.label),
+				Engine.attr("drop-style", drop_style_word(props.style)),
+				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
+				Engine.attr("radius", props.radius.to_str()),
 				Engine.on_files(Drop, props.on_files),
 			],
 			[content],
@@ -954,6 +1014,7 @@ Ui := [].{
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		label_visibility : LabelVisibility ?? Visible,
 	}
 
 	## Display rows in their engine order. Row and column keys are unique and nonempty.
@@ -971,6 +1032,7 @@ Ui := [].{
 			"ui-list-view",
 			[
 				Engine.attr_s("label", props.label),
+				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
 				Engine.attr_s("selected", props.selected.map(selection_key)),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr("visible-rows", props.visible_rows.to_str()),
@@ -1007,6 +1069,7 @@ Ui := [].{
 		visible_rows : U32 ?? 8,
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPaste, GridPasteError)))] ?? Ignore,
+		label_visibility : LabelVisibility ?? Visible,
 	}
 
 	## Display rows from an Engine.table_view using its mounted identities.
@@ -1014,6 +1077,7 @@ Ui := [].{
 	data_grid = |props, rows| {
 		attrs = [
 			Engine.attr_s("label", props.label),
+			Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
 			Engine.attr("visible-rows", props.visible_rows.to_str()),
 			Engine.attr_s("sort", props.sort.map(sort_word)),
@@ -1497,6 +1561,42 @@ expect {
 	word = appearance_word({ scheme: Light, palette: CustomPalette({ light: tokens(9), dark: tokens(8) }), caption: CustomCaption({ red: 4, green: 5, blue: 6 }) })
 	word == "light;system;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6"
 }
+
+label_visibility_word : Ui.LabelVisibility -> Str
+label_visibility_word = |visibility| match visibility {
+	Visible => "visible"
+	AccessibleOnly => "accessible-only"
+}
+
+tab_badge_word : Ui.TabBadge -> Str
+tab_badge_word = |badge| match badge {
+	NoBadge => ""
+	Badge(text) => text
+}
+
+tab_style_word : Ui.TabStyle -> Str
+tab_style_word = |style| match style {
+	Underline => "underline"
+	Segmented => "segmented"
+}
+
+drop_style_word : Ui.DropTargetStyle -> Str
+drop_style_word = |style| match style {
+	DropZone => "drop-zone"
+	Borderless => "borderless"
+}
+
+## Label visibility encodes Visible and AccessibleOnly to wire attribute strings.
+expect label_visibility_word(Visible) == "visible" and label_visibility_word(AccessibleOnly) == "accessible-only"
+
+## Tab badges encode NoBadge as empty text and Badge as its display string.
+expect tab_badge_word(NoBadge) == "" and tab_badge_word(Badge("12")) == "12"
+
+## Tab styles encode Underline and Segmented for the native tab painter.
+expect tab_style_word(Underline) == "underline" and tab_style_word(Segmented) == "segmented"
+
+## Drop target styles encode DropZone and Borderless for the native drop zone.
+expect drop_style_word(DropZone) == "drop-zone" and drop_style_word(Borderless) == "borderless"
 
 command_icon_path : Ui.CommandIcon -> Str
 command_icon_path = |icon| match icon {

@@ -840,6 +840,34 @@ pub(crate) mod native {
         pub(crate) line: COLORREF,
     }
 
+    /// Colors for modern Fluent underline and segmented tab strips.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct TabColors {
+        pub(crate) accent: COLORREF,
+        pub(crate) surface: COLORREF,
+        pub(crate) hover_fill: COLORREF,
+        pub(crate) active_fill: COLORREF,
+        pub(crate) active_border: COLORREF,
+        pub(crate) line: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) muted_text: COLORREF,
+        pub(crate) badge_fill: COLORREF,
+        pub(crate) badge_text: COLORREF,
+        pub(crate) active_badge_fill: COLORREF,
+        pub(crate) active_badge_text: COLORREF,
+    }
+
+    /// Colors for modern Fluent rounded file drop targets.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct DropTargetColors {
+        pub(crate) accent: COLORREF,
+        pub(crate) idle_fill: COLORREF,
+        pub(crate) active_fill: COLORREF,
+        pub(crate) idle_border: COLORREF,
+        pub(crate) label_text: COLORREF,
+        pub(crate) active_label_text: COLORREF,
+    }
+
     impl Palette {
         /// Whether lists and dropdowns replace the system selection with the
         /// accent: the app chose an accent or palette and no contrast theme
@@ -944,6 +972,70 @@ pub(crate) mod native {
                 line: mix(fill, self.foreground, 22),
             }
         }
+
+        /// Fluent tab strip colors in both light and dark schemes; `None`
+        /// under contrast themes so native system painting takes over.
+        pub(crate) fn tabs(&self, background: COLORREF) -> Option<TabColors> {
+            if self.high_contrast {
+                return None;
+            }
+            let accent = self.accent_fill(background);
+            let text = self.foreground_on(background);
+            let muted_text = self.text(background, "secondary", "", false).foreground;
+            let surface = mix(background, self.foreground, if self.dark { 7 } else { 6 });
+            let hover_fill = mix(background, self.foreground, if self.dark { 8 } else { 6 });
+            let active_fill = if self.dark {
+                mix(background, 0x00ff_ffff, 14)
+            } else {
+                0x00ff_ffff
+            };
+            let active_border = mix(
+                active_fill,
+                self.foreground,
+                if self.dark { 18 } else { 14 },
+            );
+            let line = mix(background, self.foreground, if self.dark { 16 } else { 14 });
+            let badge_fill = mix(background, self.foreground, if self.dark { 14 } else { 10 });
+            let badge_text = readable(muted_text, self.foreground, badge_fill, 4.5);
+            let active_badge_fill = mix(background, accent, if self.dark { 26 } else { 16 });
+            let active_badge_text = readable(accent, self.foreground, active_badge_fill, 4.5);
+            Some(TabColors {
+                accent,
+                surface,
+                hover_fill,
+                active_fill,
+                active_border,
+                line,
+                text,
+                muted_text,
+                badge_fill,
+                badge_text,
+                active_badge_fill,
+                active_badge_text,
+            })
+        }
+
+        /// Fluent file drop target colors in both light and dark schemes;
+        /// `None` under contrast themes.
+        pub(crate) fn drop_target(&self, background: COLORREF) -> Option<DropTargetColors> {
+            if self.high_contrast {
+                return None;
+            }
+            let accent = self.accent_fill(background);
+            let idle_fill = mix(background, self.foreground, 3);
+            let active_fill = mix(background, accent, 12);
+            let idle_border = mix(idle_fill, self.foreground, if self.dark { 28 } else { 24 });
+            let label_text = self.text(idle_fill, "secondary", "", false).foreground;
+            let active_label_text = readable(accent, self.foreground, active_fill, 4.5);
+            Some(DropTargetColors {
+                accent,
+                idle_fill,
+                active_fill,
+                idle_border,
+                label_text,
+                active_label_text,
+            })
+        }
     }
 
     /// Antialiased rounded shapes composited over a background, blitted to
@@ -978,6 +1070,101 @@ pub(crate) mod native {
         /// Stroke a rounded rectangle's inside edge.
         pub(crate) fn ring(&mut self, shape: RECT, radius: f32, stroke: f32, color: COLORREF) {
             self.shape(shape, radius, color, Some(stroke));
+        }
+
+        /// Stroke a rounded rectangle's inside edge with antialiased dashes.
+        pub(crate) fn dashed_ring(
+            &mut self,
+            shape: RECT,
+            radius: f32,
+            stroke: f32,
+            dash: f32,
+            gap: f32,
+            color: COLORREF,
+        ) {
+            let (width, height) = (
+                (shape.right - shape.left) as f32,
+                (shape.bottom - shape.top) as f32,
+            );
+            if width <= 0.0 || height <= 0.0 || stroke <= 0.0 {
+                return;
+            }
+            if dash <= 0.0 || gap <= 0.0 {
+                self.ring(shape, radius, stroke, color);
+                return;
+            }
+            let radius = radius.clamp(0.0, width.min(height) / 2.0);
+            let ws = (width - 2.0 * radius).max(0.0);
+            let hs = (height - 2.0 * radius).max(0.0);
+            let arc = std::f32::consts::FRAC_PI_2 * radius;
+            let perimeter = 2.0 * ws + 2.0 * hs + 4.0 * arc;
+            if perimeter <= 0.0 {
+                return;
+            }
+            let count = (perimeter / (dash + gap)).round().max(4.0);
+            let period = perimeter / count;
+            let dash_len = period * (dash / (dash + gap));
+            let center = (
+                (shape.left + shape.right) as f32 / 2.0,
+                (shape.top + shape.bottom) as f32 / 2.0,
+            );
+            let half = (width / 2.0 - radius, height / 2.0 - radius);
+            let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
+            let color = color.to_le_bytes().map(f32::from);
+            let columns = self.area.right - self.area.left;
+            let left = shape.left.max(self.area.left);
+            let right = shape.right.min(self.area.right);
+            let top = shape.top.max(self.area.top);
+            let bottom = shape.bottom.min(self.area.bottom);
+            for y in top..bottom {
+                for x in left..right {
+                    let dx = x as f32 + 0.5 - center.0;
+                    let dy = y as f32 + 0.5 - center.1;
+                    let qx = dx.abs() - half.0;
+                    let qy = dy.abs() - half.1;
+                    let outside = qx.max(0.0).hypot(qy.max(0.0));
+                    let distance = outside + qx.max(qy).min(0.0) - radius;
+                    let ring_cov = coverage(distance) - coverage(distance + stroke);
+                    if ring_cov <= 0.0 {
+                        continue;
+                    }
+                    let s = if dx > half.0 && dy < -half.1 {
+                        ws + (dx - half.0).atan2(-(dy + half.1)) * radius
+                    } else if dx > half.0 && dy > half.1 {
+                        ws + arc + hs + (dy - half.1).atan2(dx - half.0) * radius
+                    } else if dx < -half.0 && dy > half.1 {
+                        2.0 * ws + 2.0 * arc + hs + (-(dx + half.0)).atan2(dy - half.1) * radius
+                    } else if dx < -half.0 && dy < -half.1 {
+                        2.0 * ws
+                            + 3.0 * arc
+                            + 2.0 * hs
+                            + (-(dy + half.1)).atan2(-(dx + half.0)) * radius
+                    } else if dy < 0.0 && dx.abs() <= half.0 {
+                        dx + half.0
+                    } else if dx > 0.0 && dy.abs() <= half.1 {
+                        ws + arc + (dy + half.1)
+                    } else if dy >= 0.0 && dx.abs() <= half.0 {
+                        ws + 2.0 * arc + hs + (half.0 - dx)
+                    } else {
+                        2.0 * ws + 3.0 * arc + hs + (half.1 - dy)
+                    };
+                    let t = s.rem_euclid(period);
+                    let dash_dist = if t <= dash_len {
+                        -t.min(dash_len - t)
+                    } else {
+                        (t - dash_len).min(period - t)
+                    };
+                    let amount = ring_cov * coverage(dash_dist);
+                    if amount <= 0.0 {
+                        continue;
+                    }
+                    let index = ((y - self.area.top) * columns + x - self.area.left) as usize;
+                    let pixel = &mut self.pixels[index];
+                    for channel in 0..3 {
+                        pixel[channel] += (color[channel] - pixel[channel]) * amount;
+                    }
+                }
+            }
         }
 
         fn shape(&mut self, shape: RECT, radius: f32, color: COLORREF, stroke: Option<f32>) {
@@ -1597,6 +1784,52 @@ pub(crate) mod native {
                 DeleteDC(memory);
                 ReleaseDC(std::ptr::null_mut(), screen);
             }
+        }
+
+        #[test]
+        fn dashed_ring_draws_alternating_dashes_and_gaps_around_rounded_rect() {
+            let area = RECT {
+                left: 0,
+                top: 0,
+                right: 120,
+                bottom: 80,
+            };
+            let bg = 0x00ff_ffff;
+            let border = 0x00d7_7800;
+            let mut canvas = Canvas::new(area, bg);
+            canvas.dashed_ring(
+                RECT {
+                    left: 2,
+                    top: 2,
+                    right: 118,
+                    bottom: 78,
+                },
+                8.0,
+                2.0,
+                6.0,
+                4.0,
+                border,
+            );
+            // Sample along the top horizontal straight edge (y = 2) between corners.
+            let mut drawn = 0;
+            let mut gaps = 0;
+            for x in 14..106 {
+                let pixel = canvas.at(x, 2);
+                if pixel == border {
+                    drawn += 1;
+                } else if pixel == bg {
+                    gaps += 1;
+                }
+            }
+            assert!(
+                drawn > 20,
+                "expected dashed pixels along top edge, got {drawn}"
+            );
+            assert!(gaps > 10, "expected gap pixels along top edge, got {gaps}");
+            // Center interior remains untouched background.
+            assert_eq!(canvas.at(60, 40), bg);
+            // Outer rounded corner remains untouched background.
+            assert_eq!(canvas.at(2, 2), bg);
         }
 
         fn palette(tokens: (COLORREF, COLORREF, COLORREF), accent: COLORREF) -> Palette {

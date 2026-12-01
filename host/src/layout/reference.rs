@@ -86,11 +86,24 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 });
                 (width, height)
             }
-            Item::DropTarget { font, children } => {
-                let inset = self.dip(12);
-                let header = self
-                    .dip(24)
-                    .max(self.measure.line_height(font) + self.dip(6));
+            Item::DropTarget {
+                font,
+                borderless,
+                show_label,
+                children,
+            } => {
+                let (inset, header, bottom_pad) = if borderless {
+                    (0, 0, 0)
+                } else {
+                    let inset = self.dip(12);
+                    let header = if show_label {
+                        self.dip(24)
+                            .max(self.measure.line_height(font) + self.dip(6))
+                    } else {
+                        inset
+                    };
+                    (inset, header, inset)
+                };
                 let inner = (max_width - inset * 2).max(1);
                 let mut height = header;
                 for &child in children {
@@ -98,7 +111,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                         .layout(child, inner, x + inset, y + height, placements)
                         .1;
                 }
-                height += inset;
+                height += bottom_pad;
                 placements.push(Placement {
                     key,
                     x,

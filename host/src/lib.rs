@@ -24,6 +24,8 @@ mod controls;
 #[cfg(windows)]
 mod display_preferences;
 #[cfg(windows)]
+mod drop_target;
+#[cfg(windows)]
 mod effects;
 #[cfg(any(test, windows))]
 #[cfg_attr(not(windows), allow(dead_code))]

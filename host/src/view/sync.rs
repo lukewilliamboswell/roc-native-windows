@@ -1,5 +1,6 @@
 //! Full and incremental wire-tree reconciliation, styling, and layout fingerprinting.
 
+use super::layout_bridge::number;
 use super::*;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -191,18 +192,20 @@ impl Surface {
             if view.kind == Control::ToggleSwitch {
                 theme::set_switch(view.handle, &self.palette, background);
             }
-            self.decorate(key, fill, background);
+            self.decorate(tree, key, fill, background);
         }
         Ok(background)
     }
 
     /// Record the custom-drawn parts a control paints with: accent
-    /// selection, column headers, accent and disabled buttons, and slider
-    /// and progress fills. Each falls back to native drawing when `None`.
-    fn decorate(&self, key: Key, fill: u32, background: u32) {
+    /// selection, column headers, accent and disabled buttons, fluent tabs
+    /// and drop targets, and slider and progress fills. Each falls back to
+    /// native drawing when `None`.
+    fn decorate(&self, tree: &Tree, key: Key, fill: u32, background: u32) {
         let Some(view) = self.views.get(&key) else {
             return;
         };
+        let node = tree.node(key);
         let palette = &self.palette;
         // SAFETY: GetSysColor has no preconditions.
         let custom_text =
@@ -237,6 +240,33 @@ impl Surface {
             }
             Control::Slider | Control::ProgressBar => {
                 theme::set_range(view.handle, palette.range(background));
+            }
+            Control::Tabs => {
+                let segmented = node.attr("tab-style") == Some("segmented");
+                let config = palette
+                    .tabs(background)
+                    .map(|colors| theme::TabStyleConfig {
+                        colors,
+                        segmented,
+                        rtl: palette.rtl(),
+                    });
+                theme::set_tab_style(view.handle, config);
+            }
+            Control::FileDropTarget => {
+                let borderless = node.attr("drop-style") == Some("borderless");
+                let show_label = !view.props.hide_label && !view.props.label.is_empty();
+                let radius = number(node, "radius", 8).clamp(0, 64);
+                let config =
+                    palette
+                        .drop_target(background)
+                        .map(|colors| theme::DropTargetConfig {
+                            colors,
+                            borderless,
+                            show_label,
+                            radius,
+                            rtl: palette.rtl(),
+                        });
+                theme::set_drop_target(view.handle, config);
             }
             _ => {}
         }
@@ -769,6 +799,7 @@ impl Surface {
                             .map(|mode| CivilValue::parse(mode, node.attr("value").unwrap_or("")))
                             .transpose()?,
                         label: node.attr("label").unwrap_or("").into(),
+                        hide_label: node.attr("label-visibility") == Some("accessible-only"),
                         placeholder: node.attr("placeholder").unwrap_or("").into(),
                         enabled: node.attr("enabled").is_none_or(enabled_flag),
                         check_state: if kind == Control::AggregateCheckbox {
@@ -873,9 +904,18 @@ impl Surface {
                             self.radio_handles.remove(&(radio as usize));
                         }
                     }
-                    let result = view
-                        .choices
-                        .sync(view.handle, self.font, kind, tree, key, delta);
+                    let result = view.choices.sync(
+                        crate::controls::choice::ChoiceContext {
+                            hwnd: view.handle,
+                            font: self.font,
+                            kind,
+                            assets: &self.assets,
+                            dpi: self.dpi,
+                        },
+                        tree,
+                        key,
+                        delta,
+                    );
                     if kind == Control::RadioGroup {
                         for &radio in view.choices.radios() {
                             self.radio_handles.insert(radio as usize, key);

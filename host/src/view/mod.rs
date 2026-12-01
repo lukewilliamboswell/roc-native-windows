@@ -360,6 +360,7 @@ struct View {
 struct Props {
     caption: String,
     label: String,
+    hide_label: bool,
     placeholder: String,
     enabled: bool,
     check_state: u32,
@@ -594,14 +595,31 @@ impl View {
                 set_text(self.handle, &desired.caption);
             }
         }
-        if self.kind.separate_label() && self.props.label != desired.label {
-            NativeName::annotate(self.handle, &desired.label, &mut self.native_name);
-        }
-        if self.kind.separate_label()
-            && self.label.is_null()
-            && (!desired.label.is_empty() || self.kind == Control::ProgressBar)
-        {
-            self.label = child(window, font, 0, w!("STATIC"), SS_LEFT | SS_NOPREFIX)?;
+        if self.kind.separate_label() {
+            if desired.hide_label && !self.label.is_null() {
+                // Drop the visible label HWND while keeping the accessible name
+                // annotated directly on the control.
+                self.label_style = None;
+                self.label_text.clear();
+                let label = std::mem::replace(&mut self.label, null_mut());
+                // SAFETY: `label` belongs to this view on this UI thread.
+                unsafe {
+                    theme::clear_props(label);
+                    DestroyWindow(label);
+                    native::forget(label);
+                    forget_far(label);
+                }
+                self.native_name = None;
+                NativeName::annotate(self.handle, &desired.label, &mut self.native_name);
+            } else if self.props.label != desired.label {
+                NativeName::annotate(self.handle, &desired.label, &mut self.native_name);
+            }
+            if !desired.hide_label
+                && self.label.is_null()
+                && (!desired.label.is_empty() || self.kind == Control::ProgressBar)
+            {
+                self.label = child(window, font, 0, w!("STATIC"), SS_LEFT | SS_NOPREFIX)?;
+            }
         }
 
         // SAFETY: WM_ENABLE, BM_SETCHECK and EM_SETCUEBANNER operate on this
@@ -741,6 +759,8 @@ pub(crate) struct Surface {
     combo_views: BTreeSet<Key>,
     /// Mounted buttons marked `window-default`, for O(1) lookup and uniqueness checks.
     default_buttons: BTreeSet<Key>,
+    /// Active OLE `IDropTarget` registration for live drag-over highlights.
+    ole_drop: Option<crate::drop_target::RegisteredDropTarget>,
     scroll_position: i32,
     last_focus: HWND,
     wheel_delta: i32,
@@ -809,6 +829,7 @@ impl Surface {
             grid_views: BTreeSet::new(),
             combo_views: BTreeSet::new(),
             default_buttons: BTreeSet::new(),
+            ole_drop: None,
             scroll_position: 0,
             last_focus: null_mut(),
             wheel_delta: 0,
@@ -924,17 +945,30 @@ impl Surface {
         Ok(report.sort().map(|(column, up)| (column.to_owned(), up)))
     }
 
-    pub(crate) fn register_file_drop(&self, root_listener: bool) {
+    pub(crate) fn register_file_drop(&mut self, root_listener: bool) {
         let accepted = root_listener
             || self
                 .views
                 .values()
                 .any(|view| view.kind == Control::FileDropTarget);
+        if accepted {
+            if self.ole_drop.is_none()
+                && let Ok(registered) =
+                    crate::drop_target::RegisteredDropTarget::register(self.window)
+            {
+                self.ole_drop = Some(registered);
+            }
+        } else {
+            self.ole_drop = None;
+        }
+        // Keep WM_DROPFILES enabled only as a fallback when OLE RegisterDragDrop
+        // is unavailable (e.g., if OLE was not initialized on this thread).
+        let fallback_accept = accepted && self.ole_drop.is_none();
         // SAFETY: This is the live app window on the UI thread.
         unsafe {
             let style = GetWindowLongPtrW(self.window, GWL_EXSTYLE);
-            if ((style & WS_EX_ACCEPTFILES as isize) != 0) != accepted {
-                crate::effects::accept_drops(self.window, accepted);
+            if ((style & WS_EX_ACCEPTFILES as isize) != 0) != fallback_accept {
+                crate::effects::accept_drops(self.window, fallback_accept);
             }
         }
     }
@@ -1304,6 +1338,10 @@ impl Surface {
                 view.button_icon
                     .sync(view.handle, &self.assets, &view.props.command_icon, dpi);
             }
+            if view.kind == Control::Tabs {
+                view.choices
+                    .sync_tab_metrics(view.handle, &self.assets, dpi);
+            }
             if let Some(report) = &mut view.list_view {
                 report.measure(view.handle, font, dpi)?;
             }
@@ -1361,6 +1399,7 @@ impl Surface {
     }
 
     pub(crate) fn clear_children(&mut self) {
+        self.ole_drop = None;
         self.views.clear();
         self.handles.clear();
         self.radio_handles.clear();
