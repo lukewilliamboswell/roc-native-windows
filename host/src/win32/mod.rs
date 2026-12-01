@@ -128,14 +128,12 @@ pub(crate) fn addr_of<T>(value: &mut T) -> isize {
     std::ptr::from_mut(value) as isize
 }
 
-pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
+/// Read the file paths carried by an `HDROP` without releasing the handle.
+pub(crate) fn paths_from_hdrop(drop: HDROP) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let mut point = POINT::default();
-    let client;
-    // SAFETY: The drop handle came from WM_DROPFILES; each UTF-16 buffer
-    // includes room for the nul terminator, and DragFinish consumes it.
+    // SAFETY: Caller supplies a live HDROP; each UTF-16 buffer includes room
+    // for the nul terminator.
     unsafe {
-        client = DragQueryPoint(drop, &mut point) != 0;
         let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
         for index in 0..count {
             let len = DragQueryFileW(drop, index, null_mut(), 0);
@@ -145,6 +143,18 @@ pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
                 paths.push(PathBuf::from(OsString::from_wide(&name[..len as usize])));
             }
         }
+    }
+    paths
+}
+
+pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
+    let mut point = POINT::default();
+    let client;
+    let paths;
+    // SAFETY: The drop handle came from WM_DROPFILES and DragFinish consumes it.
+    unsafe {
+        client = DragQueryPoint(drop, &mut point) != 0;
+        paths = paths_from_hdrop(drop);
         DragFinish(drop);
     }
     (client.then_some(point), paths)

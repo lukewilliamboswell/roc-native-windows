@@ -1630,6 +1630,7 @@ pub(crate) fn register_test_class() {
 fn run() -> Result<i32> {
     let mode = execution_mode()?;
     let _accessibility = crate::accessibility::enter_apartment()?;
+    let _ole = crate::win32::com::Apartment::ole().ok();
     register_class()?;
     let title = app_name();
     let window = create_window(&title)?;
@@ -2240,6 +2241,68 @@ fn run_queued_dialogs(hwnd: HWND) {
             });
             fail_thread(error);
             break;
+        }
+    }
+}
+
+/// Resolve the innermost `FileDropTarget` HWND under `client_pt` and whether
+/// `window` accepts a file drop there. Called by the OLE `IDropTarget` on the
+/// UI thread during `DragEnter` / `DragOver`.
+pub(crate) fn ole_drag_over(window: HWND, client_pt: POINT) -> (Option<HWND>, bool) {
+    APP.with(|state| {
+        let Ok(state) = state.try_borrow() else {
+            return (None, false);
+        };
+        let Some(app) = state.as_ref() else {
+            return (None, false);
+        };
+        if app.driven {
+            return (None, false);
+        }
+        let Some(id) = app.surface.for_handle(window) else {
+            return (None, false);
+        };
+        if app.surface.blocked(id) || app.calendars.contains_key(&id) {
+            return (None, false);
+        }
+        let Some(surface) = app.surface.at(id) else {
+            return (None, false);
+        };
+        if let Some(target) = surface.drop_target(&app.tree, client_pt) {
+            let accepts = app.tree.event(target, "drop").is_some();
+            let hwnd = accepts.then(|| surface.spec_handle(target)).flatten();
+            return (hwnd, accepts);
+        }
+        let accepts = app.tree.event(id, "drop").is_some();
+        (None, accepts)
+    })
+}
+
+/// Deliver paths dropped via OLE `IDropTarget::Drop` through the same pipeline
+/// as `WM_DROPFILES`. Returns whether a handler accepted the drop.
+pub(crate) fn ole_drop_files(window: HWND, client_pt: POINT, paths: Vec<PathBuf>) -> bool {
+    let result = APP.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return Ok(false);
+        };
+        let Some(app) = state.as_mut() else {
+            return Ok(false);
+        };
+        if app.driven || !app.select_message(window) {
+            return Ok(false);
+        }
+        let id = app.surface.selected();
+        if app.surface.blocked(id) || app.calendars.contains_key(&id) {
+            return Ok(false);
+        }
+        app.dropped(Some(client_pt), paths)?;
+        Ok::<_, String>(true)
+    });
+    match result {
+        Ok(delivered) => delivered,
+        Err(error) => {
+            fail_thread(error);
+            false
         }
     }
 }

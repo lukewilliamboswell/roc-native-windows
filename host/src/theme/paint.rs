@@ -1929,6 +1929,36 @@ unsafe extern "system" fn painter(
             if let Some(previous) = leave_hover(hwnd) {
                 invalidate_list_row(hwnd, previous);
             }
+        } else if message == WM_MOUSEMOVE && has_tab_style(hwnd) {
+            let x = (lparam & 0xffff) as i16 as i32;
+            let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut hit = TCHITTESTINFO {
+                pt: POINT { x, y },
+                flags: 0,
+            };
+            let index = SendMessageW(
+                hwnd,
+                TCM_HITTEST,
+                0,
+                (&mut hit as *mut TCHITTESTINFO) as LPARAM,
+            ) as i32;
+            let was = tab_hover(hwnd);
+            if index >= 0 && was < 0 {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+            }
+            if set_tab_hover(hwnd, index) {
+                crate::native::invalidate(hwnd, false);
+            }
+        } else if message == WM_MOUSELEAVE && has_tab_style(hwnd) {
+            if set_tab_hover(hwnd, -1) {
+                crate::native::invalidate(hwnd, false);
+            }
         } else if !matches!(
             message,
             WM_NOTIFY | WM_NCPAINT | WM_PAINT | WM_PRINTCLIENT | WM_PRINT | WM_ERASEBKGND
@@ -1943,14 +1973,25 @@ unsafe extern "system" fn painter(
             return result;
         } else if let Some(colors) = colors(hwnd) {
             let class = class_of(hwnd);
-            // Group boxes leave their interior unpainted, so they are
-            // filled in both schemes. Status bars and tabs only when dark.
+            let tab_cfg = (class == Class::Tab).then(|| tab_style(hwnd)).flatten();
+            let drop_cfg = (class == Class::Button)
+                .then(|| drop_target(hwnd))
+                .flatten();
+            // Group boxes leave their interior unpainted, so they are filled
+            // in both schemes. Fluent tabs and drop targets custom-paint in
+            // both light and dark outside High Contrast.
             let group = class == Class::Button;
-            let painted = group || (colors.custom() && matches!(class, Class::Status | Class::Tab));
+            let painted = group
+                || tab_cfg.is_some()
+                || (colors.custom() && matches!(class, Class::Status | Class::Tab));
             let fluent_list = class == Class::ListView && has_fluent_list(hwnd);
             let flat_edge = !painted && (colors.dark || fluent_list);
             let draw = |dc: HDC| {
-                if colors.custom() {
+                if let Some(config) = tab_cfg {
+                    paint_fluent_tabs(hwnd, dc, colors, config);
+                } else if let Some(config) = drop_cfg {
+                    paint_drop_target(hwnd, dc, colors, config, drop_target_active(hwnd));
+                } else if colors.custom() {
                     paint_custom(hwnd, dc, colors);
                 } else if !dc.is_null() {
                     let mut client = RECT::default();
@@ -2249,5 +2290,462 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
             ..client
         };
         fill_rect(dc, &rule, line_color);
+    }
+}
+
+struct MeasuredTab {
+    rect: RECT,
+    text: Vec<u16>,
+    badge: Vec<u16>,
+    icon_index: i32,
+    icon_rect: Option<RECT>,
+    label_rect: RECT,
+    badge_rect: Option<RECT>,
+}
+
+/// Paint modern Fluent underline or segmented tabs with hover highlights,
+/// rounded accent indicator bar, optional icons, optional pill badges, and
+/// focus ring. Uses a single antialiased `Canvas` blit and zero GDI allocations.
+unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyleConfig) {
+    if dc.is_null() {
+        return;
+    }
+    // SAFETY: The tab control and paint DC belong to this UI thread.
+    unsafe {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        let count = SendMessageW(hwnd, TCM_GETITEMCOUNT, 0, 0).max(0) as usize;
+        if count == 0 {
+            FillRect(dc, &client, colors.brush);
+            return;
+        }
+        let dpi = dpi(hwnd);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let selected = SendMessageW(hwnd, TCM_GETCURSEL, 0, 0);
+        let hovered = tab_hover(hwnd);
+        let tc = config.colors;
+        let rtl = config.rtl && GetLayout(dc) & LAYOUT_RTL == 0;
+        let himl = SendMessageW(hwnd, TCM_GETIMAGELIST, 0, 0) as HIMAGELIST;
+        let (mut icon_w, mut icon_h) = (0, 0);
+        if himl != 0 {
+            ImageList_GetIconSize(himl, &mut icon_w, &mut icon_h);
+        }
+
+        let saved = SaveDC(dc);
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+
+        let mut strip_left = i32::MAX;
+        let mut strip_top = i32::MAX;
+        let mut strip_right = client.left;
+        let mut strip_bottom = client.top;
+        let mut tabs = Vec::with_capacity(count);
+        let icon_gap = dip(6);
+        let badge_gap = dip(6);
+        let badge_pad_x = dip(6);
+        let badge_pad_y = dip(2);
+        let text_flags =
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | if rtl { DT_RTLREADING } else { 0 };
+
+        with_tab_badges(hwnd, |badges| {
+            for index in 0..count {
+                let mut rect = RECT::default();
+                if SendMessageW(
+                    hwnd,
+                    TCM_GETITEMRECT,
+                    index,
+                    (&mut rect as *mut RECT) as LPARAM,
+                ) == 0
+                {
+                    continue;
+                }
+                strip_left = strip_left.min(rect.left);
+                strip_top = strip_top.min(rect.top);
+                strip_right = strip_right.max(rect.right);
+                strip_bottom = strip_bottom.max(rect.bottom);
+
+                let mut text_buf = [0u16; 128];
+                let mut item = TCITEMW {
+                    mask: TCIF_TEXT | if himl != 0 { TCIF_IMAGE } else { 0 },
+                    pszText: text_buf.as_mut_ptr(),
+                    cchTextMax: text_buf.len() as i32,
+                    iImage: -1,
+                    ..TCITEMW::default()
+                };
+                SendMessageW(
+                    hwnd,
+                    TCM_GETITEMW,
+                    index,
+                    (&mut item as *mut TCITEMW) as LPARAM,
+                );
+                let text_len = text_buf
+                    .iter()
+                    .position(|&unit| unit == 0)
+                    .unwrap_or(text_buf.len());
+                let mut text = text_buf[..text_len].to_vec();
+                text.push(0);
+
+                let label_w = if text_len > 0 {
+                    let mut measured = RECT::default();
+                    crate::native::draw_text(
+                        dc,
+                        text.as_ptr(),
+                        text_len as i32,
+                        &mut measured,
+                        text_flags | DT_CALCRECT,
+                    );
+                    (measured.right - measured.left).max(0)
+                } else {
+                    0
+                };
+
+                let badge_str = badges.get(index).map_or("", String::as_str);
+                let badge = if badge_str.is_empty() {
+                    Vec::new()
+                } else {
+                    wide(badge_str)
+                };
+                let (badge_w, badge_h) = if badge.len() > 1 {
+                    let mut measured = RECT::default();
+                    crate::native::draw_text(
+                        dc,
+                        badge.as_ptr(),
+                        -1,
+                        &mut measured,
+                        text_flags | DT_CALCRECT,
+                    );
+                    let tw = (measured.right - measured.left).max(0);
+                    let th = (measured.bottom - measured.top).max(dip(12));
+                    let max_h = ((rect.bottom - rect.top) - dip(6)).max(dip(12));
+                    let bh = (th + badge_pad_y).min(max_h).max(dip(14));
+                    let bw = (tw + badge_pad_x * 2).max(bh);
+                    (bw, bh)
+                } else {
+                    (0, 0)
+                };
+
+                let has_icon = himl != 0 && item.iImage >= 0 && icon_w > 0 && icon_h > 0;
+                let iw = if has_icon { icon_w } else { 0 };
+                let g1 = if has_icon && label_w > 0 { icon_gap } else { 0 };
+                let g2 = if badge_w > 0 && (has_icon || label_w > 0) {
+                    badge_gap
+                } else {
+                    0
+                };
+                let avail_left = rect.left + dip(4);
+                let avail_right = (rect.right - dip(4)).max(avail_left);
+                let avail_w = (avail_right - avail_left).max(0);
+                let natural_total = iw + g1 + label_w + g2 + badge_w;
+                let shown_label_w = label_w.min((avail_w - iw - g1 - g2 - badge_w).max(0));
+                let total = (iw + g1 + shown_label_w + g2 + badge_w).min(natural_total);
+                let start_x = avail_left + ((avail_w - total) / 2).max(0);
+                let tab_mid_y = (rect.top + rect.bottom) / 2;
+
+                let (icon_rect, label_rect, badge_rect) = if !rtl {
+                    let mut cursor = start_x;
+                    let icon_rect = has_icon.then(|| {
+                        let r = RECT {
+                            left: cursor,
+                            top: tab_mid_y - icon_h / 2,
+                            right: cursor + icon_w,
+                            bottom: tab_mid_y - icon_h / 2 + icon_h,
+                        };
+                        cursor += icon_w + g1;
+                        r
+                    });
+                    let label_rect = RECT {
+                        left: cursor,
+                        top: rect.top,
+                        right: (cursor + shown_label_w).min(avail_right),
+                        bottom: rect.bottom,
+                    };
+                    cursor += shown_label_w + g2;
+                    let badge_rect = (badge_w > 0).then(|| RECT {
+                        left: cursor,
+                        top: tab_mid_y - badge_h / 2,
+                        right: (cursor + badge_w).min(avail_right),
+                        bottom: tab_mid_y - badge_h / 2 + badge_h,
+                    });
+                    (icon_rect, label_rect, badge_rect)
+                } else {
+                    let mut cursor = start_x;
+                    let badge_rect = (badge_w > 0).then(|| {
+                        let r = RECT {
+                            left: cursor,
+                            top: tab_mid_y - badge_h / 2,
+                            right: (cursor + badge_w).min(avail_right),
+                            bottom: tab_mid_y - badge_h / 2 + badge_h,
+                        };
+                        cursor += badge_w + g2;
+                        r
+                    });
+                    let label_rect = RECT {
+                        left: cursor,
+                        top: rect.top,
+                        right: (cursor + shown_label_w).min(avail_right),
+                        bottom: rect.bottom,
+                    };
+                    cursor += shown_label_w + g1;
+                    let icon_rect = has_icon.then(|| RECT {
+                        left: cursor,
+                        top: tab_mid_y - icon_h / 2,
+                        right: cursor + icon_w,
+                        bottom: tab_mid_y - icon_h / 2 + icon_h,
+                    });
+                    (icon_rect, label_rect, badge_rect)
+                };
+
+                tabs.push(MeasuredTab {
+                    rect,
+                    text,
+                    badge,
+                    icon_index: item.iImage,
+                    icon_rect,
+                    label_rect,
+                    badge_rect,
+                });
+            }
+        });
+
+        if tabs.is_empty() {
+            FillRect(dc, &client, colors.brush);
+            RestoreDC(dc, saved);
+            return;
+        }
+
+        let mut canvas = Canvas::new(client, colors.background);
+        if config.segmented {
+            let tray = RECT {
+                left: strip_left.max(client.left),
+                top: strip_top.max(client.top),
+                right: strip_right.min(client.right),
+                bottom: strip_bottom.min(client.bottom),
+            };
+            canvas.fill(tray, dip(6) as f32, tc.surface);
+            let inset = dip(3);
+            let pill_radius = dip(4) as f32;
+            let stroke = dip(1).max(1) as f32;
+            for (index, tab) in tabs.iter().enumerate() {
+                let pill = RECT {
+                    left: tab.rect.left + inset,
+                    top: tab.rect.top + inset,
+                    right: tab.rect.right - inset,
+                    bottom: tab.rect.bottom - inset,
+                };
+                if index as isize == selected {
+                    canvas.fill(pill, pill_radius, tc.active_fill);
+                    canvas.ring(pill, pill_radius, stroke, tc.active_border);
+                } else if index as i32 == hovered {
+                    canvas.fill(pill, pill_radius, tc.hover_fill);
+                }
+            }
+        } else {
+            let divider = RECT {
+                left: client.left,
+                top: (strip_bottom - 1).max(client.top),
+                right: client.right,
+                bottom: strip_bottom,
+            };
+            canvas.fill(divider, 0.0, tc.line);
+            let hover_radius = dip(4) as f32;
+            let indicator_h = dip(3).max(2);
+            for (index, tab) in tabs.iter().enumerate() {
+                let is_selected = index as isize == selected;
+                let is_hovered = index as i32 == hovered;
+                if is_hovered {
+                    let pill = RECT {
+                        left: tab.rect.left + dip(2),
+                        top: tab.rect.top + dip(2),
+                        right: tab.rect.right - dip(2),
+                        bottom: (tab.rect.bottom - dip(4)).max(tab.rect.top + dip(2)),
+                    };
+                    canvas.fill(pill, hover_radius, tc.hover_fill);
+                }
+                if is_selected {
+                    let tab_w = tab.rect.right - tab.rect.left;
+                    let ind_w = (tab_w - dip(16)).max(dip(16)).min(tab_w);
+                    let ind_left = tab.rect.left + (tab_w - ind_w) / 2;
+                    let indicator = RECT {
+                        left: ind_left,
+                        top: (strip_bottom - indicator_h).max(tab.rect.top),
+                        right: ind_left + ind_w,
+                        bottom: strip_bottom,
+                    };
+                    canvas.fill(indicator, indicator_h as f32 / 2.0, tc.accent);
+                }
+            }
+        }
+
+        for (index, tab) in tabs.iter().enumerate() {
+            if let Some(badge_rect) = tab.badge_rect {
+                let is_selected = index as isize == selected;
+                let fill = if is_selected {
+                    tc.active_badge_fill
+                } else {
+                    tc.badge_fill
+                };
+                canvas.fill(
+                    badge_rect,
+                    (badge_rect.bottom - badge_rect.top) as f32 / 2.0,
+                    fill,
+                );
+            }
+        }
+        blit(dc, &canvas);
+
+        let show_focus = GetFocus() == hwnd && focus_cues(hwnd);
+        for (index, tab) in tabs.iter().enumerate() {
+            let is_selected = index as isize == selected;
+            let is_hovered = index as i32 == hovered;
+            if let Some(icon_rect) = tab.icon_rect {
+                ImageList_Draw(
+                    himl,
+                    tab.icon_index,
+                    dc,
+                    icon_rect.left,
+                    icon_rect.top,
+                    ILD_TRANSPARENT,
+                );
+            }
+            if tab.text.len() > 1 {
+                SetTextColor(
+                    dc,
+                    if is_selected || is_hovered {
+                        tc.text
+                    } else {
+                        tc.muted_text
+                    },
+                );
+                let mut label_rect = tab.label_rect;
+                crate::native::draw_text(
+                    dc,
+                    tab.text.as_ptr(),
+                    -1,
+                    &mut label_rect,
+                    text_flags | DT_END_ELLIPSIS,
+                );
+            }
+            if let Some(mut badge_rect) = tab.badge_rect {
+                SetTextColor(
+                    dc,
+                    if is_selected {
+                        tc.active_badge_text
+                    } else {
+                        tc.badge_text
+                    },
+                );
+                crate::native::draw_text(
+                    dc,
+                    tab.badge.as_ptr(),
+                    -1,
+                    &mut badge_rect,
+                    text_flags | DT_CENTER,
+                );
+            }
+            if is_selected && show_focus {
+                let mut focus = tab.rect;
+                let inset = dip(3);
+                InflateRect(&mut focus, -inset, -inset);
+                if focus.right > focus.left && focus.bottom > focus.top {
+                    DrawFocusRect(dc, &focus);
+                }
+            }
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
+/// Paint a modern Fluent file drop target: rounded tinted surface with dashed
+/// border (`DropZone`) or transparent wrapper (`Borderless`), with live accent
+/// highlight when `active` is true.
+unsafe fn paint_drop_target(
+    hwnd: HWND,
+    dc: HDC,
+    colors: Colors,
+    config: DropTargetConfig,
+    active: bool,
+) {
+    if dc.is_null() {
+        return;
+    }
+    // SAFETY: The drop target and paint DC belong to this UI thread.
+    unsafe {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        if config.borderless && !active {
+            FillRect(dc, &client, colors.brush);
+            return;
+        }
+        let dpi = dpi(hwnd);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let mut shape = client;
+        InflateRect(&mut shape, -1, -1);
+        let radius = dip(config.radius.clamp(0, 64)) as f32;
+        let mut canvas = Canvas::new(client, colors.background);
+        if config.borderless {
+            canvas.fill(shape, radius, config.colors.active_fill);
+            canvas.ring(shape, radius, dip(2).max(2) as f32, config.colors.accent);
+        } else {
+            let fill = if active {
+                config.colors.active_fill
+            } else {
+                config.colors.idle_fill
+            };
+            canvas.fill(shape, radius, fill);
+            let stroke = if active {
+                dip(2).max(2) as f32
+            } else {
+                dip(1).max(1) as f32
+            };
+            let dash = dip(6).max(4) as f32;
+            let gap = dip(4).max(3) as f32;
+            let border = if active {
+                config.colors.accent
+            } else {
+                config.colors.idle_border
+            };
+            canvas.dashed_ring(shape, radius, stroke, dash, gap, border);
+        }
+        blit(dc, &canvas);
+
+        if !config.borderless && config.show_label {
+            let caption = wide(&window_text(hwnd));
+            if caption.len() > 1 {
+                let saved = SaveDC(dc);
+                let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+                if !font.is_null() {
+                    SelectObject(dc, font);
+                }
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(
+                    dc,
+                    if active {
+                        config.colors.active_label_text
+                    } else {
+                        config.colors.label_text
+                    },
+                );
+                let mut metrics = TEXTMETRICW::default();
+                GetTextMetricsW(dc, &mut metrics);
+                let header = dip(24).max(metrics.tmHeight + dip(6));
+                let inset = dip(12);
+                let mut label_rect = RECT {
+                    left: client.left + inset,
+                    top: client.top + dip(4),
+                    right: (client.right - inset).max(client.left + inset),
+                    bottom: (client.top + header).min(client.bottom),
+                };
+                let rtl = config.rtl && GetLayout(dc) & LAYOUT_RTL == 0;
+                let mut format = DT_SINGLELINE | DT_VCENTER | DT_HIDEPREFIX | DT_END_ELLIPSIS;
+                if rtl {
+                    format |= DT_RIGHT | DT_RTLREADING;
+                }
+                crate::native::draw_text(dc, caption.as_ptr(), -1, &mut label_rect, format);
+                RestoreDC(dc, saved);
+            }
+        }
     }
 }

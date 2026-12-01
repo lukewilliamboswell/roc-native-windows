@@ -926,3 +926,203 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
     drop(reference);
     let _ = std::fs::remove_dir_all(assets);
 }
+
+#[test]
+fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() {
+    use crate::native_snapshot::NativeSnapshot;
+
+    crate::controls::grid::enable_for_tests();
+
+    let build = |c: &mut Commands, visibility: &str| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .element(10, 3, 0, "ui-tabs")
+            .attr(10, "label", Some("Workspace tabs"))
+            .attr(10, "label-visibility", Some(visibility))
+            .attr(10, "selected", Some("t0"))
+            .element(11, 10, 0, "ui-choice")
+            .attr(11, "key", Some("t0"))
+            .attr(11, "label", Some("Home"))
+            .element(12, 10, 0, "ui-tab-panel")
+            .element(20, 3, 0, "ui-list-view")
+            .attr(20, "label", Some("Recent files"))
+            .attr(20, "label-visibility", Some(visibility))
+            .element(21, 20, 0, "ui-list-column")
+            .attr(21, "list-key", Some("c0"))
+            .text(22, 21, 0, "Name")
+            .element(30, 3, 0, "ui-tree-view")
+            .attr(30, "label", Some("Project tree"))
+            .attr(30, "label-visibility", Some(visibility))
+            .element(31, 30, 0, "ui-tree-node")
+            .attr(31, "key", Some("root"))
+            .attr(31, "label", Some("Root"))
+            .attr(31, "parent", Some(""))
+            .element(40, 3, 0, "ui-data-grid")
+            .attr(40, "label", Some("Metrics grid"))
+            .attr(40, "label-visibility", Some(visibility))
+            .element(41, 40, 0, "ui-list-column")
+            .attr(41, "list-key", Some("m0"))
+            .text(42, 41, 0, "Metric")
+            .element(50, 3, 0, "ui-file-drop-target")
+            .attr(50, "label", Some("Upload drop zone"))
+            .attr(50, "label-visibility", Some(visibility))
+            .element(51, 50, 0, "ui-text")
+            .text(52, 51, 0, "Drop here");
+    };
+
+    let visible = TestHost::mount(LIGHT, |c| build(c, "visible"));
+    let mut incremental = TestHost::mount(LIGHT, |c| build(c, "visible"));
+    incremental.apply(|c| {
+        for id in [10, 20, 30, 40, 50] {
+            c.attr(id, "label-visibility", Some("accessible-only"));
+        }
+    });
+    let fresh = TestHost::mount(LIGHT, |c| build(c, "accessible-only"));
+
+    // Every separate-label control reserves zero label height when accessible-only,
+    // while keeping spec_label (and UIA NativeName annotation) intact.
+    for (id, kind, expected) in [
+        (10, "tabs", "Workspace tabs"),
+        (20, "list-view", "Recent files"),
+        (30, "tree-view", "Project tree"),
+        (40, "data-grid", "Metrics grid"),
+        (50, "file-drop-target", "Upload drop zone"),
+    ] {
+        let key = fresh.tree.key(id).unwrap();
+        assert_eq!(
+            fresh.surface().spec_label(key, kind).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            incremental.surface().spec_label(key, kind).as_deref(),
+            Some(expected)
+        );
+        let vis_place = visible
+            .surface()
+            .placements()
+            .iter()
+            .find(|p| p.key == visible.tree.key(id).unwrap())
+            .unwrap();
+        let hid_place = fresh
+            .surface()
+            .placements()
+            .iter()
+            .find(|p| p.key == key)
+            .unwrap();
+        assert_eq!(
+            hid_place.label_height, 0,
+            "control {kind} should reserve zero label height"
+        );
+        assert!(
+            hid_place.height < vis_place.height,
+            "control {kind} should be shorter when accessible-only ({} vs {})",
+            hid_place.height,
+            vis_place.height
+        );
+    }
+
+    // Incremental transition visible -> accessible-only matches a fresh mount identically.
+    let inc_snap = NativeSnapshot::take(
+        incremental.window(),
+        incremental.surface(),
+        &incremental.tree,
+    );
+    let fresh_snap = NativeSnapshot::take(fresh.window(), fresh.surface(), &fresh.tree);
+    let diffs = inc_snap.differences(&fresh_snap, &incremental.tree);
+    assert!(
+        diffs.is_empty(),
+        "incremental vs fresh mismatch: {diffs:#?}"
+    );
+    assert_eq!(
+        incremental.surface().placements(),
+        fresh.surface().placements()
+    );
+
+    // Toggling back accessible-only -> visible matches a fresh visible mount identically.
+    incremental.apply(|c| {
+        for id in [10, 20, 30, 40, 50] {
+            c.attr(id, "label-visibility", Some("visible"));
+        }
+    });
+    let inc_vis = NativeSnapshot::take(
+        incremental.window(),
+        incremental.surface(),
+        &incremental.tree,
+    );
+    let fresh_vis = NativeSnapshot::take(visible.window(), visible.surface(), &visible.tree);
+    let diffs = inc_vis.differences(&fresh_vis, &incremental.tree);
+    assert!(diffs.is_empty(), "toggle-back mismatch: {diffs:#?}");
+    assert_eq!(
+        incremental.surface().placements(),
+        visible.surface().placements()
+    );
+}
+
+#[test]
+fn borderless_drop_target_has_zero_inset_and_matches_fresh_mount() {
+    use crate::native_snapshot::NativeSnapshot;
+
+    let build = |c: &mut Commands, style: &str| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .element(10, 3, 0, "ui-file-drop-target")
+            .attr(10, "label", Some("Drop anywhere"))
+            .attr(10, "drop-style", Some(style))
+            .element(11, 10, 0, "ui-text")
+            .text(12, 11, 0, "Content");
+    };
+
+    let mut incremental = TestHost::mount(LIGHT, |c| build(c, "drop-zone"));
+    let fresh_borderless = TestHost::mount(LIGHT, |c| build(c, "borderless"));
+
+    let drop_key = fresh_borderless.tree.key(10).unwrap();
+    let child_key = fresh_borderless.tree.key(11).unwrap();
+    let drop_place = fresh_borderless
+        .surface()
+        .placements()
+        .iter()
+        .find(|p| p.key == drop_key)
+        .unwrap();
+    let child_place = fresh_borderless
+        .surface()
+        .placements()
+        .iter()
+        .find(|p| p.key == child_key)
+        .unwrap();
+    assert_eq!(
+        (
+            drop_place.x,
+            drop_place.y,
+            drop_place.width,
+            drop_place.height
+        ),
+        (
+            child_place.x,
+            child_place.y,
+            child_place.width,
+            child_place.height
+        ),
+        "borderless drop target must add zero inset and zero header"
+    );
+
+    incremental.apply(|c| {
+        c.attr(10, "drop-style", Some("borderless"));
+    });
+    let inc_snap = NativeSnapshot::take(
+        incremental.window(),
+        incremental.surface(),
+        &incremental.tree,
+    );
+    let fresh_snap = NativeSnapshot::take(
+        fresh_borderless.window(),
+        fresh_borderless.surface(),
+        &fresh_borderless.tree,
+    );
+    let diffs = inc_snap.differences(&fresh_snap, &incremental.tree);
+    assert!(
+        diffs.is_empty(),
+        "borderless incremental vs fresh mismatch: {diffs:#?}"
+    );
+    assert_eq!(
+        incremental.surface().placements(),
+        fresh_borderless.surface().placements()
+    );
+}

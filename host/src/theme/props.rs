@@ -46,8 +46,24 @@ pub(crate) fn clear_props(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    let key = hwnd as usize;
     TABLE_STATES.with(|states| {
-        states.borrow_mut().remove(&(hwnd as usize));
+        states.borrow_mut().remove(&key);
+    });
+    TAB_STYLES.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    TAB_BADGES.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    TAB_HOVER.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    DROP_TARGETS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    DROP_ACTIVE.with(|set| {
+        set.borrow_mut().remove(&key);
     });
     // SAFETY: RemovePropW tolerates absent properties on live HWNDs.
     unsafe {
@@ -586,6 +602,141 @@ pub(super) fn leave_hover(hwnd: HWND) -> Option<usize> {
         state.tracking_leave = false;
         state.hovered.take()
     })
+}
+
+/// Visual configuration for Fluent custom-painted tab strips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabStyleConfig {
+    pub(crate) colors: TabColors,
+    pub(crate) segmented: bool,
+    pub(crate) rtl: bool,
+}
+
+/// Visual configuration for Fluent custom-painted file drop targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DropTargetConfig {
+    pub(crate) colors: DropTargetColors,
+    pub(crate) borderless: bool,
+    pub(crate) show_label: bool,
+    pub(crate) radius: i32,
+    pub(crate) rtl: bool,
+}
+
+thread_local! {
+    static TAB_STYLES: std::cell::RefCell<std::collections::HashMap<usize, TabStyleConfig>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TAB_BADGES: std::cell::RefCell<std::collections::HashMap<usize, Vec<String>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TAB_HOVER: std::cell::RefCell<std::collections::HashMap<usize, i32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static DROP_TARGETS: std::cell::RefCell<std::collections::HashMap<usize, DropTargetConfig>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static DROP_ACTIVE: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Set Fluent tab strip styling for `hwnd`, or `None` to fall back to native painting.
+pub(crate) fn set_tab_style(hwnd: HWND, config: Option<TabStyleConfig>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let changed = TAB_STYLES.with(|map| {
+        let mut map = map.borrow_mut();
+        match config {
+            Some(config) => map.insert(hwnd as usize, config) != Some(config),
+            None => map.remove(&(hwnd as usize)).is_some(),
+        }
+    });
+    repaint_if(hwnd, changed);
+}
+
+pub(super) fn tab_style(hwnd: HWND) -> Option<TabStyleConfig> {
+    TAB_STYLES.with(|map| map.borrow().get(&(hwnd as usize)).copied())
+}
+
+pub(super) fn has_tab_style(hwnd: HWND) -> bool {
+    TAB_STYLES.with(|map| map.borrow().contains_key(&(hwnd as usize)))
+}
+
+/// Record per-tab badge strings for `hwnd`. Repaints only if badges changed.
+pub(crate) fn set_tab_badges(hwnd: HWND, badges: Vec<String>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let any = badges.iter().any(|badge| !badge.is_empty());
+    let changed = TAB_BADGES.with(|map| {
+        let mut map = map.borrow_mut();
+        if !any {
+            map.remove(&(hwnd as usize)).is_some()
+        } else if map.get(&(hwnd as usize)) == Some(&badges) {
+            false
+        } else {
+            map.insert(hwnd as usize, badges);
+            true
+        }
+    });
+    repaint_if(hwnd, changed);
+}
+
+pub(super) fn with_tab_badges<R>(hwnd: HWND, f: impl FnOnce(&[String]) -> R) -> R {
+    TAB_BADGES.with(|map| {
+        let map = map.borrow();
+        f(map.get(&(hwnd as usize)).map_or(&[], Vec::as_slice))
+    })
+}
+
+pub(super) fn tab_hover(hwnd: HWND) -> i32 {
+    TAB_HOVER.with(|map| map.borrow().get(&(hwnd as usize)).copied().unwrap_or(-1))
+}
+
+pub(super) fn set_tab_hover(hwnd: HWND, index: i32) -> bool {
+    TAB_HOVER.with(|map| {
+        let mut map = map.borrow_mut();
+        if index < 0 {
+            map.remove(&(hwnd as usize)).is_some_and(|old| old >= 0)
+        } else {
+            map.insert(hwnd as usize, index).unwrap_or(-1) != index
+        }
+    })
+}
+
+/// Set Fluent file drop target styling for `hwnd`, or `None` for native painting.
+pub(crate) fn set_drop_target(hwnd: HWND, config: Option<DropTargetConfig>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let changed = DROP_TARGETS.with(|map| {
+        let mut map = map.borrow_mut();
+        match config {
+            Some(config) => map.insert(hwnd as usize, config) != Some(config),
+            None => map.remove(&(hwnd as usize)).is_some(),
+        }
+    });
+    repaint_if(hwnd, changed);
+}
+
+pub(super) fn drop_target(hwnd: HWND) -> Option<DropTargetConfig> {
+    DROP_TARGETS.with(|map| map.borrow().get(&(hwnd as usize)).copied())
+}
+
+/// Set whether an active file drag is currently hovering over `hwnd`.
+pub(crate) fn set_drop_target_active(hwnd: HWND, active: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    let changed = DROP_ACTIVE.with(|set| {
+        let mut set = set.borrow_mut();
+        if active {
+            set.insert(hwnd as usize)
+        } else {
+            set.remove(&(hwnd as usize))
+        }
+    });
+    repaint_if(hwnd, changed);
+}
+
+pub(crate) fn drop_target_active(hwnd: HWND) -> bool {
+    DROP_ACTIVE.with(|set| set.borrow().contains(&(hwnd as usize)))
 }
 
 #[cfg(test)]

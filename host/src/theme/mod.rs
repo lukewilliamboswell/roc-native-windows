@@ -8,8 +8,9 @@
 
 use crate::controls::list_view::{CellStyle, TableStyles};
 use crate::style::native::{
-    ButtonFace, ButtonPalette, Canvas, HeaderColors, ListColors, Palette, RangeColors, Selection,
-    SwitchColors, buffered, progress_fill, slider_fill, switch_layout, with_switch_pixels,
+    ButtonFace, ButtonPalette, Canvas, DropTargetColors, HeaderColors, ListColors, Palette,
+    RangeColors, Selection, SwitchColors, TabColors, buffered, progress_fill, slider_fill,
+    switch_layout, with_switch_pixels,
 };
 use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,8 +50,9 @@ pub(crate) use paint::{
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
-    clear_props, set_button, set_colors, set_header, set_list_colors, set_list_styles, set_range,
-    set_selection, set_switch,
+    DropTargetConfig, TabStyleConfig, clear_props, set_button, set_colors, set_drop_target,
+    set_drop_target_active, set_header, set_list_colors, set_list_styles, set_range, set_selection,
+    set_switch, set_tab_badges, set_tab_style,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
 
@@ -271,6 +273,240 @@ mod tests {
             crate::native::delete_object(bitmap);
             DeleteDC(dc);
             ReleaseDC(null_mut(), screen);
+        }
+    }
+
+    /// Render a control via `WM_PRINTCLIENT` into a 32-bit DIB and return
+    /// `(width, height, pixels_colorref)` while measuring GDI allocations.
+    fn capture_control(hwnd: HWND) -> (i32, i32, Vec<u32>, crate::work::Work) {
+        // SAFETY: `hwnd` is a live control on this UI thread.
+        unsafe {
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            let (width, height) = (client.right.max(1), client.bottom.max(1));
+            let screen = GetDC(null_mut());
+            let memory = CreateCompatibleDC(screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..BITMAPINFOHEADER::default()
+                },
+                ..BITMAPINFO::default()
+            };
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bitmap.is_null() && !bits.is_null());
+            let previous = SelectObject(memory, bitmap);
+            let ((), work) = crate::work::measure(|| {
+                SendMessageW(hwnd, WM_PRINTCLIENT, memory as WPARAM, PRF_CLIENT as LPARAM);
+            });
+            let count = (width * height) as usize;
+            let raw = std::slice::from_raw_parts(bits.cast::<u32>(), count);
+            // Convert BGRA DIB pixels to Win32 COLORREF (0x00BBGGRR).
+            let pixels = raw
+                .iter()
+                .map(|&bgra| {
+                    let [b, g, r, _] = bgra.to_le_bytes();
+                    u32::from_le_bytes([r, g, b, 0])
+                })
+                .collect();
+            SelectObject(memory, previous);
+            crate::native::delete_object(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(null_mut(), screen);
+            (width, height, pixels, work)
+        }
+    }
+
+    #[test]
+    fn fluent_tabs_paint_underline_segmented_hover_and_badges_without_gdi_leaks() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        const ACCENT_RGB: u32 = 0x00d7_7800; // RGB(0, 120, 215) in COLORREF
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let mut host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-tabs")
+                    .attr(10, "label", Some("Sections"))
+                    .attr(10, "tab-style", Some("underline"))
+                    .attr(10, "selected", Some("t0"))
+                    .element(11, 10, 0, "ui-choice")
+                    .attr(11, "key", Some("t0"))
+                    .attr(11, "label", Some("Files"))
+                    .attr(11, "badge", Some("12"))
+                    .element(12, 10, 0, "ui-choice")
+                    .attr(12, "key", Some("t1"))
+                    .attr(12, "label", Some("Settings"))
+                    .element(13, 10, 0, "ui-tab-panel");
+            });
+            let tab_key = host.tree.key(10).unwrap();
+            let hwnd = host.surface().spec_handle(tab_key).unwrap();
+            let config = props::tab_style(hwnd).expect("fluent tab config in non-HC");
+            assert!(!config.segmented);
+
+            // Native TCITEMW keeps the clean label without polluting it with the badge text.
+            let mut buf = [0u16; 64];
+            let mut item = TCITEMW {
+                mask: TCIF_TEXT,
+                pszText: buf.as_mut_ptr(),
+                cchTextMax: buf.len() as i32,
+                ..TCITEMW::default()
+            };
+            // SAFETY: Live tab control on this thread.
+            unsafe { SendMessageW(hwnd, TCM_GETITEMW, 0, (&mut item as *mut TCITEMW) as LPARAM) };
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            assert_eq!(String::from_utf16_lossy(&buf[..len]), "Files");
+
+            // Underline paint includes the accent indicator bar and badge fill, with zero GDI allocations.
+            let (width, height, underline_pixels, work) = capture_control(hwnd);
+            assert!(width > 40 && height > 20);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(
+                underline_pixels.contains(&config.colors.accent)
+                    || underline_pixels.contains(&ACCENT_RGB),
+                "expected underline accent indicator pixels for {appearance}"
+            );
+            assert!(
+                underline_pixels.contains(&config.colors.active_badge_fill),
+                "expected active badge pill pixels for {appearance}"
+            );
+
+            // Hovering the second tab updates hover state and changes painted pixels; leaving clears it.
+            let mut second_rect = RECT::default();
+            // SAFETY: Live tab control on this thread.
+            unsafe {
+                assert_ne!(
+                    SendMessageW(
+                        hwnd,
+                        TCM_GETITEMRECT,
+                        1,
+                        (&mut second_rect as *mut RECT) as LPARAM,
+                    ),
+                    0
+                );
+                let mx = (second_rect.left + second_rect.right) / 2;
+                let my = (second_rect.top + second_rect.bottom) / 2;
+                let lp = ((my as u32 & 0xffff) << 16) | (mx as u32 & 0xffff);
+                SendMessageW(hwnd, WM_MOUSEMOVE, 0, lp as LPARAM);
+            }
+            assert_eq!(props::tab_hover(hwnd), 1);
+            let (_, _, hovered_pixels, _) = capture_control(hwnd);
+            assert_ne!(
+                hovered_pixels, underline_pixels,
+                "hover highlight should change rendered tab strip pixels"
+            );
+            // SAFETY: Live tab control on this thread.
+            unsafe { SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0) };
+            assert_eq!(props::tab_hover(hwnd), -1);
+
+            // Switching to segmented style paints the segmented tray and elevated active pill.
+            host.apply(|c| {
+                c.attr(10, "tab-style", Some("segmented"));
+            });
+            let seg_config = props::tab_style(hwnd).expect("segmented config");
+            assert!(seg_config.segmented);
+            let (_, _, segmented_pixels, work) = capture_control(hwnd);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert_ne!(
+                segmented_pixels, underline_pixels,
+                "segmented style must differ visually from underline style"
+            );
+            assert!(
+                segmented_pixels.contains(&seg_config.colors.active_fill),
+                "expected segmented elevated active pill fill for {appearance}"
+            );
+        }
+    }
+
+    #[test]
+    fn fluent_drop_target_paints_dashed_zone_drag_over_highlight_and_borderless() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let mut host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-file-drop-target")
+                    .attr(10, "label", Some("Drop files here"))
+                    .attr(10, "drop-style", Some("drop-zone"))
+                    .attr(10, "radius", Some("8"))
+                    .element(11, 10, 0, "ui-text")
+                    .text(12, 11, 0, "PDF or CSV");
+            });
+            let drop_key = host.tree.key(10).unwrap();
+            let hwnd = host.surface().spec_handle(drop_key).unwrap();
+            let config = props::drop_target(hwnd).expect("fluent drop target config");
+            assert!(!config.borderless);
+            assert!(config.show_label);
+
+            let (_, _, idle_pixels, work) = capture_control(hwnd);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(
+                idle_pixels.contains(&config.colors.idle_fill),
+                "expected tinted idle fill for {appearance}"
+            );
+            assert!(
+                idle_pixels.contains(&config.colors.idle_border),
+                "expected dashed idle border for {appearance}"
+            );
+
+            // Drag-over activates live accent fill and bold accent dashed border.
+            set_drop_target_active(hwnd, true);
+            assert!(props::drop_target_active(hwnd));
+            let (_, _, active_pixels, work) = capture_control(hwnd);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(
+                active_pixels.contains(&config.colors.active_fill),
+                "expected accent tinted active fill for {appearance}"
+            );
+            assert!(
+                active_pixels.contains(&config.colors.accent),
+                "expected accent border pixels on drag-over for {appearance}"
+            );
+            set_drop_target_active(hwnd, false);
+            assert!(!props::drop_target_active(hwnd));
+
+            // Borderless mode draws pure container fill when idle and accent ring on drag-over.
+            host.apply(|c| {
+                c.attr(10, "drop-style", Some("borderless"));
+            });
+            let borderless_config = props::drop_target(hwnd).expect("borderless config");
+            assert!(borderless_config.borderless);
+            let bg = props::colors(hwnd).unwrap().background;
+            let (_, _, borderless_idle, _) = capture_control(hwnd);
+            assert!(
+                borderless_idle.iter().all(|&pixel| pixel == bg),
+                "idle borderless drop target should paint pure container background"
+            );
+            set_drop_target_active(hwnd, true);
+            let (_, _, borderless_active, _) = capture_control(hwnd);
+            assert!(
+                borderless_active.contains(&borderless_config.colors.accent),
+                "active borderless drop target should paint accent highlight ring"
+            );
+            set_drop_target_active(hwnd, false);
         }
     }
 }
