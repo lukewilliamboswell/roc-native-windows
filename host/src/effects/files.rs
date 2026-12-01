@@ -16,7 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_TYPE_DISK, GetFileType,
 };
 
-const MAX_FILE_BYTES: u64 = 256 << 20;
+pub(super) const MAX_FILE_BYTES: u64 = 256 << 20;
 pub(super) const MAX_HANDLES: usize = 64;
 
 #[derive(Clone)]
@@ -89,6 +89,17 @@ impl Entry {
         })
     }
 
+    pub(super) fn child_folder(name: String, folder: Folder) -> Self {
+        Self {
+            size: 0,
+            name,
+            mime: String::new(),
+            folder: Some(Arc::new(folder)),
+            file: None,
+            image: None,
+        }
+    }
+
     pub(super) fn folder_file(path: PathBuf, file: File, size: u64) -> Self {
         let name = path.to_string_lossy().into_owned();
         let mime = mime(&path).into();
@@ -147,7 +158,7 @@ impl Entry {
         read_range(&mut file, start, len)
     }
 
-    fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
+    pub(super) fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
         let file = self.file.as_ref().ok_or_else(|| {
             if self.folder.is_some() {
                 io::Error::from(io::ErrorKind::IsADirectory)

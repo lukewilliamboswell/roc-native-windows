@@ -25,8 +25,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_GENERIC_READ, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileIdBothDirectoryInfo,
     FileIdBothDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -71,7 +72,7 @@ pub(super) fn answer_body(count: usize, flags: u8) -> Vec<u8> {
 impl Folder {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let handle = OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let metadata = handle.metadata()?;
@@ -79,6 +80,18 @@ impl Folder {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(Self(Mutex::new(handle)))
+    }
+
+    pub(super) fn from_directory(directory: crate::rooted::Directory) -> Self {
+        Self(Mutex::new(directory.into_file()))
+    }
+
+    pub(super) fn clone_directory(&self) -> io::Result<crate::rooted::Directory> {
+        let handle = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("folder handle lock poisoned"))?;
+        crate::rooted::Directory::from_cloned(&handle)
     }
 
     pub(super) fn list(&self, limit: usize, stop: &AtomicBool) -> io::Result<(Vec<Entry>, u8)> {
