@@ -553,6 +553,10 @@ impl Surface {
                     if let Some(grid) = &mut view.grid {
                         grid.report_mut().measure(view.handle, font, self.dpi)?;
                     }
+                    if view.kind == Control::Tabs {
+                        view.choices
+                            .sync_tab_metrics(view.handle, &self.assets, self.dpi);
+                    }
                 }
                 self.layout_memo.clear();
                 self.text_cache.clear();

@@ -30,3 +30,23 @@ updates, and fixed file-drop validation, dialog handling, and window cleanup.
   programmatic pickers (`Files.pick_files`, `Files.pick_folder`), and
   optional button locators on `(files ...)` and `(folder ...)` steps in the
   `.scm` spec runner.
+* Upgraded `Ui.panel` with antialiased rounded corners (`radius`), subtle
+  decorative hairline borders (`Subtle`), `Elevated` card surfaces with soft
+  elevation shadow, and `Transparent` surface pass-through.
+* Added stack cross-axis `align` (`Start`, `Center`, `End`, `Stretch`),
+  flexible `Ui.spacer()`, `width: Fill` on `Ui.text_with`, and responsive
+  `width: Fill` on `Ui.shader_view`.
+* Replaced classic Win32 tabs and group-box drop targets with Fluent
+  owner-drawn `Underline` and `Segmented` tab strips (with optional count
+  badges and icons via `Ui.tab_with`), `label_visibility: AccessibleOnly` on
+  containers, and modern rounded dashed `Ui.file_drop_target` surfaces with
+  live OLE drag-over accent highlighting and a `Borderless` mode.
+* Upgraded `Ui.list_view` and `Ui.data_grid` with Fluent custom-drawn rows
+  and headers, `Fill`/`Weighted` flex column widths, `RowDensity` (`Compact`,
+  `Standard`, `Comfortable`), per-cell `SemanticTone` (`Primary`, `Secondary`,
+  `Accent`, `Positive`, `Warning`, `Critical`), and antialiased `Pill` badges.
+* Unified Fluent 4 DIP rounded button styling (`Standard`, `Accent`, `Subtle`)
+  and `icon`/`enabled` props across `Ui.button`, `Ui.file_button`,
+  `Ui.folder_button`, and `Ui.copy_button`; added Fluent rounded hover pills
+  to `Ui.toolbar`; auto-escaped `&` mnemonics in native button captions; and
+  added app-wide `font: PackagedFont(...)` support on `AppearanceProps`.
