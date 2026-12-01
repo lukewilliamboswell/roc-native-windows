@@ -129,6 +129,11 @@ pub(super) fn entries_answer_body(kinds: &[u8], flags: u8) -> Vec<u8> {
 }
 
 impl Folder {
+    pub(super) fn with_handle<T>(&self, read: impl FnOnce(&File) -> T) -> T {
+        let handle = self.0.lock().unwrap();
+        read(&handle)
+    }
+
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let handle = OpenOptions::new()
             .access_mode(DIRECTORY_ACCESS)

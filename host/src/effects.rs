@@ -1,5 +1,6 @@
 //! Operating-system effects requested by the engine. Only the UI thread delivers turns.
 
+mod bookmarks;
 mod files;
 mod folders;
 mod http;
@@ -194,6 +195,16 @@ extern "C" fn roc_windows_register_clipboard() -> u8 {
     0
 }
 
+#[cfg(test)]
+fn register_files_for_test() {
+    roc_windows_register_files();
+}
+
+#[cfg(test)]
+fn clear_files_for_test() {
+    FILES.set(None);
+}
+
 fn file_operations() -> Result<FileOperations> {
     FILES
         .get()
@@ -357,6 +368,11 @@ enum Outcome {
         error_tag: u16,
         entry: files::Entry,
     },
+    Entry {
+        tag: u16,
+        entry: files::Entry,
+        unavailable: Vec<u8>,
+    },
 }
 
 struct Timer {
@@ -423,6 +439,7 @@ pub(crate) struct Effects {
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
     local: Option<storage::Store>,
+    bookmarks: Option<bookmarks::Store>,
     /// Save As copies running off the UI thread, and their failures.
     saving: Arc<AtomicUsize>,
     saved: (mpsc::Sender<SaveFailure>, mpsc::Receiver<SaveFailure>),
@@ -436,6 +453,9 @@ pub(crate) struct Effects {
 impl Effects {
     pub(crate) fn new(send: mpsc::Sender<Event>, declarations: Declarations) -> Result<Self> {
         let (complete, completed) = mpsc::channel();
+        let local_root = storage::Local::discover();
+        let bookmarks = local_root.clone().map(bookmarks::Store::new);
+        let local = local_root.map(storage::Store::start);
         Ok(Self {
             started: Instant::now(),
             declarations,
@@ -448,7 +468,8 @@ impl Effects {
             admitted: Arc::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
-            local: storage::Local::discover().map(storage::Store::start),
+            local,
+            bookmarks,
             saving: Arc::default(),
             saved: mpsc::channel(),
             save_threads: Vec::new(),
@@ -470,7 +491,9 @@ impl Effects {
     }
 
     pub(crate) fn configure_spec(&mut self, mut options: SpecOptions) -> Result<()> {
-        self.local = storage::Local::fixture(&options.storage).map(storage::Store::start);
+        let local_root = storage::Local::fixture(&options.storage);
+        self.bookmarks = local_root.clone().map(bookmarks::Store::new);
+        self.local = local_root.map(storage::Store::start);
         for (key, value) in std::mem::take(&mut options.local) {
             self.storage(1, &key, Some(value))?;
         }
@@ -680,6 +703,13 @@ impl Effects {
                                 &[folders::OpenError::Unavailable.code()],
                             ),
                         );
+                    }
+                    Outcome::Entry {
+                        tag,
+                        entry,
+                        unavailable,
+                    } => {
+                        self.file_answer(id, tag, Vec::new(), vec![entry], &[], unavailable);
                     }
                 }
             }
@@ -1106,6 +1136,161 @@ impl Effects {
                     }
                     None => self.answer(id, system::formatted_answer(3, &[])),
                 }
+            }
+            48 => {
+                if handles.len() != 1 {
+                    return Err("file path request requires one file handle".into());
+                }
+                let payload = if FILES.get().is_some()
+                    && let Ok(entry) = files::resolve(handles[0])
+                    && let Some(path) = entry.path().and_then(std::path::Path::to_str)
+                    && !path.is_empty()
+                {
+                    bookmarks::path_ok(path)
+                } else {
+                    bookmarks::path_err()
+                };
+                self.answer(id, payload);
+            }
+            49 => {
+                if handles.len() != 1 {
+                    return Err("folder bookmark request requires one folder handle".into());
+                }
+                let payload = if FILES.get().is_some()
+                    && let Ok(entry) = files::resolve(handles[0])
+                    && entry.folder.is_some()
+                    && let Some(path) = entry.path()
+                    && let Some(store) = self.bookmarks.as_mut()
+                    && let Ok(token) = store.bookmark(path)
+                {
+                    bookmarks::bookmark_ok(&token)
+                } else {
+                    bookmarks::bookmark_err()
+                };
+                self.answer(id, payload);
+            }
+            50 => {
+                if !handles.is_empty() {
+                    return Err("open bookmark request takes no handles".into());
+                }
+                let token = reader.string()?.to_owned();
+                if FILES.get().is_none() {
+                    self.answer(
+                        id,
+                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
+                    );
+                    return Ok(());
+                }
+                let Some(store) = self.bookmarks.as_ref() else {
+                    self.answer(
+                        id,
+                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
+                    );
+                    return Ok(());
+                };
+                let Some(path) = store.lookup(&token).map(std::path::Path::to_path_buf) else {
+                    self.answer(
+                        id,
+                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_NOT_FOUND),
+                    );
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: bookmarks::OPEN_TIMEOUT_MS,
+                        timeout_tag: 58,
+                        finish_on_cancel: false,
+                        unavailable: bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
+                    },
+                    move |_, _| match files::Entry::for_folder(path) {
+                        Ok(entry) => Outcome::Entry {
+                            tag: 57,
+                            entry,
+                            unavailable: bookmarks::open_bookmark_err(
+                                bookmarks::BOOKMARK_UNAVAILABLE,
+                            ),
+                        },
+                        Err(error) if bookmarks::is_not_found(&error) => Outcome::Bytes(
+                            bookmarks::open_bookmark_err(bookmarks::BOOKMARK_NOT_FOUND),
+                        ),
+                        Err(_) => Outcome::Bytes(bookmarks::open_bookmark_err(
+                            bookmarks::BOOKMARK_UNAVAILABLE,
+                        )),
+                    },
+                );
+            }
+            51 => {
+                if !handles.is_empty() {
+                    return Err("open folder request takes no handles".into());
+                }
+                let raw = reader.string()?.to_owned();
+                if FILES.get().is_none() {
+                    self.answer(id, bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE));
+                    return Ok(());
+                }
+                let path = match bookmarks::validate_path(&raw, self.spec.is_some()) {
+                    Ok(path) => path,
+                    Err(code) => {
+                        self.answer(id, bookmarks::open_folder_err(code));
+                        return Ok(());
+                    }
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: bookmarks::OPEN_TIMEOUT_MS,
+                        timeout_tag: 60,
+                        finish_on_cancel: false,
+                        unavailable: bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE),
+                    },
+                    move |_, _| match files::Entry::open_folder_at(path) {
+                        Ok(entry) => Outcome::Entry {
+                            tag: 59,
+                            entry,
+                            unavailable: bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE),
+                        },
+                        Err(error) => Outcome::Bytes(bookmarks::open_folder_err(
+                            bookmarks::classify_folder_error(&error),
+                        )),
+                    },
+                );
+            }
+            52 => {
+                if !handles.is_empty() {
+                    return Err("open file request takes no handles".into());
+                }
+                let raw = reader.string()?.to_owned();
+                if FILES.get().is_none() {
+                    self.answer(id, bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE));
+                    return Ok(());
+                }
+                let path = match bookmarks::validate_path(&raw, self.spec.is_some()) {
+                    Ok(path) => path,
+                    Err(code) => {
+                        self.answer(id, bookmarks::open_file_err(code));
+                        return Ok(());
+                    }
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: bookmarks::OPEN_TIMEOUT_MS,
+                        timeout_tag: 62,
+                        finish_on_cancel: false,
+                        unavailable: bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE),
+                    },
+                    move |_, _| match files::Entry::open_file_at(&path) {
+                        Ok(entry) => Outcome::Entry {
+                            tag: 61,
+                            entry,
+                            unavailable: bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE),
+                        },
+                        Err(error) => Outcome::Bytes(bookmarks::open_file_err(
+                            bookmarks::classify_file_error(&error),
+                        )),
+                    },
+                );
             }
             11 | 13 | 14 => {
                 let task = files::FileTask::read(kind, handles, reader)?;
