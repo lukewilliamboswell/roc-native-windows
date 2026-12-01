@@ -45,6 +45,7 @@ Ui := [].{
 		accent : [SystemAccent, CustomAccent(Rgb)] ?? SystemAccent,
 		palette : [SystemPalette, CustomPalette({ light : Tokens, dark : Tokens })] ?? SystemPalette,
 		caption : [SystemCaption, AccentCaption, CustomCaption(Rgb)] ?? SystemCaption,
+		font : TextFont ?? SystemFont,
 	}
 
 	WindowTitle := [AppTitle, Title(Str)]
@@ -225,17 +226,21 @@ Ui := [].{
 	## An optional ICO asset beside a command's text.
 	CommandIcon := [NoIcon, IconAsset(Str)]
 
+	## Visual emphasis for push buttons.
+	ButtonEmphasis : [Standard, Accent, Subtle]
+
 	## A button's action and enabled state.
 	ButtonProps(ctx) := {
 		on_press : HandlerOf(ctx, Engine.Click),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		enter_action : [Standard, WindowDefault] ?? Standard,
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
-		emphasis : [Standard, Accent] ?? Standard,
+		emphasis : ButtonEmphasis ?? Standard,
 	}
 
 	## A push button. Accent emphasis fills it with the window accent as the
-	## primary action; contrast themes draw it natively.
+	## primary action; Subtle draws a quiet borderless action; contrast themes
+	## draw it natively.
 	button : Signal(ctx, Str), ButtonProps(ctx) -> Elem(ctx)
 	button = |title, props|
 		Engine.element(
@@ -243,7 +248,7 @@ Ui := [].{
 			[
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr("window-default", bool_word(props.enter_action == WindowDefault)),
-				Engine.attr("emphasis", if (props.emphasis == Accent) "accent" else "standard"),
+				Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
 				Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
 				Engine.on_click(props.on_press),
 			],
@@ -256,6 +261,8 @@ Ui := [].{
 		text : Signal(ctx, Str),
 		on_result : HandlerOf(ctx, CopyResult),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
 	}
 
 	## A native command that copies the currently committed plain text once.
@@ -265,6 +272,8 @@ Ui := [].{
 		"ui-button",
 		[
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
+			Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
 			Engine.attr_s("host-copy", props.text),
 			Engine.on(
 				"host-copy-result",
@@ -933,12 +942,18 @@ Ui := [].{
 		on_files : Engine.FilesHandler(ctx),
 		selection : [SingleFile, MultipleFiles] ?? SingleFile,
 		filters : List(FileFilter) ?? [],
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
 	}
 
 	## Open the system file picker.
 	file_button : Signal(ctx, Str), FileButtonProps(ctx) -> Elem(ctx)
 	file_button = |title, props| {
 		base = [
+			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
+			Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
 			Engine.attr("multiple", bool_word(props.selection == MultipleFiles)),
 			Engine.on_files(Change, props.on_files),
 		]
@@ -1551,9 +1566,9 @@ progress_word = |state|
 		Determinate({ completed, total }) => "${completed.min(total).to_str()}/${total.to_str()}"
 	}
 
-## Encode `scheme;accent;palette;caption` for the host. Each field is
-## `system` or a value: `light`/`dark`, `r,g,b`, six `/`-separated colors
-## (light window, surface, text, then dark), or `accent`/`r,g,b`.
+## Encode `scheme;accent;palette;caption` (and optional `;packaged|face|family|asset`)
+## for the host. Each field is `system` or a value: `light`/`dark`, `r,g,b`, six
+## `/`-separated colors (light window, surface, text, then dark), or `accent`/`r,g,b`.
 appearance_word : Ui.AppearanceProps -> Str
 appearance_word = |appearance| {
 	scheme = match appearance.scheme {
@@ -1574,18 +1589,104 @@ appearance_word = |appearance| {
 		AccentCaption => "accent"
 		CustomCaption(rgb) => rgb_word(rgb)
 	}
-	"${scheme};${accent};${palette};${caption}"
+	base = "${scheme};${accent};${palette};${caption}"
+	match appearance.font {
+		SystemFont => base
+		PackagedFont(props) => "${base};packaged|${face_word(props.face)}|${escape_appearance_part(props.family)}|${escape_appearance_part(props.asset)}"
+	}
 }
+
+button_emphasis_word : Ui.ButtonEmphasis -> Str
+button_emphasis_word = |emphasis| match emphasis {
+	Standard => "standard"
+	Accent => "accent"
+	Subtle => "subtle"
+}
+
+face_word : [Regular, Bold, Italic, BoldItalic] -> Str
+face_word = |face| match face {
+	Regular => "regular"
+	Bold => "bold"
+	Italic => "italic"
+	BoldItalic => "bold-italic"
+}
+
+escape_appearance_part : Str -> Str
+escape_appearance_part = |text|
+	text
+		.replace_each("%", "%25")
+		.replace_each(";", "%3B")
+		.replace_each("|", "%7C")
 
 rgb_word : Ui.Rgb -> Str
 rgb_word = |rgb| "${rgb.red.to_str()},${rgb.green.to_str()},${rgb.blue.to_str()}"
 
+## Default appearance encodes to four system fields without a font segment.
 expect appearance_word({}) == "system;system;system;system"
+
+## Custom dark scheme, accent, and accent caption encode to four fields.
 expect appearance_word({ scheme: Dark, accent: CustomAccent({ red: 1, green: 2, blue: 3 }), caption: AccentCaption }) == "dark;1,2,3;system;accent"
+
+## Custom light/dark palette tokens and custom caption encode cleanly.
 expect {
 	tokens = |n| { window: { red: n, green: n, blue: n }, surface: { red: n, green: 0, blue: 0 }, text: { red: 0, green: 0, blue: n } }
 	word = appearance_word({ scheme: Light, palette: CustomPalette({ light: tokens(9), dark: tokens(8) }), caption: CustomCaption({ red: 4, green: 5, blue: 6 }) })
 	word == "light;system;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6"
+}
+
+## Packaged appearance fonts append a fifth segment with percent-escaped family and asset.
+expect {
+	plain = appearance_word({
+		scheme: Dark,
+		font: PackagedFont({ asset: "fonts/App-Regular.ttf", family: "App Sans" }),
+	})
+	escaped = appearance_word({
+		font: PackagedFont({
+			asset: "fonts/100%|semi;bold.ttf",
+			family: "A|B;C%D",
+			face: BoldItalic,
+		}),
+	})
+	plain == "dark;system;system;system;packaged|regular|App Sans|fonts/App-Regular.ttf"
+		and escaped == "system;system;system;system;packaged|bold-italic|A%7CB%3BC%25D|fonts/100%25%7Csemi%3Bbold.ttf"
+}
+
+## Button emphasis maps Standard, Accent, and Subtle to wire words.
+expect [Standard, Accent, Subtle].map(button_emphasis_word) == ["standard", "accent", "subtle"]
+
+## Button, copy_button, and file_button accept defaulted props and explicit emphasis, icon, and enabled options.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_press = local.set_value(|_, _| {})
+			on_result = local.set_value(|_, _| {})
+			on_files = local.set_value(|_, _| {})
+			standard = Ui.button(Engine.const("Save"), { on_press: on_press })
+			subtle = Ui.button(Engine.const("Cancel"), { on_press, emphasis: Subtle })
+			copy = Ui.copy_button(
+				Engine.const("Copy"),
+				{
+					text: Engine.const("value"),
+					on_result,
+					icon: Engine.const(IconAsset("copy.ico")),
+					emphasis: Accent,
+				},
+			)
+			file_default = Ui.file_button(Engine.const("Open"), { on_files: on_files })
+			file_styled = Ui.file_button(
+				Engine.const("Browse"),
+				{
+					on_files,
+					enabled: Engine.const(Bool.False),
+					icon: Engine.const(IconAsset("open.ico")),
+					emphasis: Subtle,
+				},
+			)
+			Ui.vstack({}, [standard, subtle, copy, file_default, file_styled])
+		},
+	)
+	Bool.True
 }
 
 command_icon_path : Ui.CommandIcon -> Str
@@ -1681,15 +1782,7 @@ font_attrs = |font| match font {
 	PackagedFont(props) => [
 		Engine.attr("font-asset", props.asset),
 		Engine.attr("font-family", props.family),
-		Engine.attr(
-			"font-face",
-			match props.face {
-				Regular => "regular"
-				Bold => "bold"
-				Italic => "italic"
-				BoldItalic => "bold-italic"
-			},
-		),
+		Engine.attr("font-face", face_word(props.face)),
 	]
 }
 

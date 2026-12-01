@@ -163,6 +163,9 @@ impl Surface {
         if matches!(kind, "image" | "list-view" | "progress-bar") {
             return Some(view.props.label.clone());
         }
+        if view.kind.is_button_class() {
+            return Some(view.props.caption.clone());
+        }
         Some(window_text(view.handle))
     }
 
@@ -202,6 +205,9 @@ impl Surface {
             .views
             .get(&key)
             .ok_or("locator is not a native control")?;
+        if view.kind.is_button_class() {
+            return Ok(view.props.caption.clone());
+        }
         Ok(view.read_edit())
     }
 

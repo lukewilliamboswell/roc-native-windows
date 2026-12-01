@@ -3,7 +3,7 @@
 use super::collection::{Delta, common_ends};
 use crate::Result;
 use crate::view::Control;
-use crate::win32::wide;
+use crate::win32::{escape_mnemonic, wide};
 use crate::wire::{Key, Kind, Tree};
 use crate::work::Op;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -479,7 +479,7 @@ impl Choices {
             for (index, item) in self.items.iter().enumerate() {
                 let style = BS_AUTORADIOBUTTON as u32 | if index == 0 { WS_GROUP } else { 0 };
                 let radio = crate::win32::child(group, font, 0, w!("BUTTON"), style)?;
-                let label = wide(&item.label);
+                let label = wide(&escape_mnemonic(&item.label));
                 // This child belongs to group and copies the label.
                 crate::native::set_text(radio, &label);
                 // A new radio starts enabled.
@@ -507,7 +507,7 @@ impl Choices {
             let radio = self.radios[index];
             if old.label != new.label {
                 // This child belongs to group and copies the label.
-                crate::native::set_text(radio, &wide(&new.label));
+                crate::native::set_text(radio, &wide(&escape_mnemonic(&new.label)));
             }
             let enabled = group_enabled && new.enabled;
             if self.radio_enabled[index] != enabled {

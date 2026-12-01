@@ -876,7 +876,7 @@ mod native {
                 let id = wanted.id;
                 let inherited_appearance = wanted
                     .owner
-                    .map(|owner| self.mounted[&owner].surface.appearance());
+                    .map(|owner| self.mounted[&owner].surface.appearance().clone());
                 let title = self.title_for(&wanted).to_owned();
                 if !self.mounted.contains_key(&id) {
                     let window = if let Some(owner) = wanted.owner {
@@ -934,6 +934,7 @@ mod native {
                     || tree.node(id).subtree_revision() > window.synced
                     || window.surface.rasters_pending()
                     || inherited_appearance
+                        .as_ref()
                         .is_some_and(|appearance| appearance != window.surface.appearance());
                 if !stale {
                     self.order.push(id);
@@ -944,7 +945,7 @@ mod native {
                     window.declaration.wrapper,
                     window.declaration.content,
                 )?;
-                let appearance = inherited_appearance.unwrap_or(chrome.appearance);
+                let appearance = inherited_appearance.unwrap_or_else(|| chrome.appearance.clone());
                 let scopes = self.plans.scopes().unwrap();
                 let views_changed = match changes {
                     Some(changes) => window

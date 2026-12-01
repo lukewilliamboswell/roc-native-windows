@@ -59,6 +59,7 @@ const LEAVES: &[&str] = &[
 const WORDS: &[&str] = &[
     "",
     "Save",
+    "Save & Close",
     "Row",
     "Notifications",
     "A much longer caption that wraps",
@@ -330,7 +331,7 @@ impl Gen {
             ("ui-text" | "ui-status-text", _) => {
                 ("text-style", pick(rng, &["", "title", "caption"]))
             }
-            ("ui-button", 0) => ("emphasis", pick(rng, &["", "accent"])),
+            ("ui-button", 0) => ("emphasis", pick(rng, &["", "accent", "subtle"])),
             ("ui-checkbox" | "ui-toggle-switch", 0) => ("title", Some(self.word())),
             ("ui-checkbox" | "ui-toggle-switch", 1) => ("checked", flag(&mut self.rng)),
             ("ui-slider", 0) => ("value", number(rng, -10, 110)),

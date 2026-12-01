@@ -36,13 +36,15 @@ use crate::native;
 use crate::raster::Pixels;
 use crate::shader::{self, Inputs as ShaderInputs, ShaderView};
 use crate::style::{
-    Appearance,
+    Appearance, AppearanceFont, ButtonEmphasis,
     native::{FontRole, Fonts, Paint, Palette, PanelBorder, PanelSurface, StyledWindow},
 };
 use crate::surface_input::native as surface_input;
 use crate::theme::{self, Brushes, ControlTheme};
 use crate::typeface::{FontRegistry, PackagedFont, Typeface};
-use crate::win32::{APPLY_PENDING_EDIT, child, set_text, text_width, wide, window_text};
+use crate::win32::{
+    APPLY_PENDING_EDIT, child, escape_mnemonic, set_text, text_width, wide, window_text,
+};
 use crate::window_chrome::{WindowDeclaration, native::StatusBar};
 use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree, enabled_flag};
 use crate::work::{self, Op};
@@ -59,10 +61,10 @@ use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_INDETERMINATE, BST_UNCHECKED, CCM_SETUNICODEFORMAT, CCS_NODIVIDER,
     CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL,
     GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_WRAPABLE,
-    TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETTEXTCOLOR,
-    TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
-    WC_TABCONTROLW, WC_TREEVIEWW,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TB_AUTOSIZE, TBSTYLE_FLAT, TBSTYLE_LIST,
+    TBSTYLE_WRAPABLE, TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR,
+    TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT,
+    TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -137,6 +139,24 @@ impl Control {
             _ => return Err(format!("unsupported native control {tag}")),
         };
         Ok(Some(control))
+    }
+
+    pub(crate) fn is_push_button(self) -> bool {
+        matches!(self, Self::Button | Self::FileButton | Self::FolderButton)
+    }
+
+    pub(crate) fn is_button_class(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::FileButton
+                | Self::FolderButton
+                | Self::Checkbox
+                | Self::ToggleSwitch
+                | Self::AggregateCheckbox
+                | Self::FileDropTarget
+                | Self::RadioGroup
+        )
     }
 
     pub(crate) fn is_checkbox(self) -> bool {
@@ -364,11 +384,90 @@ struct Props {
     enabled: bool,
     check_state: u32,
     window_default: bool,
-    accent: bool,
+    emphasis: ButtonEmphasis,
     command_icon: String,
     editable: bool,
     ellipsize: bool,
     civil: Option<CivilValue>,
+}
+
+/// App-wide packaged font handles resolved for the five UI text roles.
+/// `FontRole::Monospace` intentionally stays Consolas.
+pub(super) struct AppFonts {
+    body: PackagedFont,
+    caption: PackagedFont,
+    heading: PackagedFont,
+    title: PackagedFont,
+    display: PackagedFont,
+}
+
+impl AppFonts {
+    pub(super) fn resolve(
+        window: HWND,
+        assets: &Path,
+        fonts: &Fonts,
+        registry: &FontRegistry,
+        requested: &AppearanceFont,
+    ) -> Option<Self> {
+        let typeface = Typeface::new(
+            requested.asset.clone(),
+            requested.family.clone(),
+            requested.face.clone(),
+        );
+        let mut reg = registry.borrow_mut();
+        let body = reg.font(
+            window,
+            assets,
+            &typeface,
+            fonts.packaged_metrics(FontRole::Body),
+        )?;
+        let caption = reg.font(
+            window,
+            assets,
+            &typeface,
+            fonts.packaged_metrics(FontRole::Caption),
+        )?;
+        let heading = reg.font(
+            window,
+            assets,
+            &typeface,
+            fonts.packaged_metrics(FontRole::Heading),
+        )?;
+        let title = reg.font(
+            window,
+            assets,
+            &typeface,
+            fonts.packaged_metrics(FontRole::Title),
+        )?;
+        let display = reg.font(
+            window,
+            assets,
+            &typeface,
+            fonts.packaged_metrics(FontRole::Display),
+        )?;
+        Some(Self {
+            body,
+            caption,
+            heading,
+            title,
+            display,
+        })
+    }
+
+    pub(super) fn body(&self) -> HFONT {
+        self.body.handle()
+    }
+
+    pub(super) fn get(&self, role: FontRole) -> Option<&PackagedFont> {
+        match role {
+            FontRole::Body => Some(&self.body),
+            FontRole::Caption => Some(&self.caption),
+            FontRole::Heading => Some(&self.heading),
+            FontRole::Title => Some(&self.title),
+            FontRole::Display => Some(&self.display),
+            FontRole::Monospace => None,
+        }
+    }
 }
 
 impl View {
@@ -381,6 +480,9 @@ impl View {
     fn new(window: HWND, font: HFONT, kind: Control) -> Result<Self> {
         let (ex, class, style) = kind.class();
         let handle = child(window, font, ex, class, style)?;
+        if matches!(kind, Control::ListBox | Control::ComboBox) {
+            theme::owner_draw_heights(handle, font, kind == Control::ComboBox);
+        }
         if kind == Control::TreeView {
             // SAFETY: Configure wide notifications before inserting any items.
             unsafe { SendMessageW(handle, CCM_SETUNICODEFORMAT, 1, 0) };
@@ -521,6 +623,10 @@ impl View {
             civil.font(font);
         }
         native::set_font(self.handle, font, false);
+        if self.kind == Control::Toolbar {
+            // SAFETY: The toolbar HWND is live on this thread.
+            unsafe { SendMessageW(self.handle, TB_AUTOSIZE, 0, 0) };
+        }
         if matches!(self.kind, Control::ListBox | Control::ComboBox) {
             theme::owner_draw_heights(self.handle, font, self.kind == Control::ComboBox);
         }
@@ -532,18 +638,20 @@ impl View {
     fn rebuild_text_font(
         &mut self,
         fonts: &Fonts,
+        app_fonts: Option<&AppFonts>,
         registrations: &FontRegistry,
         assets: &Path,
         caption: &str,
     ) {
-        let packaged = self.typeface.as_ref().and_then(|requested| {
-            registrations.borrow_mut().font(
+        let packaged = match &self.typeface {
+            Some(requested) => registrations.borrow_mut().font(
                 self.handle,
                 assets,
                 requested,
                 fonts.packaged_metrics(self.font_role),
-            )
-        });
+            ),
+            None => app_fonts.and_then(|app| app.get(self.font_role)).cloned(),
+        };
         let next = self.resolve_text_font(fonts, packaged.as_ref(), caption);
         self.set_text_font(next);
         self.packaged_font = packaged;
@@ -590,6 +698,8 @@ impl View {
                 if !desired.editable || !edit_is_active(self.handle) {
                     self.write_edit(&desired.caption);
                 }
+            } else if self.kind.is_button_class() {
+                set_text(self.handle, &escape_mnemonic(&desired.caption));
             } else if self.kind != Control::Edit || window_text(self.handle) != desired.caption {
                 set_text(self.handle, &desired.caption);
             }
@@ -718,6 +828,7 @@ pub(crate) struct Surface {
     taskbar_progress: Progress,
     font: HFONT,
     fonts: Fonts,
+    ui_fonts: Option<AppFonts>,
     font_registry: FontRegistry,
     appearance: Appearance,
     palette: Palette,
@@ -792,9 +903,10 @@ impl Surface {
             taskbar_progress: Progress::Idle,
             font: fonts.get(FontRole::Body),
             fonts,
+            ui_fonts: None,
             font_registry,
-            appearance,
             palette: Palette::new(&appearance, window),
+            appearance,
             brushes: Brushes::default(),
             framed: None,
             repaint: false,
@@ -1279,11 +1391,28 @@ impl Surface {
         // SAFETY: WM_DPICHANGED names our live root HWND.
         let dpi = unsafe { GetDpiForWindow(self.window) }.max(96);
         let fonts = Fonts::new(dpi, self.preferences.text_scale)?;
-        let font = fonts.get(FontRole::Body);
+        let ui_fonts = self.appearance.font.as_ref().and_then(|requested| {
+            AppFonts::resolve(
+                self.window,
+                &self.assets,
+                &fonts,
+                &self.font_registry,
+                requested,
+            )
+        });
+        let font = ui_fonts
+            .as_ref()
+            .map_or_else(|| fonts.get(FontRole::Body), AppFonts::body);
         for view in self.views.values_mut() {
             if view.kind == Control::Text {
-                let caption = window_text(view.handle);
-                view.rebuild_text_font(&fonts, &self.font_registry, &self.assets, &caption);
+                let caption = view.props.caption.clone();
+                view.rebuild_text_font(
+                    &fonts,
+                    ui_fonts.as_ref(),
+                    &self.font_registry,
+                    &self.assets,
+                    &caption,
+                );
             } else {
                 view.font(font);
             }
@@ -1296,11 +1425,12 @@ impl Surface {
         }
         self.font = font;
         self.fonts = fonts;
+        self.ui_fonts = ui_fonts;
         for (&key, view) in &mut self.views {
             if let Some(toolbar) = &mut view.toolbar {
                 toolbar.sync(view.handle, tree, key, &self.assets, dpi)?;
             }
-            if view.kind == Control::Button {
+            if view.kind.is_push_button() {
                 view.button_icon
                     .sync(view.handle, &self.assets, &view.props.command_icon, dpi);
             }
@@ -1356,8 +1486,13 @@ impl Surface {
         self.dpi_changed(tree)
     }
 
-    pub(crate) fn appearance(&self) -> Appearance {
-        self.appearance
+    pub(crate) fn appearance(&self) -> &Appearance {
+        &self.appearance
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_assets(&mut self, assets: PathBuf) {
+        self.assets = assets;
     }
 
     pub(crate) fn clear_children(&mut self) {

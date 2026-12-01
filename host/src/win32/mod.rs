@@ -12,6 +12,7 @@ pub(crate) mod resources;
 
 use crate::Result;
 use crate::native;
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -58,6 +59,16 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
         .map(|word| if word == 0 { 0xfffd } else { word })
         .chain([0])
         .collect()
+}
+
+/// Escape `&` as `&&` so Win32 `BUTTON`-class controls display literal `&`
+/// characters instead of consuming them as mnemonic prefixes.
+pub(crate) fn escape_mnemonic(text: &str) -> Cow<'_, str> {
+    if text.contains('&') {
+        Cow::Owned(text.replace('&', "&&"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 pub(crate) fn set_text(hwnd: HWND, text: &str) {
@@ -137,4 +148,23 @@ pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
         DragFinish(drop);
     }
     (client.then_some(point), paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_mnemonic_borrows_plain_text_and_doubles_ampersands() {
+        assert!(matches!(escape_mnemonic("Save"), Cow::Borrowed("Save")));
+        assert!(matches!(escape_mnemonic(""), Cow::Borrowed("")));
+        assert_eq!(
+            escape_mnemonic("Formats & Leading Zeroes"),
+            Cow::<str>::Owned("Formats && Leading Zeroes".into())
+        );
+        assert_eq!(
+            escape_mnemonic("A & B && C"),
+            Cow::<str>::Owned("A && B &&&& C".into())
+        );
+    }
 }
