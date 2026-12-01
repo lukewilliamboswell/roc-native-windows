@@ -543,6 +543,9 @@ impl Source for Nodes<'_> {
         if tag == "ui-dialog" {
             return Item::Skip;
         }
+        if tag == "ui-spacer" {
+            return Item::Spacer;
+        }
         let surface = Font(self.font as usize);
         let Some(view) = self.views.get(&key) else {
             let default_spacing = if tag == "ui-tab-panel" { 0 } else { 8 };
@@ -551,6 +554,7 @@ impl Source for Nodes<'_> {
                 padding: number(node, "padding", 0),
                 spacing: number(node, "spacing", default_spacing),
                 stack_below: number(node, "stack-below", 0),
+                align: Align::parse(node.attr("align")),
                 children: node.children.as_slice(),
             };
         };
@@ -616,8 +620,16 @@ impl Source for Nodes<'_> {
             Control::TreeView => Natural::Tree {
                 rows: number(node, "visible-rows", 8),
             },
-            Control::Image | Control::ShaderView => Natural::Fixed {
-                width: number(node, "width", 128),
+            Control::Image => Natural::Fixed {
+                width: Some(number(node, "width", 128)),
+                height: number(node, "height", 96),
+            },
+            Control::ShaderView => Natural::Fixed {
+                width: if node.attr("width") == Some("fill") {
+                    None
+                } else {
+                    Some(number(node, "width", 128))
+                },
                 height: number(node, "height", 96),
             },
             Control::Tabs | Control::Panel | Control::FileDropTarget => Natural::Container,
@@ -646,7 +658,9 @@ impl Source for Nodes<'_> {
     }
 
     fn flex(&self, key: Key) -> bool {
-        self.tree.node(key).attr("fill").is_some_and(enabled_flag)
+        let node = self.tree.node(key);
+        matches!(&node.kind, Kind::Element(tag) if tag == "ui-spacer")
+            || node.attr("fill").is_some_and(enabled_flag)
             || self
                 .views
                 .get(&key)

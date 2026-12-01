@@ -54,6 +54,7 @@ const LEAVES: &[&str] = &[
     "ui-list-view",
     "ui-tree-view",
     "ui-image",
+    "ui-spacer",
 ];
 const WORDS: &[&str] = &[
     "",
@@ -301,13 +302,24 @@ impl Gen {
         let flag = |rng: &mut Rng| pick(rng, &["", "true", "false"]);
         let number = |rng: &mut Rng, low: i32, high: i32| Some(rng.range(low, high).to_string());
         let rng = &mut self.rng;
-        Some(match (tag, rng.below(4)) {
+        Some(match (tag, rng.below(5)) {
             ("ui-vstack" | "ui-hstack", 0) => ("padding", number(rng, 0, 16)),
             ("ui-vstack" | "ui-hstack", 1) => ("spacing", number(rng, 0, 12)),
             ("ui-hstack", 2) => ("stack-below", number(rng, 0, 900)),
-            ("ui-panel", 0) => ("accent-tint", flag(rng)),
-            ("ui-panel", 1) => ("outline", flag(rng)),
+            ("ui-vstack" | "ui-hstack", 4) => (
+                "align",
+                pick(rng, &["", "start", "center", "end", "stretch"]),
+            ),
+            ("ui-panel", 0) => (
+                "surface",
+                pick(
+                    rng,
+                    &["", "inset", "elevated", "accent-tint", "transparent"],
+                ),
+            ),
+            ("ui-panel", 1) => ("border", pick(rng, &["", "none", "subtle", "outline"])),
             ("ui-panel", 2) => ("padding", number(rng, 0, 16)),
+            ("ui-panel", 4) => ("radius", number(rng, 0, 16)),
             ("ui-text" | "ui-status-text", 0) => {
                 ("text-tone", pick(rng, &["", "secondary", "accent"]))
             }

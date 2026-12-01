@@ -29,7 +29,7 @@ use crate::display_preferences::DisplayPreferences;
 #[cfg(test)]
 use crate::layout::Placement;
 use crate::layout::{
-    Cached, Change, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Source,
+    Align, Cached, Change, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Source,
     TextCache, TextId, scale,
 };
 use crate::native;
@@ -37,7 +37,7 @@ use crate::raster::Pixels;
 use crate::shader::{self, Inputs as ShaderInputs, ShaderView};
 use crate::style::{
     Appearance,
-    native::{FontRole, Fonts, Paint, Palette, StyledWindow},
+    native::{FontRole, Fonts, Paint, Palette, PanelBorder, PanelSurface, StyledWindow},
 };
 use crate::surface_input::native as surface_input;
 use crate::theme::{self, Brushes, ControlTheme};
@@ -104,8 +104,8 @@ pub(crate) enum Control {
 impl Control {
     fn from_tag(tag: &str) -> Result<Option<Self>> {
         let control = match tag {
-            "" | "ui-vstack" | "ui-hstack" | "ui-window-content" | "ui-dialog-content"
-            | "ui-tab-panel" | "ui-image-raster" => {
+            "" | "ui-vstack" | "ui-hstack" | "ui-spacer" | "ui-window-content"
+            | "ui-dialog-content" | "ui-tab-panel" | "ui-image-raster" => {
                 return Ok(None);
             }
             "ui-window" => return Err("Ui.window must be the single outermost element".into()),

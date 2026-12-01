@@ -110,13 +110,44 @@ pub(crate) enum Natural {
     Tree {
         rows: i32,
     },
-    /// Images and shader views.
+    /// Images and shader views. `width: None` fills the available width.
     Fixed {
-        width: i32,
+        width: Option<i32>,
         height: i32,
     },
     /// A container with nothing to contain, such as tabs without a page.
     Container,
+}
+
+/// Cross-axis alignment of children inside a stack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Align {
+    #[default]
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+impl Align {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("center") => Self::Center,
+            Some("end") => Self::End,
+            Some("stretch") => Self::Stretch,
+            _ => Self::Start,
+        }
+    }
+}
+
+/// Cross-axis stretch imposed by a parent stack with `Align::Stretch`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stretch {
+    /// Stretch width to `max_width` (from a column with `Align::Stretch`).
+    width: bool,
+    /// Stretch panel / drop-target height to at least this height (from a row with `Align::Stretch`).
+    min_height: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +180,8 @@ pub(crate) struct Leaf<'a> {
 pub(crate) enum Item<'a> {
     /// Text nodes and dialogs take no room.
     Skip,
+    /// A transparent flexible spacer that absorbs leftover space along a stack's main axis.
+    Spacer,
     /// A panel around its first child. `padding` is in DIPs.
     Panel {
         padding: i32,
@@ -174,6 +207,7 @@ pub(crate) enum Item<'a> {
         padding: i32,
         spacing: i32,
         stack_below: i32,
+        align: Align,
         children: &'a [Key],
     },
 }
@@ -248,6 +282,7 @@ struct Record {
     x: i32,
     y: i32,
     max_width: i32,
+    stretch: Stretch,
     size: Size,
     /// Its own placement and the one before it, for nodes that have one.
     own: Option<(Placement, Option<Key>)>,
@@ -391,7 +426,7 @@ impl Memo {
             .and_then(|record| record.own)
             .map(|own| own.0);
         match source.item(key) {
-            Item::Skip => {}
+            Item::Skip | Item::Spacer => {}
             Item::Leaf(_) => out.extend(own),
             Item::Panel { child, .. } => {
                 if let Some(child) = child {
@@ -509,7 +544,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         if let Some(size) = self.settle(root, max_width, out) {
             return (size.width, size.height);
         }
-        let size = self.place(root, ROOT, max_width, 0, 0, out);
+        let size = self.place(root, ROOT, max_width, 0, 0, Stretch::default(), out);
         self.memo.discard_stale();
         (size.width, size.height)
     }
@@ -541,6 +576,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         for &leaf in &leaves {
             let record = self.memo.placed.get(&leaf)?;
             if record.own.is_none()
+                || record.stretch != Stretch::default()
                 || !matches!(self.source.item(leaf), Item::Leaf(_))
                 || self.memo.evicted.contains(&leaf)
             {
@@ -598,7 +634,15 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 parent: record.parent,
                 index: record.index,
             };
-            self.place(leaf, link, record.max_width, record.x, record.y, out);
+            self.place(
+                leaf,
+                link,
+                record.max_width,
+                record.x,
+                record.y,
+                record.stretch,
+                out,
+            );
         }
         for key in above {
             self.memo.dirty.remove(&key);
@@ -655,13 +699,14 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             return hit;
         }
         let item = self.source.item(key);
-        let (size, parts, _) = self.eval(key, &item, max_width, None);
+        let (size, parts, _) = self.eval(key, &item, max_width, Stretch::default(), None);
         self.remember(key, max_width, size, parts)
     }
 
     /// Place `key` at `(x, y)` within `max_width`, appending the placements
     /// in its subtree that changed. A clean node at its last point, width
     /// and place in tab order keeps its subtree as it is.
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
         key: Key,
@@ -669,6 +714,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         max_width: i32,
         x: i32,
         y: i32,
+        stretch: Stretch,
         out: &mut Vec<Change>,
     ) -> Size {
         let before = self.prev;
@@ -676,8 +722,11 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let record = self.memo.placed.get(&key).copied();
         let in_order =
             record.is_some_and(|record| record.parent == link.parent && record.before == before);
-        let old =
-            record.filter(|record| record.parent == link.parent && record.max_width == max_width);
+        let old = record.filter(|record| {
+            record.parent == link.parent
+                && record.max_width == max_width
+                && record.stretch == stretch
+        });
         let at_rest = old.is_some_and(|record| (record.x, record.y) == (x, y));
         if let Some(record) = old
             && dirty.is_none()
@@ -698,31 +747,50 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let whole = matches!(dirty, Some(Dirty::Whole)) || old.is_none();
         let item = self.source.item(key);
         let (size, own) = match &item {
-            Item::Leaf(_) | Item::Skip => {
+            Item::Leaf(_) | Item::Skip | Item::Spacer => {
                 let measured = self.measured(key, max_width);
-                let own = matches!(item, Item::Leaf(_)).then(|| {
+                let (size, own) = if matches!(item, Item::Leaf(_)) {
                     let parts = measured.parts;
+                    let width = if stretch.width {
+                        max_width
+                    } else {
+                        measured.size.width
+                    };
+                    let size = Size {
+                        width,
+                        height: measured.size.height,
+                        rigid: measured.size.rigid && !stretch.width,
+                    };
                     let placement = Placement {
                         key,
                         x,
                         y,
-                        width: measured.size.width,
-                        height: measured.size.height,
+                        width: size.width,
+                        height: size.height,
                         label_height: parts.label_height,
                         detail_height: parts.detail_height,
                         chooser_width: parts.chooser_width,
                         chooser_height: parts.chooser_height,
                     };
-                    self.emit(key, placement, dirty.is_some(), out)
-                });
-                (measured.size, own)
+                    (size, Some(self.emit(key, placement, dirty.is_some(), out)))
+                } else {
+                    (measured.size, None)
+                };
+                (size, own)
             }
             &Item::Stack {
                 row,
                 padding,
+                align,
                 children,
                 ..
-            } if !row && at_rest && in_order && self.replay == 0 => {
+            } if !row
+                && align == Align::Start
+                && stretch == Stretch::default()
+                && at_rest
+                && in_order
+                && self.replay == 0 =>
+            {
                 let sparse = match dirty {
                     Some(Dirty::Children(changed)) => old
                         .and_then(|old| self.sparse(key, changed, children, old, padding, x, out)),
@@ -732,18 +800,22 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     Some(size) => (size, None),
                     None => {
                         let (size, _, own) =
-                            self.eval(key, &item, max_width, Some((x, y, out, whole)));
+                            self.eval(key, &item, max_width, stretch, Some((x, y, out, whole)));
                         (size, own)
                     }
                 }
             }
             _ => {
-                let (size, _, own) = self.eval(key, &item, max_width, Some((x, y, out, whole)));
+                let (size, _, own) =
+                    self.eval(key, &item, max_width, stretch, Some((x, y, out, whole)));
                 (size, own)
             }
         };
         self.replay -= u32::from(replay);
-        if !matches!(item, Item::Leaf(_) | Item::Skip) && self.lookup(key, max_width).is_none() {
+        if !matches!(item, Item::Leaf(_) | Item::Skip | Item::Spacer)
+            && stretch == Stretch::default()
+            && self.lookup(key, max_width).is_none()
+        {
             self.remember(key, max_width, size, Parts::default());
         }
         let last = if self.prev == before { None } else { self.prev };
@@ -769,6 +841,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 x,
                 y,
                 max_width,
+                stretch,
                 size,
                 own,
                 before,
@@ -886,7 +959,15 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 parent: Some(key),
                 index,
             };
-            let size = self.place(child, link, inner, x + padding, record.y + delta, out);
+            let size = self.place(
+                child,
+                link,
+                inner,
+                x + padding,
+                record.y + delta,
+                Stretch::default(),
+                out,
+            );
             delta += size.height - record.size.height;
             relink = self.prev != record.last.or(record.before);
             widest = widest.max(size.width);
@@ -928,6 +1009,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
     }
 
     /// Size a child, placing it too when `at` is given.
+    #[allow(clippy::too_many_arguments)]
     fn child(
         &mut self,
         key: Key,
@@ -935,10 +1017,11 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         max_width: i32,
         x: i32,
         y: i32,
+        stretch: Stretch,
         out: &mut Option<&mut Vec<Change>>,
     ) -> Size {
         match out {
-            Some(out) => self.place(key, link, max_width, x, y, out),
+            Some(out) => self.place(key, link, max_width, x, y, stretch, out),
             None => self.measured(key, max_width).size,
         }
     }
@@ -951,6 +1034,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         key: Key,
         item: &Item<'_>,
         max_width: i32,
+        stretch: Stretch,
         at: Option<(i32, i32, &mut Vec<Change>, bool)>,
     ) -> (Size, Parts, Option<(Placement, Option<Key>)>) {
         crate::work::count(crate::work::Op::LayoutVisit);
@@ -960,7 +1044,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         };
         let none = Parts::default();
         match item {
-            Item::Skip => (
+            Item::Skip | Item::Spacer => (
                 Size {
                     width: 0,
                     height: 0,
@@ -987,20 +1071,28 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                             parent: Some(key),
                             index: 0,
                         };
-                        self.child(child, link, inner, x + padding, y + padding, &mut out)
+                        self.child(
+                            child,
+                            link,
+                            inner,
+                            x + padding,
+                            y + padding,
+                            Stretch::default(),
+                            &mut out,
+                        )
                     },
                 );
                 let natural = content.width + padding * 2;
-                let width = if fill {
+                let width = if fill || stretch.width {
                     max_width
                 } else {
                     natural.min(max_width)
                 };
-                let height = content.height + padding * 2;
+                let height = (content.height + padding * 2).max(stretch.min_height);
                 let size = Size {
                     width,
                     height,
-                    rigid: content.rigid && !fill && natural <= max_width,
+                    rigid: content.rigid && !fill && !stretch.width && natural <= max_width,
                 };
                 let own = out.map(|out| {
                     #[cfg(test)]
@@ -1012,6 +1104,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         max_width,
                         padding,
                         Mode::Single,
+                        Align::Start,
                         0,
                         vec![(x + padding, y + padding, content.width, content.height)],
                     );
@@ -1043,10 +1136,18 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         index,
                     };
                     height += self
-                        .child(child, link, inner, x + inset, y + height, &mut out)
+                        .child(
+                            child,
+                            link,
+                            inner,
+                            x + inset,
+                            y + height,
+                            Stretch::default(),
+                            &mut out,
+                        )
                         .height;
                 }
-                height += inset;
+                height = (height + inset).max(stretch.min_height);
                 let own = out.map(|out| {
                     let placement = Placement {
                         key,
@@ -1102,6 +1203,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     page_width,
                     x + left + inset,
                     y + label_height + header + inset,
+                    Stretch::default(),
                     &mut out,
                 );
                 (
@@ -1126,6 +1228,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 padding,
                 spacing,
                 stack_below,
+                align,
                 children,
             } => {
                 let padding = self.dip(padding.clamp(0, 4096));
@@ -1140,7 +1243,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 let breakpoint = self.dip(stack_below.clamp(0, 4096));
                 if !row || max_width < breakpoint {
                     let size = self.column(
-                        key, &children, inner, padding, spacing, x, y, max_width, &mut out,
+                        key, &children, inner, padding, spacing, align, x, y, max_width, &mut out,
                     );
                     return (
                         Size {
@@ -1153,8 +1256,8 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 }
                 (
                     self.row(
-                        key, &children, inner, padding, spacing, x, y, max_width, breakpoint,
-                        &mut out,
+                        key, &children, inner, padding, spacing, align, x, y, max_width,
+                        breakpoint, &mut out,
                     ),
                     none,
                     None,
@@ -1171,31 +1274,53 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         inner: i32,
         padding: i32,
         spacing: i32,
+        align: Align,
         x: i32,
         y: i32,
         max_width: i32,
         breakpoint: i32,
         out: &mut Option<&mut Vec<Change>>,
     ) -> Size {
-        let _ = (key, max_width);
+        #[derive(Clone, Copy)]
+        enum RowKind {
+            Fixed,
+            ControlFlex,
+            Spacer,
+        }
+
         let count = i32::try_from(children.len()).unwrap_or(i32::MAX);
-        let mut room = (inner - spacing.saturating_mul((count - 1).max(0))).max(1);
+        let raw_room = inner - spacing.saturating_mul((count - 1).max(0));
         // Place fixed-size controls before distributing the leftover
-        // width to edit boxes, which benefit from stretching.
-        let flex: Vec<bool> = children
+        // width to flex controls and flexible spacers.
+        let kinds: Vec<RowKind> = children
             .iter()
-            .map(|&(_, child)| self.source.flex(child))
+            .map(|&(_, child)| {
+                if matches!(self.source.item(child), Item::Spacer) {
+                    RowKind::Spacer
+                } else if self.source.flex(child) {
+                    RowKind::ControlFlex
+                } else {
+                    RowKind::Fixed
+                }
+            })
             .collect();
-        let flex_count = flex.iter().filter(|&&flex| flex).count() as i32;
-        let mut rigid = flex_count == 0;
+        let spacer_count = kinds
+            .iter()
+            .filter(|kind| matches!(kind, RowKind::Spacer))
+            .count() as i32;
+        let control_flex_count = kinds
+            .iter()
+            .filter(|kind| matches!(kind, RowKind::ControlFlex))
+            .count() as i32;
+        let total_flex_count = spacer_count + control_flex_count;
+        let mut rigid = total_flex_count == 0;
         let preferred: Vec<i32> = children
             .iter()
-            .zip(&flex)
-            .map(|(&(_, child), &flex)| {
-                // A stretched child takes the leftover width, so its own
-                // width is never used. The reference measures it anyway;
-                // measuring is pure, so skipping it changes nothing.
-                if flex {
+            .zip(&kinds)
+            .map(|(&(_, child), &kind)| {
+                // Stretched controls and spacers take leftover width, so
+                // their own preferred width is never used.
+                if !matches!(kind, RowKind::Fixed) {
                     return 0;
                 }
                 if let Item::Leaf(Leaf {
@@ -1227,39 +1352,146 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             .collect();
         let fixed: i32 = preferred
             .iter()
-            .zip(&flex)
-            .filter(|&(_, &flex)| !flex)
+            .zip(&kinds)
+            .filter(|&(_, kind)| matches!(kind, RowKind::Fixed))
             .map(|(&width, _)| width)
             .fold(0, i32::saturating_add);
-        if fixed.saturating_add(flex_count.saturating_mul(self.dip(44))) > room {
-            let size = self.column(key, children, inner, padding, spacing, x, y, max_width, out);
+        let min_control = self.dip(44);
+        if raw_room < 0
+            || fixed.saturating_add(control_flex_count.saturating_mul(min_control)) > raw_room
+        {
+            let size = self.column(
+                key, children, inner, padding, spacing, align, x, y, max_width, out,
+            );
             return Size {
                 rigid: false,
                 ..size
             };
         }
-        let flex_width = if flex_count > 0 {
-            ((room - fixed) / flex_count).max(self.dip(44))
+        let leftover = (raw_room - fixed).max(0);
+        let (control_flex_width, spacer_width) = if total_flex_count == 0 {
+            (0, 0)
+        } else if spacer_count == 0 {
+            ((leftover / control_flex_count).max(min_control), 0)
+        } else if control_flex_count == 0 {
+            (0, leftover / spacer_count)
         } else {
-            0
+            let equal = leftover / total_flex_count;
+            if equal >= min_control {
+                (equal, equal)
+            } else {
+                (
+                    min_control,
+                    (leftover - control_flex_count * min_control).max(0) / spacer_count,
+                )
+            }
         };
+        let mut room = raw_room;
         let mut width = 0;
         let mut height = 0;
         #[cfg(test)]
         let mut rects = Vec::new();
-        for ((&(index, child), preferred), flex) in children.iter().zip(preferred).zip(flex) {
-            let available = if flex { flex_width } else { preferred }.min(room).max(1);
-            let cx = x + padding + width;
-            let link = Link {
-                parent: Some(key),
-                index,
-            };
-            let size = self.child(child, link, available, cx, y + padding, out);
-            #[cfg(test)]
-            rects.push((cx, y + padding, size.width, size.height));
-            width += size.width + spacing;
-            room = (room - size.width).max(1);
-            height = i32::max(height, size.height);
+        if align == Align::Start {
+            for ((&(index, child), preferred), kind) in children.iter().zip(preferred).zip(kinds) {
+                let cx = x + padding + width;
+                let link = Link {
+                    parent: Some(key),
+                    index,
+                };
+                let (used, child_height) = match kind {
+                    RowKind::Spacer => {
+                        let used = spacer_width.min(room);
+                        if let Some(out) = out.as_deref_mut() {
+                            self.place(child, link, 0, cx, y + padding, Stretch::default(), out);
+                        }
+                        (used, 0)
+                    }
+                    RowKind::ControlFlex | RowKind::Fixed => {
+                        let available = if matches!(kind, RowKind::ControlFlex) {
+                            control_flex_width
+                        } else {
+                            preferred
+                        }
+                        .min(room)
+                        .max(1);
+                        let size = self.child(
+                            child,
+                            link,
+                            available,
+                            cx,
+                            y + padding,
+                            Stretch::default(),
+                            out,
+                        );
+                        (size.width, size.height)
+                    }
+                };
+                #[cfg(test)]
+                rects.push((cx, y + padding, used, child_height));
+                width += used + spacing;
+                room = (room - used).max(0);
+                height = i32::max(height, child_height);
+            }
+        } else {
+            let mut entries = Vec::with_capacity(children.len());
+            for ((&(index, child), preferred), kind) in children.iter().zip(preferred).zip(kinds) {
+                let cx = x + padding + width;
+                let (available, used, child_height) = match kind {
+                    RowKind::Spacer => {
+                        let used = spacer_width.min(room);
+                        (0, used, 0)
+                    }
+                    RowKind::ControlFlex | RowKind::Fixed => {
+                        let available = if matches!(kind, RowKind::ControlFlex) {
+                            control_flex_width
+                        } else {
+                            preferred
+                        }
+                        .min(room)
+                        .max(1);
+                        let size = self.measured(child, available).size;
+                        (available, size.width, size.height)
+                    }
+                };
+                entries.push((index, child, kind, cx, available, used, child_height));
+                width += used + spacing;
+                room = (room - used).max(0);
+                height = i32::max(height, child_height);
+            }
+            if let Some(out) = out.as_deref_mut() {
+                for (index, child, kind, cx, available, used, child_height) in entries {
+                    let cy = match align {
+                        Align::Start | Align::Stretch => y + padding,
+                        Align::Center => y + padding + (height - child_height).max(0) / 2,
+                        Align::End => y + padding + (height - child_height).max(0),
+                    };
+                    let stretch = if align == Align::Stretch {
+                        Stretch {
+                            width: false,
+                            min_height: height,
+                        }
+                    } else {
+                        Stretch::default()
+                    };
+                    let link = Link {
+                        parent: Some(key),
+                        index,
+                    };
+                    let placed_height = match kind {
+                        RowKind::Spacer => {
+                            self.place(child, link, 0, cx, cy, Stretch::default(), out);
+                            0
+                        }
+                        RowKind::ControlFlex | RowKind::Fixed => {
+                            self.place(child, link, available, cx, cy, stretch, out)
+                                .height
+                        }
+                    };
+                    #[cfg(test)]
+                    rects.push((cx, cy, used, placed_height));
+                    let _ = (used, placed_height);
+                }
+            }
         }
         width = (width - spacing).max(0);
         let size = Size {
@@ -1277,6 +1509,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 max_width,
                 padding,
                 Mode::Row,
+                align,
                 spacing,
                 rects,
             );
@@ -1292,6 +1525,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         inner: i32,
         padding: i32,
         spacing: i32,
+        align: Align,
         x: i32,
         y: i32,
         max_width: i32,
@@ -1300,7 +1534,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let _ = (key, max_width);
         let mut width = 0;
         let mut height: i32 = 0;
-        let mut rigid = true;
+        let mut rigid = align == Align::Start || children.is_empty();
         #[cfg(test)]
         let mut rects = Vec::new();
         for &(index, child) in children {
@@ -1309,15 +1543,35 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 parent: Some(key),
                 index,
             };
-            let size = self.child(child, link, inner, x + padding, cy, out);
+            let stretch = Stretch {
+                width: align == Align::Stretch,
+                min_height: 0,
+            };
+            let cx = match align {
+                Align::Start | Align::Stretch => x + padding,
+                Align::Center => {
+                    let child_w = self.measured(child, inner).size.width;
+                    x + padding + (inner - child_w).max(0) / 2
+                }
+                Align::End => {
+                    let child_w = self.measured(child, inner).size.width;
+                    x + padding + (inner - child_w).max(0)
+                }
+            };
+            let size = self.child(child, link, inner, cx, cy, stretch, out);
             #[cfg(test)]
-            rects.push((x + padding, cy, size.width, size.height));
+            rects.push((cx, cy, size.width, size.height));
             height = height.saturating_add(size.height + spacing);
             width = i32::max(width, size.width);
             rigid &= size.rigid;
         }
+        let content_width = if !children.is_empty() && align != Align::Start {
+            width.max(inner)
+        } else {
+            width
+        };
         let size = Size {
-            width: width + padding * 2,
+            width: content_width + padding * 2,
             height: (height - spacing).max(0).saturating_add(padding * 2),
             rigid,
         };
@@ -1331,6 +1585,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 max_width,
                 padding,
                 Mode::Column,
+                align,
                 spacing,
                 rects,
             );
@@ -1478,7 +1733,14 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 m.tree_row_height(key).max(dip(16)) * rows.clamp(1, 100) + dip(4),
                 false,
             ),
-            Natural::Fixed { width, height } => (dip(width).max(1), dip(height).max(1), true),
+            Natural::Fixed {
+                width: Some(width),
+                height,
+            } => (dip(width).max(1), dip(height).max(1), true),
+            Natural::Fixed {
+                width: None,
+                height,
+            } => (max_width, dip(height).max(1), false),
             Natural::Container => unreachable!("containers lay out their content separately"),
         };
         (width.min(max_width), height, fixed && width <= max_width)
@@ -1684,6 +1946,7 @@ struct Frame {
     size: (i32, i32, i32, i32),
     padding: i32,
     mode: Mode,
+    align: Align,
     spacing: i32,
     children: Vec<(i32, i32, i32, i32)>,
 }
@@ -1700,6 +1963,7 @@ impl<S: Source, M: Measure> Layout<'_, S, M> {
         max_width: i32,
         padding: i32,
         mode: Mode,
+        align: Align,
         spacing: i32,
         children: Vec<(i32, i32, i32, i32)>,
     ) {
@@ -1709,6 +1973,7 @@ impl<S: Source, M: Measure> Layout<'_, S, M> {
             size: (x, y, size.width, size.height),
             padding,
             mode,
+            align,
             spacing,
             children,
         });

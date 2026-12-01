@@ -173,7 +173,7 @@ pub(crate) mod native {
     use windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-    use windows_sys::Win32::UI::HiDpi::SystemParametersInfoForDpi;
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -316,6 +316,50 @@ pub(crate) mod native {
     /// Fluent's dark window, layer and text colors.
     const DARK: (COLORREF, COLORREF, COLORREF) = (0x0020_2020, 0x00ff_ffff, 0x002b_2b2b);
 
+    /// Surface fill of a `Ui.panel`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum PanelSurface {
+        #[default]
+        Inset,
+        Elevated,
+        AccentTint,
+        Transparent,
+    }
+
+    impl PanelSurface {
+        pub(crate) fn parse(surface: Option<&str>, legacy_accent_tint: bool) -> Self {
+            match surface {
+                Some("elevated") => Self::Elevated,
+                Some("accent-tint") => Self::AccentTint,
+                Some("transparent") => Self::Transparent,
+                Some(_) => Self::Inset,
+                None if legacy_accent_tint => Self::AccentTint,
+                None => Self::Inset,
+            }
+        }
+    }
+
+    /// Border style of a `Ui.panel`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum PanelBorder {
+        #[default]
+        None,
+        Subtle,
+        Outline,
+    }
+
+    impl PanelBorder {
+        pub(crate) fn parse(border: Option<&str>, legacy_outline: bool) -> Self {
+            match border {
+                Some("subtle") => Self::Subtle,
+                Some("outline") => Self::Outline,
+                Some(_) => Self::None,
+                None if legacy_outline => Self::Outline,
+                None => Self::None,
+            }
+        }
+    }
+
     impl Palette {
         pub(crate) fn new(appearance: &Appearance, window: HWND) -> Self {
             let system = System::current();
@@ -414,16 +458,38 @@ pub(crate) mod native {
             })
         }
 
-        pub(crate) fn panel(&self, tinted: bool, outlined: bool) -> Paint {
-            let background = if self.high_contrast {
-                self.background
-            } else if tinted {
-                mix(self.background, self.accent, 13)
-            } else {
-                self.surface
+        pub(crate) fn panel(
+            &self,
+            parent_background: COLORREF,
+            surface: PanelSurface,
+            border: PanelBorder,
+            radius_dip: u16,
+        ) -> Paint {
+            let background = match surface {
+                PanelSurface::Transparent => parent_background,
+                _ if self.high_contrast => self.background,
+                PanelSurface::Inset => self.surface,
+                PanelSurface::Elevated => {
+                    if self.dark {
+                        mix(self.surface, 0x00ff_ffff, 6)
+                    } else if self.custom {
+                        mix(self.background, 0x00ff_ffff, 85)
+                    } else {
+                        0x00ff_ffff
+                    }
+                }
+                PanelSurface::AccentTint => mix(self.background, self.accent, 13),
             };
-            let border = if outlined {
-                Some(if self.high_contrast {
+            let border = match border {
+                PanelBorder::None => None,
+                PanelBorder::Subtle => Some(if self.high_contrast {
+                    self.foreground
+                } else if self.dark {
+                    mix(background, 0x00ff_ffff, 10)
+                } else {
+                    mix(background, self.foreground, 12)
+                }),
+                PanelBorder::Outline => Some(if self.high_contrast {
                     self.foreground
                 } else {
                     readable(
@@ -432,16 +498,24 @@ pub(crate) mod native {
                         background,
                         3.0,
                     )
-                })
-            } else {
-                None
+                }),
             };
+            let elevation = (surface == PanelSurface::Elevated && !self.high_contrast).then(|| {
+                if self.dark {
+                    mix(parent_background, 0, 35)
+                } else {
+                    mix(parent_background, 0, 10)
+                }
+            });
             Paint {
                 background,
                 foreground: self.foreground,
                 border,
                 format: 0,
                 panel: true,
+                outer_background: parent_background,
+                radius_dip,
+                elevation,
             }
         }
 
@@ -481,6 +555,9 @@ pub(crate) mod native {
                 border: None,
                 format: horizontal | direction | lines | DT_NOPREFIX,
                 panel: false,
+                outer_background: background,
+                radius_dip: 0,
+                elevation: None,
             }
         }
     }
@@ -1183,6 +1260,9 @@ pub(crate) mod native {
         border: Option<COLORREF>,
         format: u32,
         panel: bool,
+        outer_background: COLORREF,
+        radius_dip: u16,
+        elevation: Option<COLORREF>,
     }
 
     pub(crate) struct StyledWindow {
@@ -1387,6 +1467,292 @@ pub(crate) mod native {
         }
     }
 
+    /// Blit a `Canvas` to its rectangle on `dc` without allocating GDI objects.
+    unsafe fn blit_canvas(dc: HDC, canvas: &Canvas) {
+        let area = canvas.area;
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
+        };
+        canvas.with_bgr(|pixels| {
+            // SAFETY: The pixel buffer holds width * height top-down DIB pixels.
+            unsafe {
+                SetDIBitsToDevice(
+                    dc,
+                    area.left,
+                    area.top,
+                    width as u32,
+                    height as u32,
+                    0,
+                    0,
+                    0,
+                    height as u32,
+                    pixels.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                );
+            }
+        });
+    }
+
+    unsafe fn fill_rect(dc: HDC, brush: HGDIOBJ, rect: RECT, color: COLORREF) {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        // SAFETY: `brush` is the stock DC_BRUSH and `dc` is live.
+        unsafe {
+            SetDCBrushColor(dc, color);
+            FillRect(dc, &rect, brush);
+        }
+    }
+
+    /// Paint a rounded (and optionally bordered / elevated) panel with crisp
+    /// antialiased corners and zero GDI allocations. Large panels render the
+    /// straight interior and edges via fast GDI `FillRect` and only the four
+    /// small corner tiles via `Canvas`, keeping memory bounded for arbitrarily
+    /// tall scrolling panels.
+    unsafe fn draw_rounded_panel(
+        dc: HDC,
+        brush: HGDIOBJ,
+        rect: RECT,
+        paint: Paint,
+        radius_px: i32,
+        stroke_px: i32,
+        shadow_px: i32,
+    ) {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        let card = RECT {
+            bottom: rect.bottom - shadow_px,
+            ..rect
+        };
+        let (card_w, card_h) = (card.right - card.left, card.bottom - card.top);
+        let r = radius_px.min(card_w / 2).min(card_h / 2);
+        let radius = r as f32;
+        let stroke = stroke_px as f32;
+        let shadow_rect = RECT {
+            top: rect.top + shadow_px,
+            ..rect
+        };
+        let paint_tile = |tile: RECT| {
+            let mut canvas = Canvas::new(tile, paint.outer_background);
+            if shadow_px > 0
+                && let Some(shadow) = paint.elevation
+            {
+                canvas.fill(shadow_rect, radius, shadow);
+            }
+            canvas.fill(card, radius, paint.background);
+            if let Some(border) = paint.border {
+                canvas.ring(card, radius, stroke, border);
+            }
+            // SAFETY: `dc` is live and `canvas` holds `tile`'s pixels.
+            unsafe { blit_canvas(dc, &canvas) };
+        };
+
+        let corner_w = r + stroke_px + 1;
+        let top_h = r + stroke_px + 1;
+        let bot_h = r + stroke_px + shadow_px + 1;
+        if corner_w * 2 < width && top_h + bot_h < height {
+            let cx0 = rect.left + corner_w;
+            let cx1 = rect.right - corner_w;
+            let mid_top = rect.top + top_h;
+            let mid_bot = rect.bottom - bot_h;
+            // SAFETY: `dc` and `brush` are valid for the duration of `draw`.
+            unsafe {
+                // Middle straight band.
+                if let Some(border) = paint.border {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: rect.left,
+                            top: mid_top,
+                            right: rect.left + stroke_px,
+                            bottom: mid_bot,
+                        },
+                        border,
+                    );
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: rect.right - stroke_px,
+                            top: mid_top,
+                            right: rect.right,
+                            bottom: mid_bot,
+                        },
+                        border,
+                    );
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: rect.left + stroke_px,
+                            top: mid_top,
+                            right: rect.right - stroke_px,
+                            bottom: mid_bot,
+                        },
+                        paint.background,
+                    );
+                } else {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: rect.left,
+                            top: mid_top,
+                            right: rect.right,
+                            bottom: mid_bot,
+                        },
+                        paint.background,
+                    );
+                }
+                // Top straight strip between corners.
+                if let Some(border) = paint.border {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: rect.top,
+                            right: cx1,
+                            bottom: rect.top + stroke_px,
+                        },
+                        border,
+                    );
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: rect.top + stroke_px,
+                            right: cx1,
+                            bottom: mid_top,
+                        },
+                        paint.background,
+                    );
+                } else {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: rect.top,
+                            right: cx1,
+                            bottom: mid_top,
+                        },
+                        paint.background,
+                    );
+                }
+                // Bottom straight strip between corners.
+                if let Some(border) = paint.border {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: mid_bot,
+                            right: cx1,
+                            bottom: card.bottom - stroke_px,
+                        },
+                        paint.background,
+                    );
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: card.bottom - stroke_px,
+                            right: cx1,
+                            bottom: card.bottom,
+                        },
+                        border,
+                    );
+                } else {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: mid_bot,
+                            right: cx1,
+                            bottom: card.bottom,
+                        },
+                        paint.background,
+                    );
+                }
+                if shadow_px > 0
+                    && let Some(shadow) = paint.elevation
+                {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: card.bottom,
+                            right: cx1,
+                            bottom: rect.bottom,
+                        },
+                        shadow,
+                    );
+                }
+            }
+            // Four antialiased corner tiles.
+            paint_tile(RECT {
+                left: rect.left,
+                top: rect.top,
+                right: cx0,
+                bottom: mid_top,
+            });
+            paint_tile(RECT {
+                left: cx1,
+                top: rect.top,
+                right: rect.right,
+                bottom: mid_top,
+            });
+            paint_tile(RECT {
+                left: rect.left,
+                top: mid_bot,
+                right: cx0,
+                bottom: rect.bottom,
+            });
+            paint_tile(RECT {
+                left: cx1,
+                top: mid_bot,
+                right: rect.right,
+                bottom: rect.bottom,
+            });
+            return;
+        }
+
+        // Small panel or large radius where corner tiles would overlap:
+        // render in bounded horizontal strips so memory never exceeds MAX_SCRATCH_PIXELS.
+        let strip_h =
+            (MAX_SCRATCH_PIXELS / (width as usize).max(1)).clamp(1, height as usize) as i32;
+        let mut y = rect.top;
+        while y < rect.bottom {
+            let bottom = (y + strip_h).min(rect.bottom);
+            paint_tile(RECT {
+                left: rect.left,
+                top: y,
+                right: rect.right,
+                bottom,
+            });
+            y = bottom;
+        }
+    }
+
     unsafe fn draw(hwnd: HWND, dc: HDC, paint: Paint) {
         if dc.is_null() {
             return;
@@ -1395,46 +1761,123 @@ pub(crate) mod native {
         unsafe {
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return;
+            }
             // The DC brush takes any colour without creating a GDI object.
             let brush = GetStockObject(DC_BRUSH);
             let prior_color = SetDCBrushColor(dc, paint.background);
+            if paint.panel {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let radius_px = crate::layout::scale(dpi, i32::from(paint.radius_dip)).max(0);
+                let stroke_px = crate::layout::scale(dpi, 1).max(1);
+                let height = rect.bottom - rect.top;
+                let shadow_px = if paint.elevation.is_some() && height > stroke_px * 2 {
+                    stroke_px
+                } else {
+                    0
+                };
+                if radius_px > 0 {
+                    draw_rounded_panel(dc, brush, rect, paint, radius_px, stroke_px, shadow_px);
+                } else if shadow_px > 0
+                    && let Some(shadow) = paint.elevation
+                {
+                    let card = RECT {
+                        bottom: rect.bottom - shadow_px,
+                        ..rect
+                    };
+                    fill_rect(dc, brush, card, paint.background);
+                    if let Some(border) = paint.border {
+                        SetDCBrushColor(dc, border);
+                        if stroke_px == 1 {
+                            FrameRect(dc, &card, brush);
+                        } else {
+                            fill_rect(
+                                dc,
+                                brush,
+                                RECT {
+                                    bottom: card.top + stroke_px,
+                                    ..card
+                                },
+                                border,
+                            );
+                            fill_rect(
+                                dc,
+                                brush,
+                                RECT {
+                                    top: card.bottom - stroke_px,
+                                    ..card
+                                },
+                                border,
+                            );
+                            fill_rect(
+                                dc,
+                                brush,
+                                RECT {
+                                    right: card.left + stroke_px,
+                                    ..card
+                                },
+                                border,
+                            );
+                            fill_rect(
+                                dc,
+                                brush,
+                                RECT {
+                                    left: card.right - stroke_px,
+                                    ..card
+                                },
+                                border,
+                            );
+                        }
+                    }
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            top: card.bottom,
+                            ..rect
+                        },
+                        shadow,
+                    );
+                } else {
+                    FillRect(dc, &rect, brush);
+                    if let Some(border) = paint.border {
+                        SetDCBrushColor(dc, border);
+                        FrameRect(dc, &rect, brush);
+                    }
+                }
+                SetDCBrushColor(dc, prior_color);
+                return;
+            }
             FillRect(dc, &rect, brush);
             if let Some(border) = paint.border {
                 SetDCBrushColor(dc, border);
                 FrameRect(dc, &rect, brush);
             }
             SetDCBrushColor(dc, prior_color);
-            if !paint.panel {
-                let prior = SaveDC(dc);
-                if prior == 0 {
-                    return;
-                }
-                let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
-                if !font.is_null() {
-                    SelectObject(dc, font);
-                }
-                SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, paint.foreground);
-                CAPTION.with(|caption| {
-                    let Ok(mut text) = caption.try_borrow_mut() else {
-                        let text = wide(&window_text(hwnd));
-                        crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, paint.format);
-                        return;
-                    };
-                    let length = GetWindowTextLengthW(hwnd).max(0) as usize;
-                    text.clear();
-                    text.resize(length + 1, 0);
-                    let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
-                    crate::native::draw_text(
-                        dc,
-                        text.as_ptr(),
-                        copied.max(0),
-                        &mut rect,
-                        paint.format,
-                    );
-                });
-                RestoreDC(dc, prior);
+            let prior = SaveDC(dc);
+            if prior == 0 {
+                return;
             }
+            let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+            if !font.is_null() {
+                SelectObject(dc, font);
+            }
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, paint.foreground);
+            CAPTION.with(|caption| {
+                let Ok(mut text) = caption.try_borrow_mut() else {
+                    let text = wide(&window_text(hwnd));
+                    crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, paint.format);
+                    return;
+                };
+                let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+                text.clear();
+                text.resize(length + 1, 0);
+                let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+                crate::native::draw_text(dc, text.as_ptr(), copied.max(0), &mut rect, paint.format);
+            });
+            RestoreDC(dc, prior);
         }
     }
 
@@ -1560,6 +2003,9 @@ pub(crate) mod native {
                     border: Some(0x0000_ff00),
                     format: DT_LEFT,
                     panel: false,
+                    outer_background: 0x0000_00ff,
+                    radius_dip: 0,
+                    elevation: None,
                 };
                 let _style = StyledWindow::new(child.0, paint).unwrap();
                 crate::view::position(child.0, HWND_TOP, 0, 0, 100, 80);
@@ -1633,10 +2079,19 @@ pub(crate) mod native {
                     let palette = palette(tokens, accent);
                     let (_, text) = palette.caption().unwrap();
                     assert!(contrast(text, accent) >= 4.5);
-                    for tinted in [false, true] {
-                        let panel = palette.panel(tinted, true);
-                        if !tinted {
+                    for surface in [
+                        PanelSurface::Inset,
+                        PanelSurface::Elevated,
+                        PanelSurface::AccentTint,
+                        PanelSurface::Transparent,
+                    ] {
+                        let panel =
+                            palette.panel(palette.background, surface, PanelBorder::Outline, 8);
+                        if surface == PanelSurface::Inset {
                             assert_eq!(panel.background, tokens.2);
+                        }
+                        if surface == PanelSurface::Transparent {
+                            assert_eq!(panel.background, palette.background);
                         }
                         assert!(contrast(panel.border.unwrap(), panel.background) >= 3.0);
                         for background in [panel.background, palette.background, palette.field()] {
@@ -1667,13 +2122,29 @@ pub(crate) mod native {
                 custom: true,
                 system_field: None,
             };
-            let panel = palette.panel(true, true);
+            let panel = palette.panel(
+                palette.background,
+                PanelSurface::AccentTint,
+                PanelBorder::Outline,
+                8,
+            );
             let text = palette.text(panel.background, "accent", "start", false);
             assert_eq!(text.background, palette.background);
             assert_eq!(text.foreground, palette.foreground);
             assert_eq!(panel.border, Some(palette.foreground));
+            assert_eq!(panel.elevation, None);
             assert_ne!(text.format & DT_RIGHT, 0);
             assert_ne!(text.format & DT_RTLREADING, 0);
+            // High contrast subtle borders still use the foreground color.
+            let subtle = palette.panel(
+                palette.background,
+                PanelSurface::Elevated,
+                PanelBorder::Subtle,
+                8,
+            );
+            assert_eq!(subtle.background, palette.background);
+            assert_eq!(subtle.border, Some(palette.foreground));
+            assert_eq!(subtle.elevation, None);
         }
 
         fn rect(rect: RECT) -> (i32, i32, i32, i32) {
@@ -1728,8 +2199,14 @@ pub(crate) mod native {
                 // System blue, white, black, a pale yellow and a dark red.
                 for accent in [0x00d4_7800, 0x00ff_ffff, 0, 0x0080_ffff, 0x0000_0080] {
                     let palette = palette(tokens, accent);
-                    for tinted in [false, true] {
-                        let panel = palette.panel(tinted, false).background;
+                    for surface in [
+                        PanelSurface::Inset,
+                        PanelSurface::Elevated,
+                        PanelSurface::AccentTint,
+                    ] {
+                        let panel = palette
+                            .panel(palette.background, surface, PanelBorder::None, 0)
+                            .background;
                         for background in [panel, palette.background] {
                             let colors = palette.switch(background);
                             let case = format!("{tokens:x?} {accent:x} {background:x}");
@@ -1979,6 +2456,179 @@ pub(crate) mod native {
             assert_eq!(rect(middle), (80, 8, 140, 12));
             let end = progress_fill(channel, None, 1999);
             assert!(end.left > 200 && end.right == 210);
+        }
+
+        #[test]
+        fn panel_surfaces_borders_and_legacy_parsing() {
+            assert_eq!(PanelSurface::parse(None, false), PanelSurface::Inset);
+            assert_eq!(PanelSurface::parse(None, true), PanelSurface::AccentTint);
+            assert_eq!(
+                PanelSurface::parse(Some("elevated"), false),
+                PanelSurface::Elevated
+            );
+            assert_eq!(
+                PanelSurface::parse(Some("transparent"), true),
+                PanelSurface::Transparent
+            );
+            assert_eq!(PanelBorder::parse(None, false), PanelBorder::None);
+            assert_eq!(PanelBorder::parse(None, true), PanelBorder::Outline);
+            assert_eq!(
+                PanelBorder::parse(Some("subtle"), false),
+                PanelBorder::Subtle
+            );
+            assert_eq!(PanelBorder::parse(Some("none"), true), PanelBorder::None);
+
+            // System light palette: Elevated is pure white, Subtle is decorative hairline (< 3:1).
+            let mut light = palette((0x00f3_f3f3, 0, 0x00ea_eaea), 0x00d4_7800);
+            light.custom = false;
+            light.dark = false;
+            let card = light.panel(0x00f3_f3f3, PanelSurface::Elevated, PanelBorder::Subtle, 8);
+            assert_eq!(card.background, 0x00ff_ffff);
+            assert_eq!(card.outer_background, 0x00f3_f3f3);
+            assert_eq!(card.radius_dip, 8);
+            assert_eq!(card.border, Some(mix(0x00ff_ffff, 0, 12)));
+            assert!(contrast(card.border.unwrap(), card.background) < 3.0);
+            assert_eq!(card.elevation, Some(mix(0x00f3_f3f3, 0, 10)));
+
+            // Custom light palette: Elevated lifts toward white without losing warm tint.
+            let custom_light = palette((0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed), 0x00d4_7800);
+            let custom_card =
+                custom_light.panel(0x00e4_eff5, PanelSurface::Elevated, PanelBorder::Subtle, 8);
+            assert_eq!(custom_card.background, mix(0x00e4_eff5, 0x00ff_ffff, 85));
+
+            // Dark palette: Elevated lifts above surface, Subtle mixes 10% white.
+            let dark = palette(DARK, 0x00d4_7800);
+            let dark_card = dark.panel(DARK.0, PanelSurface::Elevated, PanelBorder::Subtle, 8);
+            assert_eq!(dark_card.background, mix(DARK.2, 0x00ff_ffff, 6));
+            assert_eq!(
+                dark_card.border,
+                Some(mix(dark_card.background, 0x00ff_ffff, 10))
+            );
+            assert_eq!(dark_card.elevation, Some(mix(DARK.0, 0, 35)));
+
+            // Transparent inherits the supplied parent background.
+            let transparent =
+                dark.panel(0x0033_2211, PanelSurface::Transparent, PanelBorder::None, 0);
+            assert_eq!(transparent.background, 0x0033_2211);
+            assert_eq!(transparent.border, None);
+            assert_eq!(transparent.elevation, None);
+        }
+
+        #[test]
+        fn rounded_elevated_panel_renders_antialiased_corners_without_gdi_allocations() {
+            use crate::surfaces::OwnedWindow;
+            use windows_sys::core::w;
+
+            // SAFETY: Both HWNDs and GDI memory DC belong to this test on this thread.
+            unsafe {
+                let parent = OwnedWindow(CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    0,
+                    0,
+                    200,
+                    120,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    null(),
+                ));
+                let child = OwnedWindow(
+                    crate::win32::child(
+                        parent.0,
+                        std::ptr::null_mut(),
+                        0,
+                        w!("STATIC"),
+                        WS_VISIBLE,
+                    )
+                    .unwrap(),
+                );
+                let paint = Paint {
+                    background: 0x00ff_ffff,
+                    foreground: 0,
+                    border: Some(0x00d0_d0d0),
+                    format: 0,
+                    panel: true,
+                    outer_background: 0x00f0_f0f0,
+                    radius_dip: 8,
+                    elevation: Some(0x00d8_d8d8),
+                };
+                let _style = StyledWindow::new(child.0, paint).unwrap();
+                crate::view::position(child.0, HWND_TOP, 0, 0, 120, 80);
+                ShowWindow(parent.0, SW_SHOWNOACTIVATE);
+                // Warm up the shared back buffer.
+                crate::native::redraw(child.0, RDW_INVALIDATE | RDW_UPDATENOW);
+                let ((), work) = crate::work::measure(|| {
+                    for _ in 0..100 {
+                        crate::native::redraw(child.0, RDW_INVALIDATE | RDW_UPDATENOW);
+                    }
+                });
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+
+                // Verify pixels match a single full-rect Canvas bit-for-bit.
+                let screen = GetDC(std::ptr::null_mut());
+                let memory = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, 120, 80);
+                let previous = SelectObject(memory, bitmap);
+                SendMessageW(
+                    child.0,
+                    WM_PRINTCLIENT,
+                    memory as usize,
+                    PRF_CLIENT as isize,
+                );
+                let dpi = GetDpiForWindow(child.0).max(96);
+                let radius_px = crate::layout::scale(dpi, i32::from(paint.radius_dip));
+                let stroke_px = crate::layout::scale(dpi, 1).max(1);
+                let shadow_px = stroke_px;
+                let rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 120,
+                    bottom: 80,
+                };
+                let card = RECT {
+                    bottom: 80 - shadow_px,
+                    ..rect
+                };
+                let shadow_rect = RECT {
+                    top: shadow_px,
+                    ..rect
+                };
+                let mut reference = Canvas::new(rect, paint.outer_background);
+                reference.fill(shadow_rect, radius_px as f32, paint.elevation.unwrap());
+                reference.fill(card, radius_px as f32, paint.background);
+                reference.ring(
+                    card,
+                    radius_px as f32,
+                    stroke_px as f32,
+                    paint.border.unwrap(),
+                );
+
+                // Corner pixel stays outer_background; interior is card background;
+                // bottom center edge shows elevation shadow.
+                assert_eq!(GetPixel(memory, 0, 0), paint.outer_background);
+                assert_eq!(GetPixel(memory, 60, 40), paint.background);
+                assert_eq!(GetPixel(memory, 60, 79), paint.elevation.unwrap());
+                // Every pixel across corners and edges matches the reference Canvas.
+                for y in 0..80 {
+                    for x in 0..120 {
+                        assert_eq!(
+                            GetPixel(memory, x, y),
+                            reference.at(x, y),
+                            "pixel mismatch at ({x}, {y})"
+                        );
+                    }
+                }
+                SelectObject(memory, previous);
+                crate::native::delete_object(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(std::ptr::null_mut(), screen);
+            }
         }
     }
 }
