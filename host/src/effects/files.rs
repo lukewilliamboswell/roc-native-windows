@@ -17,7 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const MAX_FILE_BYTES: u64 = 256 << 20;
-pub(super) const MAX_HANDLES: usize = 64;
+pub(super) const MAX_HANDLES: usize = 512;
 
 #[derive(Clone)]
 pub(super) struct Entry {
@@ -87,6 +87,17 @@ impl Entry {
             file: None,
             image: None,
         })
+    }
+
+    pub(super) fn child_folder(name: String, folder: Folder) -> Self {
+        Self {
+            size: 0,
+            name,
+            mime: String::new(),
+            folder: Some(Arc::new(folder)),
+            file: None,
+            image: None,
+        }
     }
 
     pub(super) fn folder_file(path: PathBuf, file: File, size: u64) -> Self {
@@ -163,6 +174,16 @@ impl Entry {
         record.extend(self.size.to_le_bytes());
         put_string(record, &self.name);
         put_string(record, &self.mime);
+    }
+
+    #[cfg(test)]
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[cfg(test)]
+    pub(super) fn mime(&self) -> &str {
+        &self.mime
     }
 }
 

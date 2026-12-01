@@ -613,7 +613,7 @@ mod tests {
             let (files, flags) = entry
                 .folder
                 .unwrap()
-                .list(16, &std::sync::atomic::AtomicBool::new(false))
+                .list(16, &[], &std::sync::atomic::AtomicBool::new(false))
                 .unwrap();
             assert_eq!(flags, 0);
             assert_eq!(files.len(), 1);

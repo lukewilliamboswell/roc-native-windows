@@ -104,7 +104,8 @@ impl Stop {
 
 type WorkerRun = fn(workers::Order, &AtomicBool) -> Outcome;
 type NativeSave = fn(HWND, u64, u64, u64, &str) -> Result<Option<files::SaveJob>>;
-type FolderList = fn(folders::Request, &AtomicBool) -> Outcome;
+type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
+type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
 type CopyText = fn(HWND, &str) -> bool;
 type DroppedPaths = (Option<POINT>, Vec<PathBuf>);
 
@@ -115,6 +116,9 @@ struct FileOperations {
     save: NativeSave,
     run: fn(files::FileTask, &AtomicBool) -> Vec<u8>,
     list: FolderList,
+    entries: FolderList,
+    subdirectory: FolderOpen,
+    open_file: FolderOpen,
     take_drop: fn(HDROP) -> DroppedPaths,
     accept_drops: unsafe extern "system" fn(HWND, i32),
 }
@@ -137,9 +141,40 @@ extern "C" fn roc_windows_register_files() -> u8 {
             })
         },
         run: files::FileTask::run,
-        list: |request, stop| match request.folder.list(request.limit, stop) {
+        list: |request, stop| match request.folder.list(request.limit, &request.after, stop) {
             Ok((files, flags)) => Outcome::Folder { files, flags },
             Err(_) => Outcome::Bytes(service_answer(true, 41, 0, &[])),
+        },
+        entries: |request, stop| match request.folder.list_entries(
+            request.limit,
+            &request.after,
+            stop,
+        ) {
+            Ok((entries, kinds, flags)) => Outcome::FolderEntries {
+                flags,
+                kinds,
+                entries,
+            },
+            Err(_) => Outcome::Bytes(service_answer(true, 52, 0, &[])),
+        },
+        subdirectory: |request, stop| match request
+            .folder
+            .open_subdirectory(&request.rel_path, stop)
+        {
+            Ok(entry) => Outcome::FolderOpen {
+                tag: 47,
+                error_tag: 48,
+                entry,
+            },
+            Err(error) => Outcome::Bytes(service_answer(true, 48, 0, &[error.code()])),
+        },
+        open_file: |request, stop| match request.folder.open_file(&request.rel_path, stop) {
+            Ok(entry) => Outcome::FolderOpen {
+                tag: 49,
+                error_tag: 50,
+                entry,
+            },
+            Err(error) => Outcome::Bytes(service_answer(true, 50, 0, &[error.code()])),
         },
         take_drop: crate::win32::paths_from_drop,
         accept_drops: DragAcceptFiles,
@@ -311,6 +346,16 @@ enum Outcome {
     Folder {
         flags: u8,
         files: Vec<files::Entry>,
+    },
+    FolderEntries {
+        flags: u8,
+        kinds: Vec<u8>,
+        entries: Vec<files::Entry>,
+    },
+    FolderOpen {
+        tag: u16,
+        error_tag: u16,
+        entry: files::Entry,
     },
 }
 
@@ -603,6 +648,39 @@ impl Effects {
                             service_answer(true, 41, 0, &[]),
                         );
                     }
+                    Outcome::FolderEntries {
+                        flags,
+                        kinds,
+                        entries,
+                    } => {
+                        self.file_answer(
+                            id,
+                            51,
+                            folders::entries_answer_body(&kinds, flags),
+                            entries,
+                            &[],
+                            service_answer(true, 52, 0, &[]),
+                        );
+                    }
+                    Outcome::FolderOpen {
+                        tag,
+                        error_tag,
+                        entry,
+                    } => {
+                        self.file_answer(
+                            id,
+                            tag,
+                            Vec::new(),
+                            vec![entry],
+                            &[],
+                            service_answer(
+                                true,
+                                error_tag,
+                                0,
+                                &[folders::OpenError::Unavailable.code()],
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -889,7 +967,7 @@ impl Effects {
             }
             40 => {
                 if let (Some(request), Some(operations)) =
-                    (folders::request(handles, reader)?, FILES.get())
+                    (folders::list_request(handles, reader)?, FILES.get())
                 {
                     self.spawn(
                         id,
@@ -903,6 +981,54 @@ impl Effects {
                     );
                 } else {
                     self.answer(id, service_answer(true, 41, 0, &[]));
+                }
+            }
+            45 | 46 => {
+                let error_tag = if kind == 45 { 48 } else { 50 };
+                let unavailable = service_answer(
+                    true,
+                    error_tag,
+                    0,
+                    &[folders::OpenError::Unavailable.code()],
+                );
+                if let (Some(request), Some(operations)) =
+                    (folders::open_request(handles, reader)?, FILES.get())
+                {
+                    let open = if kind == 45 {
+                        operations.subdirectory
+                    } else {
+                        operations.open_file
+                    };
+                    self.spawn(
+                        id,
+                        WorkOptions {
+                            timeout: folders::TIMEOUT_MS,
+                            timeout_tag: error_tag,
+                            finish_on_cancel: false,
+                            unavailable,
+                        },
+                        move |stop, _| open(request, stop),
+                    );
+                } else {
+                    self.answer(id, unavailable);
+                }
+            }
+            47 => {
+                if let (Some(request), Some(operations)) =
+                    (folders::list_request(handles, reader)?, FILES.get())
+                {
+                    self.spawn(
+                        id,
+                        WorkOptions {
+                            timeout: folders::TIMEOUT_MS,
+                            timeout_tag: 52,
+                            finish_on_cancel: false,
+                            unavailable: service_answer(true, 52, 0, &[]),
+                        },
+                        move |stop, _| (operations.entries)(request, stop),
+                    );
+                } else {
+                    self.answer(id, service_answer(true, 52, 0, &[]));
                 }
             }
             41 => {
@@ -1493,5 +1619,159 @@ mod tests {
             "copied"
         );
         assert_eq!(effects.spec().unwrap().clipboard_text, "a");
+    }
+
+    #[test]
+    fn folder_service_kinds_deliver_expected_wire_tags_and_handles() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn wait_event(
+            effects: &mut Effects,
+            receive: &mpsc::Receiver<Event>,
+        ) -> (u32, Vec<u8>, Vec<u64>) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                effects.poll();
+                if let Ok(event) = receive.try_recv() {
+                    return match event {
+                        Event::Turn {
+                            handler, payload, ..
+                        } => (handler, payload, Vec::new()),
+                        Event::Files {
+                            handler,
+                            record,
+                            handles,
+                            ..
+                        } => (handler, record, handles),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("timed out waiting for folder service event");
+        }
+
+        fn decode_answer(bytes: &[u8]) -> (u16, u32, &[u8]) {
+            let mut r = Reader::new(bytes);
+            assert_eq!(r.u8().unwrap(), 32);
+            assert_eq!(r.u8().unwrap(), 1);
+            let tag = r.u16().unwrap();
+            let handles = r.u32().unwrap();
+            let len = r.u32().unwrap() as usize;
+            let body = r.raw(len).unwrap();
+            assert!(r.done());
+            (tag, handles, body)
+        }
+
+        roc_windows_register_files();
+        let root = Scratch(std::env::temp_dir().join(format!(
+            "roc-effects-folders-{}-{}",
+            std::process::id(),
+            files::next_token()
+        )));
+        std::fs::create_dir_all(root.0.join("sub")).unwrap();
+        std::fs::write(root.0.join("alpha.txt"), "hello").unwrap();
+        std::fs::write(root.0.join("sub").join("inner.csv"), "1,2").unwrap();
+
+        let (_, folder_tokens) = files::folder_selection(Some(root.0.clone()));
+        let folder_token = folder_tokens[0];
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        // Kind 40: Folder.files
+        let mut list_req = Vec::new();
+        list_req.extend_from_slice(&0u64.to_le_bytes());
+        list_req.extend_from_slice(&0u64.to_le_bytes());
+        list_req.extend_from_slice(&16u16.to_le_bytes());
+        put_string(&mut list_req, "");
+        effects
+            .start(1, 40, 0, &[folder_token], &mut Reader::new(&list_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 1);
+        let (tag, handle_count, body) = decode_answer(&record);
+        assert_eq!((tag, handle_count, handles.len()), (40, 1, 1));
+        assert_eq!(body[0], 0);
+        assert_eq!(u32::from_le_bytes(body[1..5].try_into().unwrap()), 1);
+        files::discard_entries(handles);
+
+        // Kind 47: Folder.children / entries
+        effects
+            .start(2, 47, 0, &[folder_token], &mut Reader::new(&list_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 2);
+        let (tag, handle_count, body) = decode_answer(&record);
+        assert_eq!((tag, handle_count, handles.len()), (51, 2, 2));
+        assert_eq!(body[0], 0);
+        assert_eq!(u32::from_le_bytes(body[1..5].try_into().unwrap()), 2);
+        assert_eq!(&body[5..7], &[0, 1]);
+        files::discard_entries(handles);
+
+        // Kind 45: Folder.subdirectory (Ok -> tag 47, InvalidName -> tag 48 code 2)
+        let mut sub_req = Vec::new();
+        sub_req.extend_from_slice(&0u64.to_le_bytes());
+        sub_req.extend_from_slice(&0u64.to_le_bytes());
+        put_string(&mut sub_req, "sub");
+        effects
+            .start(3, 45, 0, &[folder_token], &mut Reader::new(&sub_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 3);
+        let (tag, handle_count, _) = decode_answer(&record);
+        assert_eq!((tag, handle_count, handles.len()), (47, 1, 1));
+        assert!(files::resolve(handles[0]).unwrap().folder.is_some());
+        files::discard_entries(handles);
+
+        let mut bad_req = Vec::new();
+        bad_req.extend_from_slice(&0u64.to_le_bytes());
+        bad_req.extend_from_slice(&0u64.to_le_bytes());
+        put_string(&mut bad_req, "../escape");
+        effects
+            .start(4, 45, 0, &[folder_token], &mut Reader::new(&bad_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 4);
+        assert!(handles.is_empty());
+        assert_eq!(decode_answer(&record), (48, 0, &[2u8][..]));
+
+        // Kind 46: Folder.file (Ok -> tag 49, NotFound -> tag 50 code 1)
+        let mut file_req = Vec::new();
+        file_req.extend_from_slice(&0u64.to_le_bytes());
+        file_req.extend_from_slice(&0u64.to_le_bytes());
+        put_string(&mut file_req, "sub/inner.csv");
+        effects
+            .start(5, 46, 0, &[folder_token], &mut Reader::new(&file_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 5);
+        let (tag, handle_count, _) = decode_answer(&record);
+        assert_eq!((tag, handle_count, handles.len()), (49, 1, 1));
+        assert_eq!(
+            files::resolve(handles[0])
+                .unwrap()
+                .read_range(0, 3)
+                .unwrap(),
+            b"1,2"
+        );
+        files::discard_entries(handles);
+
+        let mut missing_req = Vec::new();
+        missing_req.extend_from_slice(&0u64.to_le_bytes());
+        missing_req.extend_from_slice(&0u64.to_le_bytes());
+        put_string(&mut missing_req, "sub/missing.csv");
+        effects
+            .start(6, 46, 0, &[folder_token], &mut Reader::new(&missing_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 6);
+        assert!(handles.is_empty());
+        assert_eq!(decode_answer(&record), (50, 0, &[1u8][..]));
+
+        files::discard_entries(folder_tokens);
     }
 }
