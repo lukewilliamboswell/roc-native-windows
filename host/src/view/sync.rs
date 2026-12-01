@@ -116,8 +116,8 @@ impl Surface {
         Ok(())
     }
 
-    /// The background the nearest panel above `key` paints, or the
-    /// window's.
+    /// The background the nearest non-transparent panel above `key` paints,
+    /// or the window's.
     fn inherited_background(&self, tree: &Tree, key: Key) -> u32 {
         let mut at = key;
         while at != self.content {
@@ -128,13 +128,14 @@ impl Surface {
                 .is_some_and(|view| view.kind == Control::Panel)
             {
                 let node = tree.node(parent);
-                return self
-                    .palette
-                    .panel(
-                        node.attr("accent-tint").is_some_and(enabled_flag),
-                        node.attr("outline").is_some_and(enabled_flag),
-                    )
-                    .background;
+                let (surface, border, radius) = panel_style(node);
+                if surface != PanelSurface::Transparent {
+                    let outer = self.inherited_background(tree, parent);
+                    return self
+                        .palette
+                        .panel(outer, surface, border, radius)
+                        .background;
+                }
             }
             at = parent;
         }
@@ -147,10 +148,8 @@ impl Surface {
         let node = tree.node(key);
         if let Some(view) = self.views.get_mut(&key) {
             if view.kind == Control::Panel {
-                let panel = self.palette.panel(
-                    node.attr("accent-tint").is_some_and(enabled_flag),
-                    node.attr("outline").is_some_and(enabled_flag),
-                );
+                let (surface, border, radius) = panel_style(node);
+                let panel = self.palette.panel(background, surface, border, radius);
                 background = panel.background;
                 view.surface_color = Some(background);
                 view.paint(panel)?;
@@ -917,6 +916,25 @@ impl Surface {
             _ => None,
         }
     }
+}
+
+/// Decode a `ui-panel`'s surface, border and corner radius in DIPs, keeping
+/// backward compatibility with legacy `accent-tint` and `outline` flags.
+fn panel_style(node: &Node) -> (PanelSurface, PanelBorder, u16) {
+    let surface = PanelSurface::parse(
+        node.attr("surface"),
+        node.attr("accent-tint").is_some_and(enabled_flag),
+    );
+    let border = PanelBorder::parse(
+        node.attr("border"),
+        node.attr("outline").is_some_and(enabled_flag),
+    );
+    let radius = node
+        .attr("radius")
+        .and_then(|text| text.parse::<i32>().ok())
+        .unwrap_or(0)
+        .clamp(0, 256) as u16;
+    (surface, border, radius)
 }
 
 /// Record a control's `WM_CTLCOLOR*` colors and, when they change, switch

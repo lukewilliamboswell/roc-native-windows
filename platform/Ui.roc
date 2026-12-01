@@ -128,8 +128,16 @@ Ui := [].{
 		|| Engine.text_s(Engine.const("")),
 	)
 
-	## Stack spacing and padding in device-independent pixels.
-	StackProps := { spacing : U32 ?? 8, padding : U32 ?? 0, stack_below : U32 ?? 0 }
+	## Cross-axis alignment of children inside a stack.
+	StackAlign : [Start, Center, End, Stretch]
+
+	## Stack spacing, padding, responsive breakpoint and cross-axis alignment.
+	StackProps := {
+		spacing : U32 ?? 8,
+		padding : U32 ?? 0,
+		stack_below : U32 ?? 0,
+		align : StackAlign ?? Start,
+	}
 
 	## Lay out children vertically.
 	vstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
@@ -139,20 +147,32 @@ Ui := [].{
 	hstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
 	hstack = |props, children| stack("ui-hstack", props, children)
 
+	## A transparent flexible spacer that absorbs leftover space along a stack's main axis.
+	spacer : () -> Elem(ctx)
+	spacer = || Engine.element("ui-spacer", [], [])
+
+	## Surface fill of a panel: inset layer, elevated card, accent tint or parent ground.
+	PanelSurface : [Inset, Elevated, AccentTint, Transparent]
+
+	## Border style of a panel: none, a decorative hairline or a high-contrast outline.
+	PanelBorder : [NoBorder, Subtle, Outline]
+
 	## A padded surface for grouping related content.
 	PanelProps := {
-		surface : [Inset, AccentTint] ?? Inset,
-		border : [NoBorder, Outline] ?? NoBorder,
+		surface : PanelSurface ?? Inset,
+		border : PanelBorder ?? NoBorder,
 		padding : U32 ?? 12,
 		width : [Natural, Fill] ?? Natural,
+		radius : U32 ?? 0,
 	}
 
 	panel : PanelProps, Elem(ctx) -> Elem(ctx)
 	panel = |props, content| Engine.element(
 		"ui-panel",
 		[
-			Engine.attr("accent-tint", bool_word(props.surface == AccentTint)),
-			Engine.attr("outline", bool_word(props.border == Outline)),
+			Engine.attr("surface", panel_surface_word(props.surface)),
+			Engine.attr("border", panel_border_word(props.border)),
+			Engine.attr("radius", props.radius.to_str()),
 			Engine.attr("fill", bool_word(props.width == Fill)),
 			Engine.attr("padding", props.padding.to_str()),
 		],
@@ -180,6 +200,7 @@ Ui := [].{
 		tone : [PrimaryText, SecondaryText, AccentText] ?? PrimaryText,
 		align : [Start, Center, End] ?? Start,
 		font : TextFont ?? SystemFont,
+		width : [Natural, Fill] ?? Natural,
 	}
 
 	## The full caption remains available when the display truncates it.
@@ -1076,10 +1097,26 @@ Ui := [].{
 		details : Signal(ctx, [NoDetails, Details(Str)]) ?? Engine.const(NoDetails),
 	}
 
+	## A horizontal dimension in device-independent pixels, or all available width.
+	Width := [Fixed(U32), Fill].{
+		from_numeral : Numeral -> Try(Width, [InvalidNumeral(Str)])
+		from_numeral = |numeral| {
+			dip = U32.from_numeral(numeral)?
+			Ok(Width.Fixed(dip))
+		}
+
+		is_eq : Width, Width -> Bool
+		is_eq = |left, right| match (left, right) {
+			(Fixed(a), Fixed(b)) => a == b
+			(Fill, Fill) => Bool.True
+			_ => Bool.False
+		}
+	}
+
 	ShaderViewProps(ctx) := {
 		description : GraphicDescription(ctx),
 		shader : Str,
-		width : U32,
+		width : Width,
 		height : U32,
 		texture : Signal(ctx, ShaderTexture) ?? Engine.const(NoTexture),
 		second_texture : Signal(ctx, ShaderTexture) ?? Engine.const(NoTexture),
@@ -1094,13 +1131,15 @@ Ui := [].{
 		"ui-shader-view",
 		[
 			Engine.attr("shader", props.shader),
-			Engine.attr("width", props.width.to_str()),
 			Engine.attr("height", props.height.to_str()),
 			Engine.attr_s("texture", props.texture.map(shader_texture)),
 			Engine.attr_s("second-texture", props.second_texture.map(shader_texture)),
 			Engine.attr_s("parameters", props.parameters.map(shader_parameters)),
 			Engine.attr("sampling", if (props.sampling == Nearest) "nearest" else "linear"),
-		].concat(graphic_attributes(props.description)).concat(Ui.surface_input(props.input)),
+		]
+			.concat(shader_width_attrs(props.width))
+			.concat(graphic_attributes(props.description))
+			.concat(Ui.surface_input(props.input)),
 		[shader_raster("0", props.texture), shader_raster("1", props.second_texture)],
 	)
 
@@ -1271,9 +1310,60 @@ stack = |kind, props, children|
 			Engine.attr("spacing", props.spacing.to_str()),
 			Engine.attr("padding", props.padding.to_str()),
 			Engine.attr("stack-below", props.stack_below.to_str()),
+			Engine.attr("align", stack_align_word(props.align)),
 		],
 		children,
 	)
+
+stack_align_word : Ui.StackAlign -> Str
+stack_align_word = |align| match align {
+	Start => "start"
+	Center => "center"
+	End => "end"
+	Stretch => "stretch"
+}
+
+panel_surface_word : Ui.PanelSurface -> Str
+panel_surface_word = |surface| match surface {
+	Inset => "inset"
+	Elevated => "elevated"
+	AccentTint => "accent-tint"
+	Transparent => "transparent"
+}
+
+panel_border_word : Ui.PanelBorder -> Str
+panel_border_word = |border| match border {
+	NoBorder => "none"
+	Subtle => "subtle"
+	Outline => "outline"
+}
+
+shader_width_word : Ui.Width -> Str
+shader_width_word = |width| match width {
+	Fixed(dip) => dip.to_str()
+	Fill => "fill"
+}
+
+shader_width_attrs : Ui.Width -> List(Engine.Attr(ctx))
+shader_width_attrs = |width| match width {
+	Fixed(dip) => [Engine.attr("width", dip.to_str())]
+	Fill => [
+		Engine.attr("width", "fill"),
+		Engine.attr("fill", "true"),
+	]
+}
+
+## Panel surfaces, borders, stack alignment and shader widths encode their wire tokens.
+expect {
+	surfaces = [Inset, Elevated, AccentTint, Transparent].map(panel_surface_word)
+	borders = [NoBorder, Subtle, Outline].map(panel_border_word)
+	aligns = [Start, Center, End, Stretch].map(stack_align_word)
+	widths = [shader_width_word(300), shader_width_word(Fixed(264)), shader_width_word(Fill)]
+	surfaces == ["inset", "elevated", "accent-tint", "transparent"]
+		and borders == ["none", "subtle", "outline"]
+		and aligns == ["start", "center", "end", "stretch"]
+		and widths == ["300", "264", "fill"]
+}
 
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
@@ -1582,6 +1672,7 @@ text_attributes = |props| [
 			End => "end"
 		},
 	),
+	Engine.attr("fill", bool_word(props.width == Fill)),
 ].concat(font_attrs(props.font))
 
 font_attrs : Ui.TextFont -> List(Engine.Attr(ctx))

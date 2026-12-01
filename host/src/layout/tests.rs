@@ -85,11 +85,13 @@ impl Fake {
 #[derive(Clone, Debug)]
 enum Shape {
     Skip,
+    Spacer,
     Stack {
         row: bool,
         padding: i32,
         spacing: i32,
         stack_below: i32,
+        align: Align,
     },
     Panel {
         padding: i32,
@@ -156,16 +158,19 @@ impl Source for Tree {
         let children = self.children.get(&key).unwrap_or(&NONE);
         match &self.shapes[&key] {
             Shape::Skip => Item::Skip,
+            Shape::Spacer => Item::Spacer,
             &Shape::Stack {
                 row,
                 padding,
                 spacing,
                 stack_below,
+                align,
             } => Item::Stack {
                 row,
                 padding,
                 spacing,
                 stack_below,
+                align,
                 children,
             },
             &Shape::Panel { padding, fill } => Item::Panel {
@@ -208,7 +213,10 @@ impl Source for Tree {
     }
 
     fn flex(&self, key: Key) -> bool {
-        matches!(&self.shapes[&key], Shape::Leaf { flex: true, .. })
+        matches!(
+            &self.shapes[&key],
+            Shape::Spacer | Shape::Leaf { flex: true, .. }
+        )
     }
 }
 
@@ -277,7 +285,7 @@ fn leaf(rng: &mut Rng) -> Shape {
             }
         }
         _ => Natural::Fixed {
-            width: rng.range(0, 300),
+            width: rng.chance(70).then(|| rng.range(0, 300)),
             height: rng.range(0, 200),
         },
     };
@@ -290,6 +298,7 @@ fn leaf(rng: &mut Rng) -> Shape {
         (natural == Natural::Field && rng.chance(30)).then(|| (sentence(rng), rng.chance(60)));
     let flex = match natural {
         Natural::Field => rng.chance(80),
+        Natural::Fixed { width: None, .. } => true,
         _ => rng.chance(10),
     };
     Shape::Leaf {
@@ -306,6 +315,10 @@ fn leaf(rng: &mut Rng) -> Shape {
     }
 }
 
+fn align(rng: &mut Rng) -> Align {
+    *rng.pick(&[Align::Start, Align::Center, Align::End, Align::Stretch])
+}
+
 fn generate(rng: &mut Rng) -> Vec<Spec> {
     let mut specs = Vec::new();
     let mut next = 0;
@@ -314,6 +327,7 @@ fn generate(rng: &mut Rng) -> Vec<Spec> {
         padding: rng.range(0, 16),
         spacing: rng.range(0, 12),
         stack_below: 0,
+        align: align(rng),
     };
     grow(rng, &mut specs, &mut next, None, root, 0);
     specs
@@ -344,11 +358,12 @@ fn grow(
                 padding: 0,
                 spacing: 0,
                 stack_below: 0,
+                align: Align::Start,
             }
         } else if depth >= 5 {
             leaf(rng)
         } else {
-            match rng.below(20) {
+            match rng.below(21) {
                 0..=5 => Shape::Stack {
                     row: true,
                     padding: rng.range(0, 12),
@@ -358,12 +373,14 @@ fn grow(
                     } else {
                         0
                     },
+                    align: align(rng),
                 },
                 6..=8 => Shape::Stack {
                     row: false,
                     padding: rng.range(0, 12),
                     spacing: rng.range(0, 12),
                     stack_below: 0,
+                    align: align(rng),
                 },
                 9 | 10 => Shape::Panel {
                     padding: rng.range(0, 24),
@@ -374,6 +391,7 @@ fn grow(
                 },
                 12 => Shape::DropTarget,
                 13 => Shape::Skip,
+                14 => Shape::Spacer,
                 _ => leaf(rng),
             }
         };
@@ -471,9 +489,10 @@ fn invariants(frames: &[Frame]) -> Result<bool, String> {
     for frame in frames {
         for pair in frame.children.windows(2) {
             let ((ax, ay, aw, ah), (bx, by, _, _)) = (pair[0], pair[1]);
+            let cross_same = matches!(frame.align, Align::Start | Align::Stretch);
             let spaced = match frame.mode {
-                Mode::Row => bx == ax + aw + frame.spacing && by == ay,
-                Mode::Column => by == ay + ah + frame.spacing && bx == ax,
+                Mode::Row => bx == ax + aw + frame.spacing && (!cross_same || by == ay),
+                Mode::Column => by == ay + ah + frame.spacing && (!cross_same || bx == ax),
                 Mode::Single => true,
             };
             if !spaced {
@@ -644,6 +663,7 @@ fn nested_rows(depth: usize) -> Vec<Spec> {
             padding: 0,
             spacing: 8,
             stack_below: 0,
+            align: Align::Start,
         },
     }];
     let mut parent = 0;
@@ -666,6 +686,7 @@ fn nested_rows(depth: usize) -> Vec<Spec> {
                 padding: 0,
                 spacing: 8,
                 stack_below: 0,
+                align: Align::Start,
             },
         });
         specs.push(Spec {
@@ -733,6 +754,7 @@ fn wide_column_layout_is_linear() {
                 padding: 4,
                 spacing: 8,
                 stack_below: 0,
+                align: Align::Start,
             },
         }];
         let mut rng = Rng::new(n as u64);
@@ -868,10 +890,14 @@ fn mutate(rng: &mut Rng, specs: &mut Vec<Spec>, next: &mut Key) -> Key {
     match &mut specs[index].shape {
         Shape::Leaf { .. } => specs[index].shape = leaf(rng),
         Shape::Stack {
-            padding, spacing, ..
+            padding,
+            spacing,
+            align,
+            ..
         } => {
             *padding = rng.range(0, 16);
             *spacing = rng.range(0, 12);
+            *align = self::align(rng);
         }
         Shape::Panel { padding, fill } => {
             *padding = rng.range(0, 24);
@@ -1037,6 +1063,7 @@ fn a_moved_block_of_zero_height_controls_relinks_every_control() {
             padding: 0,
             spacing: 0,
             stack_below: 0,
+            align: Align::Start,
         },
     };
     let steady = |key, parent| Spec {
@@ -1094,4 +1121,266 @@ fn a_moved_block_of_zero_height_controls_relinks_every_control() {
         assert_eq!(native, fresh, "step {step}: {changes:#?}");
         memo.invalidate(0);
     }
+}
+
+#[test]
+fn row_align_positions_children_and_stretches_panels() {
+    let fixed = |key, parent, w, h| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Leaf {
+            natural: Natural::Fixed {
+                width: Some(w),
+                height: h,
+            },
+            caption: String::new(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex: false,
+            font: Font(1),
+        },
+    };
+    for (align, expected_y, expected_panel_h) in [
+        (Align::Start, 0, 20),
+        (Align::Center, 30, 20),
+        (Align::End, 60, 20),
+        (Align::Stretch, 0, 80),
+    ] {
+        let specs = vec![
+            Spec {
+                key: 0,
+                parent: None,
+                shape: Shape::Stack {
+                    row: true,
+                    padding: 0,
+                    spacing: 8,
+                    stack_below: 0,
+                    align,
+                },
+            },
+            fixed(1, 0, 50, 80),
+            Spec {
+                key: 2,
+                parent: Some(0),
+                shape: Shape::Panel {
+                    padding: 0,
+                    fill: false,
+                },
+            },
+            fixed(3, 2, 40, 20),
+        ];
+        let tree = Tree::build(&specs);
+        let (_, placements, _, _) = optimised(
+            &tree,
+            Case {
+                width: 300,
+                dpi: 96,
+            },
+        );
+        let tall = placements.iter().find(|p| p.key == 1).unwrap();
+        let panel = placements.iter().find(|p| p.key == 2).unwrap();
+        assert_eq!(tall.y, 0, "{align:?}");
+        assert_eq!(panel.y, expected_y, "{align:?}");
+        assert_eq!(panel.height, expected_panel_h, "{align:?}");
+    }
+}
+
+#[test]
+fn column_align_positions_and_stretches_children() {
+    let button = |key, parent| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Leaf {
+            natural: Natural::Button { icon: 0 },
+            caption: "OK".into(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex: false,
+            font: Font(1),
+        },
+    };
+    for (align, expected_x, expected_w) in [
+        (Align::Start, 10, 80),
+        (Align::Center, 110, 80),
+        (Align::End, 210, 80),
+        (Align::Stretch, 10, 280),
+    ] {
+        let specs = vec![
+            Spec {
+                key: 0,
+                parent: None,
+                shape: Shape::Stack {
+                    row: false,
+                    padding: 10,
+                    spacing: 8,
+                    stack_below: 0,
+                    align,
+                },
+            },
+            button(1, 0),
+        ];
+        let tree = Tree::build(&specs);
+        let (_, placements, _, _) = optimised(
+            &tree,
+            Case {
+                width: 300,
+                dpi: 96,
+            },
+        );
+        let b = placements.iter().find(|p| p.key == 1).unwrap();
+        assert_eq!((b.x, b.width), (expected_x, expected_w), "{align:?}");
+    }
+}
+
+#[test]
+fn spacer_pushes_trailing_item_right_without_premature_wrap() {
+    let fixed = |key, parent, w| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Leaf {
+            natural: Natural::Fixed {
+                width: Some(w),
+                height: 20,
+            },
+            caption: String::new(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex: false,
+            font: Font(1),
+        },
+    };
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Stack {
+                row: true,
+                padding: 0,
+                spacing: 8,
+                stack_below: 0,
+                align: Align::Start,
+            },
+        },
+        fixed(1, 0, 80),
+        Spec {
+            key: 2,
+            parent: Some(0),
+            shape: Shape::Spacer,
+        },
+        fixed(3, 0, 80),
+    ];
+    let tree = Tree::build(&specs);
+    // Wide row: trailing item flushes to right edge (300 - 80 = 220).
+    let (size, placements, _, _) = optimised(
+        &tree,
+        Case {
+            width: 300,
+            dpi: 96,
+        },
+    );
+    assert_eq!(size, (300, 20));
+    assert_eq!(placements.len(), 2);
+    assert_eq!(placements[0].x, 0);
+    assert_eq!(placements[1].x, 220);
+    assert_eq!(placements[1].y, 0);
+
+    // Tight row (80 + 8 + 0 + 8 + 80 = 176): spacer collapses to 0 and row stays horizontal!
+    let (tight_size, tight, _, _) = optimised(
+        &tree,
+        Case {
+            width: 176,
+            dpi: 96,
+        },
+    );
+    assert_eq!(tight_size, (176, 20));
+    assert_eq!(tight[0].x, 0);
+    assert_eq!(tight[1].x, 96);
+    assert_eq!(tight[1].y, 0);
+}
+
+#[test]
+fn fill_width_shader_fills_column_and_flex_row() {
+    let shader = |key, parent, flex| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Leaf {
+            natural: Natural::Fixed {
+                width: None,
+                height: 40,
+            },
+            caption: String::new(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex,
+            font: Font(1),
+        },
+    };
+    // In a column, Fill shader expands to inner width.
+    let col = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Stack {
+                row: false,
+                padding: 12,
+                spacing: 0,
+                stack_below: 0,
+                align: Align::Start,
+            },
+        },
+        shader(1, 0, true),
+    ];
+    let (_, placements, _, _) = optimised(
+        &Tree::build(&col),
+        Case {
+            width: 400,
+            dpi: 96,
+        },
+    );
+    assert_eq!((placements[0].width, placements[0].height), (376, 40));
+
+    // In a row alongside an 80px fixed control, Fill shader absorbs remaining space.
+    let row = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Stack {
+                row: true,
+                padding: 0,
+                spacing: 8,
+                stack_below: 0,
+                align: Align::Start,
+            },
+        },
+        shader(1, 0, true),
+        Spec {
+            key: 2,
+            parent: Some(0),
+            shape: Shape::Leaf {
+                natural: Natural::Fixed {
+                    width: Some(80),
+                    height: 20,
+                },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+    ];
+    let (_, placements, _, _) = optimised(
+        &Tree::build(&row),
+        Case {
+            width: 300,
+            dpi: 96,
+        },
+    );
+    assert_eq!((placements[0].width, placements[0].height), (212, 40));
+    assert_eq!(placements[1].x, 220);
 }
