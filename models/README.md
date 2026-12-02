@@ -21,7 +21,17 @@ This directory holds [Quint](https://quint-lang.org/) (0.35.0) state-machine mod
 
 ## Running Quint Locally
 
-With Quint 0.35.0 on `PATH` (or invoking `quint.exe` directly):
+With Quint 0.35.0 on `PATH` or `ROC_WINDOWS_QUINT` pointing to `quint.exe`, run the full suite through the Blueprint task or script:
+
+```powershell
+# Run parse, typecheck, test, and randomized simulation across all models
+roc-stable scripts/models.roc --
+
+# Filter to specific models or override simulation bounds
+roc-stable scripts/models.roc -- --max-samples 5000 host_pump http_policy
+```
+
+Or invoke `quint` directly on a single model:
 
 ```powershell
 # Parse, typecheck, and run deterministic witness tests
@@ -45,3 +55,6 @@ quint verify models/<model>.qnt --invariant=allInvariants --max-steps=12
 | `models/window_ownership.qnt` | `SurfaceRegistry`, managed/legacy windows, owned `Ui.dialog` owner-disable balance, `Calendar` popups, focus restoration, and `close-request` draining (`host/src/surfaces.rs`, `host/src/modal.rs`, `host/src/window/mod.rs`) | `invOwnerDisableBalanced`, `invNoOrphanedModal`, `invNoOrphanedCalendar`, `invFocusOnLiveEnabledWindow`, `invCloseRequestsValid`, `invLastWindowClosesApp` |
 | `models/effect_pool.qnt` | Worker thread admission (`MAX_THREADS`), queued-job cancellation, `Stop` handle abort protocol, streaming/one-shot delivery, and `raster_bridge` byte/job accounting (`host/src/effects.rs`, `host/src/effects/{workers,http}.rs`, `host/src/raster_bridge.rs`) | `invThreadCeilingRespected`, `invNoSlotLeak`, `invStopProtocolSafe`, `invNoStaleAnswerAfterCancel`, `invAtMostOneTerminalOutcome`, `invRasterAccountingExact` |
 | `models/data_grid.qnt` | DataGrid active cell & rectangular selection, in-place editor row-identity tracking across sync mutations, queued Ctrl+V paste validation, and UIA table snapshot parity (`host/src/controls/grid.rs`, `host/src/accessibility/grid.rs`) | `invSelectionInBounds`, `invEditorOnLiveEditableCell`, `invEditorFollowsRowIdentity`, `invPasteAtomic`, `invUiaSnapshotMatchesGrid` |
+| `models/surface_input.qnt` | Pointer capture (`CaptureOnPress`, `WM_CAPTURECHANGED`), `LatestMove` coalescing, zone coordinate freshness, and IME composition vs controlled `value` sync & `ApplyValue` (`host/src/surface_input.rs`, `host/src/window/input_runtime.rs`, `host/src/view/focus.rs`, `host/src/civil/edit.rs`) | `invCaptureNeverStuck`, `invCaptureTerminalProtocol`, `invCoalescingOrderAndFreshness`, `invImeCompositionSafe`, `invFocusAndRoutingValid` |
+| `models/shader_worker.qnt` | Background D3D11 shader worker, monotonic Hardware → WARP → fallback → diagnostic ladder on device loss, dynamic resize/texture-swap freshness, and `shader::ready()` semantics (`host/src/shader/{native,worker,d3d}.rs`) | `invFallbackLadderMonotonic`, `invFrameFreshness`, `invReadySemantics`, `invCleanUnmountAndShutdown`, `invBoundedCoalescing` |
+| `models/http_policy.qnt` | Exact `(scheme, host, port)` origin allowlist across redirects, header/body/redirect ceilings, fail-closed denial, WinHTTP child-before-parent handle closure vs `Stop`, and streaming/terminal delivery order (`host/src/effects/{http,http_policy}.rs`, `host/src/effects.rs`) | `invOriginAllowlistAndNoCredentialLeak`, `invCeilingsEnforced`, `invFailClosedDenial`, `invHandleLifetimeSafe`, `invStreamingAndTerminalOrder` |

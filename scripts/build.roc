@@ -90,7 +90,7 @@ check! = |roc| {
 	step!("roc-stable", ["fmt", "--check", "scripts"])?
 	step!(roc, ["fmt", "--check", "platform", "examples", "cli"])?
 	step!(roc, ["fmt", "--check", "tests/native-input/src"])?
-	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/release.roc", "scripts/serve.roc", "scripts/bench.roc"] {
+	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/models.roc", "scripts/release.roc", "scripts/serve.roc", "scripts/bench.roc"] {
 		step!("roc-stable", ["test", file])?
 	}
 	check_glue!(roc)?
