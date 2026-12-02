@@ -2,6 +2,7 @@ import engine.EngineHost
 import Effects
 import Engine
 import FileInternal
+import IconInternal
 import ServiceWire
 
 ## Folder capabilities, persisted bookmarks, path-based open, and worker file builders.
@@ -287,8 +288,8 @@ Files := [].{
 	FolderButtonProps(ctx) := {
 		on_folder : Engine.HandlerOf(ctx, FolderSelection),
 		enabled : Engine.Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		icon : Engine.Signal(ctx, [NoIcon, IconAsset(Str)]) ?? Engine.const(NoIcon),
-		emphasis : [Standard, Accent, Subtle] ?? Standard,
+		icon : Engine.Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : IconInternal.ButtonEmphasis ?? Standard,
 	}
 
 	folder_button : Engine.Signal(ctx, Str), FolderButtonProps(ctx) -> Engine.Elem(ctx)
@@ -304,8 +305,8 @@ Files := [].{
 			"ui-folder-button",
 			[
 				Engine.attr_s("enabled", props.enabled.map(folder_bool_word)),
-				Engine.attr("emphasis", folder_emphasis_word(props.emphasis)),
-				Engine.attr_s("command-icon", props.icon.map(folder_icon_path)),
+				Engine.attr("emphasis", IconInternal.button_emphasis_wire(props.emphasis)),
+				Engine.attr_s("command-icon", props.icon.map(IconInternal.command_icon_wire)),
 				Engine.on_files(Change, handler),
 			],
 			[Engine.text_s(title)],
@@ -1111,26 +1112,13 @@ expect {
 folder_bool_word : Bool -> Str
 folder_bool_word = |value| if (value) "true" else "false"
 
-folder_emphasis_word : [Standard, Accent, Subtle] -> Str
-folder_emphasis_word = |emphasis| match emphasis {
-	Standard => "standard"
-	Accent => "accent"
-	Subtle => "subtle"
-}
-
-folder_icon_path : [NoIcon, IconAsset(Str)] -> Str
-folder_icon_path = |icon| match icon {
-	NoIcon => ""
-	IconAsset(path) => path
-}
-
-## Folder button wire helpers encode enabled state, emphasis, and optional icon asset paths.
+## Folder button wire helpers encode enabled state, emphasis, and optional icon assets or glyphs.
 expect {
-	emphases = [Standard, Accent, Subtle].map(folder_emphasis_word)
-	icons = [NoIcon, IconAsset("folder.ico")].map(folder_icon_path)
+	emphases = [Standard, Accent, Subtle, Critical].map(IconInternal.button_emphasis_wire)
+	icons = [NoIcon, IconAsset("folder.ico"), IconGlyph(Folder)].map(IconInternal.command_icon_wire)
 	flags = [Bool.True, Bool.False].map(folder_bool_word)
-	emphases == ["standard", "accent", "subtle"]
-		and icons == ["", "folder.ico"]
+	emphases == ["standard", "accent", "subtle", "critical"]
+		and icons == ["", "folder.ico", "glyph:E8B7"]
 		and flags == ["true", "false"]
 }
 
@@ -1146,8 +1134,8 @@ expect {
 				{
 					on_folder,
 					enabled: Engine.const(Bool.False),
-					icon: Engine.const(IconAsset("folder.ico")),
-					emphasis: Subtle,
+					icon: Engine.const(IconGlyph(Folder)),
+					emphasis: Critical,
 				},
 			)
 			Engine.element("ui-vstack", [], [defaulted, styled])

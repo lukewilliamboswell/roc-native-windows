@@ -17,9 +17,9 @@ use crate::civil::edit::{CivilEdit, Commit as CivilCommit};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
 use crate::controls::choice::Choices;
 use crate::controls::collection::Delta;
-use crate::controls::command_icon::ButtonIcon;
+use crate::controls::command_icon::{ButtonIcon, parse_glyph_hex};
 use crate::controls::grid::{self, MountedGrid};
-use crate::controls::list_view::ListView;
+use crate::controls::list_view::{CellTone, ListView};
 use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::{Progress, native::ProgressBar};
 use crate::controls::scroll_view::{self, ScrollView};
@@ -79,6 +79,7 @@ use windows_sys::core::{PCWSTR, w};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
     Text,
+    Icon,
     Panel,
     Divider,
     ScrollView,
@@ -117,6 +118,7 @@ impl Control {
             }
             "ui-window" => return Err("Ui.window must be the single outermost element".into()),
             "ui-text" | "ui-status-text" => Self::Text,
+            "ui-icon" => Self::Icon,
             "ui-panel" => Self::Panel,
             "ui-divider" => Self::Divider,
             "ui-scroll-view" => Self::ScrollView,
@@ -274,7 +276,7 @@ impl Control {
                     | (CCS_NODIVIDER | CCS_NOPARENTALIGN | CCS_NORESIZE) as u32
                     | (TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_WRAPABLE),
             ),
-            Self::Text => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
+            Self::Text | Self::Icon => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
             Self::Panel | Self::Divider | Self::ScrollView | Self::SplitPane => {
                 (0, w!("STATIC"), 0)
             }
@@ -403,15 +405,19 @@ struct Props {
     command_icon: String,
     editable: bool,
     ellipsize: bool,
+    tabular: bool,
+    icon_size: u16,
     civil: Option<CivilValue>,
 }
 
-/// App-wide packaged font handles resolved for the five UI text roles.
+/// App-wide packaged font handles resolved for the seven UI text roles.
 /// `FontRole::Monospace` intentionally stays Consolas.
 pub(super) struct AppFonts {
     body: PackagedFont,
+    body_strong: PackagedFont,
     caption: PackagedFont,
     heading: PackagedFont,
+    subtitle: PackagedFont,
     title: PackagedFont,
     display: PackagedFont,
 }
@@ -436,6 +442,12 @@ impl AppFonts {
             &typeface,
             fonts.packaged_metrics(FontRole::Body),
         )?;
+        let body_strong = reg.font(
+            window,
+            assets,
+            &typeface,
+            fonts.packaged_metrics(FontRole::BodyStrong),
+        )?;
         let caption = reg.font(
             window,
             assets,
@@ -447,6 +459,12 @@ impl AppFonts {
             assets,
             &typeface,
             fonts.packaged_metrics(FontRole::Heading),
+        )?;
+        let subtitle = reg.font(
+            window,
+            assets,
+            &typeface,
+            fonts.packaged_metrics(FontRole::Subtitle),
         )?;
         let title = reg.font(
             window,
@@ -462,8 +480,10 @@ impl AppFonts {
         )?;
         Some(Self {
             body,
+            body_strong,
             caption,
             heading,
+            subtitle,
             title,
             display,
         })
@@ -476,8 +496,10 @@ impl AppFonts {
     pub(super) fn get(&self, role: FontRole) -> Option<&PackagedFont> {
         match role {
             FontRole::Body => Some(&self.body),
+            FontRole::BodyStrong => Some(&self.body_strong),
             FontRole::Caption => Some(&self.caption),
             FontRole::Heading => Some(&self.heading),
+            FontRole::Subtitle => Some(&self.subtitle),
             FontRole::Title => Some(&self.title),
             FontRole::Display => Some(&self.display),
             FontRole::Monospace => None,
@@ -1559,7 +1581,8 @@ impl Surface {
         let font = ui_fonts
             .as_ref()
             .map_or_else(|| fonts.get(FontRole::Body), AppFonts::body);
-        for view in self.views.values_mut() {
+        let icon_16 = fonts.icon(16);
+        for (&key, view) in &mut self.views {
             if view.kind == Control::Text {
                 let caption = view.props.caption.clone();
                 view.rebuild_text_font(
@@ -1569,11 +1592,30 @@ impl Surface {
                     &self.assets,
                     &caption,
                 );
+            } else if view.kind == Control::Icon {
+                let icon_font = fonts.icon(view.props.icon_size).unwrap_or(null_mut());
+                view.set_text_font(icon_font);
             } else {
                 view.font(font);
             }
             if let Some(grid) = &view.grid {
                 grid.font(font);
+            }
+            if let Some(toolbar) = &mut view.toolbar {
+                toolbar.sync(view.handle, tree, key, &self.assets, dpi, icon_16)?;
+            }
+            if view.kind.is_push_button() {
+                view.button_icon.sync(
+                    view.handle,
+                    &self.assets,
+                    &view.props.command_icon,
+                    dpi,
+                    icon_16,
+                );
+            }
+            if view.kind == Control::Tabs {
+                view.choices
+                    .sync_tab_metrics(view.handle, &self.assets, dpi, icon_16);
             }
         }
         if let Some(status) = &self.status {
@@ -1582,18 +1624,7 @@ impl Surface {
         self.font = font;
         self.fonts = fonts;
         self.ui_fonts = ui_fonts;
-        for (&key, view) in &mut self.views {
-            if let Some(toolbar) = &mut view.toolbar {
-                toolbar.sync(view.handle, tree, key, &self.assets, dpi)?;
-            }
-            if view.kind.is_push_button() {
-                view.button_icon
-                    .sync(view.handle, &self.assets, &view.props.command_icon, dpi);
-            }
-            if view.kind == Control::Tabs {
-                view.choices
-                    .sync_tab_metrics(view.handle, &self.assets, dpi);
-            }
+        for view in self.views.values_mut() {
             if let Some(report) = &mut view.list_view {
                 report.measure(view.handle, font, dpi)?;
             }

@@ -759,6 +759,13 @@ impl Source for Nodes<'_> {
                 rows: number(node, "visible-rows", 8),
                 height: HeightSpec::parse(node.attr("height")),
             },
+            Control::Icon => {
+                let size = number(node, "size", 16).clamp(8, 256);
+                Natural::Fixed {
+                    width: Some(size),
+                    height: size,
+                }
+            }
             Control::Image => Natural::Fixed {
                 width: Some(number(node, "width", 128)),
                 height: number(node, "height", 96),
@@ -832,9 +839,18 @@ impl Hdc<'_> {
 }
 
 impl Measure for Hdc<'_> {
-    fn text_width(&mut self, _: TextId, font: Font, text: &str) -> i32 {
+    fn text_width(&mut self, id: TextId, font: Font, text: &str) -> i32 {
         self.select(font);
-        text_width(self.dc, text)
+        if id.slot == crate::layout::Slot::Caption
+            && self
+                .views
+                .get(&id.key)
+                .is_some_and(|view| view.props.tabular)
+        {
+            crate::style::native::tabular_text_width(self.dc, text)
+        } else {
+            text_width(self.dc, text)
+        }
     }
 
     fn wrap_height(&mut self, _: TextId, font: Font, text: &str, width: i32) -> i32 {

@@ -1,7 +1,7 @@
 //! Native projection of stable choice keys onto control-local indexes.
 
 use super::collection::{Delta, common_ends};
-use super::command_icon::Images;
+use super::command_icon::{CommandIconSpec, Images, parse_command_icon};
 use crate::Result;
 use crate::view::Control;
 use crate::win32::{escape_mnemonic, wide};
@@ -45,7 +45,7 @@ pub(crate) struct Choices {
     /// Tab strip icon image list, last applied icon spec, per-tab image
     /// indices, and last applied `TCM_SETPADDING`.
     tab_icons: Option<Images>,
-    tab_icon_state: Option<(Vec<String>, u32)>,
+    tab_icon_state: Option<(Vec<String>, u32, usize)>,
     tab_icon_indices: Vec<i32>,
     tab_padding: Option<(i32, i32)>,
     /// The option elements in wire order, each element's index, and each
@@ -135,6 +135,7 @@ impl OptionUpdate {
 pub(crate) struct ChoiceContext<'a> {
     pub(crate) hwnd: HWND,
     pub(crate) font: HFONT,
+    pub(crate) icon_font: Option<HFONT>,
     pub(crate) kind: Control,
     pub(crate) assets: &'a Path,
     pub(crate) dpi: u32,
@@ -153,6 +154,7 @@ impl Choices {
         let ChoiceContext {
             hwnd,
             font,
+            icon_font,
             kind,
             assets,
             dpi,
@@ -208,7 +210,7 @@ impl Choices {
             }
             Control::Tabs => {
                 required_tab_selection(&self.items, selected)?;
-                self.sync_tabs(hwnd, &edits, assets, dpi)?;
+                self.sync_tabs(hwnd, &edits, assets, dpi, icon_font)?;
             }
             _ if changed => {
                 self.sync_options(hwnd, kind, &edits)?;
@@ -451,27 +453,54 @@ impl Choices {
         Ok(())
     }
 
-    fn sync_tab_icons(&mut self, hwnd: HWND, assets: &Path, dpi: u32) -> bool {
+    fn sync_tab_icons(
+        &mut self,
+        hwnd: HWND,
+        assets: &Path,
+        dpi: u32,
+        icon_font: Option<HFONT>,
+    ) -> bool {
+        let font_key = icon_font.map_or(0, |font| font as usize);
         let names: Vec<String> = self.items.iter().map(|item| item.icon.clone()).collect();
         if self
             .tab_icon_state
             .as_ref()
-            .is_some_and(|(current, scale)| *current == names && *scale == dpi)
+            .is_some_and(|(current, scale, font)| {
+                *current == names && *scale == dpi && *font == font_key
+            })
         {
             return false;
         }
-        self.tab_icon_state = Some((names.clone(), dpi));
+        self.tab_icon_state = Some((names.clone(), dpi, font_key));
         let any_requested = names.iter().any(|name| !name.is_empty());
         let mut indices = vec![-1; self.items.len()];
+        let mut glyphs = vec![None; self.items.len()];
         let next = if any_requested {
             Images::new(dpi, self.items.len().max(1) as i32).and_then(|list| {
                 let mut loaded = false;
+                let mut blank_slot = None;
                 for (index, name) in names.iter().enumerate() {
-                    if !name.is_empty()
-                        && let Some(image) = list.add(assets, name, dpi)
-                    {
-                        indices[index] = image;
-                        loaded = true;
+                    match parse_command_icon(name) {
+                        CommandIconSpec::None => {}
+                        CommandIconSpec::Asset(path) => {
+                            if let Some(image) = list.add(assets, path, dpi) {
+                                indices[index] = image;
+                                loaded = true;
+                            }
+                        }
+                        CommandIconSpec::Glyph(ch) if icon_font.is_some() => {
+                            glyphs[index] = Some(ch);
+                            let slot = blank_slot.or_else(|| {
+                                let slot = list.add_blank();
+                                blank_slot = slot;
+                                slot
+                            });
+                            if let Some(image) = slot {
+                                indices[index] = image;
+                                loaded = true;
+                            }
+                        }
+                        CommandIconSpec::Glyph(_) => {}
                     }
                 }
                 loaded.then_some(list)
@@ -479,6 +508,7 @@ impl Choices {
         } else {
             None
         };
+        crate::theme::set_tab_glyphs(hwnd, glyphs, icon_font);
         let changed =
             self.tab_icons.is_some() || next.is_some() || self.tab_icon_indices != indices;
         self.tab_icon_indices = indices;
@@ -512,8 +542,14 @@ impl Choices {
     }
 
     /// Re-scale tab icons and padding after a DPI change.
-    pub(crate) fn sync_tab_metrics(&mut self, hwnd: HWND, assets: &Path, dpi: u32) {
-        let icons_changed = self.sync_tab_icons(hwnd, assets, dpi);
+    pub(crate) fn sync_tab_metrics(
+        &mut self,
+        hwnd: HWND,
+        assets: &Path,
+        dpi: u32,
+        icon_font: Option<HFONT>,
+    ) {
+        let icons_changed = self.sync_tab_icons(hwnd, assets, dpi, icon_font);
         if icons_changed && self.tab_icons.is_some() {
             for index in 0..self.items.len() {
                 let native = TCITEMW {
@@ -527,8 +563,15 @@ impl Choices {
         self.sync_tab_padding(hwnd, dpi);
     }
 
-    fn sync_tabs(&mut self, hwnd: HWND, edits: &[Edit], assets: &Path, dpi: u32) -> Result<()> {
-        let icons_changed = self.sync_tab_icons(hwnd, assets, dpi);
+    fn sync_tabs(
+        &mut self,
+        hwnd: HWND,
+        edits: &[Edit],
+        assets: &Path,
+        dpi: u32,
+        icon_font: Option<HFONT>,
+    ) -> Result<()> {
+        let icons_changed = self.sync_tab_icons(hwnd, assets, dpi, icon_font);
         let mut touched = HashSet::new();
         let has_icons = self.tab_icons.is_some();
         for &edit in edits {

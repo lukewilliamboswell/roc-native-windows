@@ -5,13 +5,56 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{
     BCM_SETIMAGELIST, BUTTON_IMAGELIST, BUTTON_IMAGELIST_ALIGN_LEFT, HIMAGELIST, ILC_COLOR32,
-    ILC_MASK, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
+    ILC_MASK, ImageList_Create, ImageList_Destroy, ImageList_GetImageCount, ImageList_ReplaceIcon,
+    ImageList_SetImageCount,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, DestroyIcon, HICON, LookupIconIdFromDirectoryEx, SendMessageW,
 };
+
+/// Parsed wire representation of a `CommandIcon` attribute (`""`, `"glyph:E710"`,
+/// `"asset:foo.ico"`, or legacy `"foo.ico"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandIconSpec<'a> {
+    None,
+    Asset(&'a str),
+    Glyph(char),
+}
+
+/// Parse an uppercase/lowercase hexadecimal codepoint (e.g. `"E710"`) into a
+/// printable non-NUL Unicode scalar value.
+pub(crate) fn parse_glyph_hex(hex: &str) -> Option<char> {
+    let hex = hex.trim();
+    if hex.is_empty() || hex.len() > 8 {
+        return None;
+    }
+    let code = u32::from_str_radix(hex, 16).ok()?;
+    if code < 0x20 {
+        return None;
+    }
+    char::from_u32(code)
+}
+
+/// Decode a `command-icon` wire attribute while keeping legacy `.ico` paths 100% compatible.
+pub(crate) fn parse_command_icon(raw: &str) -> CommandIconSpec<'_> {
+    if raw.is_empty() {
+        return CommandIconSpec::None;
+    }
+    if let Some(hex) = raw.strip_prefix("glyph:") {
+        return parse_glyph_hex(hex).map_or(CommandIconSpec::None, CommandIconSpec::Glyph);
+    }
+    if let Some(path) = raw.strip_prefix("asset:") {
+        return if path.is_empty() {
+            CommandIconSpec::None
+        } else {
+            CommandIconSpec::Asset(path)
+        };
+    }
+    CommandIconSpec::Asset(raw)
+}
 
 pub(crate) struct Images(HIMAGELIST);
 
@@ -95,6 +138,21 @@ impl Images {
         })?;
         (index >= 0).then_some(index)
     }
+
+    /// Reserve one transparent placeholder slot in the image list so ComCtl32
+    /// controls (`ToolbarWindow32`, `SysTabControl32`) allocate icon width for
+    /// custom-painted vector glyphs without creating extra GDI bitmaps.
+    pub(crate) fn add_blank(&self) -> Option<i32> {
+        // SAFETY: `self.0` is an owned live HIMAGELIST on this thread.
+        unsafe {
+            let count = ImageList_GetImageCount(self.0);
+            if count < 0 {
+                return None;
+            }
+            let next = u32::try_from(count + 1).ok()?;
+            (ImageList_SetImageCount(self.0, next) != 0).then_some(count)
+        }
+    }
 }
 
 fn native_icon(bytes: &[u8], edge: i32) -> Option<HICON> {
@@ -154,30 +212,53 @@ impl Drop for Images {
 
 #[derive(Default)]
 pub(crate) struct ButtonIcon {
-    requested: Option<(String, u32)>,
+    requested: Option<(String, u32, usize)>,
     list: Option<Images>,
+    glyph: Option<char>,
 }
 
 impl ButtonIcon {
-    pub(crate) fn sync(&mut self, hwnd: HWND, root: &Path, name: &str, dpi: u32) {
+    pub(crate) fn sync(
+        &mut self,
+        hwnd: HWND,
+        root: &Path,
+        name: &str,
+        dpi: u32,
+        icon_font: Option<HFONT>,
+    ) {
+        let font_key = icon_font.map_or(0, |font| font as usize);
         if self
             .requested
             .as_ref()
-            .is_some_and(|(current, scale)| current == name && *scale == dpi)
+            .is_some_and(|(current, scale, font)| {
+                current == name && *scale == dpi && *font == font_key
+            })
         {
             return;
         }
-        self.requested = Some((name.into(), dpi));
-        let next = (!name.is_empty())
-            .then(|| Images::new(dpi, 1))
-            .flatten()
-            .filter(|list| list.add(root, name, dpi).is_some());
-        if self.list.is_none() && next.is_none() {
+        self.requested = Some((name.into(), dpi, font_key));
+        let (next_list, next_glyph) = match parse_command_icon(name) {
+            CommandIconSpec::None => (None, None),
+            CommandIconSpec::Glyph(ch) => (None, icon_font.map(|_| ch)),
+            CommandIconSpec::Asset(path) => (
+                Images::new(dpi, 1).filter(|list| list.add(root, path, dpi).is_some()),
+                None,
+            ),
+        };
+        let glyph_prop = next_glyph.zip(icon_font);
+        crate::theme::set_button_glyph(hwnd, glyph_prop);
+        let glyph_changed = self.glyph != next_glyph;
+        self.glyph = next_glyph;
+
+        if self.list.is_none() && next_list.is_none() {
+            if glyph_changed {
+                crate::native::invalidate(hwnd, false);
+            }
             return;
         }
         let padding = scale(dpi, 4);
         let mut info = BUTTON_IMAGELIST {
-            himl: next.as_ref().map_or(0, Images::handle),
+            himl: next_list.as_ref().map_or(0, Images::handle),
             margin: RECT {
                 left: padding,
                 right: padding,
@@ -195,19 +276,19 @@ impl ButtonIcon {
         // Clear with a null list when accepted. Older Wine treats the Vista
         // BCCL_NOGLYPH sentinel as an image-list pointer during paint.
         let applied = apply(&info)
-            || (next.is_none() && {
+            || (next_list.is_none() && {
                 info.himl = -1;
                 apply(&info)
             });
         if applied {
-            self.list = next;
+            self.list = next_list;
             // SAFETY: The live button now refers to the new list or no list.
             crate::native::invalidate(hwnd, true);
         }
     }
 
     pub(crate) fn width(&self, dpi: u32) -> i32 {
-        if self.list.is_some() {
+        if self.list.is_some() || self.glyph.is_some() {
             scale(dpi, 24)
         } else {
             0
@@ -218,6 +299,33 @@ impl ButtonIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_command_icon_wire_assets_glyphs_and_rejects_invalid() {
+        assert_eq!(parse_command_icon(""), CommandIconSpec::None);
+        assert_eq!(
+            parse_command_icon("save.ico"),
+            CommandIconSpec::Asset("save.ico")
+        );
+        assert_eq!(
+            parse_command_icon("asset:icons/save.ico"),
+            CommandIconSpec::Asset("icons/save.ico")
+        );
+        assert_eq!(parse_command_icon("asset:"), CommandIconSpec::None);
+        assert_eq!(
+            parse_command_icon("glyph:E710"),
+            CommandIconSpec::Glyph('\u{E710}')
+        );
+        assert_eq!(
+            parse_command_icon("glyph:e74e"),
+            CommandIconSpec::Glyph('\u{E74E}')
+        );
+        assert_eq!(parse_command_icon("glyph:"), CommandIconSpec::None);
+        assert_eq!(parse_command_icon("glyph:ZZZZ"), CommandIconSpec::None);
+        assert_eq!(parse_command_icon("glyph:0"), CommandIconSpec::None);
+        assert_eq!(parse_command_icon("glyph:1F"), CommandIconSpec::None);
+        assert_eq!(parse_command_icon("glyph:D800"), CommandIconSpec::None);
+    }
 
     #[test]
     fn creates_a_native_icon_from_the_packaged_frames() {

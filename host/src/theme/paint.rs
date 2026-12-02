@@ -86,7 +86,7 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
                     // SAFETY: The paint DC and client rectangle are live.
                     unsafe { FillRect(details.hdc, &details.rc, colors.brush) };
                 }
-                if !colors.high_contrast {
+                if !colors.high_contrast || has_toolbar_glyphs(control) {
                     CDRF_NOTIFYITEMDRAW as LRESULT
                 } else {
                     CDRF_DODEFAULT as LRESULT
@@ -95,6 +95,14 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
             CDDS_ITEMPREPAINT if !colors.high_contrast => {
                 // SAFETY: The paint DC and item rectangle belong to this live toolbar.
                 unsafe { paint_toolbar_item(control, details, colors) };
+                CDRF_SKIPDEFAULT as LRESULT
+            }
+            CDDS_ITEMPREPAINT
+                if colors.high_contrast
+                    && toolbar_glyph(control, details.dwItemSpec as u16).is_some() =>
+            {
+                // SAFETY: The paint DC and item rectangle belong to this live toolbar.
+                unsafe { paint_toolbar_item_high_contrast(control, details, colors) };
                 CDRF_SKIPDEFAULT as LRESULT
             }
             _ => CDRF_DODEFAULT as LRESULT,
@@ -118,10 +126,18 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
             button_palette(control).map(ButtonPaint::Enabled)
         } else {
             disabled_face(control).map(ButtonPaint::Disabled)
-        }?;
-        // SAFETY: The DC and rectangle come from the button's paint cycle.
-        unsafe { paint_button(control, details, colors, face) };
-        return Some(CDRF_SKIPDEFAULT as LRESULT);
+        };
+        if let Some(face) = face {
+            // SAFETY: The DC and rectangle come from the button's paint cycle.
+            unsafe { paint_button(control, details, colors, face) };
+            return Some(CDRF_SKIPDEFAULT as LRESULT);
+        }
+        if button_glyph(control).is_some() {
+            // SAFETY: High Contrast push button with a vector glyph uses system colors.
+            unsafe { paint_high_contrast_glyph_button(control, details, colors, enabled) };
+            return Some(CDRF_SKIPDEFAULT as LRESULT);
+        }
+        return None;
     }
     if !colors.custom() {
         return None;
@@ -464,7 +480,7 @@ fn list_draw(lparam: LPARAM, control: HWND) -> Option<LRESULT> {
             let selected = state & LVIS_SELECTED != 0;
             let focused = state & LVIS_FOCUSED != 0;
             if list.high_contrast {
-                if !row_has_pill(control, row) {
+                if !row_has_pill(control, row) && !list_any_tabular(control) {
                     return Some(CDRF_DODEFAULT as LRESULT);
                 }
                 // SAFETY: The DC belongs to the list view's paint cycle.
@@ -660,6 +676,7 @@ unsafe fn paint_fluent_list_row(
             );
             let justify = info.fmt & LVCFMT_JUSTIFYMASK;
             let style = list_cell_style(control, row, column);
+            let tabular = list_column_tabular(control, column);
 
             if style.pill && len > 0 {
                 let mut measured = RECT::default();
@@ -682,7 +699,6 @@ unsafe fn paint_fluent_list_row(
                     let pill_left = match justify {
                         LVCFMT_RIGHT => cell.right - pill_w,
                         LVCFMT_CENTER => cell.left + (avail_w - pill_w) / 2,
-                        _ if rtl => cell.right - pill_w,
                         _ => cell.left,
                     };
                     let pill_top = bounds.top + (row_h - pill_h) / 2;
@@ -709,13 +725,17 @@ unsafe fn paint_fluent_list_row(
                     if rtl {
                         pill_fmt |= DT_RTLREADING;
                     }
-                    crate::native::draw_text(
-                        dc,
-                        buffer.as_ptr(),
-                        len as i32,
-                        &mut label_rect,
-                        pill_fmt,
-                    );
+                    if tabular {
+                        draw_tabular_text(dc, &buffer[..len], label_rect, pill_fmt);
+                    } else {
+                        crate::native::draw_text(
+                            dc,
+                            buffer.as_ptr(),
+                            len as i32,
+                            &mut label_rect,
+                            pill_fmt,
+                        );
+                    }
                 }
             } else {
                 SetTextColor(dc, semantic.text[style.tone.index()]);
@@ -728,7 +748,11 @@ unsafe fn paint_fluent_list_row(
                 if rtl {
                     format |= DT_RTLREADING;
                 }
-                crate::native::draw_text(dc, buffer.as_ptr(), len as i32, &mut cell, format);
+                if tabular {
+                    draw_tabular_text(dc, &buffer[..len], cell, format);
+                } else {
+                    crate::native::draw_text(dc, buffer.as_ptr(), len as i32, &mut cell, format);
+                }
             }
         }
         RestoreDC(dc, saved);
@@ -840,6 +864,7 @@ unsafe fn paint_high_contrast_list_row(
             );
             let justify = info.fmt & LVCFMT_JUSTIFYMASK;
             let style = list_cell_style(control, row, column);
+            let tabular = list_column_tabular(control, column);
             if style.pill && len > 0 {
                 let mut measured = RECT::default();
                 crate::native::draw_text(
@@ -861,7 +886,6 @@ unsafe fn paint_high_contrast_list_row(
                     let pill_left = match justify {
                         LVCFMT_RIGHT => cell.right - pill_w,
                         LVCFMT_CENTER => cell.left + (avail_w - pill_w) / 2,
-                        _ if rtl => cell.right - pill_w,
                         _ => cell.left,
                     };
                     let pill_top = bounds.top + (row_h - pill_h) / 2;
@@ -880,13 +904,19 @@ unsafe fn paint_high_contrast_list_row(
                         right: pill_rect.right - h_inset,
                         ..pill_rect
                     };
-                    crate::native::draw_text(
-                        dc,
-                        buffer.as_ptr(),
-                        len as i32,
-                        &mut label_rect,
-                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-                    );
+                    let pill_fmt =
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+                    if tabular {
+                        draw_tabular_text(dc, &buffer[..len], label_rect, pill_fmt);
+                    } else {
+                        crate::native::draw_text(
+                            dc,
+                            buffer.as_ptr(),
+                            len as i32,
+                            &mut label_rect,
+                            pill_fmt,
+                        );
+                    }
                 }
             } else {
                 let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
@@ -898,7 +928,11 @@ unsafe fn paint_high_contrast_list_row(
                 if rtl {
                     format |= DT_RTLREADING;
                 }
-                crate::native::draw_text(dc, buffer.as_ptr(), len as i32, &mut cell, format);
+                if tabular {
+                    draw_tabular_text(dc, &buffer[..len], cell, format);
+                } else {
+                    crate::native::draw_text(dc, buffer.as_ptr(), len as i32, &mut cell, format);
+                }
             }
         }
         RestoreDC(dc, saved);
@@ -1117,14 +1151,157 @@ unsafe fn paint_slider(control: HWND, dc: HDC, colors: Colors, range: RangeColor
     }
 }
 
+/// Render a single vector glyph centered inside `rect` with `glyph_font` and `color`,
+/// restoring the previously selected font afterwards.
+unsafe fn draw_glyph(dc: HDC, glyph: char, glyph_font: HFONT, color: COLORREF, mut rect: RECT) {
+    if glyph_font.is_null() {
+        return;
+    }
+    // SAFETY: `dc` is live for this paint cycle and `glyph_font` is cached on `Fonts`.
+    unsafe {
+        let prev_font = SelectObject(dc, glyph_font);
+        let prev_color = SetTextColor(dc, color);
+        let mut buf = [0u16; 2];
+        let encoded = glyph.encode_utf16(&mut buf);
+        crate::native::draw_text(
+            dc,
+            encoded.as_ptr(),
+            encoded.len() as i32,
+            &mut rect,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+        );
+        SetTextColor(dc, prev_color);
+        if !prev_font.is_null() {
+            SelectObject(dc, prev_font);
+        }
+    }
+}
+
 pub(crate) enum ButtonPaint {
     Enabled((ButtonPalette, bool)),
     Disabled((ButtonFace, bool)),
 }
 
+/// High Contrast push button with a vector glyph: uses paired system colors
+/// (`COLOR_BTNFACE`/`COLOR_BTNTEXT`/`COLOR_GRAYTEXT`/`COLOR_HIGHLIGHT`/`COLOR_HIGHLIGHTTEXT`)
+/// so the glyph tints cleanly without overlapping text.
+unsafe fn paint_high_contrast_glyph_button(
+    control: HWND,
+    details: &NMCUSTOMDRAW,
+    colors: Colors,
+    enabled: bool,
+) {
+    // SAFETY: The DC and rectangle belong to this live button's paint cycle.
+    unsafe {
+        let dc = details.hdc;
+        let rect = details.rc;
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let state = SendMessageW(control, BM_GETSTATE, 0, 0) as u32;
+        let item = details.uItemState;
+        let pressed = enabled && (state & BST_PUSHED != 0 || item & CDIS_SELECTED != 0);
+        let hot = enabled && (state & BST_HOT != 0 || item & CDIS_HOT != 0);
+        let (fill, text, border) = if !enabled {
+            (
+                GetSysColor(COLOR_BTNFACE),
+                GetSysColor(COLOR_GRAYTEXT),
+                GetSysColor(COLOR_GRAYTEXT),
+            )
+        } else if pressed || hot {
+            (
+                GetSysColor(COLOR_HIGHLIGHT),
+                GetSysColor(COLOR_HIGHLIGHTTEXT),
+                GetSysColor(COLOR_HIGHLIGHTTEXT),
+            )
+        } else {
+            (
+                GetSysColor(COLOR_BTNFACE),
+                GetSysColor(COLOR_BTNTEXT),
+                GetSysColor(COLOR_BTNTEXT),
+            )
+        };
+        fill_rect(dc, &rect, fill);
+        frame_rect(dc, &rect, border);
+        if item & CDIS_FOCUS != 0 && focus_cues(control) {
+            let mut focus = rect;
+            InflateRect(&mut focus, -dip(3), -dip(3));
+            SetTextColor(dc, text);
+            SetBkColor(dc, fill);
+            DrawFocusRect(dc, &focus);
+        }
+        let saved = SaveDC(dc);
+        let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, text);
+        let caption = wide(&window_text(control));
+        let mut format = DT_SINGLELINE | DT_VCENTER;
+        if item & CDIS_SHOWKEYBOARDCUES == 0 {
+            format |= DT_HIDEPREFIX;
+        }
+        if colors.rtl {
+            format |= DT_RTLREADING;
+        }
+        let mut measured = rect;
+        crate::native::draw_text(
+            dc,
+            caption.as_ptr(),
+            -1,
+            &mut measured,
+            format | DT_CALCRECT,
+        );
+        let text_width = if caption.len() > 1 {
+            measured.right - measured.left
+        } else {
+            0
+        };
+        let glyph = button_glyph(control);
+        let icon_width = if glyph.is_some() { dip(16) } else { 0 };
+        let icon_height = icon_width;
+        let gap = if icon_width > 0 && text_width > 0 {
+            dip(6)
+        } else {
+            0
+        };
+        let total = icon_width + gap + text_width;
+        let mut left = rect.left + (rect.right - rect.left - total) / 2;
+        let mirrored = GetLayout(dc) & LAYOUT_RTL != 0;
+        let icon_first = !colors.rtl || mirrored;
+        if let Some((ch, glyph_font)) = glyph {
+            let x = if icon_first {
+                left
+            } else {
+                left + text_width + gap
+            };
+            let y = rect.top + (rect.bottom - rect.top - icon_height) / 2;
+            let glyph_rect = RECT {
+                left: x,
+                top: y,
+                right: x + icon_width,
+                bottom: y + icon_height,
+            };
+            draw_glyph(dc, ch, glyph_font, text, glyph_rect);
+            if icon_first {
+                left += icon_width + gap;
+            }
+        }
+        if text_width > 0 {
+            let mut text_rect = RECT {
+                left,
+                right: (left + text_width).min(rect.right),
+                ..rect
+            };
+            crate::native::draw_text(dc, caption.as_ptr(), -1, &mut text_rect, format);
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
 /// A Fluent push button over the native BUTTON: 4 DIP corners, standard/accent/
-/// subtle or disabled fill, optional elevation stroke, centered icon and text,
-/// and an inner focus ring.
+/// subtle/critical or disabled fill, optional elevation stroke, centered icon
+/// (ICO asset or vector glyph) and text, and an inner focus ring.
 unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, face: ButtonPaint) {
     // SAFETY: The DC and rectangle come from the button's paint cycle and
     // the selected font is restored before returning.
@@ -1202,16 +1379,22 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
         } else {
             0
         };
+        let glyph = button_glyph(control);
         let mut images = BUTTON_IMAGELIST::default();
-        SendMessageW(
-            control,
-            BCM_GETIMAGELIST,
-            0,
-            (&mut images as *mut BUTTON_IMAGELIST) as LPARAM,
-        );
         let (mut icon_width, mut icon_height) = (0, 0);
-        if images.himl != 0 {
-            ImageList_GetIconSize(images.himl, &mut icon_width, &mut icon_height);
+        if glyph.is_some() {
+            icon_width = dip(16);
+            icon_height = dip(16);
+        } else {
+            SendMessageW(
+                control,
+                BCM_GETIMAGELIST,
+                0,
+                (&mut images as *mut BUTTON_IMAGELIST) as LPARAM,
+            );
+            if images.himl != 0 {
+                ImageList_GetIconSize(images.himl, &mut icon_width, &mut icon_height);
+            }
         }
         let gap = if icon_width > 0 && text_width > 0 {
             dip(6)
@@ -1231,12 +1414,22 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
                 left + text_width + gap
             };
             let y = rect.top + (rect.bottom - rect.top - icon_height) / 2;
-            let blend = if matches!(face, ButtonPaint::Disabled(_)) {
-                ILD_BLEND50
+            if let Some((ch, glyph_font)) = glyph {
+                let glyph_rect = RECT {
+                    left: x,
+                    top: y,
+                    right: x + icon_width,
+                    bottom: y + icon_height,
+                };
+                draw_glyph(dc, ch, glyph_font, text, glyph_rect);
             } else {
-                0
-            };
-            ImageList_Draw(images.himl, 0, dc, x, y, ILD_TRANSPARENT | blend);
+                let blend = if matches!(face, ButtonPaint::Disabled(_)) {
+                    ILD_BLEND50
+                } else {
+                    0
+                };
+                ImageList_Draw(images.himl, 0, dc, x, y, ILD_TRANSPARENT | blend);
+            }
             if icon_first {
                 left += icon_width + gap;
             }
@@ -1253,9 +1446,153 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
     }
 }
 
+/// High Contrast toolbar item that renders a vector glyph tinted with paired system colors.
+unsafe fn paint_toolbar_item_high_contrast(control: HWND, details: &NMCUSTOMDRAW, colors: Colors) {
+    // SAFETY: The DC and item rectangle belong to this live toolbar's paint cycle.
+    unsafe {
+        let dc = details.hdc;
+        let rect = details.rc;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let mut info = TBBUTTONINFOW {
+            cbSize: std::mem::size_of::<TBBUTTONINFOW>() as u32,
+            dwMask: TBIF_STATE,
+            ..TBBUTTONINFOW::default()
+        };
+        let found = SendMessageW(
+            control,
+            TB_GETBUTTONINFOW,
+            details.dwItemSpec,
+            (&mut info as *mut TBBUTTONINFOW) as LPARAM,
+        );
+        let item = details.uItemState;
+        let disabled = item & CDIS_DISABLED != 0
+            || (found >= 0 && u32::from(info.fsState) & TBSTATE_ENABLED == 0);
+        let pressed = !disabled
+            && (item & (CDIS_SELECTED | CDIS_CHECKED) != 0
+                || (found >= 0
+                    && u32::from(info.fsState) & (TBSTATE_PRESSED | TBSTATE_CHECKED) != 0));
+        let hot = !disabled && item & CDIS_HOT != 0;
+        let (fill, text) = if disabled {
+            (colors.background, GetSysColor(COLOR_GRAYTEXT))
+        } else if pressed || hot {
+            (
+                GetSysColor(COLOR_HIGHLIGHT),
+                GetSysColor(COLOR_HIGHLIGHTTEXT),
+            )
+        } else {
+            (colors.background, colors.foreground)
+        };
+        fill_rect(dc, &rect, fill);
+        let saved = SaveDC(dc);
+        let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, text);
+        let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        if colors.rtl {
+            format |= DT_RTLREADING;
+        }
+        let text_len = SendMessageW(control, TB_GETBUTTONTEXTW, details.dwItemSpec, 0);
+        let caption = if text_len > 0 {
+            let mut buffer = vec![0u16; text_len as usize + 1];
+            let written = SendMessageW(
+                control,
+                TB_GETBUTTONTEXTW,
+                details.dwItemSpec,
+                buffer.as_mut_ptr() as LPARAM,
+            );
+            let actual = written.clamp(0, text_len) as usize;
+            buffer.truncate(actual);
+            buffer.push(0);
+            buffer
+        } else {
+            vec![0]
+        };
+        let text_width = if caption.len() > 1 {
+            let mut measured = rect;
+            crate::native::draw_text(
+                dc,
+                caption.as_ptr(),
+                -1,
+                &mut measured,
+                format | DT_CALCRECT,
+            );
+            measured.right - measured.left
+        } else {
+            0
+        };
+        let glyph = toolbar_glyph(control, details.dwItemSpec as u16);
+        let icon_width = if glyph.is_some() { dip(16) } else { 0 };
+        let icon_height = icon_width;
+        let gap = if icon_width > 0 && text_width > 0 {
+            dip(5)
+        } else {
+            0
+        };
+        let total = icon_width + gap + text_width;
+        let available = (rect.right - rect.left).max(0);
+        let mut left = if total <= available {
+            rect.left + (available - total) / 2
+        } else {
+            rect.left + dip(2)
+        };
+        let mirrored = GetLayout(dc) & LAYOUT_RTL != 0;
+        let icon_first = !colors.rtl || mirrored;
+        if let Some((ch, glyph_font)) = glyph {
+            let x = if icon_first {
+                left
+            } else {
+                (left + text_width + gap).min(rect.right - icon_width)
+            };
+            let y = rect.top + (rect.bottom - rect.top - icon_height) / 2;
+            draw_glyph(
+                dc,
+                ch,
+                glyph_font,
+                text,
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + icon_width,
+                    bottom: y + icon_height,
+                },
+            );
+            if icon_first {
+                left += icon_width + gap;
+            }
+        }
+        if text_width > 0 {
+            let mut text_rect = RECT {
+                left,
+                right: (left + text_width).min(rect.right),
+                ..rect
+            };
+            crate::native::draw_text(
+                dc,
+                caption.as_ptr(),
+                -1,
+                &mut text_rect,
+                format | DT_END_ELLIPSIS,
+            );
+        }
+        if item & CDIS_FOCUS != 0 && focus_cues(control) {
+            SetTextColor(dc, text);
+            SetBkColor(dc, fill);
+            DrawFocusRect(dc, &rect);
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
 /// A Fluent toolbar item: subtle 1px divider for separators, or a transparent
 /// command with antialiased 4 DIP rounded hover/pressed pills, focus ring,
-/// optional icon, and `DT_NOPREFIX` centered text.
+/// optional icon (ICO asset or vector glyph), and `DT_NOPREFIX` centered text.
 unsafe fn paint_toolbar_item(control: HWND, details: &NMCUSTOMDRAW, colors: Colors) {
     // SAFETY: The DC and item rectangle belong to this live toolbar's paint cycle.
     unsafe {
@@ -1322,10 +1659,14 @@ unsafe fn paint_toolbar_item(control: HWND, details: &NMCUSTOMDRAW, colors: Colo
             fill_rect(dc, &rect, colors.background);
         }
 
+        let glyph = toolbar_glyph(control, details.dwItemSpec as u16);
         let himl = SendMessageW(control, TB_GETIMAGELIST, 0, 0) as HIMAGELIST;
         let (mut icon_width, mut icon_height) = (0, 0);
-        let has_icon = himl != 0 && found >= 0 && info.iImage >= 0;
-        if has_icon {
+        let has_icon = glyph.is_none() && himl != 0 && found >= 0 && info.iImage >= 0;
+        if glyph.is_some() {
+            icon_width = dip(16);
+            icon_height = dip(16);
+        } else if has_icon {
             ImageList_GetIconSize(himl, &mut icon_width, &mut icon_height);
         }
 
@@ -1335,14 +1676,12 @@ unsafe fn paint_toolbar_item(control: HWND, details: &NMCUSTOMDRAW, colors: Colo
             SelectObject(dc, font);
         }
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(
-            dc,
-            if disabled {
-                mix(colors.foreground, colors.background, 45)
-            } else {
-                colors.foreground
-            },
-        );
+        let text_color = if disabled {
+            mix(colors.foreground, colors.background, 45)
+        } else {
+            colors.foreground
+        };
+        SetTextColor(dc, text_color);
         let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
         if colors.rtl {
             format |= DT_RTLREADING;
@@ -1397,8 +1736,23 @@ unsafe fn paint_toolbar_item(control: HWND, details: &NMCUSTOMDRAW, colors: Colo
                 (left + text_width + gap).min(pill.right - icon_width)
             };
             let y = pill.top + (pill.bottom - pill.top - icon_height) / 2;
-            let blend = if disabled { ILD_BLEND50 } else { 0 };
-            ImageList_Draw(himl, info.iImage, dc, x, y, ILD_TRANSPARENT | blend);
+            if let Some((ch, glyph_font)) = glyph {
+                draw_glyph(
+                    dc,
+                    ch,
+                    glyph_font,
+                    text_color,
+                    RECT {
+                        left: x,
+                        top: y,
+                        right: x + icon_width,
+                        bottom: y + icon_height,
+                    },
+                );
+            } else {
+                let blend = if disabled { ILD_BLEND50 } else { 0 };
+                ImageList_Draw(himl, info.iImage, dc, x, y, ILD_TRANSPARENT | blend);
+            }
             if icon_first {
                 left += icon_width + gap;
             }
@@ -1983,6 +2337,7 @@ unsafe extern "system" fn painter(
             let group = class == Class::Button;
             let painted = group
                 || tab_cfg.is_some()
+                || (class == Class::Tab && has_tab_glyphs(hwnd))
                 || (colors.custom() && matches!(class, Class::Status | Class::Tab));
             let fluent_list = class == Class::ListView && has_fluent_list(hwnd);
             let flat_edge = !painted && (colors.dark || fluent_list);
@@ -1991,7 +2346,7 @@ unsafe extern "system" fn painter(
                     paint_fluent_tabs(hwnd, dc, colors, config);
                 } else if let Some(config) = drop_cfg {
                     paint_drop_target(hwnd, dc, colors, config, drop_target_active(hwnd));
-                } else if colors.custom() {
+                } else if colors.custom() || (class == Class::Tab && has_tab_glyphs(hwnd)) {
                     paint_custom(hwnd, dc, colors);
                 } else if !dc.is_null() {
                     let mut client = RECT::default();
@@ -2272,13 +2627,57 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                 fill_rect(dc, &rect, fill_color);
                 frame_rect(dc, &rect, line_color);
             }
-            crate::native::draw_text(
-                dc,
-                item.pszText,
-                -1,
-                &mut rect,
-                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
-            );
+            if let Some((ch, glyph_font)) = tab_glyph(hwnd, index) {
+                let dip = |value| crate::layout::scale(dpi(hwnd), value);
+                let icon_w = dip(16);
+                let gap = dip(6);
+                let mut measured = rect;
+                crate::native::draw_text(
+                    dc,
+                    item.pszText,
+                    -1,
+                    &mut measured,
+                    DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX,
+                );
+                let text_w = (measured.right - measured.left).max(0);
+                let total = icon_w + if text_w > 0 { gap + text_w } else { 0 };
+                let left = rect.left + ((rect.right - rect.left - total) / 2).max(0);
+                let top = rect.top + (rect.bottom - rect.top - icon_w) / 2;
+                draw_glyph(
+                    dc,
+                    ch,
+                    glyph_font,
+                    colors.foreground,
+                    RECT {
+                        left,
+                        top,
+                        right: left + icon_w,
+                        bottom: top + icon_w,
+                    },
+                );
+                if text_w > 0 {
+                    let mut text_rect = RECT {
+                        left: left + icon_w + gap,
+                        right: rect.right,
+                        ..rect
+                    };
+                    crate::native::draw_text(
+                        dc,
+                        item.pszText,
+                        -1,
+                        &mut text_rect,
+                        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                }
+            } else {
+                crate::native::draw_text(
+                    dc,
+                    item.pszText,
+                    -1,
+                    &mut rect,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
             if index as isize == selected && GetFocus() == hwnd {
                 InflateRect(&mut rect, -3, -3);
                 DrawFocusRect(dc, &rect);
@@ -2298,6 +2697,7 @@ struct MeasuredTab {
     text: Vec<u16>,
     badge: Vec<u16>,
     icon_index: i32,
+    glyph: Option<(char, HFONT)>,
     icon_rect: Option<RECT>,
     label_rect: RECT,
     badge_rect: Option<RECT>,
@@ -2427,8 +2827,12 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                     (0, 0)
                 };
 
-                let has_icon = himl != 0 && item.iImage >= 0 && icon_w > 0 && icon_h > 0;
-                let iw = if has_icon { icon_w } else { 0 };
+                let glyph = tab_glyph(hwnd, index);
+                let has_icon =
+                    glyph.is_some() || (himl != 0 && item.iImage >= 0 && icon_w > 0 && icon_h > 0);
+                let eff_icon_w = if glyph.is_some() { dip(16) } else { icon_w };
+                let eff_icon_h = if glyph.is_some() { dip(16) } else { icon_h };
+                let iw = if has_icon { eff_icon_w } else { 0 };
                 let g1 = if has_icon && label_w > 0 { icon_gap } else { 0 };
                 let g2 = if badge_w > 0 && (has_icon || label_w > 0) {
                     badge_gap
@@ -2449,11 +2853,11 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                     let icon_rect = has_icon.then(|| {
                         let r = RECT {
                             left: cursor,
-                            top: tab_mid_y - icon_h / 2,
-                            right: cursor + icon_w,
-                            bottom: tab_mid_y - icon_h / 2 + icon_h,
+                            top: tab_mid_y - eff_icon_h / 2,
+                            right: cursor + eff_icon_w,
+                            bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
                         };
-                        cursor += icon_w + g1;
+                        cursor += eff_icon_w + g1;
                         r
                     });
                     let label_rect = RECT {
@@ -2491,9 +2895,9 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                     cursor += shown_label_w + g1;
                     let icon_rect = has_icon.then(|| RECT {
                         left: cursor,
-                        top: tab_mid_y - icon_h / 2,
-                        right: cursor + icon_w,
-                        bottom: tab_mid_y - icon_h / 2 + icon_h,
+                        top: tab_mid_y - eff_icon_h / 2,
+                        right: cursor + eff_icon_w,
+                        bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
                     });
                     (icon_rect, label_rect, badge_rect)
                 };
@@ -2503,6 +2907,7 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                     text,
                     badge,
                     icon_index: item.iImage,
+                    glyph,
                     icon_rect,
                     label_rect,
                     badge_rect,
@@ -2600,25 +3005,27 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
         for (index, tab) in tabs.iter().enumerate() {
             let is_selected = index as isize == selected;
             let is_hovered = index as i32 == hovered;
+            let tab_text_color = if is_selected || is_hovered {
+                tc.text
+            } else {
+                tc.muted_text
+            };
             if let Some(icon_rect) = tab.icon_rect {
-                ImageList_Draw(
-                    himl,
-                    tab.icon_index,
-                    dc,
-                    icon_rect.left,
-                    icon_rect.top,
-                    ILD_TRANSPARENT,
-                );
+                if let Some((ch, glyph_font)) = tab.glyph {
+                    draw_glyph(dc, ch, glyph_font, tab_text_color, icon_rect);
+                } else {
+                    ImageList_Draw(
+                        himl,
+                        tab.icon_index,
+                        dc,
+                        icon_rect.left,
+                        icon_rect.top,
+                        ILD_TRANSPARENT,
+                    );
+                }
             }
             if tab.text.len() > 1 {
-                SetTextColor(
-                    dc,
-                    if is_selected || is_hovered {
-                        tc.text
-                    } else {
-                        tc.muted_text
-                    },
-                );
+                SetTextColor(dc, tab_text_color);
                 let mut label_rect = tab.label_rect;
                 crate::native::draw_text(
                     dc,

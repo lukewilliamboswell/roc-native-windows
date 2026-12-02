@@ -2104,6 +2104,14 @@ pub(crate) unsafe extern "system" fn window_proc(
                     }
                     match message {
                         WM_CLOSE => app.request_close(id)?,
+                        WM_COMMAND
+                            if lparam == 0
+                                && (wparam as u16) == IDCANCEL as u16
+                                && app.surface.is_dialog(id)
+                                && !app.driven =>
+                        {
+                            app.request_close(id)?;
+                        }
                         WM_COMMAND if lparam != 0 && !app.driven => {
                             let source = lparam as HWND;
                             let notification = (wparam >> 16) as u16;

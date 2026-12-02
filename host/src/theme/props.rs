@@ -17,10 +17,11 @@ const RANGE_THUMB: PCWSTR = w!("RocWindows.RangeThumb");
 const HEADER: PCWSTR = w!("RocWindows.Header");
 const HEADER_LINE: PCWSTR = w!("RocWindows.HeaderLine");
 pub(super) const CAPTION: PCWSTR = w!("RocWindows.Caption");
+pub(super) const BORDER_CORNERS: PCWSTR = w!("RocWindows.BorderCorners");
 const STATUS_CLASS: &str = "msctls_statusbar32";
 const TAB_CLASS: &str = "SysTabControl32";
 const BUTTON_CLASS: &str = "Button";
-const ALL_PROPS: [PCWSTR; 15] = [
+const ALL_PROPS: [PCWSTR; 16] = [
     BRUSH,
     COLORS,
     SWITCH,
@@ -36,6 +37,7 @@ const ALL_PROPS: [PCWSTR; 15] = [
     HEADER,
     HEADER_LINE,
     CAPTION,
+    BORDER_CORNERS,
 ];
 const RTL_FLAG: usize = 1;
 const BORDER_FLAG: usize = 2;
@@ -64,6 +66,15 @@ pub(crate) fn clear_props(hwnd: HWND) {
     });
     DROP_ACTIVE.with(|set| {
         set.borrow_mut().remove(&key);
+    });
+    BUTTON_GLYPHS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    TOOLBAR_GLYPHS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    TAB_GLYPHS.with(|map| {
+        map.borrow_mut().remove(&key);
     });
     // SAFETY: RemovePropW tolerates absent properties on live HWNDs.
     unsafe {
@@ -477,6 +488,7 @@ pub(super) fn colors_of_root(hwnd: HWND) -> Option<Colors> {
 struct TableState {
     colors: Option<ListColors>,
     styles: Option<TableStyles>,
+    tabular: Vec<bool>,
     hovered: Option<usize>,
     tracking_leave: bool,
 }
@@ -520,6 +532,46 @@ pub(crate) fn set_list_styles(hwnd: HWND, styles: Option<TableStyles>) {
             states.remove(&(hwnd as usize));
         }
     });
+}
+
+/// Record which columns of a report table render with tabular numerals.
+pub(crate) fn set_list_tabular(hwnd: HWND, tabular: Vec<bool>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let changed = TABLE_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let entry = states.entry(hwnd as usize).or_default();
+        if entry.tabular == tabular {
+            return false;
+        }
+        entry.tabular = tabular;
+        if entry.colors.is_none() && entry.styles.is_none() && entry.tabular.is_empty() {
+            states.remove(&(hwnd as usize));
+        }
+        true
+    });
+    repaint_if(hwnd, changed);
+}
+
+pub(super) fn list_column_tabular(hwnd: HWND, column: usize) -> bool {
+    TABLE_STATES.with(|states| {
+        states
+            .borrow()
+            .get(&(hwnd as usize))
+            .and_then(|state| state.tabular.get(column))
+            .copied()
+            .unwrap_or(false)
+    })
+}
+
+pub(super) fn list_any_tabular(hwnd: HWND) -> bool {
+    TABLE_STATES.with(|states| {
+        states
+            .borrow()
+            .get(&(hwnd as usize))
+            .is_some_and(|state| state.tabular.iter().any(|&flag| flag))
+    })
 }
 
 pub(super) fn list_colors(hwnd: HWND) -> Option<ListColors> {
@@ -622,6 +674,18 @@ pub(crate) struct DropTargetConfig {
     pub(crate) rtl: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolbarGlyphs {
+    font: usize,
+    glyphs: BTreeMap<u16, char>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabGlyphs {
+    font: usize,
+    glyphs: Vec<Option<char>>,
+}
+
 thread_local! {
     static TAB_STYLES: std::cell::RefCell<std::collections::HashMap<usize, TabStyleConfig>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -633,6 +697,104 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
     static DROP_ACTIVE: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    static BUTTON_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, (char, usize)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TOOLBAR_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, ToolbarGlyphs>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TAB_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, TabGlyphs>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Record a vector glyph and cached Segoe Fluent Icons `HFONT` for a push button.
+pub(crate) fn set_button_glyph(hwnd: HWND, glyph: Option<(char, HFONT)>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let next = glyph.map(|(ch, font)| (ch, font as usize));
+    let changed = BUTTON_GLYPHS.with(|map| {
+        let mut map = map.borrow_mut();
+        match next {
+            Some(value) => map.insert(hwnd as usize, value) != Some(value),
+            None => map.remove(&(hwnd as usize)).is_some(),
+        }
+    });
+    repaint_if(hwnd, changed);
+}
+
+pub(super) fn button_glyph(hwnd: HWND) -> Option<(char, HFONT)> {
+    BUTTON_GLYPHS.with(|map| {
+        map.borrow()
+            .get(&(hwnd as usize))
+            .map(|&(ch, font)| (ch, font as HFONT))
+    })
+}
+
+/// Record per-command vector glyphs and cached icon `HFONT` for a toolbar.
+pub(crate) fn set_toolbar_glyphs(hwnd: HWND, glyphs: BTreeMap<u16, char>, font: Option<HFONT>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let next = (!glyphs.is_empty())
+        .then_some(font)
+        .flatten()
+        .map(|font| ToolbarGlyphs {
+            font: font as usize,
+            glyphs,
+        });
+    let changed = TOOLBAR_GLYPHS.with(|map| {
+        let mut map = map.borrow_mut();
+        match next {
+            Some(value) => map.insert(hwnd as usize, value.clone()) != Some(value),
+            None => map.remove(&(hwnd as usize)).is_some(),
+        }
+    });
+    repaint_if(hwnd, changed);
+}
+
+pub(super) fn toolbar_glyph(hwnd: HWND, command_id: u16) -> Option<(char, HFONT)> {
+    TOOLBAR_GLYPHS.with(|map| {
+        let map = map.borrow();
+        let entry = map.get(&(hwnd as usize))?;
+        let &ch = entry.glyphs.get(&command_id)?;
+        Some((ch, entry.font as HFONT))
+    })
+}
+
+pub(super) fn has_toolbar_glyphs(hwnd: HWND) -> bool {
+    TOOLBAR_GLYPHS.with(|map| map.borrow().contains_key(&(hwnd as usize)))
+}
+
+/// Record per-tab vector glyphs and cached icon `HFONT` for a tab strip.
+pub(crate) fn set_tab_glyphs(hwnd: HWND, glyphs: Vec<Option<char>>, font: Option<HFONT>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let any = glyphs.iter().any(Option::is_some);
+    let next = any.then_some(font).flatten().map(|font| TabGlyphs {
+        font: font as usize,
+        glyphs,
+    });
+    let changed = TAB_GLYPHS.with(|map| {
+        let mut map = map.borrow_mut();
+        match next {
+            Some(value) => map.insert(hwnd as usize, value.clone()) != Some(value),
+            None => map.remove(&(hwnd as usize)).is_some(),
+        }
+    });
+    repaint_if(hwnd, changed);
+}
+
+pub(super) fn tab_glyph(hwnd: HWND, index: usize) -> Option<(char, HFONT)> {
+    TAB_GLYPHS.with(|map| {
+        let map = map.borrow();
+        let entry = map.get(&(hwnd as usize))?;
+        let ch = entry.glyphs.get(index).copied().flatten()?;
+        Some((ch, entry.font as HFONT))
+    })
+}
+
+pub(super) fn has_tab_glyphs(hwnd: HWND) -> bool {
+    TAB_GLYPHS.with(|map| map.borrow().contains_key(&(hwnd as usize)))
 }
 
 /// Set Fluent tab strip styling for `hwnd`, or `None` to fall back to native painting.

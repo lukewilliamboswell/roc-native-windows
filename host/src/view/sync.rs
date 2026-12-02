@@ -163,12 +163,23 @@ impl Surface {
                     split.set_colors(self.palette.splitter(background));
                 }
             } else if view.kind == Control::Text {
-                view.paint(self.palette.text(
+                view.paint(self.palette.text_styled(
                     background,
                     node.attr("text-tone").unwrap_or(""),
                     node.attr("text-align").unwrap_or(""),
                     view.props.ellipsize,
+                    view.props.tabular,
                 ))?;
+            } else if view.kind == Control::Icon {
+                let glyph = parse_glyph_hex(node.attr("glyph").unwrap_or(""));
+                let tone = CellTone::parse(node.attr("tone"));
+                view.paint(self.palette.icon(background, tone, glyph))?;
+            }
+            if let Some(report) = &mut view.list_view {
+                report.set_rtl(view.handle, self.palette.rtl());
+            }
+            if let Some(grid) = &mut view.grid {
+                grid.report_mut().set_rtl(view.handle, self.palette.rtl());
             }
             if !view.label.is_null() {
                 let label = self.palette.text(background, "primary", "start", false);
@@ -249,8 +260,12 @@ impl Surface {
                     theme::set_button(chooser, button, disabled, palette.rtl());
                 }
             }
-            Control::Slider | Control::ProgressBar => {
+            Control::Slider => {
                 theme::set_range(view.handle, palette.range(background));
+            }
+            Control::ProgressBar => {
+                let tone = CellTone::parse(node.attr("tone").or(Some("accent")));
+                theme::set_range(view.handle, palette.progress_range(background, tone));
             }
             Control::Tabs => {
                 let segmented = node.attr("tab-style") == Some("segmented");
@@ -540,6 +555,9 @@ impl Surface {
                             &self.assets,
                             &caption,
                         );
+                    } else if view.kind == Control::Icon {
+                        let icon_font = self.fonts.icon(view.props.icon_size).unwrap_or(null_mut());
+                        view.set_text_font(icon_font);
                     } else {
                         view.font(font);
                     }
@@ -560,8 +578,12 @@ impl Surface {
                         grid.report_mut().measure(view.handle, font, self.dpi)?;
                     }
                     if view.kind == Control::Tabs {
-                        view.choices
-                            .sync_tab_metrics(view.handle, &self.assets, self.dpi);
+                        view.choices.sync_tab_metrics(
+                            view.handle,
+                            &self.assets,
+                            self.dpi,
+                            self.fonts.icon(16),
+                        );
                     }
                 }
                 self.layout_memo.clear();
@@ -851,7 +873,7 @@ impl Surface {
                     | Control::TreeView
                     | Control::FileDropTarget => node.attr("label").unwrap_or("").into(),
                     Control::TextArea => canonical_lines(node.attr("value").unwrap_or("")),
-                    Control::Image | Control::ShaderView | Control::Toolbar => {
+                    Control::Image | Control::Icon | Control::ShaderView | Control::Toolbar => {
                         node.attr("label").unwrap_or("").into()
                     }
                     _ => tree.caption(key),
@@ -896,6 +918,11 @@ impl Surface {
                         view.set_text_font(font);
                     }
                 }
+                let icon_size = number(node, "size", 16).clamp(8, 256) as u16;
+                if kind == Control::Icon && (created || icon_size != view.props.icon_size) {
+                    let icon_font = self.fonts.icon(icon_size).unwrap_or(null_mut());
+                    view.set_text_font(icon_font);
+                }
                 view.update(
                     parent,
                     self.font,
@@ -923,6 +950,8 @@ impl Surface {
                         command_icon: node.attr("command-icon").unwrap_or("").into(),
                         editable: node.attr("editable").is_some_and(enabled_flag),
                         ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
+                        tabular: node.attr("text-numerals") == Some("tabular"),
+                        icon_size,
                     },
                 )?;
                 if view.props.window_default {
@@ -930,7 +959,9 @@ impl Surface {
                 } else {
                     self.default_buttons.remove(&key);
                 }
-                if matches!(kind, Control::Image | Control::ShaderView) || tag == "ui-status-text" {
+                if matches!(kind, Control::Image | Control::Icon | Control::ShaderView)
+                    || tag == "ui-status-text"
+                {
                     let role = if tag == "ui-status-text" {
                         Role::Status {
                             polite: node.attr("announcement") == Some("polite"),
@@ -977,6 +1008,7 @@ impl Surface {
                         &self.assets,
                         &view.props.command_icon,
                         self.dpi,
+                        self.fonts.icon(16),
                     );
                 }
                 if let Some(grid) = &mut view.grid {
@@ -1015,6 +1047,7 @@ impl Surface {
                         crate::controls::choice::ChoiceContext {
                             hwnd: view.handle,
                             font: self.font,
+                            icon_font: self.fonts.icon(16),
                             kind,
                             assets: &self.assets,
                             dpi: self.dpi,
@@ -1030,7 +1063,14 @@ impl Surface {
                     }
                     result?;
                 } else if let Some(toolbar) = &mut view.toolbar {
-                    toolbar.sync(view.handle, tree, key, &self.assets, self.dpi)?;
+                    toolbar.sync(
+                        view.handle,
+                        tree,
+                        key,
+                        &self.assets,
+                        self.dpi,
+                        self.fonts.icon(16),
+                    )?;
                 } else if let Some(grid) = &mut view.grid {
                     grid.sync(
                         tree,
