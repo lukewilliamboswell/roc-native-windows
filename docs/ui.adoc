@@ -77,30 +77,44 @@ for state, stores, and worker tasks.
 [cols="1,2,3",options="header"]
 |===
 | Builder | Native role | Inputs
-| `Ui.vstack` | Vertical layout | Children, `spacing`, `padding`, and cross-axis `align` (`Start`, `Center`, `End`, `Stretch`)
-| `Ui.hstack` | Horizontal layout | Children, `spacing`, `padding`, `stack_below`, and cross-axis `align`
+| `Ui.vstack` | Vertical layout | Children, `spacing`, `padding` (`Uniform`, `Axes`, `Edges`), cross-axis `align`, and main-axis `justify` (`Start`, `Center`, `End`, `SpaceBetween`)
+| `Ui.hstack` | Horizontal layout | Children, `spacing`, `padding`, `stack_below`, cross-axis `align`, and main-axis `justify`
 | `Ui.spacer` | Flexible space | Expands to absorb leftover main-axis space inside a stack without creating a native control
-| `Ui.panel` | Padded grouping surface | Content and optional `surface` (`Inset`, `Elevated`, `AccentTint`, `Transparent`), `border` (`NoBorder`, `Subtle`, `Outline`), `radius`, `padding`, and `width`
-| `Ui.text`, `Ui.text_with` | Label | Text signal and optional `style`, `tone`, `align`, `overflow`, `width`, and `font` with `text_with`
-| `Ui.button` | Push button | Title, `on_press`, optional `enabled`, `enter_action`, `icon`, and `emphasis` (`Standard`, `Accent`, `Subtle`)
-| `Ui.toolbar` | Command toolbar | Group label, ordered commands and separators
-| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder` and `enabled`
-| `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `enabled`, `mode` and `reference`
+| `Ui.flex` | Weighted flex wrapper | Positive integer weight and child element for proportional space distribution inside a stack
+| `Ui.divider` | Hairline separator | `orientation` (`Horizontal`, `Vertical`)
+| `Ui.scroll_view` | Independent scroll container | Child content and optional `axis` (`Vertical`, `Horizontal`, `Both`), `width`, `height`, and `padding`
+| `Ui.wrap` | Flow-wrapping layout | Children and optional `spacing_x`, `spacing_y`, and `padding`
+| `Ui.grid` | Responsive column grid | Children and optional `columns` (`FixedColumns`, `AutoFill`), `column_gap`, `row_gap`, and `padding`
+| `Ui.split_pane` | Resizable split container | Primary and secondary panes with `orientation`, `initial_primary`, `min_primary`, `min_secondary`, and `height`
+| `Ui.panel` | Padded grouping surface | Content and optional `surface` (`Inset`, `Elevated`, `AccentTint`, `Transparent`), `border` (`NoBorder`, `Subtle`, `Outline`), `radius`, `padding`, `width`, `min_width`, `max_width`, `height`, and `min_height`
+| `Ui.text`, `Ui.text_with` | Label | Text signal and optional `style` (`Body`, `BodyStrong`, `Caption`, `Heading`, `Subtitle`, `Title`, `Display`, `Monospace`), `tone`, `align`, `overflow`, `width`, `numerals` (`Proportional`, `Tabular`), and `font`
+| `Ui.icon` | Vector icon glyph | `glyph` (Segoe Fluent Icons / MDL2), optional `size`, `tone`, and `description`
+| `Ui.badge` | Standalone status pill | Label signal and optional `tone` (`SemanticTone`)
+| `Ui.info_bar` | Inline notification banner | `severity` (`Informational`, `Positive`, `Warning`, `Critical`), `title`, optional `message`, `dismiss`, and `action`
+| `Ui.link` | Accessible hyperlink | Label signal, `on_press`, optional `enabled` and `tooltip`
+| `Ui.expander` | Collapsible settings card | `title`, optional `subtitle`, `expanded`, `on_toggle`, `enabled`, and collapsible body element
+| `Ui.button` | Push button | Title, `on_press`, optional `enabled`, `enter_action`, `icon` (`IconAsset` or `IconGlyph`), `emphasis` (`Standard`, `Accent`, `Subtle`, `Critical`), and `tooltip`
+| `Ui.menu_button` | Dropdown action button | Title, optional `enabled`, `emphasis`, `tooltip`, and a list of `MenuItem` actions/separators
+| `Ui.context_menu` | Context popup menu wrapper | List of `MenuItem` actions/separators and target child content
+| `Ui.toolbar` | Command toolbar | Group label, ordered commands (with optional `icon` and `tooltip`) and separators
+| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder`, `enabled`, `input_mode` (`PlainText`, `Password`), `feedback`, and `tooltip`
+| `Ui.search_box` | Search input with clear action | Query signal, `label`, `on_input`, optional `placeholder`, `on_submit`, and `enabled`
+| `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `height`, `enabled`, `mode`, `feedback`, and `reference`
 | `Ui.checkbox` | Check box | Title, `checked`, `on_change`, optional `enabled`
 | `Ui.toggle_switch` | On/off switch (a check box to assistive technology) | Title, `checked`, `on_change`, optional `enabled`
 | `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, and its options as children
-| `Ui.list_box` | Single-selection list | `label`, `selected`, `on_select`, optional `enabled` and `visible_rows` (default 6), and its options as children
+| `Ui.list_box` | Single-selection list | `label`, `selected`, `on_select`, optional `enabled`, `visible_rows` (default 6), `height`, and its options as children
 | `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`
 | `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`
-| `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP)
+| `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP) and `tone` (`SemanticTone`)
 | `Ui.radio_group` | Labeled radio buttons | `label`, `selected` key, `on_select`, optional `enabled`, and a fixed list of `Ui.radio` items
-| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled` and `visible_rows` (default 8), and its nodes as children
+| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled`, `visible_rows` (default 8), `height`, and its nodes as children
 | `Ui.tabs` | Tab strip and active page | `label`, `selected` key, `on_select`, optional `style` (`Underline`, `Segmented`) and `label_visibility`, a fixed list of `Ui.tab` / `Ui.tab_with` items, and the page element
 | `Ui.file_drop_target` | Explorer drop area | `label`, `on_files`, optional `style` (`DropZone`, `Borderless`), `label_visibility`, `radius`, and content
-| `Ui.file_button` | System file picker | Title, `on_files`, and optional `selection`, `filters`, `enabled`, `icon`, and `emphasis`
-| `Ui.folder_button` | System folder picker | Title, `on_folder`, and optional `enabled`, `icon`, and `emphasis`
-| `Ui.list_view` | Single-selection report | `label`, `columns` (`Auto`, `Fixed`, `Fill`, `Weighted`), rows, `selected`, handlers, optional `sort`, `density`, and `label_visibility`
-| `Ui.data_grid` | Editable report grid | `label`, `columns`, table rows, optional `sort`, `density`, `on_paste`, and `label_visibility`
+| `Ui.file_button` | System file picker | Title, `on_files`, and optional `selection`, `filters`, `enabled`, `icon`, `emphasis`, and `tooltip`
+| `Ui.folder_button` | System folder picker | Title, `on_folder`, and optional `enabled`, `icon`, `emphasis`, and `tooltip`
+| `Ui.list_view` | Single-selection report | `label`, `columns` (`Auto`, `Fixed`, `Fill`, `Weighted`, `align`, `numerals`), rows, `selected`, handlers, optional `sort`, `density`, `height`, and `label_visibility`
+| `Ui.data_grid` | Editable report grid | `label`, `columns`, table rows, optional `sort`, `density`, `height`, `on_paste`, and `label_visibility`
 | `Ui.asset_image` | Packaged image | Asset path, `description`, `width`, `height` and optional `fit`
 | `Ui.image` | Raster image | Raster source signal, `description`, `width`, `height` and optional `fit`
 | `Ui.shader_view` | Shader-drawn surface | Packaged pixel shader, `description`, size, optional textures and parameter signals

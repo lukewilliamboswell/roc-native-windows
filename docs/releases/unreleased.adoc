@@ -50,3 +50,32 @@ updates, and fixed file-drop validation, dialog handling, and window cleanup.
   `Ui.folder_button`, and `Ui.copy_button`; added Fluent rounded hover pills
   to `Ui.toolbar`; auto-escaped `&` mnemonics in native button captions; and
   added app-wide `font: PackagedFont(...)` support on `AppearanceProps`.
+* Added layout and viewport foundations: `Ui.scroll_view` for independent
+  scrollable regions, resizable `Ui.split_pane`, responsive `Ui.wrap` and
+  `Ui.grid`, `Ui.divider`, stack main-axis `justify`, weighted `Ui.flex`,
+  backwards-compatible asymmetric `Padding` (`Uniform`, `Axes`, `Edges`), and
+  `Fixed`/`Min`/`Max`/`Fill` sizing (including `height: Fill` on report
+  tables, trees, text areas, and list boxes).
+* Completed Fluent 2 control modernization: antialiased custom-painted
+  checkboxes, aggregate checkboxes, and radio buttons using the window
+  accent; rounded Fluent text inputs with bottom accent focus bars,
+  `Password` masking, and inline `Feedback` validation states; Fluent combo
+  boxes, list boxes, chevron tree views (without legacy dotted lines), and
+  light-mode status bars; crisp 2px rounded focus rings replacing legacy
+  dotted `DrawFocusRect`; and `SPI_GETCLIENTAREAANIMATION`-gated control
+  micro-transitions.
+* Added a vector icon glyph system (`Ui.Glyph`, `Ui.icon`, and
+  `CommandIcon.IconGlyph` backed by Segoe Fluent Icons with MDL2 fallback),
+  `ButtonEmphasis.Critical`, `BodyStrong` and `Subtitle` typography roles,
+  `Ui.Column` alignment and `Tabular` numeral rendering, static OpenType CFF
+  (`.otf`) font loading, `AppearanceProps` window `border` and `corners`
+  DWM attributes, semantic `ProgressBar` tones, and Fluent `Ui.dialog`
+  `subtitle`/`footer` framing.
+* Added desktop overlays and components: native per-window `tooltip`
+  support, `Ui.menu_button` and `Ui.context_menu` popup menus, standalone
+  `Ui.badge`, `Ui.info_bar` notification banners, accessible `Ui.link`,
+  collapsible `Ui.expander` settings cards, and `Ui.search_box`.
+* Added formal Quint 0.35.0 state-machine models under `models/` (with a
+  `test-models` task in `Blueprint.roc` / `scripts/models.roc`) covering
+  host pump, file capabilities, window ownership, effect pool, data grid,
+  surface input, shader worker, and HTTP policy control planes.

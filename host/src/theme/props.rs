@@ -1063,7 +1063,10 @@ pub(crate) fn set_field_colors(hwnd: HWND, colors: Option<FieldColors>) {
         }
     }
     repaint_if(hwnd, true);
-    if had_previous && matches!(class, Class::Edit | Class::ListBox | Class::TreeView) {
+    if had_previous
+        && (class == Class::Edit
+            || (!accent_only && matches!(class, Class::ListBox | Class::TreeView)))
+    {
         crate::native::redraw(hwnd, RDW_FRAME | RDW_INVALIDATE);
     }
 }
