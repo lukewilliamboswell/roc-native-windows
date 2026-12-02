@@ -12,7 +12,8 @@ use crate::taskbar::native::Taskbar;
 use crate::view::composing;
 use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
 use crate::win32::{
-    APPLY_PENDING_EDIT, WAKE_PUMP, clear_pump_window, last_error, set_pump_window, wide,
+    APPLY_PENDING_EDIT, SPLIT_PANE_CHANGED, WAKE_PUMP, clear_pump_window, last_error,
+    set_pump_window, wide,
 };
 use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, Tree, enabled_flag};
 use crate::{Event, Result};
@@ -34,8 +35,9 @@ use windows_sys::Win32::UI::Controls::{
     WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4,
-    VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F2, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -1866,6 +1868,8 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                     key,
                     VK_RETURN | VK_SPACE | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN
                 ) && surface.toolbar(message.hwnd).is_some())
+                || (matches!(key, VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_HOME | VK_END)
+                    && surface.is_split_bar(message.hwnd))
         });
         let handled = if !native && key == VK_RETURN && plain {
             app.enter(focus, Some(message))?
@@ -2004,6 +2008,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_VSCROLL
             | WM_HSCROLL
             | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
             | WM_DROPFILES
             | WM_THEMECHANGED
             | WM_SYSCOLORCHANGE
@@ -2011,6 +2016,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_DWMCOLORIZATIONCOLORCHANGED
             | APPLY_PENDING_EDIT
             | APPLY_TREE_INTENT
+            | SPLIT_PANE_CHANGED
             | WM_ACTIVATE
             | WM_CANCELMODE => {
                 let paths = (message == WM_DROPFILES)
@@ -2178,7 +2184,29 @@ pub(crate) unsafe extern "system" fn window_proc(
                         }
                         WM_MOUSEWHEEL => {
                             if let Some(surface) = app.surface.at_mut(id) {
-                                surface.scroll(&app.tree, 0, Some((wparam >> 16) as i16))?;
+                                let delta = (wparam >> 16) as i16;
+                                let pt = POINT {
+                                    x: (lparam & 0xffff) as i16 as i32,
+                                    y: ((lparam >> 16) & 0xffff) as i16 as i32,
+                                };
+                                if !surface.wheel_at(pt, true, delta) {
+                                    surface.scroll(&app.tree, 0, Some(delta))?;
+                                }
+                            }
+                        }
+                        WM_MOUSEHWHEEL => {
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                let delta = (wparam >> 16) as i16;
+                                let pt = POINT {
+                                    x: (lparam & 0xffff) as i16 as i32,
+                                    y: ((lparam >> 16) & 0xffff) as i16 as i32,
+                                };
+                                surface.wheel_at(pt, false, delta);
+                            }
+                        }
+                        SPLIT_PANE_CHANGED => {
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                surface.split_pane_changed(&app.tree, lparam as HWND)?;
                             }
                         }
                         WM_DROPFILES if !app.driven => {

@@ -75,8 +75,9 @@ impl Surface {
             return self.relayout_node(tree, key);
         }
         let view = self.views.get_mut(&key).unwrap();
+        let parent = view.parent;
         let grid = view.grid.as_mut().unwrap();
-        let status = grid.arrange(view.handle, self.window, self.font, height)?;
+        let status = grid.arrange(view.handle, parent, self.font, height)?;
         if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
             theme::set_colors(
                 status,
@@ -160,14 +161,15 @@ impl Surface {
                 if let Some(view) = self.views.get_mut(&key)
                     && let Some(grid) = &mut view.grid
                 {
+                    let parent = view.parent;
                     // A far grid's status line followed the grid's clamped
                     // place, so it follows the grid again once that moves.
                     if moved.contains(&(view.handle as usize))
                         && let Some((_, status_height)) = view.grid_placed
                     {
-                        grid.arrange(view.handle, self.window, self.font, status_height)?;
+                        grid.arrange(view.handle, parent, self.font, status_height)?;
                     }
-                    grid.position_editor(view.handle, self.window);
+                    grid.position_editor(view.handle, parent);
                     grid.publish_automation(view.handle);
                 }
             }
@@ -278,7 +280,12 @@ impl Surface {
                 };
                 let content_height = client.bottom - reserved;
                 let height = layout
-                    .place_changes(content, client.right.max(1), &mut changes)
+                    .place_changes_in(
+                        content,
+                        client.right.max(1),
+                        Some(content_height.max(1)),
+                        &mut changes,
+                    )
                     .1;
 
                 let height = height.max(1);
@@ -353,21 +360,34 @@ impl Surface {
             after,
         } in changes
         {
+            let parent = self.parent_hwnd(tree, item.key);
+            batch.set_parent(parent);
             // Each control goes right after the last window of the control
-            // before it in tab order, which an earlier change or arrange
-            // left in place.
-            let mut after = match after.and_then(|key| self.views.get(&key)) {
+            // before it in tab order among siblings of the same parent.
+            let mut after = match after
+                .and_then(|key| self.views.get(&key))
+                .filter(|view| view.parent == parent)
+            {
                 Some(view) if !view.tail.is_null() => view.tail,
                 Some(view) => view.handle,
-                None => self
+                None if parent == self.window => self
                     .status
                     .as_ref()
                     .map_or(HWND_TOP, |status| status.handle),
+                None => HWND_TOP,
+            };
+            let (scroll_x, scroll_y) = if parent == self.window {
+                (0, self.scroll_position)
+            } else {
+                scroll_view::offset_of(parent)
             };
             arranged.push(item.key);
             let pixels = self.picture_pixels(tree, item.key);
+            let node = tree.node(item.key);
             let view = self.views.get_mut(&item.key).unwrap();
-            let y = item.y - self.scroll_position;
+            view.reparent(parent);
+            let x = item.x - scroll_x;
+            let y = item.y - scroll_y;
             let visible = view.kind != Control::ProgressBar || view.progress.visible();
             let mut label_height = 0;
             if item.label_height > 0 {
@@ -380,7 +400,7 @@ impl Surface {
                 batch.position_visible(
                     view.label,
                     after,
-                    [item.x, y, item.width, label_height],
+                    [x, y, item.width, label_height],
                     visible || view.progress.steady(),
                 );
                 after = view.label;
@@ -405,7 +425,7 @@ impl Surface {
                 item.width
             };
             if let Some(picture) = &mut view.picture {
-                let contain = tree.node(item.key).attr("fit") == Some("contain");
+                let contain = node.attr("fit") == Some("contain");
                 picture.update(pixels, contain, (item.width, control_height))?;
                 view.picture_size = Some((item.width, control_height));
                 self.shown_images.insert(item.key);
@@ -415,7 +435,7 @@ impl Surface {
             }
             if view.kind == Control::ComboBox {
                 let dropdown_height = control_height + scale(self.dpi, 200);
-                let placement = (after, item.x, control_y, item.width, dropdown_height);
+                let placement = (after, x, control_y, item.width, dropdown_height);
                 // Repositioning an already laid-out combo can close its
                 // dropdown, so only restore its place in the order when
                 // another control moved around it.
@@ -425,7 +445,7 @@ impl Surface {
                     batch.position(
                         view.handle,
                         after,
-                        item.x,
+                        x,
                         control_y,
                         item.width,
                         dropdown_height,
@@ -442,9 +462,30 @@ impl Surface {
                 batch.position_visible(
                     view.handle,
                     after,
-                    [item.x, control_y, edit_width, control_height],
+                    [x, control_y, edit_width, control_height],
                     visible,
                 );
+            }
+            if let Some(sv) = &view.scroll_view {
+                batch.flush();
+                let axis = ScrollAxis::parse(node.attr("axis"));
+                sv.configure(
+                    item.width,
+                    control_height,
+                    item.content_width,
+                    item.content_height,
+                    axis,
+                    self.dpi,
+                );
+            }
+            if let Some(sp) = &view.split_pane {
+                let vertical = node.attr("orientation") == Some("vertical");
+                let extent = if vertical {
+                    item.content_height
+                } else {
+                    item.content_width
+                };
+                sp.set_extent(extent, self.dpi);
             }
             if view.kind == Control::RadioGroup {
                 view.choices
@@ -457,18 +498,18 @@ impl Surface {
                 let mut after = view.handle;
                 if let Some(button) = chooser {
                     let gap = scale(self.dpi, 6);
-                    let (x, y, width) = if item.chooser_height == 0 {
-                        (item.x + edit_width + gap, control_y, item.chooser_width)
+                    let (bx, by, width) = if item.chooser_height == 0 {
+                        (x + edit_width + gap, control_y, item.chooser_width)
                     } else {
-                        (item.x, control_y + control_height + gap, item.chooser_width)
+                        (x, control_y + control_height + gap, item.chooser_width)
                     };
-                    batch.position(button, after, x, y, width, control_height);
+                    batch.position(button, after, bx, by, width, control_height);
                     after = button;
                 }
                 batch.position(
                     editor.note,
                     after,
-                    item.x,
+                    x,
                     control_y + control_height + item.chooser_height,
                     item.width,
                     item.detail_height,
@@ -483,8 +524,7 @@ impl Surface {
                 batch.flush();
                 grid.report_mut().layout_columns(view.handle, self.dpi)?;
                 view.grid_placed = Some((item.width, item.detail_height));
-                let status =
-                    grid.arrange(view.handle, self.window, self.font, item.detail_height)?;
+                let status = grid.arrange(view.handle, parent, self.font, item.detail_height)?;
                 if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
                     theme::set_colors(
                         status,
@@ -576,15 +616,39 @@ impl Source for Nodes<'_> {
         if tag == "ui-spacer" {
             return Item::Spacer;
         }
+        if tag == "ui-flex" {
+            return Item::Flex {
+                weight: number(node, "weight", 1).max(1) as u32,
+                child: node.children.first().copied(),
+            };
+        }
+        if tag == "ui-wrap" {
+            return Item::Wrap {
+                padding: Edges::parse(node.attr("padding"), 0),
+                spacing_x: number(node, "spacing-x", 8),
+                spacing_y: number(node, "spacing-y", 8),
+                children: node.children.as_slice(),
+            };
+        }
+        if tag == "ui-grid" {
+            return Item::Grid {
+                columns: GridColumns::parse(node.attr("columns")),
+                column_gap: number(node, "column-gap", 12),
+                row_gap: number(node, "row-gap", 12),
+                padding: Edges::parse(node.attr("padding"), 0),
+                children: node.children.as_slice(),
+            };
+        }
         let surface = Font(self.font as usize);
         let Some(view) = self.views.get(&key) else {
             let default_spacing = if tag == "ui-tab-panel" { 0 } else { 8 };
             return Item::Stack {
                 row: tag == "ui-hstack",
-                padding: number(node, "padding", 0),
+                padding: Edges::parse(node.attr("padding"), 0),
                 spacing: number(node, "spacing", default_spacing),
                 stack_below: number(node, "stack-below", 0),
                 align: Align::parse(node.attr("align")),
+                justify: Justify::parse(node.attr("justify")),
                 children: node.children.as_slice(),
             };
         };
@@ -597,10 +661,43 @@ impl Source for Nodes<'_> {
         };
         match view.kind {
             Control::Panel => {
+                let fallback_width = if node.attr("fill").is_some_and(enabled_flag) {
+                    SizeSpec::Fill
+                } else {
+                    SizeSpec::Natural
+                };
                 return Item::Panel {
-                    padding: number(node, "padding", 12),
-                    fill: node.attr("fill").is_some_and(enabled_flag),
+                    padding: Edges::parse(node.attr("padding"), 12),
+                    width: SizeSpec::parse(node.attr("width"), fallback_width),
+                    min_width: number(node, "min-width", 0),
+                    max_width: number(node, "max-width", 0),
+                    height: SizeSpec::parse(node.attr("height"), SizeSpec::Natural),
+                    min_height: number(node, "min-height", 0),
                     child: node.children.first().copied(),
+                };
+            }
+            Control::ScrollView => {
+                return Item::ScrollView {
+                    axis: ScrollAxis::parse(node.attr("axis")),
+                    width: SizeSpec::parse(node.attr("width"), SizeSpec::Fill),
+                    height: SizeSpec::parse(node.attr("height"), SizeSpec::Fill),
+                    padding: Edges::parse(node.attr("padding"), 0),
+                    child: node.children.first().copied(),
+                };
+            }
+            Control::SplitPane => {
+                let primary_dip = view.split_pane.as_ref().map_or_else(
+                    || number(node, "initial-primary", 260),
+                    SplitPane::primary_dip,
+                );
+                return Item::SplitPane {
+                    vertical: node.attr("orientation") == Some("vertical"),
+                    primary_dip,
+                    min_primary: number(node, "min-primary", 140),
+                    min_secondary: number(node, "min-secondary", 180),
+                    height: SizeSpec::parse(node.attr("height"), SizeSpec::Fill),
+                    primary: node.children.first().copied(),
+                    secondary: node.children.get(1).copied(),
                 };
             }
             Control::FileDropTarget => {
@@ -626,6 +723,9 @@ impl Source for Nodes<'_> {
             Control::Text => Natural::Text {
                 ellipsize: view.props.ellipsize,
             },
+            Control::Divider => Natural::Divider {
+                vertical: node.attr("orientation") == Some("vertical"),
+            },
             Control::Button | Control::FileButton | Control::FolderButton => Natural::Button {
                 icon: view.button_icon.width(self.dpi),
             },
@@ -641,19 +741,23 @@ impl Source for Nodes<'_> {
             },
             Control::ListBox => Natural::ListBox {
                 rows: number(node, "visible-rows", 6),
+                height: HeightSpec::parse(node.attr("height")),
             },
             Control::RadioGroup => Natural::Radio {
                 choices: view.choices.count() as i32,
             },
             Control::TextArea => Natural::TextArea {
                 rows: number(node, "rows", 5),
+                height: HeightSpec::parse(node.attr("height")),
             },
             Control::Toolbar => Natural::Toolbar,
             Control::ListView | Control::DataGrid => Natural::Report {
                 rows: number(node, "visible-rows", 8),
+                height: HeightSpec::parse(node.attr("height")),
             },
             Control::TreeView => Natural::Tree {
                 rows: number(node, "visible-rows", 8),
+                height: HeightSpec::parse(node.attr("height")),
             },
             Control::Image => Natural::Fixed {
                 width: Some(number(node, "width", 128)),
@@ -667,7 +771,11 @@ impl Source for Nodes<'_> {
                 },
                 height: number(node, "height", 96),
             },
-            Control::Tabs | Control::Panel | Control::FileDropTarget => Natural::Container,
+            Control::Tabs
+            | Control::Panel
+            | Control::ScrollView
+            | Control::SplitPane
+            | Control::FileDropTarget => Natural::Container,
         };
         let detail = match (view.kind, &view.grid) {
             (Control::RadioGroup, _) => Detail::Radio,
@@ -784,6 +892,22 @@ impl Measure for Hdc<'_> {
             .unwrap()
             .height(view.handle, rows, dpi)
     }
+
+    fn scrollbar_width(&mut self, dpi: u32) -> i32 {
+        // SAFETY: Plain Win32 DPI system metric query.
+        let w = unsafe {
+            windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXVSCROLL, dpi.max(96))
+        };
+        if w > 0 { w } else { scale(dpi, 17).max(1) }
+    }
+
+    fn scrollbar_height(&mut self, dpi: u32) -> i32 {
+        // SAFETY: Plain Win32 DPI system metric query.
+        let h = unsafe {
+            windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CYHSCROLL, dpi.max(96))
+        };
+        if h > 0 { h } else { scale(dpi, 17).max(1) }
+    }
 }
 
 fn scroll_info(window: HWND, mask: u32) -> SCROLLINFO {
@@ -798,6 +922,7 @@ fn scroll_info(window: HWND, mask: u32) -> SCROLLINFO {
 }
 
 struct WindowPosBatch {
+    parent: HWND,
     moves: Vec<native::WindowPosMove>,
     far_updates: Vec<(HWND, i32, i32)>,
     reordered: HashSet<usize>,
@@ -806,9 +931,17 @@ struct WindowPosBatch {
 impl WindowPosBatch {
     fn with_capacity(capacity: usize) -> Self {
         Self {
+            parent: null_mut(),
             moves: Vec::with_capacity(capacity),
             far_updates: Vec::with_capacity(capacity),
             reordered: HashSet::new(),
+        }
+    }
+
+    fn set_parent(&mut self, parent: HWND) {
+        if self.parent != parent {
+            self.flush();
+            self.parent = parent;
         }
     }
 

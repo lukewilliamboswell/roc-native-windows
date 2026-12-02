@@ -129,15 +129,37 @@ Ui := [].{
 		|| Engine.text_s(Engine.const("")),
 	)
 
+	## Uniform, axis-paired or per-edge padding in device-independent pixels.
+	Padding := [Uniform(U32), Axes({ x : U32, y : U32 }), Edges({ top : U32, right : U32, bottom : U32, left : U32 })].{
+		from_numeral : Numeral -> Try(Padding, [InvalidNumeral(Str)])
+		from_numeral = |numeral| {
+			dip = U32.from_numeral(numeral)?
+			Ok(Padding.Uniform(dip))
+		}
+
+		is_eq : Padding, Padding -> Bool
+		is_eq = |left, right| padding_edges(left) == padding_edges(right)
+	}
+
+	## Natural, fixed-DIP, or available-space-filling sizing for containers.
+	SizeSpec : [Natural, Fixed(U32), Fill]
+
+	## Row-counted, fixed-DIP, or available-height-filling sizing for scrollable controls.
+	ControlHeight : [AutoRows, Fixed(U32), Fill]
+
 	## Cross-axis alignment of children inside a stack.
 	StackAlign : [Start, Center, End, Stretch]
 
-	## Stack spacing, padding, responsive breakpoint and cross-axis alignment.
+	## Main-axis distribution of leftover space inside a stack.
+	StackJustify : [Start, Center, End, SpaceBetween]
+
+	## Stack spacing, padding, responsive breakpoint, cross-axis alignment and main-axis justification.
 	StackProps := {
 		spacing : U32 ?? 8,
-		padding : U32 ?? 0,
+		padding : Padding ?? 0,
 		stack_below : U32 ?? 0,
 		align : StackAlign ?? Start,
+		justify : StackJustify ?? Start,
 	}
 
 	## Lay out children vertically.
@@ -152,6 +174,119 @@ Ui := [].{
 	spacer : () -> Elem(ctx)
 	spacer = || Engine.element("ui-spacer", [], [])
 
+	## Give a child a weighted share of leftover space along its parent stack's main axis.
+	flex : U32, Elem(ctx) -> Elem(ctx)
+	flex = |weight, child| Engine.element("ui-flex", [Engine.attr("weight", weight.max(1).to_str())], [child])
+
+	## Orientation of a hairline divider.
+	DividerOrientation : [Horizontal, Vertical]
+
+	## Hairline divider properties.
+	DividerProps := {
+		orientation : DividerOrientation ?? Horizontal,
+	}
+
+	## A subtle 1px hairline separator drawn in the resolved palette divider color.
+	divider : DividerProps -> Elem(ctx)
+	divider = |props| Engine.element(
+		"ui-divider",
+		[Engine.attr("orientation", divider_orientation_word(props.orientation))],
+		[],
+	)
+
+	## Scrollable axis or axes of a `Ui.scroll_view`.
+	ScrollAxis : [Vertical, Horizontal, Both]
+
+	## Independent scroll container properties in device-independent pixels.
+	ScrollViewProps := {
+		axis : ScrollAxis ?? Vertical,
+		height : SizeSpec ?? Fill,
+		width : SizeSpec ?? Fill,
+		padding : Padding ?? 0,
+	}
+
+	## Mount content inside an independently scrollable viewport container.
+	scroll_view : ScrollViewProps, Elem(ctx) -> Elem(ctx)
+	scroll_view = |props, content| Engine.element(
+		"ui-scroll-view",
+		[
+			Engine.attr("axis", scroll_axis_word(props.axis)),
+			Engine.attr("height", size_spec_word(props.height)),
+			Engine.attr("width", size_spec_word(props.width)),
+			Engine.attr("padding", padding_word(props.padding)),
+		],
+		[content],
+	)
+
+	## Flow-wrapping layout properties in device-independent pixels.
+	WrapProps := {
+		spacing_x : U32 ?? 8,
+		spacing_y : U32 ?? 8,
+		padding : Padding ?? 0,
+	}
+
+	## Lay out children left-to-right, wrapping onto the next line when a child exceeds the available width.
+	wrap : WrapProps, List(Elem(ctx)) -> Elem(ctx)
+	wrap = |props, children| Engine.element(
+		"ui-wrap",
+		[
+			Engine.attr("spacing-x", props.spacing_x.to_str()),
+			Engine.attr("spacing-y", props.spacing_y.to_str()),
+			Engine.attr("padding", padding_word(props.padding)),
+		],
+		children,
+	)
+
+	## Column track specification for a responsive grid container.
+	GridColumns : [FixedColumns(U32), AutoFill({ min_width : U32 })]
+
+	## Responsive grid layout properties in device-independent pixels.
+	GridProps := {
+		columns : GridColumns ?? FixedColumns(2),
+		column_gap : U32 ?? 12,
+		row_gap : U32 ?? 12,
+		padding : Padding ?? 0,
+	}
+
+	## Lay out children in equal-width column tracks with equalized row heights.
+	grid : GridProps, List(Elem(ctx)) -> Elem(ctx)
+	grid = |props, children| Engine.element(
+		"ui-grid",
+		[
+			Engine.attr("columns", grid_columns_word(props.columns)),
+			Engine.attr("column-gap", props.column_gap.to_str()),
+			Engine.attr("row-gap", props.row_gap.to_str()),
+			Engine.attr("padding", padding_word(props.padding)),
+		],
+		children,
+	)
+
+	## Split direction of a resizable two-pane container.
+	SplitOrientation : [Horizontal, Vertical]
+
+	## Resizable two-pane split container properties in device-independent pixels.
+	SplitPaneProps := {
+		orientation : SplitOrientation ?? Horizontal,
+		initial_primary : U32 ?? 260,
+		min_primary : U32 ?? 140,
+		min_secondary : U32 ?? 180,
+		height : SizeSpec ?? Fill,
+	}
+
+	## Mount two resizable panes separated by an interactive splitter bar.
+	split_pane : SplitPaneProps, Elem(ctx), Elem(ctx) -> Elem(ctx)
+	split_pane = |props, primary, secondary| Engine.element(
+		"ui-split-pane",
+		[
+			Engine.attr("orientation", split_orientation_word(props.orientation)),
+			Engine.attr("initial-primary", props.initial_primary.to_str()),
+			Engine.attr("min-primary", props.min_primary.to_str()),
+			Engine.attr("min-secondary", props.min_secondary.to_str()),
+			Engine.attr("height", size_spec_word(props.height)),
+		],
+		[primary, secondary],
+	)
+
 	## Surface fill of a panel: inset layer, elevated card, accent tint or parent ground.
 	PanelSurface : [Inset, Elevated, AccentTint, Transparent]
 
@@ -162,8 +297,12 @@ Ui := [].{
 	PanelProps := {
 		surface : PanelSurface ?? Inset,
 		border : PanelBorder ?? NoBorder,
-		padding : U32 ?? 12,
-		width : [Natural, Fill] ?? Natural,
+		padding : Padding ?? 12,
+		width : SizeSpec ?? Natural,
+		min_width : U32 ?? 0,
+		max_width : U32 ?? 0,
+		height : SizeSpec ?? Natural,
+		min_height : U32 ?? 0,
 		radius : U32 ?? 0,
 	}
 
@@ -175,7 +314,12 @@ Ui := [].{
 			Engine.attr("border", panel_border_word(props.border)),
 			Engine.attr("radius", props.radius.to_str()),
 			Engine.attr("fill", bool_word(props.width == Fill)),
-			Engine.attr("padding", props.padding.to_str()),
+			Engine.attr("width", size_spec_word(props.width)),
+			Engine.attr("min-width", props.min_width.to_str()),
+			Engine.attr("max-width", props.max_width.to_str()),
+			Engine.attr("height", size_spec_word(props.height)),
+			Engine.attr("min-height", props.min_height.to_str()),
+			Engine.attr("padding", padding_word(props.padding)),
 		],
 		[content],
 	)
@@ -363,6 +507,7 @@ Ui := [].{
 	TextAreaProps(ctx) := {
 		label : Signal(ctx, Str),
 		rows : U32 ?? 5,
+		height : ControlHeight ?? AutoRows,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		mode : [ReadOnly, Editable(HandlerOf(ctx, Str))] ?? ReadOnly,
 		reference : Str ?? "",
@@ -375,6 +520,7 @@ Ui := [].{
 			Engine.prop_s(Engine.Prop.value, value),
 			Engine.attr_s("label", props.label),
 			Engine.attr("rows", props.rows.to_str()),
+			Engine.attr("height", control_height_word(props.height)),
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
 			Engine.ref(props.reference),
 		]
@@ -718,7 +864,7 @@ Ui := [].{
 	## options are its children: `options`, `options_s`, or `option` rows.
 	combo_box : ComboBoxProps(ctx), Elem(ctx) -> Elem(ctx)
 	combo_box = |props, choices|
-		choice_control("ui-combo-box", props.label, choices, props.selected, props.on_select, props.enabled, 1)
+		choice_control("ui-combo-box", props.label, choices, props.selected, props.on_select, props.enabled, 1, AutoRows)
 
 	ListBoxProps(ctx) := {
 		label : Signal(ctx, Str),
@@ -726,12 +872,13 @@ Ui := [].{
 		on_select : HandlerOf(ctx, Selection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 6,
+		height : ControlHeight ?? AutoRows,
 	}
 
 	## Select one option from a visible scrollable list of child options.
 	list_box : ListBoxProps(ctx), Elem(ctx) -> Elem(ctx)
 	list_box = |props, choices|
-		choice_control("ui-list-box", props.label, choices, props.selected, props.on_select, props.enabled, props.visible_rows)
+		choice_control("ui-list-box", props.label, choices, props.selected, props.on_select, props.enabled, props.visible_rows, props.height)
 
 	## One radio button: a key fixed for the group's lifetime, and a label
 	## and availability that can change.
@@ -863,6 +1010,7 @@ Ui := [].{
 		on_expand : HandlerOf(ctx, TreeExpansion),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
 		label_visibility : LabelVisibility ?? Visible,
 	}
 
@@ -876,6 +1024,7 @@ Ui := [].{
 				Engine.attr_s("label", props.label),
 				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
 				Engine.attr("visible-rows", props.visible_rows.to_str()),
+				Engine.attr("height", control_height_word(props.height)),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr_s("selected", props.selected.map(selection_key)),
 				Engine.on("change", props.on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
@@ -1066,6 +1215,7 @@ Ui := [].{
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
 		density : RowDensity ?? Standard,
 		label_visibility : LabelVisibility ?? Visible,
 	}
@@ -1089,6 +1239,7 @@ Ui := [].{
 				Engine.attr_s("selected", props.selected.map(selection_key)),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr("visible-rows", props.visible_rows.to_str()),
+				Engine.attr("height", control_height_word(props.height)),
 				Engine.attr("row-density", density_word(props.density)),
 				Engine.attr_s("sort", props.sort.map(sort_word)),
 				Engine.on("change", props.on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
@@ -1134,6 +1285,7 @@ Ui := [].{
 		columns : List(Column),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
 		density : RowDensity ?? Standard,
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPaste, GridPasteError)))] ?? Ignore,
@@ -1148,6 +1300,7 @@ Ui := [].{
 			Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
 			Engine.attr("visible-rows", props.visible_rows.to_str()),
+			Engine.attr("height", control_height_word(props.height)),
 			Engine.attr("row-density", density_word(props.density)),
 			Engine.attr_s("sort", props.sort.map(sort_word)),
 		]
@@ -1424,12 +1577,44 @@ stack = |kind, props, children|
 		kind,
 		[
 			Engine.attr("spacing", props.spacing.to_str()),
-			Engine.attr("padding", props.padding.to_str()),
+			Engine.attr("padding", padding_word(props.padding)),
 			Engine.attr("stack-below", props.stack_below.to_str()),
 			Engine.attr("align", stack_align_word(props.align)),
+			Engine.attr("justify", stack_justify_word(props.justify)),
 		],
 		children,
 	)
+
+padding_edges : Ui.Padding -> { top : U32, right : U32, bottom : U32, left : U32 }
+padding_edges = |padding| match padding {
+	Uniform(all) => { top: all, right: all, bottom: all, left: all }
+	Axes({ x, y }) => { top: y, right: x, bottom: y, left: x }
+	Edges(edges) => edges
+}
+
+padding_word : Ui.Padding -> Str
+padding_word = |padding| {
+	{ top, right, bottom, left } = padding_edges(padding)
+	if top == right and right == bottom and bottom == left {
+		top.to_str()
+	} else {
+		"${top.to_str()},${right.to_str()},${bottom.to_str()},${left.to_str()}"
+	}
+}
+
+size_spec_word : Ui.SizeSpec -> Str
+size_spec_word = |spec| match spec {
+	Natural => "natural"
+	Fixed(dip) => dip.to_str()
+	Fill => "fill"
+}
+
+control_height_word : Ui.ControlHeight -> Str
+control_height_word = |height| match height {
+	AutoRows => "auto"
+	Fixed(dip) => dip.to_str()
+	Fill => "fill"
+}
 
 stack_align_word : Ui.StackAlign -> Str
 stack_align_word = |align| match align {
@@ -1437,6 +1622,39 @@ stack_align_word = |align| match align {
 	Center => "center"
 	End => "end"
 	Stretch => "stretch"
+}
+
+stack_justify_word : Ui.StackJustify -> Str
+stack_justify_word = |justify| match justify {
+	Start => "start"
+	Center => "center"
+	End => "end"
+	SpaceBetween => "space-between"
+}
+
+divider_orientation_word : Ui.DividerOrientation -> Str
+divider_orientation_word = |orientation| match orientation {
+	Horizontal => "horizontal"
+	Vertical => "vertical"
+}
+
+scroll_axis_word : Ui.ScrollAxis -> Str
+scroll_axis_word = |axis| match axis {
+	Vertical => "vertical"
+	Horizontal => "horizontal"
+	Both => "both"
+}
+
+grid_columns_word : Ui.GridColumns -> Str
+grid_columns_word = |columns| match columns {
+	FixedColumns(count) => "fixed:${count.max(1).to_str()}"
+	AutoFill({ min_width }) => "auto-fill:${min_width.max(1).to_str()}"
+}
+
+split_orientation_word : Ui.SplitOrientation -> Str
+split_orientation_word = |orientation| match orientation {
+	Horizontal => "horizontal"
+	Vertical => "vertical"
 }
 
 panel_surface_word : Ui.PanelSurface -> Str
@@ -1481,6 +1699,76 @@ expect {
 		and widths == ["300", "264", "fill"]
 }
 
+## Padding encodes uniform numerals, axis pairs, and per-edge values, with canonical equality.
+expect {
+	numeral : Ui.Padding
+	numeral = 16
+	same_axes : Ui.Padding
+	same_axes = Axes({ x: 16, y: 16 })
+	asym_axes : Ui.Padding
+	asym_axes = Axes({ x: 20, y: 8 })
+	edges : Ui.Padding
+	edges = Edges({ top: 4, right: 8, bottom: 12, left: 16 })
+	numeral == Uniform(16)
+		and numeral == same_axes
+		and padding_word(numeral) == "16"
+		and padding_word(same_axes) == "16"
+		and padding_word(asym_axes) == "8,20,8,20"
+		and padding_word(edges) == "4,8,12,16"
+}
+
+## Stack justification, sizing specs, scroll axes, grid tracks, divider and split orientations encode cleanly.
+expect {
+	justifies = [Start, Center, End, SpaceBetween].map(stack_justify_word)
+	sizes = [Natural, Fixed(240), Fill].map(size_spec_word)
+	heights = [AutoRows, Fixed(320), Fill].map(control_height_word)
+	axes = [Vertical, Horizontal, Both].map(scroll_axis_word)
+	grids = [FixedColumns(3), FixedColumns(0), AutoFill({ min_width: 220 }), AutoFill({ min_width: 0 })].map(grid_columns_word)
+	dividers = [Horizontal, Vertical].map(divider_orientation_word)
+	splits = [Horizontal, Vertical].map(split_orientation_word)
+	justifies == ["start", "center", "end", "space-between"]
+		and sizes == ["natural", "240", "fill"]
+		and heights == ["auto", "320", "fill"]
+		and axes == ["vertical", "horizontal", "both"]
+		and grids == ["fixed:3", "fixed:1", "auto-fill:220", "auto-fill:1"]
+		and dividers == ["horizontal", "vertical"]
+		and splits == ["horizontal", "vertical"]
+}
+
+## New layout containers and backwards-compatible padding/sizing props type-check together.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_select = local.set_value(|_, _| {})
+			sidebar = Ui.panel(
+				{ width: Fixed(240), min_width: 180, max_width: 360, height: Fill, min_height: 120, padding: Axes({ x: 12, y: 16 }) },
+				Ui.scroll_view(
+					{ axis: Vertical, padding: 8 },
+					Ui.vstack(
+						{ padding: 12, justify: SpaceBetween },
+						[
+							Ui.text(Engine.const("Nav")),
+							Ui.divider({}),
+							Ui.list_box({ label: Engine.const("Items"), selected: Engine.const(NoSelection), on_select, height: Fill }, Ui.options([])),
+						],
+					),
+				),
+			)
+			main = Ui.vstack(
+				{ padding: Edges({ top: 8, right: 12, bottom: 8, left: 12 }) },
+				[
+					Ui.wrap({ spacing_x: 6, spacing_y: 6, padding: 4 }, [Ui.text(Engine.const("Tag 1")), Ui.divider({ orientation: Vertical }), Ui.text(Engine.const("Tag 2"))]),
+					Ui.grid({ columns: AutoFill({ min_width: 180 }), column_gap: 12, row_gap: 12, padding: 8 }, [Ui.panel({}, Ui.text(Engine.const("Card")))]),
+					Ui.flex(1, Ui.text_area(Engine.const("Draft"), { label: Engine.const("Notes"), height: Fill })),
+				],
+			)
+			Ui.split_pane({ orientation: Horizontal, initial_primary: 240, min_primary: 160, min_secondary: 200, height: Fill }, sidebar, main)
+		},
+	)
+	Bool.True
+}
+
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
 
@@ -1510,13 +1798,14 @@ selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
 fresh_map : List(item), (item -> out) -> List(out)
 fresh_map = |items, make| items.fold(List.with_capacity(items.len()), |built, item| built.append(make(item)))
 
-choice_control : Engine.Tag, Signal(ctx, Str), Elem(ctx), Signal(ctx, Ui.Selection), HandlerOf(ctx, Ui.Selection), Signal(ctx, Bool), U32 -> Elem(ctx)
-choice_control = |tag, label, choices, selected, on_select, enabled, rows|
+choice_control : Engine.Tag, Signal(ctx, Str), Elem(ctx), Signal(ctx, Ui.Selection), HandlerOf(ctx, Ui.Selection), Signal(ctx, Bool), U32, Ui.ControlHeight -> Elem(ctx)
+choice_control = |tag, label, choices, selected, on_select, enabled, rows, height|
 	Engine.element(
 		tag,
 		[
 			Engine.attr_s("label", label),
 			Engine.attr("visible-rows", rows.to_str()),
+			Engine.attr("height", control_height_word(height)),
 			Engine.attr_s("enabled", enabled.map(bool_word)),
 			Engine.attr_s("selected", selected.map(selection_key)),
 			Engine.on("change", on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),

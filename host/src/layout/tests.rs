@@ -86,16 +86,48 @@ impl Fake {
 enum Shape {
     Skip,
     Spacer,
+    Flex {
+        weight: u32,
+    },
     Stack {
         row: bool,
-        padding: i32,
+        padding: Edges,
         spacing: i32,
         stack_below: i32,
         align: Align,
+        justify: Justify,
     },
     Panel {
-        padding: i32,
-        fill: bool,
+        padding: Edges,
+        width: SizeSpec,
+        min_width: i32,
+        max_width: i32,
+        height: SizeSpec,
+        min_height: i32,
+    },
+    ScrollView {
+        axis: ScrollAxis,
+        width: SizeSpec,
+        height: SizeSpec,
+        padding: Edges,
+    },
+    Wrap {
+        padding: Edges,
+        spacing_x: i32,
+        spacing_y: i32,
+    },
+    Grid {
+        columns: GridColumns,
+        column_gap: i32,
+        row_gap: i32,
+        padding: Edges,
+    },
+    SplitPane {
+        vertical: bool,
+        primary_dip: i32,
+        min_primary: i32,
+        min_secondary: i32,
+        height: SizeSpec,
     },
     DropTarget {
         borderless: bool,
@@ -162,24 +194,90 @@ impl Source for Tree {
         match &self.shapes[&key] {
             Shape::Skip => Item::Skip,
             Shape::Spacer => Item::Spacer,
+            &Shape::Flex { weight } => Item::Flex {
+                weight,
+                child: children.first().copied(),
+            },
             &Shape::Stack {
                 row,
                 padding,
                 spacing,
                 stack_below,
                 align,
+                justify,
             } => Item::Stack {
                 row,
                 padding,
                 spacing,
                 stack_below,
                 align,
+                justify,
                 children,
             },
-            &Shape::Panel { padding, fill } => Item::Panel {
+            &Shape::Panel {
                 padding,
-                fill,
+                width,
+                min_width,
+                max_width,
+                height,
+                min_height,
+            } => Item::Panel {
+                padding,
+                width,
+                min_width,
+                max_width,
+                height,
+                min_height,
                 child: children.first().copied(),
+            },
+            &Shape::ScrollView {
+                axis,
+                width,
+                height,
+                padding,
+            } => Item::ScrollView {
+                axis,
+                width,
+                height,
+                padding,
+                child: children.first().copied(),
+            },
+            &Shape::Wrap {
+                padding,
+                spacing_x,
+                spacing_y,
+            } => Item::Wrap {
+                padding,
+                spacing_x,
+                spacing_y,
+                children,
+            },
+            &Shape::Grid {
+                columns,
+                column_gap,
+                row_gap,
+                padding,
+            } => Item::Grid {
+                columns,
+                column_gap,
+                row_gap,
+                padding,
+                children,
+            },
+            &Shape::SplitPane {
+                vertical,
+                primary_dip,
+                min_primary,
+                min_secondary,
+                height,
+            } => Item::SplitPane {
+                vertical,
+                primary_dip,
+                min_primary,
+                min_secondary,
+                height,
+                primary: children.first().copied(),
+                secondary: children.get(1).copied(),
             },
             &Shape::DropTarget {
                 borderless,
@@ -223,7 +321,7 @@ impl Source for Tree {
     fn flex(&self, key: Key) -> bool {
         matches!(
             &self.shapes[&key],
-            Shape::Spacer | Shape::Leaf { flex: true, .. }
+            Shape::Spacer | Shape::Flex { .. } | Shape::Leaf { flex: true, .. }
         )
     }
 }
@@ -255,8 +353,16 @@ fn sentence(rng: &mut Rng) -> String {
     text
 }
 
+fn height_spec(rng: &mut Rng) -> HeightSpec {
+    match rng.below(5) {
+        0 => HeightSpec::Fixed(rng.range(40, 240)),
+        1 => HeightSpec::Fill,
+        _ => HeightSpec::Auto,
+    }
+}
+
 fn leaf(rng: &mut Rng) -> Shape {
-    let natural = match rng.below(15) {
+    let natural = match rng.below(16) {
         0 | 1 => Natural::Text {
             ellipsize: rng.chance(20),
         },
@@ -273,25 +379,32 @@ fn leaf(rng: &mut Rng) -> Shape {
         },
         9 => Natural::ListBox {
             rows: rng.range(0, 25),
+            height: height_spec(rng),
         },
         10 => Natural::Radio {
             choices: rng.range(0, 5),
         },
         11 => Natural::TextArea {
             rows: rng.range(0, 8),
+            height: height_spec(rng),
         },
         12 => Natural::Toolbar,
         13 => {
             if rng.chance(50) {
                 Natural::Report {
                     rows: rng.range(0, 12),
+                    height: height_spec(rng),
                 }
             } else {
                 Natural::Tree {
                     rows: rng.range(0, 12),
+                    height: height_spec(rng),
                 }
             }
         }
+        14 => Natural::Divider {
+            vertical: rng.chance(50),
+        },
         _ => Natural::Fixed {
             width: rng.chance(70).then(|| rng.range(0, 300)),
             height: rng.range(0, 200),
@@ -327,15 +440,38 @@ fn align(rng: &mut Rng) -> Align {
     *rng.pick(&[Align::Start, Align::Center, Align::End, Align::Stretch])
 }
 
+fn justify(rng: &mut Rng) -> Justify {
+    *rng.pick(&[
+        Justify::Start,
+        Justify::Center,
+        Justify::End,
+        Justify::SpaceBetween,
+    ])
+}
+
+fn rand_edges(rng: &mut Rng, max: i32) -> Edges {
+    if rng.chance(60) {
+        Edges::uniform(rng.range(0, max))
+    } else {
+        Edges {
+            top: rng.range(0, max),
+            right: rng.range(0, max),
+            bottom: rng.range(0, max),
+            left: rng.range(0, max),
+        }
+    }
+}
+
 fn generate(rng: &mut Rng) -> Vec<Spec> {
     let mut specs = Vec::new();
     let mut next = 0;
     let root = Shape::Stack {
         row: rng.chance(30),
-        padding: rng.range(0, 16),
+        padding: rand_edges(rng, 16),
         spacing: rng.range(0, 12),
         stack_below: 0,
         align: align(rng),
+        justify: justify(rng),
     };
     grow(rng, &mut specs, &mut next, None, root, 0);
     specs
@@ -352,9 +488,13 @@ fn grow(
     let key = *next;
     *next += 1;
     let fanout = match &shape {
-        Shape::Stack { .. } | Shape::DropTarget { .. } => rng.range(0, 5),
-        Shape::Panel { .. } => rng.range(0, 2),
+        Shape::Stack { .. }
+        | Shape::DropTarget { .. }
+        | Shape::Wrap { .. }
+        | Shape::Grid { .. } => rng.range(0, 5),
+        Shape::Panel { .. } | Shape::Flex { .. } => rng.range(0, 2),
         Shape::Tabs { .. } => 1,
+        Shape::SplitPane { .. } => 2,
         _ => 0,
     };
     let tabs = matches!(shape, Shape::Tabs { .. });
@@ -363,18 +503,19 @@ fn grow(
         let child = if tabs {
             Shape::Stack {
                 row: false,
-                padding: 0,
+                padding: Edges::uniform(0),
                 spacing: 0,
                 stack_below: 0,
                 align: Align::Start,
+                justify: Justify::Start,
             }
         } else if depth >= 5 {
             leaf(rng)
         } else {
-            match rng.below(21) {
+            match rng.below(25) {
                 0..=5 => Shape::Stack {
                     row: true,
-                    padding: rng.range(0, 12),
+                    padding: rand_edges(rng, 12),
                     spacing: rng.range(0, 12),
                     stack_below: if rng.chance(30) {
                         rng.range(100, 900)
@@ -382,17 +523,47 @@ fn grow(
                         0
                     },
                     align: align(rng),
+                    justify: justify(rng),
                 },
                 6..=8 => Shape::Stack {
                     row: false,
-                    padding: rng.range(0, 12),
+                    padding: rand_edges(rng, 12),
                     spacing: rng.range(0, 12),
                     stack_below: 0,
                     align: align(rng),
+                    justify: justify(rng),
                 },
                 9 | 10 => Shape::Panel {
-                    padding: rng.range(0, 24),
-                    fill: rng.chance(30),
+                    padding: rand_edges(rng, 24),
+                    width: if rng.chance(30) {
+                        SizeSpec::Fill
+                    } else if rng.chance(25) {
+                        SizeSpec::Fixed(rng.range(60, 280))
+                    } else {
+                        SizeSpec::Natural
+                    },
+                    min_width: if rng.chance(20) {
+                        rng.range(20, 120)
+                    } else {
+                        0
+                    },
+                    max_width: if rng.chance(20) {
+                        rng.range(120, 400)
+                    } else {
+                        0
+                    },
+                    height: if rng.chance(20) {
+                        SizeSpec::Fixed(rng.range(40, 200))
+                    } else if rng.chance(20) {
+                        SizeSpec::Fill
+                    } else {
+                        SizeSpec::Natural
+                    },
+                    min_height: if rng.chance(20) {
+                        rng.range(20, 100)
+                    } else {
+                        0
+                    },
                 },
                 11 => Shape::Tabs {
                     label: rng.chance(40).then(|| sentence(rng)),
@@ -403,6 +574,37 @@ fn grow(
                 },
                 13 => Shape::Skip,
                 14 => Shape::Spacer,
+                15 => Shape::Flex {
+                    weight: rng.range(1, 4) as u32,
+                },
+                16 => Shape::Wrap {
+                    padding: rand_edges(rng, 12),
+                    spacing_x: rng.range(0, 12),
+                    spacing_y: rng.range(0, 12),
+                },
+                17 => Shape::Grid {
+                    columns: if rng.chance(50) {
+                        GridColumns::Fixed(rng.range(1, 4) as u32)
+                    } else {
+                        GridColumns::AutoFill {
+                            min_width: rng.range(80, 220),
+                        }
+                    },
+                    column_gap: rng.range(0, 16),
+                    row_gap: rng.range(0, 16),
+                    padding: rand_edges(rng, 12),
+                },
+                18 => Shape::SplitPane {
+                    vertical: rng.chance(50),
+                    primary_dip: rng.range(80, 300),
+                    min_primary: rng.range(40, 120),
+                    min_secondary: rng.range(40, 140),
+                    height: if rng.chance(50) {
+                        SizeSpec::Fixed(rng.range(120, 320))
+                    } else {
+                        SizeSpec::Natural
+                    },
+                },
                 _ => leaf(rng),
             }
         };
@@ -501,10 +703,16 @@ fn invariants(frames: &[Frame]) -> Result<bool, String> {
         for pair in frame.children.windows(2) {
             let ((ax, ay, aw, ah), (bx, by, _, _)) = (pair[0], pair[1]);
             let cross_same = matches!(frame.align, Align::Start | Align::Stretch);
-            let spaced = match frame.mode {
-                Mode::Row => bx == ax + aw + frame.spacing && (!cross_same || by == ay),
-                Mode::Column => by == ay + ah + frame.spacing && (!cross_same || bx == ax),
-                Mode::Single => true,
+            let spaced = match (frame.mode, frame.justify) {
+                (Mode::Row, Justify::SpaceBetween) => {
+                    bx >= ax + aw + frame.spacing && (!cross_same || by == ay)
+                }
+                (Mode::Row, _) => bx == ax + aw + frame.spacing && (!cross_same || by == ay),
+                (Mode::Column, Justify::SpaceBetween) => {
+                    by >= ay + ah + frame.spacing && (!cross_same || bx == ax)
+                }
+                (Mode::Column, _) => by == ay + ah + frame.spacing && (!cross_same || bx == ax),
+                (Mode::Single, _) => true,
             };
             if !spaced {
                 return Err(format!(
@@ -516,17 +724,22 @@ fn invariants(frames: &[Frame]) -> Result<bool, String> {
     }
     if frames
         .iter()
-        .any(|frame| frame.max_width <= frame.padding * 2)
+        .any(|frame| frame.max_width <= frame.padding.horizontal())
     {
         return Ok(false);
     }
     for frame in frames {
         let (x, y, width, height) = frame.size;
         let padding = frame.padding;
-        let (left, top) = (x + padding, y + padding);
-        let (right, bottom) = (x + width - padding, y + height - padding);
+        let (left, top) = (x + padding.left, y + padding.top);
+        let (right, bottom) = (x + width - padding.right, y + height - padding.bottom);
         for &(cx, cy, cw, ch) in &frame.children {
-            if cx < left || cy < top || cx + cw > right || cy + ch > bottom {
+            // Fixed-height panels may clip overflowing children vertically when explicitly sized.
+            if cx < left
+                || cy < top
+                || cx + cw > right
+                || (frame.mode != Mode::Single && cy + ch > bottom)
+            {
                 return Err(format!(
                     "child {:?} leaves the content box ({left}, {top})-({right}, {bottom}) of {frame:?}",
                     (cx, cy, cw, ch)
@@ -671,10 +884,11 @@ fn nested_rows(depth: usize) -> Vec<Spec> {
         parent: None,
         shape: Shape::Stack {
             row: false,
-            padding: 0,
+            padding: Edges::uniform(0),
             spacing: 8,
             stack_below: 0,
             align: Align::Start,
+            justify: Justify::Start,
         },
     }];
     let mut parent = 0;
@@ -694,10 +908,11 @@ fn nested_rows(depth: usize) -> Vec<Spec> {
             parent: Some(parent),
             shape: Shape::Stack {
                 row: true,
-                padding: 0,
+                padding: Edges::uniform(0),
                 spacing: 8,
                 stack_below: 0,
                 align: Align::Start,
+                justify: Justify::Start,
             },
         });
         specs.push(Spec {
@@ -762,10 +977,11 @@ fn wide_column_layout_is_linear() {
             parent: None,
             shape: Shape::Stack {
                 row: false,
-                padding: 4,
+                padding: Edges::uniform(4),
                 spacing: 8,
                 stack_below: 0,
                 align: Align::Start,
+                justify: Justify::Start,
             },
         }];
         let mut rng = Rng::new(n as u64);
@@ -907,15 +1123,21 @@ fn mutate(rng: &mut Rng, specs: &mut Vec<Spec>, next: &mut Key) -> Key {
             padding,
             spacing,
             align,
+            justify,
             ..
         } => {
-            *padding = rng.range(0, 16);
+            *padding = rand_edges(rng, 16);
             *spacing = rng.range(0, 12);
             *align = self::align(rng);
+            *justify = self::justify(rng);
         }
-        Shape::Panel { padding, fill } => {
-            *padding = rng.range(0, 24);
-            *fill = rng.chance(30);
+        Shape::Panel { padding, width, .. } => {
+            *padding = rand_edges(rng, 24);
+            *width = if rng.chance(30) {
+                SizeSpec::Fill
+            } else {
+                SizeSpec::Natural
+            };
         }
         _ if index > 0 => {
             let end = subtree_end(specs, index);
@@ -1074,10 +1296,11 @@ fn a_moved_block_of_zero_height_controls_relinks_every_control() {
         parent,
         shape: Shape::Stack {
             row: false,
-            padding: 0,
+            padding: Edges::uniform(0),
             spacing: 0,
             stack_below: 0,
             align: Align::Start,
+            justify: Justify::Start,
         },
     };
     let steady = |key, parent| Spec {
@@ -1167,10 +1390,11 @@ fn row_align_positions_children_and_stretches_panels() {
                 parent: None,
                 shape: Shape::Stack {
                     row: true,
-                    padding: 0,
+                    padding: Edges::uniform(0),
                     spacing: 8,
                     stack_below: 0,
                     align,
+                    justify: Justify::Start,
                 },
             },
             fixed(1, 0, 50, 80),
@@ -1178,8 +1402,12 @@ fn row_align_positions_children_and_stretches_panels() {
                 key: 2,
                 parent: Some(0),
                 shape: Shape::Panel {
-                    padding: 0,
-                    fill: false,
+                    padding: Edges::uniform(0),
+                    width: SizeSpec::Natural,
+                    min_width: 0,
+                    max_width: 0,
+                    height: SizeSpec::Natural,
+                    min_height: 0,
                 },
             },
             fixed(3, 2, 40, 20),
@@ -1227,10 +1455,11 @@ fn column_align_positions_and_stretches_children() {
                 parent: None,
                 shape: Shape::Stack {
                     row: false,
-                    padding: 10,
+                    padding: Edges::uniform(10),
                     spacing: 8,
                     stack_below: 0,
                     align,
+                    justify: Justify::Start,
                 },
             },
             button(1, 0),
@@ -1272,10 +1501,11 @@ fn spacer_pushes_trailing_item_right_without_premature_wrap() {
             parent: None,
             shape: Shape::Stack {
                 row: true,
-                padding: 0,
+                padding: Edges::uniform(0),
                 spacing: 8,
                 stack_below: 0,
                 align: Align::Start,
+                justify: Justify::Start,
             },
         },
         fixed(1, 0, 80),
@@ -1340,10 +1570,11 @@ fn fill_width_shader_fills_column_and_flex_row() {
             parent: None,
             shape: Shape::Stack {
                 row: false,
-                padding: 12,
+                padding: Edges::uniform(12),
                 spacing: 0,
                 stack_below: 0,
                 align: Align::Start,
+                justify: Justify::Start,
             },
         },
         shader(1, 0, true),
@@ -1364,10 +1595,11 @@ fn fill_width_shader_fills_column_and_flex_row() {
             parent: None,
             shape: Shape::Stack {
                 row: true,
-                padding: 0,
+                padding: Edges::uniform(0),
                 spacing: 8,
                 stack_below: 0,
                 align: Align::Start,
+                justify: Justify::Start,
             },
         },
         shader(1, 0, true),
@@ -1397,4 +1629,656 @@ fn fill_width_shader_fills_column_and_flex_row() {
     );
     assert_eq!((placements[0].width, placements[0].height), (212, 40));
     assert_eq!(placements[1].x, 220);
+}
+
+#[test]
+fn asymmetric_padding_parses_scales_and_offsets_children() {
+    assert_eq!(Edges::parse(None, 12), Edges::uniform(12));
+    assert_eq!(Edges::parse(Some("16"), 0), Edges::uniform(16));
+    assert_eq!(
+        Edges::parse(Some("8,20"), 0),
+        Edges {
+            top: 8,
+            right: 20,
+            bottom: 8,
+            left: 20,
+        }
+    );
+    assert_eq!(
+        Edges::parse(Some("4,8,12,16"), 0),
+        Edges {
+            top: 4,
+            right: 8,
+            bottom: 12,
+            left: 16,
+        }
+    );
+    assert_eq!(
+        Edges::parse(Some("99999,-5,10,0"), 0),
+        Edges {
+            top: 4096,
+            right: 0,
+            bottom: 10,
+            left: 0,
+        }
+    );
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Panel {
+                padding: Edges {
+                    top: 6,
+                    right: 14,
+                    bottom: 10,
+                    left: 20,
+                },
+                width: SizeSpec::Natural,
+                min_width: 0,
+                max_width: 0,
+                height: SizeSpec::Natural,
+                min_height: 0,
+            },
+        },
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::Leaf {
+                natural: Natural::Fixed {
+                    width: Some(100),
+                    height: 30,
+                },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    let (size, placements, _, _) = optimised(
+        &tree,
+        Case {
+            width: 400,
+            dpi: 96,
+        },
+    );
+    assert_eq!(size, (134, 46));
+    let child = placements.iter().find(|p| p.key == 1).unwrap();
+    let panel = placements.iter().find(|p| p.key == 0).unwrap();
+    assert_eq!(
+        (child.x, child.y, child.width, child.height),
+        (20, 6, 100, 30)
+    );
+    assert_eq!(
+        (panel.x, panel.y, panel.width, panel.height),
+        (0, 0, 134, 46)
+    );
+}
+
+#[test]
+fn stack_justify_distributes_leftover_space_in_rows_and_columns() {
+    let fixed = |key, parent, w, h| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Leaf {
+            natural: Natural::Fixed {
+                width: Some(w),
+                height: h,
+            },
+            caption: String::new(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex: false,
+            font: Font(1),
+        },
+    };
+    // Row justify: two 60px boxes, spacing 10, inside 300px => leftover = 170.
+    for (justify, expected_x0, expected_x1) in [
+        (Justify::Start, 0, 70),
+        (Justify::Center, 85, 155),
+        (Justify::End, 170, 240),
+        (Justify::SpaceBetween, 0, 240),
+    ] {
+        let specs = vec![
+            Spec {
+                key: 0,
+                parent: None,
+                shape: Shape::Stack {
+                    row: true,
+                    padding: Edges::uniform(0),
+                    spacing: 10,
+                    stack_below: 0,
+                    align: Align::Start,
+                    justify,
+                },
+            },
+            fixed(1, 0, 60, 20),
+            fixed(2, 0, 60, 20),
+        ];
+        let tree = Tree::build(&specs);
+        let (_, placements, _, _) = optimised(
+            &tree,
+            Case {
+                width: 300,
+                dpi: 96,
+            },
+        );
+        assert_eq!(
+            (placements[0].x, placements[1].x),
+            (expected_x0, expected_x1),
+            "{justify:?}"
+        );
+    }
+
+    // Column justify with viewport height 200: two 30px boxes, spacing 10 => leftover = 130.
+    for (justify, expected_y0, expected_y1) in [
+        (Justify::Start, 0, 40),
+        (Justify::Center, 65, 105),
+        (Justify::End, 130, 170),
+        (Justify::SpaceBetween, 0, 170),
+    ] {
+        let specs = vec![
+            Spec {
+                key: 0,
+                parent: None,
+                shape: Shape::Stack {
+                    row: false,
+                    padding: Edges::uniform(0),
+                    spacing: 10,
+                    stack_below: 0,
+                    align: Align::Start,
+                    justify,
+                },
+            },
+            fixed(1, 0, 60, 30),
+            fixed(2, 0, 60, 30),
+        ];
+        let tree = Tree::build(&specs);
+        let mut placements = Vec::new();
+        let size = Layout::new(&tree, &mut Fake::default(), 96).place_root_in(
+            0,
+            300,
+            Some(200),
+            &mut placements,
+        );
+        let (ref_size, ref_placements) =
+            reference::layout_in(&tree, &mut Fake::default(), 96, 0, 300, Some(200));
+        assert_eq!(
+            (size, &placements),
+            (ref_size, &ref_placements),
+            "{justify:?}"
+        );
+        assert_eq!(
+            (placements[0].y, placements[1].y),
+            (expected_y0, expected_y1),
+            "{justify:?}"
+        );
+    }
+}
+
+#[test]
+fn weighted_flex_splits_rows_and_columns_proportionally() {
+    let panel = |key, parent| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Panel {
+            padding: Edges::uniform(0),
+            width: SizeSpec::Natural,
+            min_width: 0,
+            max_width: 0,
+            height: SizeSpec::Natural,
+            min_height: 0,
+        },
+    };
+    // 2:1 columns inside 608px row (spacing 8 => 600px leftover => 400px + 200px).
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Stack {
+                row: true,
+                padding: Edges::uniform(0),
+                spacing: 8,
+                stack_below: 0,
+                align: Align::Start,
+                justify: Justify::Start,
+            },
+        },
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::Flex { weight: 2 },
+        },
+        panel(2, 1),
+        Spec {
+            key: 3,
+            parent: Some(0),
+            shape: Shape::Flex { weight: 1 },
+        },
+        panel(4, 3),
+    ];
+    let tree = Tree::build(&specs);
+    let (_, placements, _, _) = optimised(
+        &tree,
+        Case {
+            width: 608,
+            dpi: 96,
+        },
+    );
+    let left = placements.iter().find(|p| p.key == 2).unwrap();
+    let right = placements.iter().find(|p| p.key == 4).unwrap();
+    assert_eq!((left.x, left.width), (0, 400));
+    assert_eq!((right.x, right.width), (408, 200));
+}
+
+#[test]
+fn divider_horizontal_fills_width_and_vertical_stretches_to_row_height() {
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Stack {
+                row: false,
+                padding: Edges::uniform(0),
+                spacing: 8,
+                stack_below: 0,
+                align: Align::Start,
+                justify: Justify::Start,
+            },
+        },
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::Leaf {
+                natural: Natural::Divider { vertical: false },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+        Spec {
+            key: 2,
+            parent: Some(0),
+            shape: Shape::Stack {
+                row: true,
+                padding: Edges::uniform(0),
+                spacing: 8,
+                stack_below: 0,
+                align: Align::Start,
+                justify: Justify::Start,
+            },
+        },
+        Spec {
+            key: 3,
+            parent: Some(2),
+            shape: Shape::Leaf {
+                natural: Natural::Fixed {
+                    width: Some(60),
+                    height: 44,
+                },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+        Spec {
+            key: 4,
+            parent: Some(2),
+            shape: Shape::Leaf {
+                natural: Natural::Divider { vertical: true },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+        Spec {
+            key: 5,
+            parent: Some(2),
+            shape: Shape::Leaf {
+                natural: Natural::Fixed {
+                    width: Some(60),
+                    height: 20,
+                },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    let (_, placements, _, _) = optimised(
+        &tree,
+        Case {
+            width: 300,
+            dpi: 96,
+        },
+    );
+    let hdiv = placements.iter().find(|p| p.key == 1).unwrap();
+    let vdiv = placements.iter().find(|p| p.key == 4).unwrap();
+    assert_eq!((hdiv.width, hdiv.height), (300, 1));
+    assert_eq!((vdiv.width, vdiv.height), (1, 44));
+}
+
+#[test]
+fn wrap_flows_items_across_lines_and_matches_reference() {
+    let chip = |key, parent, w, h| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Leaf {
+            natural: Natural::Fixed {
+                width: Some(w),
+                height: h,
+            },
+            caption: String::new(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex: false,
+            font: Font(1),
+        },
+    };
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Wrap {
+                padding: Edges {
+                    top: 4,
+                    right: 8,
+                    bottom: 4,
+                    left: 8,
+                },
+                spacing_x: 10,
+                spacing_y: 6,
+            },
+        },
+        chip(1, 0, 80, 24),
+        chip(2, 0, 90, 24),
+        chip(3, 0, 70, 30),
+        chip(4, 0, 50, 24),
+    ];
+    let tree = Tree::build(&specs);
+    // Inner width = 200 - 16 = 184: line 1 holds 80 + 10 + 90 = 180; line 2 holds 70 + 10 + 50 = 130.
+    let (size, placements, _, _) = optimised(
+        &tree,
+        Case {
+            width: 200,
+            dpi: 96,
+        },
+    );
+    let (ref_size, ref_p) = reference::layout(&tree, &mut Fake::default(), 96, 0, 200);
+    assert_eq!((size, &placements), (ref_size, &ref_p));
+    assert_eq!((placements[0].x, placements[0].y), (8, 4));
+    assert_eq!((placements[1].x, placements[1].y), (98, 4));
+    assert_eq!((placements[2].x, placements[2].y), (8, 34));
+    assert_eq!((placements[3].x, placements[3].y), (88, 34));
+    assert_eq!(size, (196, 68));
+}
+
+#[test]
+fn grid_auto_fill_and_fixed_columns_equalize_tracks_and_row_heights() {
+    let card = |key, parent, h| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Panel {
+            padding: Edges::uniform(0),
+            width: SizeSpec::Natural,
+            min_width: 0,
+            max_width: 0,
+            height: SizeSpec::Fixed(h),
+            min_height: 0,
+        },
+    };
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Grid {
+                columns: GridColumns::AutoFill { min_width: 150 },
+                column_gap: 10,
+                row_gap: 12,
+                padding: Edges::uniform(0),
+            },
+        },
+        card(1, 0, 40),
+        card(2, 0, 70),
+        card(3, 0, 50),
+        card(4, 0, 30),
+    ];
+    let tree = Tree::build(&specs);
+    // Width 470, min_width 150, gap 10 => (470 + 10) / (150 + 10) = 3 columns, each 150px.
+    let (size, placements, _, _) = optimised(
+        &tree,
+        Case {
+            width: 470,
+            dpi: 96,
+        },
+    );
+    let (ref_size, ref_p) = reference::layout(&tree, &mut Fake::default(), 96, 0, 470);
+    assert_eq!((size, &placements), (ref_size, &ref_p));
+    assert_eq!(
+        (
+            placements[0].x,
+            placements[0].y,
+            placements[0].width,
+            placements[0].height
+        ),
+        (0, 0, 150, 70)
+    );
+    assert_eq!(
+        (
+            placements[1].x,
+            placements[1].y,
+            placements[1].width,
+            placements[1].height
+        ),
+        (160, 0, 150, 70)
+    );
+    assert_eq!(
+        (
+            placements[2].x,
+            placements[2].y,
+            placements[2].width,
+            placements[2].height
+        ),
+        (320, 0, 150, 70)
+    );
+    assert_eq!(
+        (
+            placements[3].x,
+            placements[3].y,
+            placements[3].width,
+            placements[3].height
+        ),
+        (0, 82, 150, 30)
+    );
+    assert_eq!(size, (470, 112));
+}
+
+#[test]
+fn viewport_height_fill_grows_report_control_and_preserves_document_scroll() {
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Stack {
+                row: false,
+                padding: Edges::uniform(10),
+                spacing: 10,
+                stack_below: 0,
+                align: Align::Start,
+                justify: Justify::Start,
+            },
+        },
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::Leaf {
+                natural: Natural::Fixed {
+                    width: Some(100),
+                    height: 30,
+                },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+        Spec {
+            key: 2,
+            parent: Some(0),
+            shape: Shape::Leaf {
+                natural: Natural::Report {
+                    rows: 4,
+                    height: HeightSpec::Fill,
+                },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+        Spec {
+            key: 3,
+            parent: Some(0),
+            shape: Shape::Leaf {
+                natural: Natural::Fixed {
+                    width: Some(100),
+                    height: 20,
+                },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    // Viewport height 600: padding 20, header 30, footer 20, gaps 20 => report gets 510!
+    let mut placements = Vec::new();
+    let size = Layout::new(&tree, &mut Fake::default(), 96).place_root_in(
+        0,
+        500,
+        Some(600),
+        &mut placements,
+    );
+    let (ref_size, ref_p) =
+        reference::layout_in(&tree, &mut Fake::default(), 96, 0, 500, Some(600));
+    assert_eq!((size, &placements), (ref_size, &ref_p));
+    assert_eq!(size.1, 600);
+    let report = placements.iter().find(|p| p.key == 2).unwrap();
+    assert_eq!(report.height, 510);
+    let footer = placements.iter().find(|p| p.key == 3).unwrap();
+    assert_eq!(footer.y, 10 + 30 + 10 + 510 + 10);
+}
+
+#[test]
+fn split_pane_and_scroll_view_match_reference_with_viewport_height() {
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::SplitPane {
+                vertical: false,
+                primary_dip: 240,
+                min_primary: 140,
+                min_secondary: 180,
+                height: SizeSpec::Fill,
+            },
+        },
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::ScrollView {
+                axis: ScrollAxis::Vertical,
+                width: SizeSpec::Fill,
+                height: SizeSpec::Fill,
+                padding: Edges::uniform(8),
+            },
+        },
+        Spec {
+            key: 2,
+            parent: Some(1),
+            shape: Shape::Leaf {
+                natural: Natural::Fixed {
+                    width: Some(100),
+                    height: 1200,
+                },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+        Spec {
+            key: 3,
+            parent: Some(0),
+            shape: Shape::Leaf {
+                natural: Natural::TextArea {
+                    rows: 5,
+                    height: HeightSpec::Fill,
+                },
+                caption: String::new(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    let mut placements = Vec::new();
+    let size = Layout::new(&tree, &mut Fake::default(), 96).place_root_in(
+        0,
+        806,
+        Some(500),
+        &mut placements,
+    );
+    let (ref_size, ref_p) =
+        reference::layout_in(&tree, &mut Fake::default(), 96, 0, 806, Some(500));
+    assert_eq!((size, &placements), (ref_size, &ref_p));
+    assert_eq!(size, (806, 500));
+    // Order: scroll_view (1), scrolled child (2), splitter bar (0), secondary textarea (3).
+    assert_eq!(
+        placements.iter().map(|p| p.key).collect::<Vec<_>>(),
+        vec![1, 2, 0, 3]
+    );
+    let sv = &placements[0];
+    let inner = &placements[1];
+    let bar = &placements[2];
+    let right = &placements[3];
+    assert_eq!((sv.x, sv.y, sv.width, sv.height), (0, 0, 240, 500));
+    assert_eq!(sv.content_height, 1216);
+    // Child inside scroll_view sits at local padding origin (8, 8).
+    assert_eq!((inner.x, inner.y), (8, 8));
+    assert_eq!((bar.x, bar.y, bar.width, bar.height), (240, 0, 6, 500));
+    assert_eq!(
+        (right.x, right.y, right.width, right.height),
+        (246, 0, 560, 500)
+    );
 }

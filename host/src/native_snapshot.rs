@@ -367,7 +367,13 @@ impl NativeSnapshot {
                         2,
                     );
                 }
-                let shift = if parent == window { scroll } else { 0 };
+                let (shift_x, shift_y) = if parent == window {
+                    (0, scroll)
+                } else if crate::controls::scroll_view::is_scroll_view(parent) {
+                    crate::controls::scroll_view::offset_of(parent)
+                } else {
+                    (0, 0)
+                };
                 // A control parked beyond what SetWindowPos can set reports
                 // the clamp, so compare the place its layout wants.
                 let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
@@ -376,8 +382,8 @@ impl NativeSnapshot {
                     (rect.right, rect.bottom) = (left + width, top + height);
                 }
                 [
-                    rect.left,
-                    rect.top + shift,
+                    rect.left + shift_x,
+                    rect.top + shift_y,
                     rect.right - rect.left,
                     rect.bottom - rect.top,
                 ]

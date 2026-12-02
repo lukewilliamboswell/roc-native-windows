@@ -16,8 +16,12 @@ pub(crate) mod list_view;
 pub(crate) mod picture;
 #[cfg(any(test, windows))]
 pub(crate) mod progress;
+#[cfg(windows)]
+pub(crate) mod scroll_view;
 #[cfg(any(test, windows))]
 pub(crate) mod slider;
+#[cfg(windows)]
+pub(crate) mod split_pane;
 #[cfg(any(test, windows))]
 pub(crate) mod toolbar;
 #[cfg(any(test, windows))]

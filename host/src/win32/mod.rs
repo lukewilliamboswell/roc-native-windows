@@ -32,6 +32,8 @@ use windows_sys::core::{PCWSTR, w};
 pub(crate) const WAKE_PUMP: u32 = WM_APP + 7;
 /// Posted by a multiline edit subclass after focus loss or IME composition end.
 pub(crate) const APPLY_PENDING_EDIT: u32 = WM_APP + 3;
+/// Posted by a `Ui.split_pane` splitter bar when the user drags or nudges it.
+pub(crate) const SPLIT_PANE_CHANGED: u32 = WM_APP + 9;
 
 static PUMP_WINDOW: AtomicUsize = AtomicUsize::new(0);
 

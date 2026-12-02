@@ -653,6 +653,47 @@ pub(crate) mod native {
             }
         }
 
+        pub(crate) fn divider(&self, background: COLORREF) -> Paint {
+            let line = self.divider_color(background);
+            Paint {
+                background: line,
+                foreground: self.foreground,
+                border: None,
+                format: 0,
+                panel: true,
+                outer_background: background,
+                radius_dip: 0,
+                elevation: None,
+            }
+        }
+
+        pub(crate) fn divider_color(&self, background: COLORREF) -> COLORREF {
+            if self.high_contrast {
+                self.foreground
+            } else if self.dark {
+                mix(background, 0x00ff_ffff, 10)
+            } else {
+                mix(background, self.foreground, 12)
+            }
+        }
+
+        pub(crate) fn splitter(&self, background: COLORREF) -> SplitterColors {
+            let hairline = self.divider_color(background);
+            let accent = if self.high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                unsafe { GetSysColor(COLOR_HIGHLIGHT) }
+            } else {
+                self.accent_fill(background)
+            };
+            SplitterColors {
+                background,
+                hairline,
+                accent,
+                focus: self.foreground_on(background),
+                high_contrast: self.high_contrast,
+            }
+        }
+
         pub(crate) fn text(
             &self,
             background: COLORREF,
@@ -1221,6 +1262,16 @@ pub(crate) mod native {
         pub(crate) badge_text: COLORREF,
         pub(crate) active_badge_fill: COLORREF,
         pub(crate) active_badge_text: COLORREF,
+    }
+
+    /// Colors for an interactive `Ui.split_pane` splitter bar.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct SplitterColors {
+        pub(crate) background: COLORREF,
+        pub(crate) hairline: COLORREF,
+        pub(crate) accent: COLORREF,
+        pub(crate) focus: COLORREF,
+        pub(crate) high_contrast: bool,
     }
 
     /// Colors for modern Fluent rounded file drop targets.

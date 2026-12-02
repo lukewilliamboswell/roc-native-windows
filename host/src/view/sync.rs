@@ -156,6 +156,12 @@ impl Surface {
                 background = panel.background;
                 view.surface_color = Some(background);
                 view.paint(panel)?;
+            } else if view.kind == Control::Divider {
+                view.paint(self.palette.divider(background))?;
+            } else if view.kind == Control::SplitPane {
+                if let Some(split) = &view.split_pane {
+                    split.set_colors(self.palette.splitter(background));
+                }
             } else if view.kind == Control::Text {
                 view.paint(self.palette.text(
                     background,
@@ -775,6 +781,22 @@ impl Surface {
         Ok(())
     }
 
+    /// The native parent HWND for `key`: the nearest enclosing `Ui.scroll_view`,
+    /// or the top-level surface window.
+    pub(super) fn parent_hwnd(&self, tree: &Tree, key: Key) -> HWND {
+        let mut at = key;
+        while at != self.content {
+            let Some(parent) = tree.parent(at) else { break };
+            if let Some(view) = self.views.get(&parent)
+                && view.kind == Control::ScrollView
+            {
+                return view.handle;
+            }
+            at = parent;
+        }
+        self.window
+    }
+
     /// Bring one node's view up to date, and say how far the walk goes
     /// below it and whether a collection read its rows again. A collection
     /// whose subtree, font, DPI and enabled state are unchanged since it
@@ -794,9 +816,10 @@ impl Surface {
                 return Ok((Below::Nothing, false));
             }
             if let Some(kind) = Control::from_tag(tag)? {
+                let parent = self.parent_hwnd(tree, key);
                 let mut created = false;
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(key) {
-                    let view = View::new(self.window, self.font, kind)?;
+                    let view = View::new(parent, self.font, kind)?;
                     self.handles.insert(view.handle as usize, key);
                     if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser)
                     {
@@ -815,7 +838,10 @@ impl Surface {
                     created = true;
                 }
                 let caption = match kind {
-                    Control::Panel => String::new(),
+                    Control::Panel
+                    | Control::Divider
+                    | Control::ScrollView
+                    | Control::SplitPane => String::new(),
                     Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
                         node.attr("title").unwrap_or("").into()
                     }
@@ -834,7 +860,17 @@ impl Surface {
                     ShaderInputs::read(&self.assets, tree, key, |child| self.raster(child))
                 });
                 let view = self.views.get_mut(&key).unwrap();
+                view.reparent(parent);
                 view.tab_owner = tab_owner;
+                if let Some(split) = &view.split_pane {
+                    split.sync(
+                        node.attr("orientation") == Some("vertical"),
+                        number(node, "initial-primary", 260),
+                        number(node, "min-primary", 140),
+                        number(node, "min-secondary", 180),
+                        self.dpi,
+                    );
+                }
                 if kind == Control::Text {
                     let role = FontRole::read(node.attr("text-style").unwrap_or(""));
                     let typeface = Typeface::read(node);
@@ -861,7 +897,7 @@ impl Surface {
                     }
                 }
                 view.update(
-                    self.window,
+                    parent,
                     self.font,
                     Props {
                         caption,

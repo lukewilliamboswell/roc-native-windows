@@ -22,15 +22,17 @@ use crate::controls::grid::{self, MountedGrid};
 use crate::controls::list_view::ListView;
 use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::{Progress, native::ProgressBar};
+use crate::controls::scroll_view::{self, ScrollView};
 use crate::controls::slider::native::Slider;
+use crate::controls::split_pane::SplitPane;
 use crate::controls::toolbar::Toolbar;
 use crate::controls::tree_view::{TreeIntent, TreeProjection};
 use crate::display_preferences::DisplayPreferences;
 #[cfg(test)]
 use crate::layout::Placement;
 use crate::layout::{
-    Align, Cached, Change, Civil, Detail, Font, Item, Layout, Leaf, Measure, Memo, Natural, Source,
-    TextCache, TextId, scale,
+    Align, Cached, Change, Civil, Detail, Edges, Font, GridColumns, HeightSpec, Item, Justify,
+    Layout, Leaf, Measure, Memo, Natural, ScrollAxis, SizeSpec, Source, TextCache, TextId, scale,
 };
 use crate::native;
 use crate::raster::Pixels;
@@ -78,6 +80,9 @@ use windows_sys::core::{PCWSTR, w};
 pub(crate) enum Control {
     Text,
     Panel,
+    Divider,
+    ScrollView,
+    SplitPane,
     Button,
     FileButton,
     FileDropTarget,
@@ -106,13 +111,16 @@ pub(crate) enum Control {
 impl Control {
     fn from_tag(tag: &str) -> Result<Option<Self>> {
         let control = match tag {
-            "" | "ui-vstack" | "ui-hstack" | "ui-spacer" | "ui-window-content"
-            | "ui-dialog-content" | "ui-tab-panel" | "ui-image-raster" => {
+            "" | "ui-vstack" | "ui-hstack" | "ui-spacer" | "ui-flex" | "ui-wrap" | "ui-grid"
+            | "ui-window-content" | "ui-dialog-content" | "ui-tab-panel" | "ui-image-raster" => {
                 return Ok(None);
             }
             "ui-window" => return Err("Ui.window must be the single outermost element".into()),
             "ui-text" | "ui-status-text" => Self::Text,
             "ui-panel" => Self::Panel,
+            "ui-divider" => Self::Divider,
+            "ui-scroll-view" => Self::ScrollView,
+            "ui-split-pane" => Self::SplitPane,
             "ui-button" => Self::Button,
             "ui-file-button" => Self::FileButton,
             "ui-file-drop-target" => Self::FileDropTarget,
@@ -198,8 +206,9 @@ impl Control {
             Self::Edit | Self::DatePicker | Self::TimePicker | Self::ComboBox => {
                 ControlTheme::Field
             }
-            // The explorer class also darkens the text area's scrollbar.
+            // The explorer class also darkens the text area's and scroll view's scrollbar.
             Self::TextArea
+            | Self::ScrollView
             | Self::ListBox
             | Self::Button
             | Self::FileButton
@@ -266,7 +275,9 @@ impl Control {
                     | (TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_WRAPABLE),
             ),
             Self::Text => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
-            Self::Panel => (0, w!("STATIC"), 0),
+            Self::Panel | Self::Divider | Self::ScrollView | Self::SplitPane => {
+                (0, w!("STATIC"), 0)
+            }
             Self::Button | Self::FileButton | Self::FolderButton => {
                 (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
             }
@@ -328,6 +339,7 @@ impl Control {
 
 struct View {
     handle: HWND,
+    parent: HWND,
     label: HWND,
     native_name: Option<NativeName>,
     semantics: Option<ElementProvider>,
@@ -343,6 +355,8 @@ struct View {
     force_pending: bool,
     picture: Option<Picture>,
     shader: Option<Box<dyn ShaderView>>,
+    scroll_view: Option<ScrollView>,
+    split_pane: Option<SplitPane>,
     choices: Choices,
     tree: TreeProjection,
     tab_owner: Option<Key>,
@@ -479,8 +493,20 @@ impl View {
     }
 
     fn new(window: HWND, font: HFONT, kind: Control) -> Result<Self> {
-        let (ex, class, style) = kind.class();
-        let handle = child(window, font, ex, class, style)?;
+        let (handle, scroll_view, split_pane) = match kind {
+            Control::ScrollView => {
+                let (hwnd, sv) = ScrollView::create(window)?;
+                (hwnd, Some(sv), None)
+            }
+            Control::SplitPane => {
+                let (hwnd, sp) = SplitPane::create(window)?;
+                (hwnd, None, Some(sp))
+            }
+            _ => {
+                let (ex, class, style) = kind.class();
+                (child(window, font, ex, class, style)?, None, None)
+            }
+        };
         if matches!(kind, Control::ListBox | Control::ComboBox) {
             theme::owner_draw_heights(handle, font, kind == Control::ComboBox);
         }
@@ -535,6 +561,7 @@ impl View {
         })?;
         let mut view = Self {
             handle,
+            parent: window,
             label: null_mut(),
             native_name: None,
             semantics: None,
@@ -553,6 +580,8 @@ impl View {
             force_pending: false,
             picture,
             shader,
+            scroll_view,
+            split_pane,
             choices: Choices::default(),
             tree: TreeProjection::default(),
             tab_owner: None,
@@ -585,6 +614,29 @@ impl View {
             view.civil_edit = Some(CivilEdit::new(window, handle, font, mode)?);
         }
         Ok(view)
+    }
+
+    fn reparent(&mut self, parent: HWND) {
+        if self.parent == parent {
+            return;
+        }
+        // SAFETY: Both `self.handle` and `parent` are live HWNDs on this UI thread.
+        unsafe {
+            SetParent(self.handle, parent);
+            if !self.label.is_null() {
+                SetParent(self.label, parent);
+            }
+            if let Some(editor) = &self.civil_edit {
+                if let Some(chooser) = editor.chooser {
+                    SetParent(chooser, parent);
+                }
+                if !editor.note.is_null() {
+                    SetParent(editor.note, parent);
+                }
+            }
+        }
+        self.parent = parent;
+        self.combo_position = None;
     }
 
     /// Hide the control and the windows that go with it.
@@ -837,6 +889,8 @@ impl Drop for View {
         drop(self.picture.take());
         drop(self.shader.take());
         drop(self.grid.take());
+        drop(self.scroll_view.take());
+        drop(self.split_pane.take());
         // SAFETY: Children are owned by this surface and were created on
         // this thread. DestroyWindow also tolerates an already closed HWND.
         unsafe {
@@ -1100,13 +1154,54 @@ impl Surface {
         }
     }
 
-    pub(crate) fn drop_target(&self, tree: &Tree, point: POINT) -> Option<Key> {
-        // SAFETY: The point is in the root coordinate system. The lookup
-        // follows the live child HWND in z order, including system controls.
-        let hwnd = unsafe { ChildWindowFromPointEx(self.window, point, CWP_SKIPINVISIBLE) };
-        if hwnd.is_null() || hwnd == self.window {
-            return None;
+    pub(crate) fn is_split_bar(&self, handle: HWND) -> bool {
+        self.key(handle)
+            .and_then(|key| self.views.get(&key))
+            .is_some_and(|view| view.kind == Control::SplitPane)
+    }
+
+    pub(crate) fn split_pane_changed(&mut self, tree: &Tree, bar: HWND) -> Result<()> {
+        let Some(key) = self.key(bar) else {
+            return Ok(());
+        };
+        self.prints.remove(&key);
+        self.relayout_node(tree, key)
+    }
+
+    /// Route a mouse wheel event at screen coordinates `point` to the innermost
+    /// scrollable `Ui.scroll_view` under the cursor, if any consumes it.
+    pub(crate) fn wheel_at(&self, point: POINT, vertical: bool, delta: i16) -> bool {
+        // SAFETY: WindowFromPoint and GetParent inspect live HWNDs on this thread.
+        unsafe {
+            let mut hwnd = WindowFromPoint(point);
+            while !hwnd.is_null() && hwnd != self.window {
+                if scroll_view::is_scroll_view(hwnd) && scroll_view::wheel(hwnd, vertical, delta) {
+                    return true;
+                }
+                hwnd = GetParent(hwnd);
+            }
         }
+        false
+    }
+
+    pub(crate) fn drop_target(&self, tree: &Tree, mut point: POINT) -> Option<Key> {
+        // SAFETY: The point is in the root coordinate system. Walk down through
+        // nested scroll view containers until reaching the leaf child HWND.
+        let mut container = self.window;
+        let hwnd = loop {
+            let hit = unsafe { ChildWindowFromPointEx(container, point, CWP_SKIPINVISIBLE) };
+            if hit.is_null() || hit == container {
+                return None;
+            }
+            if scroll_view::is_scroll_view(hit) {
+                unsafe {
+                    MapWindowPoints(container, hit, (&mut point as *mut POINT).cast(), 1);
+                }
+                container = hit;
+                continue;
+            }
+            break hit;
+        };
         let mut key = self.key(hwnd).or_else(|| {
             self.views
                 .iter()
