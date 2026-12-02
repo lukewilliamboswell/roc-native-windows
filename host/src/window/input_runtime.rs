@@ -1,5 +1,7 @@
 use super::{APP, App};
-use crate::surface_input::{self, CAPTURE, Packet, Phase, Queue, Target, native};
+use crate::surface_input::{
+    self, CAPTURE, Packet, PacketPayload, Phase, Queue, Target, ZoneSample, native,
+};
 use crate::view::Control;
 use crate::wire::Key;
 use crate::{Event, Result};
@@ -59,17 +61,70 @@ impl App {
     }
 
     fn input_open(&self, key: Key) -> bool {
-        self.surface
-            .for_key(key)
-            .is_some_and(|owner| !self.surface.blocked(owner))
+        let Some(owner) = self.surface.for_key(key) else {
+            return false;
+        };
+        if self.window_blocked(owner) {
+            return false;
+        }
+        self.surface.at(owner).is_some_and(|surface| {
+            surface
+                .spec_handle(key)
+                .is_some_and(|hwnd| surface.input_eligible(hwnd))
+        })
+    }
+
+    pub(super) fn input_pending(&self) -> bool {
+        !self.input.queue.is_empty()
     }
 
     pub(super) fn reconcile_input(&mut self) {
+        if let Some(drag) = self.input.captured {
+            // SAFETY: GetCapture queries this UI thread's capture state.
+            let native_lost = drag.native && unsafe { GetCapture() } != drag.hwnd;
+            if self.input_handle(drag.key) != Some(drag.hwnd)
+                || !self.input_open(drag.key)
+                || native_lost
+            {
+                self.cancel_drag();
+            }
+        }
+    }
+
+    pub(super) fn clear_input(&mut self) {
+        self.release_drag();
+        self.input.queue.clear();
+        self.input.spec_pressed = false;
+    }
+
+    pub(super) fn cancel_surface_drag(&mut self, surface_id: Key) {
         if let Some(drag) = self.input.captured
-            && (self.input_handle(drag.key) != Some(drag.hwnd) || !self.input_open(drag.key))
+            && self.surface.for_key(drag.key) == Some(surface_id)
         {
             self.cancel_drag();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_captured_drag(&self) -> bool {
+        self.input.captured.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pointer_for_test(
+        &mut self,
+        key: Key,
+        phase: Phase,
+        location: Option<(Key, u16, u16)>,
+    ) {
+        let buttons = u16::from(matches!(phase, Phase::Down | Phase::Move));
+        self.pointer(key, phase, location, buttons, 0, false);
+    }
+
+    fn fresh_sample(&self, sample: &ZoneSample) -> bool {
+        self.input_handle(sample.key) == Some(sample.hwnd as HWND)
+            && self.input_open(sample.key)
+            && self.tree.node(sample.key).attr("pointer-zone") == Some(sample.zone.as_str())
     }
 
     pub(super) fn drain_input(&mut self) -> Result<()> {
@@ -83,14 +138,32 @@ impl App {
                 if !self.input_open(packet.target.key) && packet.phase != Phase::Cancel {
                     continue;
                 }
-                if self.input_target(packet.target.key, packet.phase) == Some(packet.target) {
-                    self.deliver(Event::Turn {
-                        node: packet.target.node,
-                        handler: packet.target.listener.handler,
-                        payload: packet.payload,
-                    })?;
-                    self.drain_private()?;
+                if self.input_target(packet.target.key, packet.phase) != Some(packet.target) {
+                    continue;
                 }
+                let payload = match packet.payload {
+                    PacketPayload::Key(bytes) => bytes,
+                    PacketPayload::Pointer {
+                        location,
+                        buttons,
+                        modifiers,
+                    } => {
+                        let located = match location {
+                            Some(ref sample) if self.fresh_sample(sample) => {
+                                Some((sample.zone.as_str(), sample.x, sample.y))
+                            }
+                            Some(_) if packet.phase == Phase::Move => continue,
+                            _ => None,
+                        };
+                        surface_input::pointer_payload(packet.phase, located, buttons, modifiers)
+                    }
+                };
+                self.deliver(Event::Turn {
+                    node: packet.target.node,
+                    handler: packet.target.listener.handler,
+                    payload,
+                })?;
+                self.drain_private()?;
             }
             Ok(())
         })();
@@ -113,18 +186,26 @@ impl App {
         Some(drag)
     }
 
-    fn cancel_drag(&mut self) {
-        if let Some(drag) = self.release_drag()
-            && let Some(target) = self.input_target(drag.key, Phase::Cancel)
-            && target.hwnd == drag.hwnd as usize
-        {
-            let modifiers = if drag.native { native::modifiers() } else { 0 };
-            self.input.queue.push(Packet {
-                target,
-                phase: Phase::Cancel,
-                payload: surface_input::pointer_payload(Phase::Cancel, None, 0, modifiers),
-            });
-            self.wake();
+    pub(super) fn cancel_drag(&mut self) {
+        if let Some(drag) = self.release_drag() {
+            if let Some(target) = self.input_target(drag.key, Phase::Cancel)
+                && target.hwnd == drag.hwnd as usize
+            {
+                let modifiers = if drag.native { native::modifiers() } else { 0 };
+                self.input.queue.push(Packet {
+                    target,
+                    phase: Phase::Cancel,
+                    payload: PacketPayload::Pointer {
+                        location: None,
+                        buttons: 0,
+                        modifiers,
+                    },
+                });
+                self.wake();
+            } else {
+                // Gesture boundaries flush prior paced moves even without a cancel handler.
+                self.input.queue.frame();
+            }
         }
     }
 
@@ -181,17 +262,28 @@ impl App {
         }
         if let Some(target) = target {
             let located = location.and_then(|(hit, x, y)| {
+                let hit_hwnd = self.input_handle(hit)? as usize;
                 let zone = self
                     .tree
                     .node(hit)
                     .attr("pointer-zone")
                     .filter(|zone| !zone.is_empty())?;
-                Some((zone, x, y))
+                Some(ZoneSample {
+                    key: hit,
+                    hwnd: hit_hwnd,
+                    zone: zone.to_owned(),
+                    x,
+                    y,
+                })
             });
             self.input.queue.push(Packet {
                 target,
                 phase,
-                payload: surface_input::pointer_payload(phase, located, buttons, modifiers),
+                payload: PacketPayload::Pointer {
+                    location: located,
+                    buttons,
+                    modifiers,
+                },
             });
             self.wake();
         } else if phase != Phase::Move {
@@ -219,7 +311,7 @@ impl App {
             false,
         );
         match phase {
-            Phase::Down => self.input.spec_pressed = true,
+            Phase::Down if self.input_open(key) => self.input.spec_pressed = true,
             Phase::Up | Phase::Cancel => self.input.spec_pressed = false,
             _ => {}
         }
@@ -234,6 +326,9 @@ impl App {
         modifiers: u8,
         repeat: bool,
     ) -> Result<bool> {
+        if !self.input_open(key) {
+            return Ok(false);
+        }
         let Some(target) = self.input_target(key, phase) else {
             return Ok(false);
         };
@@ -250,7 +345,7 @@ impl App {
         self.input.queue.push(Packet {
             target,
             phase,
-            payload,
+            payload: PacketPayload::Key(payload),
         });
         self.drain_input()?;
         Ok(prevent || !self.input_open(key) || self.input_target(key, phase) != Some(target))
@@ -319,21 +414,26 @@ pub(crate) fn queue_surface_mouse(hwnd: HWND, message: u32, wparam: WPARAM, lpar
             return;
         };
         let Some(app) = state.as_mut() else { return };
-        if app.driven || !app.select_message(hwnd) {
+        if app.driven {
+            return;
+        }
+        let phase = native::phase(message);
+        if phase == Phase::Cancel {
+            if app.input.captured.is_some_and(|drag| drag.hwnd == hwnd) {
+                app.cancel_drag();
+            }
+            return;
+        }
+        if !app.select_message(hwnd) {
             return;
         }
         let Some(key) = app.surface.current().and_then(|s| s.key(hwnd)) else {
             return;
         };
-        let phase = native::phase(message);
-        let location = if phase == Phase::Cancel {
-            None
-        } else {
-            native::hit(hwnd, lparam).and_then(|(hit, x, y)| {
-                let owner = app.surface.for_handle(hit)?;
-                Some((app.surface.at(owner)?.key(hit)?, x, y))
-            })
-        };
+        let location = native::hit(hwnd, lparam).and_then(|(hit, x, y)| {
+            let owner = app.surface.for_handle(hit)?;
+            Some((app.surface.at(owner)?.key(hit)?, x, y))
+        });
         app.pointer(
             key,
             phase,
