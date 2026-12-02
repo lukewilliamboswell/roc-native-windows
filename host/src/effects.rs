@@ -76,7 +76,8 @@ impl Stop {
     /// blocked in, so its thread returns instead of waiting out a timeout.
     pub(crate) fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
-        if let Some((handle, close)) = self.abort.lock().unwrap().take() {
+        let abort = self.abort.lock().unwrap().take();
+        if let Some((handle, close)) = abort {
             close(handle);
         }
     }
@@ -708,6 +709,7 @@ impl Effects {
             timer.next = now + timer.interval;
             timer.recurring
         });
+        let mut timed_out = false;
         self.flights.retain(|&id, flight| {
             if let Some((deadline, tag)) = flight.deadline
                 && now >= deadline
@@ -717,10 +719,15 @@ impl Effects {
                 if flight.delivers {
                     answers.push((id, service_answer(true, tag, 0, &[])));
                 }
+                timed_out = true;
                 return false;
             }
             true
         });
+        if timed_out {
+            self.queued
+                .retain(|queued| !queued.cancelled.load(Ordering::Acquire));
+        }
         files::collect_released();
         self.report_save_failures();
         for (id, token, outcome) in self.completed.try_iter() {
@@ -902,6 +909,33 @@ impl Effects {
     }
 
     fn start_queued(&mut self) {
+        struct WorkerGuard {
+            id: u32,
+            token: Arc<Stop>,
+            admitted: Arc<AtomicUsize>,
+            running: Arc<AtomicUsize>,
+            sender: mpsc::Sender<Completion>,
+            unavailable: Option<Vec<u8>>,
+        }
+
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                if let Some(unavailable) = self.unavailable.take()
+                    && !self.token.load(Ordering::Acquire)
+                {
+                    let _ = self.sender.send((
+                        self.id,
+                        Arc::clone(&self.token),
+                        Outcome::Bytes(unavailable),
+                    ));
+                }
+                self.token.release(&self.admitted);
+                self.running.fetch_sub(1, Ordering::Release);
+                // The pump may have stopped its timer while idle.
+                crate::win32::wake_pump();
+            }
+        }
+
         let limit = self
             .spec
             .as_ref()
@@ -918,7 +952,7 @@ impl Effects {
             else {
                 break;
             };
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.load(Ordering::Acquire) {
                 continue;
             }
             self.running.fetch_add(1, Ordering::Relaxed);
@@ -928,27 +962,37 @@ impl Effects {
             let admitted = Arc::clone(&self.admitted);
             let token = Arc::clone(&cancelled);
             let sender = self.complete.clone();
+            let fallback = options.unavailable.clone();
             if std::thread::Builder::new()
                 .name("roc-effect".into())
                 .stack_size(8 << 20)
                 .spawn(move || {
-                    if !token.load(Ordering::Relaxed) {
-                        let outcome = run(&token, &|payload| {
-                            if !token.load(Ordering::Relaxed) {
-                                let _ = sender.send((
-                                    id,
-                                    Arc::clone(&token),
+                    let mut guard = WorkerGuard {
+                        id,
+                        token,
+                        admitted,
+                        running,
+                        sender,
+                        unavailable: Some(fallback),
+                    };
+                    if !guard.token.load(Ordering::Acquire) {
+                        let outcome = run(&guard.token, &|payload| {
+                            if !guard.token.load(Ordering::Acquire) {
+                                let _ = guard.sender.send((
+                                    guard.id,
+                                    Arc::clone(&guard.token),
                                     Outcome::Progress(payload),
                                 ));
                                 crate::win32::wake_pump();
                             }
                         });
-                        let _ = sender.send((id, Arc::clone(&token), outcome));
+                        guard.unavailable = None;
+                        let _ = guard
+                            .sender
+                            .send((guard.id, Arc::clone(&guard.token), outcome));
+                    } else {
+                        guard.unavailable = None;
                     }
-                    token.release(&admitted);
-                    running.fetch_sub(1, Ordering::Release);
-                    // The pump may have stopped its timer while idle.
-                    crate::win32::wake_pump();
                 })
                 .is_err()
             {
@@ -982,6 +1026,8 @@ impl Effects {
                 let flight = self.flights.remove(&id).unwrap();
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
+                self.queued
+                    .retain(|queued| !Arc::ptr_eq(&queued.cancelled, &flight.cancelled));
                 self.start_queued();
             }
         }
@@ -2291,5 +2337,57 @@ mod tests {
             panic!("expected spec pick_folder unavailable answer");
         };
         assert_eq!(spec_folder, service_answer(true, 80, 0, &[]));
+    }
+
+    #[test]
+    fn cancelling_queued_jobs_frees_queue_capacity_while_pool_is_saturated() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.spec = Some(SpecState::new(spec_options(1)));
+        let gate: Gate = Arc::default();
+
+        // Saturate the 1-slot worker pool so subsequent jobs queue.
+        effects.spawn(1, work_options(), stalled(&gate, 1));
+        for id in 2..=(MAX_QUEUED as u32 + 1) {
+            effects.spawn(id, work_options(), |_, _| Outcome::Bytes(vec![2]));
+        }
+        assert_eq!(effects.queued.len(), MAX_QUEUED);
+
+        // Cancelling queued jobs must immediately free their queue slots.
+        for id in 2..=(MAX_QUEUED as u32 + 1) {
+            effects.cancel(id);
+        }
+        assert!(effects.queued.is_empty());
+
+        let next_id = MAX_QUEUED as u32 + 2;
+        effects.spawn(next_id, work_options(), |_, _| Outcome::Bytes(vec![99]));
+        assert_eq!(effects.queued.len(), 1);
+        assert!(receive.try_recv().is_err());
+
+        open(&gate);
+        let got = answers(&mut effects, &receive, 2);
+        assert_eq!(got.get(&1), Some(&vec![1]));
+        assert_eq!(got.get(&next_id), Some(&vec![99]));
+        assert!(effects.idle());
+    }
+
+    #[test]
+    fn panicking_worker_releases_slots_and_delivers_unavailable() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.spec = Some(SpecState::new(spec_options(1)));
+
+        effects.spawn(1, work_options(), |_, _| panic!("simulated worker panic"));
+        let first = answers(&mut effects, &receive, 1);
+        assert_eq!(first.get(&1), Some(&vec![11, 6]));
+        assert_eq!(effects.running.load(Ordering::Acquire), 0);
+        assert_eq!(effects.admitted.load(Ordering::Acquire), 0);
+        assert!(effects.idle());
+
+        // Pool slot must be usable for subsequent work.
+        effects.spawn(2, work_options(), |_, _| Outcome::Bytes(vec![77]));
+        let second = answers(&mut effects, &receive, 1);
+        assert_eq!(second.get(&2), Some(&vec![77]));
+        assert!(effects.idle());
     }
 }
