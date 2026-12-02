@@ -139,21 +139,29 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
         }
         return None;
     }
+    let is_checkbox = kind == BS_CHECKBOX as u32
+        || kind == BS_AUTOCHECKBOX as u32
+        || kind == BS_3STATE as u32
+        || kind == BS_AUTO3STATE as u32;
+    let is_radio = kind == BS_RADIOBUTTON as u32 || kind == BS_AUTORADIOBUTTON as u32;
+    if !is_checkbox && !is_radio {
+        return None;
+    }
+    if colors.high_contrast {
+        return None;
+    }
+    if let Some((check_palette, rtl)) = check_colors(control) {
+        // SAFETY: The DC and rectangle come from the button's paint cycle.
+        unsafe { paint_checkbox_or_radio(control, details, colors, check_palette, rtl, is_radio) };
+        return Some(CDRF_SKIPDEFAULT as LRESULT);
+    }
     if !colors.custom() {
         return None;
     }
-    let part = match style & BS_TYPEMASK as u32 {
-        kind if kind == BS_CHECKBOX as u32
-            || kind == BS_AUTOCHECKBOX as u32
-            || kind == BS_3STATE as u32
-            || kind == BS_AUTO3STATE as u32 =>
-        {
-            BP_CHECKBOX
-        }
-        kind if kind == BS_RADIOBUTTON as u32 || kind == BS_AUTORADIOBUTTON as u32 => {
-            BP_RADIOBUTTON
-        }
-        _ => return None,
+    let part = if is_radio {
+        BP_RADIOBUTTON
+    } else {
+        BP_CHECKBOX
     };
     let ux = super::uxtheme::uxtheme();
     let (open, close, draw, size_of) = (ux.open?, ux.close?, ux.draw_background?, ux.part_size?);
@@ -220,7 +228,7 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
             format |= DT_HIDEPREFIX;
         }
         crate::native::draw_text(dc, text.as_ptr(), -1, &mut text_rect, format);
-        if item & CDIS_FOCUS != 0 {
+        if item & CDIS_FOCUS != 0 && focus_cues(control) {
             let mut measured = text_rect;
             crate::native::draw_text(dc, text.as_ptr(), -1, &mut measured, format | DT_CALCRECT);
             let height = measured.bottom - measured.top;
@@ -228,11 +236,310 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
             measured.bottom = measured.top + height + 2;
             measured.left -= 1;
             measured.right = (measured.right + 1).min(rect.right);
-            DrawFocusRect(dc, &measured);
+            paint_focus_ring(
+                dc,
+                measured,
+                3.0,
+                colors.background,
+                colors.foreground,
+                dpi(control),
+            );
         }
         RestoreDC(dc, saved);
     }
     Some(CDRF_SKIPDEFAULT as LRESULT)
+}
+
+/// Paint a crisp 2px antialiased rounded focus ring on `dc`, excluding the
+/// interior so previously drawn text and glyphs are never overwritten.
+unsafe fn paint_focus_ring(
+    dc: HDC,
+    rect: RECT,
+    radius: f32,
+    bg: COLORREF,
+    focus_color: COLORREF,
+    dpi: u32,
+) {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if dc.is_null() || width < 4 || height < 4 {
+        return;
+    }
+    let stroke = crate::layout::scale(dpi, 2).max(2) as f32;
+    let stroke_px = stroke.ceil() as i32;
+    let corner = (radius.ceil() as i32)
+        .max(stroke_px)
+        .min(width / 2)
+        .min(height / 2);
+    // SAFETY: SaveDC/RestoreDC and ExcludeClipRect operate on this live paint DC
+    // without allocating any GDI handles.
+    unsafe {
+        let saved = SaveDC(dc);
+        if width > corner * 2 && height > stroke_px * 2 {
+            ExcludeClipRect(
+                dc,
+                rect.left + corner,
+                rect.top + stroke_px,
+                rect.right - corner,
+                rect.bottom - stroke_px,
+            );
+        }
+        if width > stroke_px * 2 && height > corner * 2 {
+            ExcludeClipRect(
+                dc,
+                rect.left + stroke_px,
+                rect.top + corner,
+                rect.right - stroke_px,
+                rect.bottom - corner,
+            );
+        }
+        let strips = [
+            RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: (rect.top + corner).min(rect.bottom),
+            },
+            RECT {
+                left: rect.left,
+                top: (rect.bottom - corner).max(rect.top + corner),
+                right: rect.right,
+                bottom: rect.bottom,
+            },
+            RECT {
+                left: rect.left,
+                top: rect.top + corner,
+                right: (rect.left + stroke_px).min(rect.right),
+                bottom: (rect.bottom - corner).max(rect.top + corner),
+            },
+            RECT {
+                left: (rect.right - stroke_px).max(rect.left + stroke_px),
+                top: rect.top + corner,
+                right: rect.right,
+                bottom: (rect.bottom - corner).max(rect.top + corner),
+            },
+        ];
+        for strip in strips {
+            if strip.right > strip.left && strip.bottom > strip.top {
+                let mut canvas = Canvas::new(strip, bg);
+                canvas.ring(rect, radius, stroke, focus_color);
+                blit(dc, &canvas);
+            }
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
+/// Fluent `Canvas`-painted checkbox, aggregate (tri-state) checkbox, or radio button.
+unsafe fn paint_checkbox_or_radio(
+    control: HWND,
+    details: &NMCUSTOMDRAW,
+    colors: Colors,
+    cc: CheckColors,
+    rtl: bool,
+    is_radio: bool,
+) {
+    // SAFETY: The DC and rectangle come from the button's paint cycle and
+    // the selected font is restored before returning.
+    unsafe {
+        let dc = details.hdc;
+        let rect = details.rc;
+        if !colors.brush.is_null() {
+            FillRect(dc, &rect, colors.brush);
+        } else {
+            fill_rect(dc, &rect, colors.background);
+        }
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let check = SendMessageW(control, BM_GETCHECK, 0, 0) as u32;
+        let item = details.uItemState;
+        let state = SendMessageW(control, BM_GETSTATE, 0, 0) as u32;
+        let disabled = item & CDIS_DISABLED != 0 || IsWindowEnabled(control) == 0;
+        let pressed = !disabled && (item & CDIS_SELECTED != 0 || state & BST_PUSHED != 0);
+        let hot = !disabled && (item & CDIS_HOT != 0 || state & BST_HOT != 0);
+        let rtl = rtl && GetLayout(dc) & LAYOUT_RTL == 0;
+
+        let dim = |color| {
+            if disabled {
+                mix(color, colors.background, 45)
+            } else {
+                color
+            }
+        };
+
+        let size = dip(18)
+            .min((rect.bottom - rect.top).max(1))
+            .min((rect.right - rect.left).max(1))
+            .max(1);
+        let gap = dip(8);
+        let top = rect.top + (rect.bottom - rect.top - size) / 2;
+        let box_left = if rtl { rect.right - size } else { rect.left };
+        let box_rect = RECT {
+            left: box_left,
+            top,
+            right: box_left + size,
+            bottom: top + size,
+        };
+        let stroke = dip(1).max(1) as f32;
+        let mut canvas = Canvas::new(box_rect, colors.background);
+
+        if is_radio {
+            let radius = size as f32 / 2.0;
+            if check == BST_CHECKED {
+                let fill = dim(if pressed {
+                    cc.accent_pressed
+                } else if hot {
+                    cc.accent_hover
+                } else {
+                    cc.accent
+                });
+                canvas.fill(box_rect, radius, fill);
+                // Fluent 2 radio inner thumb dot: grows on hover, shrinks on press.
+                let dot_dip = if pressed {
+                    6
+                } else if hot {
+                    10
+                } else {
+                    8
+                };
+                let dot = dip(dot_dip).min((size - dip(4)).max(2)).max(2);
+                let dot_left = box_rect.left + (size - dot) / 2;
+                let dot_top = box_rect.top + (size - dot) / 2;
+                let dot_rect = RECT {
+                    left: dot_left,
+                    top: dot_top,
+                    right: dot_left + dot,
+                    bottom: dot_top + dot,
+                };
+                canvas.fill(dot_rect, dot as f32 / 2.0, dim(cc.glyph));
+            } else {
+                let fill = dim(if pressed {
+                    cc.field_pressed
+                } else if hot {
+                    cc.field_hover
+                } else {
+                    cc.field
+                });
+                let border = dim(if hot || pressed {
+                    cc.border_hover
+                } else {
+                    cc.border
+                });
+                canvas.fill(box_rect, radius, fill);
+                canvas.ring(box_rect, radius, stroke, border);
+            }
+        } else {
+            let radius = dip(4) as f32;
+            if check == BST_CHECKED || check == BST_INDETERMINATE {
+                let fill = dim(if pressed {
+                    cc.accent_pressed
+                } else if hot {
+                    cc.accent_hover
+                } else {
+                    cc.accent
+                });
+                canvas.fill(box_rect, radius, fill);
+                let glyph = dim(cc.glyph);
+                if check == BST_INDETERMINATE {
+                    let bar_w = (size * 50 / 100).max(dip(6)).min(size - dip(4)).max(2);
+                    let bar_h = dip(2).max(2);
+                    let bar_left = box_rect.left + (size - bar_w) / 2;
+                    let bar_top = box_rect.top + (size - bar_h) / 2;
+                    let bar_rect = RECT {
+                        left: bar_left,
+                        top: bar_top,
+                        right: bar_left + bar_w,
+                        bottom: bar_top + bar_h,
+                    };
+                    canvas.fill(bar_rect, bar_h as f32 / 2.0, glyph);
+                } else {
+                    let l = box_rect.left as f32;
+                    let t = box_rect.top as f32;
+                    let s = size as f32;
+                    let points = [
+                        (l + s * 0.23, t + s * 0.52),
+                        (l + s * 0.42, t + s * 0.71),
+                        (l + s * 0.77, t + s * 0.30),
+                    ];
+                    let mark_w = (dip(2) as f32).max(1.6);
+                    canvas.polyline(&points, mark_w, glyph);
+                }
+            } else {
+                let fill = dim(if pressed {
+                    cc.field_pressed
+                } else if hot {
+                    cc.field_hover
+                } else {
+                    cc.field
+                });
+                let border = dim(if hot || pressed {
+                    cc.border_hover
+                } else {
+                    cc.border
+                });
+                canvas.fill(box_rect, radius, fill);
+                canvas.ring(box_rect, radius, stroke, border);
+            }
+        }
+        blit(dc, &canvas);
+
+        let text = wide(&window_text(control));
+        let mut text_rect = if rtl {
+            RECT {
+                left: rect.left,
+                right: (box_rect.left - gap).max(rect.left),
+                ..rect
+            }
+        } else {
+            RECT {
+                left: (box_rect.right + gap).min(rect.right),
+                ..rect
+            }
+        };
+        let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+        let saved = SaveDC(dc);
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, dim(cc.text));
+        let mut format = DT_SINGLELINE | DT_VCENTER;
+        if rtl {
+            format |= DT_RIGHT | DT_RTLREADING;
+        }
+        if item & CDIS_SHOWKEYBOARDCUES == 0 {
+            format |= DT_HIDEPREFIX;
+        }
+        let labelled = text.len() > 1;
+        if labelled && text_rect.right > text_rect.left {
+            crate::native::draw_text(dc, text.as_ptr(), -1, &mut text_rect, format);
+        }
+        if item & CDIS_FOCUS != 0 && focus_cues(control) {
+            let mut focus = box_rect;
+            if labelled && text_rect.right > text_rect.left {
+                let mut measured = text_rect;
+                crate::native::draw_text(
+                    dc,
+                    text.as_ptr(),
+                    -1,
+                    &mut measured,
+                    format | DT_CALCRECT,
+                );
+                let text_w = (measured.right - measured.left).min(text_rect.right - text_rect.left);
+                if rtl {
+                    focus.left = text_rect.right - text_w;
+                } else {
+                    focus.right = text_rect.left + text_w;
+                }
+            }
+            let pad = dip(2);
+            InflateRect(&mut focus, pad, pad);
+            let mut clipped = RECT::default();
+            IntersectRect(&mut clipped, &focus, &rect);
+            paint_focus_ring(dc, clipped, dip(4) as f32, colors.background, cc.focus, dpi);
+        }
+        RestoreDC(dc, saved);
+    }
 }
 
 unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, switch: Switch) {
@@ -245,6 +552,7 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
             FillRect(dc, &rect, colors.brush);
         }
         let on = SendMessageW(control, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
+        let progress = motion::scalar(control, if on { 1.0 } else { 0.0 }, switch.high_contrast);
         let item = details.uItemState;
         let disabled = item & CDIS_DISABLED != 0;
         let hot = !disabled && item & (CDIS_HOT | CDIS_SELECTED) != 0;
@@ -275,22 +583,30 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
             },
             ..BITMAPINFO::default()
         };
-        with_switch_pixels(&layout, palette, colors.background, on, stroke, |pixels| {
-            SetDIBitsToDevice(
-                dc,
-                track.left,
-                track.top,
-                width as u32,
-                height as u32,
-                0,
-                0,
-                0,
-                height as u32,
-                pixels.as_ptr().cast(),
-                &info,
-                DIB_RGB_COLORS,
-            );
-        });
+        with_switch_pixels_progress(
+            &layout,
+            palette,
+            colors.background,
+            progress,
+            rtl,
+            stroke,
+            |pixels| {
+                SetDIBitsToDevice(
+                    dc,
+                    track.left,
+                    track.top,
+                    width as u32,
+                    height as u32,
+                    0,
+                    0,
+                    0,
+                    height as u32,
+                    pixels.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                );
+            },
+        );
         let text = wide(&window_text(control));
         let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
         let saved = SaveDC(dc);
@@ -311,8 +627,7 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
         if labelled {
             crate::native::draw_text(dc, text.as_ptr(), -1, &mut text_rect, format);
         }
-        let cues = SendMessageW(control, WM_QUERYUISTATE, 0, 0) as u32;
-        if item & CDIS_FOCUS != 0 && cues & UISF_HIDEFOCUS == 0 {
+        if item & CDIS_FOCUS != 0 && focus_cues(control) {
             let mut focus = track;
             if labelled {
                 let mut measured = layout.text;
@@ -335,7 +650,18 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
             InflateRect(&mut focus, pad, pad);
             let mut clipped = RECT::default();
             IntersectRect(&mut clipped, &focus, &rect);
-            DrawFocusRect(dc, &clipped);
+            if switch.high_contrast {
+                DrawFocusRect(dc, &clipped);
+            } else {
+                paint_focus_ring(
+                    dc,
+                    clipped,
+                    crate::layout::scale(dpi, 4) as f32,
+                    colors.background,
+                    palette.text,
+                    dpi,
+                );
+            }
         }
         RestoreDC(dc, saved);
     }
@@ -757,9 +1083,7 @@ unsafe fn paint_fluent_list_row(
         }
         RestoreDC(dc, saved);
         if focused && control_focused && focus_cues(control) {
-            SetTextColor(dc, semantic.text[0]);
-            SetBkColor(dc, row_bg);
-            DrawFocusRect(dc, &highlight);
+            paint_focus_ring(dc, highlight, dip(4) as f32, row_bg, semantic.text[0], dpi);
         }
     }
 }
@@ -1002,7 +1326,63 @@ unsafe fn erase_column_lines(control: HWND, dc: HDC, background: COLORREF) {
     }
 }
 
+/// Compute the horizontal chevron box and label start for a Fluent tree row
+/// at nesting depth `level`.
+fn tree_row_geometry(bounds: RECT, level: i32, indent: i32, dpi: u32, rtl: bool) -> (RECT, RECT) {
+    let dip = |value| crate::layout::scale(dpi, value);
+    let chev_w = dip(16).max(12);
+    let lead = dip(8) + level.max(0) * indent;
+    let gap = dip(4);
+    let pad_end = dip(8);
+    if rtl {
+        let chev_right = (bounds.right - lead).max(bounds.left);
+        let chev_left = (chev_right - chev_w).max(bounds.left);
+        let chevron = RECT {
+            left: chev_left,
+            top: bounds.top,
+            right: chev_right,
+            bottom: bounds.bottom,
+        };
+        let label = RECT {
+            left: bounds.left + pad_end,
+            top: bounds.top,
+            right: (chev_left - gap).max(bounds.left + pad_end),
+            bottom: bounds.bottom,
+        };
+        (chevron, label)
+    } else {
+        let chev_left = bounds.left + lead;
+        let chev_right = (chev_left + chev_w).min(bounds.right);
+        let chevron = RECT {
+            left: chev_left,
+            top: bounds.top,
+            right: chev_right,
+            bottom: bounds.bottom,
+        };
+        let label = RECT {
+            left: (chev_right + gap).min(bounds.right),
+            top: bounds.top,
+            right: (bounds.right - pad_end).max(chev_right + gap),
+            bottom: bounds.bottom,
+        };
+        (chevron, label)
+    }
+}
+
 fn tree_draw(lparam: LPARAM, control: HWND) -> Option<LRESULT> {
+    if let Some(fc) = field_colors(control) {
+        // SAFETY: Tree views send the extended custom-draw payload.
+        let draw = unsafe { &mut *(lparam as *mut NMTVCUSTOMDRAW) };
+        return match draw.nmcd.dwDrawStage {
+            CDDS_PREPAINT => Some(CDRF_NOTIFYITEMDRAW as LRESULT),
+            CDDS_ITEMPREPAINT => {
+                // SAFETY: The DC and item handle come from this live tree's paint cycle.
+                unsafe { paint_fluent_tree_row(control, draw, fc) };
+                Some(CDRF_SKIPDEFAULT as LRESULT)
+            }
+            _ => None,
+        };
+    }
     let selection = selection(control)?;
     // SAFETY: Tree views send the extended custom-draw payload.
     let draw = unsafe { &mut *(lparam as *mut NMTVCUSTOMDRAW) };
@@ -1019,6 +1399,181 @@ fn tree_draw(lparam: LPARAM, control: HWND) -> Option<LRESULT> {
             Some(CDRF_DODEFAULT as LRESULT)
         }
         _ => None,
+    }
+}
+
+/// Paint one modern Windows 11 Explorer-style tree row: full-row field fill,
+/// rounded hover/selected pill + leading accent indicator bar, crisp antialiased
+/// expand/collapse chevron, clean label text, and rounded focus ring.
+unsafe fn paint_fluent_tree_row(control: HWND, draw: &NMTVCUSTOMDRAW, fc: FieldColors) {
+    // SAFETY: The tree view and paint DC belong to this UI thread.
+    unsafe {
+        let dc = draw.nmcd.hdc;
+        let hitem = draw.nmcd.dwItemSpec as HTREEITEM;
+        let mut client = RECT::default();
+        GetClientRect(control, &mut client);
+        let bounds = RECT {
+            left: draw.nmcd.rc.left.min(client.left),
+            top: draw.nmcd.rc.top,
+            right: draw.nmcd.rc.right.max(client.right),
+            bottom: draw.nmcd.rc.bottom,
+        };
+        if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+            return;
+        }
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let rtl = (fc.rtl
+            || GetWindowLongPtrW(control, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING != 0)
+            && GetLayout(dc) & LAYOUT_RTL == 0;
+        let selected = draw.nmcd.uItemState & CDIS_SELECTED != 0;
+        let focused = draw.nmcd.uItemState & CDIS_FOCUS != 0;
+        let control_focused = GetFocus() == control;
+        let hovered = field_hovered_item(control) == Some(hitem);
+        let enabled = IsWindowEnabled(control) != 0;
+
+        let mut text_buf = [0u16; 260];
+        let mut item = TVITEMW {
+            mask: TVIF_TEXT | TVIF_STATE,
+            hItem: hitem,
+            pszText: text_buf.as_mut_ptr(),
+            cchTextMax: text_buf.len() as i32,
+            stateMask: TVIS_EXPANDED,
+            ..TVITEMW::default()
+        };
+        SendMessageW(
+            control,
+            TVM_GETITEMW,
+            0,
+            (&mut item as *mut TVITEMW) as LPARAM,
+        );
+        let has_children = SendMessageW(control, TVM_GETNEXTITEM, TVGN_CHILD as usize, hitem) != 0;
+        let expanded = item.state & TVIS_EXPANDED != 0;
+        let indent = (SendMessageW(control, TVM_GETINDENT, 0, 0) as i32).clamp(dip(14), dip(24));
+        let (chevron_rect, mut label_rect) =
+            tree_row_geometry(bounds, draw.iLevel, indent, dpi, rtl);
+
+        let inset_x = dip(4);
+        let inset_y = dip(2);
+        let highlight = RECT {
+            left: bounds.left + inset_x,
+            top: bounds.top + inset_y,
+            right: (bounds.right - inset_x).max(bounds.left + inset_x),
+            bottom: (bounds.bottom - inset_y).max(bounds.top + inset_y),
+        };
+        let mut canvas = Canvas::new(bounds, fc.fill);
+        let row_bg = if selected
+            && highlight.right > highlight.left
+            && highlight.bottom > highlight.top
+        {
+            let pill_fill = if control_focused {
+                fc.selected_fill
+            } else {
+                fc.selected_inactive
+            };
+            canvas.fill(highlight, dip(4) as f32, pill_fill);
+            let bar_w = dip(3).max(2);
+            let hh = highlight.bottom - highlight.top;
+            let bar_h = ((hh * 56) / 100).max(dip(12).min(hh));
+            let bar_top = highlight.top + (hh - bar_h) / 2;
+            let bar = if rtl {
+                RECT {
+                    left: highlight.right - bar_w,
+                    top: bar_top,
+                    right: highlight.right,
+                    bottom: bar_top + bar_h,
+                }
+            } else {
+                RECT {
+                    left: highlight.left,
+                    top: bar_top,
+                    right: highlight.left + bar_w,
+                    bottom: bar_top + bar_h,
+                }
+            };
+            canvas.fill(bar, bar_w as f32 / 2.0, fc.accent);
+            pill_fill
+        } else if hovered && highlight.right > highlight.left && highlight.bottom > highlight.top {
+            canvas.fill(highlight, dip(4) as f32, fc.hover_row);
+            fc.hover_row
+        } else {
+            fc.fill
+        };
+
+        if has_children && chevron_rect.right > chevron_rect.left {
+            let cx = (chevron_rect.left + chevron_rect.right) as f32 / 2.0;
+            let cy = (chevron_rect.top + chevron_rect.bottom) as f32 / 2.0;
+            let r = (dip(3) as f32).max(2.5);
+            let stroke_w = (dip(1) as f32 * 1.35).max(1.3);
+            let chev_color = if !enabled {
+                mix(fc.muted_text, fc.fill, 45)
+            } else if selected || hovered {
+                fc.text
+            } else {
+                fc.muted_text
+            };
+            let pts = if expanded {
+                // Downward chevron (v)
+                [
+                    (cx - r, cy - r * 0.45),
+                    (cx, cy + r * 0.55),
+                    (cx + r, cy - r * 0.45),
+                ]
+            } else if rtl {
+                // Leftward chevron (<) in RTL
+                [
+                    (cx + r * 0.45, cy - r),
+                    (cx - r * 0.55, cy),
+                    (cx + r * 0.45, cy + r),
+                ]
+            } else {
+                // Rightward chevron (>)
+                [
+                    (cx - r * 0.45, cy - r),
+                    (cx + r * 0.55, cy),
+                    (cx - r * 0.45, cy + r),
+                ]
+            };
+            canvas.polyline(&pts, stroke_w, chev_color);
+        }
+        blit(dc, &canvas);
+
+        let text_len = text_buf
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(text_buf.len());
+        if text_len > 0 && label_rect.right > label_rect.left {
+            let saved = SaveDC(dc);
+            let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+            if !font.is_null() {
+                SelectObject(dc, font);
+            }
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(
+                dc,
+                if enabled {
+                    fc.text
+                } else {
+                    mix(fc.text, fc.fill, 45)
+                },
+            );
+            let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+            if rtl {
+                format |= DT_RIGHT | DT_RTLREADING;
+            }
+            crate::native::draw_text(
+                dc,
+                text_buf.as_ptr(),
+                text_len as i32,
+                &mut label_rect,
+                format,
+            );
+            RestoreDC(dc, saved);
+        }
+
+        if focused && control_focused && focus_cues(control) {
+            paint_focus_ring(dc, highlight, dip(4) as f32, row_bg, fc.focus, dpi);
+        }
     }
 }
 
@@ -1315,19 +1870,22 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
         let pressed = state & BST_PUSHED != 0 || item & CDIS_SELECTED != 0;
         let hot = state & BST_HOT != 0 || item & CDIS_HOT != 0;
         let (fill, border, bottom_border, text, rtl) = match face {
-            ButtonPaint::Enabled((palette, rtl)) => (
-                if pressed {
+            ButtonPaint::Enabled((palette, rtl)) => {
+                let target_fill = if pressed {
                     palette.pressed
                 } else if hot {
                     palette.hover
                 } else {
                     palette.fill
-                },
-                palette.border,
-                if pressed { None } else { palette.bottom_border },
-                palette.text,
-                rtl,
-            ),
+                };
+                (
+                    motion::color(control, target_fill, colors.high_contrast),
+                    palette.border,
+                    if pressed { None } else { palette.bottom_border },
+                    palette.text,
+                    rtl,
+                )
+            }
             ButtonPaint::Disabled((face, rtl)) => {
                 (face.fill, Some(face.border), None, face.text, rtl)
             }
@@ -2082,8 +2640,8 @@ unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
     }
 }
 
-/// Owner-drawn list boxes and dropdowns: palette colors, the accent or
-/// system selection and a focus rectangle.
+/// Owner-drawn list boxes and dropdowns: Fluent rounded pills + accent bar
+/// outside High Contrast, or system selection in High Contrast.
 pub(crate) fn draw_item(lparam: LPARAM) -> Option<LRESULT> {
     // SAFETY: The caller checked WM_DRAWITEM, so lparam is a DRAWITEMSTRUCT.
     let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
@@ -2092,6 +2650,159 @@ pub(crate) fn draw_item(lparam: LPARAM) -> Option<LRESULT> {
     }
     let control = item.hwndItem;
     let combo = item.CtlType == ODT_COMBOBOX;
+    let state = item.itemState;
+    let field = state & ODS_COMBOBOXEDIT != 0;
+    let selected = state & ODS_SELECTED != 0;
+    let disabled = state & ODS_DISABLED != 0;
+    let dc = item.hDC;
+    let rect = item.rcItem;
+    let dpi = dpi(control);
+
+    if let Some(fc) = field_colors(control) {
+        let dip = |value| crate::layout::scale(dpi, value);
+        // SAFETY: The DC belongs to this owner-draw call and `control` is live.
+        unsafe {
+            let rtl = (fc.rtl
+                || GetWindowLongPtrW(control, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING != 0)
+                && GetLayout(dc) & LAYOUT_RTL == 0;
+            let hovered = !combo && field_hovered_item(control) == Some(item.itemID as isize);
+            let row_bg = if field {
+                let bg = if selected && !disabled {
+                    fc.selected_fill
+                } else {
+                    fc.fill
+                };
+                if selected && !disabled {
+                    fill_rect(dc, &rect, bg);
+                }
+                bg
+            } else {
+                fill_rect(dc, &rect, fc.fill);
+                let inset_x = dip(4);
+                let inset_y = dip(2);
+                let highlight = RECT {
+                    left: rect.left + inset_x,
+                    top: rect.top + inset_y,
+                    right: (rect.right - inset_x).max(rect.left + inset_x),
+                    bottom: (rect.bottom - inset_y).max(rect.top + inset_y),
+                };
+                if selected
+                    && !disabled
+                    && highlight.right > highlight.left
+                    && highlight.bottom > highlight.top
+                {
+                    let pill_fill = if combo || GetFocus() == control {
+                        fc.selected_fill
+                    } else {
+                        fc.selected_inactive
+                    };
+                    let mut canvas = Canvas::new(highlight, fc.fill);
+                    canvas.fill(highlight, dip(4) as f32, pill_fill);
+                    let bar_w = dip(3).max(2);
+                    let hh = highlight.bottom - highlight.top;
+                    let bar_h = ((hh * 56) / 100).max(dip(12).min(hh));
+                    let bar_top = highlight.top + (hh - bar_h) / 2;
+                    let bar = if rtl {
+                        RECT {
+                            left: highlight.right - bar_w,
+                            top: bar_top,
+                            right: highlight.right,
+                            bottom: bar_top + bar_h,
+                        }
+                    } else {
+                        RECT {
+                            left: highlight.left,
+                            top: bar_top,
+                            right: highlight.left + bar_w,
+                            bottom: bar_top + bar_h,
+                        }
+                    };
+                    canvas.fill(bar, bar_w as f32 / 2.0, fc.accent);
+                    blit(dc, &canvas);
+                    pill_fill
+                } else if hovered
+                    && !disabled
+                    && highlight.right > highlight.left
+                    && highlight.bottom > highlight.top
+                {
+                    let mut canvas = Canvas::new(highlight, fc.fill);
+                    canvas.fill(highlight, dip(4) as f32, fc.hover_row);
+                    blit(dc, &canvas);
+                    fc.hover_row
+                } else {
+                    fc.fill
+                }
+            };
+            if item.itemID != u32::MAX {
+                let (length, read) = if combo {
+                    (CB_GETLBTEXTLEN, CB_GETLBTEXT)
+                } else {
+                    (LB_GETTEXTLEN, LB_GETTEXT)
+                };
+                let len = SendMessageW(control, length, item.itemID as usize, 0);
+                if len > 0 {
+                    let mut buffer = vec![0u16; len as usize + 1];
+                    SendMessageW(
+                        control,
+                        read,
+                        item.itemID as usize,
+                        buffer.as_mut_ptr() as LPARAM,
+                    );
+                    let ex_style = GetWindowLongPtrW(control, GWL_EXSTYLE) as u32;
+                    let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+                    if rtl || ex_style & WS_EX_RTLREADING != 0 {
+                        format |= DT_RTLREADING;
+                    }
+                    if rtl || ex_style & WS_EX_RIGHT != 0 {
+                        format |= DT_RIGHT;
+                    }
+                    let lead = if field { dip(6) } else { dip(12) };
+                    let trail = if field { dip(6) } else { dip(10) };
+                    let mut text_rect = if rtl {
+                        RECT {
+                            left: rect.left + trail,
+                            right: (rect.right - lead).max(rect.left + trail),
+                            ..rect
+                        }
+                    } else {
+                        RECT {
+                            left: rect.left + lead,
+                            right: (rect.right - trail).max(rect.left + lead),
+                            ..rect
+                        }
+                    };
+                    let saved = SaveDC(dc);
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    SetTextColor(
+                        dc,
+                        if disabled {
+                            mix(fc.text, fc.fill, 45)
+                        } else {
+                            fc.text
+                        },
+                    );
+                    crate::native::draw_text(dc, buffer.as_ptr(), -1, &mut text_rect, format);
+                    RestoreDC(dc, saved);
+                }
+            }
+            if state & ODS_FOCUS != 0 && state & ODS_NOFOCUSRECT == 0 && focus_cues(control) {
+                let focus_rect = if field {
+                    rect
+                } else {
+                    RECT {
+                        left: rect.left + dip(4),
+                        top: rect.top + dip(2),
+                        right: (rect.right - dip(4)).max(rect.left + dip(4)),
+                        bottom: (rect.bottom - dip(2)).max(rect.top + dip(2)),
+                    }
+                };
+                paint_focus_ring(dc, focus_rect, dip(4) as f32, row_bg, fc.focus, dpi);
+            }
+        }
+        return Some(1);
+    }
+
+    // High Contrast / unstyled fallback: system colors and native focus rect.
     // SAFETY: GetSysColor has no preconditions.
     let system = |index| unsafe { GetSysColor(index) };
     let colors = inherited_colors(control);
@@ -2099,10 +2810,6 @@ pub(crate) fn draw_item(lparam: LPARAM) -> Option<LRESULT> {
         .map_or((system(COLOR_WINDOW), system(COLOR_WINDOWTEXT)), |colors| {
             (colors.background, colors.foreground)
         });
-    let state = item.itemState;
-    let field = state & ODS_COMBOBOXEDIT != 0;
-    let selected = state & ODS_SELECTED != 0;
-    let disabled = state & ODS_DISABLED != 0;
     let accent = selection(control);
     let (fill, text) = if selected && !disabled {
         match accent {
@@ -2121,9 +2828,6 @@ pub(crate) fn draw_item(lparam: LPARAM) -> Option<LRESULT> {
     } else {
         (background, foreground)
     };
-    let dc = item.hDC;
-    let rect = item.rcItem;
-    let dpi = dpi(control);
     // SAFETY: The DC belongs to this owner-draw call; the text buffer is
     // sized from the control's reported length.
     unsafe {
@@ -2176,8 +2880,8 @@ pub(crate) fn draw_item(lparam: LPARAM) -> Option<LRESULT> {
     Some(1)
 }
 
-/// Owner-drawn rows keep the native heights for the font: rows as tall as
-/// the text and a dropdown field two pixels taller.
+/// Owner-drawn rows use generous Fluent padding so rounded selection pills
+/// and accent bars breathe comfortably at every DPI.
 pub(crate) fn owner_draw_heights(hwnd: HWND, font: HFONT, combo: bool) {
     // SAFETY: The control is live on this thread; the DC and font selection
     // are restored before returning.
@@ -2191,12 +2895,16 @@ pub(crate) fn owner_draw_heights(hwnd: HWND, font: HFONT, combo: bool) {
         GetTextMetricsW(dc, &mut metrics);
         SelectObject(dc, previous);
         ReleaseDC(hwnd, dc);
-        let row = metrics.tmHeight.max(1) as LPARAM;
+        let dpi = dpi(hwnd);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let text_h = metrics.tmHeight.max(1);
+        let list_row = (text_h + dip(8)).max(dip(28)) as LPARAM;
         if combo {
-            SendMessageW(hwnd, CB_SETITEMHEIGHT, usize::MAX, row + 2);
-            SendMessageW(hwnd, CB_SETITEMHEIGHT, 0, row);
+            let field_h = (text_h + dip(4)).max(dip(24)) as LPARAM;
+            SendMessageW(hwnd, CB_SETITEMHEIGHT, usize::MAX, field_h);
+            SendMessageW(hwnd, CB_SETITEMHEIGHT, 0, list_row);
         } else {
-            SendMessageW(hwnd, LB_SETITEMHEIGHT, 0, row);
+            SendMessageW(hwnd, LB_SETITEMHEIGHT, 0, list_row);
         }
     }
 }
@@ -2230,6 +2938,65 @@ unsafe fn invalidate_list_row(hwnd: HWND, row: usize) {
         bounds.right = bounds.right.max(client.right);
         crate::native::invalidate_rect(hwnd, &bounds, false);
     }
+}
+
+unsafe fn invalidate_listbox_row(hwnd: HWND, row: usize) {
+    let mut bounds = RECT::default();
+    // SAFETY: The live ListBox writes the item's client bounding rectangle.
+    if unsafe {
+        SendMessageW(
+            hwnd,
+            LB_GETITEMRECT,
+            row,
+            (&mut bounds as *mut RECT) as LPARAM,
+        )
+    } != LB_ERR as isize
+    {
+        crate::native::invalidate_rect(hwnd, &bounds, false);
+    }
+}
+
+unsafe fn invalidate_tree_item(hwnd: HWND, hitem: HTREEITEM) {
+    let mut bounds = RECT::default();
+    // TVM_GETITEMRECT takes the HTREEITEM in the first pointer-sized bytes of the RECT.
+    // SAFETY: `bounds` is at least pointer-sized (16 bytes >= 8 bytes) and live for the call.
+    unsafe {
+        std::ptr::write_unaligned((&mut bounds as *mut RECT).cast::<HTREEITEM>(), hitem);
+        if SendMessageW(
+            hwnd,
+            TVM_GETITEMRECT,
+            0,
+            (&mut bounds as *mut RECT) as LPARAM,
+        ) != 0
+        {
+            crate::native::invalidate_rect(hwnd, &bounds, false);
+        }
+    }
+}
+
+fn arm_mouse_leave(hwnd: HWND) {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: `hwnd` is live on this UI thread and `track` is sized correctly.
+    unsafe { TrackMouseEvent(&mut track) };
+}
+
+unsafe fn tree_item_level(hwnd: HWND, mut item: HTREEITEM) -> i32 {
+    let mut level = 0;
+    // SAFETY: TVM_GETNEXTITEM reads the live tree hierarchy on this thread.
+    unsafe {
+        while let parent = SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_PARENT as usize, item)
+            && parent != 0
+        {
+            level += 1;
+            item = parent;
+        }
+    }
+    level
 }
 
 unsafe extern "system" fn painter(
@@ -2270,13 +3037,7 @@ unsafe extern "system" fn painter(
                     }
                 }
                 if arm_leave {
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    TrackMouseEvent(&mut track);
+                    arm_mouse_leave(hwnd);
                 }
             }
         } else if message == WM_MOUSELEAVE && has_fluent_list(hwnd) {
@@ -2298,13 +3059,7 @@ unsafe extern "system" fn painter(
             ) as i32;
             let was = tab_hover(hwnd);
             if index >= 0 && was < 0 {
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                TrackMouseEvent(&mut track);
+                arm_mouse_leave(hwnd);
             }
             if set_tab_hover(hwnd, index) {
                 crate::native::invalidate(hwnd, false);
@@ -2312,6 +3067,194 @@ unsafe extern "system" fn painter(
         } else if message == WM_MOUSELEAVE && has_tab_style(hwnd) {
             if set_tab_hover(hwnd, -1) {
                 crate::native::invalidate(hwnd, false);
+            }
+        } else if matches!(
+            message,
+            WM_MOUSEMOVE
+                | WM_MOUSELEAVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_SETFOCUS
+                | WM_KILLFOCUS
+        ) && has_fluent_field(hwnd)
+        {
+            match (class_of(hwnd), message) {
+                (Class::Edit, WM_MOUSEMOVE) => {
+                    let (changed, arm_leave) = set_field_hover(hwnd, true);
+                    if arm_leave {
+                        arm_mouse_leave(hwnd);
+                    }
+                    if changed {
+                        crate::native::redraw(hwnd, RDW_FRAME | RDW_INVALIDATE);
+                    }
+                }
+                (Class::Edit, WM_MOUSELEAVE) => {
+                    if leave_field_hover(hwnd) {
+                        crate::native::redraw(hwnd, RDW_FRAME | RDW_INVALIDATE);
+                    }
+                }
+                (Class::Edit, WM_SETFOCUS | WM_KILLFOCUS) => {
+                    let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                    crate::native::redraw(hwnd, RDW_FRAME | RDW_INVALIDATE);
+                    return result;
+                }
+                (Class::ComboBox, WM_MOUSEMOVE) => {
+                    let (changed, arm_leave) = set_field_hover(hwnd, true);
+                    if arm_leave {
+                        arm_mouse_leave(hwnd);
+                    }
+                    if changed {
+                        crate::native::invalidate(hwnd, false);
+                    }
+                }
+                (Class::ComboBox, WM_MOUSELEAVE) => {
+                    if leave_field_hover(hwnd) {
+                        crate::native::invalidate(hwnd, false);
+                    }
+                }
+                (Class::ComboBox, WM_LBUTTONDOWN) => {
+                    if set_field_pressed(hwnd, true) {
+                        crate::native::invalidate(hwnd, false);
+                    }
+                }
+                (Class::ComboBox, WM_LBUTTONUP) => {
+                    if set_field_pressed(hwnd, false) {
+                        crate::native::invalidate(hwnd, false);
+                    }
+                }
+                (Class::ComboBox, WM_SETFOCUS | WM_KILLFOCUS) => {
+                    let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                    crate::native::invalidate(hwnd, false);
+                    return result;
+                }
+                (Class::ListBox, WM_MOUSEMOVE) => {
+                    let hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lparam) as u32;
+                    let next = ((hit >> 16) == 0).then_some((hit & 0xffff) as isize);
+                    if let Some((previous, arm_leave)) = update_field_hovered_item(hwnd, next) {
+                        if previous != next {
+                            if let Some(row) = previous.and_then(|v| usize::try_from(v).ok()) {
+                                invalidate_listbox_row(hwnd, row);
+                            }
+                            if let Some(row) = next.and_then(|v| usize::try_from(v).ok()) {
+                                invalidate_listbox_row(hwnd, row);
+                            }
+                        }
+                        if arm_leave {
+                            arm_mouse_leave(hwnd);
+                        }
+                    }
+                }
+                (Class::ListBox, WM_MOUSELEAVE) => {
+                    if let Some(previous) =
+                        leave_field_hovered_item(hwnd).and_then(|v| usize::try_from(v).ok())
+                    {
+                        invalidate_listbox_row(hwnd, previous);
+                    }
+                }
+                (Class::TreeView, WM_MOUSEMOVE) => {
+                    let mut hit = TVHITTESTINFO {
+                        pt: POINT {
+                            x: (lparam as i16) as i32,
+                            y: ((lparam >> 16) as i16) as i32,
+                        },
+                        ..TVHITTESTINFO::default()
+                    };
+                    let item = SendMessageW(
+                        hwnd,
+                        TVM_HITTEST,
+                        0,
+                        (&mut hit as *mut TVHITTESTINFO) as LPARAM,
+                    );
+                    let next = (item != 0).then_some(item);
+                    if let Some((previous, arm_leave)) = update_field_hovered_item(hwnd, next) {
+                        if previous != next {
+                            if let Some(old) = previous {
+                                invalidate_tree_item(hwnd, old);
+                            }
+                            if let Some(curr) = next {
+                                invalidate_tree_item(hwnd, curr);
+                            }
+                        }
+                        if arm_leave {
+                            arm_mouse_leave(hwnd);
+                        }
+                    }
+                }
+                (Class::TreeView, WM_MOUSELEAVE) => {
+                    if let Some(previous) = leave_field_hovered_item(hwnd) {
+                        invalidate_tree_item(hwnd, previous);
+                    }
+                }
+                (Class::TreeView, WM_LBUTTONDOWN) => {
+                    let x = (lparam as i16) as i32;
+                    let y = ((lparam >> 16) as i16) as i32;
+                    let mut hit = TVHITTESTINFO {
+                        pt: POINT { x, y },
+                        ..TVHITTESTINFO::default()
+                    };
+                    let hitem = SendMessageW(
+                        hwnd,
+                        TVM_HITTEST,
+                        0,
+                        (&mut hit as *mut TVHITTESTINFO) as LPARAM,
+                    );
+                    if hitem != 0
+                        && hit.flags & TVHT_ONITEMBUTTON == 0
+                        && SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CHILD as usize, hitem) != 0
+                        && let Some(fc) = field_colors(hwnd)
+                    {
+                        let mut bounds = RECT::default();
+                        std::ptr::write_unaligned(
+                            (&mut bounds as *mut RECT).cast::<HTREEITEM>(),
+                            hitem,
+                        );
+                        if SendMessageW(
+                            hwnd,
+                            TVM_GETITEMRECT,
+                            0,
+                            (&mut bounds as *mut RECT) as LPARAM,
+                        ) != 0
+                        {
+                            let dpi = dpi(hwnd);
+                            let dip = |value| crate::layout::scale(dpi, value);
+                            let indent = (SendMessageW(hwnd, TVM_GETINDENT, 0, 0) as i32)
+                                .clamp(dip(14), dip(24));
+                            let level = tree_item_level(hwnd, hitem);
+                            let rtl = fc.rtl
+                                || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING
+                                    != 0;
+                            let (chevron, _) = tree_row_geometry(bounds, level, indent, dpi, rtl);
+                            if x >= chevron.left && x < chevron.right {
+                                // Trigger native expand/collapse via double-click on the item's
+                                // text rect so TVN_ITEMEXPANDINGW / TVN_ITEMEXPANDEDW always fire.
+                                let mut text_rect = RECT::default();
+                                std::ptr::write_unaligned(
+                                    (&mut text_rect as *mut RECT).cast::<HTREEITEM>(),
+                                    hitem,
+                                );
+                                if SendMessageW(
+                                    hwnd,
+                                    TVM_GETITEMRECT,
+                                    1,
+                                    (&mut text_rect as *mut RECT) as LPARAM,
+                                ) != 0
+                                {
+                                    let tx = (text_rect.left + text_rect.right) / 2;
+                                    let ty = (text_rect.top + text_rect.bottom) / 2;
+                                    let packed =
+                                        ((ty as u32 & 0xffff) << 16) | (tx as u32 & 0xffff);
+                                    return DefSubclassProc(
+                                        hwnd,
+                                        WM_LBUTTONDBLCLK,
+                                        wparam,
+                                        packed as LPARAM,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         } else if !matches!(
             message,
@@ -2331,21 +3274,34 @@ unsafe extern "system" fn painter(
             let drop_cfg = (class == Class::Button)
                 .then(|| drop_target(hwnd))
                 .flatten();
+            let field_cfg = field_colors(hwnd);
+            let status_fluent = class == Class::Status && !colors.high_contrast;
+            let combo_fluent = class == Class::ComboBox && field_cfg.is_some();
             // Group boxes leave their interior unpainted, so they are filled
-            // in both schemes. Fluent tabs and drop targets custom-paint in
-            // both light and dark outside High Contrast.
+            // in both schemes. Fluent tabs, drop targets, combo boxes and
+            // status bars custom-paint in both light and dark outside High Contrast.
             let group = class == Class::Button;
             let painted = group
                 || tab_cfg.is_some()
+                || combo_fluent
+                || status_fluent
                 || (class == Class::Tab && has_tab_glyphs(hwnd))
-                || (colors.custom() && matches!(class, Class::Status | Class::Tab));
+                || (colors.custom() && class == Class::Tab);
             let fluent_list = class == Class::ListView && has_fluent_list(hwnd);
-            let flat_edge = !painted && (colors.dark || fluent_list);
+            let fluent_edit = class == Class::Edit && field_cfg.is_some();
+            let fluent_box_edge =
+                matches!(class, Class::ListBox | Class::TreeView) && field_cfg.is_some();
+            let flat_edge =
+                !painted && (colors.dark || fluent_list || fluent_edit || fluent_box_edge);
             let draw = |dc: HDC| {
                 if let Some(config) = tab_cfg {
                     paint_fluent_tabs(hwnd, dc, colors, config);
                 } else if let Some(config) = drop_cfg {
                     paint_drop_target(hwnd, dc, colors, config, drop_target_active(hwnd));
+                } else if combo_fluent && let Some(fc) = field_cfg {
+                    paint_combo_box(hwnd, dc, fc);
+                } else if status_fluent {
+                    paint_status_bar(hwnd, dc, colors);
                 } else if colors.custom() || (class == Class::Tab && has_tab_glyphs(hwnd)) {
                     paint_custom(hwnd, dc, colors);
                 } else if !dc.is_null() {
@@ -2361,7 +3317,11 @@ unsafe extern "system" fn painter(
                     DefSubclassProc(hwnd, message, wparam, lparam);
                     let dc = GetWindowDC(hwnd);
                     if !dc.is_null() {
-                        paint_edge(hwnd, dc, colors, fluent_list);
+                        if let Some(fc) = field_cfg.filter(|_| fluent_edit) {
+                            paint_edit_frame(hwnd, dc, fc, colors);
+                        } else {
+                            paint_edge(hwnd, dc, colors, fluent_list || fluent_box_edge);
+                        }
                         ReleaseDC(hwnd, dc);
                     }
                     return 0;
@@ -2391,7 +3351,11 @@ unsafe extern "system" fn painter(
                 WM_PRINT if flat_edge && lparam & PRF_NONCLIENT as LPARAM != 0 => {
                     // Captures print the frame without WM_NCPAINT.
                     let result = DefSubclassProc(hwnd, message, wparam, lparam);
-                    paint_edge(hwnd, wparam as HDC, colors, fluent_list);
+                    if let Some(fc) = field_cfg.filter(|_| fluent_edit) {
+                        paint_edit_frame(hwnd, wparam as HDC, fc, colors);
+                    } else {
+                        paint_edge(hwnd, wparam as HDC, colors, fluent_list || fluent_box_edge);
+                    }
                     return result;
                 }
                 WM_PAINT | WM_PRINTCLIENT if colors.dark && colors.field && disabled_edit(hwnd) => {
@@ -2422,6 +3386,329 @@ unsafe extern "system" fn painter(
             }
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// Paint a clean flat Fluent status bar in both default light and dark modes:
+/// flat background, 1px top hairline, subtle vertical pane dividers, and clean padding.
+unsafe fn paint_status_bar(hwnd: HWND, dc: HDC, colors: Colors) {
+    if dc.is_null() {
+        return;
+    }
+    // SAFETY: The DC belongs to this status bar's paint or print cycle.
+    unsafe {
+        let saved = SaveDC(dc);
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, colors.foreground);
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        if !colors.brush.is_null() {
+            FillRect(dc, &client, colors.brush);
+        } else {
+            fill_rect(dc, &client, colors.background);
+        }
+        let dpi = dpi(hwnd);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let top_line = mix(
+            colors.background,
+            colors.foreground,
+            if colors.dark { 18 } else { 14 },
+        );
+        let divider_line = mix(
+            colors.background,
+            colors.foreground,
+            if colors.dark { 18 } else { 16 },
+        );
+        let top = RECT {
+            bottom: client.top + 1,
+            ..client
+        };
+        fill_rect(dc, &top, top_line);
+        let rtl = colors.rtl && GetLayout(dc) & LAYOUT_RTL == 0;
+        let parts = SendMessageW(hwnd, SB_GETPARTS, 0, 0).clamp(0, 255) as usize;
+        let pad_lead = dip(8);
+        let pad_trail = dip(6);
+        let div_inset = dip(4);
+        for index in 0..parts {
+            let mut rect = RECT::default();
+            if SendMessageW(hwnd, SB_GETRECT, index, (&mut rect as *mut RECT) as isize) == 0 {
+                continue;
+            }
+            let len = SendMessageW(hwnd, SB_GETTEXTLENGTHW, index, 0) as u16 as usize;
+            let mut text = vec![0u16; len + 1];
+            SendMessageW(hwnd, SB_GETTEXTW, index, text.as_mut_ptr() as isize);
+            if index > 0 {
+                let divider = RECT {
+                    left: rect.left - 1,
+                    right: rect.left,
+                    top: (rect.top + div_inset).min(rect.bottom),
+                    bottom: (rect.bottom - div_inset).max(rect.top + div_inset),
+                };
+                fill_rect(dc, &divider, divider_line);
+            }
+            rect.left += pad_lead;
+            rect.right = (rect.right - pad_trail).max(rect.left);
+            let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+            if rtl {
+                format |= DT_RTLREADING | DT_RIGHT;
+            }
+            crate::native::draw_text(dc, text.as_ptr(), len as i32, &mut rect, format);
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
+/// Paint a Fluent 4 DIP rounded border in the non-client frame of `Edit` /
+/// `TextArea` / `DatePicker` / `TimePicker`, with rest bottom elevation stroke,
+/// hover tint, 2px accent bottom focus bar, or 2px critical bottom bar when invalid.
+unsafe fn paint_edit_frame(hwnd: HWND, dc: HDC, fc: FieldColors, colors: Colors) {
+    // SAFETY: The DC is this live control's window or print DC; clip state is restored.
+    unsafe {
+        if dc.is_null() || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_CLIENTEDGE == 0 {
+            return;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect);
+        OffsetRect(&mut rect, -rect.left, -rect.top);
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width < 6 || height < 6 {
+            return;
+        }
+        let dpi = dpi(hwnd);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let radius = dip(4) as f32;
+        let stroke = dip(1).max(1) as f32;
+        let accent_stroke = dip(2).max(2) as f32;
+        let enabled = IsWindowEnabled(hwnd) != 0;
+        let focused = enabled && GetFocus() == hwnd;
+        let invalid = field_invalid(hwnd);
+        let hovered = enabled && field_hovered(hwnd);
+
+        let inner_fill = if !enabled && colors.dark {
+            colors_of_root(hwnd).map_or(fc.outer, |root| root.background)
+        } else {
+            fc.fill
+        };
+        let (border, bottom) = if invalid {
+            (fc.critical, Some((accent_stroke, fc.critical)))
+        } else if !enabled {
+            (mix(fc.outer, fc.text, 16), None)
+        } else if focused {
+            (fc.border, Some((accent_stroke, fc.accent)))
+        } else if hovered {
+            (fc.border_hover, Some((stroke, fc.bottom_border)))
+        } else {
+            (fc.border, Some((stroke, fc.bottom_border)))
+        };
+
+        let edge_px = 2;
+        let corner = (radius.ceil() as i32)
+            .max(accent_stroke.ceil() as i32)
+            .max(edge_px)
+            .min(width / 2)
+            .min(height / 2);
+
+        let saved = SaveDC(dc);
+        // Preserve the entire client interior and vertical scrollbar, leaving
+        // only the 2px client edge and tiny 4-corner rounding squares unclipped.
+        if width > corner * 2 && height > edge_px * 2 {
+            ExcludeClipRect(dc, corner, edge_px, width - corner, height - edge_px);
+        }
+        if width > edge_px * 2 && height > corner * 2 {
+            ExcludeClipRect(dc, edge_px, corner, width - edge_px, height - corner);
+        }
+
+        let strips = [
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: corner,
+            },
+            RECT {
+                left: 0,
+                top: (height - corner).max(corner),
+                right: width,
+                bottom: height,
+            },
+            RECT {
+                left: 0,
+                top: corner,
+                right: edge_px,
+                bottom: (height - corner).max(corner),
+            },
+            RECT {
+                left: (width - edge_px).max(edge_px),
+                top: corner,
+                right: width,
+                bottom: (height - corner).max(corner),
+            },
+        ];
+        for strip in strips {
+            if strip.right > strip.left && strip.bottom > strip.top {
+                let mut canvas = Canvas::new(strip, fc.outer);
+                canvas.fill(rect, radius, inner_fill);
+                canvas.ring(rect, radius, stroke, border);
+                if let Some((bottom_w, bottom_color)) = bottom {
+                    canvas.bottom_stroke(rect, radius, bottom_w, bottom_color);
+                }
+                blit(dc, &canvas);
+            }
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
+/// Paint a Fluent closed `ComboBox` face: 4 DIP rounded field fill, subtle
+/// border + bottom elevation stroke, hover/pressed/focused feedback, crisp
+/// antialiased downward chevron, selected item text, and rounded focus ring.
+unsafe fn paint_combo_box(hwnd: HWND, dc: HDC, fc: FieldColors) {
+    if dc.is_null() {
+        return;
+    }
+    // SAFETY: The DC belongs to this live ComboBox's paint or print cycle.
+    unsafe {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        if client.right <= client.left || client.bottom <= client.top {
+            return;
+        }
+        let dpi = dpi(hwnd);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let enabled = IsWindowEnabled(hwnd) != 0;
+        let dropped = SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0;
+        let pressed = enabled && (dropped || field_pressed(hwnd));
+        let hovered = enabled && field_hovered(hwnd);
+        let focused = enabled && GetFocus() == hwnd;
+        let rtl = (fc.rtl || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING != 0)
+            && GetLayout(dc) & LAYOUT_RTL == 0;
+
+        let mut shape = client;
+        if client.right - client.left > 4 && client.bottom - client.top > 4 {
+            InflateRect(&mut shape, -1, -1);
+        }
+        let radius = dip(4) as f32;
+        let stroke = dip(1).max(1) as f32;
+        let fill = if !enabled {
+            mix(fc.outer, fc.text, 5)
+        } else if pressed {
+            fc.fill_pressed
+        } else if hovered {
+            fc.fill_hover
+        } else {
+            fc.fill
+        };
+        let border = if !enabled {
+            mix(fc.outer, fc.text, 16)
+        } else if hovered {
+            fc.border_hover
+        } else {
+            fc.border
+        };
+
+        let mut canvas = Canvas::new(client, fc.outer);
+        canvas.fill(shape, radius, fill);
+        canvas.ring(shape, radius, stroke, border);
+        if enabled {
+            if focused && !dropped {
+                canvas.bottom_stroke(shape, radius, dip(2).max(2) as f32, fc.accent);
+            } else if !pressed {
+                canvas.bottom_stroke(shape, radius, stroke, fc.bottom_border);
+            }
+        }
+
+        // Crisp antialiased downward chevron (v) on the trailing side.
+        let chevron_area = dip(26);
+        let cx = if rtl {
+            shape.left + chevron_area / 2
+        } else {
+            shape.right - chevron_area / 2
+        } as f32;
+        let cy = (shape.top + shape.bottom) as f32 / 2.0;
+        let half_w = (dip(4) as f32).max(3.5);
+        let half_h = (dip(2) as f32).max(1.8);
+        let chevron_color = if !enabled {
+            mix(fc.muted_text, fc.outer, 45)
+        } else {
+            fc.muted_text
+        };
+        let chevron_pts = [
+            (cx - half_w, cy - half_h * 0.6),
+            (cx, cy + half_h * 1.1),
+            (cx + half_w, cy - half_h * 0.6),
+        ];
+        canvas.polyline(&chevron_pts, (dip(1) as f32 * 1.4).max(1.3), chevron_color);
+        blit(dc, &canvas);
+
+        // Selected item text.
+        let selected = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            let len = SendMessageW(hwnd, CB_GETLBTEXTLEN, selected as usize, 0);
+            if len > 0 {
+                let mut buffer = vec![0u16; len as usize + 1];
+                SendMessageW(
+                    hwnd,
+                    CB_GETLBTEXT,
+                    selected as usize,
+                    buffer.as_mut_ptr() as LPARAM,
+                );
+                let saved = SaveDC(dc);
+                let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+                if !font.is_null() {
+                    SelectObject(dc, font);
+                }
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(
+                    dc,
+                    if enabled {
+                        fc.text
+                    } else {
+                        mix(fc.text, fc.outer, 45)
+                    },
+                );
+                let pad = dip(10);
+                let mut text_rect = if rtl {
+                    RECT {
+                        left: shape.left + chevron_area,
+                        top: shape.top,
+                        right: (shape.right - pad).max(shape.left + chevron_area),
+                        bottom: shape.bottom,
+                    }
+                } else {
+                    RECT {
+                        left: shape.left + pad,
+                        top: shape.top,
+                        right: (shape.right - chevron_area).max(shape.left + pad),
+                        bottom: shape.bottom,
+                    }
+                };
+                let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+                if rtl {
+                    format |= DT_RTLREADING | DT_RIGHT;
+                }
+                crate::native::draw_text(dc, buffer.as_ptr(), -1, &mut text_rect, format);
+                RestoreDC(dc, saved);
+            }
+        }
+
+        if focused && !dropped && focus_cues(hwnd) {
+            let mut focus = shape;
+            let inset = dip(2);
+            InflateRect(&mut focus, -inset, -inset);
+            paint_focus_ring(
+                dc,
+                focus,
+                (radius - inset as f32).max(2.0),
+                fill,
+                fc.focus,
+                dpi,
+            );
+        }
     }
 }
 
@@ -2957,6 +4244,7 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
             canvas.fill(divider, 0.0, tc.line);
             let hover_radius = dip(4) as f32;
             let indicator_h = dip(3).max(2);
+            let mut target_indicator = None;
             for (index, tab) in tabs.iter().enumerate() {
                 let is_selected = index as isize == selected;
                 let is_hovered = index as i32 == hovered;
@@ -2973,14 +4261,19 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                     let tab_w = tab.rect.right - tab.rect.left;
                     let ind_w = (tab_w - dip(16)).max(dip(16)).min(tab_w);
                     let ind_left = tab.rect.left + (tab_w - ind_w) / 2;
-                    let indicator = RECT {
-                        left: ind_left,
-                        top: (strip_bottom - indicator_h).max(tab.rect.top),
-                        right: ind_left + ind_w,
-                        bottom: strip_bottom,
-                    };
-                    canvas.fill(indicator, indicator_h as f32 / 2.0, tc.accent);
+                    target_indicator = Some((ind_left, ind_left + ind_w, tab.rect.top));
                 }
+            }
+            if let Some((left, right, tab_top)) = target_indicator {
+                let (anim_left, anim_right) =
+                    motion::span(hwnd, left as f32, right as f32, colors.high_contrast);
+                let indicator = RECT {
+                    left: anim_left.round() as i32,
+                    top: (strip_bottom - indicator_h).max(tab_top),
+                    right: anim_right.round() as i32,
+                    bottom: strip_bottom,
+                };
+                canvas.fill(indicator, indicator_h as f32 / 2.0, tc.accent);
             }
         }
 
@@ -3057,7 +4350,12 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                 let inset = dip(3);
                 InflateRect(&mut focus, -inset, -inset);
                 if focus.right > focus.left && focus.bottom > focus.top {
-                    DrawFocusRect(dc, &focus);
+                    let focus_bg = if config.segmented {
+                        tc.active_fill
+                    } else {
+                        colors.background
+                    };
+                    paint_focus_ring(dc, focus, dip(4) as f32, focus_bg, tc.text, dpi);
                 }
             }
         }

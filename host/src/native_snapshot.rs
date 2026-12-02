@@ -36,10 +36,10 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BS_TYPEMASK, CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN,
-    ES_MULTILINE, ES_READONLY, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetClassNameW, GetParent,
-    GetScrollInfo, GetWindow, GetWindowLongPtrW, GetWindowRect, LB_GETCOUNT, LB_GETCURSEL,
-    LB_GETTEXT, LB_GETTEXTLEN, SB_VERT, SCROLLINFO, SIF_POS, SendMessageW, WM_GETFONT, WS_DISABLED,
-    WS_TABSTOP, WS_VISIBLE,
+    ES_MULTILINE, ES_PASSWORD, ES_READONLY, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetClassNameW,
+    GetParent, GetScrollInfo, GetWindow, GetWindowLongPtrW, GetWindowRect, LB_GETCOUNT,
+    LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, SB_VERT, SCROLLINFO, SIF_POS, SendMessageW,
+    WM_GETFONT, WS_DISABLED, WS_TABSTOP, WS_VISIBLE,
 };
 
 /// TBM_GETPOS, which windows-sys does not export.
@@ -121,7 +121,7 @@ fn font_spec(hwnd: HWND) -> Option<FontSpec> {
 fn meaningful_flags(class: &str, style: u32) -> u32 {
     let mut mask = WS_TABSTOP;
     match class {
-        "Edit" => mask |= (ES_READONLY | ES_MULTILINE) as u32,
+        "Edit" => mask |= (ES_READONLY | ES_MULTILINE | ES_PASSWORD) as u32,
         "Button" => mask |= BS_TYPEMASK as u32,
         "msctls_progress32" => mask |= PBS_MARQUEE,
         _ => {}

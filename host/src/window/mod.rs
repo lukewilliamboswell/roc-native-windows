@@ -115,6 +115,7 @@ impl App {
     fn start(window: OwnedWindow, options: Option<SpecOptions>) -> Result<Self> {
         let (send, incoming) = channel();
         let driven = options.is_some();
+        crate::set_spec_active(driven);
         crate::shader::configure(driven);
         let pump = create_pump()?;
         let title = app_name();
@@ -1966,6 +1967,7 @@ pub(crate) unsafe extern "system" fn window_proc(
         if theme_change {
             // Palettes read the system settings again after a broadcast.
             crate::style::native::system_changed();
+            crate::theme::motion::system_changed();
         }
         if message == WM_NOTIFY && lparam != 0 {
             let header = &*(lparam as *const NMHDR);

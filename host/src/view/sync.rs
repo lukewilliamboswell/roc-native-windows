@@ -244,8 +244,48 @@ impl Surface {
                     palette.rtl(),
                 );
             }
-            Control::TreeView | Control::ListBox | Control::ComboBox => {
+            Control::Checkbox | Control::AggregateCheckbox => {
+                theme::set_check(view.handle, palette.check(background), palette.rtl());
+            }
+            Control::RadioGroup => {
+                let check = palette.check(background);
+                theme::set_check(view.handle, check, palette.rtl());
+                for &radio in view.choices.radios() {
+                    theme::set_check(radio, check, palette.rtl());
+                }
+            }
+            Control::Edit | Control::TextArea | Control::DatePicker | Control::TimePicker => {
+                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
+                let invalid = !view.props.feedback.is_empty()
+                    || view.civil_edit.as_ref().is_some_and(CivilEdit::invalid);
+                theme::set_field_invalid(view.handle, invalid);
+                if let Some(chooser) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
+                    let button = palette.button(background, ButtonEmphasis::Standard, false);
+                    let disabled = palette.disabled_button(background);
+                    theme::set_button(chooser, button, disabled, palette.rtl());
+                }
+            }
+            Control::TreeView => {
                 theme::set_selection(view.handle, palette.selection(fill));
+                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
+                // Remove Win95 dotted connector lines outside High Contrast; keep them in HC.
+                // SAFETY: The TreeView handle is live on this UI thread.
+                unsafe {
+                    let style = GetWindowLongPtrW(view.handle, GWL_STYLE) as u32;
+                    let lines = TVS_HASLINES | TVS_LINESATROOT;
+                    let desired = if palette.high_contrast() {
+                        style | lines
+                    } else {
+                        style & !lines
+                    };
+                    if desired != style {
+                        SetWindowLongPtrW(view.handle, GWL_STYLE, desired as isize);
+                    }
+                }
+            }
+            Control::ListBox | Control::ComboBox => {
+                theme::set_selection(view.handle, palette.selection(fill));
+                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
             }
             Control::Button | Control::FileButton | Control::FolderButton => {
                 let button =
@@ -949,6 +989,9 @@ impl Surface {
                         emphasis: ButtonEmphasis::parse(node.attr("emphasis")),
                         command_icon: node.attr("command-icon").unwrap_or("").into(),
                         editable: node.attr("editable").is_some_and(enabled_flag),
+                        password: kind == Control::Edit
+                            && node.attr("input-mode") == Some("password"),
+                        feedback: node.attr("feedback").unwrap_or("").into(),
                         ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
                         tabular: node.attr("text-numerals") == Some("tabular"),
                         icon_size,
