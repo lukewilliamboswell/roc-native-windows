@@ -228,7 +228,15 @@ impl App {
         }
         self.surface.poll();
         self.automation_actions()?;
-        self.effects.poll();
+        for dialog in self.effects.poll() {
+            if self.driven {
+                if let crate::effects::ModalDialog::SaveError { message, .. } = dialog {
+                    eprintln!("spec save failed: {message}");
+                }
+            } else {
+                self.queue_dialog(dialog);
+            }
+        }
         let (images, resized) = self.rasters.poll()?;
         // Arrived rasters share the tick's one flush with its turns.
         if self.publish_rasters(images) {
@@ -706,6 +714,7 @@ impl App {
     fn finish_exit(&mut self) {
         if self.exited() {
             self.close_requests.clear();
+            self.dialogs.clear();
             if !self.quit_posted {
                 self.quit_posted = true;
                 // SAFETY: The host owns the UI thread queue, and there are no app surfaces.
@@ -862,6 +871,9 @@ impl App {
     }
 
     fn queue_dialog(&mut self, dialog: crate::effects::ModalDialog) {
+        if self.exited() {
+            return;
+        }
         self.dialogs.push_back(dialog);
         if !self.dialog_active {
             // SAFETY: The pump HWND is live for the lifetime of `App`.
@@ -1872,10 +1884,8 @@ fn mount(window: OwnedWindow, options: Option<SpecOptions>) -> Result<()> {
 
 fn clear_app() {
     clear_pump_window();
-    APP.with(|state| {
-        let mut state = state.borrow_mut();
-        drop(state.take());
-    });
+    let app = APP.with(|state| state.borrow_mut().take());
+    drop(app);
     crate::shader::shutdown();
     crate::accessibility::disconnect_retired();
 }
@@ -2209,25 +2219,56 @@ pub(crate) unsafe extern "system" fn window_proc(
 }
 
 fn run_queued_dialogs(hwnd: HWND) {
+    enum NextDialog {
+        Run(crate::effects::ModalDialog),
+        Retry,
+        Done,
+    }
+
+    let mut entered = false;
     loop {
-        let dialog = APP.with(|state| {
+        let next = APP.with(|state| {
             let Ok(mut state) = state.try_borrow_mut() else {
-                return None;
+                return NextDialog::Retry;
             };
-            let app = state.as_mut()?;
+            let Some(app) = state.as_mut() else {
+                return NextDialog::Done;
+            };
             if app.pump.0 != hwnd {
-                return None;
+                return NextDialog::Done;
+            }
+            if !entered && app.dialog_active {
+                return NextDialog::Done;
+            }
+            if app.exited() {
+                app.dialogs.clear();
+                app.dialog_active = false;
+                app.effects.clear_active_modal();
+                return NextDialog::Done;
             }
             if let Some(dialog) = app.dialogs.pop_front() {
                 app.dialog_active = true;
-                Some(dialog)
+                app.effects.begin_modal(&dialog);
+                NextDialog::Run(dialog)
             } else {
                 app.dialog_active = false;
-                None
+                app.effects.clear_active_modal();
+                NextDialog::Done
             }
         });
-        let Some(dialog) = dialog else {
-            break;
+        let dialog = match next {
+            NextDialog::Run(dialog) => {
+                entered = true;
+                dialog
+            }
+            NextDialog::Retry => {
+                // Re-post so a re-entrant DIALOG_EVENTS dispatched while `APP`
+                // is mutably borrowed cannot strand queued dialogs.
+                // SAFETY: `hwnd` is the pump window receiving `DIALOG_EVENTS`.
+                unsafe { PostMessageW(hwnd, DIALOG_EVENTS, 0, 0) };
+                break;
+            }
+            NextDialog::Done => break,
         };
         let result = dialog.run();
         let delivered = APP.with(|state| {
@@ -2237,13 +2278,22 @@ fn run_queued_dialogs(hwnd: HWND) {
             let Some(app) = state.as_mut() else {
                 return Ok(());
             };
+            if app.exited() {
+                app.effects.clear_active_modal();
+                app.dialogs.clear();
+                app.dialog_active = false;
+                return Ok(());
+            }
             match result {
                 Ok(outcome) => {
                     app.effects.finish_modal(outcome)?;
                     app.wake();
                     Ok(())
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    app.effects.clear_active_modal();
+                    Err(error)
+                }
             }
         });
         if let Err(error) = delivered {
@@ -2252,6 +2302,7 @@ fn run_queued_dialogs(hwnd: HWND) {
                     && let Some(app) = state.as_mut()
                 {
                     app.dialog_active = false;
+                    app.effects.clear_active_modal();
                 }
             });
             fail_thread(error);
@@ -3280,5 +3331,222 @@ mod turn_tests {
         assert!(app.quit_posted);
         assert!(app.calendars.is_empty());
         assert!(app.close_requests.is_empty());
+    }
+
+    struct AppGuard(HWND);
+
+    impl AppGuard {
+        fn install(app: App) -> Self {
+            let pump = app.pump.0;
+            APP.with(|state| {
+                *state.borrow_mut() = Some(app);
+            });
+            Self(pump)
+        }
+    }
+
+    impl Drop for AppGuard {
+        fn drop(&mut self) {
+            let app = APP.with(|state| state.borrow_mut().take());
+            drop(app);
+            FAILURE.with(|failure| failure.borrow_mut().take());
+            let mut msg = MSG::default();
+            // SAFETY: Drains test-posted messages from this thread's own queue.
+            unsafe {
+                while PeekMessageW(&mut msg, self.0, DIALOG_EVENTS, DIALOG_EVENTS, PM_REMOVE) != 0 {
+                }
+                while PeekMessageW(&mut msg, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) != 0 {}
+            }
+        }
+    }
+
+    fn take_posted_dialog_event(pump: HWND) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: Reads this thread's own message queue for the test pump HWND.
+        unsafe { PeekMessageW(&mut msg, pump, DIALOG_EVENTS, DIALOG_EVENTS, PM_REMOVE) != 0 }
+    }
+
+    #[test]
+    fn queued_modal_dialogs_clear_on_exit_and_never_run_after_exit() {
+        let (mut app, _send) = scripted_app();
+        let pump = app.pump.0;
+        app.queue_dialog(crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 7,
+            multiple: false,
+            filters: Vec::new(),
+        });
+        assert_eq!(app.dialogs.len(), 1);
+
+        // Exiting clears any queued modal dialogs and blocks queuing new ones.
+        app.surface.shutdown();
+        app.finish_exit();
+        assert!(app.exited());
+        assert!(app.quit_posted);
+        assert!(app.dialogs.is_empty());
+
+        app.queue_dialog(crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 8,
+            multiple: false,
+            filters: Vec::new(),
+        });
+        assert!(app.dialogs.is_empty());
+
+        // Even if a stale dialog were present when DIALOG_EVENTS runs after exit,
+        // `run_queued_dialogs` discards it without running it.
+        app.dialogs.push_back(crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 9,
+            multiple: false,
+            filters: Vec::new(),
+        });
+        let _guard = AppGuard::install(app);
+        run_queued_dialogs(pump);
+
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert!(app.dialogs.is_empty());
+            assert!(!app.dialog_active);
+        });
+        assert!(FAILURE.with(|failure| failure.borrow().is_none()));
+    }
+
+    #[test]
+    fn cancelling_active_modal_picker_ask_suppresses_delivery_and_releases_handles() {
+        crate::effects::register_files_for_tests();
+        let (mut app, _send) = scripted_app();
+
+        // Simulate ask 42 currently executing its modal dialog while ask 43 sits queued.
+        let active_dialog = crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 42,
+            multiple: false,
+            filters: Vec::new(),
+        };
+        app.effects.begin_modal(&active_dialog);
+        app.dialogs.push_back(crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 43,
+            multiple: false,
+            filters: Vec::new(),
+        });
+
+        // Opcode 14 cancels both the active ask (42) and the queued ask (43).
+        let mut cancel_cmd = vec![0];
+        cancel_cmd.push(14);
+        cancel_cmd.extend(42u32.to_le_bytes());
+        cancel_cmd.push(14);
+        cancel_cmd.extend(43u32.to_le_bytes());
+        app.apply(&cancel_cmd).unwrap();
+        assert!(app.dialogs.is_empty());
+
+        let (outcome, tokens) =
+            crate::effects::test_ask_files_outcome(42, PathBuf::from("Cargo.toml"));
+        assert_eq!(tokens.len(), 1);
+        assert!(crate::effects::file_handle_live(tokens[0]));
+
+        // Finishing the cancelled active ask suppresses delivery and drops its handles.
+        app.effects.finish_modal(outcome).unwrap();
+        assert!(app.incoming.try_recv().is_err());
+        assert!(!crate::effects::file_handle_live(tokens[0]));
+
+        // An uncancelled active ask still delivers its answer and keeps its handles live.
+        let live_dialog = crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 44,
+            multiple: false,
+            filters: Vec::new(),
+        };
+        app.effects.begin_modal(&live_dialog);
+        let (outcome, live_tokens) =
+            crate::effects::test_ask_files_outcome(44, PathBuf::from("Cargo.toml"));
+        app.effects.finish_modal(outcome).unwrap();
+        let event = app
+            .incoming
+            .try_recv()
+            .expect("uncancelled picker ask should deliver");
+        assert!(matches!(event, Event::Files { handler: 44, .. }));
+        assert!(crate::effects::file_handle_live(live_tokens[0]));
+        crate::effects::discard_test_file_handles(live_tokens);
+    }
+
+    #[test]
+    fn save_errors_defer_from_poll_into_modal_dialog_queue() {
+        // Interactive mode queues SaveError as a modal dialog outside `APP.borrow_mut()`.
+        let (mut app, _send) = scripted_app();
+        app.driven = false;
+        let pump = app.pump.0;
+        let owner = app.surface.handle(crate::wire::ROOT).unwrap();
+        while take_posted_dialog_event(pump) {}
+
+        app.effects
+            .queue_save_failure_for_test(owner, "disk full".into());
+        app.poll().unwrap();
+
+        assert_eq!(app.dialogs.len(), 1);
+        match app.dialogs.pop_front().unwrap() {
+            crate::effects::ModalDialog::SaveError {
+                owner: queued_owner,
+                message,
+            } => {
+                assert_eq!(queued_owner, owner);
+                assert_eq!(message, "disk full");
+            }
+            _ => panic!("expected deferred SaveError modal dialog"),
+        }
+        assert!(take_posted_dialog_event(pump));
+
+        // Driven/spec mode skips modal MessageBoxW queuing.
+        let (mut driven_app, _send) = scripted_app();
+        assert!(driven_app.driven);
+        let driven_pump = driven_app.pump.0;
+        while take_posted_dialog_event(driven_pump) {}
+        driven_app
+            .effects
+            .queue_save_failure_for_test(null_mut(), "spec disk full".into());
+        driven_app.poll().unwrap();
+        assert!(driven_app.dialogs.is_empty());
+        assert!(!take_posted_dialog_event(driven_pump));
+    }
+
+    #[test]
+    fn reentrant_dialog_events_reposts_when_app_is_borrowed() {
+        let (mut app, _send) = scripted_app();
+        let pump = app.pump.0;
+        while take_posted_dialog_event(pump) {}
+        app.dialogs
+            .push_back(crate::effects::ModalDialog::SaveError {
+                owner: null_mut(),
+                message: "deferred".into(),
+            });
+        let _guard = AppGuard::install(app);
+
+        // Re-entrant DIALOG_EVENTS while `APP` is mutably borrowed must re-post itself
+        // instead of stranding queued dialogs.
+        APP.with(|state| {
+            let borrowed = state.borrow_mut();
+            // SAFETY: Calling `window_proc` directly on this UI thread with `DIALOG_EVENTS`.
+            let result = unsafe { window_proc(pump, DIALOG_EVENTS, 0, 0) };
+            assert_eq!(result, 0);
+            let app = borrowed.as_ref().unwrap();
+            assert_eq!(app.dialogs.len(), 1);
+            assert!(!app.dialog_active);
+        });
+        assert!(take_posted_dialog_event(pump));
+
+        // A nested DIALOG_EVENTS while another modal dialog is already active must not
+        // pop a second dialog or clear `dialog_active`.
+        APP.with(|state| {
+            state.borrow_mut().as_mut().unwrap().dialog_active = true;
+        });
+        run_queued_dialogs(pump);
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(app.dialogs.len(), 1);
+            assert!(app.dialog_active);
+        });
     }
 }

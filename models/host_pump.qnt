@@ -14,9 +14,6 @@
  * - Bounded small domains (`IDLE_TICKS = 3`, `ASK_IDS = {1, 2, 3}`,
  *   `MAX_QUEUE = 6`) keep simulation and bounded model checking fast while
  *   preserving every control-flow path.
- * - Audit notes in action comments flag subtle real-world guards where the
- *   normative contract verified here is stricter than current Rust code
- *   (see `models/README.md` for details and counterexample traces).
  */
 module host_pump {
   // =========================================================================
@@ -53,7 +50,7 @@ module host_pump {
 
   /// Modal shell dialog descriptor (`crate::effects::ModalDialog`).
   /// - `AskDialog(id)`: `OpenAsk` / `FolderAsk`, cancellable via opcode 14.
-  /// - `ControlDialog`: `Open` / `Folder` / `Save` (`ask_id() == None`).
+  /// - `ControlDialog`: `Open` / `Folder` / `Save` / `SaveError` (`ask_id() == None`).
   type DialogEntry =
     | AskDialog(int)
     | ControlDialog
@@ -196,6 +193,20 @@ module host_pump {
   pure def retainOtherDialogs(q: List[DialogEntry], id: int): List[DialogEntry] =
     q.select(d => not(isAskId(d, id)))
 
+  /// Whether a dialog entry refers to an ask already cancelled via opcode 14.
+  pure def isEntryCancelled(entry: DialogEntry, cancelled: Set[int]): bool =
+    match entry {
+      | AskDialog(id) => id.in(cancelled)
+      | ControlDialog => false
+    }
+
+  /// Whether the active modal dialog refers to a cancelled ask.
+  pure def isActiveCancelled(active: ActiveDialog, cancelled: Set[int]): bool =
+    match active {
+      | Active(entry) => isEntryCancelled(entry, cancelled)
+      | NoDialog => false
+    }
+
   /// Whether a queued dialog is waiting to start with no active modal loop.
   val hasRunnableDialog: bool =
     dialogs.length() > 0 and activeDialog == NoDialog
@@ -320,7 +331,7 @@ module host_pump {
       opportunity' = nextOpp,
       activeEffects' = nextActiveEffects,
       completedEffects' = nextCompletedEffects,
-      dialogs' = nextDialogs,
+      dialogs' = if (causesExit) List() else nextDialogs,
       dialogMsgPending' = nextDialogMsgPending,
       cancelledAsks' = nextCancelledAsks,
       usedAskIds' = nextUsedAskIds,
@@ -473,13 +484,10 @@ module host_pump {
     openedCancelledDialog' = openedCancelledDialog,
   }
 
-  /// Direct UI turn cancelling ask `id` (opcode 14, `window/mod.rs:340-344`):
-  /// cancels in-flight effect `id` and removes any queued `AskDialog(id)`.
-  ///
-  /// Audit note: if `AskDialog(id)` was *already popped* and is currently open
-  /// (`activeDialog == Active(AskDialog(id))`), `self.dialogs.retain(...)` does
-  /// not dismiss the live Win32 dialog, and `Effects::finish_modal`
-  /// (`host/src/effects.rs:1616`) does not suppress its completion answer.
+  /// Direct UI turn cancelling ask `id` (opcode 14, `window/mod.rs`):
+  /// cancels in-flight effect `id`, removes any queued `AskDialog(id)`, and
+  /// marks an already-open `AskDialog(id)` cancelled so `Effects::finish_modal`
+  /// suppresses delivery and discards any minted handles when it closes.
   action uiTurnCancelAsk(id: int): bool = all {
     pollPhase == IdleLoop,
     not(exited),
@@ -562,7 +570,7 @@ module host_pump {
     completedEffects' = completedEffects,
     rastersPending' = rastersPending,
     rastersReadyToPublish' = rastersReadyToPublish,
-    dialogs' = dialogs,
+    dialogs' = List(),
     activeDialog' = activeDialog,
     dialogMsgPending' = dialogMsgPending,
     cancelledAsks' = cancelledAsks,
@@ -1009,14 +1017,10 @@ module host_pump {
 
   // --- 4e. Modal Shell Dialog Lifecycle (`run_queued_dialogs`) -------------
 
-  /// `window_proc(DIALOG_EVENTS)` -> `run_queued_dialogs` (`window/mod.rs:1964,2196-2216`):
-  /// runs outside `APP.borrow_mut()` (`pollPhase == IdleLoop`), pops the front
-  /// queued dialog, marks `dialog_active = true`, and starts `dialog.run()`.
-  ///
-  /// Audit note: this models the normative exit guard (`if exited`, discard
-  /// pending dialogs without opening). Current `host/src/window/mod.rs:2196-2213`
-  /// does not yet check `app.exited()` before `app.dialogs.pop_front()` — see
-  /// `models/README.md` for the counterexample trace.
+  /// `window_proc(DIALOG_EVENTS)` -> `run_queued_dialogs` (`window/mod.rs`):
+  /// runs outside `APP.borrow_mut()` (`pollPhase == IdleLoop`), discards
+  /// pending dialogs if `exited`, otherwise pops the front queued dialog,
+  /// marks `dialog_active = true`, and starts `dialog.run()`.
   action openQueuedDialog: bool = all {
     pollPhase == IdleLoop,
     activeDialog == NoDialog,
@@ -1093,14 +1097,20 @@ module host_pump {
     }
   }
 
-  /// Active modal dialog closes (`dialog.run()` returns, `window/mod.rs:2217-2233`):
-  /// re-borrows `APP`, calls `effects.finish_modal(outcome)` + `app.wake()`, and
-  /// loops in `run_queued_dialogs` to immediately open the next queued dialog
-  /// (unless the queue is empty or the app has exited).
+  /// Active modal dialog closes (`dialog.run()` returns, `window/mod.rs`):
+  /// re-borrows `APP`, calls `effects.finish_modal(outcome)` (suppressing
+  /// delivery if the active picker ask was cancelled while open) + `app.wake()`,
+  /// and loops in `run_queued_dialogs` to open the next queued dialog unless
+  /// the queue is empty or the app has exited.
   action finishModalDialog(producesIncoming: bool): bool = all {
     pollPhase == IdleLoop,
     activeDialog != NoDialog,
-    val deliverOutcome = not(exited) and producesIncoming and (incomingCount + activeEffects.size() < MAX_QUEUE)
+    val activeCancelled = isActiveCancelled(activeDialog, cancelledAsks)
+    val deliverOutcome =
+      not(exited)
+        and not(activeCancelled)
+        and producesIncoming
+        and (incomingCount + activeEffects.size() < MAX_QUEUE)
     val openNext = not(exited) and dialogs.length() > 0
     val nextCancelled =
       if (openNext) {
@@ -1469,4 +1479,16 @@ module host_pump {
       // Any residual timer tick after exit is a no-op.
       .then(pollAfterExit)
       .expect(turnCount == turnCountAtExit and dialogOpens == dialogOpensAtExit and allInvariants)
+
+  /// Cancelling a picker ask while its modal dialog is already open suppresses
+  /// answer delivery when `finish_modal` runs.
+  run cancelActiveAskDialogSuppressesAnswerTest =
+    init
+      .then(uiTurnQueueAskDialog(1))
+      .then(openQueuedDialog)
+      .expect(activeDialog == Active(AskDialog(1)) and allInvariants)
+      .then(uiTurnCancelAsk(1))
+      .expect(activeDialog == Active(AskDialog(1)) and 1.in(cancelledAsks) and allInvariants)
+      .then(finishModalDialog(true))
+      .expect(activeDialog == NoDialog and incomingCount == 0 and allInvariants)
 }
