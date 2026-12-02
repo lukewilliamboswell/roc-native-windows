@@ -1,4 +1,4 @@
-use super::d3d::{Gpu, Program, ViewGpu};
+use super::d3d::{Driver, Gpu, Program, ViewGpu};
 use super::native::{Display, Snapshot, Source};
 use crate::Result;
 use crate::raster::{Pixels, decode_asset};
@@ -24,7 +24,7 @@ struct Mailbox {
     decoded: Surfaces<Decoded>,
     frames: Surfaces<Frame>,
     ready: Surfaces<u64>,
-    retired: bool,
+    retired: BTreeSet<u64>,
     stop: bool,
 }
 
@@ -81,7 +81,7 @@ impl Worker {
             state.decoded.remove(&id);
             state.ready.remove(&id);
             state.frames.remove(&id);
-            state.retired = true;
+            state.retired.insert(id);
             self.shared.render.notify_one();
         }
     }
@@ -278,19 +278,156 @@ impl View {
     }
 }
 
-fn take_batch(shared: &Shared) -> Option<(Surfaces<Snapshot>, Surfaces<Decoded>)> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BackendTier {
+    Hardware,
+    HardwareRetried,
+    Warp,
+    Unavailable,
+}
+
+struct DeviceLadder<G = Gpu> {
+    tier: Option<BackendTier>,
+    device: Option<Result<G>>,
+}
+
+impl<G> Default for DeviceLadder<G> {
+    fn default() -> Self {
+        Self {
+            tier: None,
+            device: None,
+        }
+    }
+}
+
+impl<G> DeviceLadder<G> {
+    fn ensure(&mut self, create: &mut impl FnMut(Driver) -> Result<G>) -> &Result<G> {
+        if self.device.is_none() {
+            match create(Driver::Hardware) {
+                Ok(gpu) => {
+                    self.tier = Some(BackendTier::Hardware);
+                    self.device = Some(Ok(gpu));
+                }
+                Err(hw_err) => match create(Driver::Warp) {
+                    Ok(gpu) => {
+                        self.tier = Some(BackendTier::Warp);
+                        self.device = Some(Ok(gpu));
+                    }
+                    Err(warp_err) => {
+                        self.tier = Some(BackendTier::Unavailable);
+                        self.device = Some(Err(format!(
+                            "Direct3D 11 is unavailable ({hw_err}, {warp_err})"
+                        )));
+                    }
+                },
+            }
+        }
+        self.device.as_ref().unwrap()
+    }
+
+    fn recover(&mut self, create: &mut impl FnMut(Driver) -> Result<G>) {
+        // Release the removed device before allocating its replacement.
+        self.device = None;
+        match self.tier {
+            Some(BackendTier::Hardware) => match create(Driver::Hardware) {
+                Ok(gpu) => {
+                    self.tier = Some(BackendTier::HardwareRetried);
+                    self.device = Some(Ok(gpu));
+                }
+                Err(hw_err) => match create(Driver::Warp) {
+                    Ok(gpu) => {
+                        self.tier = Some(BackendTier::Warp);
+                        self.device = Some(Ok(gpu));
+                    }
+                    Err(warp_err) => {
+                        self.tier = Some(BackendTier::Unavailable);
+                        self.device = Some(Err(format!(
+                            "Direct3D 11 is unavailable ({hw_err}, {warp_err})"
+                        )));
+                    }
+                },
+            },
+            Some(BackendTier::HardwareRetried) => match create(Driver::Warp) {
+                Ok(gpu) => {
+                    self.tier = Some(BackendTier::Warp);
+                    self.device = Some(Ok(gpu));
+                }
+                Err(warp_err) => {
+                    self.tier = Some(BackendTier::Unavailable);
+                    self.device = Some(Err(format!(
+                        "Direct3D 11 WARP fallback failed ({warp_err})"
+                    )));
+                }
+            },
+            Some(BackendTier::Warp | BackendTier::Unavailable) | None => {
+                self.tier = Some(BackendTier::Unavailable);
+                self.device = Some(Err(
+                    "Direct3D 11 device is unavailable after WARP device loss".into(),
+                ));
+            }
+        }
+    }
+}
+
+fn take_batch(shared: &Shared) -> Option<(Surfaces<Snapshot>, Surfaces<Decoded>, BTreeSet<u64>)> {
     let mut state = shared.state.lock().unwrap();
-    while !state.stop && state.wanted.is_empty() && state.decoded.is_empty() && !state.retired {
+    while !state.stop
+        && state.wanted.is_empty()
+        && state.decoded.is_empty()
+        && state.retired.is_empty()
+    {
         state = shared.render.wait(state).unwrap();
     }
     if state.stop {
         return None;
     }
-    state.retired = false;
     Some((
         std::mem::take(&mut state.wanted),
         std::mem::take(&mut state.decoded),
+        std::mem::take(&mut state.retired),
     ))
+}
+
+fn apply_batch(
+    views: &mut Surfaces<View>,
+    programs: &mut HashMap<(PathBuf, String), Arc<Program>>,
+    live: &BTreeSet<u64>,
+    wanted: Surfaces<Snapshot>,
+    decoded: Surfaces<Decoded>,
+    retired: BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    for id in retired {
+        views.remove(&id);
+    }
+    views.retain(|id, _| live.contains(id));
+    let mut dirty = BTreeSet::new();
+    for (id, snapshot) in wanted {
+        if !live.contains(&id) {
+            continue;
+        }
+        dirty.insert(id);
+        if let Some(view) = views.get_mut(&id) {
+            view.update(snapshot, programs);
+        } else {
+            views.insert(id, View::new(snapshot, programs));
+        }
+    }
+    for (id, data) in decoded {
+        if let Some(view) = views.get_mut(&id)
+            && view.wanted.sources == data.sources
+        {
+            let already_loaded = view
+                .images
+                .as_ref()
+                .is_some_and(|current| current.sources == data.sources);
+            view.images = Some(data);
+            view.preparing = None;
+            if !already_loaded {
+                dirty.insert(id);
+            }
+        }
+    }
+    dirty
 }
 
 fn cached_program(
@@ -312,12 +449,15 @@ fn cached_program(
 fn render_loop(shared: &Shared) {
     let mut views = Surfaces::<View>::new();
     let mut programs: HashMap<(PathBuf, String), Arc<Program>> = HashMap::new();
-    let mut gpu = None;
+    let mut gpu = DeviceLadder::<Gpu>::default();
     let mut deadline = Instant::now();
-    while let Some((mut wanted, mut decoded)) = take_batch(shared) {
+    while let Some((mut wanted, mut decoded, mut retired)) = take_batch(shared) {
         // Coalesce new input received during the normal 60 Hz frame interval.
         if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
-            thread::sleep(wait);
+            let state = shared.state.lock().unwrap();
+            let _ = shared
+                .render
+                .wait_timeout_while(state, wait, |state| !state.stop);
         }
         let live = {
             let mut state = shared.state.lock().unwrap();
@@ -326,31 +466,11 @@ fn render_loop(shared: &Shared) {
             }
             wanted.append(&mut state.wanted);
             decoded.append(&mut state.decoded);
-            state.retired = false;
+            retired.append(&mut state.retired);
             state.live.keys().copied().collect::<BTreeSet<_>>()
         };
-        views.retain(|id, _| live.contains(id));
-        let mut dirty = BTreeSet::new();
-        for (id, snapshot) in wanted {
-            if !live.contains(&id) {
-                continue;
-            }
-            dirty.insert(id);
-            if let Some(view) = views.get_mut(&id) {
-                view.update(snapshot, &mut programs);
-            } else {
-                views.insert(id, View::new(snapshot, &mut programs));
-            }
-        }
-        for (id, data) in decoded {
-            if let Some(view) = views.get_mut(&id)
-                && view.wanted.sources == data.sources
-            {
-                view.images = Some(data);
-                view.preparing = None;
-                dirty.insert(id);
-            }
-        }
+        let dirty = apply_batch(&mut views, &mut programs, &live, wanted, decoded, retired);
+        let mut retry = Vec::new();
         let mut lost = false;
         for id in dirty {
             let view = views.get_mut(&id).unwrap();
@@ -362,28 +482,43 @@ fn render_loop(shared: &Shared) {
                 continue;
             }
             if lost {
+                retry.push(id);
                 continue;
             }
-            let device = gpu.get_or_insert_with(Gpu::new);
+            let device = gpu.ensure(&mut Gpu::create);
             let frame = view.display(device);
             if matches!(frame, Display::Failed(..)) && device.as_ref().is_ok_and(Gpu::removed) {
                 lost = true;
+                retry.push(id);
                 continue;
             }
             publish(shared, id, view.wanted.revision, frame);
         }
-        if lost {
+        while !retry.is_empty() {
             // GPU objects are device-specific. Decoded inputs and bytecode can
             // be reused without scheduling another asset read.
             for view in views.values_mut() {
                 view.gpu = ViewGpu::default();
             }
-            let device = gpu.insert(Gpu::new());
-            for (&id, view) in &mut views {
-                if !view.needs_images() {
-                    publish(shared, id, view.wanted.revision, view.display(device));
+            gpu.recover(&mut Gpu::create);
+            let mut next_retry = Vec::new();
+            let mut lost_again = false;
+            for id in retry {
+                let view = views.get_mut(&id).unwrap();
+                if lost_again {
+                    next_retry.push(id);
+                    continue;
                 }
+                let device = gpu.ensure(&mut Gpu::create);
+                let frame = view.display(device);
+                if matches!(frame, Display::Failed(..)) && device.as_ref().is_ok_and(Gpu::removed) {
+                    lost_again = true;
+                    next_retry.push(id);
+                    continue;
+                }
+                publish(shared, id, view.wanted.revision, frame);
             }
+            retry = next_retry;
         }
         deadline = Instant::now() + FRAME_INTERVAL;
     }
@@ -391,7 +526,7 @@ fn render_loop(shared: &Shared) {
 
 fn publish(shared: &Shared, id: u64, revision: u64, frame: Display) {
     let mut state = shared.state.lock().unwrap();
-    if state.live.get(&id) == Some(&revision) {
+    if state.live.get(&id) == Some(&revision) && state.ready.get(&id) != Some(&revision) {
         state.frames.insert(id, (revision, frame));
         state.ready.insert(id, revision);
     }
@@ -416,4 +551,201 @@ fn load_program(snapshot: &Snapshot) -> Result<Program> {
     let reflection =
         Reflection::read(&bytes).map_err(|err| format!("shader {:?}: {err}", snapshot.shader))?;
     Ok(Program { bytes, reflection })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::native::{FrameSize, Inputs, Sampling};
+    use super::*;
+
+    fn snapshot(revision: u64, source: Source) -> Snapshot {
+        Snapshot {
+            revision,
+            size: FrameSize {
+                width: 4,
+                height: 4,
+            },
+            inputs: Inputs {
+                assets: PathBuf::new(),
+                shader: "missing.cso".into(),
+                parameters: String::new(),
+                sampling: Sampling::Linear,
+                sources: [source, Source::NoTexture],
+            },
+        }
+    }
+
+    fn pixels() -> Arc<Pixels> {
+        Arc::new(Pixels {
+            width: 1,
+            height: 1,
+            bgra: vec![0, 0, 255, 255],
+        })
+    }
+
+    #[test]
+    fn device_ladder_steps_monotonically_without_oscillating() {
+        let mut attempts = Vec::new();
+        let mut ladder = DeviceLadder::<Driver>::default();
+        let mut always_ok = |driver: Driver| {
+            attempts.push(driver);
+            Ok(driver)
+        };
+
+        assert_eq!(*ladder.ensure(&mut always_ok), Ok(Driver::Hardware));
+        assert_eq!(ladder.tier, Some(BackendTier::Hardware));
+
+        ladder.recover(&mut always_ok);
+        assert_eq!(ladder.tier, Some(BackendTier::HardwareRetried));
+        assert_eq!(ladder.device, Some(Ok(Driver::Hardware)));
+
+        ladder.recover(&mut always_ok);
+        assert_eq!(ladder.tier, Some(BackendTier::Warp));
+        assert_eq!(ladder.device, Some(Ok(Driver::Warp)));
+
+        ladder.recover(&mut always_ok);
+        assert_eq!(ladder.tier, Some(BackendTier::Unavailable));
+        assert!(ladder.device.as_ref().unwrap().is_err());
+
+        // Further recovery stays Unavailable and never re-attempts hardware or WARP.
+        ladder.recover(&mut always_ok);
+        assert_eq!(ladder.tier, Some(BackendTier::Unavailable));
+        assert_eq!(
+            attempts,
+            vec![Driver::Hardware, Driver::Hardware, Driver::Warp]
+        );
+
+        // Hardware creation failure on initial ensure steps directly to WARP.
+        let mut hw_fails = DeviceLadder::<Driver>::default();
+        let mut only_warp = |driver: Driver| match driver {
+            Driver::Hardware => Err("hardware: from_device failed".into()),
+            Driver::Warp => Ok(Driver::Warp),
+        };
+        assert_eq!(*hw_fails.ensure(&mut only_warp), Ok(Driver::Warp));
+        assert_eq!(hw_fails.tier, Some(BackendTier::Warp));
+
+        // Both failing steps directly to Unavailable.
+        let mut both_fail = DeviceLadder::<Driver>::default();
+        let mut none_ok = |driver: Driver| Err(format!("{driver:?} unavailable"));
+        assert!(both_fail.ensure(&mut none_ok).is_err());
+        assert_eq!(both_fail.tier, Some(BackendTier::Unavailable));
+    }
+
+    #[test]
+    fn publish_is_idempotent_per_revision_and_drops_obsolete() {
+        let shared = Arc::new(Shared::default());
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.live.insert(1, 1);
+            state.wanted.insert(1, snapshot(1, Source::NoTexture));
+        }
+
+        publish(&shared, 1, 1, Display::Rendered(pixels()));
+        {
+            let mut state = shared.state.lock().unwrap();
+            assert!(state.frames.remove(&1).is_some());
+            assert!(
+                state.frames.is_empty()
+                    && state
+                        .live
+                        .iter()
+                        .all(|(id, rev)| state.ready.get(id) == Some(rev))
+            );
+        }
+
+        // Duplicate publish for an already-ready revision must not re-populate `frames`.
+        publish(&shared, 1, 1, Display::Rendered(pixels()));
+        {
+            let state = shared.state.lock().unwrap();
+            assert!(state.frames.is_empty());
+        }
+
+        // Submitting revision 2 rejects an obsolete revision 1 publish.
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.live.insert(1, 2);
+            state.wanted.insert(1, snapshot(2, Source::NoTexture));
+            state.frames.remove(&1);
+        }
+        publish(&shared, 1, 1, Display::Rendered(pixels()));
+        {
+            let state = shared.state.lock().unwrap();
+            assert!(state.frames.is_empty());
+            assert_eq!(state.ready.get(&1), Some(&1));
+        }
+    }
+
+    #[test]
+    fn retire_then_resubmit_clears_stale_preparing_and_avoids_decode_deadlock() {
+        let shared = Arc::new(Shared::default());
+        let mut views = Surfaces::<View>::new();
+        let mut programs = HashMap::new();
+        let src = Source::Asset("scan.png".into());
+
+        // Surface 1 began preparing `src` for revision 1.
+        let mut view = View::new(snapshot(1, src.clone()), &mut programs);
+        view.preparing = Some([src.clone(), Source::NoTexture]);
+        views.insert(1, view);
+
+        // UI retired surface 1 (clearing Mailbox.decode) and re-submitted revision 2
+        // before render_loop processed the retirement.
+        let mut live = BTreeSet::new();
+        live.insert(1);
+        let mut wanted = Surfaces::new();
+        wanted.insert(1, snapshot(2, src.clone()));
+        let mut retired = BTreeSet::new();
+        retired.insert(1);
+
+        let dirty = apply_batch(
+            &mut views,
+            &mut programs,
+            &live,
+            wanted,
+            Surfaces::new(),
+            retired,
+        );
+        assert!(dirty.contains(&1));
+        assert!(views[&1].preparing.is_none());
+
+        // `prepare()` must now enqueue a fresh decode job instead of returning early.
+        shared.state.lock().unwrap().live.insert(1, 2);
+        views.get_mut(&1).unwrap().prepare(1, &shared);
+        assert!(shared.state.lock().unwrap().decode.contains_key(&1));
+    }
+
+    #[test]
+    fn duplicate_decoded_arrival_does_not_re_dirty_loaded_view() {
+        let mut views = Surfaces::<View>::new();
+        let mut programs = HashMap::new();
+        let src = Source::Asset("scan.png".into());
+        let sources = [src.clone(), Source::NoTexture];
+
+        let mut view = View::new(snapshot(1, src), &mut programs);
+        view.images = Some(Decoded {
+            sources: sources.clone(),
+            images: [Some(Ok(pixels())), None],
+        });
+        views.insert(1, view);
+
+        let mut live = BTreeSet::new();
+        live.insert(1);
+        let mut decoded = Surfaces::new();
+        decoded.insert(
+            1,
+            Decoded {
+                sources,
+                images: [Some(Ok(pixels())), None],
+            },
+        );
+
+        let dirty = apply_batch(
+            &mut views,
+            &mut programs,
+            &live,
+            Surfaces::new(),
+            decoded,
+            BTreeSet::new(),
+        );
+        assert!(dirty.is_empty());
+    }
 }

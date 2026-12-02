@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::*;
@@ -52,44 +52,53 @@ struct Target {
     staging: ID3D11Texture2D,
 }
 
-impl Gpu {
-    pub(super) fn new() -> Result<Self> {
-        let mut failures = Vec::new();
-        for (name, driver) in [
-            ("hardware", D3D_DRIVER_TYPE_HARDWARE),
-            ("WARP", D3D_DRIVER_TYPE_WARP),
-        ] {
-            let mut device = None;
-            let mut context = None;
-            // SAFETY: Outputs live across creation and all interfaces are confined
-            // to the worker's one rendering thread.
-            let result = unsafe {
-                D3D11CreateDevice(
-                    None::<&IDXGIAdapter>,
-                    driver,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&[D3D_FEATURE_LEVEL_11_0]),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )
-            };
-            match result {
-                Ok(()) => {
-                    return Self::from_device(
-                        device.ok_or("Direct3D returned no device")?,
-                        context.ok_or("Direct3D returned no immediate context")?,
-                    );
-                }
-                Err(err) => failures.push(format!("{name}: {err}")),
-            }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Driver {
+    Hardware,
+    Warp,
+}
+
+impl Driver {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Warp => "WARP",
         }
-        Err(format!(
-            "Direct3D 11 is unavailable ({})",
-            failures.join(", ")
-        ))
+    }
+
+    fn kind(self) -> D3D_DRIVER_TYPE {
+        match self {
+            Self::Hardware => D3D_DRIVER_TYPE_HARDWARE,
+            Self::Warp => D3D_DRIVER_TYPE_WARP,
+        }
+    }
+}
+
+impl Gpu {
+    pub(super) fn create(driver: Driver) -> Result<Self> {
+        let mut device = None;
+        let mut context = None;
+        // SAFETY: Outputs live across creation and all interfaces are confined
+        // to the worker's one rendering thread.
+        unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                driver.kind(),
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .map_err(|err| format!("{}: {err}", driver.label()))?;
+        Self::from_device(
+            device.ok_or("Direct3D returned no device")?,
+            context.ok_or("Direct3D returned no immediate context")?,
+        )
+        .map_err(|err| format!("{}: {err}", driver.label()))
     }
 
     fn from_device(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {

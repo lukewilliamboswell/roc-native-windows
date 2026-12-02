@@ -821,6 +821,7 @@ impl Drop for View {
         drop(self.native_name.take());
         drop(self.civil_edit.take());
         drop(self.picture.take());
+        drop(self.shader.take());
         drop(self.grid.take());
         // SAFETY: Children are owned by this surface and were created on
         // this thread. DestroyWindow also tolerates an already closed HWND.
