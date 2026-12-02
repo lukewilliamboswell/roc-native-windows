@@ -76,8 +76,8 @@ impl Stop {
     /// blocked in, so its thread returns instead of waiting out a timeout.
     pub(crate) fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
-        let abort = self.abort.lock().unwrap().take();
-        if let Some((handle, close)) = abort {
+        let mut abort = self.abort.lock().unwrap();
+        if let Some((handle, close)) = abort.take() {
             close(handle);
         }
     }
@@ -89,6 +89,7 @@ impl Stop {
         if self.flag.load(Ordering::Acquire) {
             return false;
         }
+        debug_assert!(abort.is_none(), "Stop already guards an active handle");
         *abort = Some((handle, close));
         true
     }
@@ -2112,6 +2113,45 @@ mod tests {
                 .all(|(&id, answer)| *answer == vec![id as u8])
         );
         assert_eq!(production, run(true));
+    }
+
+    #[test]
+    fn stop_cancel_synchronizes_close_before_unguard_returns() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CLOSE_ENTERED: AtomicBool = AtomicBool::new(false);
+        static CLOSE_FINISHED: AtomicBool = AtomicBool::new(false);
+        static CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        fn slow_close(_handle: usize) {
+            CLOSE_COUNT.fetch_add(1, Ordering::AcqRel);
+            CLOSE_ENTERED.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(50));
+            CLOSE_FINISHED.store(true, Ordering::Release);
+        }
+
+        CLOSE_ENTERED.store(false, Ordering::Release);
+        CLOSE_FINISHED.store(false, Ordering::Release);
+        CLOSE_COUNT.store(0, Ordering::Release);
+
+        let stop = Arc::new(Stop::default());
+        assert!(stop.guard(0x1234, slow_close));
+
+        let canceller = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || stop.cancel())
+        };
+        while !CLOSE_ENTERED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // `unguard()` must wait for `cancel()`'s `slow_close` to finish.
+        assert!(!stop.unguard());
+        assert!(
+            CLOSE_FINISHED.load(Ordering::Acquire),
+            "unguard returned before cancel finished closing the handle"
+        );
+        canceller.join().unwrap();
+        assert_eq!(CLOSE_COUNT.load(Ordering::Acquire), 1);
     }
 
     #[test]

@@ -85,6 +85,10 @@ impl Request {
     }
 
     pub(super) fn target(&self) -> io::Result<Target> {
+        if self.method.is_empty() || !self.method.bytes().all(http_token) {
+            return Err(invalid("invalid HTTP method"));
+        }
+        let mut header_bytes = 0usize;
         for (name, value) in &self.headers {
             if name.is_empty()
                 || !name.bytes().all(http_token)
@@ -93,6 +97,15 @@ impl Request {
                 || value.contains(['\r', '\n', '\0'])
             {
                 return Err(invalid("invalid or restricted HTTP header"));
+            }
+            let line_units = name
+                .encode_utf16()
+                .count()
+                .saturating_add(value.encode_utf16().count())
+                .saturating_add(4);
+            header_bytes = header_bytes.saturating_add(line_units.saturating_mul(2));
+            if header_bytes > MAX_HEADERS {
+                return Err(invalid("HTTP request headers exceed 256 KiB"));
             }
         }
         Target::parse(&self.url)
@@ -196,18 +209,15 @@ impl Request {
             } else {
                 0
             };
-            let request = Guarded::new(
-                Handle::new(WinHttpOpenRequest(
-                    connection.0,
-                    wire_method.as_ptr(),
-                    path.as_ptr(),
-                    null(),
-                    null(),
-                    null(),
-                    secure | refresh,
-                ))?,
-                stop,
-            )?;
+            let request = Handle::new(WinHttpOpenRequest(
+                connection.0,
+                wire_method.as_ptr(),
+                path.as_ptr(),
+                null(),
+                null(),
+                null(),
+                secure | refresh,
+            ))?;
             let mut disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
             if self.credentials == 1 {
                 disabled |= WINHTTP_DISABLE_COOKIES;
@@ -243,6 +253,8 @@ impl Request {
                 text_headers.push_str("Accept-Encoding: identity\r\n");
             }
             let headers = wide(&text_headers)?;
+            let header_len = u32::try_from(headers.len() - 1)
+                .map_err(|_| invalid("HTTP request headers exceed 256 KiB"))?;
             let body = if matches!(method, "GET" | "HEAD") {
                 &[]
             } else {
@@ -256,10 +268,11 @@ impl Request {
                 body.as_ptr().cast()
             };
             remaining(deadline, stop)?;
+            let request = Guarded::new(request, stop)?;
             check(WinHttpSendRequest(
                 request.0,
                 headers.as_ptr(),
-                (headers.len() - 1) as u32,
+                header_len,
                 data,
                 size,
                 size,
@@ -268,7 +281,9 @@ impl Request {
             if !self.progress.is_zero() && size != 0 {
                 report(encode_progress(1, u64::from(size), Some(u64::from(size))));
             }
+            remaining(deadline, stop)?;
             check(WinHttpReceiveResponse(request.0, null_mut()))?;
+            remaining(deadline, stop)?;
             let mut status = 0u32;
             let mut status_len = std::mem::size_of::<u32>() as u32;
             check(WinHttpQueryHeaders(
@@ -279,6 +294,7 @@ impl Request {
                 &mut status_len,
                 null_mut(),
             ))?;
+            remaining(deadline, stop)?;
             let headers = response_headers(&request)?;
             if let Some(next) = redirect_target(status as u16, target, &headers)? {
                 if !policy.admits(&next) {
@@ -315,7 +331,7 @@ impl Request {
                 if count == 0 {
                     break;
                 }
-                if body.len() + count as usize > MAX_BODY {
+                if MAX_BODY - body.len() < count as usize {
                     return Err(invalid("HTTP response exceeds 16 MiB"));
                 }
                 body.extend(&buffer[..count as usize]);
@@ -324,6 +340,7 @@ impl Request {
                     last_report = Instant::now();
                 }
             }
+            drop(request);
             if !self.progress.is_zero() {
                 report(encode_progress(
                     2,
@@ -394,7 +411,7 @@ fn redirect_method(status: u16, method: &str) -> &str {
 }
 
 fn remaining(deadline: Instant, stop: &Stop) -> io::Result<i32> {
-    if stop.load(Ordering::Relaxed) {
+    if stop.load(Ordering::Acquire) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "HTTP request cancelled",
@@ -757,5 +774,169 @@ mod tests {
                 matches!(second.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
             );
         }
+    }
+
+    #[test]
+    fn rejects_invalid_http_method_and_oversized_request_headers() {
+        for bad_method in ["", "GET /evil", "GET\r\nX-Inject: 1", "GET\0", "G(T)"] {
+            let request = Request {
+                method: bad_method.into(),
+                url: "https://example.com/path".into(),
+                headers: Vec::new(),
+                body: String::new(),
+                timeout: 1000,
+                cache: 1,
+                credentials: 1,
+                progress: Duration::ZERO,
+            };
+            assert!(
+                request.target().is_err(),
+                "method should fail: {bad_method:?}"
+            );
+        }
+
+        let huge_value = "a".repeat(MAX_HEADERS / 2);
+        let oversized = Request {
+            method: "GET".into(),
+            url: "https://example.com/path".into(),
+            headers: vec![("X-Big".into(), huge_value)],
+            body: String::new(),
+            timeout: 1000,
+            cache: 1,
+            credentials: 1,
+            progress: Duration::ZERO,
+        };
+        assert!(oversized.target().is_err());
+
+        let within_limit = Request {
+            method: "POST".into(),
+            url: "https://example.com/path".into(),
+            headers: vec![("X-Ok".into(), "value".into())],
+            body: "payload".into(),
+            timeout: 1000,
+            cache: 1,
+            credentials: 1,
+            progress: Duration::ZERO,
+        };
+        assert!(within_limit.target().is_ok());
+    }
+
+    #[test]
+    fn redirect_target_enforces_origin_resolution_and_rejects_malformed_locations() {
+        let current = Target::parse("https://api.example/v1/start").unwrap();
+        let policy = Policy::parse(b"roc-windows-capabilities 1\nhttps://api.example:443").unwrap();
+
+        // Protocol-relative, scheme-downgrade, and port-mismatch redirects must resolve
+        // to distinct origins denied by the policy.
+        for location in [
+            "//evil.example/steal",
+            "http://api.example/downgrade",
+            "https://api.example:8443/alt-port",
+            "https://evil.example/other",
+        ] {
+            let headers = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\n\r\n");
+            let next = redirect_target(302, &current, &headers)
+                .expect(location)
+                .expect(location);
+            assert!(!policy.admits(&next), "should not admit {location}");
+            assert_ne!(
+                next.origin, current.origin,
+                "origin must differ for {location}"
+            );
+        }
+
+        // Triple-slash and scheme-relative edge cases must either fail closed or stay
+        // strictly parsed with no disallowed origin bypass.
+        for tricky in ["///evil.example/path", "https:relative"] {
+            let headers = format!("HTTP/1.1 302 Found\r\nLocation: {tricky}\r\n\r\n");
+            if let Ok(Some(next)) = redirect_target(302, &current, &headers) {
+                assert!(
+                    next.origin == current.origin || !policy.admits(&next),
+                    "unexpected admission for {tricky}: {:?}",
+                    next.origin
+                );
+            }
+        }
+
+        // Malformed, non-HTTP(S), userinfo, backslash, empty, or duplicate Location headers fail closed.
+        for bad_headers in [
+            "HTTP/1.1 302 Found\r\nLocation: \r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: javascript:alert(1)\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: file:///C:/Windows/win.ini\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: https://user@api.example/next\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: /bad\\path\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n",
+        ] {
+            assert!(
+                redirect_target(302, &current, bad_headers).is_err(),
+                "expected error for {bad_headers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_redirect_ceiling_and_body_ceiling_without_truncated_success() {
+        // Redirect ceiling: 21 same-origin redirects exceed MAX_REDIRECTS (20).
+        let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin = format!("http://{}", host.local_addr().unwrap());
+        let policy =
+            Policy::parse(format!("roc-windows-capabilities 1\n{origin}").as_bytes()).unwrap();
+        let exchanges = (0..=MAX_REDIRECTS)
+            .map(|_| ("/start", redirect("/start")))
+            .collect();
+        let server = serve(host, exchanges);
+        let result = get(&origin, &policy);
+        assert!(result.starts_with(&[32, 1, 2, 0]), "{result:?}");
+        server.join().unwrap();
+
+        // Body ceiling: server streams MAX_BODY + 1 bytes without Content-Length;
+        // host fails closed and never reports streamed progress past MAX_BODY.
+        let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin = format!("http://{}", host.local_addr().unwrap());
+        let policy =
+            Policy::parse(format!("roc-windows-capabilities 1\n{origin}").as_bytes()).unwrap();
+        let body_server = thread::spawn(move || {
+            let (mut socket, _) = host.accept().unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(&socket);
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let chunk = vec![b'x'; 64 << 10];
+            let mut remaining_bytes = MAX_BODY + 1;
+            while remaining_bytes > 0 {
+                let to_write = remaining_bytes.min(chunk.len());
+                if socket.write_all(&chunk[..to_write]).is_err() {
+                    break;
+                }
+                remaining_bytes -= to_write;
+            }
+        });
+        let request = Request {
+            method: "GET".into(),
+            url: format!("{origin}/huge"),
+            headers: Vec::new(),
+            body: String::new(),
+            timeout: 10_000,
+            cache: 1,
+            credentials: 1,
+            progress: Duration::from_millis(1),
+        };
+        let target = request.target().unwrap();
+        let max_reported = std::sync::atomic::AtomicU64::new(0);
+        let result = request.run(target, &policy, &Stop::default(), &|payload| {
+            if payload.len() >= 10 && payload[0] == 26 && payload[1] == 2 {
+                let received = u64::from_le_bytes(payload[2..10].try_into().unwrap());
+                max_reported.fetch_max(received, Ordering::Relaxed);
+            }
+        });
+        assert!(result.starts_with(&[32, 1, 2, 0]), "{result:?}");
+        assert!(max_reported.load(Ordering::Relaxed) <= MAX_BODY as u64);
+        body_server.join().unwrap();
     }
 }
