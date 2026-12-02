@@ -481,7 +481,9 @@ impl MountedGrid for Grid {
                 cell.listener
             }
             IntentSource::Paste { listener, revision }
-                if revision == self.revision && self.paste == Some(listener) =>
+                if self.accepts_paste()
+                    && revision == self.revision
+                    && self.paste == Some(listener) =>
             {
                 listener
             }
@@ -564,6 +566,7 @@ impl MountedGrid for Grid {
             // SAFETY: The report is on the UI thread and outlives the editor.
             unsafe { SetFocus(hwnd) };
         }
+        self.refresh_automation_interaction(hwnd);
     }
 
     fn font(&self, font: HFONT) {
@@ -585,7 +588,15 @@ impl MountedGrid for Grid {
         start: (usize, usize),
         end: (usize, usize),
     ) -> Result<()> {
-        let anchor = self.report.projection().rows[start.0].mounted[start.1];
+        let anchor = *self
+            .report
+            .projection()
+            .rows
+            .get(start.0)
+            .ok_or("grid row is not mounted")?
+            .mounted
+            .get(start.1)
+            .ok_or("unknown grid column")?;
         self.move_to(hwnd, end.0, end.1)?;
         // Measure the old range after any scroll the move made.
         let before = self.range_rect(hwnd);
@@ -651,6 +662,9 @@ impl MountedGrid for Grid {
                 // A focus request queued before F2 must not dismiss the new editor.
                 if self.editing.as_ref().map(|edit| edit.generation) != editor {
                     return Ok(None);
+                }
+                if self.editing.is_some() {
+                    self.cancel(hwnd, false);
                 }
                 // UIA can focus an item before requesting a selection change.
                 self.move_to(hwnd, row, column)?;
@@ -1363,5 +1377,83 @@ mod tests {
             EnableWindow(owner.0, 1);
             assert!(grid.interaction_enabled(handle));
         }
+    }
+
+    #[test]
+    fn queued_paste_is_rejected_while_editor_is_open() {
+        // SAFETY: Both native windows stay offscreen and belong to this test thread.
+        let owner = OwnedWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Grid paste guard test"),
+                WS_POPUP,
+                -400,
+                -400,
+                100,
+                100,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        });
+        assert!(!owner.0.is_null());
+        let edit = child(owner.0, null_mut(), 0, w!("EDIT"), 0).unwrap();
+        let paste_listener = (
+            1,
+            Listener {
+                handler: 7,
+                kind: 1,
+                policies: 0,
+            },
+        );
+        let commit_listener = (
+            2,
+            Listener {
+                handler: 8,
+                kind: 1,
+                policies: 0,
+            },
+        );
+        let mut grid = Grid::default();
+        grid.enabled = true;
+        grid.active = Some(11);
+        grid.paste = Some(paste_listener);
+        grid.revision = 3;
+        let make_intent = || Intent {
+            grid: 1,
+            source: IntentSource::Paste {
+                listener: paste_listener,
+                revision: 3,
+            },
+            text: "payload".into(),
+        };
+        assert!(grid.resolve(make_intent()).is_some());
+
+        grid.editing = Some(Editing {
+            handle: edit,
+            cell: Cell {
+                key: 11,
+                listener: commit_listener,
+                value: "before".into(),
+            },
+            generation: 1,
+            name: None,
+            automation: None,
+        });
+        assert!(
+            grid.resolve(make_intent()).is_none(),
+            "a queued paste intent must not resolve while an in-place editor is open"
+        );
+    }
+
+    #[test]
+    fn select_range_rejects_out_of_bounds_anchor() {
+        let mut grid = Grid::default();
+        let err = grid
+            .select_range(null_mut(), (0, 0), (0, 0))
+            .expect_err("selecting on an empty grid must return an error, not panic");
+        assert!(err.contains("not mounted"), "unexpected error: {err}");
     }
 }
