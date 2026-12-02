@@ -342,6 +342,8 @@ Ui := [].{
 		placeholder : Str ?? "",
 		label : Signal(ctx, Str),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		input_mode : [PlainText, Password] ?? PlainText,
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 	}
 
 	## A single-line editable text field.
@@ -354,6 +356,8 @@ Ui := [].{
 				Engine.attr("placeholder", props.placeholder),
 				Engine.attr_s("label", props.label),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.attr("input-mode", input_mode_word(props.input_mode)),
+				Engine.attr_s("feedback", props.feedback.map(feedback_text)),
 				Engine.on("input", props.on_input),
 			],
 			[],
@@ -366,6 +370,7 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		mode : [ReadOnly, Editable(HandlerOf(ctx, Str))] ?? ReadOnly,
 		reference : Str ?? "",
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 	}
 
 	## A wrapped, selectable multiline edit control. Set a reference to request ApplyValue.
@@ -376,6 +381,7 @@ Ui := [].{
 			Engine.attr_s("label", props.label),
 			Engine.attr("rows", props.rows.to_str()),
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.attr_s("feedback", props.feedback.map(feedback_text)),
 			Engine.ref(props.reference),
 		]
 		attrs = match props.mode {
@@ -1679,11 +1685,26 @@ expect decode_time("24:00") == Err(InvalidTimePayload)
 expect decode_time("12:60") == Err(InvalidTimePayload)
 expect decode_time("") == Ok(NoTime)
 
+input_mode_word : [PlainText, Password] -> Str
+input_mode_word = |mode| match mode {
+	PlainText => "plain"
+	Password => "password"
+}
+
 feedback_text : Ui.Feedback -> Str
 feedback_text = |feedback| match feedback {
 	Clear => ""
 	Invalid(message) => message
 }
+
+## Text field input modes map to the wire words expected by the Windows host.
+expect input_mode_word(PlainText) == "plain"
+
+## Password mode encodes as "password" so the host enables ES_PASSWORD masking.
+expect input_mode_word(Password) == "password"
+
+## Clear feedback encodes as an empty string and Invalid preserves its error message.
+expect feedback_text(Clear) == "" and feedback_text(Invalid("Required")) == "Required"
 
 grid_paste_from_payload : Str -> Try(Ui.GridPaste, Ui.GridPasteError)
 grid_paste_from_payload = |payload| match payload.split_on("\u(0000)") {

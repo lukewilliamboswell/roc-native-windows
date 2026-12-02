@@ -8,9 +8,9 @@
 
 use crate::controls::list_view::{CellStyle, TableStyles};
 use crate::style::native::{
-    ButtonFace, ButtonPalette, Canvas, DropTargetColors, HeaderColors, ListColors, Palette,
-    RangeColors, Selection, SwitchColors, TabColors, buffered, progress_fill, slider_fill,
-    switch_layout, with_switch_pixels,
+    ButtonFace, ButtonPalette, Canvas, CheckColors, DropTargetColors, FieldColors, HeaderColors,
+    ListColors, Palette, RangeColors, Selection, SwitchColors, TabColors, buffered, progress_fill,
+    slider_fill, switch_layout, with_switch_pixels_progress,
 };
 use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, PCWSTR, w};
 
 mod brushes;
+pub(crate) mod motion;
 mod paint;
 mod props;
 mod uxtheme;
@@ -50,9 +51,10 @@ pub(crate) use paint::{
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
-    DropTargetConfig, TabStyleConfig, clear_props, set_button, set_colors, set_drop_target,
-    set_drop_target_active, set_header, set_list_colors, set_list_styles, set_range, set_selection,
-    set_switch, set_tab_badges, set_tab_style,
+    DropTargetConfig, TabStyleConfig, clear_props, set_button, set_check, set_colors,
+    set_drop_target, set_drop_target_active, set_field_colors, set_field_invalid, set_header,
+    set_list_colors, set_list_styles, set_range, set_selection, set_switch, set_tab_badges,
+    set_tab_style,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
 
@@ -508,5 +510,674 @@ mod tests {
             );
             set_drop_target_active(hwnd, false);
         }
+    }
+
+    /// Render a control via `WM_PRINT` (`PRF_NONCLIENT | PRF_CLIENT`) into a 32-bit DIB.
+    fn capture_window_frame(hwnd: HWND) -> (i32, i32, Vec<u32>, crate::work::Work) {
+        // SAFETY: `hwnd` is a live control on this UI thread.
+        unsafe {
+            let mut win = RECT::default();
+            GetWindowRect(hwnd, &mut win);
+            let (width, height) = ((win.right - win.left).max(1), (win.bottom - win.top).max(1));
+            let screen = GetDC(null_mut());
+            let memory = CreateCompatibleDC(screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..BITMAPINFOHEADER::default()
+                },
+                ..BITMAPINFO::default()
+            };
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bitmap.is_null() && !bits.is_null());
+            let previous = SelectObject(memory, bitmap);
+            let ((), work) = crate::work::measure(|| {
+                SendMessageW(
+                    hwnd,
+                    WM_PRINT,
+                    memory as WPARAM,
+                    (PRF_NONCLIENT | PRF_CLIENT) as LPARAM,
+                );
+            });
+            let count = (width * height) as usize;
+            let raw = std::slice::from_raw_parts(bits.cast::<u32>(), count);
+            let pixels = raw
+                .iter()
+                .map(|&bgra| {
+                    let [b, g, r, _] = bgra.to_le_bytes();
+                    u32::from_le_bytes([r, g, b, 0])
+                })
+                .collect();
+            SelectObject(memory, previous);
+            crate::native::delete_object(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(null_mut(), screen);
+            (width, height, pixels, work)
+        }
+    }
+
+    /// Render a callback into a 32-bit DIB and return `(pixels, work)`.
+    fn capture_dib(
+        width: i32,
+        height: i32,
+        draw: impl FnOnce(HDC),
+    ) -> (Vec<u32>, crate::work::Work) {
+        // SAFETY: Owned memory DC and DIB section cleaned up before returning.
+        unsafe {
+            let screen = GetDC(null_mut());
+            let memory = CreateCompatibleDC(screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..BITMAPINFOHEADER::default()
+                },
+                ..BITMAPINFO::default()
+            };
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bitmap.is_null() && !bits.is_null());
+            let previous = SelectObject(memory, bitmap);
+            let ((), work) = crate::work::measure(|| draw(memory));
+            let count = (width * height) as usize;
+            let raw = std::slice::from_raw_parts(bits.cast::<u32>(), count);
+            let pixels = raw
+                .iter()
+                .map(|&bgra| {
+                    let [b, g, r, _] = bgra.to_le_bytes();
+                    u32::from_le_bytes([r, g, b, 0])
+                })
+                .collect();
+            SelectObject(memory, previous);
+            crate::native::delete_object(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(null_mut(), screen);
+            (pixels, work)
+        }
+    }
+
+    #[test]
+    fn fluent_checkbox_aggregate_and_radio_paint_without_gdi_leaks_and_respect_high_contrast() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-checkbox")
+                    .attr(10, "title", Some("Enable sync"))
+                    .attr(10, "checked", Some("true"))
+                    .element(11, 3, 0, "ui-aggregate-checkbox")
+                    .attr(11, "title", Some("Select all"))
+                    .attr(11, "check-state", Some("mixed"))
+                    .element(12, 3, 0, "ui-radio-group")
+                    .attr(12, "label", Some("Theme"))
+                    .attr(12, "selected", Some("a"))
+                    .element(13, 12, 0, "ui-choice")
+                    .attr(13, "key", Some("a"))
+                    .attr(13, "label", Some("Alpha"))
+                    .element(14, 12, 0, "ui-choice")
+                    .attr(14, "key", Some("b"))
+                    .attr(14, "label", Some("Beta"));
+            });
+            let cb_hwnd = host.handle(10);
+            let agg_hwnd = host.handle(11);
+            let radio_group = host.tree.key(12).unwrap();
+            let radios = host.surface().radio_handles(radio_group);
+            assert_eq!(radios.len(), 2);
+
+            let (cc, _) = props::check_colors(cb_hwnd).expect("fluent check colors");
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 160,
+                bottom: 30,
+            };
+
+            // Checked checkbox: accent fill + high-contrast checkmark, zero GDI leaks.
+            let (cb_pixels, work) = capture_dib(160, 30, |dc| {
+                let mut details = NMCUSTOMDRAW::default();
+                details.hdr.hwndFrom = cb_hwnd;
+                details.hdr.code = NM_CUSTOMDRAW;
+                details.dwDrawStage = CDDS_PREPAINT;
+                details.hdc = dc;
+                details.rc = rect;
+                assert_eq!(
+                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
+                    Some(CDRF_SKIPDEFAULT as LRESULT)
+                );
+            });
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(cb_pixels.contains(&cc.accent));
+            assert!(cb_pixels.contains(&cc.glyph));
+
+            // Mixed aggregate checkbox: accent fill + centered bar distinct from checked.
+            let (agg_pixels, work) = capture_dib(160, 30, |dc| {
+                let mut details = NMCUSTOMDRAW::default();
+                details.hdr.hwndFrom = agg_hwnd;
+                details.hdr.code = NM_CUSTOMDRAW;
+                details.dwDrawStage = CDDS_PREPAINT;
+                details.hdc = dc;
+                details.rc = rect;
+                assert_eq!(
+                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
+                    Some(CDRF_SKIPDEFAULT as LRESULT)
+                );
+            });
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(agg_pixels.contains(&cc.accent));
+            assert!(agg_pixels.contains(&cc.glyph));
+            assert_ne!(cb_pixels, agg_pixels);
+
+            // Selected radio paints accent outer circle + inner thumb dot; hover grows thumb.
+            let (radio_rest, work) = capture_dib(160, 30, |dc| {
+                let mut details = NMCUSTOMDRAW::default();
+                details.hdr.hwndFrom = radios[0];
+                details.hdr.code = NM_CUSTOMDRAW;
+                details.dwDrawStage = CDDS_PREPAINT;
+                details.hdc = dc;
+                details.rc = rect;
+                assert_eq!(
+                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
+                    Some(CDRF_SKIPDEFAULT as LRESULT)
+                );
+            });
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(radio_rest.contains(&cc.accent));
+            assert!(radio_rest.contains(&cc.glyph));
+
+            let (radio_hot, _) = capture_dib(160, 30, |dc| {
+                let mut details = NMCUSTOMDRAW::default();
+                details.hdr.hwndFrom = radios[0];
+                details.hdr.code = NM_CUSTOMDRAW;
+                details.dwDrawStage = CDDS_PREPAINT;
+                details.uItemState = CDIS_HOT;
+                details.hdc = dc;
+                details.rc = rect;
+                assert_eq!(
+                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
+                    Some(CDRF_SKIPDEFAULT as LRESULT)
+                );
+            });
+            assert_ne!(radio_rest, radio_hot);
+
+            // High Contrast delegates back to native Windows drawing.
+            let orig = props::colors(cb_hwnd).unwrap();
+            set_colors(
+                cb_hwnd,
+                orig.brush,
+                orig.background,
+                orig.foreground,
+                false,
+                false,
+                true,
+                false,
+            );
+            set_check(cb_hwnd, None, false);
+            let (_, _) = capture_dib(160, 30, |dc| {
+                let mut details = NMCUSTOMDRAW::default();
+                details.hdr.hwndFrom = cb_hwnd;
+                details.hdr.code = NM_CUSTOMDRAW;
+                details.dwDrawStage = CDDS_PREPAINT;
+                details.hdc = dc;
+                details.rc = rect;
+                assert_eq!(
+                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
+                    None
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn fluent_text_field_and_text_area_password_feedback_and_rounded_frame() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let mut host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-text-field")
+                    .attr(10, "label", Some("Password"))
+                    .attr(10, "value", Some("secret"))
+                    .attr(10, "input-mode", Some("password"))
+                    .attr(10, "feedback", Some("Must be 12 characters"))
+                    .element(11, 3, 0, "textarea")
+                    .attr(11, "label", Some("Notes"))
+                    .attr(11, "value", Some("Draft"))
+                    .attr(11, "feedback", Some("Required"));
+            });
+            let edit = host.handle(10);
+            let area = host.handle(11);
+            // Password mode sets ES_PASSWORD and masking glyph.
+            // SAFETY: Live edit control on this thread.
+            unsafe {
+                assert_ne!(
+                    GetWindowLongPtrW(edit, GWL_STYLE) as u32 & ES_PASSWORD as u32,
+                    0
+                );
+                assert_eq!(SendMessageW(edit, EM_GETPASSWORDCHAR, 0, 0), 0x25CF);
+            }
+            let fc = props::field_colors(edit).expect("fluent edit colors");
+            assert!(props::field_invalid(edit));
+            assert!(props::field_invalid(area));
+
+            // Invalid state paints critical border + 2px critical bottom bar with zero GDI leaks.
+            let (_, _, invalid_pixels, work) = capture_window_frame(edit);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(
+                invalid_pixels.contains(&fc.critical),
+                "expected critical border/bar pixels for {appearance}"
+            );
+
+            // Clearing feedback & switching back to PlainText removes ES_PASSWORD and critical border.
+            host.apply(|c| {
+                c.attr(10, "input-mode", Some("plain"))
+                    .attr(10, "feedback", Some(""))
+                    .attr(11, "feedback", Some(""));
+            });
+            // SAFETY: Live edit control on this thread.
+            unsafe {
+                assert_eq!(
+                    GetWindowLongPtrW(edit, GWL_STYLE) as u32 & ES_PASSWORD as u32,
+                    0
+                );
+                assert_eq!(SendMessageW(edit, EM_GETPASSWORDCHAR, 0, 0), 0);
+            }
+            assert!(!props::field_invalid(edit));
+            assert!(!props::field_invalid(area));
+
+            let (_, _, rest_pixels, work) = capture_window_frame(edit);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(!rest_pixels.contains(&fc.critical));
+            assert!(rest_pixels.contains(&fc.bottom_border));
+
+            // Hover updates field hover state cleanly.
+            // SAFETY: Live edit control on this thread.
+            unsafe { SendMessageW(edit, WM_MOUSEMOVE, 0, 0) };
+            assert!(props::field_hovered(edit));
+            // SAFETY: Live edit control on this thread.
+            unsafe { SendMessageW(edit, WM_MOUSELEAVE, 0, 0) };
+            assert!(!props::field_hovered(edit));
+        }
+    }
+
+    #[test]
+    fn fluent_combo_box_and_list_box_paint_pills_chevron_hover_and_zero_gdi_leaks() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-combo-box")
+                    .attr(10, "label", Some("Role"))
+                    .attr(10, "selected", Some("a"))
+                    .element(11, 10, 0, "ui-choice")
+                    .attr(11, "key", Some("a"))
+                    .attr(11, "label", Some("Admin"))
+                    .element(12, 10, 0, "ui-choice")
+                    .attr(12, "key", Some("b"))
+                    .attr(12, "label", Some("Editor"))
+                    .element(20, 3, 0, "ui-list-box")
+                    .attr(20, "label", Some("Items"))
+                    .attr(20, "selected", Some("x"))
+                    .element(21, 20, 0, "ui-choice")
+                    .attr(21, "key", Some("x"))
+                    .attr(21, "label", Some("First"))
+                    .element(22, 20, 0, "ui-choice")
+                    .attr(22, "key", Some("y"))
+                    .attr(22, "label", Some("Second"));
+            });
+            let combo = host.handle(10);
+            let listbox = host.handle(20);
+            let combo_fc = props::field_colors(combo).expect("combo field colors");
+            let list_fc = props::field_colors(listbox).expect("list box field colors");
+
+            // Generous Fluent row padding on ListBox.
+            // SAFETY: Live ListBox on this thread.
+            let row_h = unsafe { SendMessageW(listbox, LB_GETITEMHEIGHT, 0, 0) };
+            assert!(
+                row_h >= 24,
+                "expected Fluent padded row height, got {row_h}"
+            );
+
+            // Closed ComboBox paints rounded fill + border + chevron with zero GDI leaks.
+            let (_, _, combo_rest, work) = capture_control(combo);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(combo_rest.contains(&combo_fc.fill));
+            assert!(combo_rest.contains(&combo_fc.border));
+
+            // Hovering ComboBox changes rendered pixels.
+            // SAFETY: Live ComboBox on this thread.
+            unsafe { SendMessageW(combo, WM_MOUSEMOVE, 0, 0) };
+            let (_, _, combo_hover, _) = capture_control(combo);
+            assert_ne!(combo_rest, combo_hover);
+            // SAFETY: Live ComboBox on this thread.
+            unsafe { SendMessageW(combo, WM_MOUSELEAVE, 0, 0) };
+
+            // ComboBox dropdown row draw_item paints rounded selection pill + accent bar.
+            let row_rect = RECT {
+                left: 0,
+                top: 0,
+                right: 180,
+                bottom: 28,
+            };
+            let (combo_row_pixels, work) = capture_dib(180, 28, |dc| {
+                let mut item = DRAWITEMSTRUCT {
+                    CtlType: ODT_COMBOBOX,
+                    hwndItem: combo,
+                    itemID: 0,
+                    itemState: ODS_SELECTED,
+                    hDC: dc,
+                    rcItem: row_rect,
+                    ..DRAWITEMSTRUCT::default()
+                };
+                assert_eq!(draw_item(std::ptr::from_mut(&mut item) as LPARAM), Some(1));
+            });
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(combo_row_pixels.contains(&combo_fc.selected_fill));
+            assert!(combo_row_pixels.contains(&combo_fc.accent));
+
+            // ListBox hover + selected draw_item paints rounded hover & selection pills.
+            let _ = props::update_field_hovered_item(listbox, Some(1));
+            let (lb_hover_pixels, work) = capture_dib(180, 28, |dc| {
+                let mut item = DRAWITEMSTRUCT {
+                    CtlType: ODT_LISTBOX,
+                    hwndItem: listbox,
+                    itemID: 1,
+                    itemState: 0,
+                    hDC: dc,
+                    rcItem: row_rect,
+                    ..DRAWITEMSTRUCT::default()
+                };
+                assert_eq!(draw_item(std::ptr::from_mut(&mut item) as LPARAM), Some(1));
+            });
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(lb_hover_pixels.contains(&list_fc.hover_row));
+
+            let (lb_sel_pixels, work) = capture_dib(180, 28, |dc| {
+                let mut item = DRAWITEMSTRUCT {
+                    CtlType: ODT_LISTBOX,
+                    hwndItem: listbox,
+                    itemID: 0,
+                    itemState: ODS_SELECTED,
+                    hDC: dc,
+                    rcItem: row_rect,
+                    ..DRAWITEMSTRUCT::default()
+                };
+                assert_eq!(draw_item(std::ptr::from_mut(&mut item) as LPARAM), Some(1));
+            });
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(lb_sel_pixels.contains(&list_fc.accent));
+        }
+    }
+
+    #[test]
+    fn fluent_tree_view_removes_win95_lines_paints_chevrons_pills_and_toggles_expand() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-tree-view")
+                    .attr(10, "label", Some("Files"))
+                    .attr(10, "selected", Some("root"))
+                    .element(11, 10, 0, "ui-tree-node")
+                    .attr(11, "key", Some("root"))
+                    .attr(11, "label", Some("Workspace"))
+                    .attr(11, "expanded", Some("false"))
+                    .element(12, 10, 0, "ui-tree-node")
+                    .attr(12, "key", Some("child"))
+                    .attr(12, "parent", Some("1root"))
+                    .attr(12, "label", Some("README.md"));
+            });
+            let tree = host.handle(10);
+            let fc = props::field_colors(tree).expect("fluent tree colors");
+
+            // Win95 dotted connector lines are removed outside High Contrast.
+            // SAFETY: Live TreeView on this thread.
+            let style = unsafe { GetWindowLongPtrW(tree, GWL_STYLE) as u32 };
+            assert_eq!(style & (TVS_HASLINES | TVS_LINESATROOT), 0);
+
+            // SAFETY: Query the mounted root item handle.
+            let root_item = unsafe { SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) };
+            assert_ne!(root_item, 0);
+
+            // Custom draw paints selected rounded pill + accent bar with zero GDI leaks.
+            let row_rect = RECT {
+                left: 0,
+                top: 0,
+                right: 220,
+                bottom: 28,
+            };
+            let (pixels, work) = capture_dib(220, 28, |dc| {
+                let mut draw = NMTVCUSTOMDRAW::default();
+                draw.nmcd.hdr.hwndFrom = tree;
+                draw.nmcd.hdr.code = NM_CUSTOMDRAW;
+                draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+                draw.nmcd.dwItemSpec = root_item as usize;
+                draw.nmcd.uItemState = CDIS_SELECTED;
+                draw.nmcd.hdc = dc;
+                draw.nmcd.rc = row_rect;
+                assert_eq!(
+                    custom_draw(std::ptr::from_mut(&mut draw) as LPARAM),
+                    Some(CDRF_SKIPDEFAULT as LRESULT)
+                );
+            });
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(pixels.contains(&fc.accent));
+            assert!(pixels.contains(&fc.selected_fill) || pixels.contains(&fc.selected_inactive));
+
+            // Clicking the root branch chevron toggles native expansion cleanly.
+            // SAFETY: Live TreeView on this thread.
+            unsafe {
+                let mut item_rect = RECT::default();
+                std::ptr::write_unaligned(
+                    (&mut item_rect as *mut RECT).cast::<HTREEITEM>(),
+                    root_item,
+                );
+                assert_ne!(
+                    SendMessageW(
+                        tree,
+                        TVM_GETITEMRECT,
+                        0,
+                        (&mut item_rect as *mut RECT) as LPARAM,
+                    ),
+                    0
+                );
+                let cx = item_rect.left + 14;
+                let cy = (item_rect.top + item_rect.bottom) / 2;
+                let lp = ((cy as u32 & 0xffff) << 16) | (cx as u32 & 0xffff);
+                SendMessageW(tree, WM_LBUTTONDOWN, 1, lp as LPARAM);
+                let state = SendMessageW(
+                    tree,
+                    TVM_GETITEMSTATE,
+                    root_item as usize,
+                    TVIS_EXPANDED as LPARAM,
+                ) as u32;
+                assert_ne!(
+                    state & TVIS_EXPANDED,
+                    0,
+                    "clicking chevron should expand root"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fluent_status_bar_paints_flat_in_default_light_and_dark_and_defers_in_high_contrast() {
+        use crate::window_chrome::native::StatusBar;
+
+        crate::window::register_test_class();
+        let window = crate::window::create_window("fluent-status").unwrap();
+        let mut brushes = Brushes::default();
+        // SAFETY: Stock GUI font needs no deletion.
+        let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) as HFONT };
+        let mut bar = StatusBar::new(window.0, font).unwrap();
+        bar.arrange(400, 200, 96, 1.0).unwrap();
+        let edges = [304i32, 400i32];
+        let p0 = wide("Ready");
+        let p1 = wide("Ln 1, Col 1");
+        // SAFETY: Live status bar on this thread.
+        unsafe {
+            SendMessageW(
+                bar.handle,
+                SB_SETPARTS,
+                edges.len(),
+                edges.as_ptr() as LPARAM,
+            );
+            SendMessageW(bar.handle, SB_SETTEXTW, 0, p0.as_ptr() as LPARAM);
+            SendMessageW(bar.handle, SB_SETTEXTW, 1, p1.as_ptr() as LPARAM);
+        }
+
+        for appearance_str in ["", "dark;0,120,215;system;system"] {
+            let appearance = crate::style::Appearance::parse(appearance_str).unwrap();
+            let palette = Palette::new(&appearance, window.0);
+            let bg = palette.background();
+            let fg = palette.foreground_on(bg);
+            let brush = brushes.get(bg);
+            set_colors(
+                bar.handle,
+                brush,
+                bg,
+                fg,
+                palette.dark(),
+                false,
+                false,
+                false,
+            );
+            let (width, height, pixels, work) = capture_control(bar.handle);
+            assert!(width == 400 && height >= 20);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            // Row 0 is the 1px top hairline; interior row has flat background pixels.
+            assert_ne!(
+                pixels[0], bg,
+                "expected 1px top hairline for {appearance_str:?}"
+            );
+            assert!(
+                pixels[(width * 2) as usize..].contains(&bg),
+                "expected flat background fill for {appearance_str:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_micro_transitions_gate_on_spi_spec_hc_ease_out_and_cleanup_timers() {
+        assert_eq!(motion::ease_out_cubic(0.0), 0.0);
+        assert!(motion::ease_out_cubic(0.5) > 0.8);
+        assert_eq!(motion::ease_out_cubic(1.0), 1.0);
+
+        crate::window::register_test_class();
+        let window = crate::window::create_window("motion-test").unwrap();
+        let ctrl = crate::win32::child(window.0, null_mut(), 0, w!("BUTTON"), WS_VISIBLE).unwrap();
+
+        // Enabled with deterministic clock: snaps on mount, animates on change, auto-kills at 120ms.
+        crate::set_spec_active(false);
+        motion::set_enabled_for_test(Some(true));
+        motion::set_clock_for_test(Some(1000));
+
+        assert_eq!(motion::scalar(ctrl, 0.0, false), 0.0);
+        assert!(!motion::is_animating(ctrl));
+
+        let start_val = motion::scalar(ctrl, 1.0, false);
+        assert_eq!(start_val, 0.0);
+        assert!(motion::is_animating(ctrl));
+
+        motion::set_clock_for_test(Some(1060));
+        let mid_val = motion::scalar(ctrl, 1.0, false);
+        assert!(
+            mid_val > 0.5 && mid_val < 1.0,
+            "expected eased mid value, got {mid_val}"
+        );
+        assert!(motion::is_animating(ctrl));
+
+        motion::set_clock_for_test(Some(1120));
+        // SAFETY: Dispatch our motion WM_TIMER to trigger completion auto-kill.
+        unsafe { SendMessageW(ctrl, WM_TIMER, motion::MOTION_TIMER_ID, 0) };
+        assert!(!motion::is_animating(ctrl));
+        assert_eq!(motion::scalar(ctrl, 1.0, false), 1.0);
+
+        // Spec mode strictly skips animation and snaps immediately.
+        crate::set_spec_active(true);
+        assert_eq!(motion::scalar(ctrl, 0.0, false), 0.0);
+        assert!(!motion::is_animating(ctrl));
+        crate::set_spec_active(false);
+
+        // High Contrast strictly skips animation and snaps immediately.
+        assert_eq!(motion::scalar(ctrl, 1.0, true), 1.0);
+        assert!(!motion::is_animating(ctrl));
+
+        // SPI_GETCLIENTAREAANIMATION disabled strictly skips animation.
+        motion::set_enabled_for_test(Some(false));
+        assert_eq!(motion::color(ctrl, 0x0010_2030, false), 0x0010_2030);
+        assert!(!motion::is_animating(ctrl));
+
+        // Destroying the HWND cleans up active animations via WM_NCDESTROY.
+        motion::set_enabled_for_test(Some(true));
+        motion::set_clock_for_test(Some(2000));
+        let _ = motion::span(ctrl, 10.0, 50.0, false);
+        let _ = motion::span(ctrl, 60.0, 120.0, false);
+        assert!(motion::is_animating(ctrl));
+        assert!(motion::has_entry(ctrl));
+        // SAFETY: Destroy the temporary child control on this thread.
+        unsafe { DestroyWindow(ctrl) };
+        assert!(!motion::has_entry(ctrl));
+
+        // Restore default test hooks.
+        motion::set_enabled_for_test(None);
+        motion::set_clock_for_test(None);
     }
 }

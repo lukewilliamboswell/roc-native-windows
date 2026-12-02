@@ -816,6 +816,18 @@ pub(crate) mod native {
         }))
     }
 
+    /// Blend two `COLORREF` colors by `t` in `0.0..=1.0`.
+    pub(crate) fn mix_color(from: COLORREF, toward: COLORREF, t: f32) -> COLORREF {
+        let t = t.clamp(0.0, 1.0);
+        let from = from.to_le_bytes();
+        let toward = toward.to_le_bytes();
+        u32::from_le_bytes(std::array::from_fn(|index| {
+            (f32::from(from[index]) + (f32::from(toward[index]) - f32::from(from[index])) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        }))
+    }
+
     fn luminance(color: COLORREF) -> f32 {
         let color = color.to_le_bytes();
         [0.2126, 0.7152, 0.0722]
@@ -1029,6 +1041,7 @@ pub(crate) mod native {
 
     /// Antialiased BGRA pixels for the track rectangle, composited over the
     /// background, in top-down rows, written into a reusable thread-local buffer.
+    #[cfg(test)]
     pub(crate) fn with_switch_pixels<R>(
         layout: &SwitchLayout,
         colors: SwitchColors,
@@ -1037,17 +1050,79 @@ pub(crate) mod native {
         stroke: f32,
         f: impl FnOnce(&[u32]) -> R,
     ) -> R {
-        let track = layout.track;
-        let (width, height) = (track.right - track.left, track.bottom - track.top);
-        let radius = height as f32 / 2.0;
-        let ends = (track.left as f32 + radius, track.right as f32 - radius);
-        let middle = track.top as f32 + radius;
         let thumb = layout.thumb;
         let thumb_radius = (thumb.right - thumb.left) as f32 / 2.0;
         let thumb_center = (
             (thumb.left + thumb.right) as f32 / 2.0,
             (thumb.top + thumb.bottom) as f32 / 2.0,
         );
+        with_switch_pixels_at(
+            layout.track,
+            thumb_center,
+            thumb_radius,
+            colors,
+            background,
+            if on { 1.0 } else { 0.0 },
+            stroke,
+            f,
+        )
+    }
+
+    /// Antialiased BGRA pixels for a toggle switch at continuous animation
+    /// `progress` in `0.0..=1.0` (`0.0` = off, `1.0` = on), smoothly gliding
+    /// the thumb X and crossfading track fill & thumb color.
+    pub(crate) fn with_switch_pixels_progress<R>(
+        layout: &SwitchLayout,
+        colors: SwitchColors,
+        background: COLORREF,
+        progress: f32,
+        rtl: bool,
+        stroke: f32,
+        f: impl FnOnce(&[u32]) -> R,
+    ) -> R {
+        let progress = progress.clamp(0.0, 1.0);
+        let track = layout.track;
+        let height = track.bottom - track.top;
+        let size = layout.thumb.right - layout.thumb.left;
+        let inset = (height - size) / 2;
+        let left_x = (track.left + inset) as f32 + size as f32 / 2.0;
+        let right_x = (track.right - inset - size) as f32 + size as f32 / 2.0;
+        let (off_x, on_x) = if rtl {
+            (right_x, left_x)
+        } else {
+            (left_x, right_x)
+        };
+        let thumb_center = (
+            off_x + (on_x - off_x) * progress,
+            (layout.thumb.top + layout.thumb.bottom) as f32 / 2.0,
+        );
+        with_switch_pixels_at(
+            track,
+            thumb_center,
+            size as f32 / 2.0,
+            colors,
+            background,
+            progress,
+            stroke,
+            f,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_switch_pixels_at<R>(
+        track: RECT,
+        thumb_center: (f32, f32),
+        thumb_radius: f32,
+        colors: SwitchColors,
+        background: COLORREF,
+        progress: f32,
+        stroke: f32,
+        f: impl FnOnce(&[u32]) -> R,
+    ) -> R {
+        let (width, height) = (track.right - track.left, track.bottom - track.top);
+        let radius = height as f32 / 2.0;
+        let ends = (track.left as f32 + radius, track.right as f32 - radius);
+        let middle = track.top as f32 + radius;
         let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
         let blend = |under: [f32; 3], color: COLORREF, amount: f32| {
             let color = color.to_le_bytes();
@@ -1057,6 +1132,13 @@ pub(crate) mod native {
         };
         let base = background.to_le_bytes().map(f32::from);
         let base = [base[0], base[1], base[2]];
+        let knob = if progress <= 0.0 {
+            colors.off
+        } else if progress >= 1.0 {
+            colors.thumb
+        } else {
+            mix_color(colors.off, colors.thumb, progress)
+        };
         let count = (width.max(0) * height.max(0)) as usize;
         CANVAS_BGR.with(|scratch| {
             let mut pixels = scratch.borrow_mut();
@@ -1068,16 +1150,19 @@ pub(crate) mod native {
                     let y = (track.top + row) as f32 + 0.5;
                     let nearest = x.clamp(ends.0, ends.1);
                     let edge = ((x - nearest).powi(2) + (y - middle).powi(2)).sqrt() - radius;
-                    let mut color = if on {
+                    let mut color = if progress >= 1.0 {
                         blend(base, colors.on, coverage(edge))
-                    } else {
+                    } else if progress <= 0.0 {
                         let ring = coverage(edge) - coverage(edge + stroke);
                         blend(base, colors.off, ring)
+                    } else {
+                        let ring = (coverage(edge) - coverage(edge + stroke)) * (1.0 - progress);
+                        let under = blend(base, colors.off, ring);
+                        blend(under, colors.on, coverage(edge) * progress)
                     };
                     let thumb_edge = ((x - thumb_center.0).powi(2) + (y - thumb_center.1).powi(2))
                         .sqrt()
                         - thumb_radius;
-                    let knob = if on { colors.thumb } else { colors.off };
                     color = blend(color, knob, coverage(thumb_edge));
                     // COLORREF is red-first; a DIB pixel is blue-first.
                     let [red, green, blue] = color.map(|channel| channel.round() as u8);
@@ -1232,6 +1317,43 @@ pub(crate) mod native {
         pub(crate) idle_border: COLORREF,
         pub(crate) label_text: COLORREF,
         pub(crate) active_label_text: COLORREF,
+    }
+
+    /// Colors for Fluent `Canvas`-painted checkboxes and radio buttons.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct CheckColors {
+        pub(crate) field: COLORREF,
+        pub(crate) field_hover: COLORREF,
+        pub(crate) field_pressed: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) border_hover: COLORREF,
+        pub(crate) accent: COLORREF,
+        pub(crate) accent_hover: COLORREF,
+        pub(crate) accent_pressed: COLORREF,
+        pub(crate) glyph: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) focus: COLORREF,
+    }
+
+    /// Colors for Fluent input fields, combo boxes, list boxes, and tree views.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct FieldColors {
+        pub(crate) outer: COLORREF,
+        pub(crate) fill: COLORREF,
+        pub(crate) fill_hover: COLORREF,
+        pub(crate) fill_pressed: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) border_hover: COLORREF,
+        pub(crate) bottom_border: COLORREF,
+        pub(crate) accent: COLORREF,
+        pub(crate) critical: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) muted_text: COLORREF,
+        pub(crate) selected_fill: COLORREF,
+        pub(crate) selected_inactive: COLORREF,
+        pub(crate) hover_row: COLORREF,
+        pub(crate) focus: COLORREF,
+        pub(crate) rtl: bool,
     }
 
     impl Palette {
@@ -1503,6 +1625,109 @@ pub(crate) mod native {
                 active_label_text,
             })
         }
+
+        /// Fluent checkbox and radio button colors in both light and dark
+        /// schemes; `None` under contrast themes so native painting takes over.
+        pub(crate) fn check(&self, background: COLORREF) -> Option<CheckColors> {
+            if self.high_contrast {
+                return None;
+            }
+            let dark = self.dark || luminance(background) < 0.2;
+            let accent = self.accent_fill(background);
+            let glyph = ink(accent);
+            let accent_state = |percent: u16| {
+                (0..=percent)
+                    .rev()
+                    .step_by(2)
+                    .map(|step| mix(accent, background, step))
+                    .find(|&color| contrast(glyph, color) >= 4.5)
+                    .unwrap_or(accent)
+            };
+            let field = if dark {
+                mix(background, 0x00ff_ffff, 4)
+            } else {
+                mix(background, 0x00ff_ffff, 70)
+            };
+            let field_hover = if dark {
+                mix(background, 0x00ff_ffff, 9)
+            } else {
+                mix(field, self.foreground, 4)
+            };
+            let field_pressed = if dark {
+                mix(background, 0x00ff_ffff, 3)
+            } else {
+                mix(field, self.foreground, 8)
+            };
+            let border = readable(
+                mix(background, self.foreground, if dark { 42 } else { 40 }),
+                self.foreground,
+                background,
+                3.0,
+            );
+            let border_hover = mix(border, self.foreground, 25);
+            let text = self.foreground_on(background);
+            Some(CheckColors {
+                field,
+                field_hover,
+                field_pressed,
+                border,
+                border_hover,
+                accent,
+                accent_hover: accent_state(10),
+                accent_pressed: accent_state(20),
+                glyph,
+                text,
+                focus: text,
+            })
+        }
+
+        /// Fluent field, combo, list box, and tree view colors in both light
+        /// and dark schemes; `None` under contrast themes so native painting
+        /// takes over.
+        pub(crate) fn field_colors(&self, outer: COLORREF, fill: COLORREF) -> Option<FieldColors> {
+            if self.high_contrast {
+                return None;
+            }
+            let dark = self.dark || luminance(fill) < 0.2;
+            let accent = self.accent_fill(fill);
+            let critical = self.semantic_text(CellTone::Critical, fill);
+            let text = self.foreground_on(fill);
+            let muted_text = self.text(fill, "secondary", "", false).foreground;
+            let fill_hover = if dark {
+                mix(fill, 0x00ff_ffff, 6)
+            } else {
+                mix(fill, self.foreground, 3)
+            };
+            let fill_pressed = if dark {
+                mix(fill, 0x00ff_ffff, 3)
+            } else {
+                mix(fill, self.foreground, 6)
+            };
+            let border = mix(fill, self.foreground, if dark { 16 } else { 18 });
+            let border_hover = mix(fill, self.foreground, if dark { 28 } else { 30 });
+            let bottom_border = mix(fill, self.foreground, if dark { 44 } else { 46 });
+            let selected_fill = mix(fill, accent, if dark { 20 } else { 12 });
+            let selected_inactive = mix(fill, self.foreground, if dark { 9 } else { 6 });
+            let hover_row = mix(fill, self.foreground, 5);
+            Some(FieldColors {
+                outer,
+                fill,
+                fill_hover,
+                fill_pressed,
+                border,
+                border_hover,
+                bottom_border,
+                accent,
+                critical,
+                text,
+                muted_text,
+                selected_fill,
+                selected_inactive,
+                hover_row,
+                focus: text,
+                rtl: self.rtl,
+            })
+        }
     }
 
     /// Antialiased rounded shapes composited over a background, blitted to
@@ -1550,6 +1775,65 @@ pub(crate) mod native {
         ) {
             let min_y = (shape.bottom - stroke.ceil().max(1.0) as i32).max(shape.top);
             self.shape(shape, radius, color, Some(stroke), Some(min_y));
+        }
+
+        /// Stroke an antialiased rounded-cap polyline in a single pass so
+        /// connected segments never double-blend at their vertices.
+        pub(crate) fn polyline(&mut self, points: &[(f32, f32)], width: f32, color: COLORREF) {
+            if points.len() < 2 || width <= 0.0 {
+                return;
+            }
+            let half = width / 2.0;
+            let margin = half + 1.5;
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for &(x, y) in points {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            let left = (min_x - margin).floor().max(self.area.left as f32) as i32;
+            let right = (max_x + margin).ceil().min(self.area.right as f32) as i32;
+            let top = (min_y - margin).floor().max(self.area.top as f32) as i32;
+            let bottom = (max_y + margin).ceil().min(self.area.bottom as f32) as i32;
+            if left >= right || top >= bottom {
+                return;
+            }
+            let columns = self.area.right - self.area.left;
+            let color = color.to_le_bytes().map(f32::from);
+            for y in top..bottom {
+                let py = y as f32 + 0.5;
+                for x in left..right {
+                    let px = x as f32 + 0.5;
+                    let mut best = f32::INFINITY;
+                    for pair in points.windows(2) {
+                        let (ax, ay) = pair[0];
+                        let (bx, by) = pair[1];
+                        let dx = bx - ax;
+                        let dy = by - ay;
+                        let len_sq = dx * dx + dy * dy;
+                        let t = if len_sq > 0.0 {
+                            (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let dist = (px - (ax + dx * t)).hypot(py - (ay + dy * t));
+                        best = best.min(dist);
+                    }
+                    let amount = (0.5 - (best - half)).clamp(0.0, 1.0);
+                    if amount <= 0.0 {
+                        continue;
+                    }
+                    let index = ((y - self.area.top) * columns + x - self.area.left) as usize;
+                    let pixel = &mut self.pixels[index];
+                    for channel in 0..3 {
+                        pixel[channel] += (color[channel] - pixel[channel]) * amount;
+                    }
+                }
+            }
         }
 
         /// Stroke a rounded rectangle's inside edge with antialiased dashes.

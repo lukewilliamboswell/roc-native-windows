@@ -59,12 +59,13 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_INDETERMINATE, BST_UNCHECKED, CCM_SETUNICODEFORMAT, CCS_NODIVIDER,
-    CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL,
-    GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TB_AUTOSIZE, TBSTYLE_FLAT,
-    TBSTYLE_LIST, TBSTYLE_WRAPABLE, TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT,
-    TVM_SETBKCOLOR, TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP, TVS_HASBUTTONS, TVS_HASLINES,
-    TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
+    CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETCUEBANNER, EM_SETPASSWORDCHAR,
+    EM_SETREADONLY, EM_SETSEL, GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    TB_AUTOSIZE, TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_WRAPABLE, TCM_ADJUSTRECT, TOOLBARCLASSNAMEW,
+    TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP,
+    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    WC_TABCONTROLW, WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -316,9 +317,8 @@ impl Control {
                 WS_EX_CLIENTEDGE,
                 WC_TREEVIEWW,
                 WS_TABSTOP
-                    | TVS_HASLINES
-                    | TVS_LINESATROOT
                     | TVS_HASBUTTONS
+                    | TVS_FULLROWSELECT
                     | TVS_SHOWSELALWAYS
                     | TVS_DISABLEDRAGDROP,
             ),
@@ -388,6 +388,8 @@ struct Props {
     emphasis: ButtonEmphasis,
     command_icon: String,
     editable: bool,
+    password: bool,
+    feedback: String,
     ellipsize: bool,
     civil: Option<CivilValue>,
 }
@@ -487,6 +489,7 @@ impl View {
         if kind == Control::TreeView {
             // SAFETY: Configure wide notifications before inserting any items.
             unsafe { SendMessageW(handle, CCM_SETUNICODEFORMAT, 1, 0) };
+            set_tree_row_height(handle, font);
         }
         if kind.is_edit() {
             // SAFETY: The new HWND belongs to this thread, with a static callback.
@@ -630,6 +633,9 @@ impl View {
         }
         if matches!(self.kind, Control::ListBox | Control::ComboBox) {
             theme::owner_draw_heights(self.handle, font, self.kind == Control::ComboBox);
+        }
+        if self.kind == Control::TreeView {
+            set_tree_row_height(self.handle, font);
         }
         if !self.label.is_null() {
             native::set_font(self.label, font, false);
@@ -794,15 +800,40 @@ impl View {
                     placeholder.as_ptr() as isize,
                 );
             }
+            if self.kind == Control::Edit && self.props.password != desired.password {
+                let style = GetWindowLongPtrW(self.handle, GWL_STYLE) as u32;
+                let next_style = if desired.password {
+                    style | ES_PASSWORD as u32
+                } else {
+                    style & !(ES_PASSWORD as u32)
+                };
+                if next_style != style {
+                    SetWindowLongPtrW(self.handle, GWL_STYLE, next_style as isize);
+                }
+                let mask: usize = if desired.password { 0x25CF } else { 0 };
+                SendMessageW(self.handle, EM_SETPASSWORDCHAR, mask, 0);
+                native::invalidate(self.handle, true);
+            }
         }
         if let (Some(editor), Some(value)) = (&mut self.civil_edit, desired.civil) {
             editor.set_value(self.handle, value);
+            theme::set_field_invalid(self.handle, editor.invalid());
         }
         if let Some(annotation) = &mut self.native_name {
             annotation.relate(
                 self.label,
                 self.civil_edit.as_ref().map(|editor| editor.note),
             );
+            if matches!(self.kind, Control::Edit | Control::TextArea)
+                && self.props.feedback != desired.feedback
+            {
+                annotation.help(&desired.feedback);
+            }
+        }
+        if matches!(self.kind, Control::Edit | Control::TextArea)
+            && self.props.feedback != desired.feedback
+        {
+            theme::set_field_invalid(self.handle, !desired.feedback.is_empty());
         }
         self.props = desired;
         Ok(())
@@ -831,6 +862,12 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
+        for &radio in self.choices.radios() {
+            theme::clear_props(radio);
+        }
+        if let Some(chooser) = self.civil_edit.as_ref().and_then(|editor| editor.chooser) {
+            theme::clear_props(chooser);
+        }
         drop(self.semantics.take());
         drop(self.native_name.take());
         drop(self.civil_edit.take());
@@ -851,6 +888,30 @@ impl Drop for View {
                 forget_far(self.label);
             }
         }
+    }
+}
+
+fn set_tree_row_height(hwnd: HWND, font: HFONT) {
+    // SAFETY: `hwnd` is a live TreeView on this thread; DC and font are restored.
+    unsafe {
+        let dc = GetDC(hwnd);
+        if dc.is_null() {
+            return;
+        }
+        let previous = if font.is_null() {
+            null_mut()
+        } else {
+            SelectObject(dc, font)
+        };
+        let mut metrics = TEXTMETRICW::default();
+        GetTextMetricsW(dc, &mut metrics);
+        if !font.is_null() {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(hwnd, dc);
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let height = (metrics.tmHeight.max(1) + scale(dpi, 8)).max(scale(dpi, 28));
+        SendMessageW(hwnd, TVM_SETITEMHEIGHT, height as usize, 0);
     }
 }
 
@@ -1384,6 +1445,7 @@ impl Surface {
         }
         let editor = view.civil_edit.as_mut()?;
         let commit = editor.commit(handle);
+        theme::set_field_invalid(handle, editor.invalid());
         // The field's help can change outside a sync.
         self.prints.remove(&key);
         Some((key, commit))
@@ -1398,7 +1460,11 @@ impl Surface {
             .get_mut(&key)
             .filter(|view| view.handle == handle)
             .and_then(|view| view.civil_edit.as_mut())
-            .is_some_and(|editor| editor.cancel(handle));
+            .is_some_and(|editor| {
+                let cancelled = editor.cancel(handle);
+                theme::set_field_invalid(handle, editor.invalid());
+                cancelled
+            });
         if cancelled {
             self.prints.remove(&key);
         }

@@ -91,6 +91,23 @@ mod work;
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
 #[cfg(windows)]
+thread_local! {
+    static SPEC_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host is currently running under a deterministic spec runner.
+#[cfg(windows)]
+pub(crate) fn spec_active() -> bool {
+    SPEC_ACTIVE.with(std::cell::Cell::get)
+}
+
+/// Record whether the host is running under a spec runner.
+#[cfg(windows)]
+pub(crate) fn set_spec_active(active: bool) {
+    SPEC_ACTIVE.with(|cell| cell.set(active));
+}
+
+#[cfg(windows)]
 pub(crate) enum Event {
     Turn {
         node: u32,

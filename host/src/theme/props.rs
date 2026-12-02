@@ -46,6 +46,7 @@ pub(crate) fn clear_props(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    motion::cleanup(hwnd);
     let key = hwnd as usize;
     TABLE_STATES.with(|states| {
         states.borrow_mut().remove(&key);
@@ -64,6 +65,12 @@ pub(crate) fn clear_props(hwnd: HWND) {
     });
     DROP_ACTIVE.with(|set| {
         set.borrow_mut().remove(&key);
+    });
+    CHECK_COLORS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    FIELD_STATES.with(|map| {
+        map.borrow_mut().remove(&key);
     });
     // SAFETY: RemovePropW tolerates absent properties on live HWNDs.
     unsafe {
@@ -187,6 +194,7 @@ pub(crate) fn set_switch(hwnd: HWND, palette: &Palette, background: COLORREF) {
     // SAFETY: The HWND is live and the property holds a plain value.
     let changed = unsafe { GetPropW(hwnd, SWITCH) } as usize != packed;
     if changed {
+        motion::cleanup(hwnd);
         crate::native::set_prop(hwnd, SWITCH, packed as _);
         crate::native::invalidate(hwnd, false);
     }
@@ -208,6 +216,8 @@ pub(super) fn switch_colors(hwnd: HWND) -> Option<Switch> {
 pub(super) enum Class {
     Button,
     Edit,
+    ComboBox,
+    ListBox,
     ListView,
     TreeView,
     Trackbar,
@@ -247,6 +257,8 @@ fn classify(hwnd: HWND) -> Class {
     [
         (BUTTON_CLASS, Class::Button),
         ("Edit", Class::Edit),
+        ("ComboBox", Class::ComboBox),
+        ("ListBox", Class::ListBox),
         ("SysListView32", Class::ListView),
         ("SysTreeView32", Class::TreeView),
         ("msctls_trackbar32", Class::Trackbar),
@@ -389,7 +401,11 @@ pub(crate) fn set_button(
         ),
         set_pair(hwnd, FACE_BORDER, disabled.map(|face| (face.border, 0)), 0),
     ];
-    repaint_if(hwnd, changes.contains(&true));
+    let changed = changes.contains(&true);
+    if changed {
+        motion::cleanup(hwnd);
+    }
+    repaint_if(hwnd, changed);
 }
 
 pub(super) fn button_palette(hwnd: HWND) -> Option<(ButtonPalette, bool)> {
@@ -647,6 +663,9 @@ pub(crate) fn set_tab_style(hwnd: HWND, config: Option<TabStyleConfig>) {
             None => map.remove(&(hwnd as usize)).is_some(),
         }
     });
+    if changed {
+        motion::cleanup(hwnd);
+    }
     repaint_if(hwnd, changed);
 }
 
@@ -737,6 +756,286 @@ pub(crate) fn set_drop_target_active(hwnd: HWND, active: bool) {
 
 pub(crate) fn drop_target_active(hwnd: HWND) -> bool {
     DROP_ACTIVE.with(|set| set.borrow().contains(&(hwnd as usize)))
+}
+
+#[derive(Default)]
+struct FieldState {
+    colors: Option<FieldColors>,
+    invalid: bool,
+    hovered: bool,
+    pressed: bool,
+    tracking_leave: bool,
+    hovered_item: Option<isize>,
+}
+
+thread_local! {
+    static CHECK_COLORS: std::cell::RefCell<std::collections::HashMap<usize, (CheckColors, bool)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static FIELD_STATES: std::cell::RefCell<std::collections::HashMap<usize, FieldState>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Record Fluent checkbox/radio colors for `hwnd`, or `None` for High Contrast native drawing.
+pub(crate) fn set_check(hwnd: HWND, colors: Option<CheckColors>, rtl: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    let (changed, accent_only) = CHECK_COLORS.with(|map| {
+        let mut map = map.borrow_mut();
+        match colors {
+            Some(next) => {
+                let prev = map.insert(hwnd as usize, (next, rtl));
+                match prev {
+                    Some((old, old_rtl)) if old == next && old_rtl == rtl => (false, false),
+                    Some((old, old_rtl))
+                        if old_rtl == rtl
+                            && old.field == next.field
+                            && old.field_hover == next.field_hover
+                            && old.field_pressed == next.field_pressed
+                            && old.border == next.border
+                            && old.border_hover == next.border_hover
+                            && old.text == next.text
+                            && old.focus == next.focus =>
+                    {
+                        (true, true)
+                    }
+                    _ => (true, false),
+                }
+            }
+            None => (map.remove(&(hwnd as usize)).is_some(), false),
+        }
+    });
+    if !changed {
+        return;
+    }
+    if accent_only {
+        // An unchecked checkbox or unselected radio shows no accent pixels,
+        // so a pure accent-hue change does not need to repaint it.
+        // SAFETY: `hwnd` is a live Button control on this thread.
+        let checked = unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) } as u32 != BST_UNCHECKED;
+        if !checked {
+            return;
+        }
+    }
+    repaint_if(hwnd, true);
+}
+
+pub(super) fn check_colors(hwnd: HWND) -> Option<(CheckColors, bool)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let found = CHECK_COLORS.with(|map| map.borrow().get(&(hwnd as usize)).copied());
+    found.or_else(|| {
+        // SAFETY: GetParent only reads the window hierarchy.
+        let parent = unsafe { GetParent(hwnd) };
+        if parent.is_null() {
+            None
+        } else {
+            CHECK_COLORS.with(|map| map.borrow().get(&(parent as usize)).copied())
+        }
+    })
+}
+
+/// Record Fluent field colors for an edit, combo box, list box, or tree view.
+/// `None` delegates back to Windows (used in High Contrast themes).
+pub(crate) fn set_field_colors(hwnd: HWND, colors: Option<FieldColors>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let (changed, had_previous, accent_only) = FIELD_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let entry = states.entry(hwnd as usize).or_default();
+        let prev = entry.colors;
+        let had_previous = prev.is_some();
+        if prev == colors {
+            return (false, had_previous, false);
+        }
+        let accent_only = matches!(
+            (prev, colors),
+            (Some(old), Some(next))
+                if old.outer == next.outer
+                    && old.fill == next.fill
+                    && old.fill_hover == next.fill_hover
+                    && old.fill_pressed == next.fill_pressed
+                    && old.border == next.border
+                    && old.border_hover == next.border_hover
+                    && old.bottom_border == next.bottom_border
+                    && old.critical == next.critical
+                    && old.text == next.text
+                    && old.muted_text == next.muted_text
+                    && old.selected_inactive == next.selected_inactive
+                    && old.hover_row == next.hover_row
+                    && old.focus == next.focus
+                    && old.rtl == next.rtl
+        );
+        entry.colors = colors;
+        if entry.colors.is_none() && !entry.invalid {
+            states.remove(&(hwnd as usize));
+        }
+        (true, had_previous, accent_only)
+    });
+    if !changed {
+        return;
+    }
+    let class = class_of(hwnd);
+    if accent_only && matches!(class, Class::Edit | Class::ComboBox) {
+        // An unfocused edit or combo box shows no accent pixels.
+        // SAFETY: GetFocus reads this thread's focus.
+        if unsafe { GetFocus() } != hwnd {
+            return;
+        }
+    }
+    repaint_if(hwnd, true);
+    if had_previous && matches!(class, Class::Edit | Class::ListBox | Class::TreeView) {
+        crate::native::redraw(hwnd, RDW_FRAME | RDW_INVALIDATE);
+    }
+}
+
+/// Record whether an edit field currently has invalid validation feedback.
+pub(crate) fn set_field_invalid(hwnd: HWND, invalid: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    let changed = FIELD_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        if !invalid {
+            let Some(entry) = states.get_mut(&(hwnd as usize)) else {
+                return false;
+            };
+            if !entry.invalid {
+                return false;
+            }
+            entry.invalid = false;
+            if entry.colors.is_none() {
+                states.remove(&(hwnd as usize));
+            }
+            return true;
+        }
+        let entry = states.entry(hwnd as usize).or_default();
+        if entry.invalid {
+            return false;
+        }
+        entry.invalid = true;
+        true
+    });
+    if changed {
+        crate::native::redraw(hwnd, RDW_FRAME | RDW_INVALIDATE);
+    }
+}
+
+pub(super) fn field_colors(hwnd: HWND) -> Option<FieldColors> {
+    if hwnd.is_null() {
+        return None;
+    }
+    FIELD_STATES.with(|states| states.borrow().get(&(hwnd as usize))?.colors)
+}
+
+pub(super) fn has_fluent_field(hwnd: HWND) -> bool {
+    field_colors(hwnd).is_some()
+}
+
+pub(super) fn field_invalid(hwnd: HWND) -> bool {
+    FIELD_STATES.with(|states| {
+        states
+            .borrow()
+            .get(&(hwnd as usize))
+            .is_some_and(|state| state.invalid)
+    })
+}
+
+pub(super) fn field_hovered(hwnd: HWND) -> bool {
+    FIELD_STATES.with(|states| {
+        states
+            .borrow()
+            .get(&(hwnd as usize))
+            .is_some_and(|state| state.hovered)
+    })
+}
+
+pub(super) fn field_pressed(hwnd: HWND) -> bool {
+    FIELD_STATES.with(|states| {
+        states
+            .borrow()
+            .get(&(hwnd as usize))
+            .is_some_and(|state| state.pressed)
+    })
+}
+
+pub(super) fn set_field_hover(hwnd: HWND, hovered: bool) -> (bool, bool) {
+    FIELD_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let Some(state) = states.get_mut(&(hwnd as usize)) else {
+            return (false, false);
+        };
+        if state.colors.is_none() {
+            return (false, false);
+        }
+        let changed = state.hovered != hovered;
+        state.hovered = hovered;
+        let arm_leave = hovered && !state.tracking_leave;
+        if arm_leave {
+            state.tracking_leave = true;
+        }
+        (changed, arm_leave)
+    })
+}
+
+pub(super) fn leave_field_hover(hwnd: HWND) -> bool {
+    FIELD_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let Some(state) = states.get_mut(&(hwnd as usize)) else {
+            return false;
+        };
+        state.tracking_leave = false;
+        std::mem::replace(&mut state.hovered, false)
+    })
+}
+
+pub(super) fn set_field_pressed(hwnd: HWND, pressed: bool) -> bool {
+    FIELD_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let Some(state) = states.get_mut(&(hwnd as usize)) else {
+            return false;
+        };
+        if state.colors.is_none() {
+            return false;
+        }
+        let changed = state.pressed != pressed;
+        state.pressed = pressed;
+        changed
+    })
+}
+
+pub(super) fn field_hovered_item(hwnd: HWND) -> Option<isize> {
+    FIELD_STATES.with(|states| states.borrow().get(&(hwnd as usize))?.hovered_item)
+}
+
+pub(super) fn update_field_hovered_item(
+    hwnd: HWND,
+    next: Option<isize>,
+) -> Option<(Option<isize>, bool)> {
+    FIELD_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let state = states.get_mut(&(hwnd as usize))?;
+        state.colors?;
+        let changed = state.hovered_item != next;
+        let previous = state.hovered_item;
+        state.hovered_item = next;
+        let arm_leave = !state.tracking_leave && next.is_some();
+        if arm_leave {
+            state.tracking_leave = true;
+        }
+        (changed || arm_leave).then_some((previous, arm_leave))
+    })
+}
+
+pub(super) fn leave_field_hovered_item(hwnd: HWND) -> Option<isize> {
+    FIELD_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let state = states.get_mut(&(hwnd as usize))?;
+        state.tracking_leave = false;
+        state.hovered_item.take()
+    })
 }
 
 #[cfg(test)]
