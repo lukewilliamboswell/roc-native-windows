@@ -357,18 +357,25 @@ impl Bridge {
         let ready = worker.take(&mut self.batches);
         let mut sources = Vec::new();
         let mut resized = Vec::new();
+        let mut error = None;
         for (job, (revision, result)) in ready {
             if self.pending.get(&job).map(|(pending, _)| *pending) == Some(revision) {
                 self.unpend(job);
-                match result? {
-                    Prepared::Source(pixels) => sources.push((job.key(), Some(pixels))),
-                    Prepared::Resize(source, image) => resized.push(ResizeUpdate {
-                        key: job.key(),
-                        source,
-                        image,
-                    }),
+                if error.is_none() {
+                    match result {
+                        Ok(Prepared::Source(pixels)) => sources.push((job.key(), Some(pixels))),
+                        Ok(Prepared::Resize(source, image)) => resized.push(ResizeUpdate {
+                            key: job.key(),
+                            source,
+                            image,
+                        }),
+                        Err(err) => error = Some(err),
+                    }
                 }
             }
+        }
+        if let Some(err) = error {
+            return Err(err);
         }
         Ok((sources, resized))
     }
@@ -441,12 +448,18 @@ impl Worker {
         state.queued.retain(|_, (job, _)| tree.contains(job.key()));
         state.index.retain(|job, _| tree.contains(job.key()));
         state.completed.retain(|job, _| tree.contains(job.key()));
+        if state.completed.is_empty() {
+            state.since = None;
+        }
     }
 
     fn cancel(&self, job: Job) {
         let mut state = self.shared.0.lock().unwrap();
         state.unqueue(job);
         state.completed.remove(&job);
+        if state.completed.is_empty() {
+            state.since = None;
+        }
     }
 
     /// Queue `job`, replacing its waiting or unpublished older input.
@@ -460,6 +473,9 @@ impl Worker {
         // The worker drops a result whose job is queued again.
         state.unqueue(job);
         state.completed.remove(&job);
+        if state.completed.is_empty() {
+            state.since = None;
+        }
         state.index.insert(job, revision);
         state.queued.insert(revision, (job, source));
         ready.notify_one();
@@ -933,5 +949,126 @@ mod tests {
         let (_, work) = measure(|| flush(&mut bridge, &mut tree));
         assert_eq!(work.get(Op::BridgeVisit), 0);
         assert_eq!(settle(&mut bridge).len(), 1);
+    }
+
+    #[test]
+    fn clearing_last_completed_result_resets_stale_since_timestamp() {
+        let mut tree = images(1);
+        let mut bridge = Bridge {
+            worker: Some(idle_worker()),
+            ..Bridge::default()
+        };
+        flush(&mut bridge, &mut tree);
+        let key = tree.listening(BIND).next().unwrap();
+
+        // Finish a job and backdate `since` past PUBLISH_AFTER, then cancel it.
+        bridge.queue(Job::Source(key), one_pixel()).unwrap();
+        finish_one(bridge.worker.as_ref().unwrap());
+        bridge
+            .worker
+            .as_ref()
+            .unwrap()
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .since = Instant::now().checked_sub(PUBLISH_AFTER);
+        bridge.cancel(key);
+        assert!(
+            bridge
+                .worker
+                .as_ref()
+                .unwrap()
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .since
+                .is_none()
+        );
+
+        // Superseding the sole completed result must also clear `since`.
+        bridge.queue(Job::Source(key), one_pixel()).unwrap();
+        finish_one(bridge.worker.as_ref().unwrap());
+        bridge
+            .worker
+            .as_ref()
+            .unwrap()
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .since = Instant::now().checked_sub(PUBLISH_AFTER);
+        bridge.queue(Job::Source(key), one_pixel()).unwrap();
+        assert!(
+            bridge
+                .worker
+                .as_ref()
+                .unwrap()
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .since
+                .is_none()
+        );
+
+        // Removing the node via `sync` must also clear `since`.
+        finish_one(bridge.worker.as_ref().unwrap());
+        bridge
+            .worker
+            .as_ref()
+            .unwrap()
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .since = Instant::now().checked_sub(PUBLISH_AFTER);
+        Commands::new().remove(100).apply(&mut tree).unwrap();
+        flush(&mut bridge, &mut tree);
+        assert!(
+            bridge
+                .worker
+                .as_ref()
+                .unwrap()
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .since
+                .is_none()
+        );
+        assert_eq!((bridge.pending.len(), bridge.pending_bytes), (0, 0));
+    }
+
+    #[test]
+    fn poll_error_still_unpends_all_taken_jobs_and_bytes() {
+        let mut bridge = Bridge {
+            worker: Some(idle_worker()),
+            ..Bridge::default()
+        };
+        bridge.queue(Job::Source(1), one_pixel()).unwrap();
+        bridge.queue(Job::Source(2), one_pixel()).unwrap();
+        assert_eq!((bridge.pending.len(), bridge.pending_bytes), (2, 8));
+
+        {
+            let mut state = bridge.worker.as_ref().unwrap().shared.0.lock().unwrap();
+            let (rev1, (job1, _)) = state.queued.pop_first().unwrap();
+            state.index.remove(&job1);
+            let (rev2, (job2, _)) = state.queued.pop_first().unwrap();
+            state.index.remove(&job2);
+            state
+                .completed
+                .insert(job1, (rev1, Err("simulated decode failure".into())));
+            let ok_pixels = Pixels::from_rgba(1, 1, vec![0; 4]).map(Arc::new);
+            state
+                .completed
+                .insert(job2, (rev2, ok_pixels.map(Prepared::Source)));
+            state.since.get_or_insert_with(Instant::now);
+        }
+
+        assert!(bridge.poll().is_err());
+        assert_eq!((bridge.pending.len(), bridge.pending_bytes), (0, 0));
+        assert!(bridge.ready());
     }
 }
