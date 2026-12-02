@@ -37,6 +37,7 @@ impl Surface {
         let repaint = std::mem::take(&mut self.repaint);
         let redrawn = native::covered(switched || repaint, || {
             let redrawn = theme::frame(self.window, &self.palette, brush, self.framed);
+            self.tooltips.set_theme(dark, self.dpi);
             self.style_status();
             self.style_node(tree, self.content, background, None)
                 .map(|()| redrawn)
@@ -111,7 +112,9 @@ impl Surface {
         let before = view.surface_color;
         let background = self.inherited_background(tree, key);
         let below = self.style_view(tree, key, background)?;
-        if self.views[&key].kind == Control::Panel && before != Some(below) {
+        if matches!(self.views[&key].kind, Control::Panel | Control::Expander)
+            && before != Some(below)
+        {
             for &child in &tree.node(key).children {
                 self.style_node(tree, child, below, Some(styled))?;
             }
@@ -119,25 +122,26 @@ impl Surface {
         Ok(())
     }
 
-    /// The background the nearest non-transparent panel above `key` paints,
-    /// or the window's.
+    /// The background the nearest non-transparent panel or expander above `key`
+    /// paints, or the window's.
     fn inherited_background(&self, tree: &Tree, key: Key) -> u32 {
         let mut at = key;
         while at != self.content {
             let Some(parent) = tree.parent(at) else { break };
-            if self
-                .views
-                .get(&parent)
-                .is_some_and(|view| view.kind == Control::Panel)
-            {
-                let node = tree.node(parent);
-                let (surface, border, radius) = panel_style(node);
-                if surface != PanelSurface::Transparent {
+            if let Some(view) = self.views.get(&parent) {
+                if view.kind == Control::Panel {
+                    let node = tree.node(parent);
+                    let (surface, border, radius) = panel_style(node);
+                    if surface != PanelSurface::Transparent {
+                        let outer = self.inherited_background(tree, parent);
+                        return self
+                            .palette
+                            .panel(outer, surface, border, radius)
+                            .background;
+                    }
+                } else if view.kind == Control::Expander {
                     let outer = self.inherited_background(tree, parent);
-                    return self
-                        .palette
-                        .panel(outer, surface, border, radius)
-                        .background;
+                    return self.palette.expander(outer).fill;
                 }
             }
             at = parent;
@@ -163,6 +167,34 @@ impl Surface {
                     node.attr("text-align").unwrap_or(""),
                     view.props.ellipsize,
                 ))?;
+            } else if view.kind == Control::Badge {
+                let tone = CellTone::parse(node.attr("badge-tone"));
+                let pill = self.palette.pill(tone, background);
+                theme::set_badge(
+                    view.handle,
+                    Some(theme::BadgeConfig {
+                        outer_bg: background,
+                        fill: pill.fill,
+                        text: pill.text,
+                        high_contrast: self.palette.high_contrast(),
+                        rtl: self.palette.rtl(),
+                    }),
+                );
+            } else if let Some(bar) = &mut view.info_bar {
+                let severity = InfoBarSeverity::parse(node.attr("severity"));
+                let colors = self.palette.info_bar(severity, background);
+                let fill_brush = self.brushes.get(colors.fill);
+                bar.style(&self.palette, colors, fill_brush);
+            } else if let Some(expander) = &mut view.expander {
+                let colors = self.palette.expander(background);
+                let caption_font = self
+                    .ui_fonts
+                    .as_ref()
+                    .and_then(|app| app.get(FontRole::Caption))
+                    .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
+                expander.style(view.handle, colors, self.fonts.body_strong(), caption_font);
+                background = colors.fill;
+                view.surface_color = Some(background);
             }
             if !view.label.is_null() {
                 let label = self.palette.text(background, "primary", "start", false);
@@ -189,6 +221,10 @@ impl Surface {
             let colors = (fill, self.palette.foreground_on(fill), self.palette.dark());
             let brush = self.brushes.get(fill);
             let chrome_brush = self.brushes.get(background);
+            if let Some(search) = &mut view.search_box {
+                let search_colors = self.palette.search_box(background);
+                search.style(&self.palette, search_colors, brush);
+            }
             apply_colors(
                 view,
                 colors,
@@ -230,11 +266,14 @@ impl Surface {
             Control::TreeView | Control::ListBox | Control::ComboBox => {
                 theme::set_selection(view.handle, palette.selection(fill));
             }
-            Control::Button | Control::FileButton | Control::FolderButton => {
+            Control::Button | Control::MenuButton | Control::FileButton | Control::FolderButton => {
                 let button =
                     palette.button(background, view.props.emphasis, view.props.window_default);
                 let disabled = palette.disabled_button(background);
                 theme::set_button(view.handle, button, disabled, palette.rtl());
+            }
+            Control::Link => {
+                theme::set_link(view.handle, Some(palette.link(background)));
             }
             Control::DatePicker => {
                 if let Some(chooser) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
@@ -521,6 +560,11 @@ impl Surface {
             let font = ui_fonts
                 .as_ref()
                 .map_or_else(|| self.fonts.get(FontRole::Body), AppFonts::body);
+            let caption_font = ui_fonts
+                .as_ref()
+                .and_then(|app| app.get(FontRole::Caption))
+                .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
+            let strong_font = self.fonts.body_strong();
             let effective_change =
                 font != self.font || ui_fonts.is_some() || self.ui_fonts.is_some();
             if effective_change {
@@ -534,8 +578,13 @@ impl Surface {
                             &self.assets,
                             &caption,
                         );
+                    } else if view.kind == Control::Badge {
+                        view.set_text_font(caption_font);
                     } else {
                         view.font(font);
+                    }
+                    if let Some(bar) = &mut view.info_bar {
+                        bar.set_fonts(font, strong_font);
                     }
                     if let Some(grid) = &view.grid {
                         grid.font(font);
@@ -617,9 +666,18 @@ impl Surface {
             if owns(key) {
                 true
             } else {
+                self.tooltips.remove(view.handle);
                 self.handles.remove(&(view.handle as usize));
                 if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     self.handles.remove(&(button as usize));
+                }
+                if let Some(bar) = &view.info_bar {
+                    for btn in [bar.action, bar.dismiss].into_iter().flatten() {
+                        self.handles.remove(&(btn as usize));
+                    }
+                }
+                if let Some(search) = &view.search_box {
+                    self.handles.remove(&(search.clear as usize));
                 }
                 for &radio in view.choices.radios() {
                     self.radio_handles.remove(&(radio as usize));
@@ -628,6 +686,7 @@ impl Surface {
                 self.grid_views.remove(key);
                 self.combo_views.remove(key);
                 self.default_buttons.remove(key);
+                self.expander_views.remove(key);
                 false
             }
         });
@@ -638,9 +697,18 @@ impl Surface {
         for &key in removed {
             self.raster_inputs.remove(&key);
             if let Some(view) = self.views.remove(&key) {
+                self.tooltips.remove(view.handle);
                 self.handles.remove(&(view.handle as usize));
                 if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     self.handles.remove(&(button as usize));
+                }
+                if let Some(bar) = &view.info_bar {
+                    for btn in [bar.action, bar.dismiss].into_iter().flatten() {
+                        self.handles.remove(&(btn as usize));
+                    }
+                }
+                if let Some(search) = &view.search_box {
+                    self.handles.remove(&(search.clear as usize));
                 }
                 for &radio in view.choices.radios() {
                     self.radio_handles.remove(&(radio as usize));
@@ -649,6 +717,7 @@ impl Surface {
                 self.grid_views.remove(&key);
                 self.combo_views.remove(&key);
                 self.default_buttons.remove(&key);
+                self.expander_views.remove(&key);
             }
         }
     }
@@ -796,11 +865,25 @@ impl Surface {
             if let Some(kind) = Control::from_tag(tag)? {
                 let mut created = false;
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(key) {
-                    let view = View::new(self.window, self.font, kind)?;
+                    let caption_font = self
+                        .ui_fonts
+                        .as_ref()
+                        .and_then(|app| app.get(FontRole::Caption))
+                        .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
+                    let view = View::new(
+                        self.window,
+                        self.font,
+                        self.fonts.body_strong(),
+                        caption_font,
+                        kind,
+                    )?;
                     self.handles.insert(view.handle as usize, key);
                     if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser)
                     {
                         self.handles.insert(button as usize, key);
+                    }
+                    if let Some(search) = &view.search_box {
+                        self.handles.insert(search.clear as usize, key);
                     }
                     if view.civil_edit.is_some() || view.shader.is_some() {
                         self.poll_views.insert(key);
@@ -811,15 +894,24 @@ impl Surface {
                     if kind == Control::ComboBox {
                         self.combo_views.insert(key);
                     }
+                    if kind == Control::Expander {
+                        self.expander_views.insert(key);
+                    }
                     slot.insert(view);
                     created = true;
                 }
                 let caption = match kind {
                     Control::Panel => String::new(),
-                    Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
-                        node.attr("title").unwrap_or("").into()
-                    }
-                    Control::Edit => node.attr("value").unwrap_or("").into(),
+                    Control::Checkbox
+                    | Control::ToggleSwitch
+                    | Control::AggregateCheckbox
+                    | Control::Expander
+                    | Control::InfoBar => node.attr("title").unwrap_or("").into(),
+                    Control::MenuButton => node
+                        .attr("title")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| tree.caption(key)),
+                    Control::Edit | Control::SearchBox => node.attr("value").unwrap_or("").into(),
                     Control::RadioGroup
                     | Control::Tabs
                     | Control::TreeView
@@ -894,6 +986,46 @@ impl Surface {
                 } else {
                     self.default_buttons.remove(&key);
                 }
+                self.tooltips
+                    .set(view.handle, node.attr("tooltip").unwrap_or(""));
+                if let Some(bar) = &mut view.info_bar {
+                    let (added, removed) = bar.sync_content(
+                        self.window,
+                        self.font,
+                        crate::controls::info_bar::InfoBarContent {
+                            title: node.attr("title").unwrap_or(""),
+                            message: node.attr("message").unwrap_or(""),
+                            has_action: node.attr("has-action").is_some_and(enabled_flag),
+                            action_label: node.attr("action-label").unwrap_or(""),
+                            dismissible: node.attr("dismissible").is_some_and(enabled_flag),
+                        },
+                    )?;
+                    for hwnd in removed {
+                        self.handles.remove(&(hwnd as usize));
+                    }
+                    for hwnd in added {
+                        self.handles.insert(hwnd as usize, key);
+                    }
+                    let semantic = Semantics {
+                        name: bar.announcement(),
+                        details: String::new(),
+                        role: Role::Status { polite: true },
+                    };
+                    if let Some(provider) = &view.semantics {
+                        provider.update(semantic);
+                    } else {
+                        view.semantics = Some(ElementProvider::new(view.handle, semantic)?);
+                        self.poll_views.insert(key);
+                    }
+                }
+                if let Some(expander) = &mut view.expander {
+                    expander.expanded = node.attr("expanded").is_some_and(enabled_flag);
+                    let subtitle = node.attr("subtitle").unwrap_or("");
+                    if expander.subtitle != subtitle {
+                        expander.subtitle.clear();
+                        expander.subtitle.push_str(subtitle);
+                    }
+                }
                 if matches!(kind, Control::Image | Control::ShaderView) || tag == "ui-status-text" {
                     let role = if tag == "ui-status-text" {
                         Role::Status {
@@ -945,6 +1077,9 @@ impl Surface {
                 }
                 if let Some(grid) = &mut view.grid {
                     grid.mount_automation(view.handle, &view.props.label)?;
+                }
+                if kind == Control::MenuButton {
+                    return Ok((Below::Nothing, false));
                 }
                 if !kind.is_collection() {
                     return Ok((Below::Children, false));
@@ -1141,6 +1276,13 @@ pub(super) fn apply_colors(
                 unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND,
                 dark,
             );
+        }
+        if view.kind == Control::Toolbar {
+            // SAFETY: The toolbar is live on this thread.
+            let tip = unsafe { SendMessageW(view.handle, TB_GETTOOLTIPS, 0, 0) } as HWND;
+            if !tip.is_null() {
+                theme::control(tip, ControlTheme::Explorer, dark);
+            }
         }
     }
     // SAFETY: The list or tree is live; colors are plain COLORREF values.

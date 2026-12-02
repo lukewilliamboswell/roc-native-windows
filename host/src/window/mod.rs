@@ -2,6 +2,7 @@ use crate::abi::Engine;
 use crate::civil::calendar::native::{Action as CalendarAction, Calendar};
 use crate::civil::edit::Commit as CivilCommit;
 use crate::controls::grid::Intent as GridIntent;
+use crate::controls::menu::{self, PendingMenu, PopupMenu};
 use crate::controls::tree_view::TreeIntent;
 use crate::display_preferences::DisplaySettings;
 use crate::effects::{Effects, SpecOptions};
@@ -30,8 +31,8 @@ use windows_sys::Win32::UI::Controls::{
     ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_STATE,
     LVIS_SELECTED, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NM_CLICK, NM_CUSTOMDRAW,
     NM_DBLCLK, NM_RETURN, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMTREEVIEWW,
-    TCN_SELCHANGE, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW, WM_MOUSEHOVER,
-    WM_MOUSELEAVE,
+    NMTTDISPINFOW, TCN_SELCHANGE, TTN_GETDISPINFOW, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
+    TVN_SELCHANGEDW, WM_MOUSEHOVER, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4,
@@ -52,6 +53,8 @@ const GRID_EVENTS: u32 = WM_APP + 2;
 const CLOSE_EVENTS: u32 = WM_APP + 6;
 /// Posted to the pump to run a modal shell dialog outside `APP.borrow_mut()`.
 const DIALOG_EVENTS: u32 = WM_APP + 8;
+/// Posted to the pump to track a native popup menu outside `APP.borrow_mut()`.
+const MENU_EVENTS: u32 = WM_APP + 9;
 /// The pump's tick while there is work to poll.
 const PUMP_MS: u32 = 15;
 /// Idle ticks before the pump stops its timer. Any message, turn or
@@ -82,6 +85,8 @@ struct App {
     close_requests: VecDeque<(Key, usize)>,
     dialogs: VecDeque<crate::effects::ModalDialog>,
     dialog_active: bool,
+    pending_menu: Option<PendingMenu>,
+    menu_active: bool,
     input: InputState,
     quit_posted: bool,
     effects: Effects,
@@ -128,6 +133,8 @@ impl App {
             close_requests: VecDeque::new(),
             dialogs: VecDeque::new(),
             dialog_active: false,
+            pending_menu: None,
+            menu_active: false,
             input: InputState::default(),
             quit_posted: false,
             effects,
@@ -717,6 +724,7 @@ impl App {
             self.clear_input();
             self.close_requests.clear();
             self.dialogs.clear();
+            self.pending_menu = None;
             if !self.quit_posted {
                 self.quit_posted = true;
                 // SAFETY: The host owns the UI thread queue, and there are no app surfaces.
@@ -799,6 +807,29 @@ impl App {
         use crate::view::Control;
         let (event_name, value) = match (view_kind, u32::from(notification)) {
             (Control::Edit | Control::TextArea, EN_CHANGE) => ("input", surface.input(key)),
+            (Control::SearchBox, EN_CHANGE) => {
+                let value = surface.input(key);
+                if let Some(surface) = self.surface.at_mut(selected) {
+                    surface.search_box_sync_ui(key);
+                }
+                ("input", value)
+            }
+            (Control::SearchBox, EN_SETFOCUS | EN_KILLFOCUS) => {
+                if let Some(surface) = self.surface.at_mut(selected) {
+                    surface.search_box_sync_ui(key);
+                }
+                return Ok(());
+            }
+            (Control::SearchBox, BN_CLICKED) if surface.is_search_clear(key, control) => {
+                let cleared = self
+                    .surface
+                    .at_mut(selected)
+                    .is_some_and(|surface| surface.search_box_clear(key));
+                if cleared {
+                    return self.control_event(key, "input", String::new());
+                }
+                return Ok(());
+            }
             (Control::Button, BN_CLICKED) => {
                 if let Some(text) = self.tree.node(key).attr("host-copy") {
                     if surface.spec_disabled(key)? || self.window_blocked(selected) {
@@ -811,6 +842,21 @@ impl App {
                     return self.control_event(key, "host-copy-result", report.into());
                 }
                 ("click", String::new())
+            }
+            (Control::MenuButton, BN_CLICKED) => {
+                self.open_menu_button(key);
+                return Ok(());
+            }
+            (Control::Link, BN_CLICKED) => ("click", String::new()),
+            (Control::Expander, BN_CLICKED) => {
+                let next = !surface.expander_expanded(key).unwrap_or(false);
+                ("change", next.to_string())
+            }
+            (Control::InfoBar, BN_CLICKED) => {
+                let Some(event) = surface.info_bar_button(key, control) else {
+                    return Ok(());
+                };
+                (event, String::new())
             }
             (
                 Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox,
@@ -881,6 +927,78 @@ impl App {
             // SAFETY: The pump HWND is live for the lifetime of `App`.
             unsafe { PostMessageW(self.pump.0, DIALOG_EVENTS, 0, 0) };
         }
+    }
+
+    fn queue_menu(&mut self, menu: PendingMenu) {
+        if self.exited()
+            || self.driven
+            || self.menu_active
+            || self.dialog_active
+            || menu.items.is_empty()
+        {
+            return;
+        }
+        self.pending_menu = Some(menu);
+        // SAFETY: The pump HWND is live for the lifetime of `App`.
+        unsafe { PostMessageW(self.pump.0, MENU_EVENTS, 0, 0) };
+    }
+
+    fn open_menu_button(&mut self, key: Key) {
+        let selected = self.surface.selected();
+        if self.window_blocked(selected) {
+            return;
+        }
+        let Some(owner_hwnd) = self.surface.handle(selected) else {
+            return;
+        };
+        let Some((anchor, align_right)) = self
+            .surface
+            .at(selected)
+            .and_then(|surface| surface.menu_button_anchor(key))
+        else {
+            return;
+        };
+        let items = menu::read_menu_items(&self.tree, key);
+        if items.is_empty() {
+            return;
+        }
+        self.queue_menu(PendingMenu {
+            owner_surface: selected,
+            owner_hwnd,
+            source_key: key,
+            anchor,
+            align_right,
+            items,
+        });
+    }
+
+    fn open_context_menu(&mut self, id: Key, target_hwnd: HWND, screen_pt: POINT) -> bool {
+        if self.window_blocked(id) {
+            return false;
+        }
+        let Some(owner_hwnd) = self.surface.handle(id) else {
+            return false;
+        };
+        let Some((menu_key, anchor, align_right)) = self
+            .surface
+            .at(id)
+            .and_then(|surface| surface.context_menu_target(&self.tree, target_hwnd, screen_pt))
+        else {
+            return false;
+        };
+        let items = menu::read_menu_items(&self.tree, menu_key);
+        if items.is_empty() {
+            return false;
+        }
+        self.queue_menu(PendingMenu {
+            owner_surface: id,
+            owner_hwnd,
+            source_key: menu_key,
+            anchor,
+            align_right,
+            items,
+        });
+        true
     }
 
     fn reconcile_calendars(&mut self) -> Result<()> {
@@ -1788,6 +1906,23 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
             }
             return Ok((owner, false, true));
         }
+        if message.message == WM_SYSKEYDOWN
+            && message.wParam as u16 == VK_DOWN
+            && message.lParam & (1 << 29) != 0
+            && message.lParam & (1 << 30) == 0
+        {
+            // SAFETY: Query the focus on this UI thread.
+            let focus = unsafe { GetFocus() };
+            if let Some(key) = app.surface.at(id).and_then(|s| s.key(focus))
+                && app
+                    .surface
+                    .at(id)
+                    .is_some_and(|s| s.kind(key) == crate::view::Control::MenuButton)
+            {
+                app.open_menu_button(key);
+                return Ok((owner, false, true));
+            }
+        }
         if app.surface_key(message)? {
             return Ok((owner, false, true));
         }
@@ -1808,6 +1943,43 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 || modal::has_open_popup(focus))
         {
             return Ok((owner, true, false));
+        }
+        if plain
+            && message.lParam & (1 << 30) == 0
+            && let Some(focused_key) = app.surface.at(id).and_then(|s| s.key(focus))
+        {
+            use crate::view::Control;
+            let focused_kind = app.surface.at(id).map(|s| s.kind(focused_key));
+            match (focused_kind, key) {
+                (Some(Control::MenuButton), VK_RETURN | VK_DOWN) => {
+                    app.open_menu_button(focused_key);
+                    return Ok((owner, false, true));
+                }
+                (Some(Control::Link | Control::Expander), VK_RETURN) => {
+                    app.command(focus, BN_CLICKED as u16)?;
+                    return Ok((owner, false, true));
+                }
+                (Some(Control::SearchBox), VK_ESCAPE) => {
+                    let cleared = app
+                        .surface
+                        .at_mut(id)
+                        .is_some_and(|s| s.search_box_clear(focused_key));
+                    if cleared {
+                        app.control_event(focused_key, "input", String::new())?;
+                        return Ok((owner, false, true));
+                    }
+                }
+                (Some(Control::SearchBox), VK_RETURN) => {
+                    let text = app
+                        .surface
+                        .at(id)
+                        .map(|s| s.input(focused_key))
+                        .unwrap_or_default();
+                    app.deliver_control_event(focused_key, "submit", text)?;
+                    return Ok((owner, false, true));
+                }
+                _ => {}
+            }
         }
         if key == VK_RETURN
             && plain
@@ -1965,6 +2137,25 @@ pub(crate) unsafe extern "system" fn window_proc(
         }
         if message == WM_NOTIFY && lparam != 0 {
             let header = &*(lparam as *const NMHDR);
+            if header.code == TTN_GETDISPINFOW {
+                let filled = APP.with(|state| {
+                    let state = state.try_borrow().ok()?;
+                    let app = state.as_ref()?;
+                    let id = app.surface.for_handle(hwnd)?;
+                    let surface = app.surface.at(id)?;
+                    let tip = surface.toolbar_tooltip(header.idFrom as u16)?;
+                    let info = &mut *(lparam as *mut NMTTDISPINFOW);
+                    let encoded = wide(tip);
+                    let max_len = info.szText.len().saturating_sub(1);
+                    let copy_len = encoded.len().saturating_sub(1).min(max_len);
+                    info.szText[..copy_len].copy_from_slice(&encoded[..copy_len]);
+                    info.szText[copy_len] = 0;
+                    Some(())
+                });
+                if filled.is_some() {
+                    return 0;
+                }
+            }
             if header.code == NM_CUSTOMDRAW
                 && let Some(result) = crate::theme::custom_draw(lparam)
             {
@@ -1990,9 +2181,14 @@ pub(crate) unsafe extern "system" fn window_proc(
             run_queued_dialogs(hwnd);
             return 0;
         }
+        if message == MENU_EVENTS {
+            run_pending_menu(hwnd);
+            return 0;
+        }
         match message {
             WM_CLOSE
             | WM_COMMAND
+            | WM_CONTEXTMENU
             | WM_NOTIFY
             | REPORT_EVENTS
             | GRID_EVENTS
@@ -2107,6 +2303,16 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 app.toolbar_command(source, wparam as u16)?;
                             } else {
                                 app.command(source, notification)?;
+                            }
+                        }
+                        WM_CONTEXTMENU if !app.driven => {
+                            let target = wparam as HWND;
+                            let screen_pt = POINT {
+                                x: (lparam as i16) as i32,
+                                y: ((lparam >> 16) as i16) as i32,
+                            };
+                            if !app.open_context_menu(id, target, screen_pt) {
+                                return Ok(false);
                             }
                         }
                         APPLY_PENDING_EDIT => {
@@ -2325,6 +2531,63 @@ fn run_queued_dialogs(hwnd: HWND) {
     }
 }
 
+fn run_pending_menu(hwnd: HWND) {
+    let pending = APP.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            // Re-post so a re-entrant MENU_EVENTS never gets lost.
+            // SAFETY: `hwnd` is the pump window receiving `MENU_EVENTS`.
+            unsafe { PostMessageW(hwnd, MENU_EVENTS, 0, 0) };
+            return None;
+        };
+        let app = state.as_mut()?;
+        if app.pump.0 != hwnd || app.menu_active || app.exited() {
+            return None;
+        }
+        let pending = app.pending_menu.take()?;
+        app.cancel_drag();
+        app.menu_active = true;
+        Some(pending)
+    });
+    let Some(pending) = pending else {
+        return;
+    };
+    let chosen = match PopupMenu::build(&pending.items) {
+        Ok(popup) => Ok(popup.track(pending.owner_hwnd, pending.anchor, pending.align_right)),
+        Err(error) => Err(error),
+    };
+    let result = APP.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return Ok(());
+        };
+        let Some(app) = state.as_mut() else {
+            return Ok(());
+        };
+        app.menu_active = false;
+        if app.exited() {
+            return Ok(());
+        }
+        let chosen_id = chosen?;
+        if let Some(item_node) =
+            menu::validate_choice(&app.tree, pending.source_key, &pending.items, chosen_id)
+            && app.select_key(pending.source_key)
+            && app.surface.selected() == pending.owner_surface
+            && let Some((node, listener)) = app.tree.mounted_event(item_node, "select")
+        {
+            app.deliver(Event::Turn {
+                node,
+                handler: listener.handler,
+                payload: Vec::new(),
+            })?;
+            app.drain_private()?;
+            app.wake();
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        fail_thread(error);
+    }
+}
+
 /// Resolve the innermost `FileDropTarget` HWND under `client_pt` and whether
 /// `window` accepts a file drop there. Called by the OLE `IDropTarget` on the
 /// UI thread during `DragEnter` / `DragOver`.
@@ -2452,6 +2715,8 @@ mod turn_tests {
             close_requests: VecDeque::new(),
             dialogs: VecDeque::new(),
             dialog_active: false,
+            pending_menu: None,
+            menu_active: false,
             input: InputState::default(),
             quit_posted: false,
             effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
@@ -3201,6 +3466,8 @@ mod turn_tests {
             close_requests: VecDeque::new(),
             dialogs: VecDeque::new(),
             dialog_active: false,
+            pending_menu: None,
+            menu_active: false,
             input: InputState::default(),
             quit_posted: false,
             effects: Effects::new(send, Declarations::default()).unwrap(),
@@ -3882,6 +4149,169 @@ mod turn_tests {
         assert!(
             window_text(date_hwnd).contains("2026"),
             "CivilEdit should reconcile to the deferred controlled date after IME ends"
+        );
+    }
+
+    #[test]
+    fn link_expander_info_bar_search_box_and_menu_button_dispatch_interactions() {
+        use crate::win32::{set_text, window_text};
+        use crate::wire_builder::Commands;
+
+        let (mut app, _send) = scripted_app();
+        app.driven = false;
+        let received = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u32, Vec<u8>)>::new()));
+        app.script = Some(Box::new({
+            let received = received.clone();
+            move |event| {
+                if let Event::Turn {
+                    handler, payload, ..
+                } = event
+                {
+                    received.borrow_mut().push((*handler, payload.clone()));
+                }
+                vec![0]
+            }
+        }));
+
+        let mut mount = Commands::new();
+        mount
+            // Link (500)
+            .element(500, 3, 0, "ui-link")
+            .text(501, 500, 0, "Learn more")
+            .listen_with(500, 1001, "click", 10, 0)
+            // Expander (510)
+            .element(510, 3, 0, "ui-expander")
+            .attr(510, "title", Some("Advanced"))
+            .attr(510, "expanded", Some("false"))
+            .listen_with(510, 1002, "change", 5, 0)
+            .element(511, 510, 0, "ui-text")
+            .text(512, 511, 0, "Hidden")
+            // InfoBar (520)
+            .element(520, 3, 0, "ui-info-bar")
+            .attr(520, "severity", Some("warning"))
+            .attr(520, "title", Some("Warn"))
+            .attr(520, "has-action", Some("true"))
+            .attr(520, "action-label", Some("Fix"))
+            .attr(520, "dismissible", Some("true"))
+            .listen_with(520, 1003, "click", 10, 0)
+            .listen_with(520, 1004, "dismiss", 1, 0)
+            // SearchBox (530)
+            .element(530, 3, 0, "ui-search-box")
+            .attr(530, "label", Some("Filter"))
+            .attr(530, "value", Some("hello"))
+            .listen_with(530, 1005, "input", 1, 0)
+            .listen_with(530, 1006, "submit", 1, 0)
+            // MenuButton (540)
+            .element(540, 3, 0, "ui-menu-button")
+            .attr(540, "title", Some("More"))
+            .element(541, 540, 0, "ui-menu-item")
+            .attr(541, "menu-key", Some("rename"))
+            .attr(541, "label", Some("Rename"))
+            .listen_with(541, 1007, "select", 1, 0)
+            // Toolbar with tooltip (550)
+            .element(550, 3, 0, "ui-toolbar")
+            .attr(550, "label", Some("Main"))
+            .element(551, 550, 0, "ui-toolbar-button")
+            .attr(551, "command-key", Some("run"))
+            .attr(551, "tooltip", Some("Run build"))
+            .text(552, 551, 0, "Run");
+        let mut batch = vec![0];
+        batch.extend_from_slice(mount.bytes());
+        app.apply(&batch).unwrap();
+
+        let root = crate::wire::ROOT;
+        let link_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(app.tree.key(500).unwrap())
+            .unwrap();
+        let exp_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(app.tree.key(510).unwrap())
+            .unwrap();
+        let bar_key = app.tree.key(520).unwrap();
+        let (action_hwnd, dismiss_hwnd) = app
+            .surface
+            .at(root)
+            .unwrap()
+            .info_bar_handles(bar_key)
+            .unwrap();
+        let search_key = app.tree.key(530).unwrap();
+        let search_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(search_key)
+            .unwrap();
+        let (_, clear_hwnd) = app
+            .surface
+            .at(root)
+            .unwrap()
+            .search_box_handles(search_key)
+            .unwrap();
+        let menu_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(app.tree.key(540).unwrap())
+            .unwrap();
+        let tb_btn_key = app.tree.key(551).unwrap();
+        let (_, tb_cmd_id) = app
+            .surface
+            .at(root)
+            .unwrap()
+            .toolbar_command(tb_btn_key)
+            .unwrap();
+
+        // 1. Toolbar tooltip lookup works for command ID.
+        assert_eq!(
+            app.surface.at(root).unwrap().toolbar_tooltip(tb_cmd_id),
+            Some("Run build")
+        );
+
+        // 2. Link click delivers handler 1001.
+        app.command(link_hwnd, BN_CLICKED as u16).unwrap();
+        assert_eq!(received.borrow().last().map(|(h, _)| *h), Some(1001));
+
+        // 3. Expander click toggles false -> true (handler 1002, payload [1]).
+        app.command(exp_hwnd, BN_CLICKED as u16).unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1002, vec![1])));
+
+        // 4. InfoBar action & dismiss buttons fire handlers 1003 and 1004.
+        app.command(action_hwnd.unwrap(), BN_CLICKED as u16)
+            .unwrap();
+        assert_eq!(received.borrow().last().map(|(h, _)| *h), Some(1003));
+        app.command(dismiss_hwnd.unwrap(), BN_CLICKED as u16)
+            .unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1004, Vec::new())));
+
+        // 5. SearchBox: clicking clear button clears text and fires input("") (handler 1005).
+        assert_eq!(window_text(search_hwnd), "hello");
+        app.command(clear_hwnd, BN_CLICKED as u16).unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1005, Vec::new())));
+
+        // Typing into SearchBox + EN_CHANGE fires input with text, and submit fires handler 1006.
+        set_text(search_hwnd, "rust");
+        app.command(search_hwnd, EN_CHANGE as u16).unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1005, b"rust".to_vec())));
+        app.deliver_control_event(search_key, "submit", "rust".into())
+            .unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1006, b"rust".to_vec())));
+
+        // 6. MenuButton click queues a PendingMenu (without blocking or borrowing).
+        app.command(menu_hwnd, BN_CLICKED as u16).unwrap();
+        let pending = app
+            .pending_menu
+            .take()
+            .expect("menu button should queue PendingMenu");
+        assert_eq!(pending.items.len(), 1);
+        assert_eq!(pending.items[0].key, "rename");
+        assert_eq!(
+            menu::validate_choice(&app.tree, pending.source_key, &pending.items, 1),
+            Some(app.tree.key(541).unwrap())
         );
     }
 }
