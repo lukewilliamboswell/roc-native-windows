@@ -503,7 +503,7 @@ impl App {
         for (op, id) in references {
             if let Some(key) = self.tree.reference(id)
                 && let Some(owner) = self.surface.for_key(key)
-                && !self.surface.blocked(owner)
+                && !self.window_blocked(owner)
                 && let Some(surface) = self.surface.at_mut(owner)
             {
                 surface.reference(&self.tree, op, key)?;
@@ -633,23 +633,23 @@ impl App {
             .flatten()
     }
 
+    fn window_blocked(&self, id: Key) -> bool {
+        self.surface.blocked(id) || self.calendars.contains_key(&id)
+    }
+
     fn select_key(&mut self, key: Key) -> bool {
         self.surface_for_key(key)
-            .is_some_and(|id| !self.surface.blocked(id) && self.surface.select(id))
+            .is_some_and(|id| !self.window_blocked(id) && self.surface.select(id))
     }
 
     fn select_message(&mut self, handle: HWND) -> bool {
         self.surface
             .for_handle(handle)
-            .is_some_and(|id| self.select_surface(id).is_ok())
+            .is_some_and(|id| !self.window_blocked(id) && self.select_surface(id).is_ok())
     }
 
     fn request_close(&mut self, id: Key) -> Result<()> {
-        let Some(hwnd) = self
-            .surface
-            .handle(id)
-            .filter(|_| !self.surface.blocked(id))
-        else {
+        let Some(hwnd) = self.surface.handle(id).filter(|_| !self.window_blocked(id)) else {
             return Ok(());
         };
         let request = (id, hwnd as usize);
@@ -665,8 +665,12 @@ impl App {
 
     fn drain_closes(&mut self) -> Result<()> {
         while let Some((id, address)) = self.close_requests.pop_front() {
+            if self.exited() {
+                self.close_requests.clear();
+                break;
+            }
             if self.surface.handle(id).map(|hwnd| hwnd as usize) != Some(address)
-                || self.surface.blocked(id)
+                || self.window_blocked(id)
                 || self.select_surface(id).is_err()
             {
                 continue;
@@ -683,6 +687,9 @@ impl App {
                     }
                 }
                 Some(None) => {
+                    for (_, calendar) in std::mem::take(&mut self.calendars) {
+                        calendar.close(false);
+                    }
                     self.surface.shutdown();
                     self.finish_exit();
                 }
@@ -697,10 +704,13 @@ impl App {
     }
 
     fn finish_exit(&mut self) {
-        if self.exited() && !self.quit_posted {
-            self.quit_posted = true;
-            // SAFETY: The host owns the UI thread queue, and there are no app surfaces.
-            unsafe { PostQuitMessage(0) };
+        if self.exited() {
+            self.close_requests.clear();
+            if !self.quit_posted {
+                self.quit_posted = true;
+                // SAFETY: The host owns the UI thread queue, and there are no app surfaces.
+                unsafe { PostQuitMessage(0) };
+            }
         }
     }
 
@@ -780,7 +790,7 @@ impl App {
             (Control::Edit | Control::TextArea, EN_CHANGE) => ("input", surface.input(key)),
             (Control::Button, BN_CLICKED) => {
                 if let Some(text) = self.tree.node(key).attr("host-copy") {
-                    if surface.spec_disabled(key)? || self.surface.blocked(selected) {
+                    if surface.spec_disabled(key)? || self.window_blocked(selected) {
                         return Ok(());
                     }
                     let Some(owner) = self.surface.handle(selected) else {
@@ -884,7 +894,7 @@ impl App {
             return Ok(());
         };
         let surface = self.surface.selected();
-        if self.calendars.contains_key(&surface) || self.surface.blocked(surface) {
+        if self.window_blocked(surface) {
             return Ok(());
         }
         if !composing(origin.edit) {
@@ -1743,13 +1753,15 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
             };
             return Ok((dialog, false, handled));
         }
-        if !app.select_message(message.hwnd) {
+        let Some(id) = app.surface.for_handle(message.hwnd) else {
             return Ok(unrelated);
-        }
-        let id = app.surface.selected();
+        };
         let owner = app.surface.handle(id).expect("native route is mounted");
-        if app.surface.blocked(id) || app.calendars.contains_key(&id) {
+        if app.window_blocked(id) {
             return Ok((owner, false, true));
+        }
+        if app.select_surface(id).is_err() {
+            return Ok(unrelated);
         }
         if message.message == WM_SYSKEYDOWN
             && message.wParam as u16 == VK_F4
@@ -2048,11 +2060,11 @@ pub(crate) unsafe extern "system" fn window_proc(
                         // Let standard controls and dialogs refresh their native theme resources.
                         return Ok(false);
                     }
-                    if !app.select_message(hwnd) {
+                    let Some(id) = app.surface.for_handle(hwnd) else {
                         return Ok(false);
-                    }
-                    let id = app.surface.selected();
-                    if (app.surface.blocked(id) || app.calendars.contains_key(&id))
+                    };
+                    let blocked = app.window_blocked(id);
+                    if blocked
                         && matches!(
                             message,
                             WM_CLOSE
@@ -2065,6 +2077,9 @@ pub(crate) unsafe extern "system" fn window_proc(
                         )
                     {
                         return Ok(true);
+                    }
+                    if !blocked && app.select_surface(id).is_err() {
+                        return Ok(false);
                     }
                     match message {
                         WM_CLOSE => app.request_close(id)?,
@@ -2084,7 +2099,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                             if let Some(surface) = app.surface.at_mut(id) {
                                 surface.settle_edit(handle);
                             }
-                            if GetFocus() != handle && !composing(handle) {
+                            if !blocked && GetFocus() != handle && !composing(handle) {
                                 app.commit_civil(handle)?;
                             }
                         }
@@ -2262,7 +2277,7 @@ pub(crate) fn ole_drag_over(window: HWND, client_pt: POINT) -> (Option<HWND>, bo
         let Some(id) = app.surface.for_handle(window) else {
             return (None, false);
         };
-        if app.surface.blocked(id) || app.calendars.contains_key(&id) {
+        if app.window_blocked(id) {
             return (None, false);
         }
         let Some(surface) = app.surface.at(id) else {
@@ -2292,7 +2307,7 @@ pub(crate) fn ole_drop_files(window: HWND, client_pt: POINT, paths: Vec<PathBuf>
             return Ok(false);
         }
         let id = app.surface.selected();
-        if app.surface.blocked(id) || app.calendars.contains_key(&id) {
+        if app.window_blocked(id) {
             return Ok(false);
         }
         app.dropped(Some(client_pt), paths)?;
@@ -3093,5 +3108,177 @@ mod turn_tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn selected_surface_never_stays_on_modal_blocked_owner() {
+        use crate::wire_builder::Commands;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        register_test_class();
+        let window = create_window("managed").unwrap();
+        let pump = create_pump().unwrap();
+        let (send, incoming) = channel();
+        let mut app = App {
+            engine: Engine::default(),
+            tree: Tree::new(),
+            calendars: BTreeMap::new(),
+            surface: SurfaceRegistry::new(
+                window,
+                "managed".into(),
+                true,
+                DisplayPreferences {
+                    text_scale: 1.0,
+                    animations: false,
+                },
+            ),
+            pump,
+            close_requests: VecDeque::new(),
+            dialogs: VecDeque::new(),
+            dialog_active: false,
+            input: InputState::default(),
+            quit_posted: false,
+            effects: Effects::new(send, Declarations::default()).unwrap(),
+            rasters: RasterBridge::default(),
+            incoming,
+            private: VecDeque::new(),
+            opportunity: None,
+            report_selection: BTreeSet::new(),
+            report_actions: VecDeque::new(),
+            grid_intents: VecDeque::new(),
+            focus_departures: BTreeSet::new(),
+            driven: true,
+            display_settings: DisplaySettings::new(),
+            coalescing: false,
+            unsynced: false,
+            pump_armed: true,
+            idle_ticks: 0,
+            sentry: None,
+            script: Some(Box::new(|_| vec![0])),
+        };
+
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch).unwrap();
+        };
+
+        let mut mount = Commands::new();
+        mount
+            .element(1, 0, 0, "ui-windows")
+            .element(10, 1, 0, "ui-window")
+            .listen(10, 10, "close-request")
+            .element(11, 10, 0, "ui-window-content")
+            .element(12, 11, 0, "ui-vstack")
+            .element(20, 1, 0, "ui-window")
+            .listen(20, 20, "close-request")
+            .element(21, 20, 0, "ui-window-content")
+            .element(22, 21, 0, "ui-vstack");
+        apply_cmds(&mut app, mount);
+
+        let w1 = app.tree.key(10).unwrap();
+        let w2 = app.tree.key(20).unwrap();
+        let w1_hwnd = app.surface.handle(w1).unwrap();
+        app.select_surface(w1).unwrap();
+        assert_eq!(app.surface.selected(), w1);
+
+        // Opening a modal dialog on selected W1 moves selection off blocked W1 onto D1.
+        let mut open_modal = Commands::new();
+        open_modal
+            .element(30, 12, 0, "ui-dialog")
+            .attr(30, "dialog-title", Some("Confirm"))
+            .listen(30, 30, "close-request")
+            .element(31, 30, 0, "ui-dialog-content")
+            .element(32, 31, 0, "ui-text");
+        apply_cmds(&mut app, open_modal);
+
+        let d1 = app.tree.key(30).unwrap();
+        let d1_hwnd = app.surface.handle(d1).unwrap();
+        assert_eq!(app.surface.selected(), d1);
+        assert!(app.surface.blocked(w1));
+        assert_eq!(unsafe { IsWindowEnabled(w1_hwnd) }, 0);
+        assert_ne!(unsafe { IsWindowEnabled(d1_hwnd) }, 0);
+
+        // Selecting W2 and then unmounting W2 while W1 is blocked by D1 must select D1, not W1.
+        app.select_surface(w2).unwrap();
+        assert_eq!(app.surface.selected(), w2);
+        let mut close_w2 = Commands::new();
+        close_w2.remove(20);
+        apply_cmds(&mut app, close_w2);
+        assert_eq!(app.surface.selected(), d1);
+        assert!(!app.surface.blocked(app.surface.selected()));
+
+        // Remount W2 as another window, keep D1 selected, then close D1:
+        // selection returns to D1's restored owner W1 and re-enables W1.
+        let mut remount_w2 = Commands::new();
+        remount_w2
+            .element(40, 1, 0, "ui-window")
+            .listen(40, 40, "close-request")
+            .element(41, 40, 0, "ui-window-content")
+            .element(42, 41, 0, "ui-vstack");
+        apply_cmds(&mut app, remount_w2);
+        assert_eq!(app.surface.selected(), d1);
+
+        let mut close_d1 = Commands::new();
+        close_d1.remove(30);
+        apply_cmds(&mut app, close_d1);
+        assert_eq!(app.surface.selected(), w1);
+        assert!(!app.surface.blocked(w1));
+        assert_ne!(unsafe { IsWindowEnabled(w1_hwnd) }, 0);
+    }
+
+    #[test]
+    fn queued_close_request_is_skipped_while_calendar_is_open() {
+        use crate::wire_builder::Commands;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        let (mut app, _send) = scripted_app();
+        let mut cmds = Commands::new();
+        cmds.element(500, 3, 0, "ui-date-picker")
+            .attr(500, "value", Some("2026-04-05"))
+            .listen(500, 50, "change");
+        let mut batch = vec![0];
+        batch.extend_from_slice(cmds.bytes());
+        app.apply(&batch).unwrap();
+
+        let root = crate::wire::ROOT;
+        let root_hwnd = app.surface.handle(root).unwrap();
+        let surface = app.surface.at(root).unwrap();
+        let mut button = null_mut();
+        // SAFETY: Enumerates child HWNDs owned by this thread's test window.
+        let mut child = unsafe { GetWindow(root_hwnd, GW_CHILD) };
+        while !child.is_null() {
+            if surface.calendar_origin(child).is_some() {
+                button = child;
+                break;
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+        assert!(!button.is_null(), "expected date-picker calendar button");
+
+        // Queue a pending WM_CLOSE before the calendar opens on the same window.
+        app.close_requests.push_back((root, root_hwnd as usize));
+        app.open_calendar(button).unwrap();
+        assert!(app.calendars.contains_key(&root));
+        assert_eq!(unsafe { IsWindowEnabled(root_hwnd) }, 0);
+
+        // Draining close_requests or requesting close while calendar is open must not
+        // shut down the window or orphan the calendar.
+        app.drain_closes().unwrap();
+        app.request_close(root).unwrap();
+        assert!(!app.exited());
+        assert!(app.calendars.contains_key(&root));
+        assert!(app.close_requests.is_empty());
+
+        // Dismissing the calendar re-enables the owner so a subsequent close exits cleanly.
+        assert!(app.calendar_action(root, CalendarAction::Close).unwrap());
+        assert!(app.calendars.is_empty());
+        assert_ne!(unsafe { IsWindowEnabled(root_hwnd) }, 0);
+
+        app.request_close(root).unwrap();
+        assert!(app.exited());
+        assert!(app.quit_posted);
+        assert!(app.calendars.is_empty());
+        assert!(app.close_requests.is_empty());
     }
 }

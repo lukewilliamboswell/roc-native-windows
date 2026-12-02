@@ -723,6 +723,9 @@ mod native {
 
     impl Drop for Mounted {
         fn drop(&mut self) {
+            if let Some(modal) = &mut self.modal {
+                modal.release_owner();
+            }
             if let Some(taskbar) = &mut self.taskbar {
                 taskbar.clear();
             }
@@ -844,6 +847,10 @@ mod native {
                 .iter()
                 .filter_map(|wanted| wanted.owner)
                 .collect();
+            let previous_owner = self
+                .mounted
+                .get(&self.selected)
+                .and_then(|entry| entry.declaration.owner);
             let mut removed = self
                 .order
                 .iter()
@@ -971,8 +978,20 @@ mod native {
             }
             if self.order.is_empty() {
                 self.exited = true;
-            } else if !self.mounted.contains_key(&self.selected) {
-                self.selected = self.order[0];
+            } else if !self.mounted.contains_key(&self.selected) || self.blocked(self.selected) {
+                self.selected = self
+                    .mounted
+                    .iter()
+                    .find_map(|(&id, entry)| {
+                        (entry.declaration.owner == Some(self.selected)).then_some(id)
+                    })
+                    .or_else(|| {
+                        previous_owner.filter(|&owner| {
+                            self.mounted.contains_key(&owner) && !self.blocked(owner)
+                        })
+                    })
+                    .or_else(|| self.order.iter().copied().find(|&id| !self.blocked(id)))
+                    .unwrap_or(self.order[0]);
             }
 
             for (guard, focus) in restore {
@@ -1166,7 +1185,10 @@ mod native {
             for id in ids {
                 if let Some(mut entry) = self.mounted.remove(&id) {
                     self.handles.remove(&(entry.window.0 as usize));
-                    let guard = entry.modal.take();
+                    let mut guard = entry.modal.take();
+                    if let Some(guard) = &mut guard {
+                        guard.release_owner();
+                    }
                     drop(entry);
                     if let Some(guard) = guard {
                         guard.finish(false);
