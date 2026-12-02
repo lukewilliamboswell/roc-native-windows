@@ -255,6 +255,10 @@ pub(crate) enum ModalDialog {
         len: u64,
         name: String,
     },
+    SaveError {
+        owner: HWND,
+        message: String,
+    },
 }
 
 pub(crate) struct FileHandles(Vec<u64>);
@@ -296,13 +300,20 @@ impl ModalDialog {
     pub(crate) fn ask_id(&self) -> Option<u32> {
         match *self {
             Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } => Some(id),
-            Self::Open { .. } | Self::Folder { .. } | Self::Save { .. } => None,
+            Self::Open { .. }
+            | Self::Folder { .. }
+            | Self::Save { .. }
+            | Self::SaveError { .. } => None,
         }
     }
 
     /// Run a modal shell dialog on the UI thread with no `App` borrow held,
     /// so paint, resize, timer, and sibling-window messages stay responsive.
     pub(crate) fn run(self) -> Result<ModalOutcome> {
+        if let Self::SaveError { owner, message } = self {
+            show_save_error(owner, &message);
+            return Ok(ModalOutcome::Canceled);
+        }
         let operations = file_operations()?;
         match self {
             Self::Open {
@@ -412,8 +423,17 @@ impl ModalDialog {
                 Some(job) => ModalOutcome::Save { owner, job },
                 None => ModalOutcome::Canceled,
             }),
+            Self::SaveError { .. } => unreachable!(),
         }
     }
+}
+
+fn show_save_error(owner: HWND, message: &str) {
+    // The owner may have closed while the copy ran; an unowned
+    // message box still tells the user the file was not saved.
+    // SAFETY: IsWindow accepts any handle value, including stale ones.
+    let live = unsafe { IsWindow(owner) } != 0;
+    pickers::save_error(if live { owner } else { null_mut() }, message);
 }
 
 pub(crate) fn take_drop(drop: HDROP) -> Option<DroppedPaths> {
@@ -547,6 +567,9 @@ pub(crate) struct Effects {
     /// be written in full instead of leaving it truncated.
     save_threads: Vec<std::thread::JoinHandle<()>>,
     queued: VecDeque<Queued>,
+    /// Currently open modal picker ask `(id, cancelled)`, so opcode 14 can
+    /// suppress its delivery and discard any minted handles when it returns.
+    active_modal_ask: Option<(u32, bool)>,
     spec: Option<SpecState>,
 }
 
@@ -574,6 +597,7 @@ impl Effects {
             saved: mpsc::channel(),
             save_threads: Vec::new(),
             queued: VecDeque::new(),
+            active_modal_ask: None,
             spec: None,
         })
     }
@@ -693,7 +717,7 @@ impl Effects {
         )
     }
 
-    pub(crate) fn poll(&mut self) {
+    pub(crate) fn poll(&mut self) -> Vec<ModalDialog> {
         let now = Instant::now();
         let mut answers = Vec::new();
         self.timers.retain(|&id, timer| {
@@ -722,7 +746,7 @@ impl Effects {
             true
         });
         files::collect_released();
-        self.report_save_failures();
+        let save_errors = self.drain_save_errors();
         for (id, token, outcome) in self.completed.try_iter() {
             let Some(flight) = self
                 .flights
@@ -832,6 +856,7 @@ impl Effects {
             self.answer(id, payload);
         }
         self.start_queued();
+        save_errors
     }
 
     fn file_answer(
@@ -966,6 +991,11 @@ impl Effects {
     }
 
     pub(crate) fn cancel(&mut self, id: u32) {
+        if let Some((active_id, cancelled)) = &mut self.active_modal_ask
+            && *active_id == id
+        {
+            *cancelled = true;
+        }
         if let Some(spec) = &mut self.spec {
             spec.simulated.cancel(id);
         }
@@ -1605,7 +1635,16 @@ impl Effects {
         Ok(())
     }
 
+    pub(crate) fn begin_modal(&mut self, dialog: &ModalDialog) {
+        self.active_modal_ask = dialog.ask_id().map(|id| (id, false));
+    }
+
+    pub(crate) fn clear_active_modal(&mut self) {
+        self.active_modal_ask = None;
+    }
+
     pub(crate) fn finish_modal(&mut self, outcome: ModalOutcome) -> Result<()> {
+        let active = self.active_modal_ask.take();
         match outcome {
             ModalOutcome::Files {
                 node,
@@ -1618,6 +1657,10 @@ impl Effects {
                 record,
                 handles,
             } => {
+                if active == Some((id, true)) {
+                    // Dropping `handles` releases any minted entries cleanly.
+                    return Ok(());
+                }
                 let handles = handles.take();
                 if handles.is_empty() {
                     self.answer(id, record);
@@ -1792,20 +1835,50 @@ impl Effects {
         }
     }
 
-    fn report_save_failures(&self) {
-        for (owner, error) in self.saved.1.try_iter() {
+    fn drain_save_errors(&self) -> Vec<ModalDialog> {
+        let mut dialogs = Vec::new();
+        for (owner, message) in self.saved.1.try_iter() {
             if self.spec.is_some() {
-                eprintln!("spec save failed: {error}");
+                eprintln!("spec save failed: {message}");
                 continue;
             }
-            // The owner may have closed while the copy ran; an unowned
-            // message box still tells the user the file was not saved.
-            let owner = owner as HWND;
-            // SAFETY: IsWindow accepts any handle value, including stale ones.
-            let live = unsafe { IsWindow(owner) } != 0;
-            pickers::save_error(if live { owner } else { null_mut() }, &error);
+            dialogs.push(ModalDialog::SaveError {
+                owner: owner as HWND,
+                message,
+            });
         }
+        dialogs
     }
+
+    #[cfg(test)]
+    pub(crate) fn queue_save_failure_for_test(&self, owner: HWND, message: String) {
+        let _ = self.saved.0.send((owner as usize, message));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_ask_files_outcome(id: u32, path: PathBuf) -> (ModalOutcome, Vec<u64>) {
+    let (body, handles) = files::selection(vec![path]).expect("mint test file handle");
+    let tokens = handles.clone();
+    let record = service_answer(true, 75, handles.len(), &body);
+    (
+        ModalOutcome::AskFiles {
+            id,
+            record,
+            handles: FileHandles(handles),
+        },
+        tokens,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn file_handle_live(token: u64) -> bool {
+    files::resolve(token).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) fn discard_test_file_handles(tokens: Vec<u64>) {
+    files::discard_entries(tokens);
 }
 
 impl Drop for Effects {
@@ -1818,7 +1891,11 @@ impl Drop for Effects {
         for thread in self.save_threads.drain(..) {
             let _ = thread.join();
         }
-        self.report_save_failures();
+        for dialog in self.drain_save_errors() {
+            if let ModalDialog::SaveError { owner, message } = dialog {
+                show_save_error(owner, &message);
+            }
+        }
         files::collect_released();
     }
 }
