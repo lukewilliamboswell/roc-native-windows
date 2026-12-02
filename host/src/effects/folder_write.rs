@@ -56,6 +56,7 @@ pub(super) fn error_tag(kind: u16) -> u16 {
 pub(super) struct Request {
     folder: Arc<Folder>,
     operation: Operation,
+    reservation: Option<files::HandleReservation>,
 }
 
 enum Operation {
@@ -106,9 +107,13 @@ impl Request {
                 let Some(folder) = resolve_folder(handles[0], start, len) else {
                     return Ok(Err(WriteError::Unavailable));
                 };
+                let Some(reservation) = files::reserve_handle() else {
+                    return Ok(Err(WriteError::Unavailable));
+                };
                 Ok(Ok(Self {
                     folder,
                     operation: Operation::CreateDir { rel_path },
+                    reservation: Some(reservation),
                 }))
             }
             54 => {
@@ -127,6 +132,9 @@ impl Request {
                 let Some(folder) = resolve_folder(handles[0], start, len) else {
                     return Ok(Err(WriteError::Unavailable));
                 };
+                let Some(reservation) = files::reserve_handle() else {
+                    return Ok(Err(WriteError::Unavailable));
+                };
                 Ok(Ok(Self {
                     folder,
                     operation: Operation::WriteBytes {
@@ -134,6 +142,7 @@ impl Request {
                         data: data.to_vec(),
                         overwrite,
                     },
+                    reservation: Some(reservation),
                 }))
             }
             55 => {
@@ -161,6 +170,9 @@ impl Request {
                 {
                     return Ok(Err(WriteError::Unreadable));
                 }
+                let Some(reservation) = files::reserve_handle() else {
+                    return Ok(Err(WriteError::Unavailable));
+                };
                 Ok(Ok(Self {
                     folder,
                     operation: Operation::WriteFile {
@@ -170,6 +182,7 @@ impl Request {
                         rel_path,
                         overwrite,
                     },
+                    reservation: Some(reservation),
                 }))
             }
             56 => {
@@ -184,6 +197,9 @@ impl Request {
                 let Some(folder) = resolve_folder(handles[0], start, len) else {
                     return Ok(Err(WriteError::Unavailable));
                 };
+                let Some(reservation) = files::reserve_handle() else {
+                    return Ok(Err(WriteError::Unavailable));
+                };
                 Ok(Ok(Self {
                     folder,
                     operation: Operation::CopyFile {
@@ -191,6 +207,7 @@ impl Request {
                         to_path,
                         overwrite,
                     },
+                    reservation: Some(reservation),
                 }))
             }
             57 => {
@@ -205,6 +222,9 @@ impl Request {
                 let Some(folder) = resolve_folder(handles[0], start, len) else {
                     return Ok(Err(WriteError::Unavailable));
                 };
+                let Some(reservation) = files::reserve_handle() else {
+                    return Ok(Err(WriteError::Unavailable));
+                };
                 Ok(Ok(Self {
                     folder,
                     operation: Operation::RenameFile {
@@ -212,6 +232,7 @@ impl Request {
                         to_path,
                         overwrite,
                     },
+                    reservation: Some(reservation),
                 }))
             }
             58 => {
@@ -227,6 +248,7 @@ impl Request {
                 Ok(Ok(Self {
                     folder,
                     operation: Operation::DeleteFile { rel_path },
+                    reservation: None,
                 }))
             }
             _ => Err(format!("unsupported folder write service kind {kind}")),
@@ -234,10 +256,14 @@ impl Request {
     }
 
     pub(super) fn run(self, stop: &AtomicBool) -> Outcome {
+        let reservation = self.reservation;
         match self.operation {
-            Operation::CreateDir { rel_path } => {
-                entry_outcome(63, 64, create_dir(&self.folder, &rel_path, stop))
-            }
+            Operation::CreateDir { rel_path } => entry_outcome(
+                63,
+                64,
+                reservation,
+                create_dir(&self.folder, &rel_path, stop),
+            ),
             Operation::WriteBytes {
                 rel_path,
                 data,
@@ -245,6 +271,7 @@ impl Request {
             } => entry_outcome(
                 65,
                 66,
+                reservation,
                 write_bytes(&self.folder, &rel_path, &data, overwrite, stop),
             ),
             Operation::WriteFile {
@@ -256,6 +283,7 @@ impl Request {
             } => entry_outcome(
                 67,
                 68,
+                reservation,
                 write_file(
                     &self.folder,
                     &source,
@@ -273,6 +301,7 @@ impl Request {
             } => entry_outcome(
                 69,
                 70,
+                reservation,
                 copy_file(&self.folder, &from_path, &to_path, overwrite, stop),
             ),
             Operation::RenameFile {
@@ -282,6 +311,7 @@ impl Request {
             } => entry_outcome(
                 71,
                 72,
+                reservation,
                 rename_file(&self.folder, &from_path, &to_path, overwrite, stop),
             ),
             Operation::DeleteFile { rel_path } => {
@@ -297,15 +327,17 @@ impl Request {
 fn entry_outcome(
     tag: u16,
     err_tag: u16,
+    reservation: Option<files::HandleReservation>,
     result: std::result::Result<Entry, WriteError>,
 ) -> Outcome {
-    match result {
-        Ok(entry) => Outcome::FolderWrite {
+    match (result, reservation) {
+        (Ok(entry), Some(reservation)) => Outcome::FolderWrite {
             tag,
-            err_tag,
             entry,
+            reservation,
         },
-        Err(code) => Outcome::Bytes(error(err_tag, code)),
+        (Ok(_), None) => Outcome::Bytes(error(err_tag, WriteError::Unavailable)),
+        (Err(code), _) => Outcome::Bytes(error(err_tag, code)),
     }
 }
 
@@ -492,7 +524,10 @@ fn rename_file(
     if overwrite {
         match to_dir.read(to_leaf_os) {
             Ok(existing) => {
-                let same = rooted::identity(&existing).ok() == rooted::identity(&source).ok();
+                let same = matches!(
+                    (rooted::identity(&existing), rooted::identity(&source)),
+                    (Ok(existing_id), Ok(source_id)) if existing_id == source_id
+                );
                 if !same {
                     rooted::single_link(&existing).map_err(map_io_error)?;
                 }
@@ -1121,7 +1156,7 @@ mod tests {
         assert_eq!(snap.string().unwrap(), "dir");
         assert_eq!(snap.string().unwrap(), "");
         assert!(snap.done());
-        let subdir_token = handles[0];
+        let subdir_token = handles.take()[0];
 
         // 54: write_bytes into returned subdir handle -> tag 65 + File handle
         let mut req = Vec::new();
@@ -1146,7 +1181,7 @@ mod tests {
         assert_eq!(snap.u64().unwrap(), 5);
         assert_eq!(snap.string().unwrap(), "hello.txt");
         assert_eq!(snap.string().unwrap(), "text/plain");
-        let file_token = handles[0];
+        let file_token = handles.take()[0];
 
         // 55: write_file from file_token slice -> tag 67 + File handle
         let mut req = Vec::new();
@@ -1177,7 +1212,7 @@ mod tests {
         let mut snap = Reader::new(body);
         assert_eq!(snap.u64().unwrap(), 3);
         assert_eq!(snap.string().unwrap(), "slice.txt");
-        files::discard_entries(handles);
+        drop(handles);
 
         // 56: copy_file -> tag 69 + File handle
         let mut req = Vec::new();
@@ -1197,7 +1232,7 @@ mod tests {
         };
         let (tag, count, _) = parse_answer(&record);
         assert_eq!((tag, count, handles.len()), (69, 1, 1));
-        files::discard_entries(handles);
+        drop(handles);
 
         // 57: rename_file -> tag 71 + File handle
         let mut req = Vec::new();
@@ -1217,7 +1252,7 @@ mod tests {
         };
         let (tag, count, _) = parse_answer(&record);
         assert_eq!((tag, count, handles.len()), (71, 1, 1));
-        files::discard_entries(handles);
+        drop(handles);
 
         // 58: delete_file -> tag 73 empty Turn, then repeat -> tag 74 [1] (NotFound)
         let mut req = Vec::new();
@@ -1241,5 +1276,79 @@ mod tests {
         assert_eq!(parse_answer(&payload), (74, 0, &[1u8][..]));
 
         files::discard_entries(vec![root_token, subdir_token, file_token]);
+    }
+
+    #[test]
+    fn folder_writes_refuse_at_handle_ceiling_without_mutating_disk() {
+        let scratch = Scratch::new("ceiling");
+        std::fs::write(scratch.0.join("keep.txt"), b"original").unwrap();
+        let (_, root_tokens) = files::folder_selection(Some(scratch.0.clone()));
+        let root_token = root_tokens[0];
+
+        let mut create_req = Vec::new();
+        create_req.extend_from_slice(&0u64.to_le_bytes());
+        create_req.extend_from_slice(&0u64.to_le_bytes());
+        crate::wire::put_str(&mut create_req, "should-not-exist");
+
+        let mut write_req = Vec::new();
+        write_req.extend_from_slice(&0u64.to_le_bytes());
+        write_req.extend_from_slice(&0u64.to_le_bytes());
+        write_req.push(1); // Overwrite
+        crate::wire::put_str(&mut write_req, "keep.txt");
+        write_req.extend_from_slice(&7u32.to_le_bytes());
+        write_req.extend_from_slice(b"clobber");
+
+        let mut delete_req = Vec::new();
+        delete_req.extend_from_slice(&0u64.to_le_bytes());
+        delete_req.extend_from_slice(&0u64.to_le_bytes());
+        crate::wire::put_str(&mut delete_req, "keep.txt");
+
+        // Saturate remaining handle slots only across synchronous Request::read calls.
+        let (create_res, write_res, delete_res) = {
+            let mut reservations = Vec::new();
+            while let Some(slot) = files::reserve_handle() {
+                reservations.push(slot);
+            }
+            let create_res = Request::read(53, &[root_token], &mut Reader::new(&create_req))
+                .unwrap()
+                .err();
+            let write_res = Request::read(54, &[root_token], &mut Reader::new(&write_req))
+                .unwrap()
+                .err();
+            let delete_res = Request::read(58, &[root_token], &mut Reader::new(&delete_req))
+                .unwrap()
+                .is_ok();
+            (create_res, write_res, delete_res)
+        };
+
+        assert_eq!(create_res, Some(WriteError::Unavailable));
+        assert_eq!(write_res, Some(WriteError::Unavailable));
+        assert!(delete_res);
+        assert!(!scratch.0.join("should-not-exist").exists());
+        assert_eq!(
+            std::fs::read(scratch.0.join("keep.txt")).unwrap(),
+            b"original"
+        );
+
+        // A failing write_bytes request (FailIfExists on keep.txt) drops its reservation cleanly.
+        let mut conflict_req = Vec::new();
+        conflict_req.extend_from_slice(&0u64.to_le_bytes());
+        conflict_req.extend_from_slice(&0u64.to_le_bytes());
+        conflict_req.push(0); // FailIfExists
+        crate::wire::put_str(&mut conflict_req, "keep.txt");
+        conflict_req.extend_from_slice(&3u32.to_le_bytes());
+        conflict_req.extend_from_slice(b"new");
+        let parsed = Request::read(54, &[root_token], &mut Reader::new(&conflict_req))
+            .unwrap()
+            .ok()
+            .unwrap();
+        let outcome = parsed.run(&AtomicBool::new(false));
+        assert!(matches!(outcome, Outcome::Bytes(_)));
+        assert_eq!(
+            std::fs::read(scratch.0.join("keep.txt")).unwrap(),
+            b"original"
+        );
+
+        files::discard_entries(root_tokens);
     }
 }

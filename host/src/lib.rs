@@ -101,6 +101,6 @@ pub(crate) enum Event {
         node: u32,
         handler: u32,
         record: Vec<u8>,
-        handles: Vec<u64>,
+        handles: effects::FileHandles,
     },
 }
