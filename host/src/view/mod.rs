@@ -696,12 +696,26 @@ impl View {
             && self.props.caption != desired.caption
         {
             if self.kind == Control::TextArea {
-                if !desired.editable || !edit_is_active(self.handle) {
+                if composing(self.handle) {
+                    if !desired.editable {
+                        self.force_pending = true;
+                    }
+                } else if !desired.editable || !edit_is_active(self.handle) {
+                    self.force_pending = false;
                     self.write_edit(&desired.caption);
                 }
             } else if self.kind.is_button_class() {
                 set_text(self.handle, &escape_mnemonic(&desired.caption));
-            } else if self.kind != Control::Edit || window_text(self.handle) != desired.caption {
+            } else if self.kind == Control::Edit {
+                if composing(self.handle) {
+                    self.force_pending = true;
+                } else {
+                    self.force_pending = false;
+                    if window_text(self.handle) != desired.caption {
+                        set_text(self.handle, &desired.caption);
+                    }
+                }
+            } else {
                 set_text(self.handle, &desired.caption);
             }
         }
@@ -1291,13 +1305,21 @@ impl Surface {
         Ok(())
     }
 
-    pub(crate) fn restore_controlled_value(&self, key: Key) -> Result<()> {
-        let Some(view) = self.views.get(&key) else {
+    pub(crate) fn restore_controlled_value(&mut self, key: Key) -> Result<()> {
+        let Some(view) = self.views.get_mut(&key) else {
             return Ok(());
         };
         match view.kind {
-            Control::Edit => view.write_edit(&view.props.caption),
+            Control::Edit => {
+                if composing(view.handle) {
+                    view.force_pending = true;
+                } else {
+                    view.force_pending = false;
+                    view.write_edit(&view.props.caption);
+                }
+            }
             Control::TextArea if !edit_is_active(view.handle) => {
+                view.force_pending = false;
                 view.write_edit(&view.props.caption);
             }
             Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
@@ -1411,9 +1433,13 @@ impl Surface {
                 unsafe { SetFocus(self.window) };
             }
             4 if is_edit => {
-                view.force_pending = composing(handle);
-                if !view.force_pending {
-                    view.write_edit(&view.props.caption);
+                if let Some(editor) = &mut view.civil_edit {
+                    editor.apply_value(handle);
+                } else {
+                    view.force_pending = composing(handle);
+                    if !view.force_pending {
+                        view.write_edit(&view.props.caption);
+                    }
                 }
             }
             _ => {}

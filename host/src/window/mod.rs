@@ -302,6 +302,7 @@ impl App {
             || !crate::shader::ready()
             || self.opportunity.is_some()
             || !self.private.is_empty()
+            || self.input_pending()
             || self.unsynced
     }
 
@@ -713,6 +714,7 @@ impl App {
 
     fn finish_exit(&mut self) {
         if self.exited() {
+            self.clear_input();
             self.close_requests.clear();
             self.dialogs.clear();
             if !self.quit_posted {
@@ -944,6 +946,7 @@ impl App {
             Some(window_proc),
         )?;
         self.calendars.insert(surface, calendar);
+        self.reconcile_input();
         self.surface.refresh_automation_interaction();
         Ok(())
     }
@@ -2007,7 +2010,9 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_SETTINGCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED
             | APPLY_PENDING_EDIT
-            | APPLY_TREE_INTENT => {
+            | APPLY_TREE_INTENT
+            | WM_ACTIVATE
+            | WM_CANCELMODE => {
                 let paths = (message == WM_DROPFILES)
                     .then(|| crate::effects::take_drop(wparam as HDROP))
                     .flatten();
@@ -2180,6 +2185,14 @@ pub(crate) unsafe extern "system" fn window_proc(
                             let (point, files) = paths.unwrap_or_default();
                             app.dropped(point, files)?;
                         }
+                        WM_ACTIVATE if (wparam & 0xffff) as u32 == WA_INACTIVE => {
+                            app.cancel_surface_drag(id);
+                            return Ok(false);
+                        }
+                        WM_CANCELMODE => {
+                            app.cancel_surface_drag(id);
+                            return Ok(false);
+                        }
                         _ => return Ok::<_, String>(false),
                     }
                     Ok(true)
@@ -2247,6 +2260,7 @@ fn run_queued_dialogs(hwnd: HWND) {
                 return NextDialog::Done;
             }
             if let Some(dialog) = app.dialogs.pop_front() {
+                app.cancel_drag();
                 app.dialog_active = true;
                 app.effects.begin_modal(&dialog);
                 NextDialog::Run(dialog)
@@ -3548,5 +3562,326 @@ mod turn_tests {
             assert_eq!(app.dialogs.len(), 1);
             assert!(app.dialog_active);
         });
+    }
+
+    #[test]
+    fn capture_cancels_on_disable_calendar_deactivation_and_blocked_capturechanged() {
+        use crate::surface_input::{CAPTURE, PACED, Phase};
+        use crate::wire_builder::Commands;
+        use std::rc::Rc;
+
+        let (mut app, _send) = scripted_app();
+        let delivered = Rc::new(RefCell::new(Vec::<(u32, Vec<u8>)>::new()));
+        let log = Rc::clone(&delivered);
+        app.script = Some(Box::new(move |event| {
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                log.borrow_mut().push((*handler, payload.clone()));
+            }
+            vec![0]
+        }));
+
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch).unwrap();
+        };
+
+        let mut mount = Commands::new();
+        mount
+            .element(400, 3, 0, "ui-panel")
+            .prop(400, 3, "pad")
+            .listen_with(400, 10, "pointerdown", 3, CAPTURE)
+            .listen_with(400, 11, "pointermove", 3, PACED)
+            .listen_with(400, 12, "pointerup", 3, 0)
+            .listen_with(400, 13, "pointercancel", 3, 0)
+            .element(401, 3, 0, "ui-date-picker")
+            .attr(401, "value", Some("2026-04-05"))
+            .listen(401, 20, "change");
+        apply_cmds(&mut app, mount);
+
+        let root = crate::wire::ROOT;
+        let root_hwnd = app.surface.handle(root).unwrap();
+        let pad_key = app.tree.key(400).unwrap();
+        let pad_hwnd = app.surface.at(root).unwrap().spec_handle(pad_key).unwrap();
+
+        // 1. Disabling the captured surface mid-drag cancels capture and queues Cancel.
+        app.spec_pointer(pad_key, Phase::Down, Some((1000, 2000)))
+            .unwrap();
+        app.drain_input().unwrap();
+        assert!(app.has_captured_drag());
+        delivered.borrow_mut().clear();
+
+        let mut disable = Commands::new();
+        disable.attr(400, "enabled", Some("false"));
+        apply_cmds(&mut app, disable);
+        assert!(!app.has_captured_drag());
+
+        // Subsequent pointer-down while disabled must not capture or enqueue.
+        app.spec_pointer(pad_key, Phase::Down, Some((1500, 2500)))
+            .unwrap();
+        assert!(!app.has_captured_drag());
+
+        app.drain_input().unwrap();
+        let handlers: Vec<u32> = delivered.borrow().iter().map(|(h, _)| *h).collect();
+        assert_eq!(handlers, vec![13]);
+        delivered.borrow_mut().clear();
+
+        // Re-enable panel for calendar and deactivation checks.
+        let mut enable = Commands::new();
+        enable.attr(400, "enabled", Some("true"));
+        apply_cmds(&mut app, enable);
+
+        // 2. Opening a Calendar popup mid-drag cancels capture and delivers Cancel.
+        let mut button = null_mut();
+        // SAFETY: Enumerates child HWNDs owned by this thread's test window.
+        let mut child = unsafe { GetWindow(root_hwnd, GW_CHILD) };
+        while !child.is_null() {
+            if app
+                .surface
+                .at(root)
+                .unwrap()
+                .calendar_origin(child)
+                .is_some()
+            {
+                button = child;
+                break;
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+        assert!(!button.is_null());
+
+        app.spec_pointer(pad_key, Phase::Down, Some((2000, 3000)))
+            .unwrap();
+        app.drain_input().unwrap();
+        assert!(app.has_captured_drag());
+        delivered.borrow_mut().clear();
+
+        app.open_calendar(button).unwrap();
+        assert!(!app.has_captured_drag());
+        app.drain_input().unwrap();
+        let handlers: Vec<u32> = delivered.borrow().iter().map(|(h, _)| *h).collect();
+        assert_eq!(handlers, vec![13]);
+        delivered.borrow_mut().clear();
+
+        assert!(app.calendar_action(root, CalendarAction::Close).unwrap());
+
+        // 3. WM_ACTIVATE(WA_INACTIVE) cancels active drag on that surface, and
+        //    WM_CAPTURECHANGED arriving while blocked still cancels idempotently.
+        app.spec_pointer(pad_key, Phase::Down, Some((3000, 4000)))
+            .unwrap();
+        app.drain_input().unwrap();
+        assert!(app.has_captured_drag());
+        delivered.borrow_mut().clear();
+
+        app.driven = false;
+        let _guard = AppGuard::install(app);
+        // SAFETY: Dispatching WM_ACTIVATE(WA_INACTIVE) to our thread's test HWND.
+        unsafe { window_proc(root_hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0) };
+        // Duplicate WM_CAPTURECHANGED after capture was already released must be a no-op.
+        queue_surface_mouse(pad_hwnd, WM_CAPTURECHANGED, 0, 0);
+
+        APP.with(|state| {
+            let mut state = state.borrow_mut();
+            let app = state.as_mut().unwrap();
+            assert!(!app.has_captured_drag());
+            app.drain_input().unwrap();
+        });
+        let handlers: Vec<u32> = delivered.borrow().iter().map(|(h, _)| *h).collect();
+        assert_eq!(handlers, vec![13]);
+    }
+
+    #[test]
+    fn stale_pointer_zone_is_dropped_for_move_and_stripped_for_up() {
+        use crate::surface_input::{CAPTURE, PACED, Phase};
+        use crate::wire_builder::Commands;
+        use std::rc::Rc;
+
+        let (mut app, _send) = scripted_app();
+        let delivered = Rc::new(RefCell::new(Vec::<(u32, Vec<u8>)>::new()));
+        let log = Rc::clone(&delivered);
+        app.script = Some(Box::new(move |event| {
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                log.borrow_mut().push((*handler, payload.clone()));
+            }
+            vec![0]
+        }));
+
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch).unwrap();
+        };
+
+        let mut mount = Commands::new();
+        mount
+            .element(410, 3, 0, "ui-panel")
+            .prop(410, 3, "zone-a")
+            .listen_with(410, 30, "pointerdown", 3, CAPTURE)
+            .listen_with(410, 31, "pointermove", 3, PACED)
+            .listen_with(410, 32, "pointerup", 3, 0)
+            .element(411, 3, 0, "ui-panel")
+            .prop(411, 3, "zone-b");
+        apply_cmds(&mut app, mount);
+
+        let key_a = app.tree.key(410).unwrap();
+        let key_b = app.tree.key(411).unwrap();
+
+        app.pointer_for_test(key_a, Phase::Down, Some((key_a, 1000, 1000)));
+        app.pointer_for_test(key_a, Phase::Move, Some((key_b, 4000, 5000)));
+        app.pointer_for_test(key_a, Phase::Up, Some((key_b, 4200, 5200)));
+
+        // Rename zone-b before draining so queued samples referencing "zone-b" are stale.
+        let mut rename = Commands::new();
+        rename.prop(411, 3, "zone-b-renamed");
+        apply_cmds(&mut app, rename);
+
+        app.drain_input().unwrap();
+        let events = delivered.borrow();
+        let handlers: Vec<u32> = events.iter().map(|(h, _)| *h).collect();
+        // Down (fresh on zone-a) and Up (preserved, location stripped) deliver; stale Move is dropped.
+        assert_eq!(handlers, vec![30, 32]);
+        assert_eq!(events[0].1[10], 1, "Down kept fresh zone-a location");
+        assert_eq!(
+            events[1].1[10], 0,
+            "Up stripped stale zone-b coordinates instead of dropping release"
+        );
+    }
+
+    #[test]
+    fn ime_composition_defers_sync_restore_and_apply_value_across_edit_controls() {
+        use crate::win32::{set_text, window_text};
+        use crate::wire_builder::Commands;
+
+        let (mut app, _send) = scripted_app();
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch).unwrap();
+        };
+
+        let mut mount = Commands::new();
+        mount
+            .element(420, 3, 0, "ui-text-field")
+            .attr(420, "value", Some("init-edit"))
+            .element(421, 3, 0, "textarea")
+            .attr(421, "value", Some("init-area"))
+            .attr(421, "editable", Some("true"))
+            .element(422, 3, 0, "ui-date-picker")
+            .attr(422, "value", Some("2026-04-05"));
+        apply_cmds(&mut app, mount);
+
+        let root = crate::wire::ROOT;
+        let root_hwnd = app.surface.handle(root).unwrap();
+        let edit_key = app.tree.key(420).unwrap();
+        let area_key = app.tree.key(421).unwrap();
+        let date_key = app.tree.key(422).unwrap();
+        let edit_hwnd = app.surface.at(root).unwrap().spec_handle(edit_key).unwrap();
+        let area_hwnd = app.surface.at(root).unwrap().spec_handle(area_key).unwrap();
+        let date_hwnd = app.surface.at(root).unwrap().spec_handle(date_key).unwrap();
+
+        let take_apply_pending = |expected: HWND| -> bool {
+            let mut msg = MSG::default();
+            let mut saw = false;
+            // SAFETY: Reads posted APPLY_PENDING_EDIT messages on this test thread.
+            unsafe {
+                while PeekMessageW(
+                    &mut msg,
+                    root_hwnd,
+                    APPLY_PENDING_EDIT,
+                    APPLY_PENDING_EDIT,
+                    PM_REMOVE,
+                ) != 0
+                {
+                    if msg.lParam as HWND == expected {
+                        saw = true;
+                    }
+                }
+            }
+            saw
+        };
+
+        // 1. Control::Edit: controlled value sync, restore_controlled_value, and ApplyValue
+        //    must not clobber active IME composition, and must settle on WM_IME_ENDCOMPOSITION.
+        // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
+        unsafe { SendMessageW(edit_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
+        assert!(composing(edit_hwnd));
+        set_text(edit_hwnd, "composing-edit");
+
+        let mut update_edit = Commands::new();
+        update_edit.attr(420, "value", Some("server-edit"));
+        apply_cmds(&mut app, update_edit);
+        assert_eq!(window_text(edit_hwnd), "composing-edit");
+
+        app.surface
+            .at_mut(root)
+            .unwrap()
+            .restore_controlled_value(edit_key)
+            .unwrap();
+        assert_eq!(window_text(edit_hwnd), "composing-edit");
+
+        app.surface
+            .at_mut(root)
+            .unwrap()
+            .reference(&app.tree, 4, edit_key)
+            .unwrap();
+        assert_eq!(window_text(edit_hwnd), "composing-edit");
+
+        // SAFETY: Ending IME composition on this thread's live child HWND.
+        unsafe { SendMessageW(edit_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
+        assert!(!composing(edit_hwnd));
+        assert!(
+            take_apply_pending(edit_hwnd),
+            "Control::Edit must post APPLY_PENDING_EDIT when IME composition ends"
+        );
+        app.surface.at_mut(root).unwrap().settle_edit(edit_hwnd);
+        assert_eq!(window_text(edit_hwnd), "server-edit");
+
+        // 2. Control::TextArea: becoming read-only during IME composition defers until end.
+        // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
+        unsafe { SendMessageW(area_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
+        assert!(composing(area_hwnd));
+        set_text(area_hwnd, "composing-area");
+
+        let mut lock_area = Commands::new();
+        lock_area
+            .attr(421, "editable", Some("false"))
+            .attr(421, "value", Some("locked-area"));
+        apply_cmds(&mut app, lock_area);
+        assert_eq!(window_text(area_hwnd), "composing-area");
+
+        // SAFETY: Ending IME composition on this thread's live child HWND.
+        unsafe { SendMessageW(area_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
+        assert!(!composing(area_hwnd));
+        assert!(take_apply_pending(area_hwnd));
+        app.surface.at_mut(root).unwrap().settle_edit(area_hwnd);
+        assert_eq!(window_text(area_hwnd), "locked-area");
+
+        // 3. CivilEdit (DatePicker): controlled value sync defers during IME composition.
+        // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
+        unsafe { SendMessageW(date_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
+        assert!(composing(date_hwnd));
+        set_text(date_hwnd, "2026-04-xx");
+
+        let mut update_date = Commands::new();
+        update_date.attr(422, "value", Some("2026-05-01"));
+        apply_cmds(&mut app, update_date);
+        assert_eq!(window_text(date_hwnd), "2026-04-xx");
+
+        // SAFETY: Ending IME composition on this thread's live child HWND.
+        unsafe { SendMessageW(date_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
+        assert!(!composing(date_hwnd));
+        assert!(take_apply_pending(date_hwnd));
+        app.surface.at_mut(root).unwrap().settle_edit(date_hwnd);
+        assert_ne!(window_text(date_hwnd), "2026-04-xx");
+        assert!(
+            window_text(date_hwnd).contains("2026"),
+            "CivilEdit should reconcile to the deferred controlled date after IME ends"
+        );
     }
 }

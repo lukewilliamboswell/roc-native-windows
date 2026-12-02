@@ -24,6 +24,7 @@ pub(crate) struct CivilEdit {
     format: CivilFormat,
     committed: Value,
     invalid: bool,
+    pending_restore: bool,
     help: String,
     native_help: NativeHelp,
     pub(crate) note: HWND,
@@ -38,6 +39,7 @@ impl CivilEdit {
             format: civil::native::format(kind),
             committed: Value::Unset,
             invalid: false,
+            pending_restore: false,
             help: String::new(),
             native_help: NativeHelp::new(edit)?,
             note: child(parent, font, 0, w!("STATIC"), SS_LEFT | SS_NOPREFIX)?,
@@ -93,6 +95,24 @@ impl CivilEdit {
     pub(crate) fn set_value(&mut self, hwnd: HWND, value: Value) {
         if value != self.committed {
             self.committed = value;
+            if composing(hwnd) {
+                self.pending_restore = true;
+            } else {
+                self.restore(hwnd);
+            }
+        }
+    }
+
+    pub(crate) fn apply_value(&mut self, hwnd: HWND) {
+        if composing(hwnd) {
+            self.pending_restore = true;
+        } else {
+            self.restore(hwnd);
+        }
+    }
+
+    pub(crate) fn settle(&mut self, hwnd: HWND) {
+        if self.pending_restore && !composing(hwnd) {
             self.restore(hwnd);
         }
     }
@@ -133,6 +153,7 @@ impl CivilEdit {
     }
 
     fn restore(&mut self, hwnd: HWND) {
+        self.pending_restore = false;
         let text = self.format.format(self.committed);
         if window_text(hwnd) != text {
             set_text(hwnd, &text);

@@ -35,10 +35,29 @@ pub(crate) struct Target {
     pub(crate) listener: Listener,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ZoneSample {
+    pub(crate) key: Key,
+    pub(crate) hwnd: usize,
+    pub(crate) zone: String,
+    pub(crate) x: u16,
+    pub(crate) y: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PacketPayload {
+    Pointer {
+        location: Option<ZoneSample>,
+        buttons: u16,
+        modifiers: u8,
+    },
+    Key(Vec<u8>),
+}
+
 pub(crate) struct Packet {
     pub(crate) target: Target,
     pub(crate) phase: Phase,
-    pub(crate) payload: Vec<u8>,
+    pub(crate) payload: PacketPayload,
 }
 
 #[derive(Default)]
@@ -66,6 +85,15 @@ impl Queue {
 
     pub(crate) fn pop(&mut self) -> Option<Packet> {
         self.ready.pop_front()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ready.is_empty() && self.paced.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.ready.clear();
+        self.paced.clear();
     }
 }
 
@@ -344,7 +372,7 @@ mod tests {
         let packet = |phase, key, n| Packet {
             target: Target { key, ..target },
             phase,
-            payload: vec![n],
+            payload: PacketPayload::Key(vec![n]),
         };
         let mut queue = Queue::default();
         queue.push(packet(Phase::Down, 4, 1));
@@ -353,7 +381,10 @@ mod tests {
         queue.push(packet(Phase::Move, 4, 4));
         queue.push(packet(Phase::Up, 4, 5));
         let actual: Vec<_> = std::iter::from_fn(|| queue.pop())
-            .map(|p| p.payload[0])
+            .map(|p| match p.payload {
+                PacketPayload::Key(bytes) => bytes[0],
+                PacketPayload::Pointer { .. } => unreachable!(),
+            })
             .collect();
         assert_eq!(actual, [1, 3, 4, 5]);
     }
