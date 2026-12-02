@@ -9,8 +9,8 @@
 use crate::controls::list_view::{CellStyle, TableStyles};
 use crate::style::native::{
     ButtonFace, ButtonPalette, Canvas, DropTargetColors, HeaderColors, ListColors, Palette,
-    RangeColors, Selection, SwitchColors, TabColors, buffered, progress_fill, slider_fill,
-    switch_layout, with_switch_pixels,
+    RangeColors, Selection, SwitchColors, TabColors, buffered, draw_tabular_text, progress_fill,
+    slider_fill, switch_layout, with_switch_pixels,
 };
 use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,7 +18,9 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
+    DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DEFAULT,
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -50,9 +52,10 @@ pub(crate) use paint::{
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
-    DropTargetConfig, TabStyleConfig, clear_props, set_button, set_colors, set_drop_target,
-    set_drop_target_active, set_header, set_list_colors, set_list_styles, set_range, set_selection,
-    set_switch, set_tab_badges, set_tab_style,
+    DropTargetConfig, TabStyleConfig, clear_props, set_button, set_button_glyph, set_colors,
+    set_drop_target, set_drop_target_active, set_header, set_list_colors, set_list_styles,
+    set_list_tabular, set_range, set_selection, set_switch, set_tab_badges, set_tab_glyphs,
+    set_tab_style, set_toolbar_glyphs,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
 
@@ -508,5 +511,139 @@ mod tests {
             );
             set_drop_target_active(hwnd, false);
         }
+    }
+
+    #[test]
+    fn vector_glyphs_paint_on_buttons_toolbars_tabs_and_standalone_icon_without_gdi_leaks() {
+        use crate::style::{Appearance, ButtonEmphasis, native::Fonts};
+        use crate::test_host::{CONTENT, TestHost};
+
+        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
+            c.element(3, CONTENT, 0, "ui-vstack")
+                .element(10, 3, 0, "ui-button")
+                .attr(10, "emphasis", Some("critical"))
+                .attr(10, "command-icon", Some("glyph:E74D"))
+                .text(11, 10, 0, "Delete")
+                .element(12, 3, 0, "ui-icon")
+                .attr(12, "glyph", Some("E713"))
+                .attr(12, "size", Some("24"))
+                .attr(12, "tone", Some("critical"))
+                .attr(12, "graphic-kind", Some("described"))
+                .attr(12, "label", Some("Settings"))
+                .element(20, 3, 0, "ui-toolbar")
+                .attr(20, "label", Some("Actions"))
+                .element(21, 20, 0, "ui-toolbar-button")
+                .attr(21, "command-key", Some("save"))
+                .attr(21, "command-icon", Some("glyph:E74E"))
+                .text(22, 21, 0, "Save")
+                .element(30, 3, 0, "ui-tabs")
+                .attr(30, "label", Some("Views"))
+                .attr(30, "tab-style", Some("underline"))
+                .attr(30, "selected", Some("home"))
+                .element(31, 30, 0, "ui-choice")
+                .attr(31, "key", Some("home"))
+                .attr(31, "label", Some("Home"))
+                .attr(31, "command-icon", Some("glyph:E80F"))
+                .element(32, 30, 0, "ui-choice")
+                .attr(32, "key", Some("settings"))
+                .attr(32, "label", Some("Settings"))
+                .attr(32, "command-icon", Some("glyph:E713"))
+                .element(33, 30, 0, "ui-tab-panel");
+        });
+
+        let btn_hwnd = host.handle(10);
+        let icon_hwnd = host.handle(12);
+        let tb_hwnd = host.handle(20);
+        let tab_hwnd = host.handle(30);
+
+        // Standalone `Ui.icon` paints with zero GDI allocations.
+        let (w, h, _, work) = capture_control(icon_hwnd);
+        assert!(w >= 24 && h >= 24, "icon size {w}x{h}");
+        work.at_most(&[
+            (crate::work::Op::CreateBrush, 0),
+            (crate::work::Op::DeleteObject, 0),
+        ]);
+
+        // Tab with vector glyph paints with zero GDI allocations.
+        let (_, _, _, work) = capture_control(tab_hwnd);
+        work.at_most(&[
+            (crate::work::Op::CreateBrush, 0),
+            (crate::work::Op::DeleteObject, 0),
+        ]);
+
+        // Push button (Critical + Disabled + High Contrast) and toolbar button custom draw with 0 GDI leaks.
+        let appearance = Appearance::parse("light;0,120,215;system;system").unwrap();
+        let palette = Palette::new(&appearance, host.window());
+        let fonts = Fonts::new(96, 1.0).unwrap();
+        // SAFETY: Memory DC and bitmap are owned and freed before returning.
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 140, 40);
+            let previous = SelectObject(dc, bitmap);
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 140,
+                bottom: 36,
+            };
+
+            let ((), work) = crate::work::measure(|| {
+                let mut details = NMCUSTOMDRAW::default();
+                details.hdr.hwndFrom = btn_hwnd;
+                details.hdr.code = NM_CUSTOMDRAW;
+                details.dwDrawStage = CDDS_PREPAINT;
+                details.hdc = dc;
+                details.rc = rect;
+                assert_eq!(
+                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
+                    Some(CDRF_SKIPDEFAULT as LRESULT)
+                );
+
+                // High Contrast glyph button also paints cleanly via system colors.
+                set_button(btn_hwnd, None, None, false);
+                if let Some(icon_font) = fonts.icon(16) {
+                    set_button_glyph(btn_hwnd, Some(('\u{E74D}', icon_font)));
+                    assert_eq!(
+                        custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
+                        Some(CDRF_SKIPDEFAULT as LRESULT)
+                    );
+                }
+
+                // Restore Critical button palette and paint toolbar item.
+                set_button(
+                    btn_hwnd,
+                    palette.button(0x00ff_ffff, ButtonEmphasis::Critical, false),
+                    palette.disabled_button(0x00ff_ffff),
+                    false,
+                );
+                let mut tb = NMCUSTOMDRAW::default();
+                tb.hdr.hwndFrom = tb_hwnd;
+                tb.hdr.code = NM_CUSTOMDRAW;
+                tb.dwDrawStage = CDDS_ITEMPREPAINT;
+                tb.dwItemSpec = 1;
+                tb.hdc = dc;
+                tb.rc = rect;
+                assert_eq!(
+                    custom_draw(std::ptr::from_mut(&mut tb) as LPARAM),
+                    Some(CDRF_SKIPDEFAULT as LRESULT)
+                );
+            });
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+
+            SelectObject(dc, previous);
+            crate::native::delete_object(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+        }
+
+        // Removing the glyph from the button clears cleanly.
+        host.apply(|c| {
+            c.attr(10, "command-icon", Some(""));
+        });
+        assert!(props::button_glyph(btn_hwnd).is_none());
     }
 }

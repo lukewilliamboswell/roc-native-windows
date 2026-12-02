@@ -26,6 +26,7 @@ pub(crate) enum ButtonEmphasis {
     Standard,
     Accent,
     Subtle,
+    Critical,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -34,12 +35,13 @@ impl ButtonEmphasis {
         match value {
             Some("accent") => Self::Accent,
             Some("subtle") => Self::Subtle,
+            Some("critical") => Self::Critical,
             _ => Self::Standard,
         }
     }
 }
 
-/// A packaged TrueType font requested for a window's chrome and controls.
+/// A packaged TrueType or OpenType CFF font requested for a window's chrome and controls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AppearanceFont {
     pub(crate) asset: String,
@@ -56,14 +58,38 @@ pub(crate) enum Caption {
     Custom(u32),
 }
 
+/// DWM window border color preference (`DWMWA_BORDER_COLOR`).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WindowBorder {
+    #[default]
+    System,
+    Accent,
+    Custom(u32),
+    None,
+}
+
+/// DWM window corner rounding preference (`DWMWA_WINDOW_CORNER_PREFERENCE`).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WindowCorners {
+    #[default]
+    System,
+    Rounded,
+    SmallRounded,
+    Square,
+}
+
 /// The decoded `appearance` attribute of `Ui.window`.
 ///
 /// The wire form is `scheme;accent;palette;caption` with an optional fifth
 /// field `system` or `packaged|face|family|asset` (with `%`, `;`, `|`
-/// percent-encoded in `family` and `asset`). Each field is `system` or a
-/// value: `light` or `dark`; `r,g,b`; six `/`-separated `r,g,b` colors
-/// for the light window, surface and text, then the dark ones; and `accent`
-/// or `r,g,b`. An empty attribute means every field follows the system.
+/// percent-encoded in `family` and `asset`), and optional sixth and seventh
+/// fields `border;corners`. Each field is `system` or a value: `light` or
+/// `dark`; `r,g,b`; six `/`-separated `r,g,b` colors for the light window,
+/// surface and text, then the dark ones; `accent` or `r,g,b`; `accent`,
+/// `none` or `r,g,b`; and `rounded`, `small-rounded` or `square`. An empty
+/// attribute means every field follows the system.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Appearance {
     pub(crate) scheme: Scheme,
@@ -71,6 +97,8 @@ pub(crate) struct Appearance {
     pub(crate) palette: Option<[Tokens; 2]>,
     pub(crate) caption: Caption,
     pub(crate) font: Option<AppearanceFont>,
+    pub(crate) border: WindowBorder,
+    pub(crate) corners: WindowCorners,
 }
 
 impl Appearance {
@@ -79,11 +107,23 @@ impl Appearance {
             return Ok(Self::default());
         }
         let parts = value.split(';').collect::<Vec<_>>();
-        let (scheme, accent, palette, caption, font_part) = match parts[..] {
-            [scheme, accent, palette, caption] => (scheme, accent, palette, caption, None),
-            [scheme, accent, palette, caption, font] => {
-                (scheme, accent, palette, caption, Some(font))
+        let (scheme, accent, palette, caption, font_part, border_part, corners_part) = match parts[..]
+        {
+            [scheme, accent, palette, caption] => {
+                (scheme, accent, palette, caption, None, None, None)
             }
+            [scheme, accent, palette, caption, font] => {
+                (scheme, accent, palette, caption, Some(font), None, None)
+            }
+            [scheme, accent, palette, caption, font, border, corners] => (
+                scheme,
+                accent,
+                palette,
+                caption,
+                Some(font),
+                Some(border),
+                Some(corners),
+            ),
             _ => {
                 return Err("a window appearance needs scheme, accent, palette and caption".into());
             }
@@ -128,12 +168,27 @@ impl Appearance {
             None | Some("system") => None,
             Some(encoded) => Some(parse_appearance_font(encoded)?),
         };
+        let border = match border_part {
+            None | Some("system") => WindowBorder::System,
+            Some("accent") => WindowBorder::Accent,
+            Some("none") => WindowBorder::None,
+            Some(color) => WindowBorder::Custom(rgb(color)?),
+        };
+        let corners = match corners_part {
+            None | Some("system") => WindowCorners::System,
+            Some("rounded") => WindowCorners::Rounded,
+            Some("small-rounded") => WindowCorners::SmallRounded,
+            Some("square") => WindowCorners::Square,
+            Some(other) => return Err(format!("unknown window corner preference {other:?}")),
+        };
         Ok(Self {
             scheme,
             accent,
             palette,
             caption,
             font,
+            border,
+            corners,
         })
     }
 }
@@ -276,6 +331,43 @@ mod appearance_tests {
     }
 
     #[test]
+    fn parses_window_border_and_corners_preserving_legacy_forms() {
+        let legacy4 = Appearance::parse("light;system;system;system").unwrap();
+        assert_eq!(legacy4.border, WindowBorder::System);
+        assert_eq!(legacy4.corners, WindowCorners::System);
+
+        let legacy5 = Appearance::parse("dark;system;system;system;system").unwrap();
+        assert_eq!(legacy5.border, WindowBorder::System);
+        assert_eq!(legacy5.corners, WindowCorners::System);
+
+        let accent_round =
+            Appearance::parse("dark;10,20,30;system;system;system;accent;rounded").unwrap();
+        assert_eq!(accent_round.border, WindowBorder::Accent);
+        assert_eq!(accent_round.corners, WindowCorners::Rounded);
+
+        let custom_small = Appearance::parse(
+            "light;system;system;system;packaged|regular|App Sans|a.otf;12,34,56;small-rounded",
+        )
+        .unwrap();
+        assert_eq!(custom_small.border, WindowBorder::Custom(0x0038_220C));
+        assert_eq!(custom_small.corners, WindowCorners::SmallRounded);
+        assert!(custom_small.font.is_some());
+
+        let none_square =
+            Appearance::parse("system;system;system;system;system;none;square").unwrap();
+        assert_eq!(none_square.border, WindowBorder::None);
+        assert_eq!(none_square.corners, WindowCorners::Square);
+
+        for bad in [
+            "light;system;system;system;system;purple;rounded",
+            "light;system;system;system;system;accent;beveled",
+            "light;system;system;system;system;accent;rounded;extra",
+        ] {
+            assert!(Appearance::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn rejects_malformed_appearance() {
         for bad in [
             "dark",
@@ -301,36 +393,46 @@ mod appearance_tests {
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::{Appearance, ButtonEmphasis, Caption, Scheme};
+    use super::{Appearance, ButtonEmphasis, Caption, Scheme, WindowBorder, WindowCorners};
     use crate::Result;
     use crate::controls::list_view::CellTone;
     use crate::win32::{wide, window_text};
-    use std::ptr::null;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IREADINGLAYOUT};
-    use windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+        DWMWCP_ROUNDSMALL, DwmGetColorizationColor,
+    };
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) enum FontRole {
         #[default]
         Body,
+        BodyStrong,
         Caption,
         Heading,
+        Subtitle,
         Title,
         Display,
         Monospace,
     }
 
     impl FontRole {
-        const ALL: [Self; 6] = [
+        const ALL: [Self; 8] = [
             Self::Body,
+            Self::BodyStrong,
             Self::Caption,
             Self::Heading,
+            Self::Subtitle,
             Self::Title,
             Self::Display,
             Self::Monospace,
@@ -338,8 +440,10 @@ pub(crate) mod native {
 
         pub(crate) fn read(value: &str) -> Self {
             match value {
+                "body-strong" => Self::BodyStrong,
                 "caption" => Self::Caption,
                 "heading" => Self::Heading,
+                "subtitle" => Self::Subtitle,
                 "title" => Self::Title,
                 "display" => Self::Display,
                 "monospace" => Self::Monospace,
@@ -347,16 +451,20 @@ pub(crate) mod native {
             }
         }
 
-        fn metrics(self, mut font: LOGFONTW) -> LOGFONTW {
+        pub(crate) fn metrics(self, mut font: LOGFONTW) -> LOGFONTW {
             let size = match self {
                 Self::Caption => 90,
                 Self::Heading => 122,
+                Self::Subtitle => 140,
                 Self::Title => 166,
                 Self::Display => 280,
-                _ => 100,
+                Self::Body | Self::BodyStrong | Self::Monospace => 100,
             };
             font.lfHeight = font.lfHeight * size / 100;
-            if matches!(self, Self::Heading | Self::Title | Self::Display) {
+            if matches!(
+                self,
+                Self::BodyStrong | Self::Heading | Self::Subtitle | Self::Title | Self::Display
+            ) {
                 font.lfWeight = font.lfWeight.max(FW_SEMIBOLD as i32);
             }
             if self == Self::Monospace {
@@ -369,9 +477,79 @@ pub(crate) mod native {
         }
     }
 
+    unsafe extern "system" fn enum_font_found(
+        _: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        lparam: LPARAM,
+    ) -> i32 {
+        // SAFETY: `lparam` points to a stack `bool` in `font_family_installed`.
+        unsafe { *(lparam as *mut bool) = true };
+        0
+    }
+
+    fn font_family_installed(family: &str) -> bool {
+        // SAFETY: Screen DC is released immediately; `found` lives across the synchronous call.
+        unsafe {
+            let dc = GetDC(null_mut());
+            if dc.is_null() {
+                return false;
+            }
+            let mut query = LOGFONTW {
+                lfCharSet: DEFAULT_CHARSET,
+                ..LOGFONTW::default()
+            };
+            let encoded = wide(family);
+            let len = encoded.len().min(query.lfFaceName.len());
+            query.lfFaceName[..len].copy_from_slice(&encoded[..len]);
+            let mut found = false;
+            EnumFontFamiliesExW(
+                dc,
+                &query,
+                Some(enum_font_found),
+                std::ptr::from_mut(&mut found) as LPARAM,
+                0,
+            );
+            ReleaseDC(null_mut(), dc);
+            found
+        }
+    }
+
+    /// Detect the installed Fluent vector icon font: Windows 11 `"Segoe Fluent Icons"`,
+    /// falling back to Windows 10 `"Segoe MDL2 Assets"`, or `None` if neither is installed.
+    pub(crate) fn icon_font_family() -> Option<&'static str> {
+        static FAMILY: OnceLock<Option<&'static str>> = OnceLock::new();
+        *FAMILY.get_or_init(|| {
+            ["Segoe Fluent Icons", "Segoe MDL2 Assets"]
+                .into_iter()
+                .find(|&family| font_family_installed(family))
+        })
+    }
+
+    fn create_icon_font(family: &str, dpi: u32, size_dip: u16) -> Option<HFONT> {
+        let px = crate::layout::scale(dpi, i32::from(size_dip.clamp(8, 256))).max(1);
+        let mut lf = LOGFONTW {
+            lfHeight: -px,
+            lfWeight: FW_NORMAL as i32,
+            lfCharSet: DEFAULT_CHARSET,
+            lfQuality: CLEARTYPE_QUALITY,
+            ..LOGFONTW::default()
+        };
+        let encoded = wide(family);
+        let len = encoded.len().min(lf.lfFaceName.len());
+        lf.lfFaceName[..len].copy_from_slice(&encoded[..len]);
+        let handle = crate::native::create_font(&lf);
+        (!handle.is_null()).then_some(handle)
+    }
+
     pub(crate) struct Fonts {
         handles: Vec<HFONT>,
         message_font: LOGFONTW,
+        dpi: u32,
+        /// Cached 16-DIP vector icon font (Segoe Fluent Icons or MDL2 fallback).
+        icon_default: Option<HFONT>,
+        /// Lazily cached custom-size vector icon fonts for `Ui.icon`, freed on drop.
+        icon_sized: RefCell<BTreeMap<u16, HFONT>>,
     }
 
     impl Fonts {
@@ -402,6 +580,9 @@ pub(crate) mod native {
             let mut fonts = Self {
                 handles: Vec::with_capacity(FontRole::ALL.len()),
                 message_font: metrics.lfMessageFont,
+                dpi,
+                icon_default: None,
+                icon_sized: RefCell::new(BTreeMap::new()),
             };
             for role in FontRole::ALL {
                 let font = crate::native::create_font(&role.metrics(metrics.lfMessageFont));
@@ -413,11 +594,30 @@ pub(crate) mod native {
                 }
                 fonts.handles.push(font);
             }
+            fonts.icon_default =
+                icon_font_family().and_then(|family| create_icon_font(family, dpi, 16));
             Ok(fonts)
         }
 
         pub(crate) fn get(&self, role: FontRole) -> HFONT {
             self.handles[role as usize]
+        }
+
+        /// Return the cached per-DPI Segoe Fluent Icons (or MDL2) font at `size_dip`
+        /// (16 DIP uses the pre-created default handle), or `None` if unavailable.
+        pub(crate) fn icon(&self, size_dip: u16) -> Option<HFONT> {
+            let size = size_dip.clamp(8, 256);
+            if size == 16 {
+                return self.icon_default;
+            }
+            let family = icon_font_family()?;
+            let mut sized = self.icon_sized.borrow_mut();
+            if let Some(&handle) = sized.get(&size) {
+                return Some(handle);
+            }
+            let handle = create_icon_font(family, self.dpi, size)?;
+            sized.insert(size, handle);
+            Some(handle)
         }
 
         pub(crate) fn packaged_metrics(&self, role: FontRole) -> LOGFONTW {
@@ -431,6 +631,12 @@ pub(crate) mod native {
                 // The callers have discarded all views, or selected the new fonts.
                 crate::native::delete_object(font);
             }
+            if let Some(font) = self.icon_default.take() {
+                crate::native::delete_object(font);
+            }
+            for (_, font) in std::mem::take(self.icon_sized.get_mut()) {
+                crate::native::delete_object(font);
+            }
         }
     }
 
@@ -440,6 +646,8 @@ pub(crate) mod native {
         surface: COLORREF,
         accent: COLORREF,
         caption: Option<COLORREF>,
+        border: WindowBorder,
+        corners: WindowCorners,
         high_contrast: bool,
         dark: bool,
         rtl: bool,
@@ -483,6 +691,7 @@ pub(crate) mod native {
         #[default]
         None,
         Subtle,
+        TopSubtle,
         Outline,
     }
 
@@ -490,6 +699,7 @@ pub(crate) mod native {
         pub(crate) fn parse(border: Option<&str>, legacy_outline: bool) -> Self {
             match border {
                 Some("subtle") => Self::Subtle,
+                Some("top-subtle") => Self::TopSubtle,
                 Some("outline") => Self::Outline,
                 Some(_) => Self::None,
                 None if legacy_outline => Self::Outline,
@@ -541,6 +751,12 @@ pub(crate) mod native {
                         Caption::Accent => Some(accent),
                         Caption::Custom(color) => Some(color),
                     },
+                    border: if high_contrast {
+                        WindowBorder::System
+                    } else {
+                        appearance.border
+                    },
+                    corners: appearance.corners,
                     high_contrast,
                     dark,
                     rtl: system.rtl || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
@@ -552,6 +768,29 @@ pub(crate) mod native {
 
         pub(crate) fn background(&self) -> COLORREF {
             self.background
+        }
+
+        /// The DWM border color (`DWMWA_BORDER_COLOR`), ignoring overrides in High Contrast.
+        pub(crate) fn border_dwm(&self) -> u32 {
+            if self.high_contrast {
+                return DWMWA_COLOR_DEFAULT;
+            }
+            match self.border {
+                WindowBorder::System => DWMWA_COLOR_DEFAULT,
+                WindowBorder::Accent => self.accent,
+                WindowBorder::Custom(color) => color,
+                WindowBorder::None => DWMWA_COLOR_NONE,
+            }
+        }
+
+        /// The DWM corner rounding preference (`DWMWA_WINDOW_CORNER_PREFERENCE`).
+        pub(crate) fn corners_dwm(&self) -> u32 {
+            match self.corners {
+                WindowCorners::System => DWMWCP_DEFAULT as u32,
+                WindowCorners::Rounded => DWMWCP_ROUND as u32,
+                WindowCorners::SmallRounded => DWMWCP_ROUNDSMALL as u32,
+                WindowCorners::Square => DWMWCP_DONOTROUND as u32,
+            }
         }
 
         /// The text color for a control filled with `fill`: the palette's
@@ -614,9 +853,9 @@ pub(crate) mod native {
                 }
                 PanelSurface::AccentTint => mix(self.background, self.accent, 13),
             };
-            let border = match border {
+            let border_color = match border {
                 PanelBorder::None => None,
-                PanelBorder::Subtle => Some(if self.high_contrast {
+                PanelBorder::Subtle | PanelBorder::TopSubtle => Some(if self.high_contrast {
                     self.foreground
                 } else if self.dark {
                     mix(background, 0x00ff_ffff, 10)
@@ -644,9 +883,12 @@ pub(crate) mod native {
             Paint {
                 background,
                 foreground: self.foreground,
-                border,
+                border: border_color,
                 format: 0,
                 panel: true,
+                top_border_only: border == PanelBorder::TopSubtle,
+                tabular: false,
+                glyph: None,
                 outer_background: parent_background,
                 radius_dip,
                 elevation,
@@ -659,6 +901,17 @@ pub(crate) mod native {
             tone: &str,
             align: &str,
             ellipsis: bool,
+        ) -> Paint {
+            self.text_styled(background, tone, align, ellipsis, false)
+        }
+
+        pub(crate) fn text_styled(
+            &self,
+            background: COLORREF,
+            tone: &str,
+            align: &str,
+            ellipsis: bool,
+            tabular: bool,
         ) -> Paint {
             let foreground = self.semantic_text(CellTone::parse(Some(tone)), background);
             let horizontal = match align {
@@ -680,6 +933,31 @@ pub(crate) mod native {
                 border: None,
                 format: horizontal | direction | lines | DT_NOPREFIX,
                 panel: false,
+                top_border_only: false,
+                tabular,
+                glyph: None,
+                outer_background: background,
+                radius_dip: 0,
+                elevation: None,
+            }
+        }
+
+        /// Paint parameters for a standalone `Ui.icon` vector glyph tinted with `tone`.
+        pub(crate) fn icon(
+            &self,
+            background: COLORREF,
+            tone: CellTone,
+            glyph: Option<char>,
+        ) -> Paint {
+            Paint {
+                background,
+                foreground: self.semantic_text(tone, background),
+                border: None,
+                format: DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                panel: false,
+                top_border_only: false,
+                tabular: false,
+                glyph,
                 outer_background: background,
                 radius_dip: 0,
                 elevation: None,
@@ -1348,6 +1626,32 @@ pub(crate) mod native {
                         bottom_border: None,
                     }
                 }
+                ButtonEmphasis::Critical => {
+                    let dark = self.dark || luminance(background) < 0.2;
+                    let preferred = if dark {
+                        color(0xE0, 0x43, 0x43)
+                    } else {
+                        color(0xC4, 0x2B, 0x1C)
+                    };
+                    let fill = readable(preferred, self.foreground, background, 3.0);
+                    let text = ink(fill);
+                    let state = |percent: u16| {
+                        (0..=percent)
+                            .rev()
+                            .step_by(2)
+                            .map(|step| mix(fill, background, step))
+                            .find(|&color| contrast(text, color) >= 4.5)
+                            .unwrap_or(fill)
+                    };
+                    ButtonPalette {
+                        fill,
+                        hover: state(10),
+                        pressed: state(20),
+                        text,
+                        border: None,
+                        bottom_border: None,
+                    }
+                }
             })
         }
 
@@ -1368,9 +1672,50 @@ pub(crate) mod native {
         }
 
         pub(crate) fn range(&self, background: COLORREF) -> Option<RangeColors> {
-            if !self.custom_ranges() {
+            self.progress_range(background, CellTone::Accent)
+        }
+
+        /// Progress bar colors for a semantic tone. Defers to native in High Contrast
+        /// and on default light system windows when using the default `Accent` tone.
+        pub(crate) fn progress_range(
+            &self,
+            background: COLORREF,
+            tone: CellTone,
+        ) -> Option<RangeColors> {
+            if self.high_contrast {
                 return None;
             }
+            if tone == CellTone::Accent && !self.custom_ranges() {
+                return None;
+            }
+            let dark_bg = luminance(background) < 0.2;
+            let preferred_fill = match tone {
+                CellTone::Accent => self.accent,
+                CellTone::Primary => self.foreground,
+                CellTone::Secondary => mix(self.foreground, background, 34),
+                CellTone::Positive => {
+                    if dark_bg {
+                        color(0x6C, 0xCB, 0x5F)
+                    } else {
+                        color(0x0F, 0x7B, 0x0F)
+                    }
+                }
+                CellTone::Warning => {
+                    if dark_bg {
+                        color(0xFC, 0xE1, 0x00)
+                    } else {
+                        color(0x9D, 0x5D, 0x00)
+                    }
+                }
+                CellTone::Critical => {
+                    if dark_bg {
+                        color(0xF1, 0x70, 0x7A)
+                    } else {
+                        color(0xC4, 0x2B, 0x1C)
+                    }
+                }
+            };
+            let fill = readable(preferred_fill, self.foreground, background, 3.0);
             let track = readable(
                 mix(background, self.foreground, 40),
                 self.foreground,
@@ -1382,11 +1727,7 @@ pub(crate) mod native {
             } else {
                 0x00ff_ffff
             };
-            Some(RangeColors {
-                fill: self.accent_fill(background),
-                track,
-                thumb,
-            })
+            Some(RangeColors { fill, track, thumb })
         }
 
         pub(crate) fn header(&self, field: COLORREF) -> HeaderColors {
@@ -1860,6 +2201,9 @@ pub(crate) mod native {
         border: Option<COLORREF>,
         format: u32,
         panel: bool,
+        top_border_only: bool,
+        tabular: bool,
+        glyph: Option<char>,
         outer_background: COLORREF,
         radius_dip: u16,
         elevation: Option<COLORREF>,
@@ -2353,6 +2697,220 @@ pub(crate) mod native {
         }
     }
 
+    /// Return the uniform advance width in pixels of ASCII digits `'0'..='9'`
+    /// in the DC's currently selected font.
+    pub(crate) fn tabular_digit_width(dc: HDC) -> i32 {
+        let mut widths = [0i32; 10];
+        // SAFETY: `dc` is live with a font selected and `widths` holds 10 entries ('0'..='9').
+        let ok =
+            unsafe { GetCharWidth32W(dc, u32::from(b'0'), u32::from(b'9'), widths.as_mut_ptr()) };
+        if ok != 0 {
+            let max = widths.into_iter().max().unwrap_or(0);
+            if max > 0 {
+                return max;
+            }
+        }
+        let mut max_w = 0;
+        for d in b'0'..=b'9' {
+            let unit = [u16::from(d)];
+            max_w = max_w.max(crate::native::text_extent(dc, &unit).cx);
+        }
+        max_w.max(1)
+    }
+
+    fn is_ascii_digit_u16(unit: u16) -> bool {
+        (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
+    }
+
+    /// Measure the width in pixels of UTF-16 `units` rendered with uniform
+    /// `digit_w`-wide cells for every ASCII digit `'0'..='9'`.
+    pub(crate) fn tabular_units_width(dc: HDC, units: &[u16], digit_w: i32) -> i32 {
+        let mut width = 0i32;
+        let mut i = 0;
+        while i < units.len() {
+            if is_ascii_digit_u16(units[i]) {
+                width = width.saturating_add(digit_w);
+                i += 1;
+            } else {
+                let start = i;
+                while i < units.len() && !is_ascii_digit_u16(units[i]) {
+                    i += 1;
+                }
+                width = width.saturating_add(crate::native::text_extent(dc, &units[start..i]).cx);
+            }
+        }
+        width
+    }
+
+    /// Measure the single-line width in pixels of `text` with uniform tabular digit cells.
+    pub(crate) fn tabular_text_width(dc: HDC, text: &str) -> i32 {
+        if !text.bytes().any(|b| b.is_ascii_digit()) {
+            return crate::win32::text_width(dc, text);
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        tabular_units_width(dc, &units, tabular_digit_width(dc))
+    }
+
+    /// Draw a single line of UTF-16 text with fixed-width tabular digit cells,
+    /// supporting left/center/right alignment and end-ellipsis truncation.
+    unsafe fn draw_tabular_line(dc: HDC, units: &[u16], rect: RECT, format: u32, digit_w: i32) {
+        let avail = (rect.right - rect.left).max(0);
+        if units.is_empty() || avail == 0 {
+            return;
+        }
+        let total = tabular_units_width(dc, units, digit_w);
+        let ellipsis_unit = [0x2026u16];
+        let mut slice = units;
+        let mut append_ellipsis = false;
+        let mut drawn_w = total;
+
+        if format & DT_END_ELLIPSIS != 0 && total > avail {
+            let ell_w = crate::native::text_extent(dc, &ellipsis_unit).cx;
+            let budget = (avail - ell_w).max(0);
+            let mut acc = 0i32;
+            let mut keep = 0usize;
+            while keep < units.len() {
+                let step = if (0xD800..=0xDBFF).contains(&units[keep]) && keep + 1 < units.len() {
+                    2
+                } else {
+                    1
+                };
+                let w = if step == 1 && is_ascii_digit_u16(units[keep]) {
+                    digit_w
+                } else {
+                    crate::native::text_extent(dc, &units[keep..keep + step]).cx
+                };
+                if acc + w > budget {
+                    break;
+                }
+                acc += w;
+                keep += step;
+            }
+            slice = &units[..keep];
+            append_ellipsis = true;
+            drawn_w = acc + ell_w;
+        }
+
+        let mut x = if format & DT_RIGHT != 0 {
+            (rect.right - drawn_w).max(rect.left)
+        } else if format & DT_CENTER != 0 {
+            rect.left + ((avail - drawn_w) / 2).max(0)
+        } else {
+            rect.left
+        };
+        let vcenter = format & DT_VCENTER;
+        let rtl_read = format & DT_RTLREADING;
+        let mut i = 0;
+        // SAFETY: `dc` is live and slices point to valid UTF-16 buffers.
+        unsafe {
+            while i < slice.len() && x < rect.right {
+                if is_ascii_digit_u16(slice[i]) {
+                    let mut cell = RECT {
+                        left: x,
+                        top: rect.top,
+                        right: (x + digit_w).min(rect.right),
+                        bottom: rect.bottom,
+                    };
+                    crate::native::draw_text(
+                        dc,
+                        slice[i..=i].as_ptr(),
+                        1,
+                        &mut cell,
+                        DT_SINGLELINE | DT_CENTER | DT_NOPREFIX | vcenter,
+                    );
+                    x += digit_w;
+                    i += 1;
+                } else {
+                    let start = i;
+                    while i < slice.len() && !is_ascii_digit_u16(slice[i]) {
+                        i += 1;
+                    }
+                    let run = &slice[start..i];
+                    let run_w = crate::native::text_extent(dc, run).cx;
+                    let mut cell = RECT {
+                        left: x,
+                        top: rect.top,
+                        right: (x + run_w).min(rect.right),
+                        bottom: rect.bottom,
+                    };
+                    crate::native::draw_text(
+                        dc,
+                        run.as_ptr(),
+                        run.len() as i32,
+                        &mut cell,
+                        DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | vcenter | rtl_read,
+                    );
+                    x += run_w;
+                }
+            }
+            if append_ellipsis && x < rect.right {
+                let mut cell = RECT {
+                    left: x,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                };
+                crate::native::draw_text(
+                    dc,
+                    ellipsis_unit.as_ptr(),
+                    1,
+                    &mut cell,
+                    DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | vcenter,
+                );
+            }
+        }
+    }
+
+    /// Draw UTF-16 text into `rect` with uniform tabular advance for ASCII digits `'0'..='9'`.
+    pub(crate) unsafe fn draw_tabular_text(dc: HDC, units: &[u16], mut rect: RECT, format: u32) {
+        if !units.iter().any(|&u| is_ascii_digit_u16(u)) {
+            // SAFETY: Upheld by caller.
+            unsafe {
+                crate::native::draw_text(dc, units.as_ptr(), units.len() as i32, &mut rect, format);
+            }
+            return;
+        }
+        let digit_w = tabular_digit_width(dc);
+        if format & DT_SINGLELINE != 0 {
+            // SAFETY: Upheld by caller.
+            unsafe { draw_tabular_line(dc, units, rect, format, digit_w) };
+            return;
+        }
+        let mut tm = TEXTMETRICW::default();
+        // SAFETY: `dc` is live with a font selected.
+        let line_h = if unsafe { GetTextMetricsW(dc, &mut tm) } != 0 && tm.tmHeight > 0 {
+            tm.tmHeight + tm.tmExternalLeading
+        } else {
+            crate::native::text_extent(dc, &[u16::from(b'0')]).cy.max(1)
+        };
+        let mut y = rect.top;
+        for raw_line in units.split(|&u| u == u16::from(b'\n')) {
+            if y >= rect.bottom {
+                break;
+            }
+            let line = raw_line
+                .strip_suffix(&[u16::from(b'\r')])
+                .unwrap_or(raw_line);
+            let line_rect = RECT {
+                left: rect.left,
+                top: y,
+                right: rect.right,
+                bottom: (y + line_h).min(rect.bottom),
+            };
+            // SAFETY: Upheld by caller.
+            unsafe {
+                draw_tabular_line(
+                    dc,
+                    line,
+                    line_rect,
+                    (format & !DT_VCENTER) | DT_SINGLELINE,
+                    digit_w,
+                );
+            }
+            y += line_h;
+        }
+    }
+
     unsafe fn draw(hwnd: HWND, dc: HDC, paint: Paint) {
         if dc.is_null() {
             return;
@@ -2377,7 +2935,20 @@ pub(crate) mod native {
                 } else {
                     0
                 };
-                if radius_px > 0 {
+                if paint.top_border_only {
+                    FillRect(dc, &rect, brush);
+                    if let Some(border) = paint.border {
+                        fill_rect(
+                            dc,
+                            brush,
+                            RECT {
+                                bottom: (rect.top + stroke_px).min(rect.bottom),
+                                ..rect
+                            },
+                            border,
+                        );
+                    }
+                } else if radius_px > 0 {
                     draw_rounded_panel(dc, brush, rect, paint, radius_px, stroke_px, shadow_px);
                 } else if shadow_px > 0
                     && let Some(shadow) = paint.elevation
@@ -2460,6 +3031,24 @@ pub(crate) mod native {
                 return;
             }
             let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+            if let Some(glyph) = paint.glyph {
+                if !font.is_null() {
+                    SelectObject(dc, font);
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    SetTextColor(dc, paint.foreground);
+                    let mut buf = [0u16; 2];
+                    let encoded = glyph.encode_utf16(&mut buf);
+                    crate::native::draw_text(
+                        dc,
+                        encoded.as_ptr(),
+                        encoded.len() as i32,
+                        &mut rect,
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                    );
+                }
+                RestoreDC(dc, prior);
+                return;
+            }
             if !font.is_null() {
                 SelectObject(dc, font);
             }
@@ -2468,14 +3057,30 @@ pub(crate) mod native {
             CAPTION.with(|caption| {
                 let Ok(mut text) = caption.try_borrow_mut() else {
                     let text = wide(&window_text(hwnd));
-                    crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, paint.format);
+                    let len = text.len().saturating_sub(1);
+                    if paint.tabular {
+                        draw_tabular_text(dc, &text[..len], rect, paint.format);
+                    } else {
+                        crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, paint.format);
+                    }
                     return;
                 };
                 let length = GetWindowTextLengthW(hwnd).max(0) as usize;
                 text.clear();
                 text.resize(length + 1, 0);
-                let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
-                crate::native::draw_text(dc, text.as_ptr(), copied.max(0), &mut rect, paint.format);
+                let copied =
+                    GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+                if paint.tabular {
+                    draw_tabular_text(dc, &text[..copied], rect, paint.format);
+                } else {
+                    crate::native::draw_text(
+                        dc,
+                        text.as_ptr(),
+                        copied as i32,
+                        &mut rect,
+                        paint.format,
+                    );
+                }
             });
             RestoreDC(dc, prior);
         }
@@ -2603,6 +3208,9 @@ pub(crate) mod native {
                     border: Some(0x0000_ff00),
                     format: DT_LEFT,
                     panel: false,
+                    top_border_only: false,
+                    tabular: false,
+                    glyph: None,
                     outer_background: 0x0000_00ff,
                     radius_dip: 0,
                     elevation: None,
@@ -2699,6 +3307,8 @@ pub(crate) mod native {
                 surface,
                 accent,
                 caption: Some(accent),
+                border: WindowBorder::System,
+                corners: WindowCorners::System,
                 high_contrast: false,
                 dark: luminance(background) < 0.2,
                 rtl: false,
@@ -2769,6 +3379,8 @@ pub(crate) mod native {
                 surface: 0x0012_3456,
                 accent: 0x00ff_ffff,
                 caption: None,
+                border: WindowBorder::System,
+                corners: WindowCorners::System,
                 high_contrast: true,
                 dark: false,
                 rtl: true,
@@ -2911,6 +3523,8 @@ pub(crate) mod native {
                 surface: 0,
                 accent: 0x0000_80ff,
                 caption: None,
+                border: WindowBorder::System,
+                corners: WindowCorners::System,
                 high_contrast: true,
                 dark: false,
                 rtl: false,
@@ -3007,9 +3621,19 @@ pub(crate) mod native {
                         for fill in [button.fill, button.hover, button.pressed] {
                             assert!(contrast(button.text, fill) >= 4.5, "{case}");
                         }
-                        for emphasis in [ButtonEmphasis::Standard, ButtonEmphasis::Subtle] {
+                        for emphasis in [
+                            ButtonEmphasis::Standard,
+                            ButtonEmphasis::Subtle,
+                            ButtonEmphasis::Critical,
+                        ] {
                             for default in [false, true] {
                                 let styled = palette.button(background, emphasis, default).unwrap();
+                                if emphasis == ButtonEmphasis::Critical {
+                                    assert!(
+                                        contrast(styled.fill, background) >= 3.0,
+                                        "{case} Critical fill"
+                                    );
+                                }
                                 for fill in [styled.fill, styled.hover, styled.pressed] {
                                     assert!(
                                         contrast(styled.text, fill) >= 4.5,
@@ -3059,6 +3683,11 @@ pub(crate) mod native {
             assert!(
                 contrast_theme
                     .button(0, ButtonEmphasis::Subtle, false)
+                    .is_none()
+            );
+            assert!(
+                contrast_theme
+                    .button(0, ButtonEmphasis::Critical, false)
                     .is_none()
             );
             assert!(contrast_theme.disabled_button(0).is_none());
@@ -3281,6 +3910,9 @@ pub(crate) mod native {
                     border: Some(0x00d0_d0d0),
                     format: 0,
                     panel: true,
+                    top_border_only: false,
+                    tabular: false,
+                    glyph: None,
                     outer_background: 0x00f0_f0f0,
                     radius_dip: 8,
                     elevation: Some(0x00d8_d8d8),
@@ -3445,6 +4077,228 @@ pub(crate) mod native {
                 hc_list.semantic.pill[CellTone::Critical.index()].text,
                 hc.foreground
             );
+        }
+
+        #[test]
+        fn body_strong_and_subtitle_font_metrics_and_icon_font_cache_free_cleanly() {
+            assert_eq!(FontRole::read("body-strong"), FontRole::BodyStrong);
+            assert_eq!(FontRole::read("subtitle"), FontRole::Subtitle);
+            let base = LOGFONTW {
+                lfHeight: -20,
+                lfWeight: FW_NORMAL as i32,
+                ..LOGFONTW::default()
+            };
+            let strong = FontRole::BodyStrong.metrics(base);
+            assert_eq!(strong.lfHeight, -20);
+            assert_eq!(strong.lfWeight, FW_SEMIBOLD as i32);
+
+            let subtitle = FontRole::Subtitle.metrics(base);
+            assert_eq!(subtitle.lfHeight, -28);
+            assert_eq!(subtitle.lfWeight, FW_SEMIBOLD as i32);
+
+            // Creating Fonts + requesting cached icon fonts + dropping frees every created HFONT.
+            let ((), work) = crate::work::measure(|| {
+                let fonts = Fonts::new(96, 1.0).unwrap();
+                assert_ne!(fonts.get(FontRole::Body), fonts.get(FontRole::BodyStrong));
+                assert_ne!(fonts.get(FontRole::Body), fonts.get(FontRole::Subtitle));
+                let first = fonts.icon(24);
+                let second = fonts.icon(24);
+                assert_eq!(first, second);
+                let _ = fonts.icon(16);
+                drop(fonts);
+            });
+            assert_eq!(
+                work.get(crate::work::Op::CreateFont),
+                work.get(crate::work::Op::DeleteObject),
+                "every created font handle must be deleted on drop: {work}"
+            );
+        }
+
+        #[test]
+        fn progress_tones_meet_contrast_and_respect_system_and_high_contrast() {
+            for tokens in PALETTES {
+                for accent in ACCENTS {
+                    let p = palette(tokens, accent);
+                    for bg in [p.background, p.surface] {
+                        for tone in CellTone::ALL {
+                            let range = p.progress_range(bg, tone).unwrap();
+                            assert!(
+                                contrast(range.fill, bg) >= 3.0,
+                                "{tokens:x?} {accent:x} {tone:?} fill"
+                            );
+                            assert!(
+                                contrast(range.track, bg) >= 3.0,
+                                "{tokens:x?} {accent:x} {tone:?} track"
+                            );
+                        }
+                    }
+                }
+            }
+            // Light system palette defers default Accent to native, but custom-paints semantic tones.
+            let mut light_sys = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
+            light_sys.custom = false;
+            light_sys.dark = false;
+            assert!(
+                light_sys
+                    .progress_range(0x00ff_ffff, CellTone::Accent)
+                    .is_none()
+            );
+            let pos = light_sys
+                .progress_range(0x00ff_ffff, CellTone::Positive)
+                .unwrap();
+            let warn = light_sys
+                .progress_range(0x00ff_ffff, CellTone::Warning)
+                .unwrap();
+            let crit = light_sys
+                .progress_range(0x00ff_ffff, CellTone::Critical)
+                .unwrap();
+            assert_ne!(pos.fill, warn.fill);
+            assert_ne!(pos.fill, crit.fill);
+            assert_ne!(warn.fill, crit.fill);
+
+            // High Contrast always defers to native.
+            let mut hc = palette(DARK, 0x00d4_7800);
+            hc.high_contrast = true;
+            for tone in CellTone::ALL {
+                assert!(hc.progress_range(0, tone).is_none());
+            }
+        }
+
+        #[test]
+        fn window_border_and_corners_dwm_values_and_high_contrast_override() {
+            let mut p = palette(DARK, 0x00d7_7800);
+            assert_eq!(p.border_dwm(), DWMWA_COLOR_DEFAULT);
+            assert_eq!(p.corners_dwm(), DWMWCP_DEFAULT as u32);
+
+            p.border = WindowBorder::Accent;
+            assert_eq!(p.border_dwm(), 0x00d7_7800);
+            p.border = WindowBorder::Custom(0x0011_2233);
+            assert_eq!(p.border_dwm(), 0x0011_2233);
+            p.border = WindowBorder::None;
+            assert_eq!(p.border_dwm(), DWMWA_COLOR_NONE);
+
+            // High Contrast ignores border overrides.
+            p.high_contrast = true;
+            assert_eq!(p.border_dwm(), DWMWA_COLOR_DEFAULT);
+
+            p.corners = WindowCorners::Rounded;
+            assert_eq!(p.corners_dwm(), DWMWCP_ROUND as u32);
+            p.corners = WindowCorners::SmallRounded;
+            assert_eq!(p.corners_dwm(), DWMWCP_ROUNDSMALL as u32);
+            p.corners = WindowCorners::Square;
+            assert_eq!(p.corners_dwm(), DWMWCP_DONOTROUND as u32);
+        }
+
+        #[test]
+        fn tabular_numerals_align_digits_to_uniform_width_and_paint_without_gdi_leaks() {
+            let fonts = Fonts::new(96, 1.0).unwrap();
+            // SAFETY: Memory DC and bitmap are owned and freed before returning.
+            unsafe {
+                let screen = GetDC(null_mut());
+                let dc = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, 200, 60);
+                let prev_bmp = SelectObject(dc, bitmap);
+                let prev_font = SelectObject(dc, fonts.get(FontRole::Body));
+
+                let digit_w = tabular_digit_width(dc);
+                assert!(digit_w > 0);
+                // Strings with equal digit count and non-digit punctuation have identical tabular width.
+                let narrow_digits = tabular_text_width(dc, "$1,111.11");
+                let wide_digits = tabular_text_width(dc, "$8,888.88");
+                let mixed_digits = tabular_text_width(dc, "$1,234.50");
+                assert_eq!(narrow_digits, wide_digits);
+                assert_eq!(narrow_digits, mixed_digits);
+
+                let units = wide("$1,234.50");
+                let rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 200,
+                    bottom: 30,
+                };
+                let ((), work) = crate::work::measure(|| {
+                    draw_tabular_text(
+                        dc,
+                        &units[..units.len() - 1],
+                        rect,
+                        DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                });
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+
+                SelectObject(dc, prev_font);
+                SelectObject(dc, prev_bmp);
+                crate::native::delete_object(bitmap);
+                DeleteDC(dc);
+                ReleaseDC(null_mut(), screen);
+            }
+        }
+
+        #[test]
+        fn top_subtle_border_paints_only_top_hairline_for_dialog_footer() {
+            use crate::surfaces::OwnedWindow;
+            use windows_sys::core::w;
+
+            assert_eq!(
+                PanelBorder::parse(Some("top-subtle"), false),
+                PanelBorder::TopSubtle
+            );
+            let p = palette((0x00ff_ffff, 0, 0x00f3_f3f3), 0x00d4_7800);
+            let footer = p.panel(p.background, PanelSurface::Inset, PanelBorder::TopSubtle, 0);
+            assert!(footer.top_border_only);
+            let hairline = footer.border.unwrap();
+            assert_ne!(hairline, footer.background);
+
+            // SAFETY: Both HWNDs and memory DC belong to this test thread and are cleaned up.
+            unsafe {
+                let parent = OwnedWindow(CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    0,
+                    0,
+                    160,
+                    80,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                ));
+                let child = OwnedWindow(
+                    crate::win32::child(parent.0, null_mut(), 0, w!("STATIC"), WS_VISIBLE).unwrap(),
+                );
+                let _style = StyledWindow::new(child.0, footer).unwrap();
+                crate::view::position(child.0, HWND_TOP, 0, 0, 120, 40);
+                let screen = GetDC(null_mut());
+                let memory = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, 120, 40);
+                let previous = SelectObject(memory, bitmap);
+                let ((), work) = crate::work::measure(|| {
+                    SendMessageW(
+                        child.0,
+                        WM_PRINTCLIENT,
+                        memory as usize,
+                        PRF_CLIENT as isize,
+                    );
+                });
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+                // Top edge is the hairline; left/bottom/interior are the inset fill.
+                assert_eq!(GetPixel(memory, 60, 0), hairline);
+                assert_eq!(GetPixel(memory, 0, 20), footer.background);
+                assert_eq!(GetPixel(memory, 60, 39), footer.background);
+                assert_eq!(GetPixel(memory, 60, 20), footer.background);
+                SelectObject(memory, previous);
+                crate::native::delete_object(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(null_mut(), screen);
+            }
         }
     }
 }

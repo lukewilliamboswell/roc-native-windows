@@ -2,6 +2,7 @@ import engine.EngineHost
 import Engine exposing [Elem, Handler, HandlerOf, Signal]
 import FileInternal
 import Files
+import IconInternal
 import ServiceWire
 
 ## Native Windows controls backed by the roc-signals engine.
@@ -46,6 +47,8 @@ Ui := [].{
 		palette : [SystemPalette, CustomPalette({ light : Tokens, dark : Tokens })] ?? SystemPalette,
 		caption : [SystemCaption, AccentCaption, CustomCaption(Rgb)] ?? SystemCaption,
 		font : TextFont ?? SystemFont,
+		border : [SystemBorder, AccentBorder, CustomBorder(Rgb), NoBorder] ?? SystemBorder,
+		corners : [SystemCorners, Rounded, SmallRounded, Square] ?? SystemCorners,
 	}
 
 	WindowTitle := [AppTitle, Title(Str)]
@@ -115,17 +118,80 @@ Ui := [].{
 		title : Signal(ctx, Str),
 		open : Signal(ctx, Bool),
 		on_close_request : HandlerOf(ctx, {}),
+		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		footer : [NoFooter, Footer(Elem(ctx))] ?? NoFooter,
 	}
 
-	## Present an owned modal dialog while `open` is true.
+	## Present an owned modal dialog while `open` is true. Supplying `subtitle`
+	## or `footer` frames the dialog in Fluent ContentDialog structure.
 	dialog : DialogProps(ctx), Elem(ctx) -> Elem(ctx)
 	dialog = |props, content| Engine.when(
 		props.open,
-		|| Engine.element(
-			"ui-dialog",
-			[Engine.attr_s("dialog-title", props.title), close_listener(props.on_close_request)],
-			[Engine.element("ui-dialog-content", [], [content])],
-		),
+		|| {
+			has_subtitle = props.subtitle.map(|value| !value.is_empty())
+			header = Engine.when(
+				has_subtitle,
+				|| Ui.vstack(
+					{ spacing: 4, padding: 0, align: Stretch },
+					[
+						Ui.text_with(props.title, { style: Subtitle }),
+						Ui.text_with(props.subtitle, { tone: SecondaryText }),
+					],
+				),
+				|| Engine.text_s(Engine.const("")),
+			)
+			dialog_content = match props.footer {
+				NoFooter => Engine.element(
+					"ui-dialog-content",
+					[
+						Engine.attr_s("padding", has_subtitle.map(|show| if (show) "20" else "0")),
+						Engine.attr_s("spacing", has_subtitle.map(|show| if (show) "12" else "8")),
+						Engine.attr_s("align", has_subtitle.map(|show| if (show) "stretch" else "start")),
+					],
+					[header, content],
+				)
+				Footer(footer_content) => Engine.element(
+					"ui-dialog-content",
+					[
+						Engine.attr("padding", "0"),
+						Engine.attr("spacing", "0"),
+						Engine.attr("align", "stretch"),
+					],
+					[
+						Engine.element(
+							"ui-vstack",
+							[
+								Engine.attr("padding", "20"),
+								Engine.attr("spacing", "12"),
+								Engine.attr("stack-below", "0"),
+								Engine.attr("align", "stretch"),
+							],
+							[header, content],
+						),
+						Engine.element(
+							"ui-panel",
+							[
+								Engine.attr("surface", "inset"),
+								Engine.attr("border", "top-subtle"),
+								Engine.attr("radius", "0"),
+								Engine.attr("fill", "true"),
+								Engine.attr("padding", "16"),
+							],
+							[footer_content],
+						),
+					],
+				)
+			}
+			Engine.element(
+				"ui-dialog",
+				[
+					Engine.attr_s("dialog-title", props.title),
+					Engine.attr_s("dialog-subtitle", props.subtitle),
+					close_listener(props.on_close_request),
+				],
+				[dialog_content],
+			)
+		},
 		|| Engine.text_s(Engine.const("")),
 	)
 
@@ -184,7 +250,7 @@ Ui := [].{
 	text : Signal(ctx, Str) -> Elem(ctx)
 	text = |value| Ui.text_with(value, {})
 
-	## A static TrueType face in the app's assets directory.
+	## A static TrueType (.ttf) or OpenType CFF (.otf) face in the app's assets directory.
 	PackagedFontProps := {
 		asset : Str,
 		family : Str,
@@ -197,9 +263,10 @@ Ui := [].{
 	## Wrapped text or a single line with an ellipsis when it does not fit.
 	TextProps := {
 		overflow : [Wrap, EllipsizeEnd] ?? Wrap,
-		style : [Body, Caption, Heading, Title, Display, Monospace] ?? Body,
+		style : [Body, BodyStrong, Caption, Heading, Subtitle, Title, Display, Monospace] ?? Body,
 		tone : [PrimaryText, SecondaryText, AccentText, PositiveText, WarningText, CriticalText] ?? PrimaryText,
 		align : [Start, Center, End] ?? Start,
+		numerals : [Proportional, Tabular] ?? Proportional,
 		font : TextFont ?? SystemFont,
 		width : [Natural, Fill] ?? Natural,
 	}
@@ -223,11 +290,35 @@ Ui := [].{
 		[Engine.text_s(message)],
 	)
 
-	## An optional ICO asset beside a command's text.
-	CommandIcon := [NoIcon, IconAsset(Str)]
+	## A Windows 11 Segoe Fluent Icons glyph (with automatic Segoe MDL2 Assets
+	## fallback on Windows 10), or an explicit Unicode codepoint.
+	Glyph : IconInternal.Glyph
+
+	## An optional ICO asset or Segoe Fluent vector glyph beside a command's text.
+	CommandIcon : IconInternal.CommandIcon
 
 	## Visual emphasis for push buttons.
-	ButtonEmphasis : [Standard, Accent, Subtle]
+	ButtonEmphasis : IconInternal.ButtonEmphasis
+
+	## Properties for a standalone vector icon rendered with Segoe Fluent Icons.
+	IconProps(ctx) := {
+		glyph : Signal(ctx, Glyph),
+		size : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
+		description : GraphicDescription(ctx) ?? Decorative,
+	}
+
+	## Render a crisp vector glyph tinted with the palette's semantic tone.
+	icon : IconProps(ctx) -> Elem(ctx)
+	icon = |props| Engine.element(
+		"ui-icon",
+		[
+			Engine.attr_s("glyph", props.glyph.map(IconInternal.glyph_code_hex)),
+			Engine.attr("size", props.size.to_str()),
+			Engine.attr_s("tone", props.tone.map(semantic_tone_word)),
+		].concat(graphic_attributes(props.description)),
+		[],
+	)
 
 	## A button's action and enabled state.
 	ButtonProps(ctx) := {
@@ -567,6 +658,7 @@ Ui := [].{
 	ProgressBarProps(ctx) := {
 		label : Signal(ctx, Str),
 		height : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
 	}
 
 	## Show a native progress indicator. Idle keeps its space and hides the indicator.
@@ -578,6 +670,7 @@ Ui := [].{
 				Engine.attr_s("label", props.label),
 				Engine.attr("height", props.height.to_str()),
 				Engine.attr_s("progress", progress.map(progress_word)),
+				Engine.attr_s("tone", props.tone.map(semantic_tone_word)),
 			],
 			[],
 		)
@@ -1040,6 +1133,8 @@ Ui := [].{
 		key : Str,
 		heading : Str,
 		width : ColumnWidth ?? Auto,
+		align : [Start, Center, End] ?? Start,
+		numerals : [Proportional, Tabular] ?? Proportional,
 	}
 
 	## Vertical spacing for report rows.
@@ -1613,9 +1708,24 @@ list_column = |column|
 		[
 			Engine.attr("list-key", column.key),
 			Engine.attr("list-width", column_width_word(column.width)),
+			Engine.attr("list-align", align_word(column.align)),
+			Engine.attr("list-numerals", numerals_word(column.numerals)),
 		],
 		[Engine.text_s(Engine.const(column.heading))],
 	)
+
+align_word : [Start, Center, End] -> Str
+align_word = |align| match align {
+	Start => "start"
+	Center => "center"
+	End => "end"
+}
+
+numerals_word : [Proportional, Tabular] -> Str
+numerals_word = |numerals| match numerals {
+	Proportional => "proportional"
+	Tabular => "tabular"
+}
 
 two_digits : U8 -> Str
 two_digits = |n| if (n < 10) "0${n.to_str()}" else n.to_str()
@@ -1730,9 +1840,11 @@ progress_word = |state|
 		Determinate({ completed, total }) => "${completed.min(total).to_str()}/${total.to_str()}"
 	}
 
-## Encode `scheme;accent;palette;caption` (and optional `;packaged|face|family|asset`)
-## for the host. Each field is `system` or a value: `light`/`dark`, `r,g,b`, six
-## `/`-separated colors (light window, surface, text, then dark), or `accent`/`r,g,b`.
+## Encode `scheme;accent;palette;caption` (with optional `;font` and optional
+## `;border;corners`) for the host. Each field is `system` or a value:
+## `light`/`dark`, `r,g,b`, six `/`-separated colors (light window, surface,
+## text, then dark), `accent`/`r,g,b`, `packaged|face|family|asset`,
+## `system`/`accent`/`none`/`r,g,b`, and `system`/`rounded`/`small-rounded`/`square`.
 appearance_word : Ui.AppearanceProps -> Str
 appearance_word = |appearance| {
 	scheme = match appearance.scheme {
@@ -1753,19 +1865,34 @@ appearance_word = |appearance| {
 		AccentCaption => "accent"
 		CustomCaption(rgb) => rgb_word(rgb)
 	}
+	font = match appearance.font {
+		SystemFont => "system"
+		PackagedFont(props) => "packaged|${face_word(props.face)}|${escape_appearance_part(props.family)}|${escape_appearance_part(props.asset)}"
+	}
+	border = match appearance.border {
+		SystemBorder => "system"
+		AccentBorder => "accent"
+		CustomBorder(rgb) => rgb_word(rgb)
+		NoBorder => "none"
+	}
+	corners = match appearance.corners {
+		SystemCorners => "system"
+		Rounded => "rounded"
+		SmallRounded => "small-rounded"
+		Square => "square"
+	}
 	base = "${scheme};${accent};${palette};${caption}"
-	match appearance.font {
-		SystemFont => base
-		PackagedFont(props) => "${base};packaged|${face_word(props.face)}|${escape_appearance_part(props.family)}|${escape_appearance_part(props.asset)}"
+	if border != "system" or corners != "system" {
+		"${base};${font};${border};${corners}"
+	} else if font != "system" {
+		"${base};${font}"
+	} else {
+		base
 	}
 }
 
 button_emphasis_word : Ui.ButtonEmphasis -> Str
-button_emphasis_word = |emphasis| match emphasis {
-	Standard => "standard"
-	Accent => "accent"
-	Subtle => "subtle"
-}
+button_emphasis_word = IconInternal.button_emphasis_wire
 
 face_word : [Regular, Bold, Italic, BoldItalic] -> Str
 face_word = |face| match face {
@@ -1815,8 +1942,174 @@ expect {
 		and escaped == "system;system;system;system;packaged|bold-italic|A%7CB%3BC%25D|fonts/100%25%7Csemi%3Bbold.ttf"
 }
 
-## Button emphasis maps Standard, Accent, and Subtle to wire words.
-expect [Standard, Accent, Subtle].map(button_emphasis_word) == ["standard", "accent", "subtle"]
+## Button emphasis maps Standard, Accent, Subtle, and Critical to wire words.
+expect [Standard, Accent, Subtle, Critical].map(button_emphasis_word) == ["standard", "accent", "subtle", "critical"]
+
+## Appearance border and corners append sixth and seventh segments while keeping defaults at four or five segments.
+expect {
+	accent_rounded = appearance_word({
+		scheme: Dark,
+		border: AccentBorder,
+		corners: Rounded,
+	})
+	custom_small = appearance_word({
+		font: PackagedFont({ asset: "fonts/App.otf", family: "App Sans" }),
+		border: CustomBorder({ red: 12, green: 34, blue: 56 }),
+		corners: SmallRounded,
+	})
+	none_square = appearance_word({
+		border: NoBorder,
+		corners: Square,
+	})
+	accent_rounded == "dark;system;system;system;system;accent;rounded"
+		and custom_small == "system;system;system;system;packaged|regular|App Sans|fonts/App.otf;12,34,56;small-rounded"
+		and none_square == "system;system;system;system;system;none;square"
+}
+
+## Semantic vector glyphs encode to standard Segoe Fluent Icons codepoints and CommandIcon keeps ICO paths compatible.
+expect {
+	glyphs : List(Ui.Glyph)
+	glyphs = [
+		Add,
+		Back,
+		Calendar,
+		Check,
+		ChevronDown,
+		ChevronRight,
+		ChevronUp,
+		Close,
+		Copy,
+		Delete,
+		Download,
+		Edit,
+		Error,
+		Eye,
+		File,
+		Filter,
+		Folder,
+		Forward,
+		Home,
+		Info,
+		Link,
+		Lock,
+		Mail,
+		Menu,
+		More,
+		Refresh,
+		Save,
+		Search,
+		Settings,
+		Star,
+		Upload,
+		Warning,
+		Codepoint(0xE909),
+	]
+	encoded = glyphs.map(IconInternal.glyph_code_hex)
+	expected = [
+		"E710",
+		"E72B",
+		"E787",
+		"E73E",
+		"E70D",
+		"E76C",
+		"E70E",
+		"E711",
+		"E8C8",
+		"E74D",
+		"E896",
+		"E70F",
+		"E783",
+		"E890",
+		"E8A5",
+		"E71C",
+		"E8B7",
+		"E72A",
+		"E80F",
+		"E946",
+		"E71B",
+		"E72E",
+		"E715",
+		"E700",
+		"E712",
+		"E72C",
+		"E74E",
+		"E721",
+		"E713",
+		"E734",
+		"E898",
+		"E7BA",
+		"E909",
+	]
+	icons = [NoIcon, IconAsset("save.ico"), IconGlyph(Save), IconGlyph(Codepoint(0xE710))].map(command_icon_path)
+	encoded == expected and icons == ["", "save.ico", "glyph:E74E", "glyph:E710"]
+}
+
+## Column alignment and numeral modes encode their wire tokens cleanly.
+expect [Start, Center, End].map(align_word) == ["start", "center", "end"]
+	and [Proportional, Tabular].map(numerals_word) == ["proportional", "tabular"]
+
+## Ui.icon, Critical buttons, typography roles, tabular columns, semantic progress tones, and framed dialogs construct cleanly.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_press = local.set_value(|_, _| {})
+			on_close = local.set_value(|_, _| {})
+			on_select = local.set_value(|_, _| {})
+			icon_default = Ui.icon({ glyph: Engine.const(Settings) })
+			icon_custom = Ui.icon({
+				glyph: Engine.const(Warning),
+				size: 24,
+				tone: Engine.const(Warning),
+				description: Described({ label: Engine.const("Warning") }),
+			})
+			danger = Ui.button(
+				Engine.const("Delete"),
+				{
+					on_press,
+					emphasis: Critical,
+					icon: Engine.const(IconGlyph(Delete)),
+				},
+			)
+			strong = Ui.text_with(Engine.const("Section"), { style: BodyStrong })
+			subtitle = Ui.text_with(Engine.const("Overview"), { style: Subtitle })
+			price = Ui.text_with(Engine.const("$1,234.50"), { align: End, numerals: Tabular })
+			bar = Ui.progress_bar(
+				Engine.const(Determinate({ completed: 3, total: 4 })),
+				{ label: Engine.const("Upload"), tone: Engine.const(Positive) },
+			)
+			table = Ui.list_view(
+				{
+					label: Engine.const("Ledger"),
+					columns: [
+						{ key: "name", heading: "Item", width: Fill },
+						{ key: "status", heading: "Status", align: Center },
+						{ key: "total", heading: "Total", align: End, numerals: Tabular },
+					],
+					selected: Engine.const(NoSelection),
+					on_select,
+				},
+				[],
+			)
+			dlg_plain = Ui.dialog(
+				{ title: Engine.const("Plain"), open: Engine.const(Bool.False), on_close_request: on_close },
+				Ui.text(Engine.const("Body")),
+			)
+			dlg_framed = Ui.dialog(
+				{
+					title: Engine.const("Delete file?"),
+					subtitle: Engine.const("This action cannot be undone."),
+					open: Engine.const(Bool.False),
+					on_close_request: on_close,
+					footer: Footer(Ui.hstack({ spacing: 8 }, [Ui.spacer(), danger])),
+				},
+				Ui.text(Engine.const("Confirm deletion.")),
+			)
+			Ui.vstack({}, [icon_default, icon_custom, strong, subtitle, price, bar, table, dlg_plain, dlg_framed])
+		},
+	)
+	Bool.True
+}
 
 ## Button, copy_button, and file_button accept defaulted props and explicit emphasis, icon, and enabled options.
 expect {
@@ -1889,10 +2182,7 @@ expect tab_style_word(Underline) == "underline" and tab_style_word(Segmented) ==
 ## Drop target styles encode DropZone and Borderless for the native drop zone.
 expect drop_style_word(DropZone) == "drop-zone" and drop_style_word(Borderless) == "borderless"
 command_icon_path : Ui.CommandIcon -> Str
-command_icon_path = |icon| match icon {
-	NoIcon => ""
-	IconAsset(path) => path
-}
+command_icon_path = IconInternal.command_icon_wire
 
 window_title : Ui.WindowTitle -> Str
 window_title = |title| match title {
@@ -1949,8 +2239,10 @@ text_attributes = |props| [
 		"text-style",
 		match props.style {
 			Body => "body"
+			BodyStrong => "body-strong"
 			Caption => "caption"
 			Heading => "heading"
+			Subtitle => "subtitle"
 			Title => "title"
 			Display => "display"
 			Monospace => "monospace"
@@ -1967,14 +2259,8 @@ text_attributes = |props| [
 			CriticalText => "critical"
 		},
 	),
-	Engine.attr(
-		"text-align",
-		match props.align {
-			Start => "start"
-			Center => "center"
-			End => "end"
-		},
-	),
+	Engine.attr("text-align", align_word(props.align)),
+	Engine.attr("text-numerals", numerals_word(props.numerals)),
 	Engine.attr("fill", bool_word(props.width == Fill)),
 ].concat(font_attrs(props.font))
 

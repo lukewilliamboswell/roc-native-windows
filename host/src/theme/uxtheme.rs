@@ -1,6 +1,6 @@
 //! DWM window framing and uxtheme dark-mode control styling.
 
-use super::props::{CAPTION, pair, set_pair};
+use super::props::{BORDER_CORNERS, CAPTION, pair, set_pair};
 use super::*;
 
 /// Whether Windows asks apps to use dark mode. Contrast themes are handled
@@ -218,6 +218,35 @@ pub(crate) fn frame(
         }
         if old.is_none_or(|(_, old)| old != text) {
             set_dword(window, DWMWA_TEXT_COLOR, text);
+        }
+    }
+    let border = palette.border_dwm();
+    let corners = palette.corners_dwm();
+    let border_kind = if border == DWMWA_COLOR_DEFAULT {
+        1usize
+    } else if border == DWMWA_COLOR_NONE {
+        2usize
+    } else {
+        0usize
+    };
+    let (old_border, old_corners) = pair(window, BORDER_CORNERS).map_or(
+        (DWMWA_COLOR_DEFAULT, DWMWCP_DEFAULT as u32),
+        |(b, c, flags)| {
+            let decoded_border = match flags & 3 {
+                1 => DWMWA_COLOR_DEFAULT,
+                2 => DWMWA_COLOR_NONE,
+                _ => b,
+            };
+            (decoded_border, c)
+        },
+    );
+    if old_border != border || old_corners != corners {
+        set_pair(window, BORDER_CORNERS, Some((border, corners)), border_kind);
+        if old_border != border {
+            set_dword(window, DWMWA_BORDER_COLOR, border);
+        }
+        if old_corners != corners {
+            set_dword(window, DWMWA_WINDOW_CORNER_PREFERENCE, corners);
         }
     }
     let redraw = previous.is_some_and(|previous| previous != dark);

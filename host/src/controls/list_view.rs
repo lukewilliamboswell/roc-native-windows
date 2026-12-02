@@ -213,11 +213,31 @@ pub(crate) fn compute_column_widths(
     widths
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ColumnAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+impl ColumnAlign {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("center") => Self::Center,
+            Some("end") => Self::End,
+            _ => Self::Start,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Column {
     pub(crate) key: String,
     pub(crate) heading: String,
     pub(crate) width: ColumnWidth,
+    pub(crate) align: ColumnAlign,
+    pub(crate) tabular: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,10 +289,14 @@ impl Report {
                         return Err(format!("duplicate report column {key_value:?}"));
                     }
                     let width = ColumnWidth::parse(node.attr("list-width").unwrap_or("auto"))?;
+                    let align = ColumnAlign::parse(node.attr("list-align"));
+                    let tabular = node.attr("list-numerals") == Some("tabular");
                     columns.push(Column {
                         key: key_value.into(),
                         heading: caption(tree, key)?,
                         width,
+                        align,
+                        tabular,
                     });
                     column_mounts.push(key);
                 }
@@ -639,8 +663,8 @@ pub(crate) use super::collection::increasing;
 mod native {
     use super::super::collection::{Delta, child_of, common_ends};
     use super::{
-        Change, Column, Key, Kind, Report, Result, Row, RowDensity, TableStyles, Tree, check_size,
-        compute_column_widths, plan_update, read_row, tags,
+        Change, Column, ColumnAlign, Key, Kind, Report, Result, Row, RowDensity, TableStyles, Tree,
+        check_size, compute_column_widths, plan_update, read_row, tags,
     };
     use crate::layout::scale;
     use crate::win32::{addr_of, text_width, wide};
@@ -723,12 +747,15 @@ mod native {
         styles: TableStyles,
         /// HWND where `styles` is currently registered.
         styles_hwnd: Option<HWND>,
+        /// Last RTL setting applied to column and header alignment flags.
+        rtl: bool,
     }
 
     impl Drop for ListView {
         fn drop(&mut self) {
             if let Some(hwnd) = self.styles_hwnd.take() {
                 crate::theme::set_list_styles(hwnd, None);
+                crate::theme::set_list_tabular(hwnd, Vec::new());
             }
             if let Some(himl) = self.row_height_imagelist.take() {
                 // SAFETY: `ListView` owns this image list (`LVS_SHAREIMAGELISTS` keeps
@@ -799,7 +826,7 @@ mod native {
             }
         }
 
-        fn width(&mut self, text: &str) -> Result<i32> {
+        fn width(&mut self, text: &str, tabular: bool) -> Result<i32> {
             if self.dc.is_null() {
                 // SAFETY: This window lives on the calling thread. The font
                 // outlives the measurement and drop restores the original.
@@ -811,11 +838,15 @@ mod native {
                     self.original = SelectObject(self.dc, self.font);
                 }
             }
-            Ok(text_width(self.dc, text))
+            Ok(if tabular {
+                crate::style::native::tabular_text_width(self.dc, text)
+            } else {
+                text_width(self.dc, text)
+            })
         }
 
-        fn cell_width(&mut self, text: &str, pill: bool, dpi: u32) -> Result<i32> {
-            let width = self.width(text)?;
+        fn cell_width(&mut self, text: &str, pill: bool, tabular: bool, dpi: u32) -> Result<i32> {
+            let width = self.width(text, tabular)?;
             Ok(if pill {
                 width.saturating_add(scale(dpi, 16))
             } else {
@@ -833,7 +864,7 @@ mod native {
                         return Ok(0);
                     }
                     let pill = row.styles.get(index).is_some_and(|style| style.pill);
-                    self.cell_width(&row.cells[index], pill, dpi)
+                    self.cell_width(&row.cells[index], pill, column.tabular, dpi)
                 })
                 .collect()
         }
@@ -1102,7 +1133,8 @@ mod native {
                 for (index, column) in desired.iter().enumerate() {
                     let mut heading = wide(&column.heading);
                     let mut native = LVCOLUMNW {
-                        mask: LVCF_TEXT,
+                        mask: LVCF_TEXT | LVCF_FMT,
+                        fmt: lv_align_fmt(column.align, self.rtl),
                         pszText: heading.as_mut_ptr(),
                         ..LVCOLUMNW::default()
                     };
@@ -1110,6 +1142,11 @@ mod native {
                         return Err("could not insert a report column".into());
                     }
                 }
+                apply_column_alignments(hwnd, desired, self.rtl);
+                crate::theme::set_list_tabular(
+                    hwnd,
+                    desired.iter().map(|column| column.tabular).collect(),
+                );
                 self.items.rows.clear();
                 self.rows_at.clear();
                 self.keys.clear();
@@ -1124,8 +1161,19 @@ mod native {
             if self.styles_hwnd != Some(hwnd) {
                 if let Some(previous) = self.styles_hwnd.replace(hwnd) {
                     crate::theme::set_list_styles(previous, None);
+                    crate::theme::set_list_tabular(previous, Vec::new());
                 }
                 crate::theme::set_list_styles(hwnd, Some(self.styles.clone()));
+                if !replaced_columns {
+                    crate::theme::set_list_tabular(
+                        hwnd,
+                        self.items
+                            .columns
+                            .iter()
+                            .map(|column| column.tabular)
+                            .collect(),
+                    );
+                }
             }
             if let Some((columns, mounts)) = columns {
                 self.items.columns = columns;
@@ -1319,7 +1367,12 @@ mod native {
                                 .styles
                                 .get(column)
                                 .is_some_and(|style| style.pill);
-                            let width = measure.cell_width(text, pill, dpi)?;
+                            let width = measure.cell_width(
+                                text,
+                                pill,
+                                desired.columns[column].tabular,
+                                dpi,
+                            )?;
                             let old =
                                 std::mem::replace(&mut self.measured.rows[row][column], width);
                             self.measured.forget(column, old);
@@ -1335,7 +1388,8 @@ mod native {
                         .styles
                         .get(column)
                         .is_some_and(|style| style.pill);
-                    let width = measure.cell_width(text, pill, dpi)?;
+                    let width =
+                        measure.cell_width(text, pill, desired.columns[column].tabular, dpi)?;
                     let old = std::mem::replace(&mut self.measured.rows[row][column], width);
                     self.measured.forget(column, old);
                     *self.measured.columns[column].entry(width).or_default() += 1;
@@ -1440,6 +1494,18 @@ mod native {
         pub(crate) fn row_index(&self, mount: Key) -> Option<usize> {
             self.rows_at.get(&mount).copied()
         }
+        /// Update RTL column and header alignment flags when the reading direction changes.
+        pub(crate) fn set_rtl(&mut self, hwnd: HWND, rtl: bool) {
+            if self.rtl == rtl {
+                return;
+            }
+            self.rtl = rtl;
+            if !self.items.columns.is_empty() {
+                apply_column_alignments(hwnd, &self.items.columns, rtl);
+                crate::native::invalidate(hwnd, false);
+            }
+        }
+
         /// Measure every heading and cell again, as after a font or DPI change.
         pub(crate) fn measure(&mut self, hwnd: HWND, font: HFONT, dpi: u32) -> Result<()> {
             self.sync_density(hwnd, dpi, self.density);
@@ -1451,7 +1517,7 @@ mod native {
                     .iter()
                     .map(|column| {
                         if column.width.is_auto() {
-                            measure.width(&column.heading)
+                            measure.width(&column.heading, false)
                         } else {
                             Ok(0)
                         }
@@ -1771,6 +1837,52 @@ mod native {
         // Callers use the window on its owning thread. Any pointed-to
         // message data remains live until the synchronous message returns.
         crate::native::send(op, hwnd, message, w_param, l_param)
+    }
+
+    fn lv_align_fmt(align: ColumnAlign, rtl: bool) -> i32 {
+        match (align, rtl) {
+            (ColumnAlign::Center, _) => LVCFMT_CENTER,
+            (ColumnAlign::End, false) | (ColumnAlign::Start, true) => LVCFMT_RIGHT,
+            (ColumnAlign::Start, false) | (ColumnAlign::End, true) => LVCFMT_LEFT,
+        }
+    }
+
+    fn hd_align_fmt(align: ColumnAlign, rtl: bool) -> i32 {
+        match (align, rtl) {
+            (ColumnAlign::Center, _) => HDF_CENTER,
+            (ColumnAlign::End, false) | (ColumnAlign::Start, true) => HDF_RIGHT,
+            (ColumnAlign::Start, false) | (ColumnAlign::End, true) => HDF_LEFT,
+        }
+    }
+
+    fn apply_column_alignments(hwnd: HWND, columns: &[Column], rtl: bool) {
+        let header = send(hwnd, LVM_GETHEADER, 0, 0) as HWND;
+        for (index, column) in columns.iter().enumerate() {
+            let mut lv = LVCOLUMNW {
+                mask: LVCF_FMT,
+                ..LVCOLUMNW::default()
+            };
+            if send(hwnd, LVM_GETCOLUMNW, index, addr_of(&mut lv)) != 0 {
+                let desired = (lv.fmt & !LVCFMT_JUSTIFYMASK) | lv_align_fmt(column.align, rtl);
+                if lv.fmt != desired {
+                    lv.fmt = desired;
+                    send(hwnd, LVM_SETCOLUMNW, index, addr_of(&mut lv));
+                }
+            }
+            if !header.is_null() {
+                let mut hd = HDITEMW {
+                    mask: HDI_FORMAT,
+                    ..HDITEMW::default()
+                };
+                if send(header, HDM_GETITEMW, index, addr_of(&mut hd)) != 0 {
+                    let desired = (hd.fmt & !HDF_JUSTIFYMASK) | hd_align_fmt(column.align, rtl);
+                    if hd.fmt != desired {
+                        hd.fmt = desired;
+                        send(header, HDM_SETITEMW, index, addr_of(&mut hd));
+                    }
+                }
+            }
+        }
     }
 
     /// Give one header item an up or down sort arrow, or none.
@@ -2206,5 +2318,138 @@ mod tests {
         assert_eq!(CellTone::parse(Some("warning")), CellTone::Warning);
         assert_eq!(CellTone::parse(Some("critical")), CellTone::Critical);
         assert_eq!(CellTone::parse(Some("other")), CellTone::Primary);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn column_alignment_and_tabular_flags_apply_to_list_and_header_in_ltr_and_rtl() {
+        use crate::test_host::{CONTENT, TestHost};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::Win32::UI::Controls::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        assert_eq!(ColumnAlign::parse(None), ColumnAlign::Start);
+        assert_eq!(ColumnAlign::parse(Some("start")), ColumnAlign::Start);
+        assert_eq!(ColumnAlign::parse(Some("center")), ColumnAlign::Center);
+        assert_eq!(ColumnAlign::parse(Some("end")), ColumnAlign::End);
+
+        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
+            c.element(3, CONTENT, 0, "ui-vstack")
+                .element(10, 3, 0, "ui-list-view")
+                .attr(10, "label", Some("Invoices"))
+                .element(11, 10, 0, "ui-list-column")
+                .attr(11, "list-key", Some("name"))
+                .attr(11, "list-width", Some("fill"))
+                .attr(11, "list-align", Some("start"))
+                .text(12, 11, 0, "Item")
+                .element(13, 10, 0, "ui-list-column")
+                .attr(13, "list-key", Some("status"))
+                .attr(13, "list-width", Some("100"))
+                .attr(13, "list-align", Some("center"))
+                .text(14, 13, 0, "Status")
+                .element(15, 10, 0, "ui-list-column")
+                .attr(15, "list-key", Some("amount"))
+                .attr(15, "list-width", Some("120"))
+                .attr(15, "list-align", Some("end"))
+                .attr(15, "list-numerals", Some("tabular"))
+                .text(16, 15, 0, "Amount")
+                .element(20, 10, 0, "ui-list-row")
+                .attr(20, "list-key", Some("r1"))
+                .element(21, 20, 0, "ui-list-cell")
+                .attr(21, "list-key", Some("name"))
+                .text(22, 21, 0, "License")
+                .element(23, 20, 0, "ui-list-cell")
+                .attr(23, "list-key", Some("status"))
+                .text(24, 23, 0, "Paid")
+                .element(25, 20, 0, "ui-list-cell")
+                .attr(25, "list-key", Some("amount"))
+                .text(26, 25, 0, "$1,234.50");
+        });
+        let list_key = host.tree.key(10).unwrap();
+        let (hwnd, report) = host.surface().report(list_key).unwrap();
+        let cols = &report.projection().columns;
+        assert_eq!(cols[0].align, ColumnAlign::Start);
+        assert!(!cols[0].tabular);
+        assert_eq!(cols[1].align, ColumnAlign::Center);
+        assert_eq!(cols[2].align, ColumnAlign::End);
+        assert!(cols[2].tabular);
+
+        // Verify native LVCOLUMNW and HDITEMW justification flags.
+        // SAFETY: Live ListView and its Header on this thread.
+        unsafe {
+            let header = SendMessageW(hwnd, LVM_GETHEADER, 0, 0) as HWND;
+            let expected_lv = [LVCFMT_LEFT, LVCFMT_CENTER, LVCFMT_RIGHT];
+            let expected_hd = [HDF_LEFT, HDF_CENTER, HDF_RIGHT];
+            for col in 0..3 {
+                let mut lv = LVCOLUMNW {
+                    mask: LVCF_FMT,
+                    ..LVCOLUMNW::default()
+                };
+                assert_ne!(
+                    SendMessageW(
+                        hwnd,
+                        LVM_GETCOLUMNW,
+                        col,
+                        (&mut lv as *mut LVCOLUMNW) as LPARAM
+                    ),
+                    0
+                );
+                assert_eq!(lv.fmt & LVCFMT_JUSTIFYMASK, expected_lv[col]);
+
+                let mut hd = HDITEMW {
+                    mask: HDI_FORMAT,
+                    ..HDITEMW::default()
+                };
+                assert_ne!(
+                    SendMessageW(
+                        header,
+                        HDM_GETITEMW,
+                        col,
+                        (&mut hd as *mut HDITEMW) as LPARAM
+                    ),
+                    0
+                );
+                assert_eq!(hd.fmt & HDF_JUSTIFYMASK, expected_hd[col]);
+            }
+        }
+
+        // Switching to RTL mirrors Start/End while keeping Center centered.
+        let (hwnd_rtl, _) = host.surface().report(list_key).unwrap();
+        let mut standalone = ListView::default();
+        let update = standalone.read(&host.tree, list_key, false, None).unwrap();
+        let font = host.surface().grid_coordinates().1;
+        standalone.apply(hwnd_rtl, font, 96, update, None).unwrap();
+        standalone.set_rtl(hwnd_rtl, true);
+        // SAFETY: Live ListView and its Header on this thread.
+        unsafe {
+            let header = SendMessageW(hwnd_rtl, LVM_GETHEADER, 0, 0) as HWND;
+            let expected_lv_rtl = [LVCFMT_RIGHT, LVCFMT_CENTER, LVCFMT_LEFT];
+            let expected_hd_rtl = [HDF_RIGHT, HDF_CENTER, HDF_LEFT];
+            for col in 0..3 {
+                let mut lv = LVCOLUMNW {
+                    mask: LVCF_FMT,
+                    ..LVCOLUMNW::default()
+                };
+                SendMessageW(
+                    hwnd_rtl,
+                    LVM_GETCOLUMNW,
+                    col,
+                    (&mut lv as *mut LVCOLUMNW) as LPARAM,
+                );
+                assert_eq!(lv.fmt & LVCFMT_JUSTIFYMASK, expected_lv_rtl[col]);
+                let mut hd = HDITEMW {
+                    mask: HDI_FORMAT,
+                    ..HDITEMW::default()
+                };
+                SendMessageW(
+                    header,
+                    HDM_GETITEMW,
+                    col,
+                    (&mut hd as *mut HDITEMW) as LPARAM,
+                );
+                assert_eq!(hd.fmt & HDF_JUSTIFYMASK, expected_hd_rtl[col]);
+            }
+        }
+        let _ = &mut host;
     }
 }
