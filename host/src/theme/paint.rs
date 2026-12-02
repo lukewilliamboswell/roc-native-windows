@@ -116,6 +116,24 @@ pub(crate) fn custom_draw(lparam: LPARAM) -> Option<LRESULT> {
         unsafe { paint_switch(control, details, colors, switch) };
         return Some(CDRF_SKIPDEFAULT as LRESULT);
     }
+    if let Some(link) = link_colors(control) {
+        // SAFETY: The DC and rectangle come from the button's paint cycle.
+        unsafe { paint_link(control, details, link) };
+        return Some(CDRF_SKIPDEFAULT as LRESULT);
+    }
+    if with_expander_header(control, |config| {
+        // SAFETY: The DC and rectangle come from the button's paint cycle.
+        unsafe { paint_expander_header(control, details, config) };
+    })
+    .is_some()
+    {
+        return Some(CDRF_SKIPDEFAULT as LRESULT);
+    }
+    if let Some(icon) = icon_button(control) {
+        // SAFETY: The DC and rectangle come from the button's paint cycle.
+        unsafe { paint_icon_button(control, details, icon) };
+        return Some(CDRF_SKIPDEFAULT as LRESULT);
+    }
     // SAFETY: The control is a live button on this thread.
     let style = unsafe { GetWindowLongPtrW(control, GWL_STYLE) } as u32;
     let kind = style & BS_TYPEMASK as u32;
@@ -1959,12 +1977,25 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
         } else {
             0
         };
-        let total = icon_width + gap + text_width;
+        let chevron = has_menu_chevron(control);
+        let chevron_w = if chevron { dip(10) } else { 0 };
+        let chevron_gap = if chevron && (icon_width > 0 || text_width > 0) {
+            dip(6)
+        } else {
+            0
+        };
+        let total = icon_width + gap + text_width + chevron_gap + chevron_w;
         let mut left = rect.left + (rect.right - rect.left - total) / 2;
         // A mirrored DC flips the layout; otherwise right to left puts the
-        // icon after the text.
+        // icon after the text and the chevron on the leading/left edge.
         let mirrored = GetLayout(dc) & LAYOUT_RTL != 0;
         let icon_first = !rtl || mirrored;
+        if chevron && !icon_first {
+            let cx = left + chevron_w / 2;
+            let cy = (rect.top + rect.bottom) / 2;
+            draw_chevron(dc, cx, cy, dpi, text, ChevronDirection::Down);
+            left += chevron_w + chevron_gap;
+        }
         if icon_width > 0 {
             let x = if icon_first {
                 left
@@ -1999,6 +2030,11 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
                 ..rect
             };
             crate::native::draw_text(dc, caption.as_ptr(), -1, &mut text_rect, format);
+        }
+        if chevron && icon_first {
+            let cx = left + text_width + chevron_gap + chevron_w / 2;
+            let cy = (rect.top + rect.bottom) / 2;
+            draw_chevron(dc, cx, cy, dpi, text, ChevronDirection::Down);
         }
         RestoreDC(dc, saved);
     }
@@ -4451,6 +4487,564 @@ unsafe fn paint_drop_target(
                 crate::native::draw_text(dc, caption.as_ptr(), -1, &mut label_rect, format);
                 RestoreDC(dc, saved);
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChevronDirection {
+    Down,
+    Right,
+    Left,
+}
+
+/// Draw a crisp vector chevron centered at `(cx, cy)` using stock `DC_PEN` (zero GDI leaks).
+unsafe fn draw_chevron(
+    dc: HDC,
+    cx: i32,
+    cy: i32,
+    dpi: u32,
+    color: COLORREF,
+    direction: ChevronDirection,
+) {
+    let dip = |value| crate::layout::scale(dpi, value).max(1);
+    let half = dip(4);
+    let depth = dip(2).max(2);
+    // SAFETY: `DC_PEN` is a stock object requiring no creation or deletion.
+    unsafe {
+        let prev_pen = SelectObject(dc, GetStockObject(DC_PEN));
+        let prev_color = SetDCPenColor(dc, color);
+        match direction {
+            ChevronDirection::Down => {
+                for dy in 0..=1 {
+                    let pts = [
+                        POINT {
+                            x: cx - half,
+                            y: cy - depth / 2 + dy,
+                        },
+                        POINT {
+                            x: cx,
+                            y: cy + depth / 2 + dy + 1,
+                        },
+                        POINT {
+                            x: cx + half + 1,
+                            y: cy - depth / 2 + dy - 1,
+                        },
+                    ];
+                    Polyline(dc, pts.as_ptr(), pts.len() as i32);
+                }
+            }
+            ChevronDirection::Right => {
+                for dx in 0..=1 {
+                    let pts = [
+                        POINT {
+                            x: cx - depth / 2 + dx,
+                            y: cy - half,
+                        },
+                        POINT {
+                            x: cx + depth / 2 + dx + 1,
+                            y: cy,
+                        },
+                        POINT {
+                            x: cx - depth / 2 + dx - 1,
+                            y: cy + half + 1,
+                        },
+                    ];
+                    Polyline(dc, pts.as_ptr(), pts.len() as i32);
+                }
+            }
+            ChevronDirection::Left => {
+                for dx in 0..=1 {
+                    let pts = [
+                        POINT {
+                            x: cx + depth / 2 + dx,
+                            y: cy - half,
+                        },
+                        POINT {
+                            x: cx - depth / 2 + dx - 1,
+                            y: cy,
+                        },
+                        POINT {
+                            x: cx + depth / 2 + dx + 1,
+                            y: cy + half + 1,
+                        },
+                    ];
+                    Polyline(dc, pts.as_ptr(), pts.len() as i32);
+                }
+            }
+        }
+        SetDCPenColor(dc, prev_color);
+        SelectObject(dc, prev_pen);
+    }
+}
+
+/// Attach a subclass for `Ui.link` that shows `IDC_HAND` when enabled.
+pub(crate) fn attach_link(hwnd: HWND) {
+    // SAFETY: Static callback installed on a live UI-thread child HWND.
+    unsafe { SetWindowSubclass(hwnd, Some(link_proc), 0x6c6b, 0) };
+}
+
+unsafe extern "system" fn link_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: Windows invokes this on the UI thread with valid payloads.
+    unsafe {
+        match message {
+            WM_NCDESTROY => {
+                clear_props(hwnd);
+                RemoveWindowSubclass(hwnd, Some(link_proc), id);
+            }
+            WM_SETCURSOR => {
+                let cursor_id = if IsWindowEnabled(hwnd) != 0 {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                let cursor = LoadCursorW(null_mut(), cursor_id);
+                if !cursor.is_null() {
+                    SetCursor(cursor);
+                    return 1;
+                }
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// Custom-draw a `Ui.link` button: borderless accent text, underlined on hover
+/// or focus, dimmed when disabled, `COLOR_HOTLIGHT` in High Contrast.
+unsafe fn paint_link(control: HWND, details: &NMCUSTOMDRAW, link: LinkColors) {
+    // SAFETY: The DC and rectangle come from the button's paint cycle; stock objects only.
+    unsafe {
+        let dc = details.hdc;
+        let rect = details.rc;
+        fill_rect(dc, &rect, link.background);
+        let enabled = IsWindowEnabled(control) != 0;
+        let state = SendMessageW(control, BM_GETSTATE, 0, 0) as u32;
+        let item = details.uItemState;
+        let pressed = enabled && (state & BST_PUSHED != 0 || item & CDIS_SELECTED != 0);
+        let hot = enabled && (state & BST_HOT != 0 || item & CDIS_HOT != 0);
+        let focused = enabled && item & CDIS_FOCUS != 0;
+        let color = if !enabled {
+            link.disabled
+        } else if pressed {
+            link.pressed
+        } else if hot {
+            link.hover
+        } else {
+            link.text
+        };
+        let saved = SaveDC(dc);
+        let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, color);
+        let caption = wide(&window_text(control));
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let rtl = link.rtl && GetLayout(dc) & LAYOUT_RTL == 0;
+        let mut format = DT_SINGLELINE | DT_VCENTER;
+        if item & CDIS_SHOWKEYBOARDCUES == 0 {
+            format |= DT_HIDEPREFIX;
+        }
+        if rtl {
+            format |= DT_RIGHT | DT_RTLREADING;
+        }
+        let mut measured = rect;
+        crate::native::draw_text(
+            dc,
+            caption.as_ptr(),
+            -1,
+            &mut measured,
+            format | DT_CALCRECT,
+        );
+        let text_w = (measured.right - measured.left).min(rect.right - rect.left);
+        let text_h = measured.bottom - measured.top;
+        let text_left = if rtl {
+            rect.right - dip(2) - text_w
+        } else {
+            rect.left + dip(2)
+        };
+        let mut text_rect = RECT {
+            left: text_left.max(rect.left),
+            top: rect.top,
+            right: (text_left + text_w).min(rect.right),
+            bottom: rect.bottom,
+        };
+        crate::native::draw_text(dc, caption.as_ptr(), -1, &mut text_rect, format);
+        // Underline on hover, press, or focus (always visible when focused/hot).
+        if enabled && (hot || pressed || focused) && text_rect.right > text_rect.left {
+            let line_y = (rect.top + (rect.bottom - rect.top + text_h) / 2).min(rect.bottom - 1);
+            let underline = RECT {
+                left: text_rect.left,
+                top: line_y,
+                right: text_rect.right,
+                bottom: (line_y + dip(1).max(1)).min(rect.bottom),
+            };
+            fill_rect(dc, &underline, color);
+        }
+        if focused && focus_cues(control) {
+            let focus = RECT {
+                left: (text_rect.left - 2).max(rect.left),
+                top: (rect.top + (rect.bottom - rect.top - text_h) / 2 - 2).max(rect.top),
+                right: (text_rect.right + 2).min(rect.right),
+                bottom: (rect.top + (rect.bottom - rect.top + text_h) / 2 + 2).min(rect.bottom),
+            };
+            SetTextColor(dc, color);
+            SetBkColor(dc, link.background);
+            DrawFocusRect(dc, &focus);
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
+/// Custom-draw a `Ui.expander` header button: 8 DIP rounded top (or all 4
+/// corners when collapsed), hover/pressed tint, title + optional secondary
+/// subtitle, and crisp right/down chevron.
+unsafe fn paint_expander_header(
+    control: HWND,
+    details: &NMCUSTOMDRAW,
+    config: &ExpanderHeaderConfig,
+) {
+    // SAFETY: The DC and rectangle come from the button's paint cycle; stock objects only.
+    unsafe {
+        let dc = details.hdc;
+        let rect = details.rc;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let enabled = IsWindowEnabled(control) != 0;
+        let state = SendMessageW(control, BM_GETSTATE, 0, 0) as u32;
+        let item = details.uItemState;
+        let pressed = enabled && (state & BST_PUSHED != 0 || item & CDIS_SELECTED != 0);
+        let hot = enabled && (state & BST_HOT != 0 || item & CDIS_HOT != 0);
+        let colors = config.colors;
+        let fill = if pressed {
+            colors.pressed
+        } else if hot {
+            colors.hover
+        } else {
+            colors.fill
+        };
+        let radius = dip(8);
+        let stroke = dip(1).max(1) as f32;
+        let shape = if config.expanded {
+            // Extend downward by `radius` so bottom corners stay flat to meet body_bg.
+            RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom + radius,
+            }
+        } else {
+            rect
+        };
+        let mut canvas = Canvas::new(rect, colors.outer_bg);
+        canvas.fill(shape, radius as f32, fill);
+        canvas.ring(shape, radius as f32, stroke, colors.border);
+        if enabled && item & CDIS_FOCUS != 0 && focus_cues(control) {
+            let inset = dip(2) + 1;
+            let mut ring = rect;
+            InflateRect(&mut ring, -inset, -inset);
+            canvas.ring(
+                ring,
+                (radius as f32 - inset as f32).max(2.0),
+                stroke,
+                colors.title,
+            );
+        }
+        blit(dc, &canvas);
+
+        let saved = SaveDC(dc);
+        let rtl = colors.rtl && GetLayout(dc) & LAYOUT_RTL == 0;
+        let pad_x = dip(14);
+        let chev_box = dip(24);
+        let chev_cx = if rtl {
+            rect.left + pad_x + chev_box / 2
+        } else {
+            rect.right - pad_x - chev_box / 2
+        };
+        let chev_cy = (rect.top + rect.bottom) / 2;
+        let chev_dir = if config.expanded {
+            ChevronDirection::Down
+        } else if rtl {
+            ChevronDirection::Left
+        } else {
+            ChevronDirection::Right
+        };
+        let chev_color = if enabled {
+            colors.chevron
+        } else {
+            colors.disabled_text
+        };
+        draw_chevron(dc, chev_cx, chev_cy, dpi, chev_color, chev_dir);
+
+        let text_left = if rtl {
+            rect.left + pad_x + chev_box + dip(8)
+        } else {
+            rect.left + pad_x
+        };
+        let text_right = if rtl {
+            rect.right - pad_x
+        } else {
+            rect.right - pad_x - chev_box - dip(8)
+        };
+        if text_right > text_left {
+            SetBkMode(dc, TRANSPARENT as i32);
+            let mut fmt = DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+            if rtl {
+                fmt |= DT_RIGHT | DT_RTLREADING;
+            }
+            let title = wide(&window_text(control));
+            let strong = config.strong_font as HFONT;
+            let body = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+            let title_font = if !strong.is_null() { strong } else { body };
+            if !title_font.is_null() {
+                SelectObject(dc, title_font);
+            }
+            SetTextColor(
+                dc,
+                if enabled {
+                    colors.title
+                } else {
+                    colors.disabled_text
+                },
+            );
+            if config.subtitle.is_empty() {
+                let mut title_rect = RECT {
+                    left: text_left,
+                    top: rect.top,
+                    right: text_right,
+                    bottom: rect.bottom,
+                };
+                crate::native::draw_text(dc, title.as_ptr(), -1, &mut title_rect, fmt | DT_VCENTER);
+            } else {
+                let mut tm = TEXTMETRICW::default();
+                GetTextMetricsW(dc, &mut tm);
+                let title_h = tm.tmHeight.max(dip(14));
+                let sub_font = if config.caption_font != 0 {
+                    config.caption_font as HFONT
+                } else {
+                    body
+                };
+                if !sub_font.is_null() {
+                    SelectObject(dc, sub_font);
+                }
+                let mut sub_tm = TEXTMETRICW::default();
+                GetTextMetricsW(dc, &mut sub_tm);
+                let sub_h = sub_tm.tmHeight.max(dip(12));
+                let gap = dip(2);
+                let total_h = title_h + gap + sub_h;
+                let top = rect.top + (rect.bottom - rect.top - total_h) / 2;
+
+                if !title_font.is_null() {
+                    SelectObject(dc, title_font);
+                }
+                let mut title_rect = RECT {
+                    left: text_left,
+                    top,
+                    right: text_right,
+                    bottom: top + title_h,
+                };
+                crate::native::draw_text(dc, title.as_ptr(), -1, &mut title_rect, fmt);
+
+                if !sub_font.is_null() {
+                    SelectObject(dc, sub_font);
+                }
+                SetTextColor(
+                    dc,
+                    if enabled {
+                        colors.subtitle
+                    } else {
+                        colors.disabled_text
+                    },
+                );
+                let sub = wide(&config.subtitle);
+                let mut sub_rect = RECT {
+                    left: text_left,
+                    top: top + title_h + gap,
+                    right: text_right,
+                    bottom: (top + total_h).min(rect.bottom),
+                };
+                crate::native::draw_text(dc, sub.as_ptr(), -1, &mut sub_rect, fmt);
+            }
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
+/// Custom-draw a compact Fluent icon button (`×` dismiss / clear button).
+unsafe fn paint_icon_button(control: HWND, details: &NMCUSTOMDRAW, config: IconButtonConfig) {
+    // SAFETY: The DC and rectangle come from the button's paint cycle; stock objects only.
+    unsafe {
+        let dc = details.hdc;
+        let rect = details.rc;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let dpi = dpi(control);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let enabled = IsWindowEnabled(control) != 0;
+        let state = SendMessageW(control, BM_GETSTATE, 0, 0) as u32;
+        let item = details.uItemState;
+        let pressed = enabled && (state & BST_PUSHED != 0 || item & CDIS_SELECTED != 0);
+        let hot = enabled && (state & BST_HOT != 0 || item & CDIS_HOT != 0);
+        let focused = enabled && item & CDIS_FOCUS != 0 && focus_cues(control);
+
+        let mut shape = rect;
+        InflateRect(&mut shape, -1, -1);
+        let radius = dip(4) as f32;
+        let stroke = dip(1).max(1) as f32;
+        let mut canvas = Canvas::new(rect, config.background);
+        if pressed {
+            canvas.fill(shape, radius, config.pressed);
+        } else if hot {
+            canvas.fill(shape, radius, config.hover);
+        }
+        if focused || (config.high_contrast && (hot || pressed)) {
+            canvas.ring(shape, radius, stroke, config.foreground);
+        }
+        blit(dc, &canvas);
+
+        let glyph_color = if enabled {
+            config.foreground
+        } else {
+            config.disabled
+        };
+        let cx = (rect.left + rect.right) / 2;
+        let cy = (rect.top + rect.bottom) / 2;
+        let r = dip(4).max(3);
+        let prev_pen = SelectObject(dc, GetStockObject(DC_PEN));
+        let prev_color = SetDCPenColor(dc, glyph_color);
+        match config.glyph {
+            IconGlyph::Close => {
+                let a = [
+                    POINT {
+                        x: cx - r,
+                        y: cy - r,
+                    },
+                    POINT {
+                        x: cx + r + 1,
+                        y: cy + r + 1,
+                    },
+                ];
+                let b = [
+                    POINT {
+                        x: cx + r,
+                        y: cy - r,
+                    },
+                    POINT {
+                        x: cx - r - 1,
+                        y: cy + r + 1,
+                    },
+                ];
+                Polyline(dc, a.as_ptr(), 2);
+                Polyline(dc, b.as_ptr(), 2);
+            }
+        }
+        SetDCPenColor(dc, prev_color);
+        SelectObject(dc, prev_pen);
+    }
+}
+
+/// Attach a subclass that paints standalone `Ui.badge` pills using `Canvas`.
+pub(crate) fn attach_badge(hwnd: HWND) {
+    // SAFETY: Static callback installed on a live UI-thread STATIC control.
+    unsafe { SetWindowSubclass(hwnd, Some(badge_proc), 0x6264, 0) };
+}
+
+unsafe extern "system" fn badge_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: Windows invokes this on the UI thread with valid payloads.
+    unsafe {
+        match message {
+            WM_NCDESTROY => {
+                clear_props(hwnd);
+                RemoveWindowSubclass(hwnd, Some(badge_proc), id);
+            }
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                buffered(hwnd, dc, |target| paint_badge(hwnd, target));
+                EndPaint(hwnd, &paint);
+                return 0;
+            }
+            WM_PRINTCLIENT => {
+                paint_badge(hwnd, wparam as HDC);
+                return 0;
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+unsafe fn paint_badge(hwnd: HWND, dc: HDC) {
+    if dc.is_null() {
+        return;
+    }
+    let Some(config) = badge_config(hwnd) else {
+        return;
+    };
+    // SAFETY: `hwnd` and `dc` are live for this paint cycle; zero GDI object allocations.
+    unsafe {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        if client.right <= client.left || client.bottom <= client.top {
+            return;
+        }
+        let dpi = dpi(hwnd);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let height = (client.bottom - client.top).max(1);
+        let radius = height as f32 / 2.0;
+        let stroke = dip(1).max(1) as f32;
+
+        let mut canvas = Canvas::new(client, config.outer_bg);
+        if config.high_contrast {
+            canvas.ring(client, radius, stroke, config.text);
+        } else {
+            canvas.fill(client, radius, config.fill);
+        }
+        blit(dc, &canvas);
+
+        let caption = wide(&window_text(hwnd));
+        if caption.len() > 1 {
+            let saved = SaveDC(dc);
+            let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+            if !font.is_null() {
+                SelectObject(dc, font);
+            }
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, config.text);
+            let inset = dip(8).min((client.right - client.left) / 4);
+            let mut text_rect = RECT {
+                left: client.left + inset,
+                right: (client.right - inset).max(client.left + inset),
+                ..client
+            };
+            let mut fmt = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+            if config.rtl {
+                fmt |= DT_RTLREADING;
+            }
+            crate::native::draw_text(dc, caption.as_ptr(), -1, &mut text_rect, fmt);
+            RestoreDC(dc, saved);
         }
     }
 }

@@ -471,6 +471,7 @@ Ui := [].{
 		enter_action : [Standard, WindowDefault] ?? Standard,
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
 		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	## A push button. Accent emphasis fills it with the window accent as the
@@ -485,6 +486,7 @@ Ui := [].{
 				Engine.attr("window-default", bool_word(props.enter_action == WindowDefault)),
 				Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
 				Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
+				Engine.attr_s("tooltip", props.tooltip),
 				Engine.on_click(props.on_press),
 			],
 			[Engine.text_s(title)],
@@ -498,6 +500,7 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
 		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	## A native command that copies the currently committed plain text once.
@@ -509,6 +512,7 @@ Ui := [].{
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
 			Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
 			Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
+			Engine.attr_s("tooltip", props.tooltip),
 			Engine.attr_s("host-copy", props.text),
 			Engine.on(
 				"host-copy-result",
@@ -535,6 +539,7 @@ Ui := [].{
 		on_press : HandlerOf(ctx, Engine.Click),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	ToolbarItem(ctx) := [ToolbarCommand(Elem(ctx)), ToolbarSeparator]
@@ -548,6 +553,7 @@ Ui := [].{
 				Engine.attr("command-key", props.key),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
+				Engine.attr_s("tooltip", props.tooltip),
 				Engine.on_click(props.on_press),
 			],
 			[Engine.text_s(title)],
@@ -579,6 +585,7 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		input_mode : [PlainText, Password] ?? PlainText,
 		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	## A single-line editable text field.
@@ -593,6 +600,7 @@ Ui := [].{
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr("input-mode", input_mode_word(props.input_mode)),
 				Engine.attr_s("feedback", props.feedback.map(feedback_text)),
+				Engine.attr_s("tooltip", props.tooltip),
 				Engine.on("input", props.on_input),
 			],
 			[],
@@ -1253,6 +1261,7 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
 		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	## Open the system file picker.
@@ -1262,6 +1271,7 @@ Ui := [].{
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
 			Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
 			Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
+			Engine.attr_s("tooltip", props.tooltip),
 			Engine.attr("multiple", bool_word(props.selection == MultipleFiles)),
 			Engine.on_files(Change, props.on_files),
 		]
@@ -1602,6 +1612,174 @@ Ui := [].{
 			build(bind, attachment)
 		},
 	)
+
+	## One selectable action inside a dropdown or context menu.
+	MenuActionProps(ctx) := {
+		key : Str,
+		label : Signal(ctx, Str),
+		shortcut : Str ?? "",
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		checked : Signal(ctx, Bool) ?? Engine.const(Bool.False),
+		on_select : HandlerOf(ctx, {}),
+	}
+
+	## An action or horizontal separator inside a popup menu.
+	MenuItem(ctx) := [MenuAction(MenuActionProps(ctx)), MenuSeparator]
+
+	## Availability, emphasis and tooltip of a dropdown menu button.
+	MenuButtonProps(ctx) := {
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## A push button with a trailing chevron that opens a native popup menu.
+	menu_button : Signal(ctx, Str), MenuButtonProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
+	menu_button = |title, props, items|
+		Engine.element(
+			"ui-menu-button",
+			[
+				Engine.attr_s("title", title),
+				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
+				Engine.attr_s("tooltip", props.tooltip),
+			],
+			fresh_map(items, menu_item_element),
+		)
+
+	## Attach a right-click and Shift+F10 native context menu to a child subtree.
+	context_menu : List(MenuItem(ctx)), Elem(ctx) -> Elem(ctx)
+	context_menu = |items, content|
+		Engine.element(
+			"ui-context-menu",
+			[],
+			[content].concat(fresh_map(items, menu_item_element)),
+		)
+
+	## Semantic tone of a standalone pill badge.
+	BadgeProps(ctx) := {
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+	}
+
+	## A compact rounded pill badge with semantic coloring.
+	badge : Signal(ctx, Str), BadgeProps(ctx) -> Elem(ctx)
+	badge = |label, props|
+		Engine.element(
+			"ui-badge",
+			[Engine.attr_s("badge-tone", props.tone.map(semantic_tone_word))],
+			[Engine.text_s(label)],
+		)
+
+	## Severity level of an inline notification banner.
+	InfoBarSeverity : [Informational, Positive, Warning, Critical]
+
+	## Optional action button inside an inline notification banner.
+	InfoBarAction(ctx) := [NoAction, Action({ label : Signal(ctx, Str), on_press : HandlerOf(ctx, Engine.Click) })]
+
+	## Configuration for a Fluent inline notification banner.
+	InfoBarProps(ctx) := {
+		severity : Signal(ctx, InfoBarSeverity) ?? Engine.const(Informational),
+		title : Signal(ctx, Str),
+		message : Signal(ctx, Str) ?? Engine.const(""),
+		dismiss : [NonDismissible, Dismissible(HandlerOf(ctx, {}))] ?? NonDismissible,
+		action : InfoBarAction(ctx) ?? NoAction,
+	}
+
+	## A Fluent inline notification banner with severity styling, optional action and optional dismiss button.
+	info_bar : InfoBarProps(ctx) -> Elem(ctx)
+	info_bar = |props| {
+		base = [
+			Engine.attr_s("severity", props.severity.map(info_bar_severity_word)),
+			Engine.attr_s("title", props.title),
+			Engine.attr_s("message", props.message),
+		]
+		with_dismiss = match props.dismiss {
+			NonDismissible => base
+			Dismissible(on_dismiss) =>
+				base
+					.append(Engine.attr("dismissible", "true"))
+					.append(Engine.on("dismiss", on_dismiss.from_payload_by(Engine.const({}), |_, _| {})))
+		}
+		attrs = match props.action {
+			NoAction => with_dismiss
+			Action(action) =>
+				with_dismiss
+					.append(Engine.attr("has-action", "true"))
+					.append(Engine.attr_s("action-label", action.label))
+					.append(Engine.on_click(action.on_press))
+		}
+		Engine.element("ui-info-bar", attrs, [])
+	}
+
+	## Action, availability and tooltip of an accessible hyperlink.
+	LinkProps(ctx) := {
+		on_press : HandlerOf(ctx, Engine.Click),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## A keyboard-focusable accessible hyperlink button.
+	link : Signal(ctx, Str), LinkProps(ctx) -> Elem(ctx)
+	link = |label, props|
+		Engine.element(
+			"ui-link",
+			[
+				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.attr_s("tooltip", props.tooltip),
+				Engine.on_click(props.on_press),
+			],
+			[Engine.text_s(label)],
+		)
+
+	## Header, expansion state and toggle handler of a collapsible accordion card.
+	ExpanderProps(ctx) := {
+		title : Signal(ctx, Str),
+		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		expanded : Signal(ctx, Bool),
+		on_toggle : HandlerOf(ctx, Bool),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## A Fluent Windows 11 settings accordion card whose header toggles its body.
+	expander : ExpanderProps(ctx), Elem(ctx) -> Elem(ctx)
+	expander = |props, body|
+		Engine.element(
+			"ui-expander",
+			[
+				Engine.attr_s("title", props.title),
+				Engine.attr_s("subtitle", props.subtitle),
+				Engine.attr_s("expanded", props.expanded.map(bool_word)),
+				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.on_checked(props.on_toggle),
+			],
+			[Engine.when(props.expanded, || body, || Engine.text_s(Engine.const("")))],
+		)
+
+	## Configuration for a Fluent search input with clear button and submit handler.
+	SearchBoxProps(ctx) := {
+		label : Signal(ctx, Str),
+		placeholder : Str ?? "Search...",
+		on_input : HandlerOf(ctx, Str),
+		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## A Fluent search field with leading magnifying-glass icon, trailing clear button, Escape-to-clear and Enter-to-submit.
+	search_box : Signal(ctx, Str), SearchBoxProps(ctx) -> Elem(ctx)
+	search_box = |value, props| {
+		base = [
+			Engine.attr_s("value", value),
+			Engine.attr("placeholder", props.placeholder),
+			Engine.attr_s("label", props.label),
+			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.on("input", props.on_input),
+		]
+		attrs = match props.on_submit {
+			Ignore => base
+			Handle(handler) => base.append(Engine.on("submit", handler))
+		}
+		Engine.element("ui-search-box", attrs, [])
+	}
 
 }
 
@@ -2662,4 +2840,107 @@ expect {
 		\\bad-exts: 
 		\\mixed: Valid	txt
 	actual == expected
+}
+
+menu_item_element : Ui.MenuItem(ctx) -> Elem(ctx)
+menu_item_element = |item| match item {
+	MenuSeparator => Engine.element("ui-menu-separator", [], [])
+	MenuAction(props) => Engine.element(
+		"ui-menu-item",
+		[
+			Engine.attr("menu-key", props.key),
+			Engine.attr_s("label", props.label),
+			Engine.attr("shortcut", props.shortcut),
+			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.attr_s("checked", props.checked.map(bool_word)),
+			Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, _| {})),
+		],
+		[],
+	)
+}
+
+info_bar_severity_word : Ui.InfoBarSeverity -> Str
+info_bar_severity_word = |severity| match severity {
+	Informational => "informational"
+	Positive => "positive"
+	Warning => "warning"
+	Critical => "critical"
+}
+
+## InfoBar severities encode their wire attribute words cleanly.
+expect [Informational, Positive, Warning, Critical].map(info_bar_severity_word) == ["informational", "positive", "warning", "critical"]
+
+## Tooltips, menus, badges, info bars, links, expanders and search boxes compose cleanly with defaulted and explicit props.
+expect {
+	_ = Engine.state(
+		{ query: "", open: Bool.False },
+		|local| {
+			on_click = local.set_value(|state, _| state)
+			on_unit = local.set_value(|state, _| state)
+			on_toggle = local.set_value(|state, open| { ..state, open })
+			on_input = local.set_value(|state, query| { ..state, query })
+			on_copy = local.set_value(|state, _| state)
+			on_files = local.set_value(|state, _| state)
+			on_folder = local.set_value(|state, _| state)
+			items : List(Ui.MenuItem(_))
+			items = [
+				MenuAction({
+					key: "save",
+					label: Engine.const("Save"),
+					shortcut: "Ctrl+S",
+					on_select: on_unit,
+				}),
+				MenuSeparator,
+				MenuAction({
+					key: "wrap",
+					label: Engine.const("Word Wrap"),
+					checked: Engine.const(Bool.True),
+					enabled: Engine.const(Bool.False),
+					on_select: on_unit,
+				}),
+			]
+			Ui.vstack(
+				{},
+				[
+					Ui.button(Engine.const("Save"), { on_press: on_click, tooltip: Engine.const("Save document") }),
+					Ui.copy_button(Engine.const("Copy"), { text: Engine.const("hi"), on_result: on_copy, tooltip: Engine.const("Copy text") }),
+					Ui.file_button(Engine.const("Open"), { on_files, tooltip: Engine.const("Pick file") }),
+					Ui.folder_button(Engine.const("Folder"), { on_folder, tooltip: Engine.const("Pick folder") }),
+					Ui.toolbar({ label: Engine.const("Actions") }, [Ui.toolbar_button(Engine.const("Run"), { key: "run", on_press: on_click, tooltip: Engine.const("Run task") })]),
+					Ui.text_field(local.signal().map(|s| s.query), { label: Engine.const("Name"), on_input, tooltip: Engine.const("Enter name") }),
+					Ui.menu_button(Engine.const("Actions"), { emphasis: Accent, tooltip: Engine.const("Open menu") }, items),
+					Ui.context_menu(items, Ui.badge(Engine.const("Beta"), { tone: Engine.const(Positive) })),
+					Ui.badge(Engine.const("Default"), {}),
+					Ui.info_bar({
+						severity: Engine.const(Warning),
+						title: Engine.const("Update available"),
+						message: Engine.const("Restart to apply changes."),
+						dismiss: Dismissible(on_unit),
+						action: Action({ label: Engine.const("Restart"), on_press: on_click }),
+					}),
+					Ui.info_bar({ title: Engine.const("Heads up") }),
+					Ui.link(Engine.const("Documentation"), { on_press: on_click, tooltip: Engine.const("Open docs") }),
+					Ui.expander(
+						{
+							title: Engine.const("Advanced"),
+							subtitle: Engine.const("Proxy and diagnostics"),
+							expanded: local.signal().map(|s| s.open),
+							on_toggle,
+						},
+						Ui.text(Engine.const("Details")),
+					),
+					Ui.search_box(
+						local.signal().map(|s| s.query),
+						{
+							label: Engine.const("Filter"),
+							on_input,
+							on_submit: Handle(on_input),
+						},
+					),
+					Ui.search_box(local.signal().map(|s| s.query), { label: Engine.const("Quick find"), on_input }),
+				],
+			)
+		},
+	)
+	Bool.True
 }

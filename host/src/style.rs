@@ -41,6 +41,28 @@ impl ButtonEmphasis {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InfoBarSeverity {
+    #[default]
+    Informational,
+    Positive,
+    Warning,
+    Critical,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl InfoBarSeverity {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("positive") => Self::Positive,
+            Some("warning") => Self::Warning,
+            Some("critical") => Self::Critical,
+            _ => Self::Informational,
+        }
+    }
+}
+
 /// A packaged TrueType or OpenType CFF font requested for a window's chrome and controls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AppearanceFont {
@@ -393,7 +415,9 @@ mod appearance_tests {
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::{Appearance, ButtonEmphasis, Caption, Scheme, WindowBorder, WindowCorners};
+    use super::{
+        Appearance, ButtonEmphasis, Caption, InfoBarSeverity, Scheme, WindowBorder, WindowCorners,
+    };
     use crate::Result;
     use crate::controls::list_view::CellTone;
     use crate::win32::{wide, window_text};
@@ -601,6 +625,10 @@ pub(crate) mod native {
 
         pub(crate) fn get(&self, role: FontRole) -> HFONT {
             self.handles[role as usize]
+        }
+
+        pub(crate) fn body_strong(&self) -> HFONT {
+            self.get(FontRole::BodyStrong)
         }
 
         /// Return the cached per-DPI Segoe Fluent Icons (or MDL2) font at `size_dip`
@@ -903,6 +931,9 @@ pub(crate) mod native {
                 border: None,
                 format: 0,
                 panel: true,
+                top_border_only: false,
+                tabular: false,
+                glyph: None,
                 outer_background: background,
                 radius_dip: 0,
                 elevation: None,
@@ -1685,6 +1716,67 @@ pub(crate) mod native {
         pub(crate) rtl: bool,
     }
 
+    /// Colors for a Fluent inline notification banner (`Ui.info_bar`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct InfoBarColors {
+        pub(crate) severity: InfoBarSeverity,
+        pub(crate) outer_bg: COLORREF,
+        pub(crate) fill: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) icon_bg: COLORREF,
+        pub(crate) icon_fg: COLORREF,
+        pub(crate) title: COLORREF,
+        pub(crate) message: COLORREF,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
+    /// Colors for an accessible hyperlink (`Ui.link`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct LinkColors {
+        pub(crate) background: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) hover: COLORREF,
+        pub(crate) pressed: COLORREF,
+        pub(crate) disabled: COLORREF,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
+    /// Colors for a Fluent Windows 11 settings accordion card (`Ui.expander`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ExpanderColors {
+        pub(crate) outer_bg: COLORREF,
+        pub(crate) fill: COLORREF,
+        pub(crate) hover: COLORREF,
+        pub(crate) pressed: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) divider: COLORREF,
+        pub(crate) title: COLORREF,
+        pub(crate) subtitle: COLORREF,
+        pub(crate) chevron: COLORREF,
+        pub(crate) disabled_text: COLORREF,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
+    /// Colors for a Fluent search input (`Ui.search_box`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SearchBoxColors {
+        pub(crate) outer_bg: COLORREF,
+        pub(crate) fill: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) bottom_border: COLORREF,
+        pub(crate) focus_accent: COLORREF,
+        pub(crate) icon: COLORREF,
+        pub(crate) hover_fill: COLORREF,
+        pub(crate) pressed_fill: COLORREF,
+        pub(crate) disabled_fill: COLORREF,
+        pub(crate) disabled_text: COLORREF,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
     impl Palette {
         /// Whether lists and dropdowns replace the system selection with the
         /// accent: the app chose an accent or palette and no contrast theme
@@ -2119,6 +2211,218 @@ pub(crate) mod native {
                 focus: text,
                 rtl: self.rtl,
             })
+        }
+
+        /// Colors for a Fluent inline notification banner (`Ui.info_bar`).
+        pub(crate) fn info_bar(
+            &self,
+            severity: InfoBarSeverity,
+            outer_bg: COLORREF,
+        ) -> InfoBarColors {
+            if self.high_contrast {
+                return InfoBarColors {
+                    severity,
+                    outer_bg,
+                    fill: self.background,
+                    border: self.foreground,
+                    icon_bg: self.foreground,
+                    icon_fg: self.background,
+                    title: self.foreground,
+                    message: self.foreground,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let dark = self.dark || luminance(outer_bg) < 0.2;
+            let (fill, icon_bg) = match severity {
+                InfoBarSeverity::Informational => {
+                    let fill = if dark {
+                        mix(self.surface, 0x00ff_ffff, 4)
+                    } else {
+                        mix(self.background, self.accent, 8)
+                    };
+                    (fill, self.accent_fill(fill))
+                }
+                InfoBarSeverity::Positive => {
+                    if dark {
+                        (color(0x1C, 0x3B, 0x1E), color(0x6C, 0xCB, 0x5F))
+                    } else {
+                        (color(0xDF, 0xF6, 0xDD), color(0x0F, 0x7B, 0x0F))
+                    }
+                }
+                InfoBarSeverity::Warning => {
+                    if dark {
+                        (color(0x43, 0x35, 0x19), color(0xFC, 0xE1, 0x00))
+                    } else {
+                        (color(0xFF, 0xF4, 0xCE), color(0x9D, 0x5D, 0x00))
+                    }
+                }
+                InfoBarSeverity::Critical => {
+                    if dark {
+                        (color(0x44, 0x27, 0x26), color(0xFF, 0x99, 0xA4))
+                    } else {
+                        (color(0xFD, 0xE7, 0xE9), color(0xC4, 0x2B, 0x1C))
+                    }
+                }
+            };
+            let border = mix(fill, self.foreground, if dark { 16 } else { 14 });
+            let title = readable(self.foreground, self.foreground, fill, 4.5);
+            let message = readable(mix(self.foreground, fill, 22), self.foreground, fill, 4.5);
+            InfoBarColors {
+                severity,
+                outer_bg,
+                fill,
+                border,
+                icon_bg,
+                icon_fg: ink(icon_bg),
+                title,
+                message,
+                high_contrast: false,
+                rtl: self.rtl,
+            }
+        }
+
+        /// Colors for an accessible hyperlink (`Ui.link`).
+        pub(crate) fn link(&self, background: COLORREF) -> LinkColors {
+            if self.high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                let (hotlight, disabled) =
+                    unsafe { (GetSysColor(COLOR_HOTLIGHT), GetSysColor(COLOR_GRAYTEXT)) };
+                return LinkColors {
+                    background,
+                    text: hotlight,
+                    hover: hotlight,
+                    pressed: hotlight,
+                    disabled,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let text = readable(self.accent, self.foreground, background, 4.5);
+            let hover = readable(
+                mix(text, self.foreground, 18),
+                self.foreground,
+                background,
+                4.5,
+            );
+            let pressed = readable(mix(text, background, 18), self.foreground, background, 4.5);
+            let disabled = mix(self.foreground, background, 55);
+            LinkColors {
+                background,
+                text,
+                hover,
+                pressed,
+                disabled,
+                high_contrast: false,
+                rtl: self.rtl,
+            }
+        }
+
+        /// Colors for a Fluent Windows 11 settings accordion card (`Ui.expander`).
+        pub(crate) fn expander(&self, outer_bg: COLORREF) -> ExpanderColors {
+            let card = self.panel(outer_bg, PanelSurface::Elevated, PanelBorder::Subtle, 8);
+            let fill = card.background;
+            let border = card.border.unwrap_or(self.foreground);
+            if self.high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                let disabled_text = unsafe { GetSysColor(COLOR_GRAYTEXT) };
+                return ExpanderColors {
+                    outer_bg,
+                    fill,
+                    hover: fill,
+                    pressed: fill,
+                    border,
+                    divider: border,
+                    title: self.foreground,
+                    subtitle: self.foreground,
+                    chevron: self.foreground,
+                    disabled_text,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let dark = self.dark || luminance(fill) < 0.2;
+            let hover = if dark {
+                mix(fill, 0x00ff_ffff, 6)
+            } else {
+                mix(fill, self.foreground, 4)
+            };
+            let pressed = if dark {
+                mix(fill, 0x00ff_ffff, 3)
+            } else {
+                mix(fill, self.foreground, 8)
+            };
+            let title = self.foreground_on(fill);
+            let subtitle = self.semantic_text(CellTone::Secondary, fill);
+            ExpanderColors {
+                outer_bg,
+                fill,
+                hover,
+                pressed,
+                border,
+                divider: border,
+                title,
+                subtitle,
+                chevron: title,
+                disabled_text: mix(self.foreground, fill, 55),
+                high_contrast: false,
+                rtl: self.rtl,
+            }
+        }
+
+        /// Colors for a Fluent search input (`Ui.search_box`).
+        pub(crate) fn search_box(&self, outer_bg: COLORREF) -> SearchBoxColors {
+            let fill = self.field();
+            if self.high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                let (highlight, gray) =
+                    unsafe { (GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_GRAYTEXT)) };
+                return SearchBoxColors {
+                    outer_bg,
+                    fill,
+                    border: self.foreground,
+                    bottom_border: self.foreground,
+                    focus_accent: highlight,
+                    icon: self.foreground,
+                    hover_fill: fill,
+                    pressed_fill: fill,
+                    disabled_fill: fill,
+                    disabled_text: gray,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let dark = self.dark || luminance(fill) < 0.2;
+            let border = if dark {
+                mix(fill, 0x00ff_ffff, 14)
+            } else {
+                mix(fill, self.foreground, 14)
+            };
+            let bottom_border = if dark {
+                mix(fill, 0x00ff_ffff, 36)
+            } else {
+                mix(fill, self.foreground, 36)
+            };
+            let focus_accent = self.accent_fill(fill);
+            let icon = self.semantic_text(CellTone::Secondary, fill);
+            let hover_fill = mix(fill, self.foreground, 7);
+            let pressed_fill = mix(fill, self.foreground, 12);
+            let disabled_fill = mix(outer_bg, self.foreground, 4);
+            let disabled_text = mix(self.foreground, disabled_fill, 55);
+            SearchBoxColors {
+                outer_bg,
+                fill,
+                border,
+                bottom_border,
+                focus_accent,
+                icon,
+                hover_fill,
+                pressed_fill,
+                disabled_fill,
+                disabled_text,
+                high_contrast: false,
+                rtl: self.rtl,
+            }
         }
     }
 
@@ -2747,7 +3051,7 @@ pub(crate) mod native {
     }
 
     /// Blit a `Canvas` to its rectangle on `dc` without allocating GDI objects.
-    unsafe fn blit_canvas(dc: HDC, canvas: &Canvas) {
+    pub(crate) unsafe fn blit_canvas(dc: HDC, canvas: &Canvas) {
         let area = canvas.area;
         let (width, height) = (area.right - area.left, area.bottom - area.top);
         if width <= 0 || height <= 0 {

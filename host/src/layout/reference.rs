@@ -7,7 +7,7 @@
 use super::{
     Align, Detail, Edges, Font, GridColumns, HeightSpec, Item, Justify, Leaf, Measure, Natural,
     Placement, ScrollAxis, SizeSpec, Slot, Source, Stretch, TextId, distribute_flex_widths,
-    justify_offsets, scale, switch_width,
+    info_bar_metrics, justify_offsets, scale, switch_width,
 };
 use crate::wire::Key;
 
@@ -80,7 +80,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
 
     fn vflex_weight(&self, key: Key) -> u32 {
         match self.source.item(key) {
-            Item::Skip | Item::Wrap { .. } | Item::Grid { .. } => 0,
+            Item::Skip | Item::Wrap { .. } | Item::Grid { .. } | Item::Expander { .. } => 0,
             Item::Spacer => 1,
             Item::Flex { weight, .. } => weight.max(1),
             Item::Panel {
@@ -792,11 +792,98 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 );
                 (max_width, label_height + header + page_height + inset * 2)
             }
+            Item::Expander {
+                font,
+                has_subtitle,
+                expanded,
+                child,
+            } => {
+                let line = self.measure.line_height(font);
+                let header_h = if has_subtitle {
+                    self.dip(60).max(line * 2 + self.dip(24))
+                } else {
+                    self.dip(46).max(line + self.dip(22))
+                };
+                let pad = self.dip(14);
+                let inner = (max_width - pad * 2).max(1);
+                let body_h = if expanded {
+                    let content_h = child.map_or(0, |child| {
+                        let mut scratch = Vec::new();
+                        self.layout(child, inner, 0, 0, Stretch::default(), None, &mut scratch)
+                            .1
+                    });
+                    1 + pad * 2 + content_h
+                } else {
+                    0
+                };
+                placements.push(Placement {
+                    key,
+                    x,
+                    y,
+                    width: max_width,
+                    height: header_h,
+                    label_height: 0,
+                    detail_height: body_h,
+                    chooser_width: 0,
+                    chooser_height: 0,
+                    content_width: 0,
+                    content_height: 0,
+                });
+                if expanded && let Some(child) = child {
+                    self.layout(
+                        child,
+                        inner,
+                        x + pad,
+                        y + header_h + 1 + pad,
+                        Stretch::default(),
+                        None,
+                        placements,
+                    );
+                }
+                (max_width, header_h + body_h)
+            }
             Item::Leaf(leaf) => {
                 let font = leaf.font;
+                if let (
+                    Natural::InfoBar,
+                    Detail::InfoBar {
+                        message,
+                        has_action,
+                        action_label,
+                        dismissible,
+                    },
+                ) = (leaf.natural, &leaf.detail)
+                {
+                    let (height, action_w, trailing) = info_bar_metrics(
+                        self.measure,
+                        key,
+                        font,
+                        leaf.caption,
+                        message,
+                        *has_action,
+                        action_label,
+                        *dismissible,
+                        max_width,
+                        self.dpi,
+                    );
+                    placements.push(Placement {
+                        key,
+                        x,
+                        y,
+                        width: max_width,
+                        height,
+                        label_height: 0,
+                        detail_height: trailing,
+                        chooser_width: action_w,
+                        chooser_height: 0,
+                        content_width: 0,
+                        content_height: 0,
+                    });
+                    return (max_width, height);
+                }
                 let label_height = self.label_height(key, font, leaf.label.as_deref(), max_width);
                 let detail_height = match &leaf.detail {
-                    Detail::None => 0,
+                    Detail::None | Detail::InfoBar { .. } => 0,
                     Detail::Radio => self
                         .dip(24)
                         .max(self.measure.line_height(font) + self.dip(6)),
@@ -1381,6 +1468,23 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 (m.text_width(caption, font, leaf.caption) + dip(30) + icon).max(dip(80)),
                 single_line,
             ),
+            Natural::MenuButton => (
+                (m.text_width(caption, font, leaf.caption) + dip(46)).max(dip(96)),
+                single_line,
+            ),
+            Natural::Badge => (
+                if leaf.caption.is_empty() {
+                    dip(20)
+                } else {
+                    m.text_width(caption, font, leaf.caption) + dip(18)
+                },
+                dip(22).max(m.line_height(font) + dip(6)),
+            ),
+            Natural::Link => (
+                (m.text_width(caption, font, leaf.caption) + dip(6)).max(dip(24)),
+                dip(24).max(m.line_height(font) + dip(6)),
+            ),
+            Natural::InfoBar => (max_width, dip(44)),
             Natural::Checkbox => (
                 m.text_width(caption, font, leaf.caption) + dip(26),
                 single_line,

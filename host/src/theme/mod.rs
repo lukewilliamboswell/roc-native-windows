@@ -8,9 +8,10 @@
 
 use crate::controls::list_view::{CellStyle, TableStyles};
 use crate::style::native::{
-    ButtonFace, ButtonPalette, Canvas, CheckColors, DropTargetColors, FieldColors, HeaderColors,
-    ListColors, Palette, RangeColors, Selection, SwitchColors, TabColors, buffered,
-    draw_tabular_text, progress_fill, slider_fill, switch_layout, with_switch_pixels_progress,
+    ButtonFace, ButtonPalette, Canvas, CheckColors, DropTargetColors, ExpanderColors, FieldColors,
+    HeaderColors, LinkColors, ListColors, Palette, RangeColors, Selection, SwitchColors, TabColors,
+    buffered, draw_tabular_text, progress_fill, slider_fill, switch_layout,
+    with_switch_pixels_progress,
 };
 use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,16 +48,18 @@ mod uxtheme;
 
 pub(crate) use brushes::Brushes;
 pub(crate) use paint::{
-    attach_header, attach_painter, attach_progress, ctl_color, custom_draw, draw_item, erase,
-    owner_draw_heights,
+    attach_badge, attach_header, attach_link, attach_painter, attach_progress, ctl_color,
+    custom_draw, draw_item, erase, owner_draw_heights,
 };
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
-    DropTargetConfig, TabStyleConfig, clear_props, set_button, set_button_glyph, set_check,
-    set_colors, set_drop_target, set_drop_target_active, set_field_colors, set_field_invalid,
-    set_header, set_list_colors, set_list_styles, set_list_tabular, set_range, set_selection,
-    set_switch, set_tab_badges, set_tab_glyphs, set_tab_style, set_toolbar_glyphs,
+    BadgeConfig, DropTargetConfig, ExpanderHeaderConfig, IconButtonConfig, IconGlyph,
+    TabStyleConfig, clear_props, set_badge, set_button, set_button_glyph, set_check, set_colors,
+    set_drop_target, set_drop_target_active, set_expander_header, set_field_colors,
+    set_field_invalid, set_header, set_icon_button, set_link, set_list_colors, set_list_styles,
+    set_list_tabular, set_menu_chevron, set_range, set_selection, set_switch, set_tab_badges,
+    set_tab_glyphs, set_tab_style, set_toolbar_glyphs,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
 
@@ -512,6 +515,213 @@ mod tests {
             );
             set_drop_target_active(hwnd, false);
         }
+    }
+
+    #[test]
+    fn badge_paints_all_tones_compactly_with_zero_gdi_leaks_and_cleans_up() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let mut host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-badge")
+                    .attr(10, "badge-tone", Some("positive"))
+                    .text(11, 10, 0, "Active");
+            });
+            let hwnd = host.handle(10);
+            let (_, _, w, h) = host.rect(10);
+            assert!(
+                (21..200).contains(&w) && (20..=40).contains(&h),
+                "compact badge size: {w}x{h}"
+            );
+
+            for tone in [
+                "primary",
+                "secondary",
+                "accent",
+                "positive",
+                "warning",
+                "critical",
+            ] {
+                host.apply(|c| {
+                    c.attr(10, "badge-tone", Some(tone));
+                });
+                let cfg = props::badge_config(hwnd).expect("badge config");
+                let (_, _, pixels, work) = capture_control(hwnd);
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::CreateFont, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+                assert!(
+                    pixels.contains(&cfg.fill),
+                    "expected pill fill for tone={tone} in {appearance}"
+                );
+            }
+
+            // Unmount destroys the badge cleanly.
+            host.apply(|c| {
+                c.remove(10);
+            });
+            // SAFETY: IsWindow safely validates destroyed HWNDs.
+            assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        }
+    }
+
+    #[test]
+    fn info_bar_paints_severities_manages_action_and_dismiss_and_cleans_up() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let mut host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-info-bar")
+                    .attr(10, "severity", Some("warning"))
+                    .attr(10, "title", Some("Update ready"))
+                    .attr(
+                        10,
+                        "message",
+                        Some("Restart the app to apply the latest update."),
+                    )
+                    .attr(10, "has-action", Some("true"))
+                    .attr(10, "action-label", Some("Restart"))
+                    .attr(10, "dismissible", Some("true"));
+            });
+            let key = host.tree.key(10).unwrap();
+            let card = host.handle(10);
+            let (action, dismiss) = host.surface().info_bar_handles(key).unwrap();
+            let action_hwnd = action.expect("action button mounted");
+            let dismiss_hwnd = dismiss.expect("dismiss button mounted");
+            assert_eq!(
+                host.surface().info_bar_button(key, action_hwnd),
+                Some("click")
+            );
+            assert_eq!(
+                host.surface().info_bar_button(key, dismiss_hwnd),
+                Some("dismiss")
+            );
+
+            let mut prev_pixels = Vec::new();
+            for severity in ["informational", "positive", "warning", "critical"] {
+                host.apply(|c| {
+                    c.attr(10, "severity", Some(severity));
+                });
+                let (w, h, pixels, work) = capture_control(card);
+                assert!(w > 100 && h >= 44, "info bar rect: {w}x{h}");
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::CreateFont, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+                if !prev_pixels.is_empty() {
+                    assert_ne!(
+                        pixels, prev_pixels,
+                        "severity {severity} must alter banner colors"
+                    );
+                }
+                prev_pixels = pixels;
+            }
+
+            // Removing action & dismiss destroys their HWNDs immediately.
+            host.apply(|c| {
+                c.attr(10, "has-action", Some("false"))
+                    .attr(10, "dismissible", Some("false"));
+            });
+            assert_eq!(host.surface().info_bar_handles(key), Some((None, None)));
+            // SAFETY: IsWindow safely validates destroyed HWNDs.
+            unsafe {
+                assert_eq!(IsWindow(action_hwnd), 0);
+                assert_eq!(IsWindow(dismiss_hwnd), 0);
+            }
+
+            // Unmounting info bar destroys the banner card cleanly.
+            host.apply(|c| {
+                c.remove(10);
+            });
+            assert_eq!(unsafe { IsWindow(card) }, 0);
+        }
+    }
+
+    #[test]
+    fn link_paints_accent_hover_underline_hand_cursor_and_cleans_up() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
+            c.element(3, CONTENT, 0, "ui-vstack")
+                .element(10, 3, 0, "ui-link")
+                .attr(10, "tooltip", Some("Open documentation"))
+                .text(11, 10, 0, "Read docs");
+        });
+        let hwnd = host.handle(10);
+        assert_eq!(
+            host.surface().tooltips().text_for(hwnd),
+            Some("Open documentation")
+        );
+
+        // Enabled link answers WM_SETCURSOR (returning 1 with IDC_HAND).
+        // SAFETY: Live child HWND on this UI thread.
+        assert_eq!(
+            unsafe { SendMessageW(hwnd, WM_SETCURSOR, hwnd as WPARAM, 1) },
+            1
+        );
+
+        // Paint rest vs hover (CDIS_HOT adds underline + hover tint) with zero GDI leaks.
+        // SAFETY: Memory DC and bitmap are owned and freed below.
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 140, 32);
+            let previous = SelectObject(dc, bitmap);
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 140,
+                bottom: 28,
+            };
+            let mut rest = NMCUSTOMDRAW::default();
+            rest.hdr.hwndFrom = hwnd;
+            rest.hdr.code = NM_CUSTOMDRAW;
+            rest.dwDrawStage = CDDS_PREPAINT;
+            rest.hdc = dc;
+            rest.rc = rect;
+            let (res, work) =
+                crate::work::measure(|| custom_draw(std::ptr::from_mut(&mut rest) as LPARAM));
+            assert_eq!(res, Some(CDRF_SKIPDEFAULT as LRESULT));
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::CreateFont, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+
+            let mut hot = rest;
+            hot.uItemState = CDIS_HOT;
+            let (res, work) =
+                crate::work::measure(|| custom_draw(std::ptr::from_mut(&mut hot) as LPARAM));
+            assert_eq!(res, Some(CDRF_SKIPDEFAULT as LRESULT));
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::CreateFont, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+
+            SelectObject(dc, previous);
+            crate::native::delete_object(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+        }
+
+        // Removing link clears its tooltip and destroys its HWND.
+        host.apply(|c| {
+            c.remove(10);
+        });
+        assert_eq!(host.surface().tooltips().tool_count(), 0);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
     }
 
     #[test]
@@ -1315,5 +1525,223 @@ mod tests {
         // Restore default test hooks.
         motion::set_enabled_for_test(None);
         motion::set_clock_for_test(None);
+    }
+
+    #[test]
+    fn expander_collapses_expands_paints_header_and_body_with_zero_gdi_leaks() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        let mut host = TestHost::mount("dark;0,120,215;system;system", |c| {
+            c.element(3, CONTENT, 0, "ui-vstack")
+                .element(10, 3, 0, "ui-expander")
+                .attr(10, "title", Some("Network"))
+                .attr(10, "subtitle", Some("Proxy and DNS"))
+                .attr(10, "expanded", Some("false"))
+                .element(11, 10, 0, "ui-text")
+                .text(12, 11, 0, "Manual proxy disabled");
+        });
+        let key = host.tree.key(10).unwrap();
+        let header = host.handle(10);
+        let body_bg = host.surface().expander_body_handle(key).unwrap();
+        let child = host.handle(11);
+
+        // Collapsed: body_bg and child are hidden.
+        // SAFETY: Querying styles of live child HWNDs.
+        unsafe {
+            assert_eq!(GetWindowLongPtrW(body_bg, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+            assert_eq!(GetWindowLongPtrW(child, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+        }
+
+        // Expand: body_bg and child become visible below the header.
+        host.apply(|c| {
+            c.attr(10, "expanded", Some("true"));
+        });
+        unsafe {
+            assert_ne!(GetWindowLongPtrW(body_bg, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+            assert_ne!(GetWindowLongPtrW(child, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+        }
+        let (_, hy, _, hh) = host.rect(10);
+        let (_, cy, _, ch) = host.rect(11);
+        assert!(
+            cy >= hy + hh,
+            "child ({cy}) should sit below expander header ({hy}+{hh})"
+        );
+        assert!(ch > 0);
+
+        // Paint body card with zero GDI leaks.
+        let (bw, bh, body_pixels, work) = capture_control(body_bg);
+        assert!(bw > 100 && bh > ch);
+        work.at_most(&[
+            (crate::work::Op::CreateBrush, 0),
+            (crate::work::Op::CreateFont, 0),
+            (crate::work::Op::DeleteObject, 0),
+        ]);
+        // Top row of body_bg carries the 1px divider color.
+        assert!(!body_pixels.is_empty());
+
+        // Collapse again hides body_bg and child cleanly.
+        host.apply(|c| {
+            c.attr(10, "expanded", Some("false"));
+        });
+        unsafe {
+            assert_eq!(GetWindowLongPtrW(body_bg, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+            assert_eq!(GetWindowLongPtrW(child, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+        }
+
+        // Unmount destroys header and body_bg cleanly.
+        host.apply(|c| {
+            c.remove(10);
+        });
+        unsafe {
+            assert_eq!(IsWindow(header), 0);
+            assert_eq!(IsWindow(body_bg), 0);
+        }
+    }
+
+    #[test]
+    fn search_box_toggles_clear_button_paints_frame_with_zero_gdi_leaks_and_cleans_up() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
+            c.element(3, CONTENT, 0, "ui-vstack")
+                .element(10, 3, 0, "ui-search-box")
+                .attr(10, "label", Some("Filter"))
+                .attr(10, "placeholder", Some("Search..."))
+                .attr(10, "value", Some(""));
+        });
+        let key = host.tree.key(10).unwrap();
+        let edit = host.handle(10);
+        let (frame, clear) = host.surface().search_box_handles(key).unwrap();
+
+        // Empty value keeps clear button hidden.
+        // SAFETY: Querying style of live child HWND.
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(clear, GWL_STYLE) } as u32 & WS_VISIBLE,
+            0
+        );
+
+        // Non-empty value shows clear button.
+        host.apply(|c| {
+            c.attr(10, "value", Some("invoice"));
+        });
+        assert_ne!(
+            unsafe { GetWindowLongPtrW(clear, GWL_STYLE) } as u32 & WS_VISIBLE,
+            0
+        );
+
+        // Paint frame (rounded container + magnifying glass) with zero GDI leaks.
+        let (fw, fh, frame_pixels, work) = capture_control(frame);
+        assert!(fw > 100 && fh >= 28);
+        work.at_most(&[
+            (crate::work::Op::CreateBrush, 0),
+            (crate::work::Op::CreateFont, 0),
+            (crate::work::Op::DeleteObject, 0),
+        ]);
+        assert!(!frame_pixels.is_empty());
+
+        // Clearing via helper empties text and hides clear button.
+        assert!(host.surface_mut().search_box_clear(key));
+        assert_eq!(crate::win32::window_text(edit), "");
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(clear, GWL_STYLE) } as u32 & WS_VISIBLE,
+            0
+        );
+        // Second clear on empty text is a no-op returning false.
+        assert!(!host.surface_mut().search_box_clear(key));
+
+        // Unmount destroys edit, frame, and clear button cleanly.
+        host.apply(|c| {
+            c.remove(10);
+        });
+        unsafe {
+            assert_eq!(IsWindow(edit), 0);
+            assert_eq!(IsWindow(frame), 0);
+            assert_eq!(IsWindow(clear), 0);
+        }
+    }
+
+    #[test]
+    fn menu_button_and_context_menu_layout_paint_and_sync_differentially() {
+        use crate::native_snapshot::NativeSnapshot;
+        use crate::test_host::{CONTENT, TestHost};
+
+        let build = |c: &mut crate::wire_builder::Commands| {
+            c.element(3, CONTENT, 0, "ui-vstack")
+                .element(10, 3, 0, "ui-menu-button")
+                .attr(10, "title", Some("Export"))
+                .attr(10, "emphasis", Some("accent"))
+                .attr(10, "tooltip", Some("Export options"))
+                .element(11, 10, 0, "ui-menu-item")
+                .attr(11, "menu-key", Some("csv"))
+                .attr(11, "label", Some("CSV"))
+                .attr(11, "shortcut", Some("Ctrl+E"))
+                .element(12, 10, 0, "ui-menu-separator")
+                .element(13, 10, 0, "ui-menu-item")
+                .attr(13, "menu-key", Some("pdf"))
+                .attr(13, "label", Some("PDF"))
+                .element(20, 3, 0, "ui-context-menu")
+                .element(21, 20, 0, "ui-badge")
+                .attr(21, "badge-tone", Some("accent"))
+                .text(22, 21, 0, "Right click me")
+                .element(23, 20, 0, "ui-menu-item")
+                .attr(23, "menu-key", Some("copy"))
+                .attr(23, "label", Some("Copy"))
+                .element(30, 3, 0, "ui-info-bar")
+                .attr(30, "severity", Some("informational"))
+                .attr(30, "title", Some("Info"))
+                .attr(30, "message", Some("Ready"))
+                .attr(30, "dismissible", Some("true"))
+                .element(40, 3, 0, "ui-link")
+                .text(41, 40, 0, "Help")
+                .element(50, 3, 0, "ui-expander")
+                .attr(50, "title", Some("Details"))
+                .attr(50, "expanded", Some("false"))
+                .element(51, 50, 0, "ui-text")
+                .text(52, 51, 0, "Body")
+                .element(60, 3, 0, "ui-search-box")
+                .attr(60, "label", Some("Find"))
+                .attr(60, "value", Some(""));
+        };
+
+        let mut inc = TestHost::mount("light;0,120,215;system;system", build);
+        let mut full = TestHost::reference("light;0,120,215;system;system", build);
+
+        // Menu button anchor sits below the button and has chevron flag set.
+        let mb_key = inc.tree.key(10).unwrap();
+        let mb_hwnd = inc.handle(10);
+        assert!(props::has_menu_chevron(mb_hwnd));
+        assert!(inc.surface().menu_button_anchor(mb_key).is_some());
+        assert_eq!(
+            inc.surface().tooltips().text_for(mb_hwnd),
+            Some("Export options")
+        );
+
+        // Context menu resolves from its wrapped child badge.
+        let badge_hwnd = inc.handle(21);
+        let ctx_key = inc.tree.key(20).unwrap();
+        let resolved =
+            inc.surface()
+                .context_menu_target(&inc.tree, badge_hwnd, POINT { x: 10, y: 10 });
+        assert_eq!(resolved.map(|(k, _, _)| k), Some(ctx_key));
+
+        // Apply incremental edits across every new control and compare NativeSnapshots!
+        let edit = |c: &mut crate::wire_builder::Commands| {
+            c.attr(10, "title", Some("Share"))
+                .attr(10, "tooltip", Some(""))
+                .attr(21, "badge-tone", Some("positive"))
+                .attr(30, "severity", Some("critical"))
+                .attr(30, "has-action", Some("true"))
+                .attr(30, "action-label", Some("Retry"))
+                .attr(40, "enabled", Some("false"))
+                .attr(50, "expanded", Some("true"))
+                .attr(60, "value", Some("hello"));
+        };
+        inc.apply(edit);
+        full.apply(edit);
+
+        let snap_inc = NativeSnapshot::take(inc.window(), inc.surface(), &inc.tree);
+        let snap_full = NativeSnapshot::take(full.window(), full.surface(), &full.tree);
+        assert_eq!(snap_inc, snap_full);
+        assert_eq!(inc.surface().placements(), full.surface().placements());
     }
 }

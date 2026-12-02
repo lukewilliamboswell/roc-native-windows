@@ -290,6 +290,7 @@ Files := [].{
 		enabled : Engine.Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		icon : Engine.Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
 		emphasis : IconInternal.ButtonEmphasis ?? Standard,
+		tooltip : Engine.Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	folder_button : Engine.Signal(ctx, Str), FolderButtonProps(ctx) -> Engine.Elem(ctx)
@@ -307,6 +308,7 @@ Files := [].{
 				Engine.attr_s("enabled", props.enabled.map(folder_bool_word)),
 				Engine.attr("emphasis", IconInternal.button_emphasis_wire(props.emphasis)),
 				Engine.attr_s("command-icon", props.icon.map(IconInternal.command_icon_wire)),
+				Engine.attr_s("tooltip", props.tooltip),
 				Engine.on_files(Change, handler),
 			],
 			[Engine.text_s(title)],

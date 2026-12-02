@@ -354,6 +354,7 @@ impl Surface {
         let gone = self.layout_memo.take_gone();
         let mut arranged = Vec::with_capacity(changes.len());
         let mut arranged_lists = Vec::new();
+        let mut arranged_expanders = Vec::new();
         let mut batch = WindowPosBatch::with_capacity(changes.len());
         for Change {
             placement: item,
@@ -452,6 +453,93 @@ impl Surface {
                     );
                     view.combo_position = Some(placement);
                 }
+            } else if let Some(bar) = &mut view.info_bar {
+                let dip = |value| scale(self.dpi, value);
+                let rtl = self.palette.rtl();
+                let pad_x = dip(12);
+                let gap = dip(8);
+                let dismiss_sz = dip(28);
+                let action_h = dip(28).min((control_height - dip(12)).max(dip(20)));
+                bar.set_trailing_reserve(item.detail_height);
+                let mut trail_edge = if rtl {
+                    item.x + pad_x
+                } else {
+                    item.x + item.width - pad_x
+                };
+                if let Some(dismiss_btn) = bar.dismiss {
+                    let dx = if rtl {
+                        trail_edge
+                    } else {
+                        trail_edge - dismiss_sz
+                    };
+                    let dy = control_y + (control_height - dismiss_sz) / 2;
+                    batch.position_visible(
+                        dismiss_btn,
+                        after,
+                        [dx, dy, dismiss_sz, dismiss_sz],
+                        visible,
+                    );
+                    after = dismiss_btn;
+                    if rtl {
+                        trail_edge += dismiss_sz + gap;
+                    } else {
+                        trail_edge -= dismiss_sz + gap;
+                    }
+                }
+                if let Some(action_btn) = bar.action {
+                    let aw = item.chooser_width.max(dip(64));
+                    let ax = if rtl { trail_edge } else { trail_edge - aw };
+                    let ay = control_y + (control_height - action_h) / 2;
+                    batch.position_visible(action_btn, after, [ax, ay, aw, action_h], visible);
+                    after = action_btn;
+                }
+                batch.position_visible(
+                    view.handle,
+                    after,
+                    [item.x, control_y, item.width, control_height],
+                    visible,
+                );
+            } else if let Some(search) = &view.search_box {
+                let dip = |value| scale(self.dpi, value);
+                let rtl = self.palette.rtl();
+                let lead_inset = dip(28);
+                let clear_sz = dip(22).min((control_height - dip(6)).max(dip(16)));
+                let clear_pad = dip(4);
+                let trail_inset = clear_sz + clear_pad * 2;
+                let edit_h = (control_height - dip(10)).max(dip(16)).min(control_height);
+                let edit_y = control_y + (control_height - edit_h) / 2;
+                let edit_w = (item.width - lead_inset - trail_inset).max(1);
+                let edit_x = if rtl {
+                    item.x + trail_inset
+                } else {
+                    item.x + lead_inset
+                };
+                let clear_x = if rtl {
+                    item.x + clear_pad
+                } else {
+                    item.x + item.width - clear_pad - clear_sz
+                };
+                let clear_y = control_y + (control_height - clear_sz) / 2;
+                batch.position_visible(
+                    view.handle,
+                    after,
+                    [edit_x, edit_y, edit_w, edit_h],
+                    visible,
+                );
+                after = view.handle;
+                batch.position_visible(
+                    search.clear,
+                    after,
+                    [clear_x, clear_y, clear_sz, clear_sz],
+                    visible && search.clear_visible(),
+                );
+                after = search.clear;
+                batch.position_visible(
+                    search.frame,
+                    after,
+                    [item.x, control_y, item.width, control_height],
+                    visible,
+                );
             } else {
                 // A grid's in-place editor paints over the grid, so it sits
                 // just above it in the sibling order and in the chain.
@@ -465,6 +553,15 @@ impl Surface {
                     [x, control_y, edit_width, control_height],
                     visible,
                 );
+                if view.expander.is_some() {
+                    arranged_expanders.push((
+                        item.key,
+                        item.x,
+                        control_y + control_height,
+                        item.width,
+                        item.detail_height,
+                    ));
+                }
             }
             if let Some(sv) = &view.scroll_view {
                 batch.flush();
@@ -540,11 +637,37 @@ impl Surface {
                 status
             } else if let Some(editor) = &view.civil_edit {
                 editor.note
+            } else if let Some(search) = &view.search_box {
+                search.frame
             } else {
                 view.handle
             };
         }
         batch.flush();
+        for (key, x, body_y, width, body_h) in arranged_expanders {
+            let Some(view) = self.views.get(&key) else {
+                continue;
+            };
+            let Some(expander) = &view.expander else {
+                continue;
+            };
+            if body_h <= 0 {
+                expander.hide();
+                continue;
+            }
+            let child = tree
+                .node(key)
+                .children
+                .iter()
+                .copied()
+                .find(|&c| matches!(tree.node(c).kind, Kind::Element(_)));
+            let last_key = child.and_then(|c| self.layout_memo.last_placement(c));
+            let after_hwnd = last_key
+                .and_then(|k| self.views.get(&k))
+                .map(|v| if !v.tail.is_null() { v.tail } else { v.handle })
+                .unwrap_or(view.handle);
+            position(expander.body_bg, after_hwnd, x, body_y, width, body_h);
+        }
         for key in arranged_lists {
             if let Some(view) = self.views.get_mut(&key)
                 && let Some(report) = &mut view.list_view
@@ -610,7 +733,7 @@ impl Source for Nodes<'_> {
         let Kind::Element(tag) = &node.kind else {
             return Item::Skip;
         };
-        if tag == "ui-dialog" {
+        if tag == "ui-dialog" || tag == "ui-menu-item" || tag == "ui-menu-separator" {
             return Item::Skip;
         }
         if tag == "ui-spacer" {
@@ -641,7 +764,11 @@ impl Source for Nodes<'_> {
         }
         let surface = Font(self.font as usize);
         let Some(view) = self.views.get(&key) else {
-            let default_spacing = if tag == "ui-tab-panel" { 0 } else { 8 };
+            let default_spacing = if matches!(tag.as_str(), "ui-tab-panel" | "ui-context-menu") {
+                0
+            } else {
+                8
+            };
             return Item::Stack {
                 row: tag == "ui-hstack",
                 padding: Edges::parse(node.attr("padding"), 0),
@@ -717,6 +844,27 @@ impl Source for Nodes<'_> {
                     };
                 }
             }
+            Control::Expander => {
+                let expanded = view
+                    .expander
+                    .as_ref()
+                    .is_some_and(|expander| expander.expanded);
+                let has_subtitle = view
+                    .expander
+                    .as_ref()
+                    .is_some_and(|expander| !expander.subtitle.is_empty());
+                let child = node
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&c| matches!(self.tree.node(c).kind, Kind::Element(_)));
+                return Item::Expander {
+                    font: surface,
+                    has_subtitle,
+                    expanded,
+                    child,
+                };
+            }
             _ => {}
         }
         let natural = match view.kind {
@@ -729,11 +877,17 @@ impl Source for Nodes<'_> {
             Control::Button | Control::FileButton | Control::FolderButton => Natural::Button {
                 icon: view.button_icon.width(self.dpi),
             },
+            Control::MenuButton => Natural::MenuButton,
+            Control::Badge => Natural::Badge,
+            Control::Link => Natural::Link,
+            Control::InfoBar => Natural::InfoBar,
             Control::Checkbox | Control::AggregateCheckbox => Natural::Checkbox,
             Control::ToggleSwitch => Natural::Toggle,
-            Control::Edit | Control::DatePicker | Control::TimePicker | Control::ComboBox => {
-                Natural::Field
-            }
+            Control::Edit
+            | Control::SearchBox
+            | Control::DatePicker
+            | Control::TimePicker
+            | Control::ComboBox => Natural::Field,
             Control::Slider => Natural::Slider,
             Control::ProgressBar => Natural::Progress {
                 steady: view.progress.steady(),
@@ -782,16 +936,23 @@ impl Source for Nodes<'_> {
             | Control::Panel
             | Control::ScrollView
             | Control::SplitPane
-            | Control::FileDropTarget => Natural::Container,
+            | Control::FileDropTarget
+            | Control::Expander => Natural::Container,
         };
         let detail = match (view.kind, &view.grid) {
             (Control::RadioGroup, _) => Detail::Radio,
             (Control::DataGrid, Some(grid)) => Detail::Grid(grid.status_text()),
+            (Control::InfoBar, _) => Detail::InfoBar {
+                message: node.attr("message").unwrap_or("").to_owned(),
+                has_action: node.attr("has-action").is_some_and(enabled_flag),
+                action_label: node.attr("action-label").unwrap_or("").to_owned(),
+                dismissible: node.attr("dismissible").is_some_and(enabled_flag),
+            },
             _ => Detail::None,
         };
         Item::Leaf(Leaf {
-            // A text paints and measures in its own resolved font.
-            font: if view.kind == Control::Text {
+            // A text or badge paints and measures in its own resolved font.
+            font: if matches!(view.kind, Control::Text | Control::Badge) {
                 Font(view.label_font as usize)
             } else {
                 surface
@@ -809,6 +970,19 @@ impl Source for Nodes<'_> {
 
     fn flex(&self, key: Key) -> bool {
         let node = self.tree.node(key);
+        if matches!(&node.kind, Kind::Element(tag) if tag == "ui-context-menu") {
+            return node
+                .children
+                .iter()
+                .copied()
+                .find(|&c| {
+                    matches!(
+                        &self.tree.node(c).kind,
+                        Kind::Element(tag) if tag != "ui-menu-item" && tag != "ui-menu-separator"
+                    )
+                })
+                .is_some_and(|c| self.flex(c));
+        }
         matches!(&node.kind, Kind::Element(tag) if tag == "ui-spacer")
             || node.attr("fill").is_some_and(enabled_flag)
             || self
@@ -1125,7 +1299,7 @@ fn far(hwnd: HWND) -> Option<Far> {
     FAR.with(|far| far.borrow().get(&(hwnd as usize)).copied())
 }
 
-pub(super) fn forget_far(hwnd: HWND) {
+pub(crate) fn forget_far(hwnd: HWND) {
     FAR.with(|far| far.borrow_mut().remove(&(hwnd as usize)));
 }
 

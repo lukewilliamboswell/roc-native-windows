@@ -9,6 +9,7 @@ struct Item {
     title: String,
     enabled: bool,
     icon: String,
+    tooltip: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +310,13 @@ mod native {
                 .map(|entry| entry.id)
         }
 
+        pub(crate) fn tooltip(&self, id: u16) -> Option<&str> {
+            self.commands
+                .entry(id)
+                .map(|entry| entry.item.tooltip.as_str())
+                .filter(|tip| !tip.is_empty())
+        }
+
         pub(crate) fn text(&self, hwnd: HWND, id: u16) -> Option<String> {
             let length = send(hwnd, TB_GETBUTTONTEXTW, usize::from(id), 0);
             let length = usize::try_from(length).ok()?;
@@ -362,6 +370,7 @@ mod native {
                     title: String::new(),
                     enabled: false,
                     icon: String::new(),
+                    tooltip: String::new(),
                 },
                 "ui-toolbar-button" => {
                     let logical = child.attr("command-key").unwrap_or("");
@@ -382,6 +391,7 @@ mod native {
                         title,
                         enabled: child.attr("enabled").is_none_or(enabled_flag),
                         icon: child.attr("command-icon").unwrap_or("").into(),
+                        tooltip: child.attr("tooltip").unwrap_or("").into(),
                     }
                 }
                 _ => return Err(format!("{tag} is not a toolbar item")),
@@ -462,6 +472,7 @@ mod tests {
             title: title.into(),
             enabled,
             icon: String::new(),
+            tooltip: String::new(),
         }
     }
 
