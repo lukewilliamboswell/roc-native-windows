@@ -264,6 +264,7 @@ struct Handles {
     files: HashMap<u64, Entry>,
     boxes: HashMap<usize, u64>,
     released: Vec<u64>,
+    reserved: usize,
 }
 
 static HANDLES: std::sync::LazyLock<Mutex<Handles>> = std::sync::LazyLock::new(|| {
@@ -271,6 +272,7 @@ static HANDLES: std::sync::LazyLock<Mutex<Handles>> = std::sync::LazyLock::new(|
         files: HashMap::new(),
         boxes: HashMap::new(),
         released: Vec::new(),
+        reserved: 0,
     })
 });
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -332,7 +334,46 @@ pub(super) struct Selection {
 }
 
 pub(super) fn remaining_handles() -> usize {
-    MAX_HANDLES.saturating_sub(HANDLES.lock().unwrap().files.len())
+    let table = HANDLES.lock().unwrap();
+    MAX_HANDLES.saturating_sub(table.files.len() + table.reserved)
+}
+
+/// RAII reservation of one handle-table slot so mutating folder operations
+/// refuse cleanly before touching the filesystem when at `MAX_HANDLES`.
+pub(super) struct HandleReservation {
+    active: bool,
+}
+
+pub(super) fn reserve_handle() -> Option<HandleReservation> {
+    let mut table = HANDLES.lock().unwrap();
+    if table.files.len() + table.reserved >= MAX_HANDLES {
+        return None;
+    }
+    table.reserved += 1;
+    Some(HandleReservation { active: true })
+}
+
+impl HandleReservation {
+    pub(super) fn mint(mut self, entry: Entry, record: &mut Vec<u8>) -> u64 {
+        let mut table = HANDLES.lock().unwrap();
+        debug_assert!(self.active && table.reserved > 0);
+        self.active = false;
+        table.reserved -= 1;
+        let token = next_token();
+        entry.encode(record);
+        table.files.insert(token, entry);
+        token
+    }
+}
+
+impl Drop for HandleReservation {
+    fn drop(&mut self) {
+        if self.active {
+            let mut table = HANDLES.lock().unwrap();
+            table.reserved = table.reserved.saturating_sub(1);
+            self.active = false;
+        }
+    }
 }
 
 pub(super) fn selection(paths: Vec<PathBuf>) -> Option<(Vec<u8>, Vec<u64>)> {
@@ -360,7 +401,7 @@ pub(super) fn selection_record(selection: Selection) -> Option<(Vec<u8>, Vec<u64
 
 pub(super) fn mint_entries(entries: Vec<Entry>, record: &mut Vec<u8>) -> Option<Vec<u64>> {
     let mut table = HANDLES.lock().unwrap();
-    if entries.len() > MAX_HANDLES.saturating_sub(table.files.len()) {
+    if entries.len() > MAX_HANDLES.saturating_sub(table.files.len() + table.reserved) {
         return None;
     }
     let mut handles = Vec::with_capacity(entries.len());

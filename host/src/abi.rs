@@ -207,15 +207,18 @@ impl Engine {
                     handler,
                     record,
                     handles: tokens,
-                } => roc_engine_files(
-                    state,
-                    cmds,
-                    work,
-                    node,
-                    handler,
-                    RocList::owned_bytes(&record),
-                    handles(RocList::owned_handles(&tokens)),
-                ),
+                } => {
+                    let tokens = tokens.take();
+                    roc_engine_files(
+                        state,
+                        cmds,
+                        work,
+                        node,
+                        handler,
+                        RocList::owned_bytes(&record),
+                        handles(RocList::owned_handles(&tokens)),
+                    )
+                }
             }
         };
         Ok(self.store(step))

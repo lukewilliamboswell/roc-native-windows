@@ -260,8 +260,20 @@ pub(crate) enum ModalDialog {
 pub(crate) struct FileHandles(Vec<u64>);
 
 impl FileHandles {
-    fn take(mut self) -> Vec<u64> {
+    pub(crate) fn new(handles: Vec<u64>) -> Self {
+        Self(handles)
+    }
+
+    pub(crate) fn take(mut self) -> Vec<u64> {
         std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for FileHandles {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        &self.0
     }
 }
 
@@ -470,8 +482,8 @@ enum Outcome {
     },
     FolderWrite {
         tag: u16,
-        err_tag: u16,
         entry: files::Entry,
+        reservation: files::HandleReservation,
     },
 }
 
@@ -813,17 +825,13 @@ impl Effects {
                     }
                     Outcome::FolderWrite {
                         tag,
-                        err_tag,
                         entry,
+                        reservation,
                     } => {
-                        self.file_answer(
-                            id,
-                            tag,
-                            Vec::new(),
-                            vec![entry],
-                            &[],
-                            folder_write::error(err_tag, folder_write::WriteError::Unavailable),
-                        );
+                        let mut body = Vec::new();
+                        let token = reservation.mint(entry, &mut body);
+                        let record = service_answer(true, tag, 1, &body);
+                        let _ = self.send_files(EFFECT_NODE, id, record, vec![token]);
                     }
                 }
             }
@@ -1177,6 +1185,7 @@ impl Effects {
             }
             53..=58 => {
                 let err_tag = folder_write::error_tag(kind);
+                files::collect_released();
                 let parsed = folder_write::Request::read(kind, handles, reader)?;
                 let Some(operations) = FILES.get() else {
                     self.answer(
@@ -1723,13 +1732,16 @@ impl Effects {
         record: Vec<u8>,
         handles: Vec<u64>,
     ) -> Result<()> {
-        if let Err(mpsc::SendError(Event::Files { handles, .. })) = self.send.send(Event::Files {
-            node,
-            handler,
-            record,
-            handles,
-        }) {
-            files::discard_entries(handles);
+        if self
+            .send
+            .send(Event::Files {
+                node,
+                handler,
+                record,
+                handles: FileHandles::new(handles),
+            })
+            .is_err()
+        {
             return Err("window closed while delivering file capabilities".into());
         }
         Ok(())
@@ -2051,7 +2063,7 @@ mod tests {
                             record,
                             handles,
                             ..
-                        } => (handler, record, handles),
+                        } => (handler, record, handles.take()),
                     };
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -2291,5 +2303,37 @@ mod tests {
             panic!("expected spec pick_folder unavailable answer");
         };
         assert_eq!(spec_folder, service_answer(true, 80, 0, &[]));
+    }
+
+    #[test]
+    fn dropping_undelivered_files_event_reclaims_handle_table_entries() {
+        roc_windows_register_files();
+        let root = std::env::temp_dir().join(format!(
+            "roc-effects-drop-event-{}-{}",
+            std::process::id(),
+            files::next_token()
+        ));
+        std::fs::create_dir(&root).unwrap();
+
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects
+            .deliver_folder(EFFECT_NODE, 1, Some(root.clone()))
+            .unwrap();
+        let event = receive.try_recv().unwrap();
+        let token = match &event {
+            Event::Files { handles, .. } => {
+                assert_eq!(handles.len(), 1);
+                handles[0]
+            }
+            Event::Turn { .. } => panic!("expected Event::Files"),
+        };
+        assert!(files::resolve(token).is_ok());
+
+        // Dropping the undelivered event (e.g., on app exit) must discard its handles.
+        drop(event);
+        assert!(files::resolve(token).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

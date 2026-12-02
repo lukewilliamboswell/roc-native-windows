@@ -665,7 +665,7 @@ mod tests {
         assert_eq!(handler, 1);
         assert_eq!(handles.len(), 1);
         assert_eq!(u16::from_le_bytes([record[2], record[3]]), 59);
-        let folder_handle = handles[0];
+        let folder_handle = handles.take()[0];
 
         // Kind 48: Folder.path
         let mut empty = Reader::new(&[]);
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(handler, 4);
         assert_eq!(handles.len(), 1);
         assert_eq!(u16::from_le_bytes([record[2], record[3]]), 57);
-        let reopened_folder = handles[0];
+        let reopened_folder = handles.take()[0];
 
         // Kind 50: unknown bookmark -> NotFound (code 1)
         let mut req = Vec::new();
@@ -740,7 +740,7 @@ mod tests {
         assert_eq!(handler, 6);
         assert_eq!(handles.len(), 1);
         assert_eq!(u16::from_le_bytes([record[2], record[3]]), 61);
-        let file_handle = handles[0];
+        let file_handle = handles.take()[0];
 
         // Kind 48: Files.file_path on opened file
         let mut empty = Reader::new(&[]);
