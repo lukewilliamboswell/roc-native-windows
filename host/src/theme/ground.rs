@@ -37,10 +37,29 @@ const SYSTEM_BACKDROP_BUILD: u32 = 22_621;
 /// The layered attributes a keyed child carries.
 const KEYED: u32 = LWA_COLORKEY | LWA_ALPHA;
 
+/// A backdrop and the window that shows it: a whole window's, or a
+/// card's own (`Ui.PanelSurface.ShaderSurface`).
 struct Ground {
     material: Material,
     key: COLORREF,
     image: Option<Image>,
+    /// The top-level window the owner belongs to.
+    root: usize,
+}
+
+/// The ground in `root` keyed on `fill` that shows a bake, by owner.
+fn find(grounds: &HashMap<usize, Ground>, root: HWND, fill: COLORREF) -> Option<(HWND, &Image)> {
+    grounds.iter().find_map(|(&owner, ground)| {
+        (ground.root == root as usize && ground.key == fill)
+            .then_some(())
+            .and(ground.image.as_ref())
+            .map(|image| (owner as HWND, image))
+    })
+}
+
+fn root_of(hwnd: HWND) -> HWND {
+    // SAFETY: GetAncestor only reads the window hierarchy.
+    unsafe { GetAncestor(hwnd, GA_ROOT) }
 }
 
 /// A baked shader backdrop, selected into its own memory DC.
@@ -191,6 +210,7 @@ pub(crate) fn apply(window: HWND, ground: Option<(Material, COLORREF)>) -> bool 
                 material,
                 key,
                 image: None,
+                root: window as usize,
             });
             if entry.material != material || entry.key != key {
                 entry.image = None;
@@ -246,8 +266,56 @@ pub(crate) fn set_image(window: HWND, pixels: Option<&Pixels>) {
         had || ground.image.is_some()
     });
     if changed {
-        repaint_all(window);
+        let root = root_of(window);
+        if root == window {
+            repaint_all(window);
+        } else {
+            // A card's bake repaints the card and what sits on it.
+            let mut rect = RECT::default();
+            // SAFETY: Both windows are live on this thread.
+            unsafe {
+                GetClientRect(window, &mut rect);
+                MapWindowPoints(window, root, (&raw mut rect).cast::<POINT>(), 2);
+            }
+            crate::native::redraw_parts(
+                root,
+                &[rect],
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
     }
+}
+
+/// Give a card its own shader backdrop keyed on `key`, or take it away.
+pub(crate) fn apply_card(card: HWND, key: Option<COLORREF>) {
+    GROUNDS.with_borrow_mut(|grounds| match key {
+        Some(key) => {
+            let entry = grounds.entry(card as usize).or_insert(Ground {
+                material: Material::Shader,
+                key,
+                image: None,
+                root: root_of(card) as usize,
+            });
+            if entry.key != key {
+                entry.key = key;
+                entry.image = None;
+            }
+        }
+        None => {
+            grounds.remove(&(card as usize));
+        }
+    });
+}
+
+/// The keys of the cards in `window` that show their own backdrop.
+fn card_keys(window: HWND) -> Vec<COLORREF> {
+    GROUNDS.with_borrow(|grounds| {
+        grounds
+            .iter()
+            .filter(|&(&owner, ground)| ground.root == window as usize && owner != window as usize)
+            .map(|(_, ground)| ground.key)
+            .collect()
+    })
 }
 
 /// Repaint what layout moved over a shader backdrop. A layered child keeps
@@ -256,7 +324,7 @@ pub(crate) fn set_image(window: HWND, pixels: Option<&Pixels>) {
 /// area, a card's corners and shadow. Controls that only key the backdrop
 /// through, and everything inside cards, keep their pixels.
 pub(crate) fn moved(window: HWND, controls: &[HWND]) {
-    if !baked(window) || controls.is_empty() {
+    if !any_baked(window) || controls.is_empty() {
         return;
     }
     let painters = PAINTERS.with_borrow(|painters| {
@@ -386,16 +454,21 @@ fn repaint_all(hwnd: HWND) {
 
 /// Whether a control painting `fill` sits on a baked shader backdrop.
 pub(crate) fn baked_under(hwnd: HWND, fill: COLORREF) -> bool {
-    // SAFETY: GetAncestor only reads the window hierarchy.
-    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let root = root_of(hwnd);
+    GROUNDS.with_borrow(|grounds| find(grounds, root, fill).is_some())
+}
+
+/// Whether the window or any card in it shows a baked backdrop.
+fn any_baked(window: HWND) -> bool {
     GROUNDS.with_borrow(|grounds| {
         grounds
-            .get(&(root as usize))
-            .is_some_and(|ground| ground.key == fill && ground.image.is_some())
+            .values()
+            .any(|ground| ground.root == window as usize && ground.image.is_some())
     })
 }
 
 /// Whether `window` shows a baked shader backdrop now.
+#[cfg(test)]
 pub(crate) fn baked(window: HWND) -> bool {
     GROUNDS.with_borrow(|grounds| {
         grounds
@@ -459,22 +532,21 @@ pub(crate) fn paint(window: HWND, dc: HDC) -> bool {
 /// the backdrop itself rather than over the key. Says whether it painted:
 /// not for a fill other than the ground's, nor before a bake shows.
 pub(crate) fn paint_under(hwnd: HWND, dc: HDC, rect: RECT, fill: COLORREF) -> bool {
-    // SAFETY: GetAncestor only reads the window hierarchy.
-    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let root = root_of(hwnd);
     GROUNDS.with_borrow(|grounds| {
-        let Some(ground) = grounds.get(&(root as usize)) else {
+        let Some((owner, image)) = find(grounds, root, fill) else {
             return false;
         };
-        let Some(image) = ground.image.as_ref().filter(|_| ground.key == fill) else {
-            return false;
-        };
-        note_painter(hwnd, 0);
+        // A card painting its own backdrop moves with it.
+        if owner != hwnd {
+            note_painter(hwnd, 0);
+        }
         let mut origin = POINT::default();
         let mut client = RECT::default();
         // SAFETY: Both windows are live on this thread and `dc` paints `hwnd`.
         unsafe {
-            MapWindowPoints(hwnd, root, &mut origin, 1);
-            GetClientRect(root, &mut client);
+            MapWindowPoints(hwnd, owner, &mut origin, 1);
+            GetClientRect(owner, &mut client);
             let (x, y) = (origin.x + rect.left, origin.y + rect.top);
             let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
             if (image.width, image.height) == (client.right, client.bottom) {
@@ -509,21 +581,21 @@ pub(crate) fn paint_under(hwnd: HWND, dc: HDC, rect: RECT, fill: COLORREF) -> bo
 /// backdrop itself, such as a card's anti-aliased corners and its shadow.
 /// `None` for a fill other than the ground's, or before a bake shows.
 pub(crate) fn backdrop_under(hwnd: HWND, rect: RECT, fill: COLORREF) -> Option<Vec<u32>> {
-    // SAFETY: GetAncestor only reads the window hierarchy.
-    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let root = root_of(hwnd);
     GROUNDS.with_borrow(|grounds| {
-        let ground = grounds.get(&(root as usize))?;
-        let image = ground.image.as_ref().filter(|_| ground.key == fill)?;
-        note_painter(
-            hwnd,
-            (rect.right - rect.left).min(rect.bottom - rect.top).max(1),
-        );
+        let (owner, image) = find(grounds, root, fill)?;
+        if owner != hwnd {
+            note_painter(
+                hwnd,
+                (rect.right - rect.left).min(rect.bottom - rect.top).max(1),
+            );
+        }
         let mut origin = POINT::default();
         let mut client = RECT::default();
         // SAFETY: Both windows are live on this thread.
         unsafe {
-            MapWindowPoints(hwnd, root, &mut origin, 1);
-            GetClientRect(root, &mut client);
+            MapWindowPoints(hwnd, owner, &mut origin, 1);
+            GetClientRect(owner, &mut client);
             GdiFlush();
         }
         if client.right <= 0 || client.bottom <= 0 {
@@ -557,7 +629,7 @@ pub(crate) fn backdrop_under(hwnd: HWND, rect: RECT, fill: COLORREF) -> Option<V
 pub(crate) fn scrolled(hwnd: HWND) {
     // SAFETY: GetAncestor only reads the window hierarchy.
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    if !baked(root) {
+    if !any_baked(root) {
         return;
     }
     // The window's own scroll shifted its ground; a scroll view's ground
@@ -572,13 +644,23 @@ pub(crate) fn scrolled(hwnd: HWND) {
 /// set, or an ordinary child again when it is not. Scroll views hold their
 /// own children, which are keyed too.
 pub(crate) fn layer_children(window: HWND, key: Option<COLORREF>) {
+    let cards = card_keys(root_of(window));
+    layer_within(window, key, &cards);
+}
+
+/// Key each control on the window ground, or on a card with its own
+/// backdrop on that card's key, which its fill matches.
+fn layer_within(parent: HWND, key: Option<COLORREF>, cards: &[COLORREF]) {
     // SAFETY: The window and its children live on this thread.
     unsafe {
-        let mut child = GetWindow(window, GW_CHILD);
+        let mut child = GetWindow(parent, GW_CHILD);
         while !child.is_null() {
-            layer(child, key);
+            let on_card = super::props::colors(child)
+                .map(|colors| colors.background)
+                .filter(|fill| cards.contains(fill));
+            layer(child, on_card.or(key));
             if scroll_container(child) {
-                layer_children(child, key);
+                layer_within(child, key, cards);
             }
             child = GetWindow(child, GW_HWNDNEXT);
         }

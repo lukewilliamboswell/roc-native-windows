@@ -732,6 +732,8 @@ pub(crate) mod native {
         Elevated,
         AccentTint,
         Transparent,
+        /// An elevated card that shows its own baked shader backdrop.
+        Shader,
     }
 
     impl PanelSurface {
@@ -740,6 +742,7 @@ pub(crate) mod native {
                 Some("elevated") => Self::Elevated,
                 Some("accent-tint") => Self::AccentTint,
                 Some("transparent") => Self::Transparent,
+                Some("shader") => Self::Shader,
                 Some(_) => Self::Inset,
                 None if legacy_accent_tint => Self::AccentTint,
                 None => Self::Inset,
@@ -959,7 +962,7 @@ pub(crate) mod native {
                 PanelSurface::Transparent => parent_background,
                 _ if self.high_contrast => self.background,
                 PanelSurface::Inset => self.surface,
-                PanelSurface::Elevated => {
+                PanelSurface::Elevated | PanelSurface::Shader => {
                     if self.dark {
                         mix(self.surface, 0x00ff_ffff, 6)
                     } else if self.custom {
@@ -990,13 +993,15 @@ pub(crate) mod native {
                     )
                 }),
             };
-            let elevation = (surface == PanelSurface::Elevated && !self.high_contrast).then(|| {
-                if self.dark {
-                    mix(parent_background, 0, 35)
-                } else {
-                    mix(parent_background, 0, 10)
-                }
-            });
+            let elevation = (matches!(surface, PanelSurface::Elevated | PanelSurface::Shader)
+                && !self.high_contrast)
+                .then(|| {
+                    if self.dark {
+                        mix(parent_background, 0, 35)
+                    } else {
+                        mix(parent_background, 0, 10)
+                    }
+                });
             Paint {
                 background,
                 foreground: self.foreground,
@@ -2541,6 +2546,13 @@ pub(crate) mod native {
         pixels: Vec<[f32; 3]>,
     }
 
+    /// What a shape blends toward: one color, or a pixel each.
+    #[derive(Clone, Copy)]
+    enum Fill<'a> {
+        Color(COLORREF),
+        Pixels(&'a [u32]),
+    }
+
     const MAX_SCRATCH_PIXELS: usize = 262_144;
     const MAX_BACKBUFFER_PIXELS: i64 = 1_048_576;
 
@@ -2575,7 +2587,20 @@ pub(crate) mod native {
         /// Darken what a rounded rectangle covers by `amount` (0 to 1), as a
         /// translucent shadow over whatever the canvas holds.
         pub(crate) fn shade(&mut self, shape: RECT, radius: f32, amount: f32) {
-            self.shape_with(shape, radius, 0, None, None, amount.clamp(0.0, 1.0));
+            self.shape_with(
+                shape,
+                radius,
+                Fill::Color(0),
+                None,
+                None,
+                amount.clamp(0.0, 1.0),
+            );
+        }
+
+        /// Fill a rounded rectangle with these blue-first pixels, one per
+        /// pixel of the area, such as a card's own backdrop.
+        pub(crate) fn fill_from(&mut self, shape: RECT, radius: f32, bgr: &[u32]) {
+            self.shape_with(shape, radius, Fill::Pixels(bgr), None, None, 1.0);
         }
 
         /// Stroke a rounded rectangle's inside edge.
@@ -2758,14 +2783,14 @@ pub(crate) mod native {
             stroke: Option<f32>,
             min_y: Option<i32>,
         ) {
-            self.shape_with(shape, radius, color, stroke, min_y, 1.0);
+            self.shape_with(shape, radius, Fill::Color(color), stroke, min_y, 1.0);
         }
 
         fn shape_with(
             &mut self,
             shape: RECT,
             radius: f32,
-            color: COLORREF,
+            fill: Fill<'_>,
             stroke: Option<f32>,
             min_y: Option<i32>,
             opacity: f32,
@@ -2784,7 +2809,10 @@ pub(crate) mod native {
             );
             let half = (width / 2.0 - radius, height / 2.0 - radius);
             let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
-            let color = color.to_le_bytes().map(f32::from);
+            let uniform = match fill {
+                Fill::Color(color) => color.to_le_bytes().map(f32::from),
+                Fill::Pixels(_) => [0.0; 4],
+            };
             let columns = self.area.right - self.area.left;
             let left = shape.left.max(self.area.left);
             let right = shape.right.min(self.area.right);
@@ -2808,6 +2836,14 @@ pub(crate) mod native {
                         continue;
                     }
                     let index = ((y - self.area.top) * columns + x - self.area.left) as usize;
+                    let color = match fill {
+                        Fill::Color(_) => uniform,
+                        Fill::Pixels(pixels) => {
+                            let [blue, green, red, _] =
+                                pixels.get(index).copied().unwrap_or(0).to_le_bytes();
+                            [red, green, blue, 0].map(f32::from)
+                        }
+                    };
                     let pixel = &mut self.pixels[index];
                     for channel in 0..3 {
                         pixel[channel] += (color[channel] - pixel[channel]) * amount;
@@ -3291,7 +3327,11 @@ pub(crate) mod native {
                     canvas.fill(shadow_rect, radius, shadow);
                 }
             }
-            canvas.fill(card, radius, paint.background);
+            // A card with its own backdrop fills with it.
+            match crate::theme::ground::backdrop_under(hwnd, tile, paint.background) {
+                Some(own) => canvas.fill_from(card, radius, &own),
+                None => canvas.fill(card, radius, paint.background),
+            }
             if let Some(border) = paint.border {
                 canvas.ring(card, radius, stroke, border);
             }
@@ -3299,6 +3339,15 @@ pub(crate) mod native {
             unsafe { blit_canvas(dc, &canvas) };
         };
 
+        // The card's straight interior: its own backdrop, or its color.
+        let fill_surface = |part: RECT| {
+            // SAFETY: `dc` and `brush` are valid for the duration of `draw`.
+            unsafe {
+                if !crate::theme::ground::paint_under(hwnd, dc, part, paint.background) {
+                    fill_rect(dc, brush, part, paint.background);
+                }
+            }
+        };
         let corner_w = r + stroke_px + 1;
         let top_h = r + stroke_px + 1;
         let bot_h = r + stroke_px + shadow_px + 1;
@@ -3333,29 +3382,19 @@ pub(crate) mod native {
                         },
                         border,
                     );
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: rect.left + stroke_px,
-                            top: mid_top,
-                            right: rect.right - stroke_px,
-                            bottom: mid_bot,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: rect.left + stroke_px,
+                        top: mid_top,
+                        right: rect.right - stroke_px,
+                        bottom: mid_bot,
+                    });
                 } else {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: rect.left,
-                            top: mid_top,
-                            right: rect.right,
-                            bottom: mid_bot,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: rect.left,
+                        top: mid_top,
+                        right: rect.right,
+                        bottom: mid_bot,
+                    });
                 }
                 // Top straight strip between corners.
                 if let Some(border) = paint.border {
@@ -3370,43 +3409,28 @@ pub(crate) mod native {
                         },
                         border,
                     );
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: rect.top + stroke_px,
-                            right: cx1,
-                            bottom: mid_top,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: cx0,
+                        top: rect.top + stroke_px,
+                        right: cx1,
+                        bottom: mid_top,
+                    });
                 } else {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: rect.top,
-                            right: cx1,
-                            bottom: mid_top,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: cx0,
+                        top: rect.top,
+                        right: cx1,
+                        bottom: mid_top,
+                    });
                 }
                 // Bottom straight strip between corners.
                 if let Some(border) = paint.border {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: mid_bot,
-                            right: cx1,
-                            bottom: card.bottom - stroke_px,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: cx0,
+                        top: mid_bot,
+                        right: cx1,
+                        bottom: card.bottom - stroke_px,
+                    });
                     fill_rect(
                         dc,
                         brush,
@@ -3419,17 +3443,12 @@ pub(crate) mod native {
                         border,
                     );
                 } else {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: mid_bot,
-                            right: cx1,
-                            bottom: card.bottom,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: cx0,
+                        top: mid_bot,
+                        right: cx1,
+                        bottom: card.bottom,
+                    });
                 }
                 if shadow_px > 0
                     && let Some(shadow) = paint.elevation
@@ -3754,7 +3773,9 @@ pub(crate) mod native {
                         bottom: rect.bottom - shadow_px,
                         ..rect
                     };
-                    fill_rect(dc, brush, card, paint.background);
+                    if !crate::theme::ground::paint_under(hwnd, dc, card, paint.background) {
+                        fill_rect(dc, brush, card, paint.background);
+                    }
                     if let Some(border) = paint.border {
                         SetDCBrushColor(dc, border);
                         if stroke_px == 1 {

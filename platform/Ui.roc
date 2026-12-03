@@ -369,8 +369,10 @@ Ui := [].{
 		[primary, secondary],
 	)
 
-	## Surface fill of a panel: inset layer, elevated card, accent tint or parent ground.
-	PanelSurface : [Inset, Elevated, AccentTint, Transparent]
+	## Surface fill of a panel: inset layer, elevated card, accent tint,
+	## parent ground, or an elevated card that shows its own packaged shader
+	## (a hero card), baked once per card size, scheme or parameter change.
+	PanelSurface : [Inset, Elevated, AccentTint, Transparent, ShaderSurface(ShaderBackdropProps)]
 
 	## Border style of a panel: none, a decorative hairline or a high-contrast outline.
 	PanelBorder : [NoBorder, Subtle, Outline]
@@ -402,7 +404,13 @@ Ui := [].{
 			Engine.attr("height", size_spec_word(props.height)),
 			Engine.attr("min-height", props.min_height.to_str()),
 			Engine.attr("padding", padding_word(props.padding)),
-		],
+		]
+			.concat(
+				match props.surface {
+					ShaderSurface(shader) => [Engine.attr("backdrop", backdrop_word(ShaderBackdrop(shader)))]
+					_ => []
+				},
+			),
 		[content],
 	)
 
@@ -1944,6 +1952,7 @@ panel_surface_word = |surface| match surface {
 	Elevated => "elevated"
 	AccentTint => "accent-tint"
 	Transparent => "transparent"
+	ShaderSurface(_) => "shader"
 }
 
 panel_border_word : Ui.PanelBorder -> Str
@@ -1970,11 +1979,13 @@ shader_width_attrs = |width| match width {
 
 ## Panel surfaces, borders, stack alignment and shader widths encode their wire tokens.
 expect {
-	surfaces = [Inset, Elevated, AccentTint, Transparent].map(panel_surface_word)
+	all_surfaces : List(Ui.PanelSurface)
+	all_surfaces = [Inset, Elevated, AccentTint, Transparent, ShaderSurface({ shader: "hero.cso" })]
+	surfaces = all_surfaces.map(panel_surface_word)
 	borders = [NoBorder, Subtle, Outline].map(panel_border_word)
 	aligns = [Start, Center, End, Stretch].map(stack_align_word)
 	widths = [shader_width_word(300), shader_width_word(Fixed(264)), shader_width_word(Fill)]
-	surfaces == ["inset", "elevated", "accent-tint", "transparent"]
+	surfaces == ["inset", "elevated", "accent-tint", "transparent", "shader"]
 		and borders == ["none", "subtle", "outline"]
 		and aligns == ["start", "center", "end", "stretch"]
 		and widths == ["300", "264", "fill"]

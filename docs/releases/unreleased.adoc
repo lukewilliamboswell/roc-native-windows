@@ -25,6 +25,17 @@ See link:0.2.0.adoc[the 0.2.0 release notes] for changes in that version.
   supported operating systems, which layered child windows need.
 * The Appearance example has a Backdrop box with the three materials and
   an accent glow shader.
+* `Ui.PanelSurface` has `ShaderSurface({ shader, parameters })`: an
+  elevated hero card that bakes its own shader for its size. The controls
+  and text on it show it. The Appearance example has a Shader surface
+  sample.
+* On a shader backdrop, card corners and elevation shadows blend with the
+  backdrop instead of keeping a grey rim, and a layout change or scroll
+  repaints only the parts that show the backdrop.
+* Mica, Mica Alt and Acrylic each set the window color to their own
+  Fluent tone in both schemes, so text anti-aliases against a color close
+  to the material. A button's hover or pressed fill never takes the key
+  color and vanishes.
 
 === Tree node icons
 

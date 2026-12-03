@@ -134,10 +134,11 @@ impl Surface {
                     let (surface, border, radius) = panel_style(node);
                     if surface != PanelSurface::Transparent {
                         let outer = self.inherited_background(tree, parent);
-                        return self
+                        let fill = self
                             .palette
                             .panel(outer, surface, border, radius)
                             .background;
+                        return self.cards.fill(parent).unwrap_or(fill);
                     }
                 } else if view.kind == Control::Expander {
                     let outer = self.inherited_background(tree, parent);
@@ -157,6 +158,14 @@ impl Surface {
             if view.kind == Control::Panel {
                 let (surface, border, radius) = panel_style(node);
                 let panel = self.palette.panel(background, surface, border, radius);
+                let panel = self.cards.style(
+                    key,
+                    view.handle,
+                    node,
+                    surface,
+                    panel,
+                    self.palette.high_contrast(),
+                )?;
                 background = panel.background;
                 view.surface_color = Some(background);
                 view.paint(panel)?;

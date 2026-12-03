@@ -718,6 +718,7 @@ impl Surface {
                 .map(|view| view.handle)
                 .collect();
             theme::ground::moved(self.window, &moved);
+            self.cards.placed(&arranged);
         }
         Ok(arranged)
     }

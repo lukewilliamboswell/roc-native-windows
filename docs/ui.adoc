@@ -586,7 +586,9 @@ remaining horizontal space inside an `hstack`.
 `Ui.panel(props, content)` defaults to `Inset` surface, `NoBorder`,
 `radius: 0`, 12 DIP of padding and `Natural` width. Use `Elevated` for a
 lifted card surface with subtle elevation shadow, `AccentTint` for a tinted
-surface, `Transparent` to pass the parent surface through, `Subtle` for a
+surface, `Transparent` to pass the parent surface through,
+`ShaderSurface({ shader, parameters })` for a hero card with its own shader
+backdrop (see <<card-backdrops>>), `Subtle` for a
 decorative hairline border, `Outline` for a 3:1 contrast border, `radius`
 (in DIP, e.g. `6` or `8`) for antialiased rounded corners, and `Fill` for
 the width available after fixed-width siblings and gaps. A panel uses a
@@ -656,6 +658,25 @@ text, images, card corners and shadows draw over the baked bitmap itself.
 The Appearance example's Backdrop box switches between the materials and
 an accent glow shader (`examples/appearance/shaders/glow.hlsl`) that bakes
 again when the accent hue changes.
+
+[#card-backdrops]
+==== Hero cards
+
+A panel with `surface: ShaderSurface({ shader, parameters })` is an
+elevated card that shows its own packaged shader, on any window backdrop.
+The host bakes it for the card's size, as it does a window's shader
+backdrop: again only when the card's size, the DPI, the scheme or the
+parameters change. The shader gets the same `TEXCOORD0` and built-in
+constants, measured on the card. Texts and images on the card draw over its
+bitmap, and the controls on it show it around their own fills. The card
+keeps its border, rounded corners and shadow. The parameters are part of
+the panel's props, so they are fixed for the card's life. Use the window's
+backdrop for parameters that follow app state.
+
+System materials are whole-window effects in Windows, so a card cannot
+show Mica or Acrylic of its own. Contrast themes show a plain elevated
+card, as does a shader that fails to bake. The Appearance example's
+Shader surface sample is such a card.
 
 [#packaged-fonts]
 === Packaged fonts

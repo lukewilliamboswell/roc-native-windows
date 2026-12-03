@@ -69,6 +69,20 @@ appearance_for = |choices| {
 	}
 }
 
+## A hero card with its own glow, baked once for the card's size and
+## scheme, whatever the window backdrop.
+hero_card : Win.Ui.PanelProps
+hero_card = {
+	surface: ShaderSurface({
+		shader: Win.asset("glow"),
+		parameters: [{ name: "hue", value: 0.58 }, { name: "strength", value: 1.6 }],
+	}),
+	border: Subtle,
+	width: Fill,
+	padding: 16,
+	radius: 8,
+}
+
 ## The window backdrop. The glow is a packaged pixel shader that bakes
 ## once per size, scheme or hue change; the others are Windows 11 materials.
 backdrop_for : Choices -> Win.Ui.Backdrop
@@ -77,15 +91,13 @@ backdrop_for = |choices| match choices.backdrop {
 	"mica-alt" => MicaAlt
 	"acrylic" => Acrylic
 	"glow" =>
-		ShaderBackdrop(
-			{
-				shader: Win.asset("glow"),
-				parameters: [
-					{ name: "hue", value: (((choices.hue % 360) + 360) % 360).to_f32() / 360.F32 },
-					{ name: "strength", value: 1.F32 },
-				],
-			},
-		)
+		ShaderBackdrop({
+			shader: Win.asset("glow"),
+			parameters: [
+				{ name: "hue", value: (((choices.hue % 360) + 360) % 360).to_f32() / 360.F32 },
+				{ name: "strength", value: 1.F32 },
+			],
+		})
 	_ => Solid
 }
 
@@ -140,6 +152,7 @@ view = || {
 					[
 						Win.Ui.panel(design.inset_sample, sample_surface("Inset surface", "Cards and grouped settings sit on the window surface.")),
 						Win.Ui.panel(design.tint_sample, sample_surface("Accent tint", "A tinted surface marks the current or featured item.")),
+						Win.Ui.panel(hero_card, sample_surface("Shader surface", "A hero card bakes its own pixel shader for its size.")),
 					],
 				),
 			],

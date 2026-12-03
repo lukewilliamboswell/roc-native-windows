@@ -379,3 +379,87 @@ fn backdrop_repaints_only_what_shows_it() {
         "{scrolled} of {whole}"
     );
 }
+
+// A hero card shows its own shader backdrop, baked for its size, on a
+// window with a plain ground: the card's interior and the text on it show
+// the bake, a missing shader leaves the card's elevated tone, and the
+// window around it keeps its color.
+#[test]
+fn a_shader_card_bakes_its_own_backdrop() {
+    crate::shader::register_for_tests();
+    crate::shader::configure(true);
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .attr(3, "padding", Some("24"))
+            .element(12, 3, 0, "ui-panel")
+            .attr(12, "surface", Some("shader"))
+            .attr(12, "backdrop", Some("shader\nmissing.cso"))
+            .attr(12, "radius", Some("8"))
+            .attr(12, "padding", Some("24"))
+            .attr(12, "width", Some("fill"))
+            .attr(12, "fill", Some("true"))
+            .element(13, 12, 0, "ui-vstack")
+            .element(14, 13, 0, "ui-text")
+            .text(15, 14, 0, "Hero")
+            .element(16, 13, 0, "ui-checkbox")
+            .attr(16, "title", Some("On the hero card"));
+    });
+    host.surface_mut().set_assets(assets());
+    let window = host.window();
+    assert!(
+        ground::current(window).is_none(),
+        "the window ground stays plain"
+    );
+    host.show();
+    let before = crate::capture::print_window(window).unwrap();
+    let card = placed(&host, 12);
+    let tone = pixel(&before, card.left + 12, card.top + 12);
+
+    // The real glow bakes for the card's own size.
+    host.apply(|c| {
+        c.attr(
+            12,
+            "backdrop",
+            Some("shader\nglow.cso\nhue=0.6\nstrength=1"),
+        );
+    });
+    let start = std::time::Instant::now();
+    while !crate::shader::ready() {
+        host.surface_mut().poll_shaders();
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    host.surface_mut().poll_shaders();
+    host.repaint();
+    let frame = crate::capture::print_window(window).unwrap();
+    let corner = pixel(&frame, card.left + 12, card.top + 12);
+    let far = pixel(&frame, card.right - 12, card.bottom - 12);
+    assert_ne!(corner, tone, "the card shows its bake");
+    assert_ne!(corner, far, "the glow varies across the card");
+    let text = placed(&host, 14);
+    assert_ne!(
+        pixel(&frame, text.right - 2, text.top + 1),
+        tone,
+        "the text on the card paints the card's bake under it"
+    );
+    assert_eq!(
+        pixel(&frame, 4, 4),
+        pixel(&before, 4, 4),
+        "the window ground is unchanged"
+    );
+
+    // A missing shader leaves the card's own key color, near its tone.
+    host.apply(|c| {
+        c.attr(12, "backdrop", Some("shader\nmissing.cso"));
+    });
+    while !crate::shader::ready() {
+        host.surface_mut().poll_shaders();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    host.surface_mut().poll_shaders();
+    host.repaint();
+    let failed = crate::capture::print_window(window).unwrap();
+    assert_eq!(pixel(&failed, card.left + 12, card.top + 12), tone);
+    crate::shader::configure(false);
+    crate::shader::shutdown();
+}

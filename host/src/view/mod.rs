@@ -1,3 +1,4 @@
+mod backdrops;
 mod focus;
 mod layout_bridge;
 mod spec;
@@ -1102,6 +1103,8 @@ pub(crate) struct Surface {
     backdrop: Backdrop,
     /// The shader backdrop's bakes while one shows.
     bake: Option<Box<dyn BackdropBake>>,
+    /// Cards with their own shader backdrop.
+    cards: backdrops::CardBackdrops,
     brushes: Brushes,
     /// The dark state last applied to the window frame.
     framed: Option<bool>,
@@ -1189,6 +1192,7 @@ impl Surface {
             appearance,
             backdrop: Backdrop::default(),
             bake: None,
+            cards: backdrops::CardBackdrops::default(),
             brushes: Brushes::default(),
             framed: None,
             ground_layered: false,
@@ -1669,10 +1673,18 @@ impl Surface {
         } else if self.bake.take().is_some() {
             theme::ground::set_image(self.window, None);
         }
+        let views = &self.views;
+        self.cards.sync(
+            |key| views.contains_key(&key),
+            &self.assets,
+            self.palette.dark(),
+            self.dpi,
+        )?;
         let key = ground.map(|(_, key)| key);
-        if key.is_some() || self.ground_layered {
+        let layered = key.is_some() || !self.cards.is_empty();
+        if layered || self.ground_layered {
             theme::ground::layer_children(self.window, key);
-            self.ground_layered = key.is_some();
+            self.ground_layered = layered;
         }
         Ok(())
     }
@@ -1702,6 +1714,7 @@ impl Surface {
         {
             theme::ground::set_image(self.window, baked.as_deref());
         }
+        self.cards.poll();
         if self.poll_views.is_empty() {
             return;
         }
@@ -2123,6 +2136,7 @@ impl Surface {
     }
 
     pub(crate) fn clear_children(&mut self) {
+        self.cards = backdrops::CardBackdrops::default();
         self.ole_drop = None;
         self.tooltips.clear();
         self.views.clear();
