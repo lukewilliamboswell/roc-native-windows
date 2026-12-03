@@ -14,25 +14,47 @@ $scratch = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath
 $project = Join-Path $scratch.FullName 'reading-list'
 $server = $null
 
+# Runs the compiler with a deadline, since these steps can download packages.
+# The child shares this console, so its output streams as before.
+function Invoke-Compiler([int] $seconds, [string] $directory, [string[]] $arguments) {
+    $start = [Diagnostics.ProcessStartInfo]::new($compiler)
+    foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
+    $start.WorkingDirectory = $directory
+    $start.UseShellExecute = $false
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        if (!$process.WaitForExit($seconds * 1000)) {
+            $process.Kill($true)
+            [void] $process.WaitForExit(5000)
+            throw "roc $($arguments -join ' ') exceeded $seconds seconds."
+        }
+        $process.ExitCode
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function New-ReadingListInstallers($target, $destination) {
     New-Item -ItemType Directory -Force -Path $destination | Out-Null
     $destination = (Resolve-Path -LiteralPath $destination).Path
     $identity = "com.example.reading-list.$([Guid]::NewGuid().ToString('N'))"
-    Push-Location -LiteralPath $project
-    try {
-        foreach ($version in @('1.0.0', '1.0.1')) {
-            & $compiler windows.roc -- package --target $target --profile dev --id $identity --app-version $version
-            if ($LASTEXITCODE -ne 0) { throw "Could not package Reading List $version for $target." }
-            Move-Item -LiteralPath "dist/reading-list-$target.msi" -Destination (Join-Path $destination "reading-list-$target-$version.msi")
-            (Get-FileHash -LiteralPath "build/$target/reading-list.exe").Hash |
-                Set-Content -LiteralPath (Join-Path $destination "reading-list-$target-$version.exe.sha256") -Encoding Ascii
-        }
-    } finally {
-        Pop-Location
+    foreach ($version in @('1.0.0', '1.0.1')) {
+        $code = Invoke-Compiler 900 $project @('windows.roc', '--', 'package', '--target', $target, '--profile', 'dev', '--id', $identity, '--app-version', $version)
+        if ($code -ne 0) { throw "Could not package Reading List $version for $target." }
+        Move-Item -LiteralPath (Join-Path $project "dist/reading-list-$target.msi") -Destination (Join-Path $destination "reading-list-$target-$version.msi")
+        (Get-FileHash -LiteralPath (Join-Path $project "build/$target/reading-list.exe")).Hash |
+            Set-Content -LiteralPath (Join-Path $destination "reading-list-$target-$version.exe.sha256") -Encoding Ascii
     }
 }
 
 $originalCache = $env:ROC_CACHE_DIR
+# Apps launched below inherit this environment. Keep a developer's
+# observatory setting from writing captures under %LOCALAPPDATA%.
+$observeSettings = @{}
+foreach ($name in @('ROC_HOST_OBSERVE', 'ROC_HOST_OBSERVE_DETAIL')) {
+    $observeSettings[$name] = [Environment]::GetEnvironmentVariable($name)
+    [Environment]::SetEnvironmentVariable($name, $null)
+}
 try {
     if ($ReleaseDirectory) {
         $release = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
@@ -41,42 +63,30 @@ try {
         $serverBinary = Join-Path $scratch.FullName 'serve.exe'
         $serverLog = Join-Path $scratch.FullName 'serve.log'
         $serverErrors = Join-Path $scratch.FullName 'serve-errors.log'
-        Push-Location -LiteralPath $repo
-        try {
-            & $compiler build scripts/serve.roc "--output=$serverBinary"
-            if ($LASTEXITCODE -ne 0) { throw 'Could not build the release preview server.' }
-        } finally {
-            Pop-Location
-        }
-        $server = Start-Process -FilePath $serverBinary -ArgumentList '.' -WorkingDirectory $release `
+        $code = Invoke-Compiler 600 $repo @('build', 'scripts/serve.roc', "--output=$serverBinary")
+        if ($code -ne 0) { throw 'Could not build the release preview server.' }
+        # Port 0 lets the server bind any free loopback port and print it.
+        $server = Start-Process -FilePath $serverBinary -ArgumentList '--port', '0', '.' -WorkingDirectory $release `
             -WindowStyle Hidden -RedirectStandardOutput $serverLog -RedirectStandardError $serverErrors -PassThru
         $deadline = [Diagnostics.Stopwatch]::StartNew()
+        $served = $null
         do {
             if ($server.HasExited -or $deadline.Elapsed.TotalSeconds -ge 10) {
                 Get-Content -LiteralPath $serverLog, $serverErrors
                 throw 'The release preview server did not start.'
             }
             Start-Sleep -Milliseconds 100
-        } until (Select-String -LiteralPath $serverLog -SimpleMatch 'at http://127.0.0.1:8000/' -Quiet)
-        $ReleaseUrl = "http://127.0.0.1:8000/$($tools[0].Name)"
+            $served = Select-String -LiteralPath $serverLog -Pattern 'at (http://127\.0\.0\.1:\d+/)' | Select-Object -First 1
+        } until ($served)
+        $ReleaseUrl = "$($served.Matches[0].Groups[1].Value)$($tools[0].Name)"
     }
 
     $env:ROC_CACHE_DIR = Join-Path $scratch.FullName 'roc-cache'
-    Push-Location -LiteralPath $scratch.FullName
-    try {
-        & $compiler $ReleaseUrl.AbsoluteUri -- init $project
-        if ($LASTEXITCODE -ne 0) { throw 'The standalone launcher could not generate Reading List.' }
-    } finally {
-        Pop-Location
-    }
+    $code = Invoke-Compiler 900 $scratch.FullName @($ReleaseUrl.AbsoluteUri, '--', 'init', $project)
+    if ($code -ne 0) { throw 'The standalone launcher could not generate Reading List.' }
 
-    Push-Location -LiteralPath $project
-    try {
-        & $compiler windows.roc -- test --target x64mingw
-        if ($LASTEXITCODE -ne 0) { throw 'The standalone Reading List scenarios failed.' }
-    } finally {
-        Pop-Location
-    }
+    $code = Invoke-Compiler 1800 $project @('windows.roc', '--', 'test', '--target', 'x64mingw')
+    if ($code -ne 0) { throw 'The standalone Reading List scenarios failed.' }
     & (Join-Path $PSScriptRoot 'run.ps1') -Roc $compiler -Target x64mingw -Example starter -Starter $project
     if ($TestInstaller) {
         $installers = Join-Path $scratch.FullName 'x64-installers'
@@ -86,8 +96,13 @@ try {
     if ($ArmInstallersDirectory) { New-ReadingListInstallers arm64mingw $ArmInstallersDirectory }
 } finally {
     $env:ROC_CACHE_DIR = $originalCache
+    foreach ($name in $observeSettings.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $observeSettings[$name])
+    }
     if ($server -and !$server.HasExited) {
-        $server.Kill()
+        $server.Kill($true)
         [void] $server.WaitForExit(2000)
     }
+    Remove-Item -LiteralPath $scratch.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $scratch.FullName) { Write-Warning "Could not remove $($scratch.FullName)." }
 }
