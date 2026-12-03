@@ -1671,7 +1671,7 @@ fn app_name() -> String {
 
 pub(crate) fn report_error(error: &str) {
     eprintln!("roc-native-windows: {error}");
-    if execution_mode() == Ok(ExecutionMode::Scenario) {
+    if execution_mode() == Ok(ExecutionMode::Scenario) || !error_dialogs_allowed() {
         return;
     }
     let text = wide(error);
@@ -1684,6 +1684,65 @@ pub(crate) fn report_error(error: &str) {
             MB_ICONERROR | MB_OK,
         )
     };
+}
+
+/// Whether a fatal error may stop for a message box. An unattended run
+/// (CI, a redirected stdin or stdout, or `ROC_WINDOWS_NO_DIALOGS=1`) prints
+/// to stderr only, so nothing waits on a click that will never come. A
+/// double-clicked app has no standard handles at all, and keeps its box.
+fn error_dialogs_allowed() -> bool {
+    use windows_sys::Win32::System::Console::{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    !unattended(
+        set("CI"),
+        std::env::var_os("ROC_WINDOWS_NO_DIALOGS").is_some_and(|value| value == "1"),
+        redirected(STD_INPUT_HANDLE) || redirected(STD_OUTPUT_HANDLE),
+    )
+}
+
+fn unattended(ci: bool, no_dialogs: bool, redirected: bool) -> bool {
+    ci || no_dialogs || redirected
+}
+
+/// Whether a standard handle was handed a pipe or file by the launcher.
+/// A missing handle (a GUI app started from Explorer) or a console is not.
+fn redirected(which: windows_sys::Win32::System::Console::STD_HANDLE) -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+    use windows_sys::Win32::System::Console::GetStdHandle;
+    // SAFETY: GetStdHandle takes no pointers; GetFileType accepts any handle
+    // value and reports FILE_TYPE_UNKNOWN for one it cannot classify.
+    unsafe {
+        let handle = GetStdHandle(which);
+        !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && matches!(GetFileType(handle), FILE_TYPE_DISK | FILE_TYPE_PIPE)
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetErrorMode(mode: u32) -> u32;
+    fn WerSetFlags(flags: u32) -> i32;
+}
+
+/// Keep a scenario run unattended even when it crashes: no critical-error
+/// or GP-fault box, and no Windows Error Reporting UI, so a failing test
+/// ends with an exit status instead of a dialog nobody will dismiss.
+fn suppress_crash_ui() {
+    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+    const WER_FAULT_REPORTING_NO_UI: u32 = 0x0020;
+    const FLAGS: u32 = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
+    // SAFETY: Both calls take plain flags and only change this process's
+    // error-reporting behavior. SetErrorMode returns the prior mode, which
+    // the second call keeps alongside the new flags.
+    unsafe {
+        let previous = SetErrorMode(FLAGS);
+        SetErrorMode(previous | FLAGS);
+        // Best effort: without it the process still exits, after the WER UI.
+        let _ = WerSetFlags(WER_FAULT_REPORTING_NO_UI);
+    }
 }
 
 pub(crate) fn create_window(title: &str) -> Result<OwnedWindow> {
@@ -1793,6 +1852,9 @@ pub(crate) fn register_test_class() {
 
 fn run() -> Result<i32> {
     let mode = execution_mode()?;
+    if mode == ExecutionMode::Scenario {
+        suppress_crash_ui();
+    }
     if mode != ExecutionMode::Scenario && speaks_on_stderr(mode) {
         crate::win32::console::reach_parent_console();
     }
@@ -3824,6 +3886,14 @@ mod turn_tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn fatal_errors_skip_the_message_box_in_unattended_runs() {
+        assert!(!unattended(false, false, false));
+        assert!(unattended(true, false, false));
+        assert!(unattended(false, true, false));
+        assert!(unattended(false, false, true));
     }
 
     #[test]
