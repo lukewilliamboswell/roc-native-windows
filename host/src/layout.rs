@@ -1649,8 +1649,11 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         )
                     },
                 );
+                // Stretching widens the wrapper to its slot but never
+                // narrows it below a child that overflows the slot, so the
+                // overflow reaches the ancestors as it does unstretched.
                 let width = if stretch.width {
-                    max_width
+                    max_width.max(content.width)
                 } else {
                     content.width
                 };

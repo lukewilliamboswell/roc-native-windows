@@ -160,7 +160,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 let (cw, ch) = child.map_or((0, 0), |child| {
                     self.layout(child, max_width, x, y, stretch, avail_height, placements)
                 });
-                let width = if stretch.width { max_width } else { cw };
+                let width = if stretch.width { max_width.max(cw) } else { cw };
                 let height = avail_height
                     .map_or(ch, |ah| ch.max(ah))
                     .max(stretch.min_height);

@@ -1681,6 +1681,61 @@ fn a_measurement_without_an_available_height_does_not_answer_for_one() {
     );
 }
 
+// A flex wrapper stretched across a column took exactly the column's
+// width, even when its child was wider: here a column whose padding alone
+// is wider than the 3 pixels it gets. Measuring ignores stretching and so
+// reported the overflow, while placing hid it, so `measure_root` and
+// `place_root` disagreed, and a wrap measuring the column laid out its
+// lines for the wrong width. Stretching now widens but never narrows.
+#[test]
+fn a_stretched_flex_keeps_its_overflowing_childs_width() {
+    let stack = |key, parent, padding, align, justify| Spec {
+        key,
+        parent,
+        shape: Shape::Stack {
+            row: false,
+            padding,
+            spacing: 2,
+            stack_below: 0,
+            align,
+            justify,
+        },
+    };
+    let padding = Edges {
+        top: 15,
+        right: 1,
+        bottom: 14,
+        left: 13,
+    };
+    let specs = vec![
+        stack(0, None, padding, Align::Stretch, Justify::Start),
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::Flex { weight: 2 },
+        },
+        stack(
+            2,
+            Some(1),
+            Edges::uniform(12),
+            Align::Center,
+            Justify::SpaceBetween,
+        ),
+    ];
+    let tree = Tree::build(&specs);
+    let case = Case {
+        width: 28,
+        dpi: 168,
+    };
+    check(&tree, case).unwrap();
+    // The inner column's padding is 21 + 21 pixels at 168 DPI, and the
+    // outer column's 23 + 2.
+    let (size, _, _, _) = optimised(&tree, case);
+    assert_eq!(size.0, 42 + 25);
+    let measured = Layout::new(&tree, &mut Fake::default(), case.dpi).measure_root(0, case.width);
+    assert_eq!(measured, size);
+}
+
 // A control narrower than its column used to wrap its label at the
 // column's width, but the window positions the label at the control's
 // width, so a long label got too few lines and was clipped.
