@@ -77,8 +77,18 @@ fn show(host: &TestHost, pixels: bool) {
 
 /// Let the deferred paints run, then check the screen matches a repaint
 /// from scratch: nothing the sync suspended or deferred is left stale.
+///
+/// A transition still running, such as a tab strip's selection bar
+/// sliding to a new tab, is waited out first: the screen shows it part
+/// way and a repaint after it shows where it settles, which is no stale
+/// paint. `pump` lasts about as long as a transition, so one that starts
+/// at the first paint after the sync is still a pixel short of its end.
 pub(super) fn assert_painted(host: &TestHost) {
     host.pump();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while crate::theme::motion::any_animating() && std::time::Instant::now() < deadline {
+        host.pump();
+    }
     let painted = host.screen();
     host.repaint();
     let fresh = host.screen();
@@ -565,15 +575,9 @@ fn tab_switch(pixels: bool) {
     show(&host, pixels);
     host.repaint();
     // Back to the first tab, the sync destroys enough controls to suspend
-    // the window's painting, and the tab strip's selection bar is left
-    // stale after that sync's one repaint, as it was before batching.
-    // The pixel test leaves that round out until it is fixed.
-    let rounds: &[(u32, u32)] = if pixels {
-        &[(0, 1)]
-    } else {
-        &[(0, 1), (1, 0), (0, 1)]
-    };
-    for &(from, to) in rounds {
+    // the window's painting, so the tab strip first paints its new
+    // selection, and starts sliding its bar there, only after the sync.
+    for (from, to) in [(0, 1), (1, 0), (0, 1)] {
         let work = timed(&mut host, &format!("tab switch {from} to {to}"), |c| {
             c.attr(TABS, "selected", Some(&format!("t{to}")))
                 .remove(tab_page(from));
