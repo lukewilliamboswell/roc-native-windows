@@ -7,7 +7,7 @@
 use super::{
     Align, Detail, Edges, FILL_PROBE, Font, GridColumns, HeightSpec, Item, Justify, Leaf, Measure,
     Natural, Placement, ScrollAxis, SizeSpec, Slot, Source, Stretch, TextId,
-    distribute_flex_widths, info_bar_metrics, justify_offsets, scale, switch_width,
+    distribute_flex_widths, info_bar_metrics, justify_offsets, scale, share_heights, switch_width,
 };
 use crate::wire::Key;
 
@@ -1308,18 +1308,29 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 }
             }
             let leftover_h = (inner_h - fixed_h - gaps).max(0);
-            for (&child, &w) in children.iter().zip(&vweights) {
-                if matches!(self.source.item(child), Item::Spacer) {
-                    let sh =
-                        ((i64::from(leftover_h) * i64::from(w)) / i64::from(total_vweight)) as i32;
-                    height = height.saturating_add(sh + spacing);
+            let spacers: Vec<bool> = children
+                .iter()
+                .map(|&child| matches!(self.source.item(child), Item::Spacer))
+                .collect();
+            let shares = share_heights(leftover_h, &vweights, &spacers, |index, share| {
+                let mut scratch = Vec::new();
+                self.layout(
+                    children[index],
+                    inner,
+                    0,
+                    0,
+                    Stretch::default(),
+                    Some(share),
+                    &mut scratch,
+                )
+                .1
+            });
+            for (position, (&child, &w)) in children.iter().zip(&vweights).enumerate() {
+                if spacers[position] {
+                    height = height.saturating_add(shares[position] + spacing);
                     continue;
                 }
-                let child_ah = if w > 0 {
-                    Some(((i64::from(leftover_h) * i64::from(w)) / i64::from(total_vweight)) as i32)
-                } else {
-                    None
-                };
+                let child_ah = (w > 0).then_some(shares[position]);
                 let stretch = Stretch {
                     width: align == Align::Stretch,
                     min_height: 0,

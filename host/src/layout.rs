@@ -3164,15 +3164,23 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 }
             }
             let leftover_h = (inner_h - fixed_h - gaps).max(0);
-            for (&(index, child), &w) in children.iter().zip(&vweights) {
+            let spacers: Vec<bool> = children
+                .iter()
+                .map(|&(_, child)| matches!(self.source.item(child), Item::Spacer))
+                .collect();
+            let shares = share_heights(leftover_h, &vweights, &spacers, |index, share| {
+                self.measured(children[index].1, inner, Some(share))
+                    .size
+                    .height
+            });
+            for (position, (&(index, child), &w)) in children.iter().zip(&vweights).enumerate() {
                 let cy = y + padding.top + height;
                 let link = Link {
                     parent: Some(key),
                     index,
                 };
-                if matches!(self.source.item(child), Item::Spacer) {
-                    let sh =
-                        ((i64::from(leftover_h) * i64::from(w)) / i64::from(total_vweight)) as i32;
+                if spacers[position] {
+                    let sh = shares[position];
                     if let Some(out) = out.as_deref_mut() {
                         self.place(
                             child,
@@ -3190,11 +3198,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     height = height.saturating_add(sh + spacing);
                     continue;
                 }
-                let child_ah = if w > 0 {
-                    Some(((i64::from(leftover_h) * i64::from(w)) / i64::from(total_vweight)) as i32)
-                } else {
-                    None
-                };
+                let child_ah = (w > 0).then_some(shares[position]);
                 let stretch = Stretch {
                     width: align == Align::Stretch,
                     min_height: 0,
@@ -3687,6 +3691,53 @@ fn justify_offsets(justify: Justify, count: usize, spacing: i32, leftover: i32) 
                 let gaps = (count - 1) as i32;
                 (0, spacing + leftover / gaps, leftover % gaps)
             }
+        }
+    }
+}
+
+/// Share a column's `leftover` height among its children by `weights`.
+/// A child that is taller at its share than the share, because its
+/// content cannot shrink that far, keeps its own height, and the rest is
+/// shared again among the others. So the shares add up to `leftover`
+/// whenever the children fit in it, and a column given a height takes
+/// exactly that height rather than overflowing it while room is left.
+/// Spacers have no height of their own and always take their share.
+/// When nothing overflows, each share is `leftover * weight / total`.
+pub(crate) fn share_heights(
+    leftover: i32,
+    weights: &[u32],
+    spacers: &[bool],
+    mut height_at: impl FnMut(usize, i32) -> i32,
+) -> Vec<i32> {
+    let mut shares = vec![0; weights.len()];
+    let mut frozen = vec![false; weights.len()];
+    loop {
+        let free: Vec<usize> = (0..weights.len())
+            .filter(|&index| weights[index] > 0 && !frozen[index])
+            .collect();
+        let weight: i64 = free.iter().map(|&index| i64::from(weights[index])).sum();
+        if weight == 0 {
+            return shares;
+        }
+        let taken: i32 = (0..weights.len())
+            .filter(|&index| frozen[index])
+            .map(|index| shares[index])
+            .fold(0, i32::saturating_add);
+        let room = i64::from((leftover - taken).max(0));
+        let mut froze = false;
+        for &index in &free {
+            shares[index] = (room * i64::from(weights[index]) / weight) as i32;
+            if !spacers[index] {
+                let height = height_at(index, shares[index]);
+                if height > shares[index] {
+                    shares[index] = height;
+                    frozen[index] = true;
+                    froze = true;
+                }
+            }
+        }
+        if !froze {
+            return shares;
         }
     }
 }

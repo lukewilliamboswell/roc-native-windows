@@ -2683,3 +2683,141 @@ fn split_pane_and_scroll_view_match_reference_with_viewport_height() {
         (246, 0, 560, 500)
     );
 }
+
+// A column given a height shared it among its flexible children by
+// weight alone, so a child whose content could not shrink to its share
+// (a 45-pixel button given 40) overflowed the column while a sibling
+// (an empty flex) still had room to give. Inside a fill-height panel in
+// a stretched row, the panel came out taller than the height it was
+// given; stretched to that height, it handed its column more room, which
+// overflowed again by less, so the panel ended 3 pixels taller than the
+// row that held it. A child that overflows its share now keeps its own
+// height and the others share the rest, so the column fits exactly.
+#[test]
+fn a_column_shares_its_height_around_a_child_that_cannot_shrink() {
+    let stack = |key, parent, row, padding: Edges, spacing, stack_below, align, justify| Spec {
+        key,
+        parent,
+        shape: Shape::Stack {
+            row,
+            padding,
+            spacing,
+            stack_below,
+            align,
+            justify,
+        },
+    };
+    let edges = |t, r, b, l| Edges {
+        top: t,
+        right: r,
+        bottom: b,
+        left: l,
+    };
+    let specs = vec![
+        stack(
+            0,
+            None,
+            false,
+            Edges::uniform(3),
+            12,
+            0,
+            Align::Center,
+            Justify::Start,
+        ),
+        Spec {
+            key: 2,
+            parent: Some(0),
+            shape: Shape::SplitPane {
+                vertical: false,
+                primary_dip: 215,
+                min_primary: 96,
+                min_secondary: 90,
+                height: SizeSpec::Fixed(129),
+            },
+        },
+        stack(
+            3,
+            Some(2),
+            true,
+            Edges::uniform(0),
+            12,
+            0,
+            Align::Stretch,
+            Justify::Start,
+        ),
+        Spec {
+            key: 6,
+            parent: Some(3),
+            shape: Shape::Panel {
+                padding: Edges::uniform(5),
+                width: SizeSpec::Fill,
+                min_width: 0,
+                max_width: 0,
+                height: SizeSpec::Fill,
+                min_height: 41,
+            },
+        },
+        stack(
+            7,
+            Some(6),
+            true,
+            edges(9, 8, 3, 5),
+            4,
+            721,
+            Align::Stretch,
+            Justify::Center,
+        ),
+        Spec {
+            key: 8,
+            parent: Some(7),
+            shape: Shape::Tabs { label: None },
+        },
+        stack(
+            9,
+            Some(8),
+            false,
+            Edges::uniform(0),
+            0,
+            0,
+            Align::Start,
+            Justify::Start,
+        ),
+        Spec {
+            key: 11,
+            parent: Some(7),
+            shape: Shape::Flex { weight: 3 },
+        },
+        Spec {
+            key: 12,
+            parent: Some(7),
+            shape: Shape::Flex { weight: 2 },
+        },
+        Spec {
+            key: 13,
+            parent: Some(12),
+            shape: Shape::Leaf {
+                natural: Natural::Button { icon: 24 },
+                caption: "Choose a ok a wrapped palette".into(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    let case = Case {
+        width: 1218,
+        dpi: 144,
+    };
+    check(&tree, case).unwrap();
+    let (_, placements, frames, _) = optimised(&tree, case);
+    let frame = |key| frames.iter().find(|f| f.key == key).unwrap();
+    let panel = placements.iter().find(|p| p.key == 6).unwrap();
+    // The split pane is 129 DIPs tall, 194 pixels at 144 DPI, and the
+    // row, the panel and its column (inside 8 + 8 of padding) fill it.
+    assert_eq!(frame(3).size.3, 194);
+    assert_eq!(panel.height, 194, "{placements:?}");
+    assert_eq!(frame(7).size.3, 194 - 16);
+}
