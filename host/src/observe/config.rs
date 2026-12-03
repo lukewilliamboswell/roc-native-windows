@@ -384,8 +384,7 @@ mod tests {
 
     #[test]
     fn resolving_makes_the_folder_and_never_overwrites() {
-        let dir = std::env::temp_dir().join(format!("roc-observe-config-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::observe::tests::Scratch::new("config");
         let request = Request {
             target: Target::Default,
             detail: Detail::Full,
@@ -425,6 +424,5 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("never overwrites"), "{error}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

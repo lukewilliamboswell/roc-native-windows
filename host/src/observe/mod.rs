@@ -409,6 +409,38 @@ pub(crate) mod tests {
     use super::*;
     use crate::work::{Span, micros, ticks};
 
+    /// A folder under %TEMP% that is removed when dropped, even when the
+    /// test fails. Captures opened in it must be dropped first.
+    pub(crate) struct Scratch(PathBuf);
+
+    impl Scratch {
+        pub(crate) fn new(label: &str) -> Scratch {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "roc-observe-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+    }
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// Sessions are process-wide: tests that start one, or install a
     /// pool, hold this lock.
     pub(crate) fn session_lock() -> MutexGuard<'static, ()> {
@@ -449,21 +481,17 @@ pub(crate) mod tests {
     #[cfg(windows)]
     mod sessions {
         use super::super::*;
-        use super::session_lock;
+        use super::{Scratch, session_lock};
         use crate::observe::packet::tests::every_record;
         use crate::observe::sqlite::{self, Db};
         use std::path::Path;
 
-        fn scratch(name: &str) -> Option<PathBuf> {
+        fn scratch(name: &str) -> Option<Scratch> {
             if let Err(error) = sqlite::available() {
                 eprintln!("skipping: {error}");
                 return None;
             }
-            let dir =
-                std::env::temp_dir().join(format!("roc-observe-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Some(dir)
+            Some(Scratch::new(name))
         }
 
         fn count(db: &Db, sql: &str) -> i64 {
@@ -728,7 +756,6 @@ pub(crate) mod tests {
                 ) >= 2
             );
             drop(db);
-            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
@@ -775,7 +802,6 @@ pub(crate) mod tests {
                 assert_eq!(status, expected, "{family}");
             }
             drop(db);
-            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
@@ -805,7 +831,6 @@ pub(crate) mod tests {
             assert_eq!(meta(&db, "final_state"), "output_limit");
             assert_eq!(meta(&db, "output_limited"), "1");
             drop(db);
-            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
@@ -820,7 +845,6 @@ pub(crate) mod tests {
             assert!(error.contains("create"), "{error}");
             assert!(!on());
             assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
-            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// Replays a full-detail allocation burst, the shape that
@@ -960,7 +984,6 @@ pub(crate) mod tests {
                 drained.as_secs_f64(),
             );
             drop(db);
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
