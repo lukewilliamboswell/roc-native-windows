@@ -390,6 +390,13 @@ impl Surface {
         self.set_appearance(appearance)?;
         self.taskbar_progress = wrapper.taskbar_progress;
         self.sync_status(wrapper.status)?;
+        let doomed: Vec<Key> = self
+            .views
+            .keys()
+            .copied()
+            .filter(|key| !owns(key))
+            .collect();
+        let suspended = self.suspend_redraw(&doomed);
         self.prune(owns);
         self.prints.clear();
         self.sync_node(tree, self.content, None)?;
@@ -398,6 +405,7 @@ impl Surface {
         self.raster_changes.clear();
         self.mounted = true;
         self.arrange(tree)?;
+        drop(suspended);
         if let Some(focus) = focus {
             let reveal = focus.was_in_view;
             self.restore_focus(focus);
@@ -447,6 +455,13 @@ impl Surface {
         let (restyle, font_relayout) = self.set_appearance(appearance)?;
         self.taskbar_progress = wrapper.taskbar_progress;
         let status = self.sync_status(wrapper.status)?;
+        let doomed: Vec<Key> = changes
+            .removed
+            .iter()
+            .copied()
+            .filter(|key| self.views.contains_key(key))
+            .collect();
+        let mut suspended = self.suspend_redraw(&doomed);
         if !changes.removed.is_empty() {
             if changes.removed.len() * 4 < self.views.len() {
                 self.prune_removed(&changes.removed);
@@ -574,12 +589,14 @@ impl Surface {
             for key in self.place(tree)? {
                 pictures.remove(&key);
             }
+            suspended = None;
             if focus.is_none() {
                 self.reveal_focus(tree, was_in_view)?;
             }
         } else if status == StatusChange::Parts {
             self.arrange_status()?;
         }
+        drop(suspended);
         for key in pictures {
             self.refresh_picture(tree, key)?;
         }
@@ -720,8 +737,41 @@ impl Surface {
         Ok(())
     }
 
+    /// Get the window ready for a sync that destroys the controls of
+    /// `doomed`. `DestroyWindow` hides a visible window with a move that
+    /// erases its parent at once, so the sync never destroys a shown one:
+    ///
+    /// - From `BULK_DESTROY` controls, stop painting the window, so they
+    ///   go and the rest move with no erase at all. Dropping the guard
+    ///   resumes painting and invalidates the whole window once.
+    /// - Below that, hide them first with deferred erasing, in one
+    ///   batch per parent, and return `None`.
+    ///
+    /// A window that is not shown needs neither. It must not be
+    /// suspended either: Windows clears `WS_VISIBLE` while redraw is off
+    /// and sets it on resume, which would show a hidden window.
+    fn suspend_redraw(&self, doomed: &[Key]) -> Option<SuspendedRedraw> {
+        // SAFETY: The surface window is live on this thread.
+        if doomed.is_empty() || unsafe { IsWindowVisible(self.window) } == 0 {
+            return None;
+        }
+        if doomed.len() >= BULK_DESTROY {
+            native::set_redraw(self.window, false);
+            return Some(SuspendedRedraw(self.window));
+        }
+        let mut hidden = Vec::new();
+        for key in doomed {
+            if let Some(view) = self.views.get(key) {
+                view.hidden_parts(&mut hidden);
+            }
+        }
+        native::hide(&hidden);
+        None
+    }
+
     /// Drop the views of nodes this window no longer owns.
     fn prune(&mut self, owns: impl Fn(&Key) -> bool) {
+        let _span = work::span(work::Span::Prune);
         self.raster_inputs.retain(|key, _| owns(key));
         self.views.retain(|key, view| {
             if owns(key) {
@@ -755,6 +805,7 @@ impl Surface {
 
     /// Drop only the removed keys in O(R).
     fn prune_removed(&mut self, removed: &[Key]) {
+        let _span = work::span(work::Span::Prune);
         for &key in removed {
             self.raster_inputs.remove(&key);
             if let Some(view) = self.views.remove(&key) {
@@ -1294,6 +1345,30 @@ fn panel_style(node: &Node) -> (PanelSurface, PanelBorder, u16) {
         .unwrap_or(0)
         .clamp(0, 256) as u16;
     (surface, border, radius)
+}
+
+/// How many controls a sync must destroy before it suspends painting.
+/// Below it, each doomed control is hidden first with deferred erasing,
+/// one `SetWindowPos` of about 0.1 to 0.2 ms in a debug test build, so
+/// 32 cost a few milliseconds. Suspending costs nothing in the sync, but
+/// afterwards every control in the window repaints, not only the ones
+/// the sync touched, and while painting is off the window has no
+/// `WS_VISIBLE` and so takes no clicks. A sync that destroys a few dozen
+/// controls usually rebuilds most of a page, where that repaint is due
+/// anyway. Removing 200 panels from a shown window took 146 ms before
+/// (16 synchronous erases) and 95 ms suspended (none), and the
+/// observatory saw syncs spend 45 to 72 ms in 149 such erases.
+const BULK_DESTROY: usize = 32;
+
+/// Painting suspended on a surface window; dropping it resumes painting
+/// and invalidates every child once, for `WM_PAINT` to repaint.
+pub(super) struct SuspendedRedraw(HWND);
+
+impl Drop for SuspendedRedraw {
+    fn drop(&mut self) {
+        native::set_redraw(self.0, true);
+        native::redraw_bulk(self.0);
+    }
 }
 
 /// Record a control's `WM_CTLCOLOR*` colors and, when they change, switch

@@ -736,34 +736,33 @@ impl View {
         self.combo_position = None;
     }
 
-    /// Hide the control and the windows that go with it.
-    fn hide(&self) {
+    /// Hide the control and the windows that go with it: collect the
+    /// control's own windows for one `native::hide`, which erases nothing
+    /// inside the sync. An info bar, expander or search box hides its own
+    /// extra windows.
+    fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
         if let Some(bar) = &self.info_bar {
-            bar.hide();
+            bar.hidden_parts(hidden);
         }
         if let Some(expander) = &self.expander {
-            expander.hide();
+            expander.hidden_parts(hidden);
         }
         if let Some(search) = &self.search_box {
-            search.hide();
+            search.hidden_parts(hidden);
         }
         let civil = self.civil_edit.as_ref();
-        let parts = [
-            self.handle,
-            self.label,
-            civil
-                .and_then(|editor| editor.chooser)
-                .unwrap_or(null_mut()),
-            civil.map_or(null_mut(), |editor| editor.note),
-        ];
-        for hwnd in parts {
-            // SAFETY: The windows belong to this view on this thread.
-            unsafe {
-                if !hwnd.is_null() && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-            }
-        }
+        hidden.extend(
+            [
+                self.handle,
+                self.label,
+                civil
+                    .and_then(|editor| editor.chooser)
+                    .unwrap_or(null_mut()),
+                civil.map_or(null_mut(), |editor| editor.note),
+            ]
+            .into_iter()
+            .filter(|hwnd| !hwnd.is_null()),
+        );
     }
 
     fn label_title(&self) -> Cow<'_, str> {

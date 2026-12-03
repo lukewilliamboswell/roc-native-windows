@@ -248,15 +248,10 @@ impl InfoBarView {
         }
     }
 
-    pub(crate) fn hide(&self) {
-        for hwnd in [self.action, self.dismiss].into_iter().flatten() {
-            // SAFETY: Auxiliary button HWNDs belong to this view on this UI thread.
-            unsafe {
-                if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-            }
-        }
+    /// The windows to hide with the view; `native::hide` skips any
+    /// already hidden and batches the rest.
+    pub(crate) fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
+        hidden.extend([self.action, self.dismiss].into_iter().flatten());
     }
 
     pub(crate) fn is_action(&self, hwnd: HWND) -> bool {

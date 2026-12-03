@@ -407,8 +407,7 @@ impl Surface {
                 after = view.label;
             }
             if !view.label.is_null() && label_height == 0 {
-                // SAFETY: The label belongs to this thread and is optional.
-                unsafe { ShowWindow(view.label, SW_HIDE) };
+                native::hide(&[view.label]);
             }
             let control_y = y + label_height;
             let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
@@ -619,7 +618,10 @@ impl Surface {
                 // `grid.arrange` queries the grid's committed window rect to
                 // position its status bar directly below it.
                 batch.flush();
-                grid.report_mut().layout_columns(view.handle, self.dpi)?;
+                {
+                    let _span = work::span(work::Span::ColumnWidth);
+                    grid.report_mut().layout_columns(view.handle, self.dpi)?;
+                }
                 view.grid_placed = Some((item.width, item.detail_height));
                 let status = grid.arrange(view.handle, parent, self.font, item.detail_height)?;
                 if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
@@ -644,6 +646,7 @@ impl Surface {
             };
         }
         batch.flush();
+        let mut hidden = Vec::new();
         for (key, x, body_y, width, body_h) in arranged_expanders {
             let Some(view) = self.views.get(&key) else {
                 continue;
@@ -652,7 +655,7 @@ impl Surface {
                 continue;
             };
             if body_h <= 0 {
-                expander.hide();
+                expander.hidden_parts(&mut hidden);
                 continue;
             }
             let child = tree
@@ -672,6 +675,7 @@ impl Surface {
             if let Some(view) = self.views.get_mut(&key)
                 && let Some(report) = &mut view.list_view
             {
+                let _span = work::span(work::Span::ColumnWidth);
                 report.layout_columns(view.handle, self.dpi)?;
             }
         }
@@ -681,27 +685,28 @@ impl Surface {
             let placed: HashSet<Key> = arranged.iter().copied().collect();
             for (key, view) in &self.views {
                 if !placed.contains(key) {
-                    view.hide();
+                    view.hidden_parts(&mut hidden);
                 }
             }
         } else {
             for key in gone {
-                self.hide_subtree(tree, key);
+                self.hidden_subtree(tree, key, &mut hidden);
             }
         }
+        native::hide(&hidden);
         Ok(arranged)
     }
 
-    /// Hide the controls of `key` and everything below it.
-    pub(super) fn hide_subtree(&self, tree: &Tree, key: Key) {
+    /// Collect the windows of `key` and everything below it to hide.
+    fn hidden_subtree(&self, tree: &Tree, key: Key, hidden: &mut Vec<HWND>) {
         if !tree.contains(key) {
             return;
         }
         if let Some(view) = self.views.get(&key) {
-            view.hide();
+            view.hidden_parts(hidden);
         }
         for &child in &tree.node(key).children {
-            self.hide_subtree(tree, child);
+            self.hidden_subtree(tree, child, hidden);
         }
     }
 }
@@ -1167,7 +1172,10 @@ impl WindowPosBatch {
                 return;
             }
         }
-        let mut flags = SWP_NOACTIVATE | visibility;
+        // Moves leave erasing and painting to WM_PAINT: without
+        // SWP_DEFERERASE each one sends WM_SYNCPAINT, which erases the
+        // uncovered parent and paints frames inside the sync.
+        let mut flags = SWP_NOACTIVATE | SWP_DEFERERASE | visibility;
         if z_ok {
             flags |= SWP_NOZORDER;
         } else {
@@ -1196,7 +1204,7 @@ impl WindowPosBatch {
                 y: 0,
                 width: 0,
                 height: 0,
-                flags: SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                flags: SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_DEFERERASE,
             });
         }
     }
@@ -1262,7 +1270,7 @@ pub(super) fn position_visible(
         y,
         width,
         height,
-        SWP_NOACTIVATE | visibility,
+        SWP_NOACTIVATE | SWP_DEFERERASE | visibility,
     );
     track_far(hwnd, x, y);
 }
@@ -1385,7 +1393,7 @@ pub(super) fn settle_far(window: HWND, delta: i32, page: i32) -> Vec<HWND> {
             y: far.y,
             width: 0,
             height: 0,
-            flags: SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            flags: SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE,
         });
         tracked.push((hwnd, far.x, far.y));
         moved.push(hwnd);

@@ -7,7 +7,7 @@
 //! nothing.
 #![allow(clippy::disallowed_methods)]
 
-use crate::work::{Op, count, touch, tracing};
+use crate::work::{self, Op, Span, count, touch, tracing};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -22,9 +22,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetParent, SCROLLINFO, SW_ERASE,
-    SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_FRAMECHANGED, ScrollWindowEx, SendMessageW, SetPropW,
-    SetWindowPos, SetWindowTextW, WM_SETFONT,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GWL_STYLE, GetParent,
+    GetWindowLongPtrW, SCROLLINFO, SW_ERASE, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN,
+    SWP_DEFERERASE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, ScrollWindowEx, SendMessageW, SetPropW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WM_SETFONT, WM_SETREDRAW, WS_VISIBLE,
 };
 use windows_sys::core::PCWSTR;
 
@@ -107,6 +109,7 @@ pub(crate) fn set_window_pos(
     height: i32,
     flags: u32,
 ) -> bool {
+    let _span = work::span(Span::WindowPos);
     record_window_pos(hwnd, after, x, y, width, height, flags);
     // SAFETY: The caller passes live HWNDs owned by this thread.
     unsafe { SetWindowPos(hwnd, after, x, y, width, height, flags) != 0 }
@@ -119,6 +122,7 @@ pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
     if moves.is_empty() {
         return;
     }
+    let _span = work::span(Span::WindowPos);
     if moves.len() == 1 {
         let m = moves[0];
         set_window_pos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
@@ -165,6 +169,87 @@ pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
     // SAFETY: `hdwp` is a live handle returned by BeginDeferWindowPos/DeferWindowPos.
     unsafe {
         EndDeferWindowPos(hdwp);
+    }
+}
+
+/// Hide the visible windows among `hwnds` without erasing or painting
+/// inside the call. `ShowWindow(SW_HIDE)` erases the uncovered parent at
+/// once (`WM_SYNCPAINT`); `SWP_HIDEWINDOW | SWP_DEFERERASE` leaves that to
+/// the parent's next `WM_PAINT`. Siblings hide in one deferred batch. A
+/// window that holds the focus keeps `ShowWindow`, which moves the focus
+/// off it as before. Each hide counts as a `set-window-pos`.
+pub(crate) fn hide(hwnds: &[HWND]) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsChild;
+    let _span = work::span(Span::Hide);
+    // SAFETY: The caller passes windows owned by this thread; null and
+    // destroyed handles read as hidden.
+    let focus = unsafe { GetFocus() };
+    let mut moves: Vec<(HWND, WindowPosMove)> = Vec::new();
+    for &hwnd in hwnds {
+        // SAFETY: As above.
+        let visible = !hwnd.is_null()
+            && unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
+        if !visible {
+            continue;
+        }
+        // SAFETY: As above.
+        if !focus.is_null() && (focus == hwnd || unsafe { IsChild(hwnd, focus) } != 0) {
+            touch(Op::SetWindowPos, hwnd as usize);
+            shadow(hwnd, |shadow| shadow.position = None);
+            // SAFETY: As above.
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            continue;
+        }
+        moves.push((
+            // SAFETY: As above.
+            unsafe { GetParent(hwnd) },
+            WindowPosMove {
+                hwnd,
+                after: std::ptr::null_mut(),
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                flags: SWP_HIDEWINDOW
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_DEFERERASE,
+            },
+        ));
+    }
+    moves.sort_by_key(|(parent, _)| *parent as usize);
+    for siblings in moves.chunk_by(|a, b| a.0 == b.0) {
+        let batch: Vec<WindowPosMove> = siblings.iter().map(|(_, m)| *m).collect();
+        apply_window_pos_batch(&batch);
+    }
+}
+
+/// `WM_SETREDRAW`: stop or resume painting `hwnd` and its children. Off,
+/// Windows also clears the window's `WS_VISIBLE` style, so only suspend a
+/// visible window, and resume it before anything asks whether its
+/// controls are visible.
+pub(crate) fn set_redraw(hwnd: HWND, on: bool) {
+    send(Op::SetRedraw, hwnd, WM_SETREDRAW, usize::from(on), 0);
+}
+
+/// Repaint a whole window and every child after a bulk sync suspended
+/// its redraw: invalidate, erase and frame everything, and let `WM_PAINT`
+/// do the painting. Counted as `redraw-bulk`, not `redraw-all`, so the
+/// budget sentry does not take it for a stray whole-window repaint.
+pub(crate) fn redraw_bulk(hwnd: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE;
+    touch(Op::RedrawBulk, hwnd as usize);
+    // SAFETY: Null update rectangle and region name the whole window.
+    unsafe {
+        RedrawWindow(
+            hwnd,
+            null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+        ) != 0
     }
 }
 
@@ -431,7 +516,6 @@ mod tests {
     use crate::test_host::{CONTENT, TestHost};
     use crate::win32::wide;
     use crate::work::measure;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER};
 
     const LIGHT: &str = "light;0,120,215;system;system";
 

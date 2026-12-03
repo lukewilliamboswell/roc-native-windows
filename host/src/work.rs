@@ -41,6 +41,7 @@ ops! {
     RedrawErase = "redraw-erase",
     RedrawFrame = "redraw-frame",
     RedrawAllChildren = "redraw-all",
+    RedrawBulk = "redraw-bulk",
     SetText = "set-text",
     EnableWindow = "enable-window",
     SetTextRedundant = "set-text-redundant",
@@ -79,6 +80,7 @@ ops! {
     ChoiceDelete = "choice-delete",
     ChoiceSet = "choice-set",
     ChoiceMessage = "choice-message",
+    SetRedraw = "set-redraw",
     TreeRead = "tree-read",
     TreeQuery = "tree-query",
     TreeEdit = "tree-edit",
@@ -330,6 +332,10 @@ spans! {
     ShaderRender = "shader-render",
     StorageWrite = "storage-write",
     SaveJob = "save-job",
+    WindowPos = "window-pos",
+    Hide = "hide",
+    Prune = "prune",
+    ColumnWidth = "column-width",
 }
 
 const S: usize = Span::ALL.len();
@@ -849,6 +855,9 @@ mod tests {
         let redraw = work(&[(Op::RedrawAllChildren, 1)]);
         assert_eq!(judge(&redraw, 1, 0, false), [Finding::WholeRedraw(1)]);
         assert!(judge(&redraw, 1, 0, true).is_empty());
+        // A bulk sync's one repaint after suspending redraw is not one.
+        let bulk = work(&[(Op::SetRedraw, 2), (Op::RedrawBulk, 1)]);
+        assert!(judge(&bulk, 1, 0, false).is_empty());
         // Polls and paints never count against a change.
         assert!(
             judge(

@@ -281,7 +281,8 @@ input and all the work it started. `BOUND` is
 
 The host names the counters. Use `set-window-pos`, `frame-changed`,
 `invalidate`, `invalidate-erase`, `redraw`, `redraw-erase`,
-`redraw-frame`, `redraw-all`, `set-text`, `repaint-message`, `set-font`,
+`redraw-frame`, `redraw-all`, `redraw-bulk`, `set-redraw`, `set-text`,
+`repaint-message`, `set-font`,
 `create-brush`, `create-font`, `delete-object`, `dwm-set`, `set-theme`,
 `set-prop`, `set-scroll-info`, `scroll-window` and `measure-text` for
 native calls. Use
