@@ -138,7 +138,6 @@ Bench := [].{
 		key: entry.key.to_str(),
 		label: label(entry.key, entry.row),
 		parent: parent(entry.key),
-		icon: NoIcon,
 	}
 
 	branches : List({ key : U64, row : U64 }) -> Set(Str)

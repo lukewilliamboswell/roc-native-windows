@@ -1033,7 +1033,7 @@ Ui := [].{
 
 	## A keyed tree item with an optional icon before its label. The list
 	## order defines the order of siblings.
-	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon }
+	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon ?? NoIcon }
 
 	Expansion : [Expanded, Collapsed]
 	TreeExpansion : { key : Str, expansion : Expansion }

@@ -15,9 +15,10 @@ See link:0.2.0.adoc[the 0.2.0 release notes] for changes in that version.
   a Segoe Fluent Icons glyph in the label's color, or an `.ico` asset.
   An icon change updates its node in place, and the node's accessible
   name stays its label.
-* `Ui.TreeNode` records, which `Ui.tree_nodes` takes, have a new
-  `icon : CommandIcon` field. Add `icon: NoIcon` to existing records.
-  Literal trees from `Ui.tree_literal` have no icons.
+* `Ui.TreeNode` records, which `Ui.tree_nodes` takes, have an optional
+  `icon : CommandIcon` field that defaults to `NoIcon`, so existing
+  records keep working. Literal trees from `Ui.tree_literal` have no
+  icons.
 * The files example shows folder and file glyphs in its grouped tree.
 
 === Record performance with the observatory
