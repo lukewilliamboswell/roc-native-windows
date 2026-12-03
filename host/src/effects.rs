@@ -71,6 +71,13 @@ fn lower_worker_thread_priority() {
 /// admission slot at once, but a native call that ignores its stop flag
 /// keeps its thread until it returns; this bounds those threads.
 const MAX_THREADS: usize = 128;
+/// Live Roc worker threads, admitted or orphaned, as a multiple of the
+/// worker limit. A superseded Roc job cannot be interrupted: it keeps its
+/// thread and its whole Roc heap until the call returns, so without a bound
+/// rapid superseding stacks up heaps. Twice the limit lets a full pool of
+/// fresh jobs run beside one generation of orphans; past it, worker jobs
+/// wait in the queue until an orphan returns.
+const WORKER_LIVE_FACTOR: usize = 2;
 const MAX_QUEUED: usize = 1024;
 type Completion = (u32, Arc<Stop>, Outcome);
 /// A Save As copy that failed: its owner window and the error to show.
@@ -597,6 +604,9 @@ pub(crate) struct Effects {
     /// Jobs holding an admission slot: started and neither finished nor
     /// cancelled.
     admitted: Arc<AtomicUsize>,
+    /// Live Roc worker threads (kind 8), admitted or cancelled but still
+    /// inside the Roc call.
+    workers_live: Arc<AtomicUsize>,
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
     local: Option<storage::Store>,
@@ -636,6 +646,7 @@ impl Effects {
             flights: HashMap::new(),
             running: Arc::default(),
             admitted: Arc::default(),
+            workers_live: Arc::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
             local,
@@ -1045,6 +1056,8 @@ impl Effects {
             token: Arc<Stop>,
             admitted: Arc<AtomicUsize>,
             running: Arc<AtomicUsize>,
+            /// Set for a Roc worker job, to give back its live count.
+            worker: Option<Arc<AtomicUsize>>,
             sender: mpsc::Sender<Completion>,
             unavailable: Option<Vec<u8>>,
         }
@@ -1071,6 +1084,9 @@ impl Effects {
                 // its records have reached the writer.
                 observe::flush_thread();
                 self.token.release(&self.admitted);
+                if let Some(worker) = &self.worker {
+                    worker.fetch_sub(1, Ordering::AcqRel);
+                }
                 let running = self.running.fetch_sub(1, Ordering::Release) - 1;
                 observe::GAUGES
                     .workers_running
@@ -1084,22 +1100,37 @@ impl Effects {
             .spec
             .as_ref()
             .map_or_else(default_worker_limit, |spec| spec.options.worker_limit);
+        let worker_cap = limit.saturating_mul(WORKER_LIVE_FACTOR).min(MAX_THREADS);
         while self.admitted.load(Ordering::Acquire) < limit
             && self.running.load(Ordering::Acquire) < MAX_THREADS
         {
+            // With the Roc worker bound reached, worker jobs keep their
+            // place in the queue and other effects may pass them.
+            let workers_full = self.workers_live.load(Ordering::Acquire) >= worker_cap;
+            let Some(at) = self.queued.iter().position(|queued| {
+                !workers_full
+                    || queued.kind != WORKER_KIND
+                    || queued.cancelled.load(Ordering::Acquire)
+            }) else {
+                break;
+            };
             let Some(Queued {
                 id,
                 kind,
                 cancelled,
                 options,
                 run,
-            }) = self.queued.pop_front()
+            }) = self.queued.remove(at)
             else {
                 break;
             };
             if cancelled.load(Ordering::Acquire) {
                 continue;
             }
+            let worker = (kind == WORKER_KIND).then(|| {
+                self.workers_live.fetch_add(1, Ordering::AcqRel);
+                Arc::clone(&self.workers_live)
+            });
             let running = self.running.fetch_add(1, Ordering::Relaxed) + 1;
             observe::GAUGES
                 .workers_running
@@ -1122,6 +1153,7 @@ impl Effects {
                         token,
                         admitted,
                         running,
+                        worker,
                         sender,
                         unavailable: Some(fallback),
                     };
@@ -1130,6 +1162,9 @@ impl Effects {
                         let job = if observe::on() { observe::next_id() } else { 0 };
                         let outer = observe::set_current_turn(job);
                         note(id, kind, EffectEvent::Started, 0, "");
+                        // The Roc call may outlive the app; hand the
+                        // started row to the writer before it begins.
+                        observe::flush_thread();
                         let span = if kind == WORKER_KIND {
                             Span::RocWork
                         } else {
@@ -1176,6 +1211,9 @@ impl Effects {
                 })
                 .is_err()
             {
+                if kind == WORKER_KIND {
+                    self.workers_live.fetch_sub(1, Ordering::AcqRel);
+                }
                 let running = self.running.fetch_sub(1, Ordering::Relaxed) - 1;
                 observe::GAUGES
                     .workers_running
@@ -1227,7 +1265,9 @@ impl Effects {
                     .get_or_insert_with(|| (Instant::now() + millis(MAX_TIMEOUT), 7));
             } else {
                 // The slot frees now, even if the job's native call has not
-                // returned yet, so a queued job can start in its place.
+                // returned yet, so a queued job can start in its place. A
+                // Roc worker still counts against `workers_live` until its
+                // call returns.
                 let flight = self.flights.remove(&id).unwrap();
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
@@ -2862,6 +2902,94 @@ mod tests {
         assert_eq!(got.get(&1), Some(&vec![1]));
         assert_eq!(got.get(&next_id), Some(&vec![99]));
         assert!(effects.idle());
+    }
+
+    // A superseded Roc job keeps its thread and heap until the call
+    // returns. Before the bound, each cancel freed a slot for a new job, so
+    // superseding stacked up live Roc heaps without limit.
+    #[test]
+    fn superseded_roc_jobs_bound_live_workers_until_orphans_return() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.spec = Some(SpecState::new(spec_options(2)));
+        let cap = 2 * WORKER_LIVE_FACTOR;
+        let gate: Gate = Arc::default();
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let job = |id: u32| {
+            let (gate, live, peak, started) = (
+                Arc::clone(&gate),
+                Arc::clone(&live),
+                Arc::clone(&peak),
+                Arc::clone(&started),
+            );
+            move |_: &Stop, _: &dyn Fn(Vec<u8>)| {
+                started.fetch_add(1, Ordering::AcqRel);
+                let now = live.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                // Like a Roc call, the job ignores its stop flag.
+                let (open, opened) = &*gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = opened.wait(open).unwrap();
+                }
+                drop(open);
+                live.fetch_sub(1, Ordering::AcqRel);
+                Outcome::Bytes(vec![id as u8])
+            }
+        };
+        let spawn_worker = |effects: &mut Effects, id: u32| {
+            effects.request = Some((id, WORKER_KIND));
+            effects.spawn(id, work_options(), job(id));
+        };
+
+        // Each new request supersedes the one before it.
+        const LAST: u32 = 30;
+        for id in 1..=LAST {
+            if id > 1 {
+                effects.cancel(id - 1);
+            }
+            spawn_worker(&mut effects, id);
+            // Supersede each admitted job only once its Roc call is running.
+            let wanted = (id as usize).min(cap);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while started.load(Ordering::Acquire) < wanted && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        effects.poll();
+        assert_eq!(started.load(Ordering::Acquire), cap);
+        assert_eq!(effects.workers_live.load(Ordering::Acquire), cap);
+        assert_eq!(
+            effects
+                .queued
+                .iter()
+                .map(|queued| queued.id)
+                .collect::<Vec<_>>(),
+            vec![LAST],
+            "the live job waits; superseded queued jobs left the queue"
+        );
+
+        // Other effects are not held behind the worker bound.
+        effects.spawn(100, work_options(), |_, _| Outcome::Bytes(vec![100]));
+        let other = answers(&mut effects, &receive, 1);
+        assert_eq!(other.get(&100), Some(&vec![100]));
+
+        // When the orphans return, the queued job starts and answers.
+        open(&gate);
+        let last = answers(&mut effects, &receive, 1);
+        assert_eq!(last.get(&LAST), Some(&vec![LAST as u8]));
+        assert_eq!(started.load(Ordering::Acquire), cap + 1);
+        assert!(peak.load(Ordering::Acquire) <= cap);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effects.idle() && Instant::now() < deadline {
+            effects.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(effects.idle());
+        assert_eq!(effects.workers_live.load(Ordering::Acquire), 0);
     }
 
     #[test]
