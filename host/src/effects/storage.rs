@@ -342,26 +342,46 @@ mod tests {
         persist(local, key, value)
     }
 
+    /// A disk that blocks every write until the test opens `GATE`, and
+    /// records what it wrote, so a test can prove callers never wait for
+    /// it without measuring time.
+    static GATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+        (std::sync::Mutex::new(false), std::sync::Condvar::new());
+    static WRITES: std::sync::Mutex<Vec<(String, Option<String>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn gated(local: &Local, key: &str, value: Option<&str>) -> io::Result<()> {
+        let (open, wake) = &GATE;
+        let guard = open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_open, timeout) = wake
+            .wait_timeout_while(guard, std::time::Duration::from_secs(60), |open| !*open)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!timeout.timed_out(), "the test never opened the disk gate");
+        WRITES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((key.to_owned(), value.map(str::to_owned)));
+        persist(local, key, value)
+    }
+
     // effects-5: StorageSet ran the staged write, fsync and rename on the
     // UI thread. Before: 10 writes to a store whose disk takes 100 ms each
     // blocked the caller for about 1 s. Now they queue at once, reads see
-    // them immediately and only the latest value per key is written.
+    // them immediately and only the latest value per key is written. The
+    // disk here blocks until the test opens it, so every set returning
+    // while it is shut proves none waits, with no timing to flake.
     #[test]
     fn writes_return_at_once_and_persist_the_last_value_per_key_in_order() {
         let fixture = Fixture::new("writer");
-        let store = Store::with_persist(fixture.storage(), slow);
-        let begin = std::time::Instant::now();
+        let store = Store::with_persist(fixture.storage(), gated);
         for index in 0..10 {
             store.set("drag", Some(format!("{index}")));
         }
         store.set("other", Some("kept".into()));
         store.set("gone", Some("soon".into()));
         store.set("gone", None);
-        assert!(
-            begin.elapsed() < std::time::Duration::from_millis(50),
-            "{:?}",
-            begin.elapsed()
-        );
         assert_eq!(store.read("drag").unwrap(), "9");
         assert_eq!(store.read("other").unwrap(), "kept");
         assert_eq!(
@@ -369,13 +389,26 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert!(!store.idle());
+        {
+            let (open, wake) = &GATE;
+            *open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            wake.notify_all();
+        }
         store.flush();
         let disk = fixture.storage();
         assert_eq!(disk.read("drag").unwrap(), "9");
         assert_eq!(disk.read("other").unwrap(), "kept");
         assert!(disk.read("gone").is_err());
-        // At most the first value and the last were written to "drag".
-        assert!(begin.elapsed() < std::time::Duration::from_millis(900));
+        // At most the first value, taken before the gate opened, and the
+        // last were written to "drag".
+        let writes = WRITES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let drag = writes.iter().filter(|(key, _)| key == "drag").count();
+        assert!((1..=2).contains(&drag), "{writes:?}");
+        assert_eq!(writes.last().map(|(key, _)| key.as_str()), Some("gone"));
     }
 
     #[test]
