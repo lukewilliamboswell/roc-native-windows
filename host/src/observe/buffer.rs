@@ -1,33 +1,42 @@
-//! The chunk pool between producers and the writer.
+//! The two lanes between producers and the writer.
 //!
-//! The pool is a bounded set of 64 KiB chunks, allocated as producers
+//! Summary records (ticks, turns, syncs and the rest of the `summary`
+//! level, plus effect lifecycle rows; see `Family::lossless`) go to the
+//! summary lane: one byte buffer of `SUMMARY_BYTES`,
+//! shared by every thread, which a producer appends to under a short
+//! lock. Summary records are few, a few thousand a second at most, so the
+//! lock is cheap, and nothing else can use the lane's room: no flood of
+//! detail records, and no half-empty chunk handed in at the end of a tick,
+//! can take it. The writer drains the lane before any detail.
+//!
+//! Detail records (spans, effects, allocations and the rest) go to the
+//! detail lane: a bounded pool of 64 KiB chunks, allocated as producers
 //! first need them and reused after the writer drains them, so a large
-//! cap costs memory only while a burst actually fills it. Each producer thread keeps its own current chunk in a
-//! thread-local, so recording is an encode into memory the thread owns,
-//! with no lock. Only swapping a full chunk for a free one takes the pool
-//! lock, for a push and a pop. Nothing here waits for the writer or for
-//! I/O: when no chunk is free, the record is counted as lost, per thread
-//! and family, and the writer later turns the count into a `gaps` row.
+//! cap costs memory only while a burst fills it. Each producer thread
+//! keeps its own current chunk in a thread-local, so recording a detail
+//! record is an encode into memory the thread owns, with no lock. Only
+//! swapping a full chunk for a free one takes the pool lock.
 //!
-//! Summary families may take any free chunk. Detail families are
-//! admitted only while more than `reserve` chunks are free, checked for
-//! every detail record, not only when a thread takes a chunk: a thread's
-//! chunk holds every family it records, so a thread that took a reserve
-//! chunk for a tick would otherwise fill it with allocations. A
-//! backed-up writer therefore sheds spans and allocations, and the
-//! reserve stays for ticks and turns.
+//! Nothing here waits for the writer or for I/O: when a lane is full, the
+//! record is counted as lost, per thread and family, and the writer later
+//! turns the count into a `gaps` row.
 
+use super::Ending;
 use super::packet::{self, Family, Record};
-use super::{Detail, Ending};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
-/// Chunks only summary families may take.
-pub(crate) const RESERVE: usize = 8;
+/// The summary lane's room. A 60 Hz UI thread writes about 100 KiB of
+/// summary records a second, so this holds over a minute of them while
+/// the writer is stalled.
+pub(crate) const SUMMARY_BYTES: usize = 8 << 20;
 pub(crate) const FAMILIES: usize = Family::ALL.len();
+/// Each summary record is framed by the `threads.id` that emitted it.
+const FRAME: usize = 4;
 
 /// A run of encoded records from one thread.
 pub(crate) struct Chunk {
@@ -48,6 +57,45 @@ impl Chunk {
 
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.data[..self.len]
+    }
+}
+
+/// Summary records taken from the lane, each framed by its thread id.
+/// The default holds nothing and has no room.
+#[derive(Default)]
+pub(crate) struct Summaries {
+    data: Box<[u8]>,
+    len: usize,
+}
+
+impl Summaries {
+    /// An empty buffer the size of the lane. Its pages are committed only
+    /// as records fill them.
+    pub(crate) fn new() -> Summaries {
+        Summaries {
+            data: vec![0; SUMMARY_BYTES].into_boxed_slice(),
+            len: 0,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Each record's thread and encoded bytes, in the order they arrived.
+    pub(crate) fn records(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        let mut bytes = &self.data[..self.len];
+        std::iter::from_fn(move || {
+            let (thread, rest) = bytes.split_first_chunk::<FRAME>()?;
+            let len = usize::from(u16::from_le_bytes([*rest.first()?, *rest.get(1)?]));
+            let record = rest.get(..len)?;
+            bytes = &rest[len..];
+            Some((u32::from_le_bytes(*thread), record))
+        })
     }
 }
 
@@ -83,8 +131,9 @@ pub(crate) struct ThreadEntry {
     pub(crate) handle: Option<os::ThreadHandle>,
     /// Losses not yet written as gaps. Locked only on the loss path.
     losses: Mutex<[Loss; FAMILIES]>,
-    /// Records in the thread's current, unsubmitted chunk, by family, so
-    /// a stop that cannot reach that chunk can still count it as lost.
+    /// Records in the thread's current, unsubmitted detail chunk, by
+    /// family, so a stop that cannot reach that chunk can still count it
+    /// as lost.
     pending: [AtomicU32; FAMILIES],
     pending_since: AtomicU64,
 }
@@ -147,58 +196,69 @@ pub(crate) struct Stop {
     pub(crate) at: Instant,
 }
 
+/// What the writer finds when it wakes.
+pub(crate) struct Wake {
+    /// Up to the most it asked for, oldest first.
+    pub(crate) chunks: Vec<Chunk>,
+    /// Chunks still waiting after these.
+    pub(crate) backlog: usize,
+    pub(crate) stop: Option<Stop>,
+}
+
 struct Pool {
     free: Vec<Chunk>,
     /// Chunks created so far, at most `Shared::chunks`.
     allocated: usize,
-    ready: Vec<Chunk>,
+    ready: VecDeque<Chunk>,
     /// Set by the writer's final drain; later submissions are refused.
     closed: bool,
     stop: Option<Stop>,
 }
 
-/// One session's pool and thread registry.
+struct Lane {
+    buffer: Summaries,
+    closed: bool,
+}
+
+/// One session's lanes and thread registry.
 pub(crate) struct Shared {
     pub(crate) generation: u64,
+    /// The detail lane's most chunks.
     pub(crate) chunks: usize,
-    pub(crate) reserve: usize,
     pool: Mutex<Pool>,
     wake: Condvar,
+    summary: Mutex<Lane>,
     threads: Mutex<Vec<Arc<ThreadEntry>>>,
     next_thread: AtomicU32,
     omitted: [AtomicU64; FAMILIES],
     high_water: AtomicUsize,
-    /// Chunks a thread could take (free, or not yet allocated), read
-    /// without the lock by every detail record. Written only under the pool lock, so its own cache line
-    /// keeps those writes from slowing the counters around it.
-    free: Padded,
+    summary_high_water: AtomicUsize,
 }
 
-#[repr(align(64))]
-struct Padded(AtomicUsize);
-
 impl Shared {
-    /// A pool of `chunks` chunks, `reserve` of them for summary families.
-    pub(crate) fn new(chunks: usize, reserve: usize) -> Shared {
+    /// A detail lane of at most `chunks` chunks, and a summary lane.
+    pub(crate) fn new(chunks: usize) -> Shared {
         static GENERATIONS: AtomicU64 = AtomicU64::new(1);
-        let chunks = chunks.max(1);
         Shared {
             generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
-            chunks,
-            reserve: reserve.min(chunks / 2),
+            chunks: chunks.max(1),
             pool: Mutex::new(Pool {
                 free: Vec::new(),
                 allocated: 0,
-                ready: Vec::new(),
+                ready: VecDeque::new(),
                 closed: false,
                 stop: None,
             }),
             wake: Condvar::new(),
+            summary: Mutex::new(Lane {
+                buffer: Summaries::new(),
+                closed: false,
+            }),
             threads: Mutex::new(Vec::new()),
             next_thread: AtomicU32::new(1),
             omitted: [const { AtomicU64::new(0) }; FAMILIES],
             high_water: AtomicUsize::new(0),
-            free: Padded(AtomicUsize::new(chunks)),
+            summary_high_water: AtomicUsize::new(0),
         }
     }
 
@@ -219,9 +279,14 @@ impl Shared {
         self.omitted[family as usize].load(Ordering::Relaxed)
     }
 
-    /// The most chunks ever out of the free list at once.
+    /// The most detail chunks ever out of the free list at once.
     pub(crate) fn high_water(&self) -> usize {
         self.high_water.load(Ordering::Relaxed)
+    }
+
+    /// The most bytes ever waiting in the summary lane.
+    pub(crate) fn summary_high_water(&self) -> usize {
+        self.summary_high_water.load(Ordering::Relaxed)
     }
 
     fn lose(&self, entry: Option<&ThreadEntry>, family: Family) {
@@ -231,36 +296,52 @@ impl Shared {
         }
     }
 
-    /// Hand in a full chunk (if any) and, when `want` is given, take a
-    /// free one for a record of that detail. Returns whether the full
-    /// chunk was accepted.
-    fn swap(&self, full: Option<Chunk>, want: Option<Detail>) -> (bool, Option<Chunk>) {
+    /// Append a summary record to the lane, or count it as lost.
+    fn push_summary(&self, entry: &ThreadEntry, record: &Record, family: Family) {
+        let mut guard = lock(&self.summary);
+        let lane = &mut *guard;
+        let start = lane.buffer.len;
+        let encoded = match lane.buffer.data.get_mut(start + FRAME..) {
+            Some(room) if !lane.closed => packet::encode_into(record, room),
+            _ => None,
+        };
+        let Some(len) = encoded else {
+            drop(guard);
+            return self.lose(Some(entry), family);
+        };
+        lane.buffer.data[start..start + FRAME].copy_from_slice(&entry.id.to_le_bytes());
+        lane.buffer.len = start + FRAME + len;
+        let len = lane.buffer.len;
+        drop(guard);
+        self.summary_high_water.fetch_max(len, Ordering::Relaxed);
+    }
+
+    /// Writer: swap the lane's records into `spare`, which must be empty.
+    pub(crate) fn take_summaries(&self, spare: &mut Summaries) {
+        debug_assert!(spare.is_empty() && spare.data.len() == SUMMARY_BYTES);
+        std::mem::swap(&mut lock(&self.summary).buffer, spare);
+    }
+
+    /// Hand in a full chunk (if any) and, when `want`, take a free one.
+    /// Returns whether the full chunk was accepted.
+    fn swap(&self, full: Option<Chunk>, want: bool) -> (bool, Option<Chunk>) {
         let mut pool = lock(&self.pool);
         let accepted = match full {
             Some(chunk) if !pool.closed => {
-                pool.ready.push(chunk);
+                pool.ready.push_back(chunk);
                 self.wake.notify_one();
                 true
             }
             Some(_) => false,
             None => true,
         };
-        let Some(detail) = want.filter(|_| !pool.closed) else {
-            return (accepted, None);
-        };
-        let floor = if detail == Detail::Summary {
-            0
-        } else {
-            self.reserve
-        };
-        if self.available(&pool) <= floor {
+        if !want || pool.closed || self.available(&pool) == 0 {
             return (accepted, None);
         }
         let fresh = pool.free.pop();
         if fresh.is_none() {
             pool.allocated += 1;
         }
-        self.free.0.store(self.available(&pool), Ordering::Relaxed);
         self.high_water
             .fetch_max(pool.allocated - pool.free.len(), Ordering::Relaxed);
         drop(pool);
@@ -273,8 +354,8 @@ impl Shared {
         pool.free.len() + (self.chunks - pool.allocated)
     }
 
-    /// Chunks holding records not yet written: queued for the writer,
-    /// being written, or held by producer threads.
+    /// Detail chunks holding records not yet written: queued for the
+    /// writer, being written, or held by producer threads.
     pub(crate) fn in_use(&self) -> usize {
         let pool = lock(&self.pool);
         pool.allocated - pool.free.len()
@@ -282,11 +363,12 @@ impl Shared {
 
     /// Hand in a chunk without taking another.
     fn submit(&self, chunk: Chunk) -> bool {
-        self.swap(Some(chunk), None).0
+        self.swap(Some(chunk), false).0
     }
 
-    /// Writer: wait up to `timeout` for ready chunks or a stop request.
-    pub(crate) fn wait(&self, timeout: Duration) -> (Vec<Chunk>, Option<Stop>) {
+    /// Writer: wait up to `timeout` for ready chunks or a stop request,
+    /// then take at most `most` chunks, oldest first.
+    pub(crate) fn wait(&self, timeout: Duration, most: usize) -> Wake {
         let mut pool = lock(&self.pool);
         if pool.ready.is_empty() && pool.stop.is_none() {
             pool = self
@@ -295,14 +377,22 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        (std::mem::take(&mut pool.ready), pool.stop)
+        let take = pool.ready.len().min(most);
+        let chunks: Vec<Chunk> = pool.ready.drain(..take).collect();
+        Wake {
+            chunks,
+            backlog: pool.ready.len(),
+            stop: pool.stop,
+        }
     }
 
-    /// Writer: refuse further chunks and take the last ready ones.
+    /// Writer: refuse further records and take the last ready chunks.
+    /// The summary lane's last records are then taken as usual.
     pub(crate) fn close(&self) -> Vec<Chunk> {
+        lock(&self.summary).closed = true;
         let mut pool = lock(&self.pool);
         pool.closed = true;
-        std::mem::take(&mut pool.ready)
+        pool.ready.drain(..).collect()
     }
 
     /// Writer: return written chunks to the free list.
@@ -313,7 +403,6 @@ impl Shared {
             chunk.thread = 0;
             pool.free.push(chunk);
         }
-        self.free.0.store(self.available(&pool), Ordering::Relaxed);
     }
 
     /// Ask the writer to finish.
@@ -361,6 +450,7 @@ struct Local {
     generation: u64,
     shared: Option<Arc<Shared>>,
     entry: Option<Arc<ThreadEntry>>,
+    /// The thread's detail chunk.
     chunk: Option<Chunk>,
     /// Mirrors `entry.pending`, so recording a record is one store.
     counts: [u32; FAMILIES],
@@ -400,12 +490,8 @@ impl Local {
         let (Some(shared), Some(entry)) = (&self.shared, &self.entry) else {
             return;
         };
-        // The reserve is for summaries, even in this thread's own chunk.
-        if family.detail() != Detail::Summary
-            && shared.free.0.load(Ordering::Relaxed) <= shared.reserve
-        {
-            shared.lose(Some(entry), family);
-            return;
+        if family.lossless() {
+            return shared.push_summary(entry, record, family);
         }
         if let Some(chunk) = &mut self.chunk
             && let Some(len) = packet::encode_into(record, &mut chunk.data[chunk.len..])
@@ -417,7 +503,7 @@ impl Local {
             return;
         }
         let full = self.chunk.take();
-        let (accepted, fresh) = shared.swap(full, Some(family.detail()));
+        let (accepted, fresh) = shared.swap(full, true);
         if accepted {
             clear_pending(entry, &mut self.counts);
         }
@@ -476,7 +562,7 @@ fn clear_pending(entry: &ThreadEntry, counts: &mut [u32; FAMILIES]) {
     }
 }
 
-/// Encode `record` into this thread's chunk, or count it as lost.
+/// Place `record` in its lane, or count it as lost.
 pub(crate) fn emit(record: &Record) {
     let family = record.family();
     let placed = LOCAL.try_with(|local| match local.try_borrow_mut() {
@@ -494,7 +580,7 @@ pub(crate) fn emit(record: &Record) {
     }
 }
 
-/// Hand this thread's partly filled chunk to the writer.
+/// Hand this thread's partly filled detail chunk to the writer.
 pub(crate) fn flush_current() {
     let _ = LOCAL.try_with(|local| {
         if let Ok(mut local) = local.try_borrow_mut() {
@@ -606,7 +692,7 @@ pub(crate) mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observe::packet::{SpanRecord, SpecStep, Tick};
+    use crate::observe::packet::{SpanRecord, SpecStep, Tick, Turn};
 
     fn span(n: u64) -> Record {
         Record::Span(SpanRecord {
@@ -615,6 +701,13 @@ mod tests {
             end: n + 1,
             depth: 0,
             arg: n,
+        })
+    }
+
+    fn tick(id: u64) -> Record {
+        Record::Tick(Tick {
+            id,
+            ..Tick::default()
         })
     }
 
@@ -631,28 +724,35 @@ mod tests {
         records
     }
 
-    /// A full pool sheds detail, keeps summaries in the reserve, and
-    /// counts every record it refuses.
+    /// The summary lane's records, with the thread that emitted each.
+    fn summaries(shared: &Shared) -> Vec<(u32, Record)> {
+        let mut taken = Summaries::new();
+        shared.take_summaries(&mut taken);
+        taken
+            .records()
+            .map(|(thread, bytes)| (thread, packet::decode(bytes).expect("decodes").0))
+            .collect()
+    }
+
+    /// A full detail lane sheds detail and counts every record it
+    /// refuses, while summaries go to their own lane.
     #[test]
-    fn a_full_pool_sheds_detail_first_and_counts_losses() {
+    fn a_full_detail_lane_sheds_detail_and_counts_losses() {
         let _session = crate::observe::tests::session_lock();
-        let shared = Arc::new(Shared::new(10, RESERVE));
+        let shared = Arc::new(Shared::new(10));
         install(shared.clone());
         let summary = std::thread::Builder::new()
             .name("observe-buffer-test".into())
             .spawn(move || {
-                const SPANS: u64 = 20_000;
+                const SPANS: u64 = 50_000;
                 for n in 0..SPANS {
                     emit(&span(n));
                 }
                 const TICKS: u64 = 50;
                 for n in 0..TICKS {
-                    emit(&Record::Tick(Tick {
-                        id: n + 1,
-                        ..Tick::default()
-                    }));
+                    emit(&tick(n + 1));
                 }
-                // Too large for any chunk.
+                // Too large for any record.
                 emit(&Record::SpecStep(Box::new(SpecStep {
                     spec: "x".repeat(CHUNK_BYTES),
                     test: String::new(),
@@ -680,24 +780,17 @@ mod tests {
         uninstall(shared.generation);
 
         let chunks = shared.close();
-        let records = decode_all(&chunks);
-        let placed_spans = records
-            .iter()
-            .filter(|record| record.family() == Family::Span)
-            .count() as u64;
-        let placed_ticks = records
-            .iter()
-            .filter(|record| record.family() == Family::Tick)
-            .count() as u64;
-        // Detail may use only the chunks above the reserve.
+        let placed_spans = decode_all(&chunks).len() as u64;
         assert!(placed_spans > 0 && placed_spans < spans);
-        assert_eq!(placed_ticks, ticks, "summaries use the reserve");
+        let threads = shared.threads();
+        assert_eq!(threads.len(), 1);
+        let summaries = summaries(&shared);
+        assert_eq!(summaries.len() as u64, ticks, "every summary is kept");
+        assert!(summaries.iter().all(|(thread, _)| *thread == threads[0].id));
         assert_eq!(shared.omitted(Family::Span), spans - placed_spans);
         assert_eq!(shared.omitted(Family::Tick), 0);
         assert_eq!(shared.omitted(Family::SpecStep), 1);
 
-        let threads = shared.threads();
-        assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].name(), "observe-buffer-test");
         let losses = threads[0].take_losses();
         assert_eq!(losses[Family::Span as usize].lost, spans - placed_spans);
@@ -723,47 +816,119 @@ mod tests {
         }
     }
 
-    /// One thread interleaving a flood of detail records with occasional
-    /// summaries, under a writer that never drains: once the pool is down
-    /// to its reserve, detail is refused even in the thread's own chunk,
-    /// so every summary still lands.
+    /// The shape of a real capture that lost summaries: 64 worker threads
+    /// flooding detail records while a UI thread emits a tick, a turn and
+    /// a sync at 60 Hz and hands in its chunk at the end of each tick, as
+    /// the pump does. Neither a stalled writer nor a slow one may lose a
+    /// summary record.
     #[test]
-    fn the_reserve_holds_summaries_even_in_a_mixed_chunk() {
+    fn a_detail_flood_from_many_threads_loses_no_summary() {
+        for slow_writer in [false, true] {
+            flood(slow_writer);
+        }
+    }
+
+    fn flood(slow_writer: bool) {
+        use std::sync::atomic::AtomicBool;
         let _session = crate::observe::tests::session_lock();
-        let shared = Arc::new(Shared::new(12, RESERVE));
+        const WORKERS: usize = 64;
+        const TICKS: u64 = 60;
+        let shared = Arc::new(Shared::new(32));
         install(shared.clone());
-        const ROUNDS: u64 = 2_000;
-        const DETAIL_PER_ROUND: u64 = 50;
-        std::thread::spawn(|| {
-            for round in 0..ROUNDS {
-                for n in 0..DETAIL_PER_ROUND {
-                    emit(&allocation(round * DETAIL_PER_ROUND + n));
+        let done = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|n| {
+                let done = done.clone();
+                std::thread::Builder::new()
+                    .name(format!("observe-flood-{n}"))
+                    .spawn(move || {
+                        let mut sent = 0u64;
+                        while !done.load(Ordering::Relaxed) {
+                            for _ in 0..1_000 {
+                                emit(&allocation(sent));
+                                sent += 1;
+                            }
+                            // Worker jobs hand in their chunk as they end.
+                            flush_current();
+                        }
+                        sent
+                    })
+                    .unwrap()
+            })
+            .collect();
+        // The writer: stalled, or one that drains a chunk every few
+        // milliseconds and the summary lane now and then.
+        let drained = Arc::new(Mutex::new(Vec::new()));
+        let writer = {
+            let shared = shared.clone();
+            let done = done.clone();
+            let drained = drained.clone();
+            std::thread::spawn(move || {
+                let mut written = 0u64;
+                while slow_writer && !done.load(Ordering::Relaxed) {
+                    let wake = shared.wait(Duration::from_millis(5), 1);
+                    written += decode_all(&wake.chunks).len() as u64;
+                    shared.recycle(wake.chunks);
+                    lock(&drained).extend(summaries(&shared));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                emit(&Record::Tick(Tick {
-                    id: round + 1,
-                    ..Tick::default()
-                }));
-            }
-            flush_current();
-        })
-        .join()
-        .unwrap();
+                written
+            })
+        };
+        let ui = std::thread::Builder::new()
+            .name("observe-flood-ui".into())
+            .spawn(|| {
+                for n in 0..TICKS {
+                    let id = 3 * n + 1;
+                    emit(&tick(id));
+                    emit(&Record::Turn(Turn {
+                        id: id + 1,
+                        tick: id,
+                        kind: packet::TurnKind::Event,
+                        start: 0,
+                        end: 0,
+                        node: 0,
+                        handler: 0,
+                        effect_id: 0,
+                        payload_bytes: 0,
+                        command_bytes: 0,
+                        alloc_bytes: 0,
+                        alloc_calls: 0,
+                        coalesced: false,
+                    }));
+                    emit(&Record::Sync(packet::Sync {
+                        id: id + 2,
+                        tick: id,
+                        ..packet::Sync::default()
+                    }));
+                    flush_current();
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            })
+            .unwrap();
+        ui.join().unwrap();
+        done.store(true, Ordering::Relaxed);
+        let sent: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+        let written = writer.join().unwrap();
         uninstall(shared.generation);
 
-        let records = decode_all(&shared.close());
-        let placed = |family| records.iter().filter(|r| r.family() == family).count() as u64;
-        assert_eq!(placed(Family::Tick), ROUNDS, "a summary was lost");
-        assert_eq!(shared.omitted(Family::Tick), 0);
-        let detail = ROUNDS * DETAIL_PER_ROUND;
-        assert!(placed(Family::Allocation) > 0);
-        assert!(
-            shared.omitted(Family::Allocation) > 0,
-            "the pool never filled"
-        );
-        assert_eq!(
-            placed(Family::Allocation) + shared.omitted(Family::Allocation),
-            detail
-        );
+        let mut kept = std::mem::take(&mut *lock(&drained));
+        let remaining = shared.close();
+        kept.extend(summaries(&shared));
+        let count = |family| kept.iter().filter(|(_, r)| r.family() == family).count() as u64;
+        for family in [Family::Tick, Family::Turn, Family::Sync] {
+            assert_eq!(
+                count(family),
+                TICKS,
+                "{family:?}, slow writer {slow_writer}"
+            );
+            assert_eq!(shared.omitted(family), 0, "{family:?}");
+        }
+        let lost = shared.omitted(Family::Allocation);
+        assert!(lost > 0, "the detail lane never filled");
+        let placed = written + decode_all(&remaining).len() as u64;
+        // Records still in threads' chunks were handed in at exit.
+        assert_eq!(placed + lost, sent, "slow writer {slow_writer}");
     }
 
     /// The cost of recording one detail record with a session on.
@@ -775,7 +940,7 @@ mod tests {
         let _session = crate::observe::tests::session_lock();
         const N: u64 = 2_000_000;
         // Room for every record, so this times the placement only.
-        let shared = Arc::new(Shared::new(2_000, RESERVE));
+        let shared = Arc::new(Shared::new(2_000));
         install(shared.clone());
         let ns = std::thread::spawn(|| {
             let begin = crate::work::ticks();
@@ -795,7 +960,7 @@ mod tests {
     #[test]
     fn an_exiting_thread_hands_in_its_chunk() {
         let _session = crate::observe::tests::session_lock();
-        let shared = Arc::new(Shared::new(4, 0));
+        let shared = Arc::new(Shared::new(4));
         install(shared.clone());
         std::thread::spawn(|| {
             name_current("worker-under-test");
@@ -815,13 +980,16 @@ mod tests {
     #[test]
     fn records_after_uninstall_are_dropped() {
         let _session = crate::observe::tests::session_lock();
-        let shared = Arc::new(Shared::new(4, 0));
+        let shared = Arc::new(Shared::new(4));
         install(shared.clone());
         emit(&span(1));
+        emit(&tick(1));
         flush_current();
         uninstall(shared.generation);
         emit(&span(2));
+        emit(&tick(2));
         flush_current();
         assert_eq!(decode_all(&shared.close()).len(), 1);
+        assert_eq!(summaries(&shared).len(), 1);
     }
 }

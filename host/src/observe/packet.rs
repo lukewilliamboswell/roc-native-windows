@@ -89,6 +89,14 @@ impl Family {
             }
         }
     }
+
+    /// Whether the family goes to the summary lane, which detail floods
+    /// cannot fill. Every summary family does, and so do effects: a few
+    /// rows per effect, and the only record of which job a worker thread's
+    /// time and allocation went to.
+    pub(crate) fn lossless(self) -> bool {
+        self.detail() == Detail::Summary || self == Family::Effect
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

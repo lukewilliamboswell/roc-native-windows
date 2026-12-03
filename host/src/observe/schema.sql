@@ -32,6 +32,7 @@ CREATE TABLE recorder_health (
     transactions INTEGER NOT NULL,
     chunks INTEGER NOT NULL,
     chunk_high_water INTEGER NOT NULL,
+    summary_high_water_bytes INTEGER NOT NULL,
     output_bytes INTEGER NOT NULL,
     rows_written INTEGER NOT NULL,
     omitted_events INTEGER NOT NULL,

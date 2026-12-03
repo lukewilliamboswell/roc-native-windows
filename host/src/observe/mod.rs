@@ -4,13 +4,12 @@
 //! Producers on any thread build a `packet::Record` and call `emit`. When
 //! recording is off, `on()` is one relaxed atomic load and `emit` returns
 //! at once; producers check `on()` (or `admits`) before computing anything
-//! costly for a record. When on, `emit` encodes the record into the
-//! calling thread's own chunk without locking. Full chunks go to the
-//! `roc-observe` writer thread, which batches them into SQLite
-//! transactions. Producers never wait: when no chunk is free, the record
-//! is counted as lost and later written as a `gaps` row. Summary families
-//! may use a reserve of chunks that detail families may not, so detail is
-//! shed first.
+//! costly for a record. When on, `emit` places the record in its lane:
+//! summary records in a shared summary lane that nothing else can fill,
+//! detail records in the calling thread's own chunk, without locking.
+//! The `roc-observe` writer thread batches both into SQLite transactions,
+//! summaries first. Producers never wait: when a lane is full, the record
+//! is counted as lost and later written as a `gaps` row. See `buffer`.
 //!
 //! Recording is turned on by `--host-observe[=PATH]` on the app's command
 //! line or `ROC_HOST_OBSERVE=1|PATH`, in every build. See `config`.
@@ -305,7 +304,7 @@ pub(crate) fn start(config: Config) -> Result<PathBuf, String> {
     if current.is_some() {
         return Err("a session is already recording".into());
     }
-    let shared = Arc::new(buffer::Shared::new(config.chunks(), buffer::RESERVE));
+    let shared = Arc::new(buffer::Shared::new(config.chunks()));
     let path = config.path.clone();
     let detail = config.detail;
     let writer = writer::spawn(config, shared.clone())?;

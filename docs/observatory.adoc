@@ -145,21 +145,24 @@ far more rows.
 == What recording costs
 
 Off, each recording point in the host costs one atomic load. On, a
-thread copies each record into its own buffer without taking a lock, and
-the `roc-observe` writer thread, at below-normal priority, batches the
-buffers into SQLite transactions. The writer also samples the process
-every 100 ms.
+thread copies each detail record into its own buffer without taking a
+lock, and each summary record or `effects` row into a separate 8 MiB
+summary buffer that all threads share. The `roc-observe` writer thread,
+at below-normal priority, batches both into SQLite transactions of at
+most 4 MiB of detail, writing the summary records first in each. The writer also
+samples the process every 100 ms.
 
-The app never waits for the recorder. When the buffer is full, the host
+The app never waits for the recorder. When a buffer is full, the host
 drops the record and counts it, and the capture says how many it lost.
-The last 8 chunks (512 KiB) of the buffer are kept for summary records:
-once only those are free, every detail record is dropped, even in a
-thread's half-filled chunk, so ticks, turns and syncs are kept while
-spans and allocations are shed. A lost detail record leaves its table
-`partial`, with counts and totals too low. A lost summary record means
-the buffer ran dry altogether, and the timing table, `summary.sql` and
-`slow_ticks.sql` then miss those ticks and turns. `health.sql` reports
-the losses and the writer's own CPU time.
+Detail records can never use the summary buffer, so a flood of spans or
+allocations from any number of threads cannot cost a tick, turn, sync or
+effect event, and every worker job's effect can still be matched to its
+thread's time and allocation.
+A lost detail record leaves its table `partial`, with counts and totals
+too low. A lost summary record means the writer stalled for over a
+minute, and the timing table, `summary.sql` and `slow_ticks.sql` then
+miss those ticks and turns. `health.sql` reports the losses and the
+writer's own CPU time.
 
 The buffer is allocated in 64 KiB chunks as records need it and reused
 once written, so it costs memory only while the writer is behind. The

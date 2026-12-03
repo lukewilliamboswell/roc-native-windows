@@ -5,9 +5,11 @@
 //! than `PRESSURE` chunks waiting, it runs at normal priority until it
 //! has caught up: a busy app's worker threads would otherwise keep it
 //! off the CPU while the pool fills and records are lost. Each wake (a ready chunk,
-//! a stop request, or 50 ms) writes everything ready in one transaction
-//! of prepared inserts, so WAL commits stay few and a hard kill loses at
-//! most the batch in flight. Every 100 ms it also samples the process.
+//! a stop request, or 50 ms) writes one transaction of prepared inserts:
+//! the summary lane's records first, then at most `BATCH_CHUNKS` detail
+//! chunks, so WAL commits stay few, a backlog of detail never delays a
+//! summary record by more than one batch, and a hard kill loses at most
+//! the batch in flight. Every 100 ms it also samples the process.
 //!
 //! The writer owns the capture's honesty: it turns producer losses into
 //! `gaps` rows, enforces the size cap, records its own cost, and at stop
@@ -15,7 +17,7 @@
 //! that says whether the capture is complete. When SQLite fails it stops
 //! the session but keeps draining, so producers' chunks are freed.
 
-use super::buffer::{Chunk, FAMILIES, Shared, Stop, ThreadEntry};
+use super::buffer::{Chunk, FAMILIES, Shared, Stop, Summaries, ThreadEntry};
 use super::config::Config;
 use super::packet::{self, Family, Record, TickKind};
 use super::sqlite::{self, Db, Stmt};
@@ -33,6 +35,9 @@ const DEFERRED_INDEXES: &str =
 const SCHEMA_VERSION: u32 = 1;
 const WAIT: Duration = Duration::from_millis(50);
 const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+/// The most detail chunks (4 MiB) one transaction writes, so the summary
+/// lane, samples and gaps are committed often even under a backlog.
+const BATCH_CHUNKS: usize = 64;
 /// Chunks waiting (4 MiB) at which the writer stops yielding to the app.
 const PRESSURE: usize = 64;
 /// Chunks waiting at which it yields again.
@@ -388,6 +393,8 @@ struct Writer {
     shared: Arc<Shared>,
     clock: Clock,
     own: Arc<ThreadEntry>,
+    /// The summary lane's spare buffer, swapped with the lane's each batch.
+    summaries: Summaries,
     /// Records written, by family.
     records: [u64; FAMILIES],
     /// Records that reached the writer but were not written.
@@ -461,6 +468,7 @@ impl Writer {
             shared,
             clock,
             own,
+            summaries: Summaries::new(),
             records: [0; FAMILIES],
             discarded: [0; FAMILIES],
             unflushed: [0; FAMILIES],
@@ -519,7 +527,10 @@ impl Writer {
             ),
             ("chunk_bytes", chunk_bytes.to_string()),
             ("chunk_count", self.shared.chunks.to_string()),
-            ("reserve_chunks", self.shared.reserve.to_string()),
+            (
+                "summary_buffer_bytes",
+                super::buffer::SUMMARY_BYTES.to_string(),
+            ),
             ("max_bytes", config.max_bytes.to_string()),
             ("qpc_frequency", self.clock.frequency.to_string()),
             ("clock_source", "QueryPerformanceCounter".into()),
@@ -616,15 +627,16 @@ impl Writer {
         let mut pressed = false;
         loop {
             let waited = Instant::now();
-            let (chunks, stop) = self.shared.wait(WAIT);
+            let wake = self.shared.wait(WAIT, BATCH_CHUNKS);
             let woke = Instant::now();
             self.idle += woke - waited;
-            if let Some(stop) = stop {
+            if let Some(stop) = wake.stop {
                 // The app is waiting on the drain now.
                 set_priority(true);
-                return self.finish(chunks, stop);
+                return self.finish(wake.chunks, stop);
             }
-            if pressed != (chunks.len() > if pressed { CAUGHT_UP } else { PRESSURE }) {
+            let waiting = wake.chunks.len() + wake.backlog;
+            if pressed != (waiting > if pressed { CAUGHT_UP } else { PRESSURE }) {
                 pressed = !pressed;
                 self.pressured += u64::from(pressed);
                 set_priority(pressed);
@@ -633,22 +645,32 @@ impl Writer {
             if sample {
                 last_sample = Some(woke);
             }
-            if !chunks.is_empty() || sample {
-                self.batch(chunks, sample, None);
-            }
+            // Every wake drains the summary lane, ready chunks or not.
+            self.batch(wake.chunks, sample, None);
             self.active += woke.elapsed();
         }
     }
 
-    /// Write `chunks`, the gaps found since the last batch and, when
-    /// asked, a sample and the records stranded at stop.
+    /// Write the summary lane's records, then `chunks`, the gaps found
+    /// since the last batch and, when asked, a sample and the records
+    /// stranded at stop.
     fn batch(&mut self, chunks: Vec<Chunk>, sample: bool, stranded_at: Option<u64>) {
         let stranded = stranded_at.map(|at| self.stranded(at)).unwrap_or_default();
         let gaps = self.losses();
+        self.shared.take_summaries(&mut self.summaries);
+        let summaries = std::mem::take(&mut self.summaries);
+        if summaries.is_empty() && chunks.is_empty() && gaps.is_empty() && !sample {
+            self.summaries = summaries;
+            return self.shared.recycle(chunks);
+        }
         if self.writing() {
             let result = self.transaction(|w| {
                 let mut tally = Tally::default();
                 w.sync_threads(&mut tally)?;
+                // Summaries first: they are what the capture must not lose.
+                for (thread, bytes) in summaries.records() {
+                    w.insert_encoded(thread, bytes, &mut tally)?;
+                }
                 for chunk in &chunks {
                     w.insert_chunk(chunk, &mut tally)?;
                 }
@@ -672,20 +694,25 @@ impl Writer {
                 }
                 Err(error) => {
                     self.fail(error);
-                    self.discard(&chunks);
+                    self.discard(&summaries, &chunks);
                 }
             }
             self.check_size();
         } else {
-            self.discard(&chunks);
+            self.discard(&summaries, &chunks);
         }
+        self.summaries = summaries;
+        self.summaries.clear();
         self.shared.recycle(chunks);
     }
 
-    /// Count the records in chunks that will not be written.
-    fn discard(&mut self, chunks: &[Chunk]) {
-        for chunk in chunks {
-            let mut bytes = chunk.bytes();
+    /// Count the records that will not be written.
+    fn discard(&mut self, summaries: &Summaries, chunks: &[Chunk]) {
+        let encoded = summaries
+            .records()
+            .map(|(_, bytes)| bytes)
+            .chain(chunks.iter().map(Chunk::bytes));
+        for mut bytes in encoded {
             while let Some((record, len)) = packet::decode(bytes) {
                 self.discarded[record.family() as usize] += 1;
                 bytes = &bytes[len..];
@@ -763,6 +790,23 @@ impl Writer {
             tally.rows += self.insert(chunk.thread, record)?;
             tally.records[family as usize] += 1;
         }
+        Ok(())
+    }
+
+    /// Insert one record from the summary lane.
+    fn insert_encoded(
+        &mut self,
+        thread: u32,
+        bytes: &[u8],
+        tally: &mut Tally,
+    ) -> Result<(), String> {
+        let Some((record, _)) = packet::decode(bytes) else {
+            self.corrupt_chunks += 1;
+            return Ok(());
+        };
+        let family = record.family();
+        tally.rows += self.insert(thread, record)?;
+        tally.records[family as usize] += 1;
         Ok(())
     }
 
@@ -1137,12 +1181,14 @@ impl Writer {
             w.finalize_status(&omitted)?;
             w.db.exec(&format!(
                 "INSERT INTO recorder_health (id, transactions, chunks, chunk_high_water, \
-                 output_bytes, rows_written, omitted_events, output_limited, writer_failed, \
-                 writer_error, writer_active_ns, writer_idle_ns, writer_cpu_ns) VALUES \
-                 (1, {}, {}, {}, {}, {}, {}, {}, {}, NULL, {}, {}, {})",
+                 summary_high_water_bytes, output_bytes, rows_written, omitted_events, \
+                 output_limited, writer_failed, writer_error, writer_active_ns, \
+                 writer_idle_ns, writer_cpu_ns) VALUES \
+                 (1, {}, {}, {}, {}, {}, {}, {}, {}, {}, NULL, {}, {}, {})",
                 w.transactions + 1,
                 w.shared.chunks,
                 w.shared.high_water(),
+                w.shared.summary_high_water(),
                 w.output_bytes,
                 w.rows_written,
                 omitted.iter().sum::<u64>(),
