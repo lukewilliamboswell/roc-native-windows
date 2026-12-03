@@ -22,6 +22,8 @@ pub(crate) mod buffer;
 pub(crate) mod config;
 pub(crate) mod packet;
 #[cfg(windows)]
+mod sampler;
+#[cfg(windows)]
 pub(crate) mod sqlite;
 #[cfg(windows)]
 mod summary;
@@ -176,6 +178,14 @@ impl AllocTotals {
             peak: now.peak,
         }
     }
+}
+
+/// The live Roc heap and its peak, in bytes, while recording.
+pub(crate) fn roc_heap() -> (u64, u64) {
+    (
+        LIVE_BYTES.load(Ordering::Relaxed),
+        PEAK_LIVE_BYTES.load(Ordering::Relaxed),
+    )
 }
 
 /// Note one Roc allocator call. The allocator calls this only when `on()`.
@@ -595,8 +605,8 @@ pub(crate) mod tests {
             for worker in workers {
                 worker.join().unwrap();
             }
-            // Let at least one periodic sample land.
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            // Let the sampler see the workers exit.
+            std::thread::sleep(std::time::Duration::from_millis(300));
             stop(Ending::Normal);
             assert!(!on());
             assert_eq!(capture_path(), None);
@@ -679,6 +689,30 @@ pub(crate) mod tests {
                 0
             );
             assert!(count(&db, "SELECT count(*) FROM samples") >= 2);
+            // Samples say what holds the process's memory.
+            assert!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM samples WHERE recorder_bytes > 0 AND threads_live > 0"
+                ) > 0
+            );
+            // Exited workers are marked, and sampled no more after.
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM threads WHERE name LIKE 'observe-test-%' \
+                     AND exited_ns IS NOT NULL"
+                ),
+                THREADS as i64
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM thread_samples ts JOIN samples s ON s.id = ts.sample_id \
+                     JOIN threads t ON t.id = ts.thread_id WHERE s.ts_ns > t.exited_ns"
+                ),
+                0
+            );
             assert!(
                 count(
                     &db,
@@ -754,6 +788,38 @@ pub(crate) mod tests {
                     "SELECT count(*) FROM thread_samples WHERE thread_id =                      (SELECT id FROM threads WHERE name = 'roc-observe')"
                 ) >= 2
             );
+            drop(db);
+        }
+
+        /// A writer that cannot write (another connection holds the
+        /// capture's write lock) leaves no hole in `samples`: the sampler
+        /// keeps taking them and the writer inserts them when it can.
+        #[test]
+        fn samples_do_not_wait_for_the_writer() {
+            let _session = session_lock();
+            let Some(dir) = scratch("stalled") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            start(Config::new(path.clone(), Detail::Standard)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let blocker = reopen(&path);
+            blocker.busy_timeout(5_000);
+            blocker.exec("BEGIN IMMEDIATE").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            blocker.exec("COMMIT").unwrap();
+            drop(blocker);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            stop(Ending::Normal);
+
+            let db = reopen(&path);
+            let gap = count(
+                &db,
+                "SELECT max(next - ts_ns) FROM (SELECT ts_ns, \
+                 lead(ts_ns) OVER (ORDER BY ts_ns) AS next FROM samples)",
+            );
+            assert!(count(&db, "SELECT count(*) FROM samples") >= 15);
+            assert!(gap < 400_000_000, "samples stopped for {gap} ns");
             drop(db);
         }
 

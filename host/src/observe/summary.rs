@@ -143,7 +143,11 @@ pub(crate) fn summarize(db: &Db) -> Result<String, String> {
         3,
     )? && row[0].is_some()
     {
-        let roc = q.int("SELECT max(peak_live_bytes) FROM ticks")?;
+        // Samples carry the Roc heap whether or not ticks were lost.
+        let roc = q.int(
+            "SELECT max(x) FROM (SELECT max(roc_peak_bytes) AS x FROM samples \
+             UNION ALL SELECT max(peak_live_bytes) FROM ticks)",
+        )?;
         let mut line = format!("peak {} private", mib(num(&row[0])));
         if roc > 0 {
             line.push_str(&format!(", {} Roc heap", mib(roc)));
@@ -364,7 +368,7 @@ mod tests {
         .unwrap();
         db.exec(include_str!("schema.sql")).unwrap();
         db.exec(
-            "INSERT INTO threads VALUES (1, 7, 'ui', 0);
+            "INSERT INTO threads VALUES (1, 7, 'ui', 0, NULL);
              INSERT INTO measurement_status (family, required_detail, status, reason) VALUES
                  ('ticks', 'summary', 'partial', ''), ('turns', 'summary', 'partial', ''),
                  ('allocations', 'full', 'partial', '');

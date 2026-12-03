@@ -127,8 +127,12 @@ pub(crate) struct ThreadEntry {
     name: Mutex<String>,
     /// Set when the row needs (re)writing.
     dirty: AtomicBool,
-    /// For `thread_samples`; `None` when Windows would not open it.
-    pub(crate) handle: Option<os::ThreadHandle>,
+    /// For `thread_samples`; `None` when Windows would not open it, and
+    /// after the thread exits, so exited threads hold no handle.
+    handle: Mutex<Option<os::ThreadHandle>>,
+    /// `work::ticks()` of the sample that found the thread exited; 0
+    /// while it runs.
+    exited: AtomicU64,
     /// Losses not yet written as gaps. Locked only on the loss path.
     losses: Mutex<[Loss; FAMILIES]>,
     /// Records in the thread's current, unsubmitted detail chunk, by
@@ -146,7 +150,8 @@ impl ThreadEntry {
             first: crate::work::ticks(),
             name: Mutex::new(name),
             dirty: AtomicBool::new(true),
-            handle: os::ThreadHandle::open_current(),
+            handle: Mutex::new(os::ThreadHandle::open_current()),
+            exited: AtomicU64::new(0),
             losses: Mutex::new([Loss::default(); FAMILIES]),
             pending: [const { AtomicU32::new(0) }; FAMILIES],
             pending_since: AtomicU64::new(0),
@@ -167,6 +172,11 @@ impl ThreadEntry {
         self.dirty.store(true, Ordering::Release);
     }
 
+    /// Whether the `threads` row needs writing.
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
     /// Whether the `threads` row needs writing; clears the flag.
     pub(crate) fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
@@ -174,6 +184,28 @@ impl ThreadEntry {
 
     fn lose(&self, family: Family, count: u64, at: u64) {
         lock(&self.losses)[family as usize].add(count, at);
+    }
+
+    /// User and kernel CPU nanoseconds, and whether the thread is still
+    /// running; `None` once its handle is closed or never opened.
+    pub(crate) fn cpu_ns(&self) -> Option<(u64, u64, bool)> {
+        let handle = lock(&self.handle);
+        let handle = handle.as_ref()?;
+        let (user, kernel) = handle.cpu_ns()?;
+        Some((user, kernel, handle.running()))
+    }
+
+    /// The thread has exited: close its handle, which also stops its
+    /// `thread_samples`, and rewrite its `threads` row with the time.
+    pub(crate) fn exited(&self, at: u64) {
+        lock(&self.handle).take();
+        self.exited.store(at.max(1), Ordering::Release);
+        self.mark_dirty();
+    }
+
+    /// When a sample found the thread exited.
+    pub(crate) fn exited_at(&self) -> Option<u64> {
+        Some(self.exited.load(Ordering::Acquire)).filter(|&at| at != 0)
     }
 
     /// Losses since the last call, by family.
@@ -195,6 +227,36 @@ pub(crate) struct Stop {
     pub(crate) ending: Ending,
     pub(crate) at: Instant,
 }
+
+/// One `samples` row and its `thread_samples` rows, taken by the
+/// sampler and queued for the writer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Sample {
+    /// `work::ticks()` when it was taken.
+    pub(crate) at: u64,
+    pub(crate) gdi_handles: u32,
+    pub(crate) user_handles: u32,
+    pub(crate) working_set: u64,
+    pub(crate) private_bytes: u64,
+    pub(crate) effects_queued: u64,
+    pub(crate) workers_running: u64,
+    pub(crate) raster_backlog: u64,
+    pub(crate) storage_queued: u64,
+    pub(crate) roc_live_bytes: u64,
+    pub(crate) roc_peak_bytes: u64,
+    /// Threads that recorded and have not exited.
+    pub(crate) threads_live: u64,
+    /// Memory the recorder's buffers hold.
+    pub(crate) recorder_bytes: u64,
+    /// Of that, records waiting for the writer.
+    pub(crate) backlog_bytes: u64,
+    /// `threads.id`, user and kernel CPU nanoseconds.
+    pub(crate) threads: Vec<(u32, u64, u64)>,
+}
+
+/// Samples waiting for the writer: ten minutes' worth, so only a writer
+/// stalled that long drops one.
+const SAMPLE_QUEUE: usize = 6_000;
 
 /// What the writer finds when it wakes.
 pub(crate) struct Wake {
@@ -228,6 +290,8 @@ pub(crate) struct Shared {
     pool: Mutex<Pool>,
     wake: Condvar,
     summary: Mutex<Lane>,
+    samples: Mutex<VecDeque<Sample>>,
+    samples_lost: AtomicU64,
     threads: Mutex<Vec<Arc<ThreadEntry>>>,
     next_thread: AtomicU32,
     omitted: [AtomicU64; FAMILIES],
@@ -254,6 +318,8 @@ impl Shared {
                 buffer: Summaries::new(),
                 closed: false,
             }),
+            samples: Mutex::new(VecDeque::new()),
+            samples_lost: AtomicU64::new(0),
             threads: Mutex::new(Vec::new()),
             next_thread: AtomicU32::new(1),
             omitted: [const { AtomicU64::new(0) }; FAMILIES],
@@ -314,6 +380,40 @@ impl Shared {
         let len = lane.buffer.len;
         drop(guard);
         self.summary_high_water.fetch_max(len, Ordering::Relaxed);
+    }
+
+    /// Sampler: queue a sample for the writer, dropping the oldest when
+    /// the writer has fallen ten minutes behind.
+    pub(crate) fn queue_sample(&self, sample: Sample) {
+        let mut samples = lock(&self.samples);
+        if samples.len() >= SAMPLE_QUEUE {
+            samples.pop_front();
+            self.samples_lost.fetch_add(1, Ordering::Relaxed);
+        }
+        samples.push_back(sample);
+    }
+
+    /// Writer: the samples taken since the last call, oldest first.
+    pub(crate) fn take_samples(&self) -> Vec<Sample> {
+        lock(&self.samples).drain(..).collect()
+    }
+
+    /// Samples dropped because the writer fell too far behind.
+    pub(crate) fn samples_lost(&self) -> u64 {
+        self.samples_lost.load(Ordering::Relaxed)
+    }
+
+    /// The memory the recorder's buffers hold, and of that the records
+    /// waiting for the writer, in bytes. The summary lane counts the
+    /// pages it has touched, in both of its buffers.
+    pub(crate) fn memory(&self) -> (usize, usize) {
+        let (chunks, ready) = {
+            let pool = lock(&self.pool);
+            (pool.allocated, pool.ready.len())
+        };
+        let waiting = lock(&self.summary).buffer.len;
+        let held = chunks * CHUNK_BYTES + 2 * self.summary_high_water();
+        (held, ready * CHUNK_BYTES + waiting)
     }
 
     /// Writer: swap the lane's records into `spare`, which must be empty.
@@ -658,6 +758,22 @@ pub(crate) mod os {
             }
             #[cfg(not(windows))]
             None
+        }
+
+        /// Whether the thread has not exited.
+        pub(crate) fn running(&self) -> bool {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::GetExitCodeThread;
+                /// `STILL_ACTIVE`.
+                const STILL_ACTIVE: u32 = 259;
+                let mut code = 0u32;
+                // SAFETY: The handle is open and `code` is writable.
+                let ok = unsafe { GetExitCodeThread(self.raw, &mut code) };
+                ok == 0 || code == STILL_ACTIVE
+            }
+            #[cfg(not(windows))]
+            true
         }
 
         /// User and kernel CPU time in nanoseconds.

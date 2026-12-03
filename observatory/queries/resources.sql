@@ -2,7 +2,7 @@
 --
 --   sqlite3 -readonly -header -column cap.db < observatory/queries/resources.sql
 --
--- The writer samples the process every 100 ms at every detail level. A
+-- The sampler thread samples the process every 100 ms at every detail level. A
 -- count that climbs while the app repeats the same thing is a leak lead:
 -- reproduce it as a round trip in a spec and check the handle counts.
 
@@ -84,6 +84,46 @@ report AS (
         SELECT
             ts_ns / 10000000000 AS bucket,
             gdi_handles, user_handles, working_set, private_bytes,
+            ROW_NUMBER() OVER (PARTITION BY ts_ns / 10000000000 ORDER BY ts_ns DESC, id DESC) AS rn
+        FROM samples
+    )
+    WHERE rn = 1
+)
+SELECT e.evidence_status, e.evidence_reason, r.*
+FROM evidence AS e
+LEFT JOIN report AS r ON 1
+ORDER BY r.from_s;
+
+-- 3. Where private bytes are, every 10 seconds: the live Roc heap, the
+--    recorder's own buffers (and how much of them is waiting to be
+--    written), and the rest (the host, native controls, thread stacks).
+--    A climb in "other" with a flat Roc heap is host or native memory.
+WITH
+wanted (family) AS (SELECT 'samples'),
+evidence AS (
+    SELECT
+        CASE
+            WHEN SUM(m.status IS NULL OR m.status NOT IN ('complete', 'partial')) > 0 THEN 'not known'
+            WHEN SUM(m.status = 'partial') > 0 THEN 'partial: ' || SUM(m.omitted_events) || ' omitted'
+            ELSE 'complete'
+        END AS evidence_status,
+        group_concat(w.family || '=' || COALESCE(m.status || CASE WHEN m.reason <> '' THEN ' (' || m.reason || ')' ELSE '' END, 'no status row'), '; ') AS evidence_reason
+    FROM wanted AS w
+    LEFT JOIN measurement_status AS m ON m.family = w.family
+),
+report AS (
+    SELECT
+        bucket * 10 AS from_s,
+        ROUND(private_bytes / 1048576.0, 2) AS private_mib,
+        ROUND(roc_live_bytes / 1048576.0, 2) AS roc_heap_mib,
+        ROUND(roc_peak_bytes / 1048576.0, 2) AS roc_peak_mib,
+        ROUND(recorder_bytes / 1048576.0, 2) AS recorder_mib,
+        ROUND(recorder_backlog_bytes / 1048576.0, 2) AS recorder_backlog_mib,
+        ROUND(MAX(private_bytes - roc_live_bytes - recorder_bytes, 0) / 1048576.0, 2) AS other_mib,
+        threads_live
+    FROM (
+        SELECT
+            ts_ns / 10000000000 AS bucket, *,
             ROW_NUMBER() OVER (PARTITION BY ts_ns / 10000000000 ORDER BY ts_ns DESC, id DESC) AS rn
         FROM samples
     )

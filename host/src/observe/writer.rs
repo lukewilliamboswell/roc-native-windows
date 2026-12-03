@@ -9,7 +9,8 @@
 //! the summary lane's records first, then at most `BATCH_CHUNKS` detail
 //! chunks, so WAL commits stay few, a backlog of detail never delays a
 //! summary record by more than one batch, and a hard kill loses at most
-//! the batch in flight. Every 100 ms it also samples the process.
+//! the batch in flight. The samples the `roc-observe-sampler` thread
+//! queued go first in each transaction.
 //!
 //! The writer owns the capture's honesty: it turns producer losses into
 //! `gaps` rows, enforces the size cap, records its own cost, and at stop
@@ -17,9 +18,10 @@
 //! that says whether the capture is complete. When SQLite fails it stops
 //! the session but keeps draining, so producers' chunks are freed.
 
-use super::buffer::{Chunk, FAMILIES, Shared, Stop, Summaries, ThreadEntry};
+use super::buffer::{Chunk, FAMILIES, Sample, Shared, Stop, Summaries, ThreadEntry};
 use super::config::Config;
 use super::packet::{self, Family, Record, TickKind};
+use super::sampler::{self, Sampler};
 use super::sqlite::{self, Db, Stmt};
 use super::{Detail, Ending};
 use std::collections::HashSet;
@@ -34,7 +36,6 @@ const DEFERRED_INDEXES: &str =
     "CREATE INDEX IF NOT EXISTS allocations_by_address ON allocations (address, ts_ns)";
 const SCHEMA_VERSION: u32 = 1;
 const WAIT: Duration = Duration::from_millis(50);
-const SAMPLE_EVERY: Duration = Duration::from_millis(100);
 /// The most detail chunks (4 MiB) one transaction writes, so the summary
 /// lane, samples and gaps are committed often even under a backlog.
 const BATCH_CHUNKS: usize = 64;
@@ -62,7 +63,16 @@ pub(crate) fn spawn(config: Config, shared: Arc<Shared>) -> Result<Running, Stri
         .name("roc-observe".into())
         .spawn(move || {
             let writer = match Writer::open(config, shared) {
-                Ok(writer) => writer,
+                Ok(mut writer) => match Sampler::spawn(writer.shared.clone()) {
+                    Ok(sampler) => {
+                        writer.sampler = Some(sampler);
+                        writer
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                },
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));
                     return;
@@ -179,8 +189,9 @@ impl Statements {
         let insert = |table: &str, columns: &[&str]| db.prepare(&insert_sql(table, columns));
         Ok(Statements {
             thread: db.prepare(
-                "INSERT INTO threads (id, os_tid, name, first_ns) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+                "INSERT INTO threads (id, os_tid, name, first_ns, exited_ns) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO UPDATE SET \
+                 name = excluded.name, exited_ns = excluded.exited_ns",
             )?,
             tick: insert(
                 "ticks",
@@ -358,6 +369,11 @@ impl Statements {
                     "workers_running",
                     "raster_backlog",
                     "storage_queued",
+                    "roc_live_bytes",
+                    "roc_peak_bytes",
+                    "threads_live",
+                    "recorder_bytes",
+                    "recorder_backlog_bytes",
                 ],
             )?,
             thread_sample: insert(
@@ -395,6 +411,8 @@ struct Writer {
     own: Arc<ThreadEntry>,
     /// The summary lane's spare buffer, swapped with the lane's each batch.
     summaries: Summaries,
+    /// Stopped before the final sample.
+    sampler: Option<Sampler>,
     /// Records written, by family.
     records: [u64; FAMILIES],
     /// Records that reached the writer but were not written.
@@ -469,6 +487,7 @@ impl Writer {
             clock,
             own,
             summaries: Summaries::new(),
+            sampler: None,
             records: [0; FAMILIES],
             discarded: [0; FAMILIES],
             unflushed: [0; FAMILIES],
@@ -623,7 +642,6 @@ impl Writer {
     }
 
     fn run(mut self) -> Option<String> {
-        let mut last_sample: Option<Instant> = None;
         let mut pressed = false;
         loop {
             let waited = Instant::now();
@@ -641,25 +659,29 @@ impl Writer {
                 self.pressured += u64::from(pressed);
                 set_priority(pressed);
             }
-            let sample = last_sample.is_none_or(|last| woke - last >= SAMPLE_EVERY);
-            if sample {
-                last_sample = Some(woke);
-            }
-            // Every wake drains the summary lane, ready chunks or not.
-            self.batch(wake.chunks, sample, None);
+            // Every wake drains the samples and the summary lane, ready
+            // chunks or not.
+            self.batch(wake.chunks, None);
             self.active += woke.elapsed();
         }
     }
 
-    /// Write the summary lane's records, then `chunks`, the gaps found
-    /// since the last batch and, when asked, a sample and the records
-    /// stranded at stop.
-    fn batch(&mut self, chunks: Vec<Chunk>, sample: bool, stranded_at: Option<u64>) {
+    /// Write the queued samples and the summary lane's records, then
+    /// `chunks`, the gaps found since the last batch and, at stop, the
+    /// records stranded in threads' chunks.
+    fn batch(&mut self, chunks: Vec<Chunk>, stranded_at: Option<u64>) {
         let stranded = stranded_at.map(|at| self.stranded(at)).unwrap_or_default();
         let gaps = self.losses();
+        let samples = self.shared.take_samples();
         self.shared.take_summaries(&mut self.summaries);
         let summaries = std::mem::take(&mut self.summaries);
-        if summaries.is_empty() && chunks.is_empty() && gaps.is_empty() && !sample {
+        let dirty = self.shared.threads().iter().any(|entry| entry.is_dirty());
+        if summaries.is_empty()
+            && chunks.is_empty()
+            && gaps.is_empty()
+            && samples.is_empty()
+            && !dirty
+        {
             self.summaries = summaries;
             return self.shared.recycle(chunks);
         }
@@ -667,7 +689,10 @@ impl Writer {
             let result = self.transaction(|w| {
                 let mut tally = Tally::default();
                 w.sync_threads(&mut tally)?;
-                // Summaries first: they are what the capture must not lose.
+                for sample in &samples {
+                    w.insert_sample(sample, &mut tally)?;
+                }
+                // Summaries next: they are what the capture must not lose.
                 for (thread, bytes) in summaries.records() {
                     w.insert_encoded(thread, bytes, &mut tally)?;
                 }
@@ -677,9 +702,6 @@ impl Writer {
                 for &(thread, family, lost, first, last) in gaps.iter().chain(&stranded) {
                     w.insert_gap(thread, family, lost, first, last)?;
                     tally.rows += 1;
-                }
-                if sample {
-                    w.sample(&mut tally)?;
                 }
                 Ok(tally)
             });
@@ -758,6 +780,7 @@ impl Writer {
             }
             let name = entry.name();
             let first = self.clock.at(entry.first);
+            let exited = entry.exited_at().map(|at| self.clock.at(at));
             let written = put(
                 &mut self.stmts.thread,
                 &[
@@ -765,6 +788,7 @@ impl Writer {
                     I(entry.os_tid.into()),
                     T(&name),
                     I(first),
+                    opt(exited),
                 ],
             );
             if let Err(error) = written {
@@ -823,7 +847,13 @@ impl Writer {
                 first,
             } => put(
                 &mut s.thread,
-                &[I(id.into()), I(os_tid.into()), T(&name), I(c.at(first))],
+                &[
+                    I(id.into()),
+                    I(os_tid.into()),
+                    T(&name),
+                    I(c.at(first)),
+                    Null,
+                ],
             )?,
             Record::Tick(k) => put(
                 &mut s.tick,
@@ -1064,36 +1094,35 @@ impl Writer {
         )
     }
 
-    /// One `samples` row and a `thread_samples` row per thread.
-    fn sample(&mut self, tally: &mut Tally) -> Result<(), String> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let (gdi, user) = crate::native::gui_handles();
-        let (working_set, private) = memory();
-        let gauges = &super::GAUGES;
+    /// One `samples` row and its `thread_samples` rows.
+    fn insert_sample(&mut self, sample: &Sample, tally: &mut Tally) -> Result<(), String> {
         put(
             &mut self.stmts.sample,
             &[
-                I(self.clock.now()),
-                I(gdi.into()),
-                I(user.into()),
-                u(working_set),
-                u(private),
-                u(gauges.effects_queued.load(Relaxed)),
-                u(gauges.workers_running.load(Relaxed)),
-                u(gauges.raster_backlog.load(Relaxed)),
-                u(gauges.storage_queued.load(Relaxed)),
+                I(self.clock.at(sample.at)),
+                I(sample.gdi_handles.into()),
+                I(sample.user_handles.into()),
+                u(sample.working_set),
+                u(sample.private_bytes),
+                u(sample.effects_queued),
+                u(sample.workers_running),
+                u(sample.raster_backlog),
+                u(sample.storage_queued),
+                u(sample.roc_live_bytes),
+                u(sample.roc_peak_bytes),
+                u(sample.threads_live),
+                u(sample.recorder_bytes),
+                u(sample.backlog_bytes),
             ],
         )?;
-        let sample = self.db.last_insert_rowid();
+        let id = self.db.last_insert_rowid();
         tally.rows += 1;
         tally.samples += 1;
-        for entry in self.shared.threads() {
-            if let Some((user, kernel)) = entry.handle.as_ref().and_then(|h| h.cpu_ns())
-                && (self.threads_written.contains(&entry.id) || tally.threads.contains(&entry.id))
-            {
+        for &(thread, user, kernel) in &sample.threads {
+            if self.threads_written.contains(&thread) || tally.threads.contains(&thread) {
                 put(
                     &mut self.stmts.thread_sample,
-                    &[I(sample), I(entry.id.into()), u(user), u(kernel)],
+                    &[I(id), I(thread.into()), u(user), u(kernel)],
                 )?;
                 tally.rows += 1;
             }
@@ -1125,7 +1154,10 @@ impl Writer {
         let started = Instant::now();
         let mut chunks = chunks;
         chunks.extend(self.shared.close());
-        self.batch(chunks, true, Some(crate::work::ticks()));
+        // The last sample shows the process as recording ended.
+        drop(self.sampler.take());
+        self.shared.queue_sample(sampler::take(&self.shared));
+        self.batch(chunks, Some(crate::work::ticks()));
         if let Err(error) = self.finalize(stop) {
             self.fail(error);
         }
@@ -1164,10 +1196,8 @@ impl Writer {
         };
         let writer_cpu = self
             .own
-            .handle
-            .as_ref()
-            .and_then(|handle| handle.cpu_ns())
-            .map(|(user, kernel)| (user + kernel) as i64);
+            .cpu_ns()
+            .map(|(user, kernel, _)| (user + kernel) as i64);
         let omitted: Vec<u64> = Family::ALL
             .iter()
             .map(|&family| {
@@ -1266,13 +1296,24 @@ impl Writer {
                 &[T(family.name()), T(status), T(&reason), u(rows), u(lost)],
             )?;
         }
+        let samples_lost = self.shared.samples_lost();
         let (status, reason) = match &failed {
             Some(error) => ("partial", format!("the recorder failed: {error}")),
+            None if samples_lost > 0 => (
+                "partial",
+                format!("{samples_lost} samples were dropped while the writer was behind"),
+            ),
             None => ("complete", "sampled every 100 ms".into()),
         };
         put(
             &mut self.stmts.status,
-            &[T("samples"), T(status), T(&reason), u(self.samples), u(0)],
+            &[
+                T("samples"),
+                T(status),
+                T(&reason),
+                u(self.samples),
+                u(samples_lost),
+            ],
         )
     }
 }
@@ -1314,32 +1355,6 @@ fn set_priority(pressed: bool) {
     };
     // SAFETY: The pseudo-handle names this thread.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-}
-
-/// Working set and private bytes, or zeros when Windows will not say.
-fn memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: The record is writable, its size is passed with it, and the
-    // _EX layout begins with PROCESS_MEMORY_COUNTERS.
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
-            counters.cb,
-        )
-    };
-    if ok != 0 {
-        (counters.WorkingSetSize as u64, counters.PrivateUsage as u64)
-    } else {
-        (0, 0)
-    }
 }
 
 /// e.g. "10.0.26100.2605 24H2", from the registry, which unlike

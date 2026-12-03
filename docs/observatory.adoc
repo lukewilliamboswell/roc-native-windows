@@ -130,7 +130,7 @@ Each level records the tables of the levels below it.
 |===
 |Level |Adds
 
-|`summary` |`ticks`, `turns`, `syncs`, `sync_work`, `findings`, `logs`, `spec_steps`, and the writer's `samples` and `thread_samples`.
+|`summary` |`ticks`, `turns`, `syncs`, `sync_work`, `findings`, `logs`, `spec_steps`, and the sampler's `samples` and `thread_samples`.
 |`standard` |`effects`, `spans` and `input`. Window messages that take over 1 ms are recorded as `message` spans.
 |`full` |`messages`, `native_calls`, `commands` and `allocations`: every message the host's message loop dispatches, every counted Win32 call, view command opcode and Roc allocator call.
 |===
@@ -149,8 +149,10 @@ thread copies each detail record into its own buffer without taking a
 lock, and each summary record or `effects` row into a separate 8 MiB
 summary buffer that all threads share. The `roc-observe` writer thread,
 at below-normal priority, batches both into SQLite transactions of at
-most 4 MiB of detail, writing the summary records first in each. The writer also
-samples the process every 100 ms.
+most 4 MiB of detail, writing the summary records first in each. A
+separate `roc-observe-sampler` thread samples the process every 100 ms
+and queues each sample for the writer, so a writer that falls behind
+delays samples but never leaves a hole in them.
 
 The app never waits for the recorder. When a buffer is full, the host
 drops the record and counts it, and the capture says how many it lost.
@@ -171,8 +173,9 @@ is waiting it runs at normal priority until it has caught up, so busy
 app threads cannot starve it. `full` detail records every Roc allocator
 call, and a busy app makes hundreds of thousands a second in bursts, so
 its buffer defaults to 256 MiB rather than 16 MiB. A smaller buffer at
-`full` detail loses allocations in a burst. The memory the buffer holds
-shows in the capture's own `samples` as private bytes.
+`full` detail loses allocations in a burst. The memory the buffers hold
+is in each sample's `recorder_bytes`, so it can be told apart from the
+app's.
 
 The index that matches an allocation to its free
 (`allocations_by_address`) is built when the capture is finalized,
@@ -193,7 +196,7 @@ refer to. `host/src/observe/schema.sql` defines every column.
 |Table |Holds
 
 |`metadata` |Key and value pairs: the host and wire versions, the app, the build kind, the OS build, the detail level, the limits, the clock frequency, `final_state` and `clean_shutdown`.
-|`threads` |Each thread that recorded: `ui`, `roc-effect`, `roc-image-prepare`, `roc-windows-shader-assets`, `roc-windows-d3d11`, `roc-storage`, `roc-save` and `roc-observe`.
+|`threads` |Each thread that recorded: `ui`, `roc-effect`, `roc-image-prepare`, `roc-windows-shader-assets`, `roc-windows-d3d11`, `roc-storage`, `roc-save` and `roc-observe`, and `exited_ns`, when a sample found it exited. An exited thread is sampled no more.
 |`ticks` |One row per unit of UI-thread work: a pump tick (`poll`), or a delivery (`deliver`), paint (`paint`) or other sync, such as a resize (`other`), outside one. The time in its turns, applies, syncs, layout, arrange and paint, its command bytes, effects, image jobs and Roc allocation.
 |`turns` |One row per Roc turn: its kind, the node and handler of the event, the effect it answered, payload and command bytes, time and allocation.
 |`syncs`, `sync_work` |One row per native sync, with the nodes it changed and up to eight of their tag paths, and its work counters by `expect-work` name.
@@ -201,7 +204,7 @@ refer to. `host/src/observe/schema.sql` defines every column.
 |`effects` |Each effect's lifecycle: requested, queued, started, progress, completed, delivered, cancelled or timed out. A completed `ok` means the effect produced an answer, which may itself be an error the app handles. Other outcomes are `refused`, `unavailable`, `cancelled`, and `error` for timers. A timed-out job records `completed` `cancelled` when its thread returns.
 |`spans` |Timed phases on any thread: `effect-job` for effect jobs, `roc-work` for Roc worker jobs, `raster-decode`, `shader-render`, `storage-write` and `save-job`. `arg` is the effect id for jobs and the message id for `message` spans.
 |`input` |Each key and mouse message: when it arrived, the turn and sync it caused and when it was painted. The turn is the next event turn after the message, so latency is approximate when inputs queue up. An input whose turn never syncs is written after 1 s with no paint time.
-|`samples`, `thread_samples` |GDI and USER handles, working set, private bytes, queue depths and each thread's CPU time, every 100 ms.
+|`samples`, `thread_samples` |GDI and USER handles, working set, private bytes, queue depths and each running thread's CPU time, every 100 ms. Each sample also splits private bytes: the live and peak Roc heap (`roc_live_bytes`, `roc_peak_bytes`), the recorder's own buffers (`recorder_bytes`, of which `recorder_backlog_bytes` waits to be written), and `threads_live`, the recorded threads still running. `resources.sql` shows the split over time.
 |`logs` |`dbg` output, failed `expect` messages, crash messages and recorder notices.
 |`messages`, `native_calls`, `commands`, `allocations` |The `full` level's rows.
 |`spec_steps`, `spec_step_work`, `spec_step_spans` |Scenario runs only: each measured spec step's work, span times and handle counts. See xref:spec-runner.adoc#work-report[Read the work report].
@@ -258,7 +261,7 @@ Times are milliseconds with two decimals. Percentiles are nearest rank.
 |`input_latency.sql` |Input to paint, p50 and p95 by message, and the slowest inputs with the turns they caused.
 |`allocations.sql` |Allocation per handler and the live Roc heap over time, plus realloc copies and size classes at `full`.
 |`native.sql` |Win32 calls by counter, per sync and per window, and window message time, at `full`.
-|`resources.sql` |GDI and USER handle and memory trends, for leaks.
+|`resources.sql` |GDI and USER handle and memory trends, for leaks, and how private bytes split between the Roc heap, the recorder and the rest.
 |`spec_steps.sql` |Each measured spec step's work and span times.
 |`compare.sql` |Two captures side by side.
 |===

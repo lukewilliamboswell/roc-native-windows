@@ -48,7 +48,9 @@ CREATE TABLE threads (
     id INTEGER PRIMARY KEY,
     os_tid INTEGER NOT NULL,
     name TEXT NOT NULL,
-    first_ns INTEGER NOT NULL
+    first_ns INTEGER NOT NULL,
+    -- When a sample first found the thread exited; NULL while it ran.
+    exited_ns INTEGER
 );
 
 -- One UI-thread unit of work: a pump tick, or a delivery or paint that ran
@@ -182,7 +184,11 @@ CREATE TABLE input (
 );
 CREATE INDEX input_by_received ON input (received_ns);
 
--- Periodic process samples, taken by the writer thread.
+-- Process samples every 100 ms, taken by the roc-observe-sampler thread
+-- whether or not the writer keeps up. private_bytes splits into the live
+-- Roc heap (roc_live_bytes), the recorder's own buffers (recorder_bytes,
+-- of which recorder_backlog_bytes is waiting to be written) and the rest.
+-- threads_live counts threads that recorded and have not exited.
 CREATE TABLE samples (
     id INTEGER PRIMARY KEY,
     ts_ns INTEGER NOT NULL,
@@ -193,7 +199,12 @@ CREATE TABLE samples (
     effects_queued INTEGER NOT NULL,
     workers_running INTEGER NOT NULL,
     raster_backlog INTEGER NOT NULL,
-    storage_queued INTEGER NOT NULL
+    storage_queued INTEGER NOT NULL,
+    roc_live_bytes INTEGER NOT NULL,
+    roc_peak_bytes INTEGER NOT NULL,
+    threads_live INTEGER NOT NULL,
+    recorder_bytes INTEGER NOT NULL,
+    recorder_backlog_bytes INTEGER NOT NULL
 );
 CREATE INDEX samples_by_ts ON samples (ts_ns);
 
