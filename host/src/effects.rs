@@ -8,6 +8,7 @@ mod http;
 mod http_policy;
 mod images;
 mod pickers;
+mod pool;
 mod storage;
 mod system;
 mod workers;
@@ -67,7 +68,7 @@ fn lower_worker_thread_priority() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }
-/// The most effect threads alive at once. A cancelled job gives back its
+/// The most effect jobs running at once. A cancelled job gives back its
 /// admission slot at once, but a native call that ignores its stop flag
 /// keeps its thread until it returns; this bounds those threads.
 const MAX_THREADS: usize = 128;
@@ -659,7 +660,7 @@ pub(crate) struct Effects {
     complete: mpsc::Sender<Completion>,
     completed: mpsc::Receiver<Completion>,
     flights: HashMap<u32, Flight>,
-    /// Live effect threads, cancelled or not.
+    /// Jobs running on effect threads, cancelled or not.
     running: Arc<AtomicUsize>,
     /// Jobs holding an admission slot: started and neither finished nor
     /// cancelled.
@@ -688,6 +689,8 @@ pub(crate) struct Effects {
     /// Effect kinds by id, kept only while the observatory records, for
     /// the lifecycle rows written after `start` returns.
     kinds: HashMap<u32, u16>,
+    /// The threads jobs run on, reused from one job to the next.
+    pool: pool::Pool,
 }
 
 impl Effects {
@@ -719,6 +722,7 @@ impl Effects {
             spec: None,
             request: None,
             kinds: HashMap::new(),
+            pool: pool::Pool::new(lower_worker_thread_priority),
         })
     }
 
@@ -1202,11 +1206,9 @@ impl Effects {
             let token = Arc::clone(&cancelled);
             let sender = self.complete.clone();
             let fallback = options.unavailable.clone();
-            if std::thread::Builder::new()
-                .name("roc-effect".into())
-                .stack_size(8 << 20)
-                .spawn(move || {
-                    lower_worker_thread_priority();
+            if self
+                .pool
+                .run(move || {
                     let mut guard = WorkerGuard {
                         id,
                         kind,
@@ -3059,6 +3061,42 @@ mod tests {
         }
         assert!(effects.idle());
         assert_eq!(effects.workers_live.load(Ordering::Acquire), 0);
+    }
+
+    // workers-2: an observatory capture of a large app showed 90
+    // `roc-effect` threads for 90 jobs, never more than 20 at once: every
+    // job spawned a thread and its 8 MiB stack reservation, and left a
+    // `threads` row and a sampling handle behind it.
+    #[test]
+    fn many_worker_jobs_reuse_a_bounded_set_of_threads() {
+        const LIMIT: usize = 4;
+        const JOBS: u32 = 200;
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.spec = Some(SpecState::new(spec_options(LIMIT)));
+        let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        for id in 1..=JOBS {
+            let seen = Arc::clone(&seen);
+            effects.request = Some((id, WORKER_KIND));
+            effects.spawn(id, work_options(), move |_, _| {
+                seen.lock().unwrap().insert(std::thread::current().id());
+                std::thread::sleep(Duration::from_micros(200));
+                Outcome::Bytes(vec![id as u8])
+            });
+        }
+        assert_eq!(
+            answers(&mut effects, &receive, JOBS as usize).len(),
+            JOBS as usize
+        );
+        let threads = seen.lock().unwrap().len();
+        // A thread finishing a job is briefly neither busy nor idle, so a
+        // job started in that moment may get a new thread; a few spares
+        // absorb it from then on.
+        assert!(
+            threads <= 2 * LIMIT,
+            "{JOBS} jobs ran on {threads} threads with {LIMIT} admitted at once"
+        );
+        assert!(effects.pool.threads() <= 2 * LIMIT);
     }
 
     #[test]
