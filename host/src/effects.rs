@@ -354,9 +354,20 @@ impl ModalDialog {
         }
     }
 
+    /// What the user would see, for errors that refuse to show it.
+    pub(crate) fn describe(&self) -> &'static str {
+        match self {
+            Self::Open { .. } | Self::OpenAsk { .. } => "file picker",
+            Self::Folder { .. } | Self::FolderAsk { .. } => "folder picker",
+            Self::Save { .. } => "Save As dialog",
+            Self::SaveError { .. } => "save error message box",
+        }
+    }
+
     /// Run a modal shell dialog on the UI thread with no `App` borrow held,
     /// so paint, resize, timer, and sibling-window messages stay responsive.
     pub(crate) fn run(self) -> Result<ModalOutcome> {
+        modal_ui_allowed(self.describe())?;
         if let Self::SaveError { owner, message } = self {
             show_save_error(owner, &message);
             return Ok(ModalOutcome::Canceled);
@@ -475,7 +486,56 @@ impl ModalDialog {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static MODAL_UI_OPT_IN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The one gate in front of every real modal shell UI: the file, folder, and
+/// Save As pickers and the save-error message box. A spec run never shows
+/// one, since nobody is there to answer it. A unit test panics unless it
+/// opted in with [`allow_modal_ui_for_test`], so a stray dialog fails loudly
+/// instead of blocking the test binary forever.
+pub(crate) fn modal_ui_allowed(what: &str) -> Result<()> {
+    #[cfg(test)]
+    if !MODAL_UI_OPT_IN.get() {
+        if std::thread::panicking() {
+            return Err(format!("real modal UI in unit test: {what}"));
+        }
+        panic!("real modal UI in unit test: {what}");
+    }
+    if crate::spec_active() {
+        return Err(format!(
+            "a spec run reached a native {what};              answer pickers with (files …) or (folder …) instead"
+        ));
+    }
+    Ok(())
+}
+
+/// Lets real modal UI show on this thread until the guard drops. Only a
+/// test that drives the shell dialog itself (and is `#[ignore]`d) uses it.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn allow_modal_ui_for_test() -> ModalUiOptIn {
+    MODAL_UI_OPT_IN.set(true);
+    ModalUiOptIn(())
+}
+
+#[cfg(test)]
+pub(crate) struct ModalUiOptIn(());
+
+#[cfg(test)]
+impl Drop for ModalUiOptIn {
+    fn drop(&mut self) {
+        MODAL_UI_OPT_IN.set(false);
+    }
+}
+
 fn show_save_error(owner: HWND, message: &str) {
+    if let Err(refused) = modal_ui_allowed("save error message box") {
+        eprintln!("{refused}: {message}");
+        return;
+    }
     // The owner may have closed while the copy ran; an unowned
     // message box still tells the user the file was not saved.
     // SAFETY: IsWindow accepts any handle value, including stale ones.
@@ -3042,5 +3102,34 @@ mod tests {
         assert!(files::resolve(token).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[should_panic(expected = "real modal UI in unit test: save error message box")]
+    fn unit_tests_panic_before_showing_real_modal_ui() {
+        let dialog = ModalDialog::SaveError {
+            owner: null_mut(),
+            message: "disk full".into(),
+        };
+        let _ = dialog.run();
+    }
+
+    #[test]
+    fn spec_runs_refuse_real_modal_ui_even_when_a_test_opts_in() {
+        register_files_for_tests();
+        let _allowed = allow_modal_ui_for_test();
+        crate::set_spec_active(true);
+        let refused = ModalDialog::Folder {
+            owner: null_mut(),
+            node: 1,
+            handler: 2,
+        }
+        .run();
+        crate::set_spec_active(false);
+        let Err(error) = refused else {
+            panic!("a spec run must never show a folder picker");
+        };
+        assert!(error.contains("folder picker"), "{error}");
+        assert!(error.contains("(files …) or (folder …)"), "{error}");
     }
 }

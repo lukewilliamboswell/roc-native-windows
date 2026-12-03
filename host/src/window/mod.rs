@@ -270,7 +270,7 @@ impl App {
                     eprintln!("spec save failed: {message}");
                 }
             } else {
-                self.queue_dialog(dialog);
+                self.queue_dialog(dialog)?;
             }
         }
         let (images, resized) = self.rasters.poll()?;
@@ -446,7 +446,7 @@ impl App {
                             .effects
                             .prepare_picker(id, kind, owner, &handles, &mut body)?
                         {
-                            self.queue_dialog(dialog);
+                            self.queue_dialog(dialog)?;
                         }
                     } else {
                         self.effects
@@ -480,7 +480,7 @@ impl App {
                                 .effects
                                 .prepare_save(owner, handles[0], start, length, name)?
                             {
-                                self.queue_dialog(dialog);
+                                self.queue_dialog(dialog)?;
                             }
                         }
                         102 => self.surface.set_legacy_title(body.str()?),
@@ -896,7 +896,7 @@ impl App {
                         handler: listener.handler,
                         multiple,
                         filters,
-                    });
+                    })?;
                 }
                 return Ok(());
             }
@@ -910,7 +910,7 @@ impl App {
                         owner,
                         node,
                         handler: listener.handler,
-                    });
+                    })?;
                 }
                 return Ok(());
             }
@@ -919,15 +919,25 @@ impl App {
         self.control_event(key, event_name, value)
     }
 
-    fn queue_dialog(&mut self, dialog: crate::effects::ModalDialog) {
+    /// Queue a real modal shell dialog. A driven (spec or scenario) app never
+    /// shows one: the step that reached it fails instead of blocking the run
+    /// on a picker nobody will answer.
+    fn queue_dialog(&mut self, dialog: crate::effects::ModalDialog) -> Result<()> {
         if self.exited() {
-            return;
+            return Ok(());
+        }
+        if self.driven {
+            return Err(format!(
+                "a spec step (such as press-enter) reached a native {};                  answer pickers with (files …) or (folder …) instead",
+                dialog.describe()
+            ));
         }
         self.dialogs.push_back(dialog);
         if !self.dialog_active {
             // SAFETY: The pump HWND is live for the lifetime of `App`.
             unsafe { PostMessageW(self.pump.0, DIALOG_EVENTS, 0, 0) };
         }
+        Ok(())
     }
 
     fn queue_menu(&mut self, menu: PendingMenu) {
@@ -3817,6 +3827,53 @@ mod turn_tests {
     }
 
     #[test]
+    fn driven_press_enter_on_picker_buttons_fails_instead_of_showing_a_picker() {
+        use crate::spec::plan::Step;
+        use crate::wire_builder::Commands;
+
+        crate::effects::register_files_for_tests();
+        let (mut app, _send) = scripted_app();
+        assert!(app.driven);
+        let pump = app.pump.0;
+        while take_posted_dialog_event(pump) {}
+
+        // A window default makes Enter resolve to the focused picker button,
+        // the path that used to queue a real IFileOpenDialog.
+        let mut cmds = Commands::new();
+        cmds.element(501, 3, 0, "ui-file-button")
+            .listen(501, 11, "change")
+            .text(502, 501, 0, "Import")
+            .element(503, 3, 0, "ui-folder-button")
+            .listen(503, 12, "change")
+            .text(504, 503, 0, "Choose Folder")
+            .element(505, 3, 0, "ui-button")
+            .attr(505, "window-default", Some("true"))
+            .listen(505, 13, "click")
+            .text(506, 505, 0, "Save");
+        let mut batch = vec![0];
+        batch.extend_from_slice(cmds.bytes());
+        app.apply(&batch).unwrap();
+
+        for (role, name, what) in [
+            ("file-button", "Import", "file picker"),
+            ("folder-button", "Choose Folder", "folder picker"),
+        ] {
+            let error = app
+                .spec_step(&Step {
+                    line: 1,
+                    column: 1,
+                    command: "press-enter",
+                    args: vec!["1", role, name],
+                })
+                .expect_err("press-enter on a picker button must fail in a driven app");
+            assert!(error.contains(what), "{error}");
+            assert!(error.contains("(files …) or (folder …)"), "{error}");
+            assert!(app.dialogs.is_empty());
+            assert!(!take_posted_dialog_event(pump));
+        }
+    }
+
+    #[test]
     fn selected_surface_never_stays_on_modal_blocked_owner() {
         use crate::wire_builder::Commands;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -4027,13 +4084,17 @@ mod turn_tests {
     #[test]
     fn queued_modal_dialogs_clear_on_exit_and_never_run_after_exit() {
         let (mut app, _send) = scripted_app();
+        // Only an interactive app queues real dialogs; none of them runs here,
+        // and the unit-test modal guard would panic if one did.
+        app.driven = false;
         let pump = app.pump.0;
         app.queue_dialog(crate::effects::ModalDialog::OpenAsk {
             owner: null_mut(),
             id: 7,
             multiple: false,
             filters: Vec::new(),
-        });
+        })
+        .unwrap();
         assert_eq!(app.dialogs.len(), 1);
 
         // Exiting clears any queued modal dialogs and blocks queuing new ones.
@@ -4048,7 +4109,8 @@ mod turn_tests {
             id: 8,
             multiple: false,
             filters: Vec::new(),
-        });
+        })
+        .unwrap();
         assert!(app.dialogs.is_empty());
 
         // Even if a stale dialog were present when DIALOG_EVENTS runs after exit,

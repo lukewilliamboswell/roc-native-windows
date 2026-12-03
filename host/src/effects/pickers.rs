@@ -205,6 +205,7 @@ enum Choice {
 }
 
 fn show(owner: HWND, dialog: &IFileDialog, kind: Kind) -> crate::Result<Option<Choice>> {
+    crate::effects::modal_ui_allowed("shell file dialog")?;
     let selection = Rc::new(RefCell::new(None));
     let events: IFileDialogEvents = DialogEvents {
         owner,
@@ -360,6 +361,9 @@ fn dialog_error(error: Error) -> String {
 }
 
 fn message_box(owner: HWND, title: &str, text: &str, style: u32) -> i32 {
+    if crate::effects::modal_ui_allowed("message box").is_err() {
+        return 0;
+    }
     let title = title.encode_utf16().chain([0]).collect::<Vec<_>>();
     let text = text.encode_utf16().chain([0]).collect::<Vec<_>>();
     // SAFETY: Both UTF-16 strings stay live through the owned modal dialog.
@@ -784,6 +788,7 @@ mod tests {
     #[test]
     #[ignore = "opens real Shell dialogs, which need an interactive desktop session"]
     fn common_item_dialog_confirms_and_cancels_through_the_shell() {
+        let _modal = crate::effects::allow_modal_ui_for_test();
         use std::io::Write;
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::UI::Shell::SHCreateItemFromParsingName;
