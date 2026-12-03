@@ -17,16 +17,17 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     CombineRgn, CreateFontIndirectW, CreateRectRgn, CreateRectRgnIndirect, CreateSolidBrush,
     DT_CALCRECT, DeleteObject, DrawTextW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, LOGFONTW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RGN_OR, RedrawWindow,
+    InvalidateRect, LOGFONTW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RGN_OR,
+    RedrawWindow,
 };
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GWL_STYLE, GetParent,
     GetWindowLongPtrW, SCROLLINFO, SW_ERASE, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN,
-    SWP_DEFERERASE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, ScrollWindowEx, SendMessageW, SetPropW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WM_SETFONT, WM_SETREDRAW, WS_VISIBLE,
+    SWP_DEFERERASE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ScrollWindowEx, SendMessageW, SetPropW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WM_SETFONT, WM_SETREDRAW, WS_VISIBLE,
 };
 use windows_sys::core::PCWSTR;
 
@@ -118,7 +119,15 @@ pub(crate) fn set_window_pos(
 
 /// Apply multiple child window moves under the same parent in a single
 /// `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos` transaction,
-/// falling back to direct `SetWindowPos` if Windows cannot extend the HDWP.
+/// falling back to direct `SetWindowPos` if Windows cannot build the HDWP.
+///
+/// `DeferWindowPos` refuses `SWP_DEFERERASE` with `ERROR_INVALID_PARAMETER`,
+/// so a batch asking for it used to fail on its first move and fall back to
+/// one `SetWindowPos` per window, each about three times the cost of its
+/// share of a batch. A deferred move instead goes with `SWP_NOREDRAW`, and
+/// one `RedrawWindow` afterwards invalidates and erases the places those
+/// windows left and took, with their frames, for `WM_PAINT`: what
+/// `SWP_DEFERERASE` leaves pending, with nothing painted inside the call.
 pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
     if moves.is_empty() {
         return;
@@ -145,9 +154,26 @@ pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
     for m in moves {
         record_window_pos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
     }
-    // SAFETY: Caller guarantees every HWND in `moves` shares one live parent on this thread.
-    let mut hdwp = unsafe { BeginDeferWindowPos(moves.len() as i32) };
-    if hdwp.is_null() {
+    // The places the deferred-erase moves leave and take, to invalidate.
+    let mut parts = Vec::new();
+    let mut redrawn = Vec::new();
+    let batch: Vec<WindowPosMove> = moves
+        .iter()
+        .map(|m| {
+            if m.flags & SWP_DEFERERASE == 0 {
+                return *m;
+            }
+            if style_visible(m.hwnd) {
+                parts.push(rect_in_parent(m.hwnd));
+            }
+            redrawn.push(m.hwnd);
+            WindowPosMove {
+                flags: m.flags & !SWP_DEFERERASE | SWP_NOREDRAW,
+                ..*m
+            }
+        })
+        .collect();
+    if !defer(&batch) {
         for m in moves {
             // SAFETY: Live HWNDs on this thread.
             unsafe {
@@ -156,34 +182,41 @@ pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
         }
         return;
     }
-    for (index, m) in moves.iter().enumerate() {
-        // SAFETY: `hdwp` is valid and every HWND shares one live parent on this thread.
-        let next =
-            unsafe { DeferWindowPos(hdwp, m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags) };
-        if next.is_null() {
-            // On failure Windows invalidates `hdwp`; apply remaining moves directly.
-            for rest in &moves[index..] {
-                // SAFETY: Live HWNDs on this thread.
-                unsafe {
-                    SetWindowPos(
-                        rest.hwnd,
-                        rest.after,
-                        rest.x,
-                        rest.y,
-                        rest.width,
-                        rest.height,
-                        rest.flags,
-                    );
-                }
-            }
-            return;
+    parts.extend(
+        redrawn
+            .into_iter()
+            .filter(|&hwnd| style_visible(hwnd))
+            .map(rect_in_parent),
+    );
+    // SAFETY: The windows share one live parent on this thread.
+    let parent = unsafe { GetParent(moves[0].hwnd) };
+    // A hidden parent, or one whose painting is suspended, paints nothing
+    // now and everything when it shows or resumes.
+    if !parts.is_empty() && !parent.is_null() && style_visible(parent) {
+        redraw_parts(
+            parent,
+            &parts,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+    }
+}
+
+/// Apply `moves` in one `DeferWindowPos` transaction, or say it failed. A
+/// failed `DeferWindowPos` destroys the HDWP with every move deferred so
+/// far, so none of them has happened.
+fn defer(moves: &[WindowPosMove]) -> bool {
+    // SAFETY: Caller guarantees every HWND in `moves` shares one live parent on this thread.
+    let mut hdwp = unsafe { BeginDeferWindowPos(moves.len() as i32) };
+    for m in moves {
+        if hdwp.is_null() {
+            return false;
         }
-        hdwp = next;
+        // SAFETY: `hdwp` is valid and every HWND shares one live parent on this thread.
+        hdwp =
+            unsafe { DeferWindowPos(hdwp, m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags) };
     }
     // SAFETY: `hdwp` is a live handle returned by BeginDeferWindowPos/DeferWindowPos.
-    unsafe {
-        EndDeferWindowPos(hdwp);
-    }
+    !hdwp.is_null() && unsafe { EndDeferWindowPos(hdwp) } != 0
 }
 
 /// Hide the visible windows among `hwnds` without erasing or painting
@@ -376,7 +409,6 @@ fn resume(hwnd: HWND, was: RECT) {
 /// A held window keeps its suspended state through a move: showing it
 /// would set `WS_VISIBLE` while its painting is still off.
 fn unless_held(hwnd: HWND, flags: u32) -> u32 {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW;
     if flags & SWP_SHOWWINDOW != 0 && held(hwnd) {
         flags & !SWP_SHOWWINDOW
     } else {
@@ -389,7 +421,6 @@ fn unless_held(hwnd: HWND, flags: u32) -> u32 {
 /// do the painting. Counted as `redraw-bulk`, not `redraw-all`, so the
 /// budget sentry does not take it for a stray whole-window repaint.
 pub(crate) fn redraw_bulk(hwnd: HWND) -> bool {
-    use windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE;
     touch(Op::RedrawBulk, hwnd as usize);
     // SAFETY: Null update rectangle and region name the whole window.
     unsafe {
@@ -791,5 +822,156 @@ mod tests {
         });
         assert_eq!(work.get(Op::Invalidate), 2);
         assert_eq!(work.get(Op::InvalidateErase), 0);
+    }
+
+    thread_local! {
+        /// The position and paint messages the logged windows received.
+        static POSITIONS: RefCell<Vec<(usize, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "system" fn log_positions(
+        hwnd: HWND,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        _: usize,
+        _: usize,
+    ) -> isize {
+        use windows_sys::Win32::UI::Shell::DefSubclassProc;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WM_ERASEBKGND, WM_NCPAINT, WM_PAINT, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+        };
+        if matches!(
+            message,
+            WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED | WM_ERASEBKGND | WM_NCPAINT | WM_PAINT
+        ) {
+            POSITIONS.with(|log| log.borrow_mut().push((hwnd as usize, message)));
+        }
+        // SAFETY: Forwards the message this subclass received.
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+
+    // A batch of sibling moves that defers erasing used to fail its first
+    // DeferWindowPos, which refuses SWP_DEFERERASE, and fall back to one
+    // SetWindowPos per window: each window heard WM_WINDOWPOSCHANGED before
+    // the next heard WM_WINDOWPOSCHANGING. The observatory saw a tab switch
+    // spend 50 ms showing 130 controls that way. In one transaction every
+    // window hears of its move before any moves, nothing erases or paints
+    // inside the call, and what moved, showed and hid is left invalid for
+    // WM_PAINT.
+    #[test]
+    fn sibling_moves_apply_in_one_transaction_and_paint_nothing() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CombineRgn, DeleteObject, GetUpdateRect, GetUpdateRgn, RGN_AND, ValidateRect,
+        };
+        use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+        };
+        let host = TestHost::mount(LIGHT, |_| {});
+        host.show();
+        let parent = host.window();
+        let class = wide("STATIC");
+        let children: Vec<HWND> = (0..4)
+            .map(|index| {
+                let style = if index == 3 { 0 } else { WS_VISIBLE };
+                let child =
+                    crate::win32::child(parent, std::ptr::null_mut(), 0, class.as_ptr(), style)
+                        .unwrap();
+                set_window_pos(
+                    child,
+                    std::ptr::null_mut(),
+                    10,
+                    10 + index * 30,
+                    100,
+                    20,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                child
+            })
+            .collect();
+        host.repaint();
+        // SAFETY: The windows are live on this thread; the subclass
+        // forwards every message and goes with each window.
+        unsafe {
+            ValidateRect(parent, null());
+            for &child in &children {
+                ValidateRect(child, null());
+                SetWindowSubclass(child, Some(log_positions), 0x5057, 0);
+            }
+        }
+        POSITIONS.with(|log| log.borrow_mut().clear());
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE;
+        let to = |hwnd, x, y, flags| WindowPosMove {
+            hwnd,
+            after: std::ptr::null_mut(),
+            x,
+            y,
+            width: 100,
+            height: 20,
+            flags,
+        };
+        let (_, work) = measure(|| {
+            apply_window_pos_batch(&[
+                to(children[0], 150, 10, flags | SWP_SHOWWINDOW),
+                to(children[1], 150, 40, flags | SWP_SHOWWINDOW),
+                to(
+                    children[2],
+                    0,
+                    0,
+                    flags | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                ),
+                to(children[3], 150, 100, flags | SWP_SHOWWINDOW),
+            ]);
+        });
+        let log = POSITIONS.with(|log| std::mem::take(&mut *log.borrow_mut()));
+        let last_changing = log
+            .iter()
+            .rposition(|&(_, message)| message == WM_WINDOWPOSCHANGING);
+        let first_changed = log
+            .iter()
+            .position(|&(_, message)| message == WM_WINDOWPOSCHANGED);
+        assert!(
+            last_changing < first_changed,
+            "the moves were not one transaction: {log:?}"
+        );
+        assert!(
+            log.iter()
+                .all(|&(_, message)| matches!(message, WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED)),
+            "erased or painted inside the batch: {log:?}"
+        );
+        work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 0), (Op::Paint, 0)]);
+        assert_eq!(rect_in_parent(children[0]).left, 150);
+        assert!(!style_visible(children[2]));
+        assert!(style_visible(children[3]));
+        // SAFETY: Live windows on this thread; the regions are deleted here.
+        unsafe {
+            for &child in [children[0], children[1], children[3]].iter() {
+                let mut rect = RECT::default();
+                assert_ne!(
+                    GetUpdateRect(child, &mut rect, 0),
+                    0,
+                    "a moved or shown window is left to repaint"
+                );
+            }
+            // The places the windows left, and the one the hidden window
+            // uncovered, are left for the parent to erase.
+            let update = CreateRectRgn(0, 0, 0, 0);
+            GetUpdateRgn(parent, update, 0);
+            for (left, top) in [(10, 10), (10, 40), (10, 70)] {
+                let place = CreateRectRgn(left, top, left + 100, top + 20);
+                let overlap = CombineRgn(place, place, update, RGN_AND);
+                DeleteObject(place);
+                assert_ne!(
+                    overlap,
+                    windows_sys::Win32::Graphics::Gdi::NULLREGION,
+                    "the place at ({left}, {top}) is left to erase"
+                );
+            }
+            DeleteObject(update);
+            for child in children {
+                DestroyWindow(child);
+            }
+        }
     }
 }
