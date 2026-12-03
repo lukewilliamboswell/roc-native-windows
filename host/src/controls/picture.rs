@@ -276,9 +276,12 @@ unsafe fn paint_image(hwnd: HWND, dc: HDC, state: &Paint, fill: bool) {
         GetClientRect(hwnd, &mut bounds);
         if fill {
             if let Some(background) = state.background {
-                let previous = SetDCBrushColor(dc, background);
-                FillRect(dc, &bounds, GetStockObject(DC_BRUSH) as HBRUSH);
-                SetDCBrushColor(dc, previous);
+                // An image on a shader backdrop blends over the backdrop.
+                if !crate::theme::ground::paint_under(hwnd, dc, bounds, background) {
+                    let previous = SetDCBrushColor(dc, background);
+                    FillRect(dc, &bounds, GetStockObject(DC_BRUSH) as HBRUSH);
+                    SetDCBrushColor(dc, previous);
+                }
             } else {
                 FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));
             }

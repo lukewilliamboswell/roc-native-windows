@@ -227,7 +227,7 @@ fn rescope(
 }
 
 /// What a window plan reads from a declaration node: every attribute but
-/// the appearance, which only the window's own sync reads, and whether it
+/// the appearance and backdrop, which only the window's own sync reads, and whether it
 /// has a close-request listener of which kind (`close_request` reads
 /// neither its handler nor its route). Tags and children are covered by
 /// the structure revision.
@@ -236,7 +236,7 @@ fn signature(tree: &Tree, key: Key) -> u64 {
     let node = tree.node(key);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (name, value) in &node.attrs {
-        if name != "appearance" {
+        if name != "appearance" && name != "backdrop" {
             (name, value).hash(&mut hasher);
         }
     }

@@ -1,4 +1,5 @@
 use crate::Result;
+use crate::backdrop::Backdrop;
 use crate::controls::progress::Progress;
 use crate::style::Appearance;
 use crate::wire::{Key, Kind, Tree};
@@ -8,6 +9,9 @@ pub(crate) struct WindowDeclaration<'a> {
     pub(crate) status: Option<StatusDeclaration<'a>>,
     pub(crate) taskbar_progress: Progress,
     pub(crate) appearance: Appearance,
+    /// Only the Windows host applies the backdrop.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) backdrop: Backdrop,
 }
 
 pub(crate) struct StatusDeclaration<'a> {
@@ -23,6 +27,7 @@ impl<'a> WindowDeclaration<'a> {
                 status: None,
                 taskbar_progress: Progress::Idle,
                 appearance: Appearance::default(),
+                backdrop: Backdrop::default(),
             });
         };
 
@@ -38,13 +43,18 @@ impl<'a> WindowDeclaration<'a> {
                 _ => return Err(format!("unexpected or repeated window declaration {tag:?}")),
             }
         }
+        let backdrop = Backdrop::parse(tree.node(wrapper).attr("backdrop").unwrap_or(""))?;
+        let mut appearance =
+            Appearance::parse(tree.node(wrapper).attr("appearance").unwrap_or(""))?;
+        appearance.material = backdrop.material;
         Ok(Self {
             content: content.ok_or("Ui.window needs a content element")?,
             status,
             taskbar_progress: Progress::parse(
                 tree.node(wrapper).attr("taskbar-progress").unwrap_or(""),
             )?,
-            appearance: Appearance::parse(tree.node(wrapper).attr("appearance").unwrap_or(""))?,
+            appearance,
+            backdrop,
         })
     }
 }

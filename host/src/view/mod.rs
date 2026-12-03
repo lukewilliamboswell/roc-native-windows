@@ -12,6 +12,7 @@ pub(crate) use layout_bridge::{far_origin, forget_far, position};
 
 use crate::Result;
 use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
+use crate::backdrop::{Backdrop, Material};
 use crate::civil::calendar::native::Origin as CalendarOrigin;
 use crate::civil::edit::{CivilEdit, Commit as CivilCommit};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
@@ -41,7 +42,7 @@ use crate::layout::{
 };
 use crate::native;
 use crate::raster::Pixels;
-use crate::shader::{self, Inputs as ShaderInputs, ShaderView};
+use crate::shader::{self, BackdropBake, Inputs as ShaderInputs, ShaderView};
 use crate::style::{
     Appearance, AppearanceFont, ButtonEmphasis, InfoBarSeverity,
     native::{FontRole, Fonts, Paint, Palette, PanelBorder, PanelSurface, StyledWindow},
@@ -1097,9 +1098,15 @@ pub(crate) struct Surface {
     font_registry: FontRegistry,
     appearance: Appearance,
     palette: Palette,
+    /// The window's declared backdrop; the palette decides whether it shows.
+    backdrop: Backdrop,
+    /// The shader backdrop's bakes while one shows.
+    bake: Option<Box<dyn BackdropBake>>,
     brushes: Brushes,
     /// The dark state last applied to the window frame.
     framed: Option<bool>,
+    /// Whether the controls are keyed over a backdrop.
+    ground_layered: bool,
     repaint: bool,
     dpi: u32,
     preferences: DisplayPreferences,
@@ -1180,8 +1187,11 @@ impl Surface {
             font_registry,
             palette,
             appearance,
+            backdrop: Backdrop::default(),
+            bake: None,
             brushes: Brushes::default(),
             framed: None,
+            ground_layered: false,
             repaint: false,
             dpi,
             preferences,
@@ -1646,7 +1656,52 @@ impl Surface {
         Some((search.frame, search.clear))
     }
 
+    /// Show the palette's ground: ask DWM for a system material or keep a
+    /// shader backdrop baking, and key every control over it.
+    pub(super) fn sync_ground(&mut self) -> Result<()> {
+        let ground = self.palette.ground();
+        theme::ground::apply(self.window, ground);
+        if ground.is_some_and(|(material, _)| material == Material::Shader) {
+            if self.bake.is_none() {
+                self.bake = Some(shader::backdrop()?);
+            }
+            self.feed_bake();
+        } else if self.bake.take().is_some() {
+            theme::ground::set_image(self.window, None);
+        }
+        let key = ground.map(|(_, key)| key);
+        if key.is_some() || self.ground_layered {
+            theme::ground::layer_children(self.window, key);
+            self.ground_layered = key.is_some();
+        }
+        Ok(())
+    }
+
+    /// Give the shader backdrop its current inputs and the client size; it
+    /// bakes again only when they changed.
+    fn feed_bake(&mut self) {
+        let Some(bake) = &mut self.bake else {
+            return;
+        };
+        bake.set_inputs(ShaderInputs::backdrop(
+            &self.assets,
+            &self.backdrop.shader,
+            &self.backdrop.parameters,
+            self.palette.dark(),
+            self.dpi as f32 / 96.0,
+        ));
+        let mut client = RECT::default();
+        // SAFETY: The window is live on this thread.
+        unsafe { GetClientRect(self.window, &mut client) };
+        bake.set_size(client.right, client.bottom);
+    }
+
     pub(crate) fn poll_shaders(&mut self) {
+        if let Some(bake) = &mut self.bake
+            && let Some(baked) = bake.poll()
+        {
+            theme::ground::set_image(self.window, baked.as_deref());
+        }
         if self.poll_views.is_empty() {
             return;
         }
@@ -2054,6 +2109,7 @@ impl Surface {
             }
         }
         self.restyle(tree)?;
+        self.sync_ground()?;
         self.dpi_changed(tree)
     }
 
@@ -2084,6 +2140,8 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         self.clear_children();
+        self.bake = None;
+        theme::ground::forget(self.window);
     }
 }
 

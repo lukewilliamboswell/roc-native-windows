@@ -40,7 +40,8 @@ Ui := [].{
 	Tokens := { window : Rgb, surface : Rgb, text : Rgb }
 
 	## The scheme picks light or dark colors. The accent applies to panels
-	## and text that opt into accent styling. Contrast themes override all.
+	## and text that opt into accent styling. The backdrop fills the window
+	## behind its content. Contrast themes override all.
 	AppearanceProps := {
 		scheme : [FollowSystem, Light, Dark] ?? FollowSystem,
 		accent : [SystemAccent, CustomAccent(Rgb)] ?? SystemAccent,
@@ -49,7 +50,21 @@ Ui := [].{
 		font : TextFont ?? SystemFont,
 		border : [SystemBorder, AccentBorder, CustomBorder(Rgb), NoBorder] ?? SystemBorder,
 		corners : [SystemCorners, Rounded, SmallRounded, Square] ?? SystemCorners,
+		backdrop : Backdrop ?? Solid,
 	}
+
+	## What shows behind a window's content: the palette's window color,
+	## a Windows 11 system material, or a packaged pixel shader baked once
+	## per size, scheme or parameter change. Text, transparent panels and
+	## the window ground show it; cards, fields and controls stay opaque.
+	## Windows 10, contrast themes and a missing Direct3D device fall back
+	## to the solid window color.
+	Backdrop : [Solid, Mica, MicaAlt, Acrylic, ShaderBackdrop(ShaderBackdropProps)]
+
+	## A precompiled ps_5_0 shader (`Win.asset(...)`) and its `b0` scalars.
+	## The host also fills `width`, `height`, `aspect`, `scale` and `dark`
+	## when the shader declares them and the parameters leave them out.
+	ShaderBackdropProps := { shader : Str, parameters : List(ShaderParameter) ?? [] }
 
 	WindowTitle := [AppTitle, Title(Str)]
 
@@ -76,6 +91,7 @@ Ui := [].{
 		}
 		attrs = [
 			Engine.attr_s("appearance", props.appearance.map(appearance_word)),
+			Engine.attr_s("backdrop", props.appearance.map(|appearance| backdrop_word(appearance.backdrop))),
 			Engine.attr_s("taskbar-progress", props.taskbar_progress.map(progress_word)),
 			Engine.attr_s("window-title", props.title.map(window_title)),
 			Engine.attr(
@@ -2427,6 +2443,24 @@ appearance_word = |appearance| {
 	}
 }
 
+## Encode a backdrop as `solid`, `mica`, `mica-alt`, `acrylic`, or
+## `shader`, the asset path and the shader parameter lines, each on its
+## own line. The appearance word leaves it out, so a parameter change
+## bakes again without restyling the window.
+backdrop_word : Ui.Backdrop -> Str
+backdrop_word = |backdrop| match backdrop {
+	Solid => "solid"
+	Mica => "mica"
+	MicaAlt => "mica-alt"
+	Acrylic => "acrylic"
+	ShaderBackdrop(props) =>
+		if props.parameters.is_empty() {
+			"shader\n${props.shader}"
+		} else {
+			"shader\n${props.shader}\n${shader_parameters(props.parameters)}"
+		}
+}
+
 button_emphasis_word : Ui.ButtonEmphasis -> Str
 button_emphasis_word = IconInternal.button_emphasis_wire
 
@@ -2450,6 +2484,17 @@ rgb_word = |rgb| "${rgb.red.to_str()},${rgb.green.to_str()},${rgb.blue.to_str()}
 
 ## Default appearance encodes to four system fields without a font segment.
 expect appearance_word({}) == "system;system;system;system"
+
+## Backdrops encode separately from the appearance word, with shader parameters on their own lines.
+expect {
+	materials = [Solid, Mica, MicaAlt, Acrylic].map(backdrop_word)
+	bare = backdrop_word(ShaderBackdrop({ shader: "glow.cso" }))
+	tuned = backdrop_word(ShaderBackdrop({ shader: "glow.cso", parameters: [{ name: "hue", value: 0.5 }, { name: "strength", value: 2 }] }))
+	materials == ["solid", "mica", "mica-alt", "acrylic"]
+		and bare == "shader\nglow.cso"
+		and tuned == "shader\nglow.cso\nhue=0.5\nstrength=2"
+		and appearance_word({ backdrop: Mica }) == "system;system;system;system"
+}
 
 ## Custom dark scheme, accent, and accent caption encode to four fields.
 expect appearance_word({ scheme: Dark, accent: CustomAccent({ red: 1, green: 2, blue: 3 }), caption: AccentCaption }) == "dark;1,2,3;system;accent"

@@ -121,6 +121,9 @@ pub(crate) struct Appearance {
     pub(crate) font: Option<AppearanceFont>,
     pub(crate) border: WindowBorder,
     pub(crate) corners: WindowCorners,
+    /// What fills the window behind its content. The `backdrop` attribute,
+    /// not the appearance word, carries it.
+    pub(crate) material: crate::backdrop::Material,
 }
 
 impl Appearance {
@@ -211,6 +214,7 @@ impl Appearance {
             font,
             border,
             corners,
+            material: crate::backdrop::Material::Solid,
         })
     }
 }
@@ -419,6 +423,7 @@ pub(crate) mod native {
         Appearance, ButtonEmphasis, Caption, InfoBarSeverity, Scheme, WindowBorder, WindowCorners,
     };
     use crate::Result;
+    use crate::backdrop::Material;
     use crate::controls::list_view::CellTone;
     use crate::win32::{wide, window_text};
     use std::cell::RefCell;
@@ -685,10 +690,28 @@ pub(crate) mod native {
         /// light dialog paints its face in `COLOR_BTNFACE`, but its edits,
         /// lists and trees keep `COLOR_WINDOW`.
         system_field: Option<COLORREF>,
+        /// The backdrop showing through the window ground and the color
+        /// that keys it, when one applies.
+        ground: Option<(Material, COLORREF)>,
     }
 
     /// Fluent's dark window, layer and text colors.
     const DARK: (COLORREF, COLORREF, COLORREF) = (0x0020_2020, 0x00ff_ffff, 0x002b_2b2b);
+
+    /// Fluent's light Mica base color.
+    const MICA_LIGHT: COLORREF = 0x00f3_f3f3;
+
+    /// The color that keys a backdrop through the controls on the window
+    /// ground: the ground color one step less blue, which no fill derived
+    /// from the palette matches by accident. A step down keeps it no
+    /// lighter than the ground, so light fields never take it as their fill.
+    pub(crate) fn ground_key(ground: COLORREF) -> COLORREF {
+        if ground & 0x00ff_0000 == 0 {
+            ground + 0x0001_0000
+        } else {
+            ground - 0x0001_0000
+        }
+    }
 
     /// Surface fill of a `Ui.panel`.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -751,12 +774,25 @@ pub(crate) mod native {
                         Scheme::FollowSystem => system.dark,
                     };
                 let mut system_field = None;
-                let (background, foreground, surface) =
+                // Dialogs and contrast themes keep a solid ground.
+                let material = Some(appearance.material).filter(|&material| {
+                    !high_contrast
+                        && style & WS_EX_DLGMODALFRAME == 0
+                        && crate::theme::ground::supported(material)
+                });
+                let (background, foreground, mut surface) =
                     if let (false, Some(tokens)) = (high_contrast, appearance.palette) {
                         let tokens = tokens[usize::from(dark)];
                         (tokens.window, tokens.text, tokens.surface)
                     } else if dark {
                         DARK
+                    } else if material.is_some_and(Material::system) {
+                        // Fluent's light Mica base, with layers half white over it.
+                        (
+                            MICA_LIGHT,
+                            GetSysColor(COLOR_WINDOWTEXT),
+                            mix(MICA_LIGHT, 0x00ff_ffff, 50),
+                        )
                     } else {
                         let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
                             system_field = Some(GetSysColor(COLOR_WINDOW));
@@ -768,6 +804,24 @@ pub(crate) mod native {
                         let foreground = GetSysColor(foreground);
                         (background, foreground, mix(background, foreground, 4))
                     };
+                let ground = material.map(|material| {
+                    // Fields stay opaque: light ones keep their own fill
+                    // rather than the keyed ground.
+                    if !dark {
+                        system_field = Some(if appearance.palette.is_some() {
+                            background
+                        } else {
+                            GetSysColor(COLOR_WINDOW)
+                        });
+                    }
+                    // Fills derive from the ground color itself, so only
+                    // the ground and what matches it show the backdrop.
+                    let key = ground_key(background);
+                    if surface == background {
+                        surface = key;
+                    }
+                    (material, key)
+                });
                 Self {
                     background,
                     foreground,
@@ -790,12 +844,20 @@ pub(crate) mod native {
                     rtl: system.rtl || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
                     custom: appearance.accent.is_some() || appearance.palette.is_some(),
                     system_field,
+                    ground,
                 }
             }
         }
 
+        /// The window ground: under a backdrop, the color that keys it.
         pub(crate) fn background(&self) -> COLORREF {
-            self.background
+            self.ground.map_or(self.background, |(_, key)| key)
+        }
+
+        /// The backdrop behind the window ground and the color that keys
+        /// it: a control pixel in exactly this color shows the backdrop.
+        pub(crate) fn ground(&self) -> Option<(Material, COLORREF)> {
+            self.ground
         }
 
         /// The DWM border color (`DWMWA_BORDER_COLOR`), ignoring overrides in High Contrast.
@@ -3659,7 +3721,9 @@ pub(crate) mod native {
                         shadow,
                     );
                 } else {
-                    FillRect(dc, &rect, brush);
+                    if !crate::theme::ground::paint_under(hwnd, dc, rect, paint.background) {
+                        FillRect(dc, &rect, brush);
+                    }
                     if let Some(border) = paint.border {
                         SetDCBrushColor(dc, border);
                         FrameRect(dc, &rect, brush);
@@ -3668,7 +3732,11 @@ pub(crate) mod native {
                 SetDCBrushColor(dc, prior_color);
                 return;
             }
-            FillRect(dc, &rect, brush);
+            // Text on a shader backdrop draws over the backdrop itself, so
+            // its anti-aliasing blends with what shows around it.
+            if !crate::theme::ground::paint_under(hwnd, dc, rect, paint.background) {
+                FillRect(dc, &rect, brush);
+            }
             if let Some(border) = paint.border {
                 SetDCBrushColor(dc, border);
                 FrameRect(dc, &rect, brush);
@@ -3737,6 +3805,59 @@ pub(crate) mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        // A backdrop keys only the window ground: cards, tints and fields
+        // derive from the ground color itself and stay opaque.
+        #[test]
+        fn a_backdrop_keys_the_ground_but_not_the_fills_derived_from_it() {
+            crate::window::register_test_class();
+            let window = crate::window::create_window("ground-palette").unwrap();
+            assert_eq!(ground_key(0x00f3_f3f3), 0x00f2_f3f3);
+            assert_eq!(ground_key(0x0000_2020), 0x0001_2020);
+            // SAFETY: GetSysColor has no preconditions.
+            let white = unsafe { GetSysColor(COLOR_WINDOW) };
+            for (word, base) in [
+                ("light;0,120,215;system;system", white),
+                (
+                    "light;system;250,250,250/240,240,240/0,0,0/32,32,32/40,40,40/255,255,255;system",
+                    0x00fa_fafa,
+                ),
+            ] {
+                let mut appearance = Appearance::parse(word).unwrap();
+                appearance.material = Material::Shader;
+                let palette = Palette::new(&appearance, window.0);
+                let (material, key) = palette.ground().unwrap();
+                assert_eq!((material, key), (Material::Shader, ground_key(base)));
+                assert_eq!(palette.background(), key);
+                for surface in [
+                    PanelSurface::Inset,
+                    PanelSurface::Elevated,
+                    PanelSurface::AccentTint,
+                ] {
+                    let fill = palette.panel(key, surface, PanelBorder::None, 0).background;
+                    assert_ne!(fill, key, "{word} {surface:?}");
+                }
+                let clear = palette.panel(key, PanelSurface::Transparent, PanelBorder::None, 0);
+                assert_eq!(clear.background, key);
+                assert_ne!(palette.field_on(key), key, "{word}");
+            }
+            let mut mica = Appearance::parse("light;system;system;system").unwrap();
+            mica.material = Material::Mica;
+            let palette = Palette::new(&mica, window.0);
+            if crate::theme::ground::supported(Material::Mica) {
+                assert_eq!(
+                    palette.ground(),
+                    Some((Material::Mica, ground_key(MICA_LIGHT)))
+                );
+                assert_eq!(palette.field_on(palette.background()), white);
+            } else {
+                assert_eq!(palette.ground(), None);
+            }
+            assert_eq!(
+                Palette::new(&Appearance::default(), window.0).ground(),
+                None
+            );
+        }
 
         #[test]
         fn resizing_a_styled_child_invalidates_its_entire_client_area() {
@@ -3962,6 +4083,7 @@ pub(crate) mod native {
                 rtl: false,
                 custom: true,
                 system_field: None,
+                ground: None,
             }
         }
 
@@ -4038,6 +4160,7 @@ pub(crate) mod native {
                 rtl: true,
                 custom: true,
                 system_field: None,
+                ground: None,
             };
             let panel = palette.panel(
                 palette.background,
@@ -4182,6 +4305,7 @@ pub(crate) mod native {
                 rtl: false,
                 custom: true,
                 system_field: None,
+                ground: None,
             };
             // SAFETY: GetSysColor has no preconditions.
             let system = |index| unsafe { GetSysColor(index) };

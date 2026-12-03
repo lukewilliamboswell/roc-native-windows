@@ -2,6 +2,7 @@
 //! each batch does. Budget tests here assert how much native work a change
 //! may cause, while isolating thread-local tracing and ComCtl v6 state.
 
+mod backdrop;
 mod bulk;
 mod collections;
 mod reconcile;

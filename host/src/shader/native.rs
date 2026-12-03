@@ -28,6 +28,7 @@ thread_local! {
 #[derive(Clone, Copy)]
 struct Backend {
     attach: fn(HWND) -> Result<Box<dyn ShaderView>>,
+    backdrop: fn() -> Result<Box<dyn BackdropBake>>,
     ready: fn() -> bool,
     shutdown: fn(),
 }
@@ -41,11 +42,24 @@ pub(crate) trait ShaderView {
     fn pixel(&self, x: u32, y: u32) -> Result<[u8; 3]>;
 }
 
+/// A window's shader backdrop, baked on the Direct3D worker once per
+/// size, scheme or parameter change rather than every frame.
+pub(crate) trait BackdropBake {
+    fn set_inputs(&mut self, inputs: Inputs);
+    /// The window's client size in pixels; zero while minimized.
+    fn set_size(&mut self, width: i32, height: i32);
+    /// Submit a pending bake and collect a finished one: `Some(Some(..))`
+    /// for new pixels, `Some(None)` when baking failed and the solid
+    /// ground should show.
+    fn poll(&mut self) -> Option<Option<Arc<Pixels>>>;
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_direct3d() -> u8 {
     crate::raster::register_codecs();
     BACKEND.set(Some(Backend {
         attach: |hwnd| Ok(Box::new(NativeShaderView::attach(hwnd)?)),
+        backdrop: || Ok(Box::new(NativeBackdrop::new()?)),
         ready: || {
             PENDING_SUBMIT.with_borrow(BTreeSet::is_empty)
                 && RENDERER.with_borrow(|worker| worker.as_ref().is_none_or(Worker::idle))
@@ -58,11 +72,26 @@ extern "C" fn roc_windows_register_direct3d() -> u8 {
     0
 }
 
+/// Register the Direct3D backend on this test thread, as
+/// `Win.Features.direct3d!` does for an app.
+#[cfg(test)]
+pub(crate) fn register_for_tests() {
+    roc_windows_register_direct3d();
+}
+
 pub(crate) fn attach(hwnd: HWND) -> Result<Box<dyn ShaderView>> {
     let backend = BACKEND
         .get()
         .ok_or("shader views require Win.Features.direct3d!")?;
     (backend.attach)(hwnd)
+}
+
+/// Start a shader backdrop for a window.
+pub(crate) fn backdrop() -> Result<Box<dyn BackdropBake>> {
+    let backend = BACKEND
+        .get()
+        .ok_or("a shader backdrop requires Win.Features.direct3d!")?;
+    (backend.backdrop)()
 }
 
 pub(crate) fn configure(driven: bool) {
@@ -133,6 +162,9 @@ pub(crate) struct Inputs {
     pub(super) parameters: String,
     pub(super) sampling: Sampling,
     pub(super) sources: [Source; 2],
+    /// Values the host supplies for constants the shader declares and the
+    /// app does not set, such as a backdrop's size.
+    pub(super) builtins: Vec<(&'static str, f32)>,
 }
 
 impl Inputs {
@@ -176,6 +208,27 @@ impl Inputs {
                 Sampling::Linear
             },
             sources,
+            builtins: Vec::new(),
+        }
+    }
+
+    /// A backdrop's inputs: the packaged shader with its app parameters
+    /// and no textures. `dark` and `scale` (DPI over 96) join the size
+    /// constants each bake adds.
+    pub(crate) fn backdrop(
+        assets: &Path,
+        shader: &str,
+        parameters: &str,
+        dark: bool,
+        scale: f32,
+    ) -> Self {
+        Self {
+            assets: assets.to_owned(),
+            shader: shader.into(),
+            parameters: parameters.into(),
+            sampling: Sampling::Linear,
+            sources: [Source::NoTexture, Source::NoTexture],
+            builtins: vec![("dark", f32::from(u8::from(dark))), ("scale", scale)],
         }
     }
 }
@@ -525,6 +578,166 @@ unsafe extern "system" fn paint(
     }
 }
 
+/// A shader backdrop's bake requests and results. It shares the shader
+/// views' worker and readiness, so a spec waits for the bake too.
+struct NativeBackdrop {
+    id: u64,
+    wanted: Option<Inputs>,
+    /// The window's client size in pixels.
+    window: Option<(u32, u32)>,
+    revision: u64,
+    sent: Option<((u32, u32), Inputs)>,
+    awaiting: bool,
+}
+
+impl NativeBackdrop {
+    fn new() -> Result<Self> {
+        let id = NEXT_SURFACE.with(|next| {
+            let current = next.get();
+            next.set(
+                current
+                    .checked_add(1)
+                    .ok_or("shader surface identifiers exhausted")?,
+            );
+            Ok::<_, String>(current)
+        })?;
+        Ok(Self {
+            id,
+            wanted: None,
+            window: None,
+            revision: 0,
+            sent: None,
+            awaiting: false,
+        })
+    }
+
+    fn needs_submit(&self) -> bool {
+        match (self.window, &self.wanted) {
+            (Some(window), Some(inputs)) => self
+                .sent
+                .as_ref()
+                .is_none_or(|(sent_window, sent)| *sent_window != window || sent != inputs),
+            _ => false,
+        }
+    }
+
+    fn sync_pending(&mut self) {
+        let needs = self.needs_submit();
+        PENDING_SUBMIT.with_borrow_mut(|pending| {
+            if needs {
+                pending.insert(self.id);
+            } else {
+                pending.remove(&self.id);
+            }
+        });
+    }
+
+    fn retire(&mut self) {
+        self.awaiting = false;
+        RENDERER.with_borrow(|worker| {
+            if let Some(worker) = worker {
+                worker.retire(self.id);
+            }
+        });
+    }
+}
+
+/// The largest bake the worker accepts for a window of this size: the
+/// whole client area, or a scaled copy the ground stretches to fit.
+fn bake_size(width: u32, height: u32) -> FrameSize {
+    let (w, h) = (f64::from(width), f64::from(height));
+    let reduce = (w / 4096.0)
+        .max(h / 4096.0)
+        .max((w * h / 8_388_608.0).sqrt())
+        .max(1.0);
+    FrameSize {
+        width: ((w / reduce).floor() as u32).clamp(1, 4096),
+        height: ((h / reduce).floor() as u32).clamp(1, 4096),
+    }
+}
+
+impl BackdropBake for NativeBackdrop {
+    fn set_inputs(&mut self, inputs: Inputs) {
+        self.wanted = Some(inputs);
+        self.sync_pending();
+    }
+
+    fn set_size(&mut self, width: i32, height: i32) {
+        self.window = u32::try_from(width)
+            .ok()
+            .zip(u32::try_from(height).ok())
+            .filter(|&(width, height)| width > 0 && height > 0);
+        if self.window.is_none() && self.sent.take().is_some() {
+            self.retire();
+        }
+        self.sync_pending();
+    }
+
+    fn poll(&mut self) -> Option<Option<Arc<Pixels>>> {
+        PENDING_SUBMIT.with_borrow_mut(|pending| {
+            pending.remove(&self.id);
+        });
+        let (Some(window), Some(inputs)) = (self.window, self.wanted.as_ref()) else {
+            return None;
+        };
+        if self.needs_submit() {
+            self.revision = self.revision.wrapping_add(1);
+            let (width, height) = window;
+            let mut baked = inputs.clone();
+            baked.builtins.extend([
+                ("width", width as f32),
+                ("height", height as f32),
+                ("aspect", width as f32 / height as f32),
+            ]);
+            let request = Snapshot {
+                revision: self.revision,
+                size: bake_size(width, height),
+                inputs: baked,
+            };
+            let result = RENDERER.with_borrow_mut(|worker| {
+                if worker.is_none() {
+                    *worker = Some(Worker::start()?);
+                }
+                worker.as_ref().unwrap().submit(self.id, request);
+                Ok::<_, String>(())
+            });
+            self.sent = Some((window, inputs.clone()));
+            if let Err(error) = result {
+                eprintln!("roc-native-windows shader backdrop: {error}");
+                self.awaiting = false;
+                return Some(None);
+            }
+            self.awaiting = true;
+        }
+        if !self.awaiting {
+            return None;
+        }
+        let (revision, display) = RENDERER
+            .with_borrow(|worker| worker.as_ref().and_then(|worker| worker.frame(self.id)))?;
+        if revision != self.revision {
+            return None;
+        }
+        self.awaiting = false;
+        match display {
+            Display::Rendered(pixels) => Some(Some(pixels)),
+            Display::Failed(error, _) => {
+                eprintln!("roc-native-windows shader backdrop: {error}");
+                Some(None)
+            }
+            Display::Pending => None,
+        }
+    }
+}
+
+impl Drop for NativeBackdrop {
+    fn drop(&mut self) {
+        PENDING_SUBMIT.with_borrow_mut(|pending| {
+            pending.remove(&self.id);
+        });
+        self.retire();
+    }
+}
+
 /// Fill with the palette background, or the system window colour before
 /// the first sync, and write the status in a readable colour.
 fn draw_placeholder(hwnd: HWND, dc: HDC, display: &Display, background: Option<u32>) {
@@ -569,6 +782,7 @@ mod tests {
             parameters: String::new(),
             sampling: Sampling::Linear,
             sources: [source, Source::NoTexture],
+            builtins: Vec::new(),
         }
     }
 
@@ -602,6 +816,51 @@ mod tests {
         assert_eq!(view.status(), "rendered");
         assert_eq!(view.pixel(0, 0).unwrap(), [255, 0, 0]);
         drop(view);
+    }
+
+    #[test]
+    fn backdrop_bakes_fit_the_worker_and_keep_the_window_shape() {
+        let exact = bake_size(1920, 1080);
+        assert_eq!((exact.width, exact.height), (1920, 1080));
+        for (width, height) in [(8000, 1000), (7680, 4320), (4096, 4096), (1, 9000)] {
+            let size = bake_size(width, height);
+            assert!(FrameSize::checked(size.width as i32, size.height as i32).is_ok());
+            let wanted = f64::from(width) / f64::from(height);
+            let baked = f64::from(size.width) / f64::from(size.height);
+            assert!(
+                (wanted / baked - 1.0).abs() < 0.01 || size.width == 1,
+                "{size:?}"
+            );
+        }
+    }
+
+    // A backdrop bakes once per size, scheme or parameter change: the same
+    // inputs again leave nothing pending, and a minimized window retires
+    // its request.
+    #[test]
+    fn a_backdrop_is_pending_only_for_a_new_size_or_new_inputs() {
+        roc_windows_register_direct3d();
+        shutdown();
+        let assets = Path::new("assets");
+        let light = Inputs::backdrop(assets, "glow.cso", "hue=0.5", false, 1.0);
+        let mut bake = NativeBackdrop::new().unwrap();
+        bake.set_inputs(light.clone());
+        assert!(ready(), "no size yet");
+        bake.set_size(640, 480);
+        assert!(!ready());
+        bake.sent = Some(((640, 480), light.clone()));
+        bake.set_inputs(light.clone());
+        assert!(ready(), "the same inputs bake nothing");
+        bake.set_inputs(Inputs::backdrop(assets, "glow.cso", "hue=0.5", true, 1.0));
+        assert!(!ready(), "a scheme change bakes again");
+        bake.set_inputs(light.clone());
+        assert!(ready());
+        bake.set_size(800, 480);
+        assert!(!ready(), "a resize bakes again");
+        bake.set_size(0, 0);
+        assert!(ready() && bake.sent.is_none(), "a minimized window retires");
+        drop(bake);
+        shutdown();
     }
 
     #[test]

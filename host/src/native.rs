@@ -432,7 +432,7 @@ pub(crate) fn scroll_children(hwnd: HWND, dx: i32, dy: i32, clip: &RECT) -> bool
         });
     }
     // SAFETY: The window is live on this thread and `clip` outlives the call.
-    unsafe {
+    let scrolled = unsafe {
         ScrollWindowEx(
             hwnd,
             dx,
@@ -443,7 +443,9 @@ pub(crate) fn scroll_children(hwnd: HWND, dx: i32, dy: i32, clip: &RECT) -> bool
             std::ptr::null_mut(),
             SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE,
         ) != 0
-    }
+    };
+    crate::theme::ground::scrolled(hwnd);
+    scrolled
 }
 
 pub(crate) fn delete_object(object: HGDIOBJ) -> bool {

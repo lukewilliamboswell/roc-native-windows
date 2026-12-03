@@ -57,6 +57,32 @@ struct Frame {
     bgra: Vec<u8>,
 }
 
+/// Show what lies under a layered child wherever it printed its color
+/// key, as DWM does on screen. `printed` holds the child's `size` pixels
+/// from its origin; `under` is the capture so far, where the child sits
+/// at `origin`. Both rows are `stride` pixels; `key` is a COLORREF.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn key_through(
+    printed: &mut [u32],
+    under: &[u32],
+    stride: usize,
+    (left, top): (usize, usize),
+    (width, height): (usize, usize),
+    key: u32,
+) {
+    // COLORREF is 0x00BBGGRR; a DIB pixel reads 0xAARRGGBB.
+    let key = key.swap_bytes() >> 8;
+    for row in 0..height {
+        let line = &mut printed[row * stride..row * stride + width];
+        let below = &under[(top + row) * stride + left..(top + row) * stride + left + width];
+        for (pixel, &shown) in line.iter_mut().zip(below) {
+            if *pixel & 0x00ff_ffff == key {
+                *pixel = shown;
+            }
+        }
+    }
+}
+
 enum Sample {
     Frame(Duration, Frame),
     Finish(Duration),
@@ -117,12 +143,14 @@ fn gif_error(error: gif::EncodingError) -> String {
     format!("GIF encoder: {error}")
 }
 
+#[cfg(all(test, windows))]
+pub(crate) use native::print_window;
 #[cfg(windows)]
 pub(crate) use native::{Recorder, screenshot};
 
 #[cfg(windows)]
 mod native {
-    use super::{Frame, FrameClock, MAX_RECORDING_DURATION, Sample, encode_gif};
+    use super::{Frame, FrameClock, MAX_RECORDING_DURATION, Sample, encode_gif, key_through};
     use crate::Result;
     use crate::win32::last_error;
     use std::ffi::c_void;
@@ -249,6 +277,14 @@ mod native {
         }
     }
 
+    /// The client area as a spec screenshot captures it: its width, height
+    /// and top-down BGRA pixels.
+    #[cfg(test)]
+    pub(crate) fn print_window(hwnd: HWND) -> Result<(u32, u32, Vec<u8>)> {
+        let frame = grab(hwnd, &mut None)?;
+        Ok((frame.width, frame.height, frame.bgra))
+    }
+
     fn grab(hwnd: HWND, buffers: &mut Option<(u32, u32, Dib, Dib)>) -> Result<Frame> {
         let mut rect = RECT::default();
         // SAFETY: The runner supplies its own HWND, live on the calling thread.
@@ -301,7 +337,7 @@ mod native {
             if RestoreDC(bitmap.dc, saved) == 0 {
                 return Err(last_error("restore app capture device context"));
             }
-            paint_children(hwnd, bitmap.dc, scratch, width as i32, height as i32)?;
+            paint_children(hwnd, bitmap, scratch, width as i32, height as i32)?;
             if GdiFlush() == 0 {
                 return Err(last_error("flush app window capture"));
             }
@@ -319,7 +355,7 @@ mod native {
 
     fn paint_children(
         window: HWND,
-        target: HDC,
+        target: &Dib,
         scratch: &Dib,
         width: i32,
         height: i32,
@@ -330,7 +366,22 @@ mod native {
             right: width,
             bottom: height,
         };
-        paint_descendants(window, window, target, scratch, screen)
+        let canvas = Canvas {
+            target,
+            scratch,
+            width,
+            height,
+        };
+        paint_descendants(window, window, &canvas, screen)
+    }
+
+    /// The capture bitmap, the scratch a child prints into, and their
+    /// shared size in pixels.
+    struct Canvas<'a> {
+        target: &'a Dib,
+        scratch: &'a Dib,
+        width: i32,
+        height: i32,
     }
 
     /// Print each visible child, then its own children, clipped to every
@@ -339,8 +390,7 @@ mod native {
     fn paint_descendants(
         window: HWND,
         parent: HWND,
-        target: HDC,
-        scratch: &Dib,
+        canvas: &Canvas<'_>,
         clip: RECT,
     ) -> Result<()> {
         // SAFETY: Window and its child HWNDs belong to the runner's UI thread.
@@ -371,14 +421,17 @@ mod native {
                 let mut client_origin = POINT::default();
                 MapWindowPoints(child, window, &mut client_origin, 1);
                 let extent = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+                // A child keyed over a window backdrop shows what lies
+                // under it wherever it paints the key color.
+                let key = crate::theme::ground::child_key(child);
                 if extent != (client.right, client.bottom) {
-                    compose(target, scratch, clip, origin, extent, |dc| {
+                    compose(canvas, key, clip, origin, extent, |dc| {
                         SendMessageW(child, WM_PRINT, dc as usize, PRF_NONCLIENT as isize);
                     })?;
                 }
                 compose(
-                    target,
-                    scratch,
+                    canvas,
+                    key,
                     clip,
                     client_origin,
                     (client.right, client.bottom),
@@ -398,7 +451,7 @@ mod native {
                     bottom: (client_origin.y + client.bottom).min(clip.bottom),
                 };
                 if inner.left < inner.right && inner.top < inner.bottom {
-                    paint_descendants(window, child, target, scratch, inner)?;
+                    paint_descendants(window, child, canvas, inner)?;
                 }
             }
         }
@@ -406,8 +459,8 @@ mod native {
     }
 
     fn compose(
-        target: HDC,
-        scratch: &Dib,
+        canvas: &Canvas<'_>,
+        key: Option<u32>,
         clip: RECT,
         origin: POINT,
         (patch_width, patch_height): (i32, i32),
@@ -420,10 +473,11 @@ mod native {
         if w <= 0 || h <= 0 {
             return Ok(());
         }
+        let target = canvas.target.dc;
         // SAFETY: Both device contexts select only our owned bitmaps. The
         // clipping preserves already painted pixels outside this child.
         unsafe {
-            let dc = scratch.dc;
+            let dc = canvas.scratch.dc;
             if BitBlt(dc, 0, 0, w, h, target, left, top, SRCCOPY) == 0 {
                 return Err(last_error("copy background for native child"));
             }
@@ -436,6 +490,20 @@ mod native {
             draw(dc);
             if RestoreDC(dc, saved) == 0 {
                 return Err(last_error("restore child capture device context"));
+            }
+            if let Some(key) = key {
+                if GdiFlush() == 0 {
+                    return Err(last_error("flush keyed child capture"));
+                }
+                let pixels = canvas.width as usize * canvas.height as usize;
+                key_through(
+                    std::slice::from_raw_parts_mut(canvas.scratch.bits.cast::<u32>(), pixels),
+                    std::slice::from_raw_parts(canvas.target.bits.cast::<u32>(), pixels),
+                    canvas.width as usize,
+                    (left as usize, top as usize),
+                    (w as usize, h as usize),
+                    key,
+                );
             }
             if BitBlt(target, left, top, w, h, dc, 0, 0, SRCCOPY) == 0 {
                 return Err(last_error("composite native child"));
@@ -586,6 +654,19 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyed_pixels_show_what_lies_under_the_child() {
+        // A 4x3 capture with a 2x2 child at (1, 1) keyed on COLORREF 0x00030201.
+        let under: Vec<u32> = (0..12).map(|n| 0xff00_0000 | n).collect();
+        let key_pixel = 0xff01_0203;
+        let mut printed = vec![0; 12];
+        printed[..2].copy_from_slice(&[key_pixel, 0xff99_9999]);
+        printed[4..6].copy_from_slice(&[0xff88_8888, key_pixel & 0x00ff_ffff]);
+        key_through(&mut printed, &under, 4, (1, 1), (2, 2), 0x0003_0201);
+        assert_eq!(&printed[..2], &[under[5], 0xff99_9999]);
+        assert_eq!(&printed[4..6], &[0xff88_8888, under[10]]);
+    }
 
     #[test]
     fn sampling_starts_immediately_and_ignores_early_ticks() {

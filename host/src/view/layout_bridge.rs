@@ -222,7 +222,9 @@ impl Surface {
     /// change, or a change made outside a sync needs.
     pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
         self.layout_memo.clear();
-        self.place(tree).map(drop)
+        self.place(tree)?;
+        self.feed_bake();
+        Ok(())
     }
 
     /// Lay the window out, reusing the measurements and placements of
@@ -709,6 +711,9 @@ impl Surface {
             }
         }
         native::hide(&hidden);
+        if !arranged.is_empty() {
+            theme::ground::moved(self.window);
+        }
         Ok(arranged)
     }
 

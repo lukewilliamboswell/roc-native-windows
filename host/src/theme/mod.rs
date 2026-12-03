@@ -41,6 +41,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, PCWSTR, w};
 
 mod brushes;
+pub(crate) mod ground;
 pub(crate) mod motion;
 mod paint;
 mod props;

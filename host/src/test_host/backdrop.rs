@@ -1,0 +1,255 @@
+//! Window backdrops: a system material or a baked shader shows through the
+//! window ground and the controls on it, while cards stay opaque.
+
+use super::*;
+use crate::backdrop::Material;
+use crate::theme::ground;
+use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::MapWindowPoints;
+use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+const LIGHT: &str = "light;0,120,215;system;system";
+const DARK: &str = "dark;0,120,215;system;system";
+
+/// A text on the window ground and a checkbox on an elevated card.
+fn page(c: &mut Commands) {
+    c.element(3, CONTENT, 0, "ui-vstack")
+        .attr(3, "padding", Some("24"))
+        .attr(3, "spacing", Some("16"))
+        .element(10, 3, 0, "ui-text")
+        .text(11, 10, 0, "On the ground")
+        .element(12, 3, 0, "ui-panel")
+        .attr(12, "surface", Some("elevated"))
+        .attr(12, "padding", Some("16"))
+        .element(13, 12, 0, "ui-checkbox")
+        .attr(13, "title", Some("On a card"));
+}
+
+fn client(hwnd: HWND) -> RECT {
+    let mut rect = RECT::default();
+    // SAFETY: The test window and its controls are live on this thread.
+    unsafe { GetClientRect(hwnd, &mut rect) };
+    rect
+}
+
+/// A control's client rectangle in its window's client coordinates.
+fn placed(host: &TestHost, id: u32) -> RECT {
+    let control = host.handle(id);
+    let mut rect = client(control);
+    let mut corners = [
+        POINT {
+            x: rect.left,
+            y: rect.top,
+        },
+        POINT {
+            x: rect.right,
+            y: rect.bottom,
+        },
+    ];
+    // SAFETY: Both windows are live; the points are writable.
+    unsafe { MapWindowPoints(control, host.window(), corners.as_mut_ptr(), 2) };
+    rect = RECT {
+        left: corners[0].x,
+        top: corners[0].y,
+        right: corners[1].x,
+        bottom: corners[1].y,
+    };
+    rect
+}
+
+fn pixel(frame: &(u32, u32, Vec<u8>), x: i32, y: i32) -> u32 {
+    let at = (y as usize * frame.0 as usize + x as usize) * 4;
+    let [blue, green, red, _] = frame.2[at..at + 4] else {
+        unreachable!()
+    };
+    u32::from_le_bytes([red, green, blue, 0])
+}
+
+/// Every control whose key a test checks.
+const CONTROLS: [u32; 3] = [10, 12, 13];
+
+/// Whether this process can key its controls. Windows makes a child
+/// window layered only for an executable whose manifest declares Windows 8
+/// or later. Apps link `windows.manifest`, which does; the unit test binary
+/// has no manifest, so here the controls stay plain and the spec
+/// screenshots check the keyed result.
+fn keys_children(host: &TestHost, key: u32) -> bool {
+    let keyed = CONTROLS.map(|id| ground::child_key(host.handle(id)));
+    if keyed.iter().all(Option::is_none) {
+        eprintln!("this process cannot make layered child windows; skipping key checks");
+        return false;
+    }
+    assert_eq!(keyed, [Some(key); 3]);
+    true
+}
+
+// A system material keys every control over the ground and asks DWM for
+// the material; switching back to Solid undoes both. Captures print the
+// solid ground, since only the compositor draws the material.
+#[test]
+fn system_backdrop_keys_controls_and_solid_restores_them() {
+    let mut host = TestHost::mount(LIGHT, |c| {
+        page(c);
+        c.attr(WINDOW, "backdrop", Some("mica-alt"));
+    });
+    let window = host.window();
+    let Some((material, key)) = ground::current(window) else {
+        // Windows 10 keeps the solid ground.
+        assert!(!ground::supported(Material::MicaAlt));
+        return;
+    };
+    assert_eq!(material, Material::MicaAlt);
+    keys_children(&host, key);
+    host.show();
+    let frame = crate::capture::print_window(window).unwrap();
+    // The margin left of the text and the text's own background print the
+    // solid ground; the card does not.
+    let text = placed(&host, 10);
+    let card = placed(&host, 12);
+    assert_eq!(pixel(&frame, 4, 4), key);
+    assert_eq!(pixel(&frame, text.right - 2, text.top + 1), key);
+    assert_ne!(pixel(&frame, card.left + 8, card.top + 8), key);
+
+    let work = host.apply(|c| {
+        c.attr(WINDOW, "backdrop", Some("solid"));
+    });
+    assert!(ground::current(window).is_none(), "{work}");
+    for id in CONTROLS {
+        assert_eq!(ground::child_key(host.handle(id)), None, "control {id}");
+    }
+}
+
+// The appearance word and the backdrop are separate attributes: a solid
+// window does no ground work at all, and a backdrop leaves the appearance
+// and the window plan alone.
+#[test]
+fn a_solid_window_does_no_ground_work() {
+    let mut host = TestHost::mount(LIGHT, page);
+    host.resync();
+    assert!(ground::current(host.window()).is_none());
+    let work = host.apply(|c| {
+        c.attr(WINDOW, "appearance", Some(DARK));
+    });
+    work.at_most(&[(Op::PlanVisit, 0)]);
+    for id in CONTROLS {
+        assert_eq!(ground::child_key(host.handle(id)), None);
+    }
+}
+
+fn assets() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join("appearance")
+        .join("assets")
+}
+
+/// Poll the shader worker until the backdrop's bake shows, as the pump
+/// does while shader work is pending.
+fn bake(host: &mut TestHost) {
+    let start = std::time::Instant::now();
+    while !crate::shader::ready() || !ground::baked(host.window()) {
+        host.surface_mut().poll_shaders();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "the backdrop did not bake"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    host.surface_mut().poll_shaders();
+}
+
+// A shader backdrop bakes the appearance example's glow on the Direct3D
+// worker (hardware or WARP) and paints it as the ground. The text on the
+// ground shows it through its keyed background in a spec capture; the
+// card stays opaque. A parameter change bakes again without restyling a
+// control or reading the window plan.
+#[test]
+fn shader_backdrop_bakes_once_and_shows_under_keyed_controls() {
+    crate::shader::register_for_tests();
+    crate::shader::configure(true);
+    let mut host = TestHost::mount(LIGHT, page);
+    host.surface_mut().set_assets(assets());
+    host.apply(|c| {
+        c.attr(
+            WINDOW,
+            "backdrop",
+            Some("shader\nglow.cso\nhue=0.6\nstrength=1"),
+        );
+    });
+    let window = host.window();
+    let (material, key) = ground::current(window).unwrap();
+    assert_eq!(material, Material::Shader);
+    let keyed = keys_children(&host, key);
+    assert!(!crate::shader::ready(), "the first bake is pending");
+    bake(&mut host);
+    host.show();
+    let frame = crate::capture::print_window(window).unwrap();
+    let text = placed(&host, 10);
+    let card = placed(&host, 12);
+    let margin = pixel(&frame, 2, 2);
+    let behind_text = pixel(&frame, text.right - 2, text.top + 1);
+    assert_ne!(margin, key, "the ground shows the bake");
+    if keyed {
+        assert_ne!(behind_text, key, "the text's background shows the bake");
+    }
+    assert_ne!(pixel(&frame, card.left + 8, card.top + 8), behind_text);
+    // The glow is not flat: its top-left pool tints the ground.
+    let far = client(window);
+    assert_ne!(margin, pixel(&frame, far.right - 2, far.bottom - 2));
+
+    // A new hue only bakes again.
+    let work = host.apply(|c| {
+        c.attr(
+            WINDOW,
+            "backdrop",
+            Some("shader\nglow.cso\nhue=0.1\nstrength=1"),
+        );
+    });
+    work.at_most(&[
+        (Op::PlanVisit, 0),
+        (Op::StyleVisit, 0),
+        (Op::SetProp, 0),
+        (Op::Invalidate, 0),
+        (Op::DwmSet, 0),
+    ]);
+    assert!(!crate::shader::ready(), "a parameter change bakes again");
+    bake(&mut host);
+    let after = crate::capture::print_window(window).unwrap();
+    assert_ne!(pixel(&after, 2, 2), margin, "the new hue shows");
+
+    // An unchanged sync bakes nothing.
+    host.resync();
+    assert!(crate::shader::ready());
+    crate::shader::configure(false);
+    crate::shader::shutdown();
+}
+
+// A missing shader asset falls back to the solid ground: the controls stay
+// keyed and the ground prints the palette's window color.
+#[test]
+fn a_failed_bake_shows_the_solid_ground() {
+    crate::shader::register_for_tests();
+    crate::shader::configure(true);
+    let mut host = TestHost::mount(LIGHT, page);
+    host.surface_mut().set_assets(assets());
+    host.apply(|c| {
+        c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
+    });
+    let window = host.window();
+    let (_, key) = ground::current(window).unwrap();
+    let start = std::time::Instant::now();
+    while !crate::shader::ready() {
+        host.surface_mut().poll_shaders();
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    host.surface_mut().poll_shaders();
+    assert!(!ground::baked(window));
+    host.show();
+    let frame = crate::capture::print_window(window).unwrap();
+    assert_eq!(pixel(&frame, 2, 2), key);
+    crate::shader::configure(false);
+    crate::shader::shutdown();
+}

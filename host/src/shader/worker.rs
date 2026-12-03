@@ -263,7 +263,12 @@ impl View {
         let result = (|| {
             let program = self.program.as_ref().map_err(Clone::clone)?;
             let gpu = gpu.as_ref().map_err(Clone::clone)?;
-            let parameters = parameters(&self.wanted.parameters)?;
+            let mut parameters = parameters(&self.wanted.parameters)?;
+            for &(name, value) in &self.wanted.builtins {
+                if program.reflection.declares(name) {
+                    parameters.entry(name.into()).or_insert(value);
+                }
+            }
             let mut textures = [None, None];
             for (index, needed) in program.reflection.textures.iter().copied().enumerate() {
                 if needed {
@@ -588,6 +593,7 @@ mod tests {
                 parameters: String::new(),
                 sampling: Sampling::Linear,
                 sources: [source, Source::NoTexture],
+                builtins: Vec::new(),
             },
         }
     }

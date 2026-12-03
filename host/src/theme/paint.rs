@@ -41,6 +41,11 @@ pub(crate) fn ctl_color(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
 pub(crate) fn erase(hwnd: HWND, dc: HDC) -> bool {
     // SAFETY: WindowFromDC only inspects the DC.
     let source = unsafe { WindowFromDC(dc) };
+    // A window with a backdrop paints it as its ground, on screen or in a
+    // print's memory DC.
+    if (source == hwnd || source.is_null()) && super::ground::paint(hwnd, dc) {
+        return true;
+    }
     let Some(colors) = (source != hwnd)
         .then(|| colors(source))
         .flatten()

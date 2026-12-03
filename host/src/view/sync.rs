@@ -388,6 +388,7 @@ impl Surface {
         let focus = self.snapshot_focus();
         self.content = wrapper.content;
         self.set_appearance(appearance)?;
+        self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
         self.sync_status(wrapper.status)?;
         let doomed: Vec<Key> = self
@@ -405,6 +406,7 @@ impl Surface {
         self.raster_changes.clear();
         self.mounted = true;
         self.arrange(tree)?;
+        self.sync_ground()?;
         drop(suspended);
         if let Some(focus) = focus {
             let reveal = focus.was_in_view;
@@ -453,6 +455,7 @@ impl Surface {
             None
         };
         let (restyle, font_relayout) = self.set_appearance(appearance)?;
+        self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
         let status = self.sync_status(wrapper.status)?;
         let doomed: Vec<Key> = changes
@@ -596,6 +599,7 @@ impl Surface {
         } else if status == StatusChange::Parts {
             self.arrange_status()?;
         }
+        self.sync_ground()?;
         drop(suspended);
         for key in pictures {
             self.refresh_picture(tree, key)?;
