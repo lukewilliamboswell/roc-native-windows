@@ -587,7 +587,9 @@ wire tree counts `tree-scan` (child lookups and ref sweeps) and
 `tree-shift` (siblings moved to make or close a gap). A node's children
 are a linked list, so a child lookup is one step and inserting, moving
 and removing a child moves no siblings: `tree-shift` stays 0.
-`WindowPlan::visit` counts `plan-visit`, and the raster bridge counts
+`plan-visit` counts each node a full window plan read visits
+(`WindowPlan::visit`), each changed node a cached plan rescopes, and each
+declaration it re-reads after a chrome change. The raster bridge counts
 `bridge-visit`. Write a scaling test before a complexity fix, watch it
 fail, then fix.
 
