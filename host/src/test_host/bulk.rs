@@ -107,7 +107,8 @@ fn assert_painted(host: &TestHost) {
 // A list that grows by 50 rows, rewrites 100 cells and shows more rows
 // moves every control below it. Each move without SWP_DEFERERASE sent
 // WM_SYNCPAINT, which erased the parent and painted frames inside the
-// sync. Measured before deferring: nc-paint=1.
+// sync. Measured before deferring: nc-paint=1. The list itself, held
+// through its move, repaints its new frame once when it resumes.
 #[test]
 fn bulk_list_growth_defers_painting() {
     list_growth(false);
@@ -146,7 +147,13 @@ fn list_growth(pixels: bool) {
         }
     });
     assert_ne!(host.rect(BUTTONS.start), before, "the buttons should move");
-    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 0), (Op::RedrawBulk, 0)]);
+    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 1), (Op::RedrawBulk, 0)]);
+    let list = host.handle(LIST) as usize;
+    let framed = host.touched(Op::NcPaint);
+    assert!(
+        framed.iter().all(|&hwnd| hwnd == list),
+        "{framed:?}: {work}"
+    );
     if pixels {
         assert_painted(&host);
     }
@@ -299,5 +306,155 @@ fn clamped_scroll(name: &str, first: u32, pixels: bool) {
     host.arrange().at_most(&[(Op::SetWindowPos, 0)]);
     if pixels {
         assert_painted(&host);
+    }
+}
+
+// budget sentry: a sync that rewrote 400 cells and inserted 50 rows of a
+// large list spent 58 ms in one SetWindowPos batch inside arrange. A list
+// view resized while painting scrolls and repaints its visible rows inside
+// SetWindowPos, and a bulk edit resumed the list's painting before arrange
+// placed it, and its scroll to keep the top row then painted it again.
+// Measured before, with 1,500 rows scrolled to the end: growing the list
+// spent 24-87 ms in window-pos, and the first edit-and-resize painted the
+// list 8 times inside the sync. Now the list stays held until it is
+// placed, window-pos takes 2-8 ms, and the list paints at most once, as
+// it resumes (wall times vary with load; the paint counts do not).
+#[test]
+fn bulk_list_edit_and_resize_defer_painting() {
+    list_edit_and_resize(false);
+}
+
+// What the held list and its move leave on screen must equal a fresh
+// repaint.
+#[test]
+#[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
+fn bulk_list_edit_and_resize_paints_like_a_fresh_repaint() {
+    list_edit_and_resize(true);
+}
+
+thread_local! {
+    /// `WM_PAINT`s the list took, however they reached it.
+    static LIST_PAINTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count every `WM_PAINT` the list handles, including the synchronous
+/// ones `UpdateWindow` sends from inside a scroll or a move, which the
+/// message pump's `paint` counter never sees.
+unsafe extern "system" fn count_paints(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_PAINT;
+    if message == WM_PAINT {
+        LIST_PAINTS.with(|paints| paints.set(paints.get() + 1));
+    }
+    // SAFETY: Forwards the message this subclass received.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+/// Run one batch and check that nothing erased or painted inside the
+/// sync but the list, once, when its painting resumes after it is placed:
+/// a list view resuming painting updates what it invalidated while
+/// suspended at once (`RDW_UPDATENOW`), frame and scroll bars included.
+fn quiet(host: &mut TestHost, name: &str, list: HWND, edit: impl FnOnce(&mut Commands)) {
+    let paints = LIST_PAINTS.with(std::cell::Cell::get);
+    let work = timed(host, name, edit);
+    let painted = LIST_PAINTS.with(std::cell::Cell::get) - paints;
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
+        eprintln!("{name}: the list painted {painted} times inside the sync");
+    }
+    assert!(
+        painted <= 1,
+        "{name}: the list painted {painted} times: {work}"
+    );
+    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 1), (Op::Paint, 0)]);
+    let framed = host.touched(Op::NcPaint);
+    assert!(
+        framed.iter().all(|&hwnd| hwnd == list as usize),
+        "{name}: {framed:?}: {work}"
+    );
+    if name.contains("cells") {
+        assert_eq!(work.get(Op::SetRedraw), 2, "{name}: {work}");
+    }
+}
+
+fn list_edit_and_resize(pixels: bool) {
+    use windows_sys::Win32::UI::Controls::LVM_ENSUREVISIBLE;
+    const ROWS_SHOWN: u32 = 1_500;
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(STACK, CONTENT, 0, "ui-vstack")
+            .element(LIST, STACK, 0, "ui-list-view")
+            .attr(LIST, "label", Some("Items"))
+            .attr(LIST, "visible-rows", Some("20"));
+        for column in 0..COLUMNS as u32 {
+            let node = 500 + column * 2;
+            c.element(node, LIST, 0, "ui-list-column")
+                .attr(node, "list-key", Some(&format!("c{column}")))
+                .text(node + 1, node, 0, &format!("Column {column}"));
+        }
+        for row in 0..ROWS_SHOWN {
+            add_row(c, row, 0);
+        }
+        buttons(c);
+    });
+    host.resync();
+    show(&host, pixels);
+    let list = host.handle(LIST);
+    crate::native::send(
+        Op::ListMessage,
+        list,
+        LVM_ENSUREVISIBLE,
+        ROWS_SHOWN as usize - 1,
+        0,
+    );
+    // SAFETY: The list is live on this thread; the subclass forwards
+    // every message and goes with the window.
+    unsafe {
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(list, Some(count_paints), 0x5041, 0);
+    }
+    host.repaint();
+    let mut next = ROWS_SHOWN;
+    for round in 0..3 {
+        let before = host.rect(BUTTONS.start);
+        quiet(&mut host, "resize to 30 rows", list, |c| {
+            c.attr(LIST, "visible-rows", Some("30"));
+        });
+        assert_ne!(host.rect(BUTTONS.start), before, "the buttons should move");
+        quiet(
+            &mut host,
+            "50 inserts, 400 cells, resize to 20 rows",
+            list,
+            |c| {
+                c.attr(LIST, "visible-rows", Some("20"));
+                for _ in 0..50 {
+                    add_row(c, next, row_ids(0).0);
+                    next += 1;
+                }
+                for row in 0..100 {
+                    for (_, text) in row_ids(row).1 {
+                        c.set_text(text, &format!("Changed {round} {row} {text}"));
+                    }
+                }
+            },
+        );
+        quiet(&mut host, "50 inserts, 400 cells", list, |c| {
+            for _ in 0..50 {
+                add_row(c, next, row_ids(0).0);
+                next += 1;
+            }
+            for row in 100..200 {
+                for (_, text) in row_ids(row).1 {
+                    c.set_text(text, &format!("Again {round} {row} {text}"));
+                }
+            }
+        });
+        if pixels {
+            assert_painted(&host);
+        }
     }
 }

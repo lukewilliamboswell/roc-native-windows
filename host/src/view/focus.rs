@@ -141,9 +141,8 @@ impl Surface {
         // and enabled through their entire native parent chain.
         unsafe {
             while !handle.is_null() && handle != self.window {
-                if IsWindowEnabled(handle) == 0
-                    || GetWindowLongPtrW(handle, GWL_STYLE) & WS_VISIBLE as isize == 0
-                {
+                // A control whose painting a sync holds is still shown.
+                if IsWindowEnabled(handle) == 0 || !crate::native::shown(handle) {
                     return false;
                 }
                 handle = GetAncestor(handle, GA_PARENT);

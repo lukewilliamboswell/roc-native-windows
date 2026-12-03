@@ -409,12 +409,14 @@ impl Surface {
         let suspended = self.suspend_redraw(&doomed);
         self.prune(owns);
         self.prints.clear();
+        let held = native::RedrawHold::begin();
         self.sync_node(tree, self.content, None)?;
         self.restyle(tree)?;
         self.check_default_button()?;
         self.raster_changes.clear();
         self.mounted = true;
         self.arrange(tree)?;
+        drop(held);
         self.sync_ground()?;
         drop(suspended);
         if let Some(focus) = focus {
@@ -562,6 +564,9 @@ impl Surface {
         let epoch = native::font_epoch();
         let mut moved = Vec::new();
         let mut default_button = false;
+        // A collection that suspends its painting for a bulk edit stays
+        // suspended until it is placed, and repaints once.
+        let held = native::RedrawHold::begin();
         for &(target, tab_owner) in &targets {
             let (_, collection) = self.sync_view(tree, target, tab_owner, deltas.get(&target))?;
             let Some(view) = self.views.get(&target) else {
@@ -624,6 +629,7 @@ impl Surface {
         } else if status == StatusChange::Parts {
             self.arrange_status()?;
         }
+        drop(held);
         self.sync_ground()?;
         drop(suspended);
         for key in pictures {

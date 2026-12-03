@@ -111,6 +111,7 @@ pub(crate) fn set_window_pos(
 ) -> bool {
     let _span = work::span(Span::WindowPos);
     record_window_pos(hwnd, after, x, y, width, height, flags);
+    let flags = unless_held(hwnd, flags);
     // SAFETY: The caller passes live HWNDs owned by this thread.
     unsafe { SetWindowPos(hwnd, after, x, y, width, height, flags) != 0 }
 }
@@ -123,6 +124,19 @@ pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
         return;
     }
     let _span = work::span(Span::WindowPos);
+    let adjusted: Vec<WindowPosMove>;
+    let moves = if HELD.with(|held| held.borrow().is_empty()) {
+        moves
+    } else {
+        adjusted = moves
+            .iter()
+            .map(|m| WindowPosMove {
+                flags: unless_held(m.hwnd, m.flags),
+                ..*m
+            })
+            .collect();
+        &adjusted
+    };
     if moves.len() == 1 {
         let m = moves[0];
         set_window_pos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
@@ -187,6 +201,8 @@ pub(crate) fn hide(hwnds: &[HWND]) {
     let focus = unsafe { GetFocus() };
     let mut moves: Vec<(HWND, WindowPosMove)> = Vec::new();
     for &hwnd in hwnds {
+        // A held window would show again when its painting resumes.
+        release_redraw(hwnd);
         // SAFETY: As above.
         let visible = !hwnd.is_null()
             && unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
@@ -233,6 +249,139 @@ pub(crate) fn hide(hwnds: &[HWND]) {
 /// controls are visible.
 pub(crate) fn set_redraw(hwnd: HWND, on: bool) {
     send(Op::SetRedraw, hwnd, WM_SETREDRAW, usize::from(on), 0);
+}
+
+thread_local! {
+    /// Windows whose painting is held until the outermost `RedrawHold`
+    /// ends, each with its rectangle in its parent when held.
+    static HELD: RefCell<Vec<(HWND, RECT)>> = const { RefCell::new(Vec::new()) };
+    static HOLDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, `hold_redraw` can keep a control from painting until the
+/// outermost hold ends, across a sync's edits and the arrange that places
+/// the control. A list view resized while painting scrolls and repaints
+/// its visible rows inside `SetWindowPos`, and one resuming painting
+/// updates at once (`RDW_UPDATENOW`) whatever it invalidated while
+/// suspended, so resuming it before arrange paints it twice inside the
+/// sync, once at each size. Moving a held control costs no paint;
+/// resuming it after invalidates it once, and its old place in the parent
+/// if it moved.
+pub(crate) struct RedrawHold(());
+
+impl RedrawHold {
+    pub(crate) fn begin() -> Self {
+        HOLDS.with(|holds| holds.set(holds.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for RedrawHold {
+    fn drop(&mut self) {
+        let outer = HOLDS.with(|holds| {
+            holds.set(holds.get() - 1);
+            holds.get() == 0
+        });
+        if outer {
+            for (hwnd, was) in HELD.with(|held| std::mem::take(&mut *held.borrow_mut())) {
+                resume(hwnd, was);
+            }
+        }
+    }
+}
+
+/// The rectangle of `hwnd` in its parent's client coordinates.
+fn rect_in_parent(hwnd: HWND) -> RECT {
+    use windows_sys::Win32::Graphics::Gdi::MapWindowPoints;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut rect = RECT::default();
+    // SAFETY: Live windows on this thread; the rectangle is two points.
+    unsafe {
+        GetWindowRect(hwnd, &mut rect);
+        MapWindowPoints(
+            std::ptr::null_mut(),
+            GetParent(hwnd),
+            &mut rect as *mut RECT as *mut _,
+            2,
+        );
+    }
+    rect
+}
+
+fn style_visible(hwnd: HWND) -> bool {
+    // SAFETY: A live window on this thread; a destroyed one reads 0.
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 }
+}
+
+/// Stop painting `hwnd` until the outermost `RedrawHold` ends, and say
+/// whether a hold covers it: false with no hold open. A hidden window is
+/// covered without suspending it, since `WM_SETREDRAW` would show it on
+/// resume.
+pub(crate) fn hold_redraw(hwnd: HWND) -> bool {
+    if HOLDS.with(std::cell::Cell::get) == 0 {
+        return false;
+    }
+    if held(hwnd) || !style_visible(hwnd) {
+        return true;
+    }
+    let was = rect_in_parent(hwnd);
+    set_redraw(hwnd, false);
+    HELD.with(|held| held.borrow_mut().push((hwnd, was)));
+    true
+}
+
+/// Whether painting `hwnd` is held. Suspended painting clears
+/// `WS_VISIBLE`, so a held window counts as shown.
+pub(crate) fn held(hwnd: HWND) -> bool {
+    HELD.with(|held| held.borrow().iter().any(|&(at, _)| at == hwnd))
+}
+
+/// Whether `hwnd` is shown, or held and so shown again on resume.
+pub(crate) fn shown(hwnd: HWND) -> bool {
+    style_visible(hwnd) || held(hwnd)
+}
+
+/// Resume painting `hwnd` now if it is held, before it is hidden.
+pub(crate) fn release_redraw(hwnd: HWND) {
+    let at = HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        let at = held.iter().position(|&(at, _)| at == hwnd)?;
+        Some(held.swap_remove(at))
+    });
+    if let Some((hwnd, was)) = at {
+        resume(hwnd, was);
+    }
+}
+
+/// Resume painting a held window and invalidate it, and, if it moved
+/// while held, the place it left in its parent: a window that paints
+/// nothing is not visible to `SetWindowPos`, which uncovers nothing.
+fn resume(hwnd: HWND, was: RECT) {
+    // SAFETY: A destroyed window reads as not a window and is skipped.
+    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) } == 0 {
+        return;
+    }
+    set_redraw(hwnd, true);
+    let now = rect_in_parent(hwnd);
+    if (now.left, now.top, now.right, now.bottom) != (was.left, was.top, was.right, was.bottom) {
+        // SAFETY: A live window on this thread.
+        let parent = unsafe { GetParent(hwnd) };
+        if !parent.is_null() {
+            invalidate_rect(parent, &was, true);
+        }
+    }
+    invalidate(hwnd, false);
+}
+
+/// A held window keeps its suspended state through a move: showing it
+/// would set `WS_VISIBLE` while its painting is still off.
+fn unless_held(hwnd: HWND, flags: u32) -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW;
+    if flags & SWP_SHOWWINDOW != 0 && held(hwnd) {
+        flags & !SWP_SHOWWINDOW
+    } else {
+        flags
+    }
 }
 
 /// Repaint a whole window and every child after a bulk sync suspended

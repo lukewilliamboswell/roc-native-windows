@@ -1405,18 +1405,20 @@ mod native {
             impl Drop for RedrawGuard {
                 fn drop(&mut self) {
                     if self.1 {
-                        // TODO(observatory): this repaints before `arrange`
-                        // moves and resizes the list. Deferring the re-enable
-                        // until the list is placed needs a view hook.
                         crate::native::set_redraw(self.0, true);
                         crate::native::invalidate(self.0, false);
                     }
                 }
             }
-            let _redraw = RedrawGuard(hwnd, bulk_redraw);
+            // Suppress per-row repaints during the bulk change. Inside a
+            // sync the list stays held until arrange has placed it, so it
+            // repaints once, after its move; outside one it resumes here.
+            let held = bulk_redraw && crate::native::hold_redraw(hwnd);
+            let _redraw = RedrawGuard(hwnd, bulk_redraw && !held);
             if bulk_redraw {
-                // Suppress per-row repaints during the bulk change.
-                crate::native::set_redraw(hwnd, false);
+                if !held {
+                    crate::native::set_redraw(hwnd, false);
+                }
                 if desired.rows.len() > old_len {
                     // SAFETY: Pre-allocate ListView storage for the target row count.
                     unsafe {

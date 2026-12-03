@@ -233,6 +233,9 @@ impl Surface {
     pub(super) fn place(&mut self, tree: &Tree) -> Result<Vec<Key>> {
         let _span = work::span(work::Span::Arrange);
         work::count(Op::Arrange);
+        // Controls held during the place paint once it ends, unless a
+        // sync around it holds them longer.
+        let _hold = native::RedrawHold::begin();
         // SAFETY: The window owns the device context until ReleaseDC below.
         let dc = unsafe { GetDC(self.window) };
         if dc.is_null() {
@@ -562,6 +565,14 @@ impl Surface {
                 if let Some(editor) = view.grid.as_ref().and_then(|grid| grid.editor()) {
                     batch.order_after(editor, after);
                     after = editor;
+                }
+                // A list view resized while painting scrolls and repaints
+                // its rows inside the move; held, it paints once after.
+                if visible
+                    && (view.list_view.is_some() || view.grid.is_some())
+                    && size_in_parent(view.handle) != (edit_width, control_height)
+                {
+                    native::hold_redraw(view.handle);
                 }
                 batch.position_visible(
                     view.handle,
@@ -1177,6 +1188,9 @@ impl WindowPosBatch {
         } else {
             SWP_HIDEWINDOW
         };
+        if !visible {
+            native::release_redraw(hwnd);
+        }
         let after_moved = !after.is_null() && self.reordered.contains(&(after as usize));
         let z_ok = !after_moved && ordered(hwnd, after);
         // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
@@ -1187,7 +1201,7 @@ impl WindowPosBatch {
                 _ => y,
             };
             if z_ok
-                && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible
+                && native::shown(hwnd) == visible
                 && (
                     bounds.left,
                     bounds.top,
@@ -1267,6 +1281,9 @@ pub(super) fn position_visible(
     } else {
         SWP_HIDEWINDOW
     };
+    if !visible {
+        native::release_redraw(hwnd);
+    }
     // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
     unsafe {
         // A control that keeps its place, order and visibility is left
@@ -1278,7 +1295,7 @@ pub(super) fn position_visible(
             _ => y,
         };
         if ordered(hwnd, after)
-            && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible
+            && native::shown(hwnd) == visible
             && (
                 bounds.left,
                 bounds.top,
@@ -1381,6 +1398,14 @@ unsafe fn client_rect_in_parent(hwnd: HWND) -> RECT {
         );
     }
     bounds
+}
+
+/// The width and height of a live child window.
+fn size_in_parent(hwnd: HWND) -> (i32, i32) {
+    let mut bounds = RECT::default();
+    // SAFETY: A live window on this thread.
+    unsafe { GetWindowRect(hwnd, &mut bounds) };
+    (bounds.right - bounds.left, bounds.bottom - bounds.top)
 }
 
 /// Follow a scroll of `window`'s children by `delta`: every far child moved
