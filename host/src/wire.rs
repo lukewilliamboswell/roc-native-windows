@@ -822,7 +822,7 @@ impl Tree {
         &self.nodes[&key]
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn parent(&self, key: Key) -> Option<Key> {
         self.nodes.get(&key)?.parent
     }

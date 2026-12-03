@@ -38,10 +38,12 @@ impl ColumnWidth {
         }
     }
 
+    #[cfg(windows)]
     pub(crate) fn is_auto(self) -> bool {
         matches!(self, Self::Auto)
     }
 
+    #[cfg(windows)]
     pub(crate) fn is_fill(self) -> bool {
         matches!(self, Self::Fill(_))
     }
@@ -85,6 +87,7 @@ pub(crate) enum CellTone {
 }
 
 impl CellTone {
+    #[cfg(windows)]
     pub(crate) const ALL: [Self; 6] = [
         Self::Primary,
         Self::Secondary,
@@ -105,6 +108,7 @@ impl CellTone {
         }
     }
 
+    #[cfg(windows)]
     pub(crate) fn index(self) -> usize {
         self as usize
     }

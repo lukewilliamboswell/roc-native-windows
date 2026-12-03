@@ -5,7 +5,6 @@
 //! leak, and chosen items are re-validated against the live wire tree before
 //! delivering their `select` listener.
 
-use crate::Result;
 use crate::wire::{Key, Kind, Tree, enabled_flag};
 
 /// One item read from a `ui-menu-button` or `ui-context-menu` subtree.
@@ -133,6 +132,7 @@ pub(crate) fn validate_choice(
 #[cfg(windows)]
 pub(crate) mod native {
     use super::*;
+    use crate::Result;
     use crate::win32::{last_error, wide};
     use std::ptr::null;
     use windows_sys::Win32::Foundation::{HWND, POINT};

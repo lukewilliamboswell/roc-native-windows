@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(file.path(), Some(file_path.as_path()));
         assert_eq!(file.read_range(0, 5).unwrap(), b"hello");
 
-        // Folder listed children also expose their real path.
+        // Listed children expose the resolved path, even if TEMP uses an 8.3 alias.
         let (children, _) = folder
             .folder
             .as_ref()
@@ -594,7 +594,12 @@ mod tests {
             .list(16, &[], &std::sync::atomic::AtomicBool::new(false))
             .unwrap();
         assert_eq!(children.len(), 1);
-        assert_eq!(children[0].path().map(path_key), Some(path_key(&file_path)));
+        let child_path = children[0].path().unwrap();
+        assert_eq!(child_path.file_name(), file_path.file_name());
+        assert_eq!(
+            child_path.canonicalize().unwrap(),
+            file_path.canonicalize().unwrap()
+        );
 
         // Temporary worker files and decoded rasters have no path.
         let temp = files::Entry::temporary("temp.txt", "text/plain", b"abc").unwrap();

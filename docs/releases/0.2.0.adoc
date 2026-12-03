@@ -1,0 +1,101 @@
+= roc-native-windows 0.2.0
+
+This release brings Fluent controls and responsive layouts to native Windows
+apps. Apps can browse and update user-selected folders, remember them between
+sessions, and open native file pickers with extension filters.
+
+== Roc compiler
+
+Built and tested with Roc `{roc-version}`. Earlier versions may be incompatible.
+Use `roc version` to check your installation.
+https://github.com/roc-lang/nightlies/releases/tag/{roc-version}[Download the tested Roc nightly].
+
+== Use this release
+
+Use this header in the Reading List starter's `src/main.roc`. Update the `pf`
+declaration in an existing app to use the same platform bundle.
+
+[source,roc]
+----
+app [main, native] {
+    logic: "../logic/main.roc",
+    pf: platform "{platform-url}",
+}
+----
+
+The platform uses
+https://github.com/lukewilliamboswell/roc-signals/releases/tag/0.8.0[Roc Signals 0.8.0]
+and wire protocol 24. If your app declares its own Roc Signals dependency,
+update it to 0.8.0 when updating the platform.
+
+== Getting started
+
+With the tested compiler available as `roc`, run this in PowerShell on Windows x64.
+
+[source,powershell]
+----
+$tool = '{cli-url}'
+roc $tool -- init reading-list
+Set-Location reading-list
+roc windows.roc -- test --target x64mingw
+roc windows.roc -- package --target x64mingw
+----
+
+Packaging writes `dist/reading-list-x64mingw.msi`. Use `--target arm64mingw`
+to package for Windows ARM64.
+
+== Files and folders
+
+* Traverse and list selected folders with `Folder.subdirectory`, `Folder.file`,
+  and `Folder.children`. Listings support cursor pagination up to 256 entries
+  per page, and the host can track up to 512 file handles.
+* Query paths with `Folder.path` and `Files.file_path`, reopen folders with
+  `Folder.bookmark` and `Files.open_bookmark`, and open local or UNC paths
+  with `Files.open_folder_at` and `Files.open_file_at`.
+* Create directories and write, copy, rename, or delete files relative to a
+  folder capability. Writes support atomic replacement.
+* Filter file selections with `Ui.FileFilter`, open pickers from app logic
+  with `Files.pick_files` and `Files.pick_folder`, and target a particular
+  picker button in `(files ...)` and `(folder ...)` test steps.
+
+== Controls and layout
+
+* Build responsive views with `Ui.scroll_view`, `Ui.split_pane`, `Ui.wrap`,
+  `Ui.grid`, and `Ui.divider`. Stacks support cross-axis alignment,
+  main-axis justification, flexible spacers, and weighted children.
+  Padding can vary by axis or edge, and more controls support filling
+  the available width or height.
+* Use rounded and elevated panels, Fluent buttons and toolbars, underline
+  or segmented tabs with badges and icons, and Fluent file drop targets
+  with live drag-over feedback. Some controls can keep labels available
+  to assistive technology while hiding them visually.
+* List views and data grids support flexible column widths, row density,
+  semantic cell colors, and pill badges. Roc Signals adds ordered tables,
+  keyed views, and view rows for callbacks.
+* Fluent form controls add accent focus rings, password masking, and inline
+  validation feedback. Control animations respect the Windows animation
+  setting.
+* Use Segoe Fluent glyphs, critical buttons, new typography roles, tabular
+  numerals, app-wide packaged fonts, and static OpenType CFF fonts. Window
+  appearance can set borders and corners. Progress bars support semantic
+  colors, and dialogs can have a subtitle and footer.
+* Add native tooltips, menu buttons and context menus, badges, info bars,
+  links, expanders, and search boxes.
+
+== Host fixes
+
+* Fixed modal dialog exit, cancellation, and re-entry while reporting save
+  errors. Tightened file handle accounting, window ownership, and data grid
+  state handling.
+* Fixed effect-pool and raster accounting, shader fallback and frame
+  freshness, pointer capture and IME synchronization, and HTTP request
+  validation and cancellation. Eight Quint models cover these host state
+  machines and the file, window, and grid lifecycles.
+
+== Known issue
+
+* The tested Roc nightly can miscompile `List.map` over UI elements or
+  signals under `--opt=speed`, the default for `build` and `package`.
+  If an app crashes while mounting a window, try `--profile size` or
+  construct the list with a fold.
+  https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391].

@@ -46,6 +46,7 @@ pub(crate) struct ZoneSample {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PacketPayload {
+    #[cfg_attr(not(windows), allow(dead_code))]
     Pointer {
         location: Option<ZoneSample>,
         buttons: u16,
@@ -87,10 +88,12 @@ impl Queue {
         self.ready.pop_front()
     }
 
+    #[cfg(windows)]
     pub(crate) fn is_empty(&self) -> bool {
         self.ready.is_empty() && self.paced.is_empty()
     }
 
+    #[cfg(windows)]
     pub(crate) fn clear(&mut self) {
         self.ready.clear();
         self.paced.clear();
