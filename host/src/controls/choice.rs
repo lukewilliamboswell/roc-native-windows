@@ -847,6 +847,13 @@ impl Choices {
             let (get_selected, set_selected) = selection_messages(kind);
             let selected = self.selected.unwrap_or(usize::MAX);
             if send(hwnd, get_selected, 0, 0) as usize != selected {
+                // A tab control repaints itself inside TCM_SETCURSEL, a
+                // paint inside the sync. Held by the sync, it is left
+                // invalid (see `theme::paint::painter`) and paints once,
+                // from WM_PAINT, after the sync.
+                if kind == Control::Tabs {
+                    crate::native::hold_redraw(hwnd);
+                }
                 send(hwnd, set_selected, selected, 0);
             }
         }

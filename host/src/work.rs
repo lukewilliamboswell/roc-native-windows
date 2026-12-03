@@ -148,6 +148,51 @@ pub(crate) fn touch(op: Op, hwnd: usize) {
     }
 }
 
+thread_local! {
+    /// The windows whose `WM_PAINT` is being handled, innermost last.
+    static PAINTING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A `WM_PAINT` of one window being handled; see `paint`.
+pub(crate) struct PaintScope(Option<usize>);
+
+impl Drop for PaintScope {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0 {
+            PAINTING.with(|painting| {
+                let mut painting = painting.borrow_mut();
+                if let Some(at) = painting.iter().rposition(|&at| at == hwnd) {
+                    painting.remove(at);
+                }
+            });
+        }
+    }
+}
+
+/// Count one `paint` of `hwnd` for the `WM_PAINT` being handled, while the
+/// scope lives. Every place a `WM_PAINT` passes through opens one: the
+/// message loop that dispatches a queued one, and each window procedure
+/// and subclass that handles one, since a paint sent straight to a window
+/// (`UpdateWindow`, `RDW_UPDATENOW`, or a control repainting itself inside
+/// a message) comes through no message loop. A scope opened for a window
+/// already being painted is the same message passed along, and counts
+/// nothing, so a sync that paints shows each paint once in its work.
+pub(crate) fn paint(hwnd: usize) -> PaintScope {
+    let fresh = PAINTING.with(|painting| {
+        let mut painting = painting.borrow_mut();
+        let fresh = !painting.contains(&hwnd);
+        if fresh {
+            painting.push(hwnd);
+        }
+        fresh
+    });
+    if !fresh {
+        return PaintScope(None);
+    }
+    touch(Op::Paint, hwnd);
+    PaintScope(Some(hwnd))
+}
+
 #[cold]
 fn native_call(op: Op, hwnd: usize) {
     crate::observe::emit(crate::observe::Record::NativeCall {
@@ -615,6 +660,10 @@ pub(crate) mod sentry {
         /// `RedrawWindow` with `RDW_ALLCHILDREN` on a turn that changed no
         /// appearance and opened no window.
         WholeRedraw(u64),
+        /// WM_PAINTs handled inside the sync, on a turn that changed no
+        /// appearance: a control painting itself synchronously, where the
+        /// sync means to leave painting to WM_PAINT after it.
+        PaintInSync(u64),
         /// The sync took longer than a frame, in microseconds.
         Slow(u64),
     }
@@ -633,6 +682,10 @@ pub(crate) mod sentry {
         let redraws = work.get(Op::RedrawAllChildren);
         if redraws > 0 && !restyle {
             findings.push(Finding::WholeRedraw(redraws));
+        }
+        let paints = work.get(Op::Paint);
+        if paints > 0 && !restyle {
+            findings.push(Finding::PaintInSync(paints));
         }
         let us = micros(ticks);
         if us > FRAME_US {
@@ -677,6 +730,7 @@ pub(crate) mod sentry {
                 Finding::WholeRedraw(n) => {
                     format!("redraw-all={n} on a turn that changed no appearance")
                 }
+                Finding::PaintInSync(n) => format!("paint={n} inside the sync"),
                 Finding::Slow(us) => format!(
                     "sync took {}.{} ms (frame budget {} ms)",
                     us / 1000,
@@ -858,15 +912,16 @@ mod tests {
         // A bulk sync's one repaint after suspending redraw is not one.
         let bulk = work(&[(Op::SetRedraw, 2), (Op::RedrawBulk, 1)]);
         assert!(judge(&bulk, 1, 0, false).is_empty());
-        // Polls and paints never count against a change.
-        assert!(
-            judge(
-                &work(&[(Op::PumpTick, 9_999), (Op::Paint, 999)]),
-                1,
-                0,
-                false
-            )
-            .is_empty()
+        // Polls never count against a change.
+        assert!(judge(&work(&[(Op::PumpTick, 9_999)]), 1, 0, false).is_empty());
+        // A paint inside the sync is named however few, unless the
+        // appearance changed.
+        let paint = work(&[(Op::Paint, 1)]);
+        assert_eq!(judge(&paint, 100, 0, false), [Finding::PaintInSync(1)]);
+        assert!(judge(&paint, 100, 0, true).is_empty());
+        assert_eq!(
+            sentry::describe(&[Finding::PaintInSync(2)], 1),
+            "paint=2 inside the sync"
         );
         assert!(matches!(
             judge(&normal, 1, frame * 2, false).as_slice(),

@@ -118,6 +118,7 @@ pub(crate) fn child(parent: HWND, font: HFONT, ex: u32, class: PCWSTR, style: u3
                 std::io::Error::last_os_error()
             ));
         }
+        native::count_paints(hwnd);
         native::set_font(hwnd, font, false);
         Ok(hwnd)
     }

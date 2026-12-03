@@ -34,7 +34,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// Built at finalize; see schema.sql.
 const DEFERRED_INDEXES: &str =
     "CREATE INDEX IF NOT EXISTS allocations_by_address ON allocations (address, ts_ns)";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const WAIT: Duration = Duration::from_millis(50);
 /// The most detail chunks (4 MiB) one transaction writes, so the summary
 /// lane, samples and gaps are committed often even under a backlog.

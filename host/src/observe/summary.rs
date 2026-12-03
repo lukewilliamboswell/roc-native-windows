@@ -137,6 +137,7 @@ pub(crate) fn summarize(db: &Db) -> Result<String, String> {
             .map(|row| match (text(&row[0]).as_str(), text(&row[1])) {
                 ("per-node", op) => format!("{} {op} per node", num(&row[2])),
                 ("whole-redraw", _) => format!("{} whole redraw", num(&row[2])),
+                ("paint-in-sync", _) => format!("{} paint in sync", num(&row[2])),
                 (_, _) => format!("{} over a frame", num(&row[2])),
             })
             .collect();

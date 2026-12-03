@@ -551,6 +551,7 @@ unsafe extern "system" fn paint(
         match message {
             WM_ERASEBKGND => 1,
             WM_PAINT | WM_PRINTCLIENT => {
+                let _paint = (message == WM_PAINT).then(|| crate::work::paint(hwnd as usize));
                 let state = &*(data as *const Painted);
                 let background = state.background.get();
                 let Ok(display) = state.display.try_borrow() else {

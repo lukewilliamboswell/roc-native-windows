@@ -12,7 +12,6 @@ use crate::surface_input::Phase;
 use crate::surfaces::{OwnedWindow, SurfaceRegistry};
 use crate::view::Control;
 use crate::wire::{Key, Kind};
-use crate::work::Op;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fs::File;
@@ -489,8 +488,10 @@ impl Windows {
                 // messages flowing without applying queued desktop input.
                 if !desktop_input(message.message) {
                     let _paint = (message.message == WM_PAINT).then(|| {
-                        crate::work::touch(Op::Paint, message.hwnd as usize);
-                        crate::work::span(crate::work::Span::Paint)
+                        (
+                            crate::work::paint(message.hwnd as usize),
+                            crate::work::span(crate::work::Span::Paint),
+                        )
                     });
                     DispatchMessageW(&message);
                 }

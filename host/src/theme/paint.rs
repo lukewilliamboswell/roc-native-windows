@@ -2554,6 +2554,7 @@ unsafe extern "system" fn progress_proc(
             match message {
                 WM_ERASEBKGND => return 1,
                 WM_PAINT => {
+                    let _paint = crate::work::paint(hwnd as usize);
                     let mut paint = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut paint);
                     buffered(hwnd, dc, |target| paint_progress(hwnd, target, range));
@@ -2622,6 +2623,7 @@ unsafe fn paint_progress(hwnd: HWND, dc: HDC, range: RangeColors) {
 pub(crate) fn attach_header(hwnd: HWND) {
     // SAFETY: The callback is static and the header HWND belongs to this thread.
     unsafe { SetWindowSubclass(hwnd, Some(header_proc), 0x6864, 0) };
+    crate::native::count_paints(hwnd);
 }
 
 unsafe extern "system" fn header_proc(
@@ -3453,6 +3455,11 @@ unsafe extern "system" fn painter(
                 }
                 _ => {}
             }
+        } else if message == WM_PAINT && crate::native::held(hwnd) {
+            // A tab control keeps its WS_VISIBLE through WM_SETREDRAW and
+            // still updates itself inside TCM_SETCURSEL. Held by a sync,
+            // it is left invalid, to paint once from WM_PAINT after.
+            return 0;
         } else if !matches!(
             message,
             WM_NOTIFY | WM_NCPAINT | WM_PAINT | WM_PRINTCLIENT | WM_PRINT | WM_ERASEBKGND
@@ -3524,6 +3531,7 @@ unsafe extern "system" fn painter(
                     return 0;
                 }
                 WM_PAINT | WM_PRINTCLIENT if colors.dark && class == Class::ListView => {
+                    let _paint = (message == WM_PAINT).then(|| crate::work::paint(hwnd as usize));
                     // The dark list theme rules every column below items after
                     // custom draw ends, so render first and then erase the rules.
                     let render = |dc: HDC| {
@@ -3556,6 +3564,7 @@ unsafe extern "system" fn painter(
                     return result;
                 }
                 WM_PAINT | WM_PRINTCLIENT if colors.dark && colors.field && disabled_edit(hwnd) => {
+                    let _paint = (message == WM_PAINT).then(|| crate::work::paint(hwnd as usize));
                     if message == WM_PAINT {
                         let mut paint = PAINTSTRUCT::default();
                         let dc = BeginPaint(hwnd, &mut paint);
@@ -3569,6 +3578,7 @@ unsafe extern "system" fn painter(
                 _ if !painted => {}
                 WM_ERASEBKGND => return 1,
                 WM_PAINT => {
+                    let _paint = crate::work::paint(hwnd as usize);
                     let mut paint = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut paint);
                     buffered(hwnd, dc, draw);
@@ -4558,6 +4568,7 @@ unsafe extern "system" fn tab_scroller_proc(
             }
             WM_ERASEBKGND if tab_style(GetParent(hwnd)).is_some() => return 1,
             WM_PAINT if tab_style(GetParent(hwnd)).is_some() => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 buffered(hwnd, dc, |target| paint_tab_scroller(hwnd, target));
@@ -5457,6 +5468,7 @@ unsafe extern "system" fn badge_proc(
             }
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 buffered(hwnd, dc, |target| paint_badge(hwnd, target));

@@ -1993,8 +1993,10 @@ unsafe fn dispatch(message: &MSG) {
     {
         let _message = crate::work::span_with(crate::work::Span::Message, message.message.into());
         let _paint = paint.then(|| {
-            crate::work::touch(crate::work::Op::Paint, message.hwnd as usize);
-            crate::work::span(crate::work::Span::Paint)
+            (
+                crate::work::paint(message.hwnd as usize),
+                crate::work::span(crate::work::Span::Paint),
+            )
         });
         // SAFETY: The caller passes a message from this thread's queue.
         unsafe {
@@ -2271,6 +2273,7 @@ pub(crate) unsafe extern "system" fn window_proc(
     if Taskbar::queue_if_button_created(hwnd, message) {
         return 0;
     }
+    let _paint = (message == WM_PAINT).then(|| crate::work::paint(hwnd as usize));
     // SAFETY: The OS calls this on its window's UI thread with documented
     // WPARAM/LPARAM payloads. Nested callbacks skip app state if busy.
     unsafe {

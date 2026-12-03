@@ -253,6 +253,7 @@ unsafe extern "system" fn paint_proc(
         match message {
             WM_ERASEBKGND => 1,
             WM_PAINT => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 if !dc.is_null() {

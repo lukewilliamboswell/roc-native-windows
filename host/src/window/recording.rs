@@ -487,6 +487,7 @@ pub(super) fn record_sync(
             sentry::Finding::WholeRedraw(n) => {
                 (FindingKind::WholeRedraw, Some(Op::RedrawAllChildren), n, 0)
             }
+            sentry::Finding::PaintInSync(n) => (FindingKind::PaintInSync, Some(Op::Paint), n, 0),
             sentry::Finding::Slow(us) => (FindingKind::Slow, None, us, 0),
         };
         observe::emit(Record::Finding {

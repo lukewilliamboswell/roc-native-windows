@@ -886,7 +886,7 @@ pub(crate) mod tests {
             ] {
                 assert!(summary.contains(part), "{part:?} missing from:\n{summary}");
             }
-            assert_eq!(meta(&db, "schema_version"), "1");
+            assert_eq!(meta(&db, "schema_version"), "2");
             assert_eq!(meta(&db, "clean_shutdown"), "1");
             assert_eq!(meta(&db, "final_state"), "complete");
             assert_eq!(meta(&db, "ending"), "normal");

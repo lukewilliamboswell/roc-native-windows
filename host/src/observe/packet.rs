@@ -132,6 +132,7 @@ pub(crate) enum TurnKind {
 pub(crate) enum FindingKind {
     PerNode,
     WholeRedraw,
+    PaintInSync,
     Slow,
 }
 
@@ -487,7 +488,12 @@ codes!(TurnKind {
     Opportunity = "opportunity",
     Private = "private",
 });
-codes!(FindingKind { PerNode = "per-node", WholeRedraw = "whole-redraw", Slow = "slow" });
+codes!(FindingKind {
+    PerNode = "per-node",
+    WholeRedraw = "whole-redraw",
+    PaintInSync = "paint-in-sync",
+    Slow = "slow"
+});
 codes!(EffectEvent {
     Requested = "requested",
     Queued = "queued",

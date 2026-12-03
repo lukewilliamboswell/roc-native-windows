@@ -132,7 +132,7 @@ CREATE TABLE sync_work (
 CREATE TABLE findings (
     id INTEGER PRIMARY KEY,
     sync_id INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('per-node', 'whole-redraw', 'slow')),
+    kind TEXT NOT NULL CHECK (kind IN ('per-node', 'whole-redraw', 'paint-in-sync', 'slow')),
     op TEXT,
     value INTEGER NOT NULL,
     per_node INTEGER NOT NULL

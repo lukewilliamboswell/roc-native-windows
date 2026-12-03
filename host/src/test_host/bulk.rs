@@ -382,7 +382,25 @@ fn quiet(host: &mut TestHost, name: &str, list: HWND, edit: impl FnOnce(&mut Com
         painted <= 1,
         "{name}: the list painted {painted} times: {work}"
     );
-    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 1), (Op::Paint, 0)]);
+    // That one paint of the list paints its header too, which the header
+    // takes as two WM_PAINTs; nothing else paints.
+    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 1), (Op::Paint, 3)]);
+    // SAFETY: A plain query of the live list view on this thread.
+    let header = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+            list,
+            windows_sys::Win32::UI::Controls::LVM_GETHEADER,
+            0,
+            0,
+        )
+    } as usize;
+    let painted = host.touched(Op::Paint);
+    assert!(
+        painted
+            .iter()
+            .all(|&hwnd| hwnd == list as usize || hwnd == header),
+        "{name}: {painted:?}: {work}"
+    );
     let framed = host.touched(Op::NcPaint);
     assert!(
         framed.iter().all(|&hwnd| hwnd == list as usize),
@@ -547,6 +565,10 @@ fn tab_content(c: &mut Commands, tab: u32) {
 // nothing in the sync. The one invalidation left was its header's,
 // styled while the list was hidden: the header's own WS_VISIBLE is set,
 // so the check took it for shown. Checking its ancestors too, none.
+// The tab strip also repainted itself inside TCM_SETCURSEL, a paint the
+// counters missed while only the message loop counted WM_PAINT (paint=1
+// once every handler counts). Held through the sync, it paints after,
+// and its one invalidation, as its hold ends, is the switch's only one.
 #[test]
 fn tab_switch_mounts_without_painting_or_invalidating_hidden_controls() {
     tab_switch(false);
@@ -596,9 +618,16 @@ fn tab_switch(pixels: bool) {
             (Op::Erase, 0),
             (Op::NcPaint, 0),
             (Op::Paint, 0),
-            (Op::Invalidate, 0),
+            (Op::Invalidate, 1),
             (Op::InvalidateErase, 0),
         ]);
+        let tabs = host.handle(TABS) as usize;
+        assert!(
+            host.touched(Op::Invalidate)
+                .iter()
+                .all(|&hwnd| hwnd == tabs),
+            "only the tab strip is invalidated: {work}"
+        );
         if pixels {
             assert_painted(&host);
         }

@@ -276,6 +276,35 @@ pub(crate) fn hide(hwnds: &[HWND]) {
     }
 }
 
+/// Count every `WM_PAINT` that reaches `hwnd`'s own window procedure as a
+/// `paint` (`work::paint`), however it was sent. A subclass added later
+/// that paints the window itself opens its own scope.
+pub(crate) fn count_paints(hwnd: HWND) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    // SAFETY: The callback is static and the window belongs to this thread.
+    unsafe { SetWindowSubclass(hwnd, Some(paint_counter), 0x5043, 0) };
+}
+
+unsafe extern "system" fn paint_counter(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_PAINT};
+    let _paint = (message == WM_PAINT).then(|| work::paint(hwnd as usize));
+    // SAFETY: Windows calls this on the window's thread with its payloads.
+    unsafe {
+        if message == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(paint_counter), id);
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
 /// `WM_SETREDRAW`: stop or resume painting `hwnd` and its children. Off,
 /// Windows also clears the window's `WS_VISIBLE` style, so only suspend a
 /// visible window, and resume it before anything asks whether its
@@ -936,6 +965,25 @@ mod tests {
             invalidate(hwnd, true);
         });
         assert_eq!(work.get(Op::Invalidate) + work.get(Op::InvalidateErase), 0);
+    }
+
+    // A paint sent straight to a control, as UpdateWindow sends it, comes
+    // through no message loop; it counts once, though a field's WM_PAINT
+    // passes through the Fluent painter and the counting subclass both.
+    #[test]
+    fn a_paint_sent_outside_the_message_loop_counts_once() {
+        use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-text-field")
+                .attr(3, "label", Some("Name"))
+                .attr(3, "value", Some("Ada"));
+        });
+        host.show();
+        let hwnd = host.handle(3);
+        invalidate(hwnd, true);
+        // SAFETY: A live control on this thread.
+        let (_, work) = measure(|| unsafe { UpdateWindow(hwnd) });
+        assert_eq!(work.get(Op::Paint), 1, "{work}");
     }
 
     #[test]

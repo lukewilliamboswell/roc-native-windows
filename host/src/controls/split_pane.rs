@@ -562,6 +562,7 @@ unsafe extern "system" fn split_bar_proc(
                 }
             }
             WM_PAINT => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
                 buffered(hwnd, dc, |target| paint_bar(hwnd, target));

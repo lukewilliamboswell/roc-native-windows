@@ -3089,6 +3089,7 @@ pub(crate) mod native {
                 WM_ERASEBKGND => return 1,
                 WM_NCHITTEST if (*(data as *const Paint)).panel => return HTTRANSPARENT as LRESULT,
                 WM_PAINT => {
+                    let _paint = crate::work::paint(hwnd as usize);
                     let mut paint = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut paint);
                     buffered(hwnd, dc, |target| {

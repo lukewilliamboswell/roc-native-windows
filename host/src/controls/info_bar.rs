@@ -316,6 +316,7 @@ unsafe extern "system" fn info_bar_proc(
             WM_ERASEBKGND => return 1,
             WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
             WM_PAINT => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 let state = &*(data as *const PaintState);
