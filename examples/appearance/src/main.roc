@@ -8,7 +8,7 @@ import pf.Win
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
-native = Win.Features.use([Win.Features.image_codecs!])
+native = Win.Features.use([Win.Features.image_codecs!, Win.Features.direct3d!])
 
 ## The choices on the page. One appearance signal is derived from them.
 Choices : {
@@ -18,6 +18,7 @@ Choices : {
 	custom_palette : Bool,
 	custom_accent : Bool,
 	hue : I32,
+	backdrop : Str,
 }
 
 initial : Choices
@@ -28,6 +29,7 @@ initial = {
 	custom_palette: Bool.True,
 	custom_accent: Bool.False,
 	hue: 210,
+	backdrop: "solid",
 }
 
 store = Engine.store(
@@ -63,7 +65,28 @@ appearance_for = |choices| {
 		accent: if (choices.custom_accent) CustomAccent(hue_accent(choices.hue)) else theme.accent,
 		palette: if (choices.custom_palette) CustomPalette({ light: theme.light, dark: theme.dark }) else SystemPalette,
 		caption: if (choices.accent_caption) AccentCaption else SystemCaption,
+		backdrop: backdrop_for(choices),
 	}
+}
+
+## The window backdrop. The glow is a packaged pixel shader that bakes
+## once per size, scheme or hue change; the others are Windows 11 materials.
+backdrop_for : Choices -> Win.Ui.Backdrop
+backdrop_for = |choices| match choices.backdrop {
+	"mica" => Mica
+	"mica-alt" => MicaAlt
+	"acrylic" => Acrylic
+	"glow" =>
+		ShaderBackdrop(
+			{
+				shader: Win.asset("glow"),
+				parameters: [
+					{ name: "hue", value: (((choices.hue % 360) + 360) % 360).to_f32() / 360.F32 },
+					{ name: "strength", value: 1.F32 },
+				],
+			},
+		)
+	_ => Solid
 }
 
 ## A saturated accent at this hue in degrees. Value and saturation stay
@@ -157,6 +180,22 @@ controls = || {
 				Win.Ui.options(Themes.all.map(|theme| choice(theme.key, theme.label))),
 			),
 			Win.Ui.text_with(choices.map(|current| Themes.find(current.theme).summary), design.hint),
+		]),
+		group([
+			Win.Ui.combo_box(
+				{
+					label: "Backdrop",
+					selected: choices.map(|current| Selected(current.backdrop)),
+					on_select: set(
+						|current, selection| match selection {
+							Selected(backdrop) => { ..current, backdrop }
+							NoSelection => current
+						},
+					),
+				},
+				Win.Ui.options([choice("solid", "Solid"), choice("mica", "Mica"), choice("mica-alt", "Mica Alt"), choice("acrylic", "Acrylic"), choice("glow", "Accent glow")]),
+			),
+			Win.Ui.text_with("Text and the window ground show the backdrop; cards stay opaque.", design.hint),
 		]),
 		group([
 			setting(
@@ -406,3 +445,13 @@ expect match appearance_for({ ..initial, custom_accent: Bool.True, hue: 0 }).acc
 
 expect channels(hue_accent(120)) == [56, 200, 56]
 expect channels(hue_accent(-120)) == channels(hue_accent(240))
+
+expect match backdrop_for({ ..initial, backdrop: "glow", hue: 90 }) {
+	ShaderBackdrop(props) => props.parameters.map(|parameter| parameter.name) == ["hue", "strength"]
+	_ => Bool.False
+}
+
+expect match backdrop_for(initial) {
+	Solid => Bool.True
+	_ => Bool.False
+}

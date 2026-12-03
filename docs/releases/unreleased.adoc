@@ -7,6 +7,25 @@ See link:0.2.0.adoc[the 0.2.0 release notes] for changes in that version.
 
 == Unreleased changes
 
+=== Window backdrops
+
+* `Ui.AppearanceProps` takes `backdrop : Backdrop` (default `Solid`).
+  `Mica`, `MicaAlt` and `Acrylic` use the Windows 11 system materials.
+  `ShaderBackdrop({ shader, parameters })` bakes a packaged `ps_5_0`
+  pixel shader into a cached bitmap once per size, DPI, scheme or
+  parameter change. The host fills the shader's `width`, `height`,
+  `aspect`, `scale` and `dark` constants when it declares them.
+* Text, images, `Transparent` panels and the window ground show the
+  backdrop. Cards, fields and the controls on cards stay opaque. Spec
+  screenshots include a shader backdrop, and show a system material as
+  the solid window color.
+* Windows 10, contrast themes, dialogs and a shader that fails to bake
+  fall back to the solid window color.
+* The platform's application manifest now declares Windows 10 and 11 as
+  supported operating systems, which layered child windows need.
+* The Appearance example has a Backdrop box with the three materials and
+  an accent glow shader.
+
 === Tree node icons
 
 * `Ui.TreeNodeProps` takes an optional

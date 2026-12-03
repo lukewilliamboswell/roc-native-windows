@@ -529,6 +529,8 @@ Win.Ui.window(
   packaged static TrueType face across interactive controls and default text
   labels (with automatic fallback to Segoe UI if unavailable, and `Monospace`
   preserving Consolas).
+* `backdrop` is `Solid`, `Mica`, `MicaAlt`, `Acrylic` or
+  `ShaderBackdrop({ shader, parameters })`. See <<window-backdrops>>.
 
 The host derives tints, outlines and secondary and accent text from these
 colors. Text keeps at least 4.5:1 contrast and interactive outlines 3:1,
@@ -600,6 +602,57 @@ caption in an app-owned style record, and tint only their entry panel.
 See Appearance for live theme switching. It derives one appearance signal
 from a mode, a theme preset and toggle switches, and its `Themes` module
 collects the example palettes for reuse.
+
+[#window-backdrops]
+=== Window backdrops
+
+The `backdrop` field of `AppearanceProps` sets what shows behind a
+window's content. `Solid`, the default, paints the palette's window color.
+
+[source,roc]
+----
+appearance: Engine.const({ backdrop: Mica })
+----
+
+* `Mica`, `MicaAlt` and `Acrylic` ask Windows 11 (22H2 or later) for its
+  system material. The compositor draws it, so the app spends no GPU time
+  on it. Without a custom palette, a light window takes Fluent's Mica base
+  color (`#F3F3F3`) as its window color.
+* `ShaderBackdrop({ shader, parameters })` draws a packaged `ps_5_0`
+  pixel shader, as `Ui.shader_view` does, behind the whole client area.
+  The host bakes it once into a cached bitmap. It bakes again only when
+  the window size, DPI, scheme or parameters change, so an idle window
+  uses no GPU time. The shader receives `TEXCOORD0` from 0 to 1 across
+  the window and its scalars at `b0`. The host fills `width` and `height`
+  (client pixels), `aspect` (width over height), `scale` (DPI over 96) and
+  `dark` (1 in a dark scheme) when the shader declares them and
+  `parameters` leaves them out. Return opaque color: the host composites
+  any transparency over the window color. Apps that use one call
+  `Win.Features.direct3d!`.
+
+The backdrop shows through the window ground and everything on it: text,
+images, `Transparent` panels, the space around rounded corners and
+shadows, and the status bar. `Inset`, `Elevated` and `AccentTint` panels,
+fields, lists and the controls on those panels stay opaque, so cards stay
+crisp with their border and shadow. Changing only the backdrop's
+parameters bakes again without restyling any control.
+
+Windows 10, contrast themes and dialogs use the solid window color. A
+shader that does not load or a missing Direct3D device also leaves the
+solid window color. Spec screenshots show a baked shader backdrop as on
+screen. They show a system material as the solid window color, since only
+the compositor can draw it.
+
+Each control on a window with a backdrop is a layered child window keyed
+on a color one step from the window color. That needs the Windows 10
+`supportedOS` entry, which the platform's application manifest declares.
+Text anti-aliases against the window color on a system material, so pick
+a palette whose window color is near the material's tone. On a shader
+backdrop, text and images draw over the baked bitmap itself.
+
+The Appearance example's Backdrop box switches between the materials and
+an accent glow shader (`examples/appearance/shaders/glow.hlsl`) that bakes
+again when the accent hue changes.
 
 [#packaged-fonts]
 === Packaged fonts

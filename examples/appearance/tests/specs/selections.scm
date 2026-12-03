@@ -25,7 +25,7 @@
     (expect-work
       (measure-text = 0)
       (sync-visit <= 1)
-      (style-visit <= 115)
+      (style-visit <= 121)
       (layout-visit = 0)
       (arrange = 0)
       (plan-visit = 0)
