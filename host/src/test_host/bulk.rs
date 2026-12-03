@@ -525,12 +525,15 @@ fn tab_content(c: &mut Commands, tab: u32, list: bool) {
 // it in arrange showing them one SetWindowPos at a time: the batch asked
 // DeferWindowPos to defer erasing, which it refuses, so every batch fell
 // back to single moves, and each move erased synchronously where a
-// shown list changed its frame. Measured here before, debug build,
-// leaving the short page: 88-90 ms, 50 ms in window-pos, erase=8
-// nc-paint=7; after: about 63 ms, 22 ms in window-pos, erase=1
-// nc-paint=1 (the list, below).
+// shown list changed its frame. Styling also invalidated each new control
+// once or twice before it was ever shown (invalidate=74
+// invalidate-erase=129). Measured here before, debug build, leaving the
+// short page: 88-90 ms, 50 ms in window-pos, erase=8 nc-paint=7
+// invalidate=75 invalidate-erase=97; after: 61-66 ms, 22 ms in
+// window-pos, erase=1 nc-paint=1 (the list, below), and one
+// invalidation, of the new list once its painting resumes.
 #[test]
-fn tab_switch_mounts_without_painting() {
+fn tab_switch_mounts_without_painting_or_invalidating_hidden_controls() {
     tab_switch(false);
 }
 
@@ -585,7 +588,13 @@ fn tab_switch(pixels: bool) {
         // frames it at once. Holding it hidden through arrange would keep
         // it from updating its scroll bars before its columns are fitted.
         let list = u64::from(to == 1 && !pixels);
-        work.at_most(&[(Op::Erase, list), (Op::NcPaint, list), (Op::Paint, 0)]);
+        work.at_most(&[
+            (Op::Erase, list),
+            (Op::NcPaint, list),
+            (Op::Paint, 0),
+            (Op::Invalidate, 1),
+            (Op::InvalidateErase, 0),
+        ]);
         if pixels {
             assert_painted(&host);
         }

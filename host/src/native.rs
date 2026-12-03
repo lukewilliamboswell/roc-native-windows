@@ -434,8 +434,14 @@ pub(crate) fn redraw_bulk(hwnd: HWND) -> bool {
 }
 
 /// Invalidate the whole client area, erasing first when `erase` is set.
+///
+/// A window not shown is skipped: Windows keeps no update region for it
+/// and invalidates all of it when it shows, so the call would do nothing.
+/// A sync styles each control it creates before arrange first shows it,
+/// so a mounted page would otherwise invalidate every new control once or
+/// twice for nothing. A held window counts as shown.
 pub(crate) fn invalidate(hwnd: HWND, erase: bool) -> bool {
-    if COVERED.with(std::cell::Cell::get) {
+    if COVERED.with(std::cell::Cell::get) || !shown(hwnd) {
         return true;
     }
     touch(
@@ -822,6 +828,20 @@ mod tests {
         });
         assert_eq!(work.get(Op::Invalidate), 2);
         assert_eq!(work.get(Op::InvalidateErase), 0);
+    }
+
+    #[test]
+    fn invalidating_a_hidden_window_costs_no_call() {
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Hidden");
+        });
+        let hwnd = host.handle(3);
+        hide(&[hwnd]);
+        let (_, work) = measure(|| {
+            invalidate(hwnd, false);
+            invalidate(hwnd, true);
+        });
+        assert_eq!(work.get(Op::Invalidate) + work.get(Op::InvalidateErase), 0);
     }
 
     thread_local! {
