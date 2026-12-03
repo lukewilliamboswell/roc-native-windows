@@ -57,7 +57,11 @@ by kind, the sentry's findings, and peak memory and handles. Lines with
 nothing to report are left out. When summary records were lost, a
 `summary lost` line follows the status, for example
 `ticks 447, turns 23; the timing table below is incomplete`, because the
-table's counts and percentiles then miss those ticks and turns.
+table's counts and percentiles then miss those ticks and turns. When a
+detail table lost most of its records, a `detail lost` line names it
+with the share lost, and an `advice` line says what to record instead:
+a sparser allocation sample with `--host-observe-alloc-sample`, or a
+lower detail level.
 
 If the writer is still behind when the app exits, the host prints
 `observatory still writing about N MiB of records` and waits up to a

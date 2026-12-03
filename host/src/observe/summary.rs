@@ -33,6 +33,10 @@ pub(crate) fn summarize(db: &Db) -> Result<String, String> {
     if let Some(lost) = summary_losses(&q)? {
         out.field("summary lost", lost);
     }
+    if let Some((lost, advice)) = detail_losses(&q)? {
+        out.field("detail lost", lost);
+        out.field("advice", advice);
+    }
 
     out.blank();
     out.line(format!(
@@ -143,11 +147,14 @@ pub(crate) fn summarize(db: &Db) -> Result<String, String> {
         3,
     )? && row[0].is_some()
     {
-        // Samples carry the Roc heap whether or not ticks were lost.
-        let roc = q.int(
-            "SELECT max(x) FROM (SELECT max(roc_peak_bytes) AS x FROM samples \
-             UNION ALL SELECT max(peak_live_bytes) FROM ticks)",
-        )?;
+        // Samples carry the Roc heap whether or not ticks were lost;
+        // captures from before they did have it on ticks only.
+        let roc = q
+            .int(
+                "SELECT max(x) FROM (SELECT max(roc_peak_bytes) AS x FROM samples \
+                 UNION ALL SELECT max(peak_live_bytes) FROM ticks)",
+            )
+            .or_else(|_| q.int("SELECT max(peak_live_bytes) FROM ticks"))?;
         let mut line = format!("peak {} private", mib(num(&row[0])));
         if roc > 0 {
             line.push_str(&format!(", {} Roc heap", mib(roc)));
@@ -208,6 +215,71 @@ fn summary_losses(q: &Query) -> Result<Option<String>, String> {
         "{}; the timing table below is incomplete",
         families.join(", ")
     )))
+}
+
+/// Detail families that lost most of their records, and what to record
+/// instead: a capture whose spans or allocations are mostly missing
+/// answers little about them, and its tables read as if the app did
+/// less than it did.
+fn detail_losses(q: &Query) -> Result<Option<(String, String)>, String> {
+    let lost = q.rows(
+        "SELECT family, required_detail, rows_recorded, omitted_events FROM measurement_status \
+         WHERE required_detail <> 'summary' AND omitted_events > 0 \
+         AND omitted_events * 2 >= omitted_events + rows_recorded \
+         ORDER BY omitted_events DESC",
+        4,
+    )?;
+    if lost.is_empty() {
+        return Ok(None);
+    }
+    let families: Vec<String> = lost
+        .iter()
+        .map(|row| {
+            let (rows, omitted) = (num(&row[2]), num(&row[3]));
+            format!(
+                "{} {}% ({} of {})",
+                text(&row[0]),
+                omitted * 100 / (rows + omitted),
+                thousands(omitted),
+                thousands(rows + omitted)
+            )
+        })
+        .collect();
+    let summary = format!(
+        "{}; the writer could not keep up, so these tables are mostly missing",
+        families.join(", ")
+    );
+    let has = |name: &str| lost.iter().any(|row| text(&row[0]) == name);
+    let full = lost.iter().any(|row| text(&row[1]) == "full");
+    let mut advice = Vec::new();
+    if has("allocations") {
+        let rate = q.meta("alloc_sample_rate")?.parse::<u64>().unwrap_or(1);
+        advice.push(format!(
+            "sample fewer allocations with --host-observe-alloc-sample={} (this capture used {rate})",
+            (rate * 4).max(64)
+        ));
+    }
+    if full {
+        advice.push("record at --host-observe-detail=standard".into());
+    } else {
+        advice.push("record at --host-observe-detail=summary".into());
+        advice.push("give the writer more room with --host-observe-buffer-mib".into());
+    }
+    let last = advice.pop().unwrap_or_default();
+    let advice = if advice.is_empty() {
+        last
+    } else {
+        format!("{}, or {last}", advice.join(", "))
+    };
+    Ok(Some((summary, upper_first(&advice))))
+}
+
+fn upper_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 fn describe_turn(kind: &str, node: i64, handler: i64, effect_kind: i64) -> String {
@@ -384,6 +456,55 @@ mod tests {
         db.exec("DELETE FROM gaps WHERE family <> 'allocations'")
             .unwrap();
         assert_eq!(summary_losses(&Query(&db)).unwrap(), None);
+    }
+
+    #[test]
+    fn mostly_lost_detail_says_what_to_record_instead() {
+        use super::super::sqlite;
+        if let Err(error) = sqlite::available() {
+            eprintln!("skipping: {error}");
+            return;
+        }
+        let db = Db::open(
+            std::path::Path::new(":memory:"),
+            sqlite::OPEN_READWRITE | sqlite::OPEN_CREATE,
+        )
+        .unwrap();
+        db.exec(include_str!("schema.sql")).unwrap();
+        db.exec(
+            "INSERT INTO metadata VALUES ('alloc_sample_rate', '1');
+             INSERT INTO measurement_status VALUES
+                 ('allocations', 'full', 'partial', '', 5204650, 34799153),
+                 ('spans', 'standard', 'partial', '', 900, 100),
+                 ('ticks', 'summary', 'complete', '', 626, 0);",
+        )
+        .unwrap();
+        let (lost, advice) = detail_losses(&Query(&db)).unwrap().unwrap();
+        assert_eq!(
+            lost,
+            "allocations 86% (34,799,153 of 40,003,803); \
+             the writer could not keep up, so these tables are mostly missing"
+        );
+        assert_eq!(
+            advice,
+            "Sample fewer allocations with --host-observe-alloc-sample=64 \
+             (this capture used 1), or record at --host-observe-detail=standard"
+        );
+        db.exec(
+            "UPDATE measurement_status SET omitted_events = 0 WHERE family = 'allocations';
+             UPDATE measurement_status SET omitted_events = 5000 WHERE family = 'spans';",
+        )
+        .unwrap();
+        let (lost, advice) = detail_losses(&Query(&db)).unwrap().unwrap();
+        assert!(lost.starts_with("spans 84% (5,000 of 5,900)"), "{lost}");
+        assert_eq!(
+            advice,
+            "Record at --host-observe-detail=summary, \
+             or give the writer more room with --host-observe-buffer-mib"
+        );
+        db.exec("UPDATE measurement_status SET omitted_events = 10")
+            .unwrap();
+        assert_eq!(detail_losses(&Query(&db)).unwrap(), None);
     }
 
     #[test]
