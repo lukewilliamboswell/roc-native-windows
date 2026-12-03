@@ -57,7 +57,10 @@ const CLOSE_EVENTS: u32 = WM_APP + 6;
 /// Posted to the pump to run a modal shell dialog outside `APP.borrow_mut()`.
 const DIALOG_EVENTS: u32 = WM_APP + 8;
 /// Posted to the pump to track a native popup menu outside `APP.borrow_mut()`.
-const MENU_EVENTS: u32 = WM_APP + 9;
+/// Every `WM_APP` id the host posts must be distinct: `window_proc` serves
+/// the pump and the top-level windows, so a shared id runs the wrong
+/// handler (`host_messages_are_distinct`).
+const MENU_EVENTS: u32 = WM_APP + 10;
 /// The pump's tick while there is work to poll.
 const PUMP_MS: u32 = 15;
 /// Idle ticks before the pump stops its timer. Any message, turn or
@@ -2811,6 +2814,29 @@ mod turn_tests {
     use std::sync::mpsc::Sender;
 
     const ROWS: u32 = 20;
+
+    /// `window_proc` serves the pump and every top-level window, so two
+    /// posted messages sharing an id would run each other's handler: a
+    /// split pane once shared `MENU_EVENTS`'s id and never re-laid out.
+    #[test]
+    fn host_messages_are_distinct() {
+        let ids = [
+            ("REPORT_EVENTS", REPORT_EVENTS),
+            ("GRID_EVENTS", GRID_EVENTS),
+            ("APPLY_PENDING_EDIT", crate::win32::APPLY_PENDING_EDIT),
+            ("APPLY_TREE_INTENT", APPLY_TREE_INTENT),
+            ("CLOSE_EVENTS", CLOSE_EVENTS),
+            ("WAKE_PUMP", crate::win32::WAKE_PUMP),
+            ("DIALOG_EVENTS", DIALOG_EVENTS),
+            ("SPLIT_PANE_CHANGED", crate::win32::SPLIT_PANE_CHANGED),
+            ("MENU_EVENTS", MENU_EVENTS),
+        ];
+        for (i, (name, id)) in ids.iter().enumerate() {
+            for (other, other_id) in &ids[i + 1..] {
+                assert_ne!(id, other_id, "{name} and {other} share a message id");
+            }
+        }
+    }
 
     fn element(out: &mut Vec<u8>, id: u32, parent: u32, tag: &str) {
         out.push(8);
