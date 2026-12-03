@@ -34,7 +34,7 @@ flags itself and never passes them to the app.
 |`--host-observe` |Record to the default path.
 |`--host-observe=PATH` |Record to `PATH`.
 |`--host-observe-detail=LEVEL` |`summary`, `standard` (the default) or `full`. See xref:observatory.adoc#observatory-detail[Choose a detail level].
-|`--host-observe-buffer-mib=N` |Memory for records waiting to be written, 16 MiB by default.
+|`--host-observe-buffer-mib=N` |The most memory for records waiting to be written: 16 MiB by default, or 256 MiB at `full` detail. The buffer grows only as a burst fills it. See xref:observatory.adoc#observatory-cost[What recording costs].
 |`--host-observe-max-mib=N` |The largest capture, 2048 MiB by default. Past it, only summary records are kept.
 |===
 
@@ -53,7 +53,15 @@ summary to standard error: the file, how long it recorded, whether the
 capture is complete and which records were lost, p50, p95 and maximum
 tick, turn, sync and paint times, the slowest turn and sync, the effects
 by kind, the sentry's findings, and peak memory and handles. Lines with
-nothing to report are left out.
+nothing to report are left out. When summary records were lost, a
+`summary lost` line follows the status, for example
+`ticks 447, turns 23; the timing table below is incomplete`, because the
+table's counts and percentiles then miss those ticks and turns.
+
+If the writer is still behind when the app exits, the host prints
+`observatory still writing about N MiB of records` and waits up to a
+minute for it, so the capture can say what it lost. After a crash it
+waits at most 2 seconds.
 
 ----
 roc-native-windows: observatory capture saved
@@ -143,9 +151,31 @@ buffers into SQLite transactions. The writer also samples the process
 every 100 ms.
 
 The app never waits for the recorder. When the buffer is full, the host
-drops the record and counts it, and the capture says how many it lost. A
-reserve of the buffer is kept for summary records, so detail is dropped
-first. `health.sql` reports the losses and the writer's own CPU time.
+drops the record and counts it, and the capture says how many it lost.
+The last 8 chunks (512 KiB) of the buffer are kept for summary records:
+once only those are free, every detail record is dropped, even in a
+thread's half-filled chunk, so ticks, turns and syncs are kept while
+spans and allocations are shed. A lost detail record leaves its table
+`partial`, with counts and totals too low. A lost summary record means
+the buffer ran dry altogether, and the timing table, `summary.sql` and
+`slow_ticks.sql` then miss those ticks and turns. `health.sql` reports
+the losses and the writer's own CPU time.
+
+The buffer is allocated in 64 KiB chunks as records need it and reused
+once written, so it costs memory only while the writer is behind. The
+writer keeps up with about 300,000 rows a second. When more than 4 MiB
+is waiting it runs at normal priority until it has caught up, so busy
+app threads cannot starve it. `full` detail records every Roc allocator
+call, and a busy app makes hundreds of thousands a second in bursts, so
+its buffer defaults to 256 MiB rather than 16 MiB. A smaller buffer at
+`full` detail loses allocations in a burst. The memory the buffer holds
+shows in the capture's own `samples` as private bytes.
+
+The index that matches an allocation to its free
+(`allocations_by_address`) is built when the capture is finalized,
+because keeping it up to date per insert halved the writer's rate. It
+takes about 2 seconds for 3.6 million allocations. A capture that ended
+in a crash skips it, and `metadata.deferred_indexes` says which.
 
 [#observatory-tables]
 == What a capture holds

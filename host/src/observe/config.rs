@@ -10,7 +10,10 @@
 //! - `--host-observe=PATH` or `ROC_HOST_OBSERVE=PATH`: record to PATH.
 //! - `--host-observe-detail=summary|standard|full` or
 //!   `ROC_HOST_OBSERVE_DETAIL`: default `standard`.
-//! - `--host-observe-buffer-mib=N`: chunk pool size, default 16.
+//! - `--host-observe-buffer-mib=N`: the most memory the chunk pool may
+//!   use, default 16 MiB, or 256 MiB at `full` detail, whose allocator
+//!   records arrive in bursts of hundreds of thousands a second. The pool
+//!   grows only as a burst fills it.
 //! - `--host-observe-max-mib=N`: capture size cap, default 2048.
 //!
 //! A capture never overwrites an existing file.
@@ -19,6 +22,7 @@ use super::Detail;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_BUFFER_MIB: u32 = 16;
+const FULL_BUFFER_MIB: u32 = 256;
 const DEFAULT_MAX_MIB: u64 = 2048;
 const MAX_BUFFER_MIB: u32 = 1024;
 
@@ -37,12 +41,12 @@ impl Config {
         Config {
             path,
             detail,
-            buffer_mib: DEFAULT_BUFFER_MIB,
+            buffer_mib: default_buffer_mib(detail),
             max_bytes: DEFAULT_MAX_MIB << 20,
         }
     }
 
-    /// 64 KiB chunks in the pool.
+    /// The most 64 KiB chunks the pool may hold.
     pub(crate) fn chunks(&self) -> usize {
         self.buffer_mib as usize * (1 << 20) / super::buffer::CHUNK_BYTES
     }
@@ -60,8 +64,18 @@ pub(crate) enum Target {
 pub(crate) struct Request {
     pub(crate) target: Target,
     pub(crate) detail: Detail,
-    pub(crate) buffer_mib: u32,
+    /// `None` for the detail level's default.
+    pub(crate) buffer_mib: Option<u32>,
     pub(crate) max_mib: u64,
+}
+
+/// The pool cap when none is given.
+pub(crate) fn default_buffer_mib(detail: Detail) -> u32 {
+    if detail == Detail::Full {
+        FULL_BUFFER_MIB
+    } else {
+        DEFAULT_BUFFER_MIB
+    }
 }
 
 /// Parse `args` (without the program name) and the environment. `None`
@@ -118,7 +132,7 @@ pub(crate) fn parse(
     Ok(Some(Request {
         target,
         detail,
-        buffer_mib: buffer_mib.unwrap_or(DEFAULT_BUFFER_MIB),
+        buffer_mib,
         max_mib: max_mib.unwrap_or(DEFAULT_MAX_MIB),
     }))
 }
@@ -167,7 +181,9 @@ pub(crate) fn resolve(
     Ok(Config {
         path,
         detail: request.detail,
-        buffer_mib: request.buffer_mib,
+        buffer_mib: request
+            .buffer_mib
+            .unwrap_or_else(|| default_buffer_mib(request.detail)),
         max_bytes: request.max_mib << 20,
     })
 }
@@ -303,14 +319,14 @@ mod tests {
             Request {
                 target: Target::Path("C:\\caps\\a.db".into()),
                 detail: Detail::Full,
-                buffer_mib: 4,
+                buffer_mib: Some(4),
                 max_mib: 64,
             }
         );
         let request = parse(&args(&["--host-observe"]), no_env).unwrap().unwrap();
         assert_eq!(request.target, Target::Default);
         assert_eq!(request.detail, Detail::Standard);
-        assert_eq!(request.buffer_mib, 16);
+        assert_eq!(request.buffer_mib, None);
         assert_eq!(request.max_mib, 2048);
     }
 
@@ -373,7 +389,7 @@ mod tests {
         let request = Request {
             target: Target::Default,
             detail: Detail::Full,
-            buffer_mib: 2,
+            buffer_mib: Some(2),
             max_mib: 3,
         };
         let config = resolve(request.clone(), || Ok(dir.join("nested"))).unwrap();
@@ -381,6 +397,22 @@ mod tests {
         assert!(config.path.starts_with(dir.join("nested")));
         assert_eq!(config.chunks(), 32);
         assert_eq!(config.max_bytes, 3 << 20);
+        for (detail, mib) in [
+            (Detail::Summary, 16),
+            (Detail::Standard, 16),
+            (Detail::Full, 256),
+        ] {
+            let config = resolve(
+                Request {
+                    buffer_mib: None,
+                    detail,
+                    ..request.clone()
+                },
+                || Ok(dir.join("defaults")),
+            )
+            .unwrap();
+            assert_eq!(config.buffer_mib, mib, "{detail:?}");
+        }
 
         let taken = dir.join("taken.db");
         std::fs::write(&taken, b"").unwrap();

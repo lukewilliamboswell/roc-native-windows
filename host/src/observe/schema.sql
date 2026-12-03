@@ -258,7 +258,11 @@ CREATE TABLE allocations (
     turn_id INTEGER NOT NULL
 );
 CREATE INDEX allocations_by_turn ON allocations (turn_id);
-CREATE INDEX allocations_by_address ON allocations (address, ts_ns);
+-- allocations_by_address (address, ts_ns), which matches an alloc to its
+-- free, is built when the capture is finalized: rows arrive in random
+-- address order, and maintaining it per insert cut the writer's rate in
+-- half. A capture that ended in a crash may lack it; metadata
+-- deferred_indexes says whether it was built.
 
 -- Scenario runs: one row per measured spec step (replaces work.txt).
 CREATE TABLE spec_steps (

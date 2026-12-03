@@ -356,16 +356,30 @@ pub(crate) fn stop(ending: Ending) {
     session.shared.request_stop(ending);
     #[cfg(windows)]
     {
-        /// How long a stop waits for the writer before the process
-        /// moves on. Committed batches are readable either way (WAL).
-        const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+        use std::time::Duration;
+        /// How long a crashing app waits for the writer before it exits.
+        /// Committed batches are readable either way (WAL).
+        const CRASH_DRAIN: Duration = Duration::from_secs(2);
+        /// How long an app that is closing waits for the writer to drain
+        /// a burst still in the buffer, after `CRASH_DRAIN`. Recording is
+        /// opt-in, and an unfinished capture cannot say what it lost.
+        const CLOSE_DRAIN: Duration = Duration::from_secs(60);
         let writer = session.writer;
         let path = &session.path;
         // A stop on the writer thread itself (a panic there) cannot wait.
         let summary = if std::thread::current().id() == writer.id {
             None
         } else {
-            match writer.done.recv_timeout(DRAIN) {
+            let mut done = writer.done.recv_timeout(CRASH_DRAIN);
+            if done.is_err() && ending != Ending::Crashed {
+                let buffered = session.shared.in_use() * buffer::CHUNK_BYTES;
+                eprintln!(
+                    "roc-native-windows: observatory still writing about {} MiB of records",
+                    buffered.div_ceil(1 << 20)
+                );
+                done = writer.done.recv_timeout(CLOSE_DRAIN);
+            }
+            match done {
                 Ok(summary) => {
                     let _ = writer.thread.join();
                     Some(summary)
@@ -806,6 +820,146 @@ pub(crate) mod tests {
             assert!(error.contains("create"), "{error}");
             assert!(!on());
             assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Replays a full-detail allocation burst, the shape that
+        /// overflowed a real capture: several threads emitting Roc
+        /// allocator records at a fixed total rate, with the UI thread's
+        /// summary records interleaved. Local only (not run in CI):
+        ///
+        /// `cargo test --release alloc_burst -- --ignored --nocapture`
+        ///
+        /// `ROC_HOST_BENCH_RATE` (records/s, default 150000),
+        /// `ROC_HOST_BENCH_SECS` (default 3), `ROC_HOST_BENCH_THREADS`
+        /// (default 4) and `ROC_HOST_BENCH_BUFFER_MIB` (default: the
+        /// detail level's default) shape the run.
+        #[test]
+        #[ignore = "a local benchmark"]
+        fn alloc_burst() {
+            use std::time::{Duration, Instant};
+            let _session = session_lock();
+            let Some(dir) = scratch("burst") else {
+                return;
+            };
+            let setting = |name: &str, default: u64| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(default)
+            };
+            let rate = setting("ROC_HOST_BENCH_RATE", 150_000);
+            let secs = setting("ROC_HOST_BENCH_SECS", 3);
+            let threads = setting("ROC_HOST_BENCH_THREADS", 4);
+            let path = dir.join("capture.db");
+            let mut config = Config::new(path.clone(), Detail::Full);
+            if let Some(mib) = std::env::var("ROC_HOST_BENCH_BUFFER_MIB")
+                .ok()
+                .and_then(|value| value.parse().ok())
+            {
+                config.buffer_mib = mib;
+            }
+            let buffer_mib = config.buffer_mib;
+            start(config).unwrap();
+            let began = Instant::now();
+            let workers: Vec<_> = (0..threads)
+                .map(|n| {
+                    std::thread::Builder::new()
+                        .name(format!("observe-burst-{n}"))
+                        .spawn(move || {
+                            // One step per millisecond, spun rather than
+                            // slept, since sleep rounds to the timer tick.
+                            let per_ms = rate / threads / 1000;
+                            let start = Instant::now();
+                            let mut seed = 0x9e37_79b9_7f4a_7c15u64 * (n + 1);
+                            for step in 0..secs * 1000 {
+                                for i in 0..per_ms {
+                                    // Scattered like a real heap, which
+                                    // matters to the address index.
+                                    seed ^= seed << 13;
+                                    seed ^= seed >> 7;
+                                    seed ^= seed << 17;
+                                    let address = 0x1_0000_0000 + (seed & 0xffff_fff0);
+                                    emit(Record::Allocation {
+                                        at: crate::work::ticks(),
+                                        kind: if i % 3 == 2 {
+                                            AllocKind::Free
+                                        } else {
+                                            AllocKind::Alloc
+                                        },
+                                        address,
+                                        prior_address: 0,
+                                        bytes: 16 + (i % 64) * 8,
+                                        prior_bytes: 0,
+                                        turn: step,
+                                    });
+                                }
+                                // The UI thread's summaries, at 60 Hz.
+                                if n == 0 && step % 16 == 0 {
+                                    for record in round() {
+                                        if record.family().detail() == Detail::Summary {
+                                            emit(record);
+                                        }
+                                    }
+                                }
+                                let next = Duration::from_millis(step + 1);
+                                while start.elapsed() < next {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                            flush_thread();
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            let produced = began.elapsed();
+            let stopping = Instant::now();
+            stop(Ending::Normal);
+            let drained = stopping.elapsed();
+
+            let db = reopen(&path);
+            let written = count(&db, "SELECT count(*) FROM allocations");
+            let lost = |families: &str| {
+                count(
+                    &db,
+                    &format!(
+                        "SELECT coalesce(sum(lost), 0) FROM gaps WHERE family IN ({families})"
+                    ),
+                )
+            };
+            let alloc_lost = lost("'allocations'");
+            let summary_lost = lost(
+                "'threads', 'ticks', 'turns', 'syncs', 'sync_work', 'findings', 'logs',                  'spec_steps'",
+            );
+            // Missing when the writer outran the stop's drain cap.
+            let health = |column: &str| {
+                db.query_i64(&format!("SELECT {column} FROM recorder_health"))
+                    .unwrap()
+                    .unwrap_or(-1)
+            };
+            let rows = health("rows_written");
+            let active_ns = health("writer_active_ns");
+            let high_water = health("chunk_high_water");
+            let chunks = health("chunks");
+            eprintln!("burst: {rate}/s x {secs} s on {threads} threads, {buffer_mib} MiB buffer");
+            eprintln!(
+                "  allocations written {written}, lost {alloc_lost} ({:.1}%); summary records lost {summary_lost}",
+                alloc_lost as f64 * 100.0 / (written + alloc_lost).max(1) as f64,
+            );
+            eprintln!(
+                "  writer {rows} rows in {:.2} s active = {:.0} rows/s; high water {high_water}/{chunks} chunks",
+                active_ns as f64 / 1e9,
+                rows as f64 / (active_ns as f64 / 1e9),
+            );
+            eprintln!(
+                "  produced in {:.2} s, stop drained in {:.2} s",
+                produced.as_secs_f64(),
+                drained.as_secs_f64(),
+            );
+            drop(db);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

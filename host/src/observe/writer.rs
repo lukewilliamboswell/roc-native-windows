@@ -1,7 +1,10 @@
 //! The `roc-observe` thread: drains the chunk pool into SQLite.
 //!
 //! It runs below normal priority, so it takes spare CPU from the app
-//! rather than competing with the UI thread. Each wake (a ready chunk,
+//! rather than competing with the UI thread. When a burst leaves more
+//! than `PRESSURE` chunks waiting, it runs at normal priority until it
+//! has caught up: a busy app's worker threads would otherwise keep it
+//! off the CPU while the pool fills and records are lost. Each wake (a ready chunk,
 //! a stop request, or 50 ms) writes everything ready in one transaction
 //! of prepared inserts, so WAL commits stay few and a hard kill loses at
 //! most the batch in flight. Every 100 ms it also samples the process.
@@ -24,9 +27,16 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCHEMA: &str = include_str!("schema.sql");
+/// Built at finalize; see schema.sql.
+const DEFERRED_INDEXES: &str =
+    "CREATE INDEX IF NOT EXISTS allocations_by_address ON allocations (address, ts_ns)";
 const SCHEMA_VERSION: u32 = 1;
 const WAIT: Duration = Duration::from_millis(50);
 const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+/// Chunks waiting (4 MiB) at which the writer stops yielding to the app.
+const PRESSURE: usize = 64;
+/// Chunks waiting at which it yields again.
+const CAUGHT_UP: usize = 4;
 
 /// A started writer, for `stop` to signal and join.
 pub(crate) struct Running {
@@ -395,6 +405,8 @@ struct Writer {
     limited_at: Option<i64>,
     /// The hard cap stopped recording.
     halted: bool,
+    /// Times a backlog raised the writer to normal priority.
+    pressured: u64,
     failed: Option<String>,
     active: Duration,
     idle: Duration,
@@ -402,7 +414,7 @@ struct Writer {
 
 impl Writer {
     fn open(config: Config, shared: Arc<Shared>) -> Result<Writer, String> {
-        lower_priority();
+        set_priority(false);
         sqlite::available()?;
         // The file is created here, so an existing capture is never
         // opened, let alone overwritten.
@@ -428,6 +440,10 @@ impl Writer {
         )?;
         db.busy_timeout(5_000);
         db.exec(SCHEMA)?;
+        // Allocation rows land in random order in the address index; a
+        // page cache that holds the hot index pages keeps the writer from
+        // re-reading them for every insert. Grows only as pages are used.
+        db.exec("PRAGMA cache_size = -65536")?;
         let stmts = Statements::prepare(&db)?;
         let page_size = db.query_i64("PRAGMA page_size")?.unwrap_or(4096);
         let clock = Clock {
@@ -457,6 +473,7 @@ impl Writer {
             output_bytes: 0,
             limited_at: None,
             halted: false,
+            pressured: 0,
             failed: None,
             active: Duration::ZERO,
             idle: Duration::ZERO,
@@ -596,13 +613,21 @@ impl Writer {
 
     fn run(mut self) -> Option<String> {
         let mut last_sample: Option<Instant> = None;
+        let mut pressed = false;
         loop {
             let waited = Instant::now();
             let (chunks, stop) = self.shared.wait(WAIT);
             let woke = Instant::now();
             self.idle += woke - waited;
             if let Some(stop) = stop {
+                // The app is waiting on the drain now.
+                set_priority(true);
                 return self.finish(chunks, stop);
+            }
+            if pressed != (chunks.len() > if pressed { CAUGHT_UP } else { PRESSURE }) {
+                pressed = !pressed;
+                self.pressured += u64::from(pressed);
+                set_priority(pressed);
             }
             let sample = last_sample.is_none_or(|last| woke - last >= SAMPLE_EVERY);
             if sample {
@@ -1065,6 +1090,17 @@ impl Writer {
     }
 
     fn finalize(&mut self, stop: Stop) -> Result<(), String> {
+        // Indexes too costly to keep up per insert, built once from
+        // sorted rows. A crashing app's stop waits only briefly, so it
+        // leaves them for the reader.
+        let deferred = if self.failed.is_some() {
+            "skipped"
+        } else if stop.ending == Ending::Crashed {
+            "skipped: the app crashed"
+        } else {
+            self.db.exec(DEFERRED_INDEXES)?;
+            "built"
+        };
         let violations = if self.failed.is_none() {
             self.db.query_rows("PRAGMA foreign_key_check", 4)?.len()
         } else {
@@ -1134,6 +1170,8 @@ impl Writer {
                 ),
                 ("foreign_key_violations", violations.to_string()),
                 ("corrupt_chunks", w.corrupt_chunks.to_string()),
+                ("writer_priority_raised", w.pressured.to_string()),
+                ("deferred_indexes", deferred.into()),
             ];
             for (key, value) in &entries {
                 put(&mut w.stmts.metadata, &[T(key), T(value)])?;
@@ -1218,12 +1256,18 @@ fn json_strings(items: &[String]) -> String {
     out
 }
 
-fn lower_priority() {
+/// Run at normal priority while `pressed`, else below normal.
+fn set_priority(pressed: bool) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if pressed {
+        THREAD_PRIORITY_NORMAL
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
     };
     // SAFETY: The pseudo-handle names this thread.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
 /// Working set and private bytes, or zeros when Windows will not say.

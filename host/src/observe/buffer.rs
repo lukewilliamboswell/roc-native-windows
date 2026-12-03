@@ -1,7 +1,8 @@
 //! The chunk pool between producers and the writer.
 //!
-//! The pool is a fixed set of 64 KiB chunks allocated when the session
-//! starts. Each producer thread keeps its own current chunk in a
+//! The pool is a bounded set of 64 KiB chunks, allocated as producers
+//! first need them and reused after the writer drains them, so a large
+//! cap costs memory only while a burst actually fills it. Each producer thread keeps its own current chunk in a
 //! thread-local, so recording is an encode into memory the thread owns,
 //! with no lock. Only swapping a full chunk for a free one takes the pool
 //! lock, for a push and a pop. Nothing here waits for the writer or for
@@ -148,6 +149,8 @@ pub(crate) struct Stop {
 
 struct Pool {
     free: Vec<Chunk>,
+    /// Chunks created so far, at most `Shared::chunks`.
+    allocated: usize,
     ready: Vec<Chunk>,
     /// Set by the writer's final drain; later submissions are refused.
     closed: bool,
@@ -165,8 +168,8 @@ pub(crate) struct Shared {
     next_thread: AtomicU32,
     omitted: [AtomicU64; FAMILIES],
     high_water: AtomicUsize,
-    /// Chunks in the free list, read without the lock by every detail
-    /// record. Written only under the pool lock, so its own cache line
+    /// Chunks a thread could take (free, or not yet allocated), read
+    /// without the lock by every detail record. Written only under the pool lock, so its own cache line
     /// keeps those writes from slowing the counters around it.
     free: Padded,
 }
@@ -184,7 +187,8 @@ impl Shared {
             chunks,
             reserve: reserve.min(chunks / 2),
             pool: Mutex::new(Pool {
-                free: (0..chunks).map(|_| Chunk::new()).collect(),
+                free: Vec::new(),
+                allocated: 0,
                 ready: Vec::new(),
                 closed: false,
                 stop: None,
@@ -249,15 +253,31 @@ impl Shared {
         } else {
             self.reserve
         };
-        let fresh = if pool.free.len() > floor {
-            pool.free.pop()
-        } else {
-            None
-        };
-        self.free.0.store(pool.free.len(), Ordering::Relaxed);
-        let out = self.chunks - pool.free.len();
-        self.high_water.fetch_max(out, Ordering::Relaxed);
-        (accepted, fresh)
+        if self.available(&pool) <= floor {
+            return (accepted, None);
+        }
+        let fresh = pool.free.pop();
+        if fresh.is_none() {
+            pool.allocated += 1;
+        }
+        self.free.0.store(self.available(&pool), Ordering::Relaxed);
+        self.high_water
+            .fetch_max(pool.allocated - pool.free.len(), Ordering::Relaxed);
+        drop(pool);
+        // A new chunk is allocated outside the lock, so other threads
+        // swapping meanwhile do not wait on the allocator.
+        (accepted, Some(fresh.unwrap_or_else(Chunk::new)))
+    }
+
+    fn available(&self, pool: &Pool) -> usize {
+        pool.free.len() + (self.chunks - pool.allocated)
+    }
+
+    /// Chunks holding records not yet written: queued for the writer,
+    /// being written, or held by producer threads.
+    pub(crate) fn in_use(&self) -> usize {
+        let pool = lock(&self.pool);
+        pool.allocated - pool.free.len()
     }
 
     /// Hand in a chunk without taking another.
@@ -293,7 +313,7 @@ impl Shared {
             chunk.thread = 0;
             pool.free.push(chunk);
         }
-        self.free.0.store(pool.free.len(), Ordering::Relaxed);
+        self.free.0.store(self.available(&pool), Ordering::Relaxed);
     }
 
     /// Ask the writer to finish.
@@ -744,6 +764,31 @@ mod tests {
             placed(Family::Allocation) + shared.omitted(Family::Allocation),
             detail
         );
+    }
+
+    /// The cost of recording one detail record with a session on.
+    ///
+    /// `cargo test --release emit_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a local benchmark"]
+    fn emit_cost() {
+        let _session = crate::observe::tests::session_lock();
+        const N: u64 = 2_000_000;
+        // Room for every record, so this times the placement only.
+        let shared = Arc::new(Shared::new(2_000, RESERVE));
+        install(shared.clone());
+        let ns = std::thread::spawn(|| {
+            let begin = crate::work::ticks();
+            for n in 0..N {
+                emit(&allocation(std::hint::black_box(n)));
+            }
+            crate::work::micros(crate::work::ticks() - begin) as f64 * 1000.0 / N as f64
+        })
+        .join()
+        .unwrap();
+        uninstall(shared.generation);
+        assert_eq!(shared.omitted(Family::Allocation), 0);
+        eprintln!("one allocation record costs {ns:.1} ns with recording on");
     }
 
     /// A thread that exits without flushing still hands in its chunk.
