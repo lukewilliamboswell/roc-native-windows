@@ -376,9 +376,39 @@ pub(super) struct Selection {
     pub(super) entries: Vec<Entry>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the handle table look full to this thread only, so a test of
+    /// the ceiling need not fill the table every parallel test shares.
+    static CEILING_REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How many handles the table holds, as seen by this thread.
+fn handle_limit() -> usize {
+    #[cfg(test)]
+    if CEILING_REACHED.get() {
+        return 0;
+    }
+    MAX_HANDLES
+}
+
+/// Run `f` as if the handle table were full, on this thread only.
+#[cfg(test)]
+pub(super) fn at_handle_ceiling<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CEILING_REACHED.set(false);
+        }
+    }
+    CEILING_REACHED.set(true);
+    let _reset = Reset;
+    f()
+}
+
 pub(super) fn remaining_handles() -> usize {
     let table = HANDLES.lock().unwrap();
-    MAX_HANDLES.saturating_sub(table.files.len() + table.reserved)
+    handle_limit().saturating_sub(table.files.len() + table.reserved)
 }
 
 /// RAII reservation of one handle-table slot so mutating folder operations
@@ -389,7 +419,7 @@ pub(super) struct HandleReservation {
 
 pub(super) fn reserve_handle() -> Option<HandleReservation> {
     let mut table = HANDLES.lock().unwrap();
-    if table.files.len() + table.reserved >= MAX_HANDLES {
+    if table.files.len() + table.reserved >= handle_limit() {
         return None;
     }
     table.reserved += 1;
@@ -444,7 +474,7 @@ pub(super) fn selection_record(selection: Selection) -> Option<(Vec<u8>, Vec<u64
 
 pub(super) fn mint_entries(entries: Vec<Entry>, record: &mut Vec<u8>) -> Option<Vec<u64>> {
     let mut table = HANDLES.lock().unwrap();
-    if entries.len() > MAX_HANDLES.saturating_sub(table.files.len() + table.reserved) {
+    if entries.len() > handle_limit().saturating_sub(table.files.len() + table.reserved) {
         return None;
     }
     let mut handles = Vec::with_capacity(entries.len());
