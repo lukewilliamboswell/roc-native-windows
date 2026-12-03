@@ -472,9 +472,10 @@ widths, maximum widths and DPIs. It checks that:
 * a row narrower than its `stack-below` width stacks as a column.
 
 The containment check skips trees where some container is given less
-width than its padding. The original algorithm never clamps padding, so
-such a container overflows its parent; the test reports how many trees
-it checked.
+width than its padding, or a grid less than its padding, its gaps and a
+pixel per track. Padding and gaps are fixed, as in XAML and CSS, so such
+a container overflows its parent, and the overflow counts in the content
+size the window scrolls by; the test reports how many trees it checked.
 
 Run it, and the linear-scaling tests next to it, with
 `cargo test --manifest-path host/Cargo.toml layout`. The in-tree

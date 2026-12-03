@@ -2324,12 +2324,18 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             .filter(|&(_, child)| !matches!(self.source.item(child), Item::Skip))
             .collect();
         if items.is_empty() {
-            return Size {
+            let size = Size {
                 width: padding.horizontal(),
                 height: padding.vertical(),
                 rigid: true,
                 height_rigid: true,
             };
+            #[cfg(test)]
+            if out.is_some() {
+                let floor = padding.horizontal();
+                self.flow_frame(key, x, y, size, max_width, padding, Vec::new(), floor);
+            }
+            return size;
         }
         let mut all_rigid = true;
         let mut lines: Vec<Vec<(usize, Key, i32, i32)>> = Vec::new();
@@ -2387,6 +2393,8 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             line_heights.push(cur_h);
         }
         let mut cursor_y = 0;
+        #[cfg(test)]
+        let mut rects = Vec::new();
         if let Some(out) = out.as_deref_mut() {
             for (line_idx, line) in lines.iter().enumerate() {
                 let mut cursor_x = 0;
@@ -2396,16 +2404,11 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         parent: Some(key),
                         index,
                     };
-                    self.place(
-                        child,
-                        link,
-                        pref_w,
-                        x + padding.left + cursor_x,
-                        cy,
-                        Stretch::default(),
-                        None,
-                        out,
-                    );
+                    let cx = x + padding.left + cursor_x;
+                    let _size =
+                        self.place(child, link, pref_w, cx, cy, Stretch::default(), None, out);
+                    #[cfg(test)]
+                    rects.push((cx, cy, _size.width, _size.height));
                     cursor_x += cw + sx;
                 }
                 cursor_y += line_heights[line_idx] + sy;
@@ -2417,12 +2420,18 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         }
         let max_line_w = line_widths.into_iter().max().unwrap_or(0);
         let total_h = (cursor_y - sy).max(0);
-        Size {
+        let size = Size {
             width: max_line_w + padding.horizontal(),
             height: total_h + padding.vertical(),
             rigid: lines.len() <= 1 && all_rigid && max_line_w <= inner,
             height_rigid: true,
+        };
+        #[cfg(test)]
+        if out.is_some() {
+            let floor = padding.horizontal() + 1;
+            self.flow_frame(key, x, y, size, max_width, padding, rects, floor);
         }
+        size
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2450,12 +2459,18 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             .filter(|&(_, child)| !matches!(self.source.item(child), Item::Skip))
             .collect();
         if items.is_empty() {
-            return Size {
+            let size = Size {
                 width: padding.horizontal(),
                 height: padding.vertical(),
                 rigid: true,
                 height_rigid: true,
             };
+            #[cfg(test)]
+            if out.is_some() {
+                let floor = padding.horizontal();
+                self.flow_frame(key, x, y, size, max_width, padding, Vec::new(), floor);
+            }
+            return size;
         }
         let cols = match columns {
             GridColumns::Fixed(count) => count.clamp(1, 64) as usize,
@@ -2478,6 +2493,8 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             cx += w + cg;
         }
         let mut cursor_y = 0;
+        #[cfg(test)]
+        let mut rects = Vec::new();
         for row_items in items.chunks(cols) {
             let mut row_h = 0;
             for (c, &(_, child)) in row_items.iter().enumerate() {
@@ -2495,19 +2512,27 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         width: true,
                         min_height: row_h,
                     };
-                    self.place(child, link, col_w[c], col_x[c], cy, stretch, None, out);
+                    let _size = self.place(child, link, col_w[c], col_x[c], cy, stretch, None, out);
+                    #[cfg(test)]
+                    rects.push((col_x[c], cy, _size.width, _size.height));
                 }
             }
             cursor_y += row_h + rg;
         }
         let total_h = (cursor_y - rg).max(0);
         let used_w = avail_tracks + total_gaps;
-        Size {
+        let size = Size {
             width: used_w + padding.horizontal(),
             height: total_h + padding.vertical(),
             rigid: false,
             height_rigid: true,
+        };
+        #[cfg(test)]
+        if out.is_some() {
+            let floor = padding.horizontal() + total_gaps + cols as i32;
+            self.flow_frame(key, x, y, size, max_width, padding, rects, floor);
         }
+        size
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4022,6 +4047,10 @@ struct Frame {
     justify: Justify,
     spacing: i32,
     children: Vec<(i32, i32, i32, i32)>,
+    /// The least width the container takes whatever its content: its
+    /// padding and a pixel for content, and a grid's gaps and a pixel per
+    /// track. Given less, it overflows its maximum.
+    floor: i32,
 }
 
 #[cfg(test)]
@@ -4051,7 +4080,41 @@ impl<S: Source, M: Measure> Layout<'_, S, M> {
             justify,
             spacing,
             children,
+            floor: padding.horizontal() + 1,
         });
+    }
+
+    /// A wrap's or grid's frame: its children sit in its content box,
+    /// spaced by lines or tracks rather than one spacing, and it takes at
+    /// least `floor` whatever its content.
+    #[allow(clippy::too_many_arguments)]
+    fn flow_frame(
+        &mut self,
+        key: Key,
+        x: i32,
+        y: i32,
+        size: Size,
+        max_width: i32,
+        padding: Edges,
+        children: Vec<(i32, i32, i32, i32)>,
+        floor: i32,
+    ) {
+        self.frame(
+            key,
+            x,
+            y,
+            size,
+            max_width,
+            padding,
+            Mode::Single,
+            Align::Start,
+            Justify::Start,
+            0,
+            children,
+        );
+        if let Some(frame) = self.frames.last_mut() {
+            frame.floor = floor;
+        }
     }
 }
 

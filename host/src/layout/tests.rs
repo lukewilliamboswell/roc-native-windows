@@ -723,10 +723,11 @@ struct Coverage {
 /// every container's children sit inside its content box, which fits in
 /// the container's maximum width.
 ///
-/// Containment holds only when every container is wider than its padding.
-/// The original algorithm never clamps padding, so a stack or panel given
-/// less than its padding grows past its maximum and its children overflow
-/// the ancestors too. Such cases check spacing only, and return false.
+/// Containment holds only when every container gets at least its floor:
+/// its padding, and for a grid its gaps and a pixel per track. Padding
+/// and gaps are fixed, as in XAML and CSS, so a container given less
+/// grows past its maximum and its children overflow the ancestors too.
+/// Such cases check spacing only, and return false.
 fn invariants(frames: &[Frame]) -> Result<bool, String> {
     for frame in frames {
         for pair in frame.children.windows(2) {
@@ -751,10 +752,7 @@ fn invariants(frames: &[Frame]) -> Result<bool, String> {
             }
         }
     }
-    if frames
-        .iter()
-        .any(|frame| frame.max_width <= frame.padding.horizontal())
-    {
+    if frames.iter().any(|frame| frame.max_width < frame.floor) {
         return Ok(false);
     }
     for frame in frames {
@@ -2339,6 +2337,99 @@ fn wrap_flows_items_across_lines_and_matches_reference() {
     assert_eq!((placements[2].x, placements[2].y), (8, 34));
     assert_eq!((placements[3].x, placements[3].y), (88, 34));
     assert_eq!(size, (196, 68));
+}
+
+// Padding and gaps are fixed, as in XAML and CSS: a wrap or grid given
+// less width than its padding, or a grid less than its gaps and a pixel
+// per track, overflows its slot by the difference, and the overflow is
+// part of the content size the window scrolls by. Wraps and grids kept no
+// frames, so the containment check could not tell such a container from
+// a broken one and failed on whatever ancestor the overflow reached.
+#[test]
+fn a_wrap_or_grid_narrower_than_its_padding_and_gaps_overflows() {
+    let row = Spec {
+        key: 0,
+        parent: None,
+        shape: Shape::Stack {
+            row: true,
+            padding: Edges::uniform(1),
+            spacing: 5,
+            stack_below: 0,
+            align: Align::Center,
+            justify: Justify::End,
+        },
+    };
+    let wrap = Spec {
+        key: 1,
+        parent: Some(0),
+        shape: Shape::Wrap {
+            padding: Edges {
+                top: 8,
+                right: 5,
+                bottom: 7,
+                left: 1,
+            },
+            spacing_x: 1,
+            spacing_y: 7,
+        },
+    };
+    // At 120 DPI the row's padding is 1 + 1 pixels and the wrap's 1 + 6,
+    // one more than the 6 pixels the row has inside.
+    let tree = Tree::build(&[row.clone(), wrap]);
+    let case = Case { width: 8, dpi: 120 };
+    assert!(!check(&tree, case).unwrap().contained);
+    assert_eq!(optimised(&tree, case).0.0, 9);
+
+    let column = Spec {
+        key: 0,
+        parent: None,
+        shape: Shape::Stack {
+            row: false,
+            padding: Edges::uniform(0),
+            spacing: 0,
+            stack_below: 0,
+            align: Align::Start,
+            justify: Justify::Start,
+        },
+    };
+    let grid = Spec {
+        key: 1,
+        parent: Some(0),
+        shape: Shape::Grid {
+            columns: GridColumns::Fixed(4),
+            column_gap: 16,
+            row_gap: 0,
+            padding: Edges::uniform(0),
+        },
+    };
+    let cell = |key| Spec {
+        key,
+        parent: Some(1),
+        shape: Shape::Leaf {
+            natural: Natural::Fixed {
+                width: None,
+                height: 20,
+            },
+            caption: String::new(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex: true,
+            font: Font(1),
+        },
+    };
+    let tree = Tree::build(&[column, grid, cell(2), cell(3), cell(4), cell(5)]);
+    // Three 16-pixel gaps and four 1-pixel tracks need 52 pixels.
+    let narrow = Case { width: 40, dpi: 96 };
+    assert!(!check(&tree, narrow).unwrap().contained);
+    let (size, placements, _, _) = optimised(&tree, narrow);
+    assert_eq!(size.0, 52);
+    let right = placements.iter().map(|p| p.x + p.width).max().unwrap();
+    assert_eq!(right, 52, "{placements:?}");
+    // With room for the gaps, the grid fits and its cells stay inside it.
+    let wide = Case { width: 61, dpi: 96 };
+    assert!(check(&tree, wide).unwrap().contained);
+    assert_eq!(optimised(&tree, wide).0.0, 61);
 }
 
 #[test]
