@@ -15,6 +15,10 @@
 //!   records arrive in bursts of hundreds of thousands a second. The pool
 //!   grows only as a burst fills it.
 //! - `--host-observe-max-mib=N`: capture size cap, default 2048.
+//! - `--host-observe-alloc-sample=N`: at `full` detail, record one in
+//!   about N Roc allocator calls as an `allocations` row, chosen by
+//!   address; default 64. 1 records every call. Every call still counts
+//!   in `alloc_totals`.
 //!
 //! A capture never overwrites an existing file.
 
@@ -25,6 +29,12 @@ const DEFAULT_BUFFER_MIB: u32 = 16;
 const FULL_BUFFER_MIB: u32 = 256;
 const DEFAULT_MAX_MIB: u64 = 2048;
 const MAX_BUFFER_MIB: u32 = 1024;
+/// A busy app makes millions of allocator calls a second, and the writer
+/// keeps up with a few hundred thousand rows: one in 64 keeps the rows
+/// within reach of the writer while every block of 64 KiB or more is
+/// still recorded. See docs/observatory.adoc.
+pub(crate) const DEFAULT_ALLOC_SAMPLE: u32 = 64;
+const MAX_ALLOC_SAMPLE: u64 = 1 << 20;
 
 /// A session's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +43,8 @@ pub(crate) struct Config {
     pub(crate) detail: Detail,
     pub(crate) buffer_mib: u32,
     pub(crate) max_bytes: u64,
+    /// Allocator calls per sampled `allocations` row.
+    pub(crate) alloc_sample: u32,
 }
 
 impl Config {
@@ -43,6 +55,7 @@ impl Config {
             detail,
             buffer_mib: default_buffer_mib(detail),
             max_bytes: DEFAULT_MAX_MIB << 20,
+            alloc_sample: DEFAULT_ALLOC_SAMPLE,
         }
     }
 
@@ -67,6 +80,7 @@ pub(crate) struct Request {
     /// `None` for the detail level's default.
     pub(crate) buffer_mib: Option<u32>,
     pub(crate) max_mib: u64,
+    pub(crate) alloc_sample: u32,
 }
 
 /// The pool cap when none is given.
@@ -88,6 +102,7 @@ pub(crate) fn parse(
     let mut detail = None;
     let mut buffer_mib = None;
     let mut max_mib = None;
+    let mut alloc_sample = None;
     for arg in args {
         let Some(rest) = arg.strip_prefix("--host-observe") else {
             continue;
@@ -110,6 +125,13 @@ pub(crate) fn parse(
             }
             ("-max-mib", Some(value)) => {
                 max_mib = Some(parse_number("--host-observe-max-mib", value, 1 << 30)?);
+            }
+            ("-alloc-sample", Some(value)) => {
+                alloc_sample = Some(parse_number(
+                    "--host-observe-alloc-sample",
+                    value,
+                    MAX_ALLOC_SAMPLE,
+                )? as u32);
             }
             _ => return Err(format!("unknown flag {arg}")),
         }
@@ -134,6 +156,7 @@ pub(crate) fn parse(
         detail,
         buffer_mib,
         max_mib: max_mib.unwrap_or(DEFAULT_MAX_MIB),
+        alloc_sample: alloc_sample.unwrap_or(DEFAULT_ALLOC_SAMPLE),
     }))
 }
 
@@ -185,6 +208,7 @@ pub(crate) fn resolve(
             .buffer_mib
             .unwrap_or_else(|| default_buffer_mib(request.detail)),
         max_bytes: request.max_mib << 20,
+        alloc_sample: request.alloc_sample,
     })
 }
 
@@ -309,6 +333,7 @@ mod tests {
                 "--host-observe-detail=full",
                 "--host-observe-buffer-mib=4",
                 "--host-observe-max-mib=64",
+                "--host-observe-alloc-sample=1",
             ]),
             no_env,
         )
@@ -321,6 +346,7 @@ mod tests {
                 detail: Detail::Full,
                 buffer_mib: Some(4),
                 max_mib: 64,
+                alloc_sample: 1,
             }
         );
         let request = parse(&args(&["--host-observe"]), no_env).unwrap().unwrap();
@@ -328,6 +354,7 @@ mod tests {
         assert_eq!(request.detail, Detail::Standard);
         assert_eq!(request.buffer_mib, None);
         assert_eq!(request.max_mib, 2048);
+        assert_eq!(request.alloc_sample, DEFAULT_ALLOC_SAMPLE);
     }
 
     #[test]
@@ -361,6 +388,7 @@ mod tests {
             "--host-observe-buffer-mib=lots",
             "--host-observe-buffer-mib=2000",
             "--host-observe-max-mib=-1",
+            "--host-observe-alloc-sample=0",
             "--host-observe-detail",
             "--host-observe-colour=red",
         ] {
@@ -390,12 +418,14 @@ mod tests {
             detail: Detail::Full,
             buffer_mib: Some(2),
             max_mib: 3,
+            alloc_sample: 8,
         };
         let config = resolve(request.clone(), || Ok(dir.join("nested"))).unwrap();
         assert!(dir.join("nested").is_dir());
         assert!(config.path.starts_with(dir.join("nested")));
         assert_eq!(config.chunks(), 32);
         assert_eq!(config.max_bytes, 3 << 20);
+        assert_eq!(config.alloc_sample, 8);
         for (detail, mib) in [
             (Detail::Summary, 16),
             (Detail::Standard, 16),

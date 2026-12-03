@@ -36,6 +36,7 @@ flags itself and never passes them to the app.
 |`--host-observe-detail=LEVEL` |`summary`, `standard` (the default) or `full`. See xref:observatory.adoc#observatory-detail[Choose a detail level].
 |`--host-observe-buffer-mib=N` |The most memory for records waiting to be written: 16 MiB by default, or 256 MiB at `full` detail. The buffer grows only as a burst fills it. See xref:observatory.adoc#observatory-cost[What recording costs].
 |`--host-observe-max-mib=N` |The largest capture, 2048 MiB by default. Past it, only summary records are kept.
+|`--host-observe-alloc-sample=N` |At `full` detail, record about one Roc allocator call in N as an `allocations` row, 64 by default. `1` records every call. See xref:observatory.adoc#observatory-allocations[Read allocations].
 |===
 
 Without a flag, the host reads two environment variables.
@@ -132,11 +133,11 @@ Each level records the tables of the levels below it.
 
 |`summary` |`ticks`, `turns`, `syncs`, `sync_work`, `findings`, `logs`, `spec_steps`, and the sampler's `samples` and `thread_samples`.
 |`standard` |`effects`, `spans` and `input`. Window messages that take over 1 ms are recorded as `message` spans.
-|`full` |`messages`, `native_calls`, `commands` and `allocations`: every message the host's message loop dispatches, every counted Win32 call, view command opcode and Roc allocator call.
+|`full` |`messages`, `native_calls`, `commands` and `allocations`: every message the host's message loop dispatches, every counted Win32 call and view command opcode, and a sample of Roc allocator calls.
 |===
 
 Every capture also has `metadata`, `threads`, `gaps`,
-`measurement_status` and `recorder_health`. Use `standard` to find a slow
+`measurement_status`, `recorder_health` and `alloc_totals`. Use `standard` to find a slow
 handler or effect. Use `full` for a short session when you need to know
 which native calls or allocations a sync or turn made, because it writes
 far more rows.
@@ -170,10 +171,15 @@ The buffer is allocated in 64 KiB chunks as records need it and reused
 once written, so it costs memory only while the writer is behind. The
 writer keeps up with about 300,000 rows a second. When more than 4 MiB
 is waiting it runs at normal priority until it has caught up, so busy
-app threads cannot starve it. `full` detail records every Roc allocator
-call, and a busy app makes hundreds of thousands a second in bursts, so
-its buffer defaults to 256 MiB rather than 16 MiB. A smaller buffer at
-`full` detail loses allocations in a burst. The memory the buffers hold
+app threads cannot starve it. A busy app makes millions of Roc
+allocator calls a second, far more than any writer keeps up with, so
+`full` detail records a sample of them (see
+xref:observatory.adoc#observatory-allocations[Read allocations]) and its
+buffer defaults to 256 MiB rather than 16 MiB. In a benchmark of 8
+million calls a second from 8 threads, the default sample of 1 in 64
+wrote every sampled row with nothing lost and the writer idle most of
+the time, where recording every call lost 87% of them and took a minute
+to drain at exit. The memory the buffers hold
 is in each sample's `recorder_bytes`, so it can be told apart from the
 app's.
 
@@ -182,6 +188,30 @@ The index that matches an allocation to its free
 because keeping it up to date per insert halved the writer's rate. It
 takes about 2 seconds for 3.6 million allocations. A capture that ended
 in a crash skips it, and `metadata.deferred_indexes` says which.
+
+[#observatory-allocations]
+== Read allocations
+
+Every Roc allocator call is counted, at every detail level, in
+`alloc_totals`: one row per thread per turn or worker job (a job's
+`turn_id` is its job id), with the calls, the bytes allocated and
+released, and the allocations by size class. `turns` and `ticks` carry
+each turn's and tick's totals, and every sample has the live and peak
+Roc heap.
+
+At `full` detail the `allocations` table adds rows for individual
+calls, for a sample of blocks chosen by a hash of their address: one in
+`metadata.alloc_sample_rate`, set by `--host-observe-alloc-sample`, plus
+every block of `alloc_sample_always_bytes` (64 KiB) or more. A sampled
+block's alloc, reallocs and free are all recorded, so a block whose
+alloc has no later free survived, and the estimates are unbiased. Each
+row's `weight` is how many blocks its new block stands for and
+`prior_weight` the same for the block it ends; 0 means that side was not
+sampled. Scale by them: `SUM(weight * bytes)` estimates bytes allocated,
+and `SUM(weight * bytes - prior_weight * prior_bytes)` the live heap.
+`allocations.sql` does this; in the benchmark above its live-heap
+estimate was within 3% of the truth. Use `--host-observe-alloc-sample=1`
+for a short session where every call matters.
 
 [#observatory-tables]
 == What a capture holds
@@ -206,7 +236,8 @@ refer to. `host/src/observe/schema.sql` defines every column.
 |`input` |Each key and mouse message: when it arrived, the turn and sync it caused and when it was painted. The turn is the next event turn after the message, so latency is approximate when inputs queue up. An input whose turn never syncs is written after 1 s with no paint time.
 |`samples`, `thread_samples` |GDI and USER handles, working set, private bytes, queue depths and each running thread's CPU time, every 100 ms. Each sample also splits private bytes: the live and peak Roc heap (`roc_live_bytes`, `roc_peak_bytes`), the recorder's own buffers (`recorder_bytes`, of which `recorder_backlog_bytes` waits to be written), and `threads_live`, the recorded threads still running. `resources.sql` shows the split over time.
 |`logs` |`dbg` output, failed `expect` messages, crash messages and recorder notices.
-|`messages`, `native_calls`, `commands`, `allocations` |The `full` level's rows.
+|`alloc_totals` |Every Roc allocator call, totalled per thread and turn or worker job, with size classes. See xref:observatory.adoc#observatory-allocations[Read allocations].
+|`messages`, `native_calls`, `commands`, `allocations` |The `full` level's rows. `allocations` holds a weighted sample of allocator calls.
 |`spec_steps`, `spec_step_work`, `spec_step_spans` |Scenario runs only: each measured spec step's work, span times and handle counts. See xref:spec-runner.adoc#work-report[Read the work report].
 |`gaps`, `measurement_status`, `recorder_health` |What was lost, how complete each table is and what recording cost.
 |===
@@ -259,7 +290,7 @@ Times are milliseconds with two decimals. Percentiles are nearest rank.
 |`effects.sql` |By effect kind: queue wait, run time and delivery latency, outcomes, cancels and timeouts.
 |`workers.sql` |CPU time per thread, job spans off the UI thread and queue depths over time.
 |`input_latency.sql` |Input to paint, p50 and p95 by message, and the slowest inputs with the turns they caused.
-|`allocations.sql` |Allocation per handler and the live Roc heap over time, plus realloc copies and size classes at `full`.
+|`allocations.sql` |Allocation per handler, per turn and worker job, by size class, and the live Roc heap over time; at `full`, estimated realloc copies and the blocks each owner left allocated.
 |`native.sql` |Win32 calls by counter, per sync and per window, and window message time, at `full`.
 |`resources.sql` |GDI and USER handle and memory trends, for leaks, and how private bytes split between the Roc heap, the recorder and the rest.
 |`spec_steps.sql` |Each measured spec step's work and span times.

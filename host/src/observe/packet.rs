@@ -29,6 +29,7 @@ pub(crate) enum Family {
     NativeCall,
     Command,
     Allocation,
+    AllocTotal,
 }
 
 impl Family {
@@ -48,6 +49,7 @@ impl Family {
         Family::NativeCall,
         Family::Command,
         Family::Allocation,
+        Family::AllocTotal,
     ];
 
     /// The `measurement_status.family` and `gaps.family` name.
@@ -68,6 +70,7 @@ impl Family {
             Family::NativeCall => "native_calls",
             Family::Command => "commands",
             Family::Allocation => "allocations",
+            Family::AllocTotal => "alloc_totals",
         }
     }
 
@@ -82,7 +85,8 @@ impl Family {
             | Family::SyncWork
             | Family::Finding
             | Family::Log
-            | Family::SpecStep => Detail::Summary,
+            | Family::SpecStep
+            | Family::AllocTotal => Detail::Summary,
             Family::Effect | Family::Span | Family::Input => Detail::Standard,
             Family::Message | Family::NativeCall | Family::Command | Family::Allocation => {
                 Detail::Full
@@ -155,6 +159,48 @@ pub(crate) enum AllocKind {
     Alloc,
     Realloc,
     Free,
+}
+
+/// Size classes of `AllocTotal::classes`, by their largest size.
+pub(crate) const ALLOC_CLASSES: [u64; 5] = [64, 1024, 64 * 1024, 1024 * 1024, u64::MAX];
+
+/// One thread's Roc allocator calls within one turn or worker job (or
+/// outside one, between two of the thread's flushes). Every call counts,
+/// at every detail level, whether or not its allocation row is sampled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AllocTotal {
+    /// The turn or job id, 0 outside one.
+    pub(crate) turn: u64,
+    /// `work::ticks()` of the first call and of the flush.
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) allocs: u64,
+    pub(crate) reallocs: u64,
+    pub(crate) frees: u64,
+    /// Bytes of allocs and of reallocs' new blocks.
+    pub(crate) allocated_bytes: u64,
+    /// Bytes of frees and of reallocs' old blocks.
+    pub(crate) released_bytes: u64,
+    /// Allocs and reallocs by the new block's size class.
+    pub(crate) classes: [u64; 5],
+}
+
+impl AllocTotal {
+    pub(crate) const ZERO: AllocTotal = AllocTotal {
+        turn: 0,
+        start: 0,
+        end: 0,
+        allocs: 0,
+        reallocs: 0,
+        frees: 0,
+        allocated_bytes: 0,
+        released_bytes: 0,
+        classes: [0; 5],
+    };
+
+    pub(crate) fn calls(&self) -> u64 {
+        self.allocs + self.reallocs + self.frees
+    }
 }
 
 /// One UI-thread unit of work. Phase fields are span ticks.
@@ -329,6 +375,10 @@ pub(crate) enum Record {
         count: u32,
         bytes: u64,
     },
+    /// A sampled allocator call. `weight` is how many calls the new
+    /// block (`address`, `bytes`) stands for, `prior_weight` the same for
+    /// the block it ends (a free's `address`, a realloc's
+    /// `prior_address`); 0 means that side was not sampled.
     Allocation {
         at: u64,
         kind: AllocKind,
@@ -337,7 +387,10 @@ pub(crate) enum Record {
         bytes: u64,
         prior_bytes: u64,
         turn: u64,
+        weight: u32,
+        prior_weight: u32,
     },
+    AllocTotal(AllocTotal),
 }
 
 impl Record {
@@ -358,6 +411,7 @@ impl Record {
             Record::NativeCall { .. } => Family::NativeCall,
             Record::Command { .. } => Family::Command,
             Record::Allocation { .. } => Family::Allocation,
+            Record::AllocTotal(_) => Family::AllocTotal,
         }
     }
 }
@@ -610,6 +664,8 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             bytes,
             prior_bytes,
             turn,
+            weight,
+            prior_weight,
         } => {
             w.u64(*at);
             w.u8(*kind as u8);
@@ -618,6 +674,25 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             w.u64(*bytes);
             w.u64(*prior_bytes);
             w.u64(*turn);
+            w.u32(*weight);
+            w.u32(*prior_weight);
+        }
+        Record::AllocTotal(total) => {
+            for value in [
+                total.turn,
+                total.start,
+                total.end,
+                total.allocs,
+                total.reallocs,
+                total.frees,
+                total.allocated_bytes,
+                total.released_bytes,
+            ] {
+                w.u64(value);
+            }
+            for class in total.classes {
+                w.u64(class);
+            }
         }
     }
     let len = w.pos;
@@ -814,7 +889,20 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
             bytes: r.u64()?,
             prior_bytes: r.u64()?,
             turn: r.u64()?,
+            weight: r.u32()?,
+            prior_weight: r.u32()?,
         },
+        Family::AllocTotal => Record::AllocTotal(AllocTotal {
+            turn: r.u64()?,
+            start: r.u64()?,
+            end: r.u64()?,
+            allocs: r.u64()?,
+            reallocs: r.u64()?,
+            frees: r.u64()?,
+            allocated_bytes: r.u64()?,
+            released_bytes: r.u64()?,
+            classes: [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?],
+        }),
     };
     r.bytes.is_empty().then_some((record, len))
 }
@@ -1156,7 +1244,20 @@ pub(crate) mod tests {
                 bytes: 83,
                 prior_bytes: 84,
                 turn: 20,
+                weight: 85,
+                prior_weight: 0,
             },
+            Record::AllocTotal(AllocTotal {
+                turn: 20,
+                start: 86,
+                end: 87,
+                allocs: 88,
+                reallocs: 89,
+                frees: 90,
+                allocated_bytes: 91,
+                released_bytes: 92,
+                classes: [93, 94, 95, 96, 97],
+            }),
         ]
     }
 

@@ -257,7 +257,38 @@ CREATE TABLE commands (
     PRIMARY KEY (turn_id, opcode)
 ) WITHOUT ROWID;
 
--- Full detail: Roc allocator calls. address matches an alloc to its free.
+-- Every Roc allocator call, totalled per thread and turn or worker job
+-- (turn_id is the job id for a job, 0 outside both), at every detail
+-- level. class_* count allocs and reallocs by the new block's size:
+-- up to 64 B, 1 KiB, 64 KiB, 1 MiB, and larger.
+CREATE TABLE alloc_totals (
+    id INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads (id),
+    turn_id INTEGER NOT NULL,
+    start_ns INTEGER NOT NULL,
+    end_ns INTEGER NOT NULL,
+    allocs INTEGER NOT NULL,
+    reallocs INTEGER NOT NULL,
+    frees INTEGER NOT NULL,
+    allocated_bytes INTEGER NOT NULL,
+    released_bytes INTEGER NOT NULL,
+    class_64 INTEGER NOT NULL,
+    class_1k INTEGER NOT NULL,
+    class_64k INTEGER NOT NULL,
+    class_1m INTEGER NOT NULL,
+    class_large INTEGER NOT NULL
+);
+CREATE INDEX alloc_totals_by_turn ON alloc_totals (turn_id);
+
+-- Full detail: a sample of Roc allocator calls. address matches an alloc
+-- to its free. Blocks are sampled by a hash of their address, so a
+-- block's alloc, reallocs and free are all present or all absent, and
+-- blocks of metadata alloc_sample_always_bytes or more are always
+-- present. weight is how many blocks the new block (address, bytes)
+-- stands for and prior_weight the same for the block the call ends (a
+-- free's address, a realloc's prior_address); 0 means that side was not
+-- sampled. Estimate a total as SUM(weight * bytes), and the live heap as
+-- SUM(weight * bytes - prior_weight * prior_bytes).
 CREATE TABLE allocations (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
@@ -267,7 +298,9 @@ CREATE TABLE allocations (
     prior_address INTEGER NOT NULL,
     bytes INTEGER NOT NULL,
     prior_bytes INTEGER NOT NULL,
-    turn_id INTEGER NOT NULL
+    turn_id INTEGER NOT NULL,
+    weight INTEGER NOT NULL,
+    prior_weight INTEGER NOT NULL
 );
 CREATE INDEX allocations_by_turn ON allocations (turn_id);
 -- allocations_by_address (address, ts_ns), which matches an alloc to its

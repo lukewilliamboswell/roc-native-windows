@@ -34,14 +34,14 @@ mod writer;
 // land after the recorder core.
 #[allow(unused_imports)]
 pub(crate) use packet::{
-    AllocKind, Effect, EffectEvent, Family, FindingKind, Input, LogLevel, Record, SpanRecord,
-    SpecStep, Sync, Tick, TickKind, Turn, TurnKind,
+    AllocKind, AllocTotal, Effect, EffectEvent, Family, FindingKind, Input, LogLevel, Record,
+    SpanRecord, SpecStep, Sync, Tick, TickKind, Turn, TurnKind,
 };
 
 pub(crate) use config::Config;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// How much to record. Each `Family` names the least level it needs.
@@ -116,19 +116,45 @@ fn emit_slow(record: Record) {
 #[inline]
 pub(crate) fn flush_thread() {
     if on() {
+        flush_alloc_totals();
         buffer::flush_current();
     }
 }
 
-thread_local! {
-    static CURRENT_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ALLOC_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ALLOC_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static FREE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+/// This thread's Roc allocator accounting.
+struct AllocTally {
+    /// Since the thread started, for `AllocTotals`.
+    bytes: u64,
+    calls: u64,
+    frees: u64,
+    /// The calls since the last `alloc_totals` record.
+    open: packet::AllocTotal,
 }
 
+thread_local! {
+    static CURRENT_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ALLOC: std::cell::RefCell<AllocTally> = const {
+        std::cell::RefCell::new(AllocTally {
+            bytes: 0,
+            calls: 0,
+            frees: 0,
+            open: packet::AllocTotal::ZERO,
+        })
+    };
+}
+
+/// The live Roc heap: bytes allocated less bytes released, wrapping, read
+/// as signed so a free racing its alloc's count never reads as huge.
 static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static PEAK_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Allocator calls each `allocations` row stands for at `full` detail:
+/// 1 records every call. See `sampled_weight`.
+static ALLOC_RATE: AtomicU32 = AtomicU32::new(1);
+
+/// Blocks this large are always recorded, with weight 1: they are few,
+/// and one of them sampled or missed would swing an estimate.
+pub(crate) const ALLOC_ALWAYS_BYTES: u64 = 64 * 1024;
 
 /// The turn (or worker job) running on this thread, for records such as
 /// allocations that cannot name it themselves. 0 outside one.
@@ -138,10 +164,26 @@ pub(crate) fn current_turn() -> u64 {
 }
 
 /// Set the turn running on this thread, returning the previous one so a
-/// nested turn can restore it.
+/// nested turn can restore it. The allocations of the turn ending are
+/// recorded as one `alloc_totals` row.
 #[inline]
 pub(crate) fn set_current_turn(id: u64) -> u64 {
+    if on() {
+        flush_alloc_totals();
+    }
     CURRENT_TURN.with(|turn| turn.replace(id))
+}
+
+/// Record the calls since this thread's last `alloc_totals` row, if any.
+fn flush_alloc_totals() {
+    let open = ALLOC.try_with(|tally| {
+        let mut tally = tally.try_borrow_mut().ok()?;
+        (tally.open.calls() > 0).then(|| std::mem::take(&mut tally.open))
+    });
+    if let Ok(Some(mut total)) = open {
+        total.end = crate::work::ticks();
+        emit(Record::AllocTotal(total));
+    }
 }
 
 /// Allocation totals: this thread's bytes and calls since it started, and
@@ -158,12 +200,20 @@ pub(crate) struct AllocTotals {
 
 impl AllocTotals {
     pub(crate) fn now() -> Self {
+        let (bytes, calls, frees) = ALLOC
+            .try_with(|tally| {
+                tally
+                    .try_borrow()
+                    .map_or((0, 0, 0), |t| (t.bytes, t.calls, t.frees))
+            })
+            .unwrap_or_default();
+        let (live, peak) = roc_heap();
         AllocTotals {
-            bytes: ALLOC_BYTES.with(std::cell::Cell::get),
-            calls: ALLOC_CALLS.with(std::cell::Cell::get),
-            frees: FREE_CALLS.with(std::cell::Cell::get),
-            live: LIVE_BYTES.load(Ordering::Relaxed),
-            peak: PEAK_LIVE_BYTES.load(Ordering::Relaxed),
+            bytes,
+            calls,
+            frees,
+            live,
+            peak,
         }
     }
 
@@ -182,15 +232,44 @@ impl AllocTotals {
 
 /// The live Roc heap and its peak, in bytes, while recording.
 pub(crate) fn roc_heap() -> (u64, u64) {
-    (
-        LIVE_BYTES.load(Ordering::Relaxed),
-        PEAK_LIVE_BYTES.load(Ordering::Relaxed),
-    )
+    let live = (LIVE_BYTES.load(Ordering::Relaxed) as i64).max(0) as u64;
+    (live, PEAK_LIVE_BYTES.load(Ordering::Relaxed))
+}
+
+/// Set how many allocator calls each `allocations` row stands for.
+pub(crate) fn set_alloc_sample(rate: u32) {
+    ALLOC_RATE.store(rate.max(1), Ordering::Relaxed);
+}
+
+/// How many calls a block of `bytes` at `address` stands for in the
+/// `allocations` rows: 1 when every call is recorded or the block is
+/// large, the sampling rate when its address is in the sample, else 0.
+///
+/// The sample is chosen by a hash of the address, so a block's alloc,
+/// its reallocs and its free are all in it or all out of it. Summing
+/// `weight * bytes` over sampled blocks therefore estimates the whole
+/// heap without bias, and an unmatched alloc is a survivor, not a
+/// sampling artefact.
+#[inline]
+pub(crate) fn sampled_weight(address: u64, bytes: u64) -> u32 {
+    let rate = ALLOC_RATE.load(Ordering::Relaxed);
+    if rate <= 1 || bytes >= ALLOC_ALWAYS_BYTES {
+        return 1;
+    }
+    // Blocks are 16-byte aligned; Fibonacci hashing spreads the rest.
+    let hash = (address >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+    if hash < (1u64 << 32) / u64::from(rate) {
+        rate
+    } else {
+        0
+    }
 }
 
 /// Note one Roc allocator call. The allocator calls this only when `on()`.
 /// `bytes` is the new size (0 for a free) and `prior_bytes` the old size
-/// (0 for an alloc). At full detail it also records an `allocations` row.
+/// (0 for an alloc). Every call counts toward the thread's `alloc_totals`
+/// and the live heap; at full detail a sampled call also records an
+/// `allocations` row.
 #[inline]
 pub(crate) fn note_alloc(
     kind: AllocKind,
@@ -199,35 +278,68 @@ pub(crate) fn note_alloc(
     bytes: u64,
     prior_bytes: u64,
 ) {
-    match kind {
-        AllocKind::Free => FREE_CALLS.with(|c| c.set(c.get().wrapping_add(1))),
-        AllocKind::Alloc | AllocKind::Realloc => {
-            ALLOC_CALLS.with(|c| c.set(c.get().wrapping_add(1)));
-            ALLOC_BYTES.with(|c| c.set(c.get().wrapping_add(bytes)));
+    let _ = ALLOC.try_with(|tally| {
+        let Ok(mut tally) = tally.try_borrow_mut() else {
+            return;
+        };
+        let tally = &mut *tally;
+        let open = &mut tally.open;
+        if open.calls() == 0 {
+            open.turn = current_turn();
+            open.start = crate::work::ticks();
         }
+        match kind {
+            AllocKind::Free => {
+                tally.frees = tally.frees.wrapping_add(1);
+                open.frees += 1;
+            }
+            AllocKind::Alloc | AllocKind::Realloc => {
+                tally.calls = tally.calls.wrapping_add(1);
+                tally.bytes = tally.bytes.wrapping_add(bytes);
+                if kind == AllocKind::Alloc {
+                    open.allocs += 1;
+                } else {
+                    open.reallocs += 1;
+                }
+                let class = packet::ALLOC_CLASSES
+                    .iter()
+                    .position(|&most| bytes <= most)
+                    .unwrap_or(packet::ALLOC_CLASSES.len() - 1);
+                open.classes[class] += 1;
+            }
+        }
+        open.allocated_bytes += bytes;
+        open.released_bytes += prior_bytes;
+    });
+    let delta = bytes.wrapping_sub(prior_bytes);
+    let live = LIVE_BYTES
+        .fetch_add(delta, Ordering::Relaxed)
+        .wrapping_add(delta);
+    if (live as i64) > PEAK_LIVE_BYTES.load(Ordering::Relaxed) as i64 {
+        PEAK_LIVE_BYTES.fetch_max(live, Ordering::Relaxed);
     }
-    let live = if bytes >= prior_bytes {
-        LIVE_BYTES.fetch_add(bytes - prior_bytes, Ordering::Relaxed) + (bytes - prior_bytes)
-    } else {
-        let less = prior_bytes - bytes;
-        LIVE_BYTES
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
-                Some(live.saturating_sub(less))
-            })
-            .unwrap_or(0)
-            .saturating_sub(less)
-    };
-    PEAK_LIVE_BYTES.fetch_max(live, Ordering::Relaxed);
     if admits(Detail::Full) {
-        emit_slow(Record::Allocation {
-            at: crate::work::ticks(),
-            kind,
-            address,
-            prior_address,
-            bytes,
-            prior_bytes,
-            turn: current_turn(),
-        });
+        let (weight, prior_weight) = match kind {
+            AllocKind::Alloc => (sampled_weight(address, bytes), 0),
+            AllocKind::Free => (0, sampled_weight(address, prior_bytes)),
+            AllocKind::Realloc => (
+                sampled_weight(address, bytes),
+                sampled_weight(prior_address, prior_bytes),
+            ),
+        };
+        if weight != 0 || prior_weight != 0 {
+            emit_slow(Record::Allocation {
+                at: crate::work::ticks(),
+                kind,
+                address,
+                prior_address,
+                bytes,
+                prior_bytes,
+                turn: current_turn(),
+                weight,
+                prior_weight,
+            });
+        }
     }
 }
 
@@ -317,9 +429,11 @@ pub(crate) fn start(config: Config) -> Result<PathBuf, String> {
     let shared = Arc::new(buffer::Shared::new(config.chunks()));
     let path = config.path.clone();
     let detail = config.detail;
+    let alloc_sample = config.alloc_sample;
     let writer = writer::spawn(config, shared.clone())?;
     buffer::install(shared.clone());
     DETAIL.store(detail as u8, Ordering::Relaxed);
+    set_alloc_sample(alloc_sample);
     ACTIVE.store(true, Ordering::Release);
     *current = Some(Session {
         shared,
@@ -477,6 +591,32 @@ pub(crate) mod tests {
             eprintln!("one emit with recording off costs {per_emit_ns} ns");
         }
         assert!(per_emit_ns < 100, "an idle emit cost {per_emit_ns} ns");
+    }
+
+    /// The sample is a fixed share of addresses, the same for every call
+    /// on one block, and large blocks are always in it.
+    #[test]
+    fn allocation_sampling_keeps_blocks_whole() {
+        let _session = session_lock();
+        set_alloc_sample(64);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut sampled = 0u64;
+        const N: u64 = 1_000_000;
+        for _ in 0..N {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let address = seed & 0x7fff_ffff_fff0;
+            let weight = sampled_weight(address, 48);
+            assert!(weight == 0 || weight == 64);
+            assert_eq!(sampled_weight(address, 32), weight, "one block, one answer");
+            assert_eq!(sampled_weight(address, ALLOC_ALWAYS_BYTES), 1);
+            sampled += u64::from(weight != 0);
+        }
+        let share = sampled as f64 / N as f64;
+        assert!((share * 64.0 - 1.0).abs() < 0.05, "sampled {share}");
+        set_alloc_sample(1);
+        assert_eq!(sampled_weight(0x1230, 16), 1);
     }
 
     #[test]
@@ -656,6 +796,7 @@ pub(crate) mod tests {
                 ("messages", Family::Message),
                 ("native_calls", Family::NativeCall),
                 ("allocations", Family::Allocation),
+                ("alloc_totals", Family::AllocTotal),
             ] {
                 assert_eq!(
                     count(&db, &format!("SELECT count(*) FROM {table} WHERE {mine}")),
@@ -913,15 +1054,19 @@ pub(crate) mod tests {
         }
 
         /// Replays a full-detail allocation burst, the shape that
-        /// overflowed a real capture: several threads emitting Roc
-        /// allocator records at a fixed total rate, with the UI thread's
-        /// summary records interleaved. Local only (not run in CI):
+        /// overflowed a real capture: several threads making Roc
+        /// allocator calls at a fixed total rate, each in a worker job of
+        /// 10 ms, with the UI thread's summary records at 60 Hz. Each
+        /// thread keeps a few thousand blocks live, frees the oldest to
+        /// make room and sometimes reallocs; one block in a thousand is
+        /// 100 KiB. Local only (not run in CI):
         ///
         /// `cargo test --release alloc_burst -- --ignored --nocapture`
         ///
-        /// `ROC_HOST_BENCH_RATE` (records/s, default 150000),
+        /// `ROC_HOST_BENCH_RATE` (calls/s, default 150000),
         /// `ROC_HOST_BENCH_SECS` (default 3), `ROC_HOST_BENCH_THREADS`
-        /// (default 4) and `ROC_HOST_BENCH_BUFFER_MIB` (default: the
+        /// (default 4), `ROC_HOST_BENCH_SAMPLE` (default: the default
+        /// sampling rate) and `ROC_HOST_BENCH_BUFFER_MIB` (default: the
         /// detail level's default) shape the run.
         #[test]
         #[ignore = "a local benchmark"]
@@ -942,6 +1087,8 @@ pub(crate) mod tests {
             let threads = setting("ROC_HOST_BENCH_THREADS", 4);
             let path = dir.join("capture.db");
             let mut config = Config::new(path.clone(), Detail::Full);
+            config.alloc_sample =
+                setting("ROC_HOST_BENCH_SAMPLE", config.alloc_sample.into()) as u32;
             if let Some(mib) = std::env::var("ROC_HOST_BENCH_BUFFER_MIB")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -949,6 +1096,7 @@ pub(crate) mod tests {
                 config.buffer_mib = mib;
             }
             let buffer_mib = config.buffer_mib;
+            let sample = config.alloc_sample;
             start(config).unwrap();
             let began = Instant::now();
             let workers: Vec<_> = (0..threads)
@@ -956,54 +1104,83 @@ pub(crate) mod tests {
                     std::thread::Builder::new()
                         .name(format!("observe-burst-{n}"))
                         .spawn(move || {
+                            const LIVE: usize = 4096;
                             // One step per millisecond, spun rather than
                             // slept, since sleep rounds to the timer tick.
                             let per_ms = rate / threads / 1000;
                             let start = Instant::now();
                             let mut seed = 0x9e37_79b9_7f4a_7c15u64 * (n + 1);
+                            let mut next = || {
+                                seed ^= seed << 13;
+                                seed ^= seed >> 7;
+                                seed ^= seed << 17;
+                                seed
+                            };
+                            // Scattered like a real heap, 16-byte aligned,
+                            // and distinct per thread.
+                            let address = |r: u64| ((n + 1) << 40) + ((r >> 8) & 0xff_ffff_fff0);
+                            let mut live: Vec<(u64, u64)> = vec![(0, 0); LIVE];
+                            let mut slot = 0;
                             for step in 0..secs * 1000 {
-                                for i in 0..per_ms {
-                                    // Scattered like a real heap, which
-                                    // matters to the address index.
-                                    seed ^= seed << 13;
-                                    seed ^= seed >> 7;
-                                    seed ^= seed << 17;
-                                    let address = 0x1_0000_0000 + (seed & 0xffff_fff0);
-                                    emit(Record::Allocation {
-                                        at: crate::work::ticks(),
-                                        kind: if i % 3 == 2 {
-                                            AllocKind::Free
-                                        } else {
-                                            AllocKind::Alloc
-                                        },
-                                        address,
-                                        prior_address: 0,
-                                        bytes: 16 + (i % 64) * 8,
-                                        prior_bytes: 0,
-                                        turn: step,
-                                    });
+                                if step % 10 == 0 {
+                                    set_current_turn(next_id());
                                 }
-                                // The UI thread's summaries, at 60 Hz.
+                                let mut calls = 0;
+                                while calls < per_ms {
+                                    let r = next();
+                                    let (old, old_bytes) = live[slot];
+                                    if old != 0 && r % 8 == 0 {
+                                        // Grow the block, moving it.
+                                        let moved = address(next());
+                                        let bytes = old_bytes * 2;
+                                        note_alloc(
+                                            AllocKind::Realloc,
+                                            moved,
+                                            old,
+                                            bytes,
+                                            old_bytes,
+                                        );
+                                        live[slot] = (moved, bytes);
+                                    } else {
+                                        if old != 0 {
+                                            note_alloc(AllocKind::Free, old, 0, 0, old_bytes);
+                                            calls += 1;
+                                        }
+                                        let bytes = if r % 1000 == 1 {
+                                            100 * 1024
+                                        } else {
+                                            16 + (r >> 40) % 64 * 8
+                                        };
+                                        let fresh = address(next());
+                                        note_alloc(AllocKind::Alloc, fresh, 0, bytes, 0);
+                                        live[slot] = (fresh, bytes);
+                                    }
+                                    calls += 1;
+                                    slot = (slot + 1) % LIVE;
+                                }
+                                // The UI thread's summaries, at 60 Hz, handed
+                                // in at the end of each tick as the pump does.
                                 if n == 0 && step % 16 == 0 {
                                     for record in round() {
                                         if record.family().detail() == Detail::Summary {
                                             emit(record);
                                         }
                                     }
+                                    flush_thread();
                                 }
                                 let next = Duration::from_millis(step + 1);
                                 while start.elapsed() < next {
                                     std::hint::spin_loop();
                                 }
                             }
+                            set_current_turn(0);
                             flush_thread();
+                            live.iter().map(|&(_, bytes)| bytes).sum::<u64>()
                         })
                         .unwrap()
                 })
                 .collect();
-            for worker in workers {
-                worker.join().unwrap();
-            }
+            let live: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
             let produced = began.elapsed();
             let stopping = Instant::now();
             stop(Ending::Normal);
@@ -1011,6 +1188,15 @@ pub(crate) mod tests {
 
             let db = reopen(&path);
             let written = count(&db, "SELECT count(*) FROM allocations");
+            let calls = count(
+                &db,
+                "SELECT sum(allocs + reallocs + frees) FROM alloc_totals \
+                 WHERE thread_id IN (SELECT id FROM threads WHERE name LIKE 'observe-burst-%')",
+            );
+            let estimate = count(
+                &db,
+                "SELECT sum(weight * bytes - prior_weight * prior_bytes) FROM allocations",
+            );
             let lost = |families: &str| {
                 count(
                     &db,
@@ -1021,7 +1207,8 @@ pub(crate) mod tests {
             };
             let alloc_lost = lost("'allocations'");
             let summary_lost = lost(
-                "'threads', 'ticks', 'turns', 'syncs', 'sync_work', 'findings', 'logs',                  'spec_steps'",
+                "'threads', 'ticks', 'turns', 'syncs', 'sync_work', 'findings', 'logs', \
+                 'spec_steps', 'alloc_totals', 'effects'",
             );
             // Missing when the writer outran the stop's drain cap.
             let health = |column: &str| {
@@ -1033,10 +1220,26 @@ pub(crate) mod tests {
             let active_ns = health("writer_active_ns");
             let high_water = health("chunk_high_water");
             let chunks = health("chunks");
-            eprintln!("burst: {rate}/s x {secs} s on {threads} threads, {buffer_mib} MiB buffer");
+            let samples = count(&db, "SELECT count(*) FROM samples");
+            let gap = count(
+                &db,
+                "SELECT max(next - ts_ns) FROM (SELECT ts_ns, \
+                 lead(ts_ns) OVER (ORDER BY ts_ns) AS next FROM samples)",
+            );
             eprintln!(
-                "  allocations written {written}, lost {alloc_lost} ({:.1}%); summary records lost {summary_lost}",
+                "burst: {rate} calls/s x {secs} s on {threads} threads, 1 in {sample} sampled, \
+                 {buffer_mib} MiB buffer"
+            );
+            eprintln!(
+                "  calls counted {calls}; allocation rows written {written}, lost {alloc_lost} \
+                 ({:.1}%); summary records lost {summary_lost}",
                 alloc_lost as f64 * 100.0 / (written + alloc_lost).max(1) as f64,
+            );
+            eprintln!(
+                "  live heap {:.2} MiB, estimated from the sample {:.2} MiB ({:+.1}%)",
+                live as f64 / 1048576.0,
+                estimate as f64 / 1048576.0,
+                (estimate as f64 - live as f64) * 100.0 / live.max(1) as f64,
             );
             eprintln!(
                 "  writer {rows} rows in {:.2} s active = {:.0} rows/s; high water {high_water}/{chunks} chunks",
@@ -1044,9 +1247,10 @@ pub(crate) mod tests {
                 rows as f64 / (active_ns as f64 / 1e9),
             );
             eprintln!(
-                "  produced in {:.2} s, stop drained in {:.2} s",
+                "  produced in {:.2} s, stop drained in {:.2} s; {samples} samples, largest gap {:.0} ms",
                 produced.as_secs_f64(),
                 drained.as_secs_f64(),
+                gap as f64 / 1e6,
             );
             drop(db);
         }

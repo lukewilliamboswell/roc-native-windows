@@ -929,6 +929,8 @@ mod tests {
             bytes: 64,
             prior_bytes: 0,
             turn: n / 100,
+            weight: 1,
+            prior_weight: 0,
         }
     }
 
