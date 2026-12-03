@@ -1,6 +1,6 @@
 //! Native projection of stable choice keys onto control-local indexes.
 
-use super::collection::{Delta, common_ends};
+use super::collection::{self, Class, Delta, Items, Splice, common_ends};
 use super::command_icon::{CommandIconSpec, Images, parse_command_icon};
 use crate::Result;
 use crate::view::Control;
@@ -273,17 +273,43 @@ impl Choices {
             rewritten: Vec::new(),
         };
         if !delta.structure.is_empty() {
-            let flat = flatten(tree, owner, kind)?;
-            let old = &self.flat;
-            let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
-            update.start = prefix;
-            update.removed = old.len() - prefix - suffix;
-            update.flat = flat[prefix..flat.len() - suffix].to_vec();
-            update.items = update
-                .flat
+            let items = Items {
+                owner,
+                old: |index| self.flat[index],
+                len: self.flat.len(),
+                at: |key| self.at.get(&key).copied(),
+                head: None,
+                classify: |key| classify(tree, key, kind),
+            };
+            let Splice {
+                start,
+                removed,
+                keys,
+            } = match collection::splice(tree, &items, delta)? {
+                Some(splice) => splice,
+                None => {
+                    let flat = flatten(tree, owner, kind)?;
+                    let old = &self.flat;
+                    let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
+                    Splice {
+                        start: prefix,
+                        removed: old.len() - prefix - suffix,
+                        keys: flat[prefix..flat.len() - suffix].to_vec(),
+                    }
+                }
+            };
+            update.start = start;
+            update.removed = removed;
+            // An option that kept its element and its attributes is
+            // still what it was.
+            update.items = keys
                 .iter()
-                .map(|&key| read_choice(tree, key))
+                .map(|&key| match self.at.get(&key) {
+                    Some(&index) if !dirty.contains(&index) => Ok(self.items[index].clone()),
+                    _ => read_choice(tree, key),
+                })
                 .collect::<Result<_>>()?;
+            update.flat = keys;
         }
         for index in dirty {
             if let Some(at) = update.moved(index) {
@@ -1035,16 +1061,25 @@ fn flatten(tree: &Tree, owner: Key, kind: Control) -> Result<Vec<Key>> {
     let mut pending: Vec<_> = tree.node(owner).children.iter().rev().copied().collect();
     while let Some(child) = pending.pop() {
         crate::work::count(Op::CollectionScan);
-        let node = tree.node(child);
-        match &node.kind {
-            Kind::Element(tag) if tag == "ui-choice" => keys.push(child),
-            Kind::Element(tag) if kind == Control::Tabs && tag == "ui-tab-panel" => {}
-            Kind::Element(tag) if tag.is_empty() => pending.extend(node.children.iter().rev()),
-            Kind::Element(tag) => return Err(format!("unexpected {tag:?} under a choice control")),
-            _ => pending.extend(node.children.iter().rev()),
+        match classify(tree, child, kind)? {
+            Class::Item => keys.push(child),
+            Class::Container => pending.extend(tree.node(child).children.iter().rev()),
+            Class::Skip => {}
         }
     }
     Ok(keys)
+}
+
+/// What a node under a choice control is: an option, a container that
+/// may hold options, or a tab strip's page.
+fn classify(tree: &Tree, key: Key, kind: Control) -> Result<Class> {
+    match &tree.node(key).kind {
+        Kind::Element(tag) if tag == "ui-choice" => Ok(Class::Item),
+        Kind::Element(tag) if kind == Control::Tabs && tag == "ui-tab-panel" => Ok(Class::Skip),
+        Kind::Element(tag) if tag.is_empty() => Ok(Class::Container),
+        Kind::Element(tag) => Err(format!("unexpected {tag:?} under a choice control")),
+        _ => Ok(Class::Container),
+    }
 }
 
 /// Read one option element.

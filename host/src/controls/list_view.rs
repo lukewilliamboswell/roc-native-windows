@@ -665,7 +665,7 @@ pub(crate) use super::collection::increasing;
 
 #[cfg(windows)]
 mod native {
-    use super::super::collection::{Delta, child_of, common_ends};
+    use super::super::collection::{self, Class, Delta, Items, child_of, common_ends};
     use super::{
         Change, Column, ColumnAlign, Key, Kind, Report, Result, Row, RowDensity, TableStyles, Tree,
         check_size, compute_column_widths, plan_update, read_row, tags,
@@ -1062,7 +1062,35 @@ mod native {
                 dirty.insert(top);
             }
             let old = &self.items.rows;
-            let (start, removed, keys) = if restructured {
+            let mounts = &self.items.column_mounts;
+            let columns_moved = || {
+                delta
+                    .moved
+                    .iter()
+                    .chain(delta.removed.iter())
+                    .any(|key| mounts.contains(key))
+            };
+            let items = Items {
+                owner: root,
+                old: |index: usize| old[index].mount,
+                len: old.len(),
+                at: |key| self.rows_at.get(&key).copied(),
+                head: mounts.last().copied(),
+                classify: |key| {
+                    Ok(match tree.node(key).kind {
+                        Kind::Element(_) => Class::Item,
+                        _ => Class::Skip,
+                    })
+                },
+            };
+            let spliced = if restructured && !columns_moved() {
+                collection::splice(tree, &items, delta)?
+            } else {
+                None
+            };
+            let (start, removed, keys) = if let Some(splice) = spliced {
+                (splice.start, splice.removed, splice.keys)
+            } else if restructured {
                 let children = &tree.node(root).children;
                 crate::work::add(Op::CollectionScan, children.len() as u64);
                 let elements: Vec<Key> = children
@@ -1094,6 +1122,14 @@ mod native {
             let columns = &self.items.columns;
             let mut rows = Vec::with_capacity(keys.len());
             for key in keys {
+                // A row that kept its element and its cells is still what
+                // it was.
+                if let Some(&index) = self.rows_at.get(&key)
+                    && !dirty.contains(&key)
+                {
+                    rows.push(old[index].clone());
+                    continue;
+                }
                 if !matches!(&tree.node(key).kind, Kind::Element(tag) if tag == row_tag) {
                     return Ok(None);
                 }

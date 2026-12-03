@@ -515,6 +515,22 @@ impl Surface {
                 }
             }
         }
+        // A collection whose children changed places what moved, came and
+        // went by those nodes alone, instead of flattening every item.
+        for key in &changes.moved {
+            if owns(key)
+                && let Some((target, _)) = self.sync_target(tree, *key)
+                && let Some(delta) = deltas.get_mut(&target)
+            {
+                delta.moved.push(*key);
+            }
+        }
+        let removed: std::rc::Rc<[Key]> = changes.removed.as_slice().into();
+        for delta in deltas.values_mut() {
+            if !delta.structure.is_empty() {
+                delta.removed = removed.clone();
+            }
+        }
         // A raster shows in its image, or is a shader's input.
         let mut pictures = BTreeSet::new();
         for key in std::mem::take(&mut self.raster_changes) {

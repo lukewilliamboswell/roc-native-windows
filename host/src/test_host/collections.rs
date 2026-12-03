@@ -1570,6 +1570,128 @@ fn one_cell_change_does_constant_collection_work() {
     ]);
 }
 
+// budget sentry: one option or tree node inserted, removed or moved
+// flattened the whole collection and compared it end to end with the
+// old one. Seen in a real app with ~255 items: collection-scan=514 for
+// 11 changed nodes. Budget: a structural edit scans the items it
+// touched and their nearest unchanged neighbours, at every size.
+#[test]
+fn structural_edits_scan_only_what_changed() {
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        Options,
+        Tree,
+        Rows,
+    }
+    let measure = |shape: Shape, n: usize| {
+        let mut items = Vec::new();
+        let mut owner = 0;
+        let mut ids = Ids::default();
+        let mut host = mount(|c, more| {
+            match shape {
+                Shape::Options => (owner, items) = choices(c, more, "ui-list-box", n),
+                Shape::Tree => (owner, items) = tree(c, more, n / 2),
+                Shape::Rows => {
+                    let list = report(c, more, "ui-list-view", n, 2);
+                    (owner, items) = (list.id, list.rows);
+                }
+            }
+            ids = Ids(more.0 + 100_000);
+        });
+        let mut total = 0;
+        // An insert in the middle.
+        total += host
+            .apply(|c| {
+                let node = ids.next();
+                match shape {
+                    Shape::Options => {
+                        c.element(node, owner, items[n / 2], "ui-choice")
+                            .attr(node, "key", Some("new"))
+                            .attr(node, "label", Some("New"));
+                    }
+                    Shape::Tree => {
+                        c.element(node, owner, items[n / 4], "ui-tree-node")
+                            .attr(node, "key", Some("new"))
+                            .attr(node, "label", Some("New"))
+                            .attr(node, "parent", Some(""))
+                            .attr(node, "expanded", Some("false"));
+                    }
+                    Shape::Rows => {
+                        let (row, _) = report_row(c, &mut ids, owner, false, 999, 2);
+                        c.attr(row, "list-key", Some("new"))
+                            .move_before(row, items[n / 2]);
+                    }
+                }
+            })
+            .get(Op::CollectionScan);
+        // A removal elsewhere: a leaf, so the tree keeps its shape.
+        let doomed = match shape {
+            Shape::Tree => items[n / 8] + 1,
+            _ => items[n / 4],
+        };
+        total += host
+            .apply(|c| {
+                c.remove(doomed);
+            })
+            .get(Op::CollectionScan);
+        // A move: a late item before an early one, or in the tree a
+        // branch before the leaf of the branch above it.
+        let (moved, before) = match shape {
+            Shape::Tree => (items[n / 4], items[n / 4 - 1] + 1),
+            _ => (items[3 * n / 4], items[n / 8]),
+        };
+        total += host
+            .apply(|c| {
+                c.move_before(moved, before);
+            })
+            .get(Op::CollectionScan);
+        total
+    };
+    for shape in [Shape::Options, Shape::Tree, Shape::Rows] {
+        let points = crate::oracle::scale::assert_scales(
+            &format!("{shape:?}: one insert, removal and move: collection-scan"),
+            400,
+            crate::oracle::scale::CONSTANT,
+            |n| measure(shape, n),
+        );
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
+            eprintln!("{shape:?}: collection-scan {points:?}");
+        }
+    }
+}
+
+// A run of new rows must not place each row by walking back over every
+// new row before it, which would scan 1,325 nodes for 50 rows. Budget:
+// a step or two per new row, so a run of n / 8 grows linearly with n.
+#[test]
+fn a_run_of_inserts_scans_each_once() {
+    let measure = |n: usize| {
+        let mut list = Report::default();
+        let mut ids = Ids::default();
+        let mut host = mount(|c, more| {
+            list = report(c, more, "ui-list-view", n, 2);
+            ids = Ids(more.0 + 100_000);
+        });
+        host.apply(|c| {
+            for row in 0..n / 8 {
+                let (node, _) = report_row(c, &mut ids, list.id, false, n + row, 2);
+                c.attr(node, "list-key", Some(&format!("new{row}")))
+                    .move_before(node, list.rows[n / 2]);
+            }
+        })
+        .get(Op::CollectionScan)
+    };
+    let points = crate::oracle::scale::assert_scales(
+        "a run of n / 8 inserts: collection-scan",
+        400,
+        crate::oracle::scale::LINEAR,
+        measure,
+    );
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
+        eprintln!("run of inserts: collection-scan {points:?}");
+    }
+}
+
 /// One mounted row of a random report: its element, key, cell and
 /// text elements, texts and feedback.
 #[derive(Clone)]

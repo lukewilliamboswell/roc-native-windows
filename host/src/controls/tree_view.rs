@@ -1,6 +1,6 @@
 //! Project controlled tree state into the Win32 common control.
 
-use super::collection::{Delta, common_ends};
+use super::collection::{self, Class, Delta, Items, Splice, common_ends};
 use super::command_icon::{CommandIconSpec, Images, parse_command_icon};
 use crate::Result;
 use crate::controls::tree_model::{MAX_NODES, TreeItem, TreeModel};
@@ -241,19 +241,54 @@ impl TreeProjection {
             }
             return Ok(TreeChange::Items(self.flat.clone(), items));
         }
-        let flat = flatten(tree, owner)?;
         let old = &self.flat;
-        let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
-        let mut items = Vec::with_capacity(flat.len());
-        for index in 0..prefix {
+        let items = Items {
+            owner,
+            old: |index| old[index],
+            len: old.len(),
+            at: |key| self.at.get(&key).copied(),
+            head: None,
+            classify: |key| classify(tree, key),
+        };
+        let Splice {
+            start,
+            removed,
+            keys,
+        } = match collection::splice(tree, &items, delta)? {
+            Some(splice) => splice,
+            None => {
+                let flat = flatten(tree, owner)?;
+                let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
+                Splice {
+                    start: prefix,
+                    removed: old.len() - prefix - suffix,
+                    keys: flat[prefix..flat.len() - suffix].to_vec(),
+                }
+            }
+        };
+        let len = old.len() - removed + keys.len();
+        if len > MAX_NODES {
+            return Err(format!("a tree can have at most {MAX_NODES} nodes"));
+        }
+        let mut flat = Vec::with_capacity(len);
+        let mut items = Vec::with_capacity(len);
+        for index in 0..start {
             items.push(self.item_at(tree, &dirty, index)?);
         }
-        for &key in &flat[prefix..flat.len() - suffix] {
-            items.push(read_item(tree, key)?);
+        // A node that kept its element and its attributes is still what
+        // it was.
+        for &key in &keys {
+            items.push(match self.at.get(&key) {
+                Some(&index) => self.item_at(tree, &dirty, index)?,
+                None => read_item(tree, key)?,
+            });
         }
-        for index in old.len() - suffix..old.len() {
+        for index in start + removed..old.len() {
             items.push(self.item_at(tree, &dirty, index)?);
         }
+        flat.extend_from_slice(&old[..start]);
+        flat.extend(keys);
+        flat.extend_from_slice(&old[start + removed..]);
         Ok(TreeChange::Items(flat, items))
     }
 
@@ -607,21 +642,30 @@ fn flatten(tree: &Tree, owner: Key) -> Result<Vec<Key>> {
     let mut pending: Vec<_> = tree.node(owner).children.iter().rev().copied().collect();
     while let Some(key) = pending.pop() {
         crate::work::count(Op::CollectionScan);
-        let node = tree.node(key);
-        match &node.kind {
-            Kind::Element(tag) if tag == "ui-tree-node" => {
+        match classify(tree, key)? {
+            Class::Item => {
                 if keys.len() == MAX_NODES {
                     return Err(format!("a tree can have at most {MAX_NODES} nodes"));
                 }
                 keys.push(key);
             }
-            Kind::Element(tag) if !tag.is_empty() => {
-                return Err(format!("unexpected {tag:?} under a tree view"));
-            }
-            _ => pending.extend(node.children.iter().rev().copied()),
+            Class::Container => pending.extend(tree.node(key).children.iter().rev().copied()),
+            Class::Skip => {}
         }
     }
     Ok(keys)
+}
+
+/// What a node under a tree view is: a tree node, or a container that
+/// may hold tree nodes.
+fn classify(tree: &Tree, key: Key) -> Result<Class> {
+    match &tree.node(key).kind {
+        Kind::Element(tag) if tag == "ui-tree-node" => Ok(Class::Item),
+        Kind::Element(tag) if !tag.is_empty() => {
+            Err(format!("unexpected {tag:?} under a tree view"))
+        }
+        _ => Ok(Class::Container),
+    }
 }
 
 /// Read one tree node element's item.

@@ -359,7 +359,7 @@ impl Children {
         self.iter().next()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn last(&self) -> Option<&Key> {
         self.iter().next_back()
     }
@@ -398,6 +398,13 @@ impl Children {
     fn next_after(&self, at: u32) -> Option<Key> {
         let next = self.slots[at as usize].next;
         (next != NIL).then(|| self.slots[next as usize].key)
+    }
+
+    /// The child before the one in slot `at`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn prev_before(&self, at: u32) -> Option<Key> {
+        let prev = self.slots[at as usize].prev;
+        (prev != NIL).then(|| self.slots[prev as usize].key)
     }
 
     /// Link `key` in before the child in slot `before`, or last, and
@@ -667,6 +674,10 @@ pub(crate) struct Changes {
     pub(crate) changed: BTreeSet<Key>,
     /// Nodes whose list of children changed.
     pub(crate) structure: BTreeSet<Key>,
+    /// Nodes moved among their siblings. Nothing else changes place: a
+    /// move keeps its parent, and every other child list change creates
+    /// or removes nodes.
+    pub(crate) moved: BTreeSet<Key>,
     /// Nodes removed since the last `Tree::take_changes`.
     pub(crate) removed: Vec<Key>,
 }
@@ -829,6 +840,20 @@ impl Tree {
 
     pub(crate) fn contains(&self, key: Key) -> bool {
         self.nodes.contains_key(&key)
+    }
+
+    /// The sibling after `key`, O(1).
+    #[cfg(windows)]
+    pub(crate) fn next_sibling(&self, key: Key) -> Option<Key> {
+        let node = self.nodes.get(&key)?;
+        self.node(node.parent?).children.next_after(node.slot)
+    }
+
+    /// The sibling before `key`, O(1).
+    #[cfg(windows)]
+    pub(crate) fn prev_sibling(&self, key: Key) -> Option<Key> {
+        let node = self.nodes.get(&key)?;
+        self.node(node.parent?).children.prev_before(node.slot)
     }
 
     pub(crate) fn reference(&self, id: u32) -> Option<Key> {
@@ -1110,6 +1135,7 @@ impl Tree {
             }
             self.changes.changed.remove(&key);
             self.changes.structure.remove(&key);
+            self.changes.moved.remove(&key);
             if record {
                 self.changes.removed.push(key);
             }
@@ -1286,6 +1312,7 @@ impl Tree {
                         self.detach(key)?;
                         self.adopt(key, parent, before)?;
                         self.restructure(parent);
+                        self.changes.moved.insert(key);
                     }
                 }
             }
@@ -1616,7 +1643,12 @@ impl Tree {
             }
         }
 
-        let recorded = self.changes.changed.iter().chain(&self.changes.structure);
+        let recorded = self
+            .changes
+            .changed
+            .iter()
+            .chain(&self.changes.structure)
+            .chain(&self.changes.moved);
         if let Some(key) = recorded
             .into_iter()
             .find(|key| !self.nodes.contains_key(key))
