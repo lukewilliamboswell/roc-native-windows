@@ -62,3 +62,19 @@ See link:0.2.0.adoc[the 0.2.0 release notes] for changes in that version.
 
 The manual's Record and read performance section describes the flags,
 tables and queries.
+
+=== MSI packager marker check
+
+* `roc-windows-msi` reads executables with the `object` crate. It finds
+  the scenario and development marker in the section that maps the
+  resource RVA, judged by each section's virtual size as the Windows
+  loader does. The old reader judged sections by their raw size, so an
+  earlier section whose raw data ran past its virtual size could hide the
+  marker and let a scenario or development build be packaged.
+* Packaging now stops with a malformed-executable error for a truncated
+  executable, a resource directory that runs past its section's virtual
+  size, or a data directory count larger than the optional header holds.
+  A zero resource RVA with a non-zero size counts as no resources, as it
+  does for the loader.
+* The fix reaches `windows.roc -- package` with the next packager release
+  pinned in `packaging/msi-release.sha256`.
