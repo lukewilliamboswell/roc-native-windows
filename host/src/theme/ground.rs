@@ -48,6 +48,8 @@ struct Image {
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
+    /// The DIB section's top-down blue-first pixels.
+    bits: *const u32,
     width: i32,
     height: i32,
 }
@@ -106,6 +108,7 @@ impl Image {
                 dc,
                 bitmap,
                 previous,
+                bits: bits.cast::<u32>().cast_const(),
                 width,
                 height,
             })
@@ -266,6 +269,17 @@ fn repaint_all(hwnd: HWND) {
     );
 }
 
+/// Whether a control painting `fill` sits on a baked shader backdrop.
+pub(crate) fn baked_under(hwnd: HWND, fill: COLORREF) -> bool {
+    // SAFETY: GetAncestor only reads the window hierarchy.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    GROUNDS.with_borrow(|grounds| {
+        grounds
+            .get(&(root as usize))
+            .is_some_and(|ground| ground.key == fill && ground.image.is_some())
+    })
+}
+
 /// Whether `window` shows a baked shader backdrop now.
 pub(crate) fn baked(window: HWND) -> bool {
     GROUNDS.with_borrow(|grounds| {
@@ -371,6 +385,49 @@ pub(crate) fn paint_under(hwnd: HWND, dc: HDC, rect: RECT, fill: COLORREF) -> bo
             }
         }
         true
+    })
+}
+
+/// The baked backdrop pixels under `rect` of a control on the window
+/// ground, blue first in top-down rows, for painting that blends with the
+/// backdrop itself, such as a card's anti-aliased corners and its shadow.
+/// `None` for a fill other than the ground's, or before a bake shows.
+pub(crate) fn backdrop_under(hwnd: HWND, rect: RECT, fill: COLORREF) -> Option<Vec<u32>> {
+    // SAFETY: GetAncestor only reads the window hierarchy.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    GROUNDS.with_borrow(|grounds| {
+        let ground = grounds.get(&(root as usize))?;
+        let image = ground.image.as_ref().filter(|_| ground.key == fill)?;
+        let mut origin = POINT::default();
+        let mut client = RECT::default();
+        // SAFETY: Both windows are live on this thread.
+        unsafe {
+            MapWindowPoints(hwnd, root, &mut origin, 1);
+            GetClientRect(root, &mut client);
+            GdiFlush();
+        }
+        if client.right <= 0 || client.bottom <= 0 {
+            return None;
+        }
+        // SAFETY: The DIB section holds width * height pixels while the
+        // image lives, and GDI finished writing it.
+        let bits = unsafe {
+            std::slice::from_raw_parts(image.bits, (image.width * image.height) as usize)
+        };
+        let sample = |x: i32, y: i32| {
+            let x = (x * image.width / client.right).clamp(0, image.width - 1);
+            let y = (y * image.height / client.bottom).clamp(0, image.height - 1);
+            bits[(y * image.width + x) as usize]
+        };
+        let mut pixels = Vec::with_capacity(
+            ((rect.right - rect.left).max(0) * (rect.bottom - rect.top).max(0)) as usize,
+        );
+        for y in rect.top..rect.bottom {
+            for x in rect.left..rect.right {
+                pixels.push(sample(origin.x + x, origin.y + y));
+            }
+        }
+        Some(pixels)
     })
 }
 

@@ -253,3 +253,59 @@ fn a_failed_bake_shows_the_solid_ground() {
     crate::shader::configure(false);
     crate::shader::shutdown();
 }
+
+/// A bake of one color the size of the window's client area.
+fn flat_bake(window: HWND, color: [u8; 3]) -> crate::raster::Pixels {
+    let area = client(window);
+    let (width, height) = (area.right as u32, area.bottom as u32);
+    let [red, green, blue] = color;
+    crate::raster::Pixels {
+        width,
+        height,
+        bgra: [blue, green, red, 255].repeat((width * height) as usize),
+    }
+}
+
+// A rounded, elevated card on a shader backdrop blends its corners and
+// casts its shadow onto the backdrop, rather than onto the color that keys
+// it: before, the corners and the shadow kept a grey rim of the key.
+#[test]
+fn card_corners_and_shadows_blend_with_the_shader_backdrop() {
+    crate::shader::register_for_tests();
+    let host = TestHost::mount(LIGHT, |c| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .attr(3, "padding", Some("24"))
+            .element(12, 3, 0, "ui-panel")
+            .attr(12, "surface", Some("elevated"))
+            .attr(12, "border", Some("subtle"))
+            .attr(12, "radius", Some("8"))
+            .attr(12, "padding", Some("24"))
+            .element(13, 12, 0, "ui-text")
+            .text(14, 13, 0, "A hero card");
+        c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
+    });
+    let window = host.window();
+    let (_, key) = ground::current(window).unwrap();
+    let backdrop = 0x00d0_6020; // COLORREF of [0x20, 0x60, 0xd0]
+    ground::set_image(window, Some(&flat_bake(window, [0x20, 0x60, 0xd0])));
+    host.show();
+    host.repaint();
+    let frame = crate::capture::print_window(window).unwrap();
+    let card = placed(&host, 12);
+    // Outside the rounded corner the backdrop shows, not the key.
+    assert_eq!(pixel(&frame, card.left, card.top), backdrop);
+    assert_eq!(pixel(&frame, card.right - 1, card.top), backdrop);
+    // The shadow row darkens the backdrop: the same hue, a little darker.
+    let shadow = pixel(&frame, (card.left + card.right) / 2, card.bottom - 1);
+    let [red, green, blue, _] = shadow.to_le_bytes();
+    assert!(
+        blue > green && green > red && blue < 0xd0 && blue > 0xa0,
+        "shadow {shadow:06x}"
+    );
+    // No pixel of the card's edge is the grey key.
+    for y in card.top..card.bottom {
+        for x in [card.left, card.left + 1, card.right - 2, card.right - 1] {
+            assert_ne!(pixel(&frame, x, y), key, "({x}, {y})");
+        }
+    }
+}

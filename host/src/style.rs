@@ -2526,6 +2526,21 @@ pub(crate) mod native {
             self.shape(shape, radius, color, None, None);
         }
 
+        /// Start from these blue-first pixels, one per pixel of the area in
+        /// top-down rows, rather than one background color.
+        pub(crate) fn seed(&mut self, bgr: &[u32]) {
+            for (pixel, &value) in self.pixels.iter_mut().zip(bgr) {
+                let [blue, green, red, _] = value.to_le_bytes();
+                *pixel = [red, green, blue].map(f32::from);
+            }
+        }
+
+        /// Darken what a rounded rectangle covers by `amount` (0 to 1), as a
+        /// translucent shadow over whatever the canvas holds.
+        pub(crate) fn shade(&mut self, shape: RECT, radius: f32, amount: f32) {
+            self.shape_with(shape, radius, 0, None, None, amount.clamp(0.0, 1.0));
+        }
+
         /// Stroke a rounded rectangle's inside edge.
         pub(crate) fn ring(&mut self, shape: RECT, radius: f32, stroke: f32, color: COLORREF) {
             self.shape(shape, radius, color, Some(stroke), None);
@@ -2706,6 +2721,18 @@ pub(crate) mod native {
             stroke: Option<f32>,
             min_y: Option<i32>,
         ) {
+            self.shape_with(shape, radius, color, stroke, min_y, 1.0);
+        }
+
+        fn shape_with(
+            &mut self,
+            shape: RECT,
+            radius: f32,
+            color: COLORREF,
+            stroke: Option<f32>,
+            min_y: Option<i32>,
+            opacity: f32,
+        ) {
             let (width, height) = (
                 (shape.right - shape.left) as f32,
                 (shape.bottom - shape.top) as f32,
@@ -2735,10 +2762,11 @@ pub(crate) mod native {
                     let qy = (y as f32 + 0.5 - center.1).abs() - half.1;
                     let outside = qx.max(0.0).hypot(qy.max(0.0));
                     let distance = outside + qx.max(qy).min(0.0) - radius;
-                    let amount = match stroke {
-                        Some(stroke) => coverage(distance) - coverage(distance + stroke),
-                        None => coverage(distance),
-                    };
+                    let amount = opacity
+                        * match stroke {
+                            Some(stroke) => coverage(distance) - coverage(distance + stroke),
+                            None => coverage(distance),
+                        };
                     if amount <= 0.0 {
                         continue;
                     }
@@ -3161,6 +3189,13 @@ pub(crate) mod native {
         });
     }
 
+    /// How much darker an elevation shadow is than the surface it falls
+    /// on, so it can darken a backdrop by as much.
+    fn shade(surface: COLORREF, shadow: COLORREF) -> f32 {
+        let green = |color: COLORREF| f32::from(color.to_le_bytes()[1]).max(1.0);
+        (1.0 - green(shadow) / green(surface)).clamp(0.0, 1.0)
+    }
+
     unsafe fn fill_rect(dc: HDC, brush: HGDIOBJ, rect: RECT, color: COLORREF) {
         if rect.right <= rect.left || rect.bottom <= rect.top {
             return;
@@ -3177,7 +3212,9 @@ pub(crate) mod native {
     /// straight interior and edges via fast GDI `FillRect` and only the four
     /// small corner tiles via `Canvas`, keeping memory bounded for arbitrarily
     /// tall scrolling panels.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_rounded_panel(
+        hwnd: HWND,
         dc: HDC,
         brush: HGDIOBJ,
         rect: RECT,
@@ -3199,12 +3236,22 @@ pub(crate) mod native {
             top: rect.top + shadow_px,
             ..rect
         };
+        // On a shader backdrop the corners and the shadow blend with the
+        // backdrop itself, not with the color that keys it.
         let paint_tile = |tile: RECT| {
             let mut canvas = Canvas::new(tile, paint.outer_background);
+            let under = crate::theme::ground::backdrop_under(hwnd, tile, paint.outer_background);
+            if let Some(under) = &under {
+                canvas.seed(under);
+            }
             if shadow_px > 0
                 && let Some(shadow) = paint.elevation
             {
-                canvas.fill(shadow_rect, radius, shadow);
+                if under.is_some() {
+                    canvas.shade(shadow_rect, radius, shade(paint.outer_background, shadow));
+                } else {
+                    canvas.fill(shadow_rect, radius, shadow);
+                }
             }
             canvas.fill(card, radius, paint.background);
             if let Some(border) = paint.border {
@@ -3349,17 +3396,17 @@ pub(crate) mod native {
                 if shadow_px > 0
                     && let Some(shadow) = paint.elevation
                 {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: card.bottom,
-                            right: cx1,
-                            bottom: rect.bottom,
-                        },
-                        shadow,
-                    );
+                    let strip = RECT {
+                        left: cx0,
+                        top: card.bottom,
+                        right: cx1,
+                        bottom: rect.bottom,
+                    };
+                    if crate::theme::ground::baked_under(hwnd, paint.outer_background) {
+                        paint_tile(strip);
+                    } else {
+                        fill_rect(dc, brush, strip, shadow);
+                    }
                 }
             }
             // Four antialiased corner tiles.
@@ -3659,7 +3706,9 @@ pub(crate) mod native {
                         );
                     }
                 } else if radius_px > 0 {
-                    draw_rounded_panel(dc, brush, rect, paint, radius_px, stroke_px, shadow_px);
+                    draw_rounded_panel(
+                        hwnd, dc, brush, rect, paint, radius_px, stroke_px, shadow_px,
+                    );
                 } else if shadow_px > 0
                     && let Some(shadow) = paint.elevation
                 {
@@ -3711,15 +3760,21 @@ pub(crate) mod native {
                             );
                         }
                     }
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            top: card.bottom,
-                            ..rect
-                        },
-                        shadow,
-                    );
+                    let strip = RECT {
+                        top: card.bottom,
+                        ..rect
+                    };
+                    match crate::theme::ground::backdrop_under(hwnd, strip, paint.outer_background)
+                    {
+                        // A shadow on a shader backdrop darkens the backdrop.
+                        Some(under) => {
+                            let mut canvas = Canvas::new(strip, paint.outer_background);
+                            canvas.seed(&under);
+                            canvas.shade(strip, 0.0, shade(paint.outer_background, shadow));
+                            blit_canvas(dc, &canvas);
+                        }
+                        None => fill_rect(dc, brush, strip, shadow),
+                    }
                 } else {
                     if !crate::theme::ground::paint_under(hwnd, dc, rect, paint.background) {
                         FillRect(dc, &rect, brush);
