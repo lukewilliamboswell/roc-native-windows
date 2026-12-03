@@ -811,8 +811,69 @@ mod native {
         }
     }
 
-    /// The most strings `TextWidths` remembers before it starts again.
+    /// The most strings one generation of `TextWidths` holds. Two
+    /// generations are kept, so at most twice this many are remembered.
     const TEXT_WIDTHS_LIMIT: usize = 4096;
+
+    /// Widths in two generations. When the recent one fills it becomes the
+    /// older one, and a width found in the older one moves back to the
+    /// recent one, so values still in use survive while a long stream of
+    /// unique values is forgotten. Clearing everything instead made a list
+    /// with more than the limit's distinct values measure even repeated
+    /// values again after every clear.
+    #[derive(Default)]
+    struct Generations {
+        recent: HashMap<String, i32>,
+        older: HashMap<String, i32>,
+    }
+
+    impl Generations {
+        fn get(&mut self, text: &str) -> Option<i32> {
+            if let Some(&width) = self.recent.get(text) {
+                return Some(width);
+            }
+            let width = self.older.remove(text)?;
+            self.insert(text, width);
+            Some(width)
+        }
+
+        fn insert(&mut self, text: &str, width: i32) {
+            if self.recent.len() >= TEXT_WIDTHS_LIMIT {
+                self.older = std::mem::take(&mut self.recent);
+            }
+            self.recent.insert(text.to_owned(), width);
+        }
+
+        fn clear(&mut self) {
+            self.recent.clear();
+            self.older.clear();
+        }
+
+        #[cfg(test)]
+        fn len(&self) -> usize {
+            self.recent.len() + self.older.len()
+        }
+    }
+
+    /// A width used now and then survives a stream of unique values far
+    /// longer than one generation, and the cache never holds more than two
+    /// generations.
+    #[test]
+    fn widths_in_use_survive_a_stream_of_unique_values() {
+        let mut widths = Generations::default();
+        widths.insert("Pending", 7);
+        for n in 0..TEXT_WIDTHS_LIMIT * 5 {
+            widths.insert(&format!("unique {n}"), 1);
+            if n % (TEXT_WIDTHS_LIMIT / 2) == 0 {
+                assert_eq!(widths.get("Pending"), Some(7), "after {n} unique values");
+            }
+            assert!(widths.len() <= TEXT_WIDTHS_LIMIT * 2);
+        }
+        assert_eq!(widths.get("Pending"), Some(7));
+        assert_eq!(widths.get("unique 0"), None);
+        widths.clear();
+        assert_eq!(widths.len(), 0);
+    }
 
     /// Measured text widths by string for one font and DPI, so a value
     /// repeated across cells (a status, a date) is measured once. Widths
@@ -820,8 +881,8 @@ mod native {
     #[derive(Default)]
     struct TextWidths {
         font: Option<(usize, u32)>,
-        plain: HashMap<String, i32>,
-        tabular: HashMap<String, i32>,
+        plain: Generations,
+        tabular: Generations,
     }
 
     impl TextWidths {
@@ -835,11 +896,11 @@ mod native {
             }
         }
 
-        fn get(&self, text: &str, tabular: bool) -> Option<i32> {
+        fn get(&mut self, text: &str, tabular: bool) -> Option<i32> {
             if tabular {
-                self.tabular.get(text).copied()
+                self.tabular.get(text)
             } else {
-                self.plain.get(text).copied()
+                self.plain.get(text)
             }
         }
 
@@ -849,12 +910,7 @@ mod native {
             } else {
                 &mut self.plain
             };
-            // Stay bounded: a list of unique values starts over rather
-            // than holding every string it has ever shown.
-            if widths.len() >= TEXT_WIDTHS_LIMIT {
-                widths.clear();
-            }
-            widths.insert(text.to_owned(), width);
+            widths.insert(text, width);
         }
     }
 
