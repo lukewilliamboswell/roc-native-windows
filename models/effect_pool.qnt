@@ -9,8 +9,13 @@
  * - `host/src/effects/http.rs` (`Guarded`, streaming progress, abort handle)
  * - `host/src/raster_bridge.rs` (`Bridge`, `Worker`, `Mailbox`)
  *
+ * - `host/src/effects/pool.rs` (`Pool`: reused threads; `activeThreads`
+ *   counts jobs on them, not OS threads, and an idle pool thread holds no
+ *   slot)
+ *
  * Scope & Fidelity Notes:
  * - Bounded small domains (`WORKER_LIMIT = 2`, `MAX_THREADS = 3`,
+ *   `WORKER_LIVE_CAP = 2`,
  *   `MAX_QUEUED = 2`, `ASK_IDS = {1..6}`, `RASTER_KEYS = {1, 2, 3}`,
  *   `RASTER_MAX_JOBS = 2`, `RASTER_MAX_BYTES = 5`) keep simulation and
  *   bounded model checking fast while exercising every saturation, refusal,
@@ -26,6 +31,12 @@ module effect_pool {
 
   /// Mirrors `MAX_THREADS: usize = 128` (`host/src/effects.rs:47`).
   pure val MAX_THREADS: int = 3
+
+  /// Mirrors `min(limit * WORKER_LIVE_FACTOR, MAX_THREADS)` in
+  /// `Effects::start_queued`: live Roc worker jobs (effect kind 8), admitted
+  /// or cancelled but still inside their uninterruptible Roc call. Scaled
+  /// down below `MAX_THREADS` as production's 30 is below 128.
+  pure val WORKER_LIVE_CAP: int = 2
 
   /// Mirrors `MAX_QUEUED: usize = 1024` (`host/src/effects.rs:48`).
   pure val MAX_QUEUED: int = 2
@@ -152,6 +163,13 @@ module effect_pool {
 
   /// `Effects.flights: HashMap<u32, Flight>` (active effect flights).
   var flights: int -> FlightState
+
+  /// Asks that are Roc worker jobs (`Queued.kind == WORKER_KIND`).
+  var workerAsks: Set[int]
+
+  /// `Effects.workers_live: Arc<AtomicUsize>`: Roc worker jobs running,
+  /// cancelled or not. Given back only when the job's thread returns.
+  var workersLive: int
 
   /// `Effects.queued: VecDeque<Queued>` (ask ids waiting for admission/thread).
   var queuedEffects: List[int]
@@ -364,6 +382,12 @@ module effect_pool {
   pure def countRunningWorkers(phases: int -> WorkerPhase): int =
     phases.keys().filter(id => phases.get(id) == WorkerRunning).size()
 
+  /// Whether `start_queued` may take queued ask `id` now: anything when the
+  /// Roc worker bound has room; otherwise only another effect kind, or a
+  /// cancelled tombstone, which it drops.
+  def eligibleToStart(id: int): bool =
+    workersLive < WORKER_LIVE_CAP or not(id.in(workerAsks)) or stops.get(id).flag
+
   /// Count how many ask ids currently hold an admission slot.
   pure def countHeldSlots(sMap: int -> StopState): int =
     sMap.keys().filter(id => sMap.get(id).slotHeld).size()
@@ -449,6 +473,8 @@ module effect_pool {
 
   /// Unchanged frame for effect pool & Stop variables.
   action unchangedEffects: bool = all {
+    workerAsks' = workerAsks,
+    workersLive' = workersLive,
     activeThreads' = activeThreads,
     admittedSlots' = admittedSlots,
     flights' = flights,
@@ -482,6 +508,8 @@ module effect_pool {
     terminalDelivered' = ASK_IDS.mapBy(_ => 0),
     progressDelivered' = ASK_IDS.mapBy(_ => 0),
     refusedCount' = 0,
+    workerAsks' = Set(),
+    workersLive' = 0,
     staleDeliveryAfterCancel' = false,
     rasterMounted' = Set(),
     rasterBound' = Set(),
@@ -509,7 +537,12 @@ module effect_pool {
   ///   `unavailable` consuming ZERO admission/thread/flight slots.
   /// - Otherwise registers the flight in `flights` and enqueues `id` into
   ///   `queuedEffects` (waiting for `startQueuedEffect` to admit/spawn it).
-  action spawnEffect(id: int, finishOnCancel: bool, hasDeadline: bool): bool = all {
+  action spawnEffect(id: int, finishOnCancel: bool, hasDeadline: bool): bool =
+    spawnEffectKind(id, finishOnCancel, hasDeadline, false)
+
+  /// `spawnEffect` for a job of either kind; `worker` marks a Roc worker
+  /// job (effect kind 8), which counts against `WORKER_LIVE_CAP`.
+  action spawnEffectKind(id: int, finishOnCancel: bool, hasDeadline: bool, worker: bool): bool = all {
     id.in(ASK_IDS),
     not(id.in(usedAsks)),
     if (queuedEffects.length() >= MAX_QUEUED) {
@@ -517,6 +550,8 @@ module effect_pool {
         usedAsks' = usedAsks.union(Set(id)),
         terminalDelivered' = incCount(terminalDelivered, id),
         refusedCount' = refusedCount + 1,
+        workerAsks' = workerAsks,
+        workersLive' = workersLive,
         activeThreads' = activeThreads,
         admittedSlots' = admittedSlots,
         flights' = flights,
@@ -551,25 +586,30 @@ module effect_pool {
         terminalDelivered' = terminalDelivered,
         progressDelivered' = progressDelivered,
         refusedCount' = refusedCount,
+        workerAsks' = if (worker) workerAsks.union(Set(id)) else workerAsks,
+        workersLive' = workersLive,
         staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
         unchangedRaster,
       }
     },
   }
 
-  /// `Effects::start_queued` (`host/src/effects.rs:904-966`):
-  /// Pops the front queued job when `admittedSlots < WORKER_LIMIT` and
-  /// `activeThreads < MAX_THREADS`.
+  /// `Effects::start_queued` (`host/src/effects.rs`):
+  /// Takes the first eligible queued job when `admittedSlots < WORKER_LIMIT`
+  /// and `activeThreads < MAX_THREADS`. With `workersLive` at
+  /// `WORKER_LIVE_CAP`, Roc worker jobs keep their place in the queue and
+  /// other effects (and cancelled tombstones) may pass them.
   /// - `spawnOk == true`: spawns OS worker thread, increments `activeThreads`
   ///   and `admittedSlots`, marks `Stop.slotHeld = true`.
   /// - `spawnOk == false`: OS thread spawn failure — rolls back both counters
   ///   immediately, removes flight, and delivers `unavailable` if `delivers`.
   action startQueuedEffect(spawnOk: bool): bool = all {
-    queuedEffects.length() > 0,
     admittedSlots < WORKER_LIMIT,
     activeThreads < MAX_THREADS,
-    val id = queuedEffects.head()
-    val rest = queuedEffects.tail()
+    queuedEffects.indices().exists(i => eligibleToStart(queuedEffects[i])),
+    val eligible = queuedEffects.indices().filter(i => eligibleToStart(queuedEffects[i]))
+    val id = queuedEffects[eligible.fold(MAX_QUEUED, (a, i) => if (i < a) i else a)]
+    val rest = queuedEffects.select(q => q != id)
     val s = stops.get(id)
     if (s.flag) {
       all {
@@ -587,6 +627,8 @@ module effect_pool {
         terminalDelivered' = terminalDelivered,
         progressDelivered' = progressDelivered,
         refusedCount' = refusedCount,
+        workerAsks' = workerAsks,
+        workersLive' = workersLive,
         staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
         unchangedRaster,
       }
@@ -606,6 +648,8 @@ module effect_pool {
         terminalDelivered' = terminalDelivered,
         progressDelivered' = progressDelivered,
         refusedCount' = refusedCount,
+        workerAsks' = workerAsks,
+        workersLive' = if (id.in(workerAsks)) workersLive + 1 else workersLive,
         staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
         unchangedRaster,
       }
@@ -627,6 +671,8 @@ module effect_pool {
         recurringTimerAsks' = recurringTimerAsks,
         progressDelivered' = progressDelivered,
         refusedCount' = refusedCount,
+        workerAsks' = workerAsks,
+        workersLive' = workersLive,
         unchangedRaster,
       }
     },
@@ -651,6 +697,8 @@ module effect_pool {
     terminalDelivered' = terminalDelivered,
     progressDelivered' = progressDelivered,
     refusedCount' = refusedCount,
+    workerAsks' = workerAsks,
+    workersLive' = workersLive,
     staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
     unchangedRaster,
   }
@@ -678,6 +726,8 @@ module effect_pool {
     terminalDelivered' = terminalDelivered,
     progressDelivered' = progressDelivered,
     refusedCount' = refusedCount,
+    workerAsks' = workerAsks,
+    workersLive' = workersLive,
     staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
     unchangedRaster,
   }
@@ -704,6 +754,8 @@ module effect_pool {
     terminalDelivered' = terminalDelivered,
     progressDelivered' = progressDelivered,
     refusedCount' = refusedCount,
+    workerAsks' = workerAsks,
+    workersLive' = workersLive,
     staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
     unchangedRaster,
   }
@@ -729,6 +781,8 @@ module effect_pool {
     terminalDelivered' = terminalDelivered,
     progressDelivered' = progressDelivered,
     refusedCount' = refusedCount,
+    workerAsks' = workerAsks,
+    workersLive' = workersLive,
     staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
     unchangedRaster,
   }
@@ -766,6 +820,8 @@ module effect_pool {
         terminalDelivered' = terminalDelivered,
         progressDelivered' = progressDelivered,
         refusedCount' = refusedCount,
+        workerAsks' = workerAsks,
+        workersLive' = if (id.in(workerAsks)) workersLive - 1 else workersLive,
         staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
         unchangedRaster,
       }
@@ -805,6 +861,8 @@ module effect_pool {
         terminalDelivered' = terminalDelivered,
         progressDelivered' = progressDelivered,
         refusedCount' = refusedCount,
+        workerAsks' = workerAsks,
+        workersLive' = workersLive,
         staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
         unchangedRaster,
       }
@@ -828,6 +886,8 @@ module effect_pool {
         terminalDelivered' = terminalDelivered,
         progressDelivered' = progressDelivered,
         refusedCount' = refusedCount,
+        workerAsks' = workerAsks,
+        workersLive' = workersLive,
         staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
         unchangedRaster,
       }
@@ -847,6 +907,8 @@ module effect_pool {
         terminalDelivered' = terminalDelivered,
         progressDelivered' = progressDelivered,
         refusedCount' = refusedCount,
+        workerAsks' = workerAsks,
+        workersLive' = workersLive,
         staleDeliveryAfterCancel' = staleDeliveryAfterCancel,
         unchangedRaster,
       }
@@ -874,6 +936,8 @@ module effect_pool {
       recurringTimerAsks' = recurringTimerAsks,
       progressDelivered' = progressDelivered,
       refusedCount' = refusedCount,
+      workerAsks' = workerAsks,
+      workersLive' = workersLive,
       unchangedRaster,
     },
   }
@@ -905,6 +969,8 @@ module effect_pool {
       recurringTimerAsks' = recurringTimerAsks,
       progressDelivered' = progressDelivered,
       refusedCount' = refusedCount,
+      workerAsks' = workerAsks,
+      workersLive' = workersLive,
       unchangedRaster,
     },
   }
@@ -939,6 +1005,8 @@ module effect_pool {
       cancelledAsks' = cancelledAsks,
       recurringTimerAsks' = recurringTimerAsks,
       refusedCount' = refusedCount,
+      workerAsks' = workerAsks,
+      workersLive' = workersLive,
       unchangedRaster,
     },
   }
@@ -1243,7 +1311,8 @@ module effect_pool {
       nondet id = ASK_IDS.oneOf()
       nondet foc = Set(false, true).oneOf()
       nondet dl = Set(false, true).oneOf()
-      spawnEffect(id, foc, dl)
+      nondet worker = Set(false, true).oneOf()
+      spawnEffectKind(id, foc, dl, worker)
     },
     startQueuedEffect(true),
     startQueuedEffect(false),
@@ -1422,9 +1491,19 @@ module effect_pool {
     (rasterCompleted.keys().size() == 0) implies not(rasterSinceSet),
   }
 
+  /// The Roc worker bound (`WORKER_LIVE_FACTOR`): `workersLive` counts
+  /// exactly the running worker jobs, cancelled ones included, and never
+  /// passes `WORKER_LIVE_CAP`; a worker job waits only while it is full.
+  val invWorkerLiveBound: bool = and {
+    workersLive >= 0,
+    workersLive <= WORKER_LIVE_CAP,
+    workersLive == workerAsks.filter(id => workerPhase.get(id) == WorkerRunning).size(),
+  }
+
   /// Top-level conjunction of all safety invariants.
   val allInvariants: bool = and {
     invTypeOk,
+    invWorkerLiveBound,
     invThreadCeilingRespected,
     invNoSlotLeak,
     invStopProtocolSafe,
@@ -1493,6 +1572,28 @@ module effect_pool {
         and terminalDelivered.get(5) == 1
         and allInvariants
       )
+
+  /// Superseded Roc worker jobs keep `workersLive` until their calls return:
+  /// two cancelled orphans fill `WORKER_LIVE_CAP`, so a third worker job
+  /// waits in place while another effect passes it, and starts once an
+  /// orphan returns.
+  run supersededWorkersHoldTheLiveBoundTest =
+    init
+      .then(spawnEffectKind(1, false, false, true))
+      .then(startQueuedEffect(true))
+      .then(spawnEffectKind(2, false, false, true))
+      .then(startQueuedEffect(true))
+      .then(cancelEffect(1))
+      .then(cancelEffect(2))
+      .expect(workersLive == 2 and admittedSlots == 0 and allInvariants)
+      .then(spawnEffectKind(3, false, false, true))
+      .then(spawnEffect(4, false, false))
+      .expect(eligibleToStart(4) and not(eligibleToStart(3)))
+      .then(startQueuedEffect(true))
+      .expect(workerPhase.get(4) == WorkerRunning and queuedEffects == [3] and allInvariants)
+      .then(workerFinish(1, false))
+      .then(startQueuedEffect(true))
+      .expect(workerPhase.get(3) == WorkerRunning and workersLive == 2 and allInvariants)
 
   /// `Stop` abort handle protocol across all three races:
   /// (1) `guard` -> `cancel` closes handle -> `unguard` is a no-op;
