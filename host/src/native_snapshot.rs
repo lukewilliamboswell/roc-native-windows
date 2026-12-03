@@ -203,7 +203,8 @@ fn read_tab_items(hwnd: HWND) -> Vec<String> {
                     .iter()
                     .position(|&unit| unit == 0)
                     .unwrap_or(buffer.len());
-                String::from_utf16_lossy(&buffer[..len])
+                // Without the filler that makes room for a badge.
+                String::from_utf16_lossy(crate::theme::tab_item_label(&buffer[..len]))
             })
             .collect()
     }

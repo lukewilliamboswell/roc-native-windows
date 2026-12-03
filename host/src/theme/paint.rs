@@ -3933,7 +3933,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                 continue;
             }
             bottom = bottom.max(rect.bottom);
-            let mut text = [0u16; 128];
+            let mut text = [0u16; 256];
             let mut item = TCITEMW {
                 mask: TCIF_TEXT,
                 pszText: text.as_mut_ptr(),
@@ -3946,6 +3946,13 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                 index,
                 (&mut item as *mut TCITEMW) as isize,
             );
+            let len = text
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(text.len());
+            let mut label = tab_item_label(&text[..len]).to_vec();
+            label.push(0);
+            item.pszText = label.as_mut_ptr();
             if index as isize == selected {
                 fill_rect(dc, &rect, fill_color);
                 frame_rect(dc, &rect, line_color);
@@ -3960,7 +3967,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                     item.pszText,
                     -1,
                     &mut measured,
-                    DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX,
+                    DT_SINGLELINE | DT_CALCRECT | DT_HIDEPREFIX,
                 );
                 let text_w = (measured.right - measured.left).max(0);
                 let total = icon_w + if text_w > 0 { gap + text_w } else { 0 };
@@ -3989,7 +3996,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                         item.pszText,
                         -1,
                         &mut text_rect,
-                        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                        DT_SINGLELINE | DT_VCENTER | DT_HIDEPREFIX,
                     );
                 }
             } else {
@@ -3998,7 +4005,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                     item.pszText,
                     -1,
                     &mut rect,
-                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_HIDEPREFIX,
                 );
             }
             if index as isize == selected && GetFocus() == hwnd {
@@ -4018,12 +4025,329 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
 struct MeasuredTab {
     rect: RECT,
     text: Vec<u16>,
+    /// The label's unclipped width; `label_rect` is narrower only when the
+    /// tab is too narrow for its content.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by layout tests"))]
+    label_w: i32,
     badge: Vec<u16>,
     icon_index: i32,
     glyph: Option<(char, HFONT)>,
     icon_rect: Option<RECT>,
     label_rect: RECT,
     badge_rect: Option<RECT>,
+}
+
+/// Fluent tab content spacing in DIPs. The painter lays tabs out with these
+/// and `tab_badge_room` sizes the native items from the same values, so a
+/// badge never squeezes its label.
+const TAB_ICON_GAP: i32 = 6;
+const TAB_BADGE_GAP: i32 = 6;
+const TAB_BADGE_PAD_X: i32 = 6;
+const TAB_BADGE_PAD_Y: i32 = 2;
+/// Horizontal inset of the tab content from each edge of its item rect.
+pub(crate) const TAB_CONTENT_INSET: i32 = 4;
+
+/// Tab labels hold `&&` for a literal `&` (see `Choices::sync_tabs`), so
+/// they draw and measure with prefix processing, as the native strip does,
+/// but never underline a mnemonic.
+fn tab_label_flags(text_flags: u32) -> u32 {
+    (text_flags & !DT_NOPREFIX) | DT_HIDEPREFIX
+}
+
+/// The pill a tab badge (NUL-terminated) paints as, in `dc`'s current font.
+/// `max_h` clamps the pill to the tab's height when it is known; without it
+/// the width is an upper bound of the painted one.
+unsafe fn tab_badge_size(
+    dc: HDC,
+    dpi: u32,
+    badge: &[u16],
+    text_flags: u32,
+    max_h: Option<i32>,
+) -> (i32, i32) {
+    let dip = |value| crate::layout::scale(dpi, value);
+    let mut measured = RECT::default();
+    // SAFETY: `badge` is NUL-terminated and `dc` is a live DC on this thread.
+    unsafe {
+        crate::native::draw_text(
+            dc,
+            badge.as_ptr(),
+            -1,
+            &mut measured,
+            text_flags | DT_CALCRECT,
+        )
+    };
+    let text_w = (measured.right - measured.left).max(0);
+    let text_h = (measured.bottom - measured.top).max(dip(12));
+    let mut height = text_h + dip(TAB_BADGE_PAD_Y);
+    if let Some(max_h) = max_h {
+        height = height.min(max_h);
+    }
+    let height = height.max(dip(14));
+    let width = (text_w + dip(TAB_BADGE_PAD_X) * 2).max(height);
+    (width, height)
+}
+
+/// Marks where a tab's label ends in its native item text; what follows is
+/// `TAB_FILLER` that widens only that item by its badge's room.
+pub(crate) const TAB_FILLER_MARK: char = '\u{2063}';
+/// Non-breaking spaces: the strip measures them but they draw nothing.
+const TAB_FILLER: char = '\u{a0}';
+
+/// The native item text for a tab: its label, with `&` escaped because the
+/// strip reads it as a mnemonic prefix, then `filler` fillers when its badge
+/// needs room. The strip sizes each item from its own text, so this widens
+/// only badged tabs, where uniform `TCM_SETPADDING` would widen every tab.
+pub(crate) fn tab_item_text(label: &str, filler: usize) -> String {
+    let mut text = crate::win32::escape_mnemonic(label).into_owned();
+    if filler > 0 {
+        text.push(TAB_FILLER_MARK);
+        text.extend(std::iter::repeat_n(TAB_FILLER, filler));
+    }
+    text
+}
+
+/// The label part of a native tab item's UTF-16 text, without its filler.
+pub(crate) fn tab_item_label(text: &[u16]) -> &[u16] {
+    let mark = TAB_FILLER_MARK as u16;
+    match text.iter().rposition(|&unit| unit == mark) {
+        Some(at) if text[at + 1..].iter().all(|&unit| unit == TAB_FILLER as u16) => &text[..at],
+        _ => text,
+    }
+}
+
+/// How many fillers each tab needs after its label so its item has room for
+/// the gap and pill of its badge as the painter draws them in `font`
+/// (0 for a tab without a badge).
+pub(crate) fn tab_badge_fillers(hwnd: HWND, font: HFONT, dpi: u32, badges: &[&str]) -> Vec<usize> {
+    if badges.iter().all(|badge| badge.is_empty()) {
+        return vec![0; badges.len()];
+    }
+    // SAFETY: The tab control is live on this thread; the DC and its
+    // selected font are restored and released before returning.
+    unsafe {
+        let dc = GetDC(hwnd);
+        if dc.is_null() {
+            return vec![0; badges.len()];
+        }
+        let previous = (!font.is_null()).then(|| SelectObject(dc, font));
+        let filler = crate::native::text_extent(dc, &[TAB_FILLER as u16])
+            .cx
+            .max(1);
+        let counts = badges
+            .iter()
+            .map(|badge| {
+                if badge.is_empty() {
+                    return 0;
+                }
+                let text = wide(badge);
+                let (width, _) = tab_badge_size(dc, dpi, &text, DT_SINGLELINE | DT_NOPREFIX, None);
+                let room = crate::layout::scale(dpi, TAB_BADGE_GAP) + width;
+                ((room + filler - 1) / filler) as usize
+            })
+            .collect();
+        if let Some(previous) = previous {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(hwnd, dc);
+        counts
+    }
+}
+
+/// Lay out each Fluent tab's icon, label and badge within its native item
+/// rect, measured in `dc`'s current font.
+unsafe fn measure_fluent_tabs(
+    hwnd: HWND,
+    dc: HDC,
+    dpi: u32,
+    rtl: bool,
+    himl: HIMAGELIST,
+) -> Vec<MeasuredTab> {
+    let dip = |value| crate::layout::scale(dpi, value);
+    let count = unsafe { SendMessageW(hwnd, TCM_GETITEMCOUNT, 0, 0) }.max(0) as usize;
+    let (mut icon_w, mut icon_h) = (0, 0);
+    if himl != 0 {
+        // SAFETY: The image list belongs to the live tab control.
+        unsafe { ImageList_GetIconSize(himl, &mut icon_w, &mut icon_h) };
+    }
+    let icon_gap = dip(TAB_ICON_GAP);
+    let badge_gap = dip(TAB_BADGE_GAP);
+    let inset = dip(TAB_CONTENT_INSET);
+    let text_flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | if rtl { DT_RTLREADING } else { 0 };
+    let mut tabs = Vec::with_capacity(count);
+    // SAFETY: The tab control and `dc` belong to this UI thread.
+    with_tab_badges(hwnd, |badges| unsafe {
+        for index in 0..count {
+            let mut rect = RECT::default();
+            if SendMessageW(
+                hwnd,
+                TCM_GETITEMRECT,
+                index,
+                (&mut rect as *mut RECT) as LPARAM,
+            ) == 0
+            {
+                continue;
+            }
+
+            let mut text_buf = [0u16; 256];
+            let mut item = TCITEMW {
+                mask: TCIF_TEXT | if himl != 0 { TCIF_IMAGE } else { 0 },
+                pszText: text_buf.as_mut_ptr(),
+                cchTextMax: text_buf.len() as i32,
+                iImage: -1,
+                ..TCITEMW::default()
+            };
+            SendMessageW(
+                hwnd,
+                TCM_GETITEMW,
+                index,
+                (&mut item as *mut TCITEMW) as LPARAM,
+            );
+            let full_len = text_buf
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(text_buf.len());
+            let label = tab_item_label(&text_buf[..full_len]);
+            let text_len = label.len();
+            let mut text = label.to_vec();
+            text.push(0);
+
+            let label_w = if text_len > 0 {
+                let mut measured = RECT::default();
+                crate::native::draw_text(
+                    dc,
+                    text.as_ptr(),
+                    text_len as i32,
+                    &mut measured,
+                    tab_label_flags(text_flags) | DT_CALCRECT,
+                );
+                (measured.right - measured.left).max(0)
+            } else {
+                0
+            };
+
+            let badge_str = badges.get(index).map_or("", String::as_str);
+            let badge = if badge_str.is_empty() {
+                Vec::new()
+            } else {
+                wide(badge_str)
+            };
+            let (badge_w, badge_h) = if badge.len() > 1 {
+                let max_h = ((rect.bottom - rect.top) - dip(6)).max(dip(12));
+                tab_badge_size(dc, dpi, &badge, text_flags, Some(max_h))
+            } else {
+                (0, 0)
+            };
+
+            let glyph = tab_glyph(hwnd, index);
+            let has_icon =
+                glyph.is_some() || (himl != 0 && item.iImage >= 0 && icon_w > 0 && icon_h > 0);
+            let eff_icon_w = if glyph.is_some() { dip(16) } else { icon_w };
+            let eff_icon_h = if glyph.is_some() { dip(16) } else { icon_h };
+            let iw = if has_icon { eff_icon_w } else { 0 };
+            let g1 = if has_icon && label_w > 0 { icon_gap } else { 0 };
+            let g2 = if badge_w > 0 && (has_icon || label_w > 0) {
+                badge_gap
+            } else {
+                0
+            };
+            let avail_left = rect.left + inset;
+            let avail_right = (rect.right - inset).max(avail_left);
+            let avail_w = (avail_right - avail_left).max(0);
+            let natural_total = iw + g1 + label_w + g2 + badge_w;
+            let shown_label_w = label_w.min((avail_w - iw - g1 - g2 - badge_w).max(0));
+            let total = (iw + g1 + shown_label_w + g2 + badge_w).min(natural_total);
+            let start_x = avail_left + ((avail_w - total) / 2).max(0);
+            let tab_mid_y = (rect.top + rect.bottom) / 2;
+
+            let (icon_rect, label_rect, badge_rect) = if !rtl {
+                let mut cursor = start_x;
+                let icon_rect = has_icon.then(|| {
+                    let r = RECT {
+                        left: cursor,
+                        top: tab_mid_y - eff_icon_h / 2,
+                        right: cursor + eff_icon_w,
+                        bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
+                    };
+                    cursor += eff_icon_w + g1;
+                    r
+                });
+                let label_rect = RECT {
+                    left: cursor,
+                    top: rect.top,
+                    right: (cursor + shown_label_w).min(avail_right),
+                    bottom: rect.bottom,
+                };
+                cursor += shown_label_w + g2;
+                let badge_rect = (badge_w > 0).then(|| RECT {
+                    left: cursor,
+                    top: tab_mid_y - badge_h / 2,
+                    right: (cursor + badge_w).min(avail_right),
+                    bottom: tab_mid_y - badge_h / 2 + badge_h,
+                });
+                (icon_rect, label_rect, badge_rect)
+            } else {
+                let mut cursor = start_x;
+                let badge_rect = (badge_w > 0).then(|| {
+                    let r = RECT {
+                        left: cursor,
+                        top: tab_mid_y - badge_h / 2,
+                        right: (cursor + badge_w).min(avail_right),
+                        bottom: tab_mid_y - badge_h / 2 + badge_h,
+                    };
+                    cursor += badge_w + g2;
+                    r
+                });
+                let label_rect = RECT {
+                    left: cursor,
+                    top: rect.top,
+                    right: (cursor + shown_label_w).min(avail_right),
+                    bottom: rect.bottom,
+                };
+                cursor += shown_label_w + g1;
+                let icon_rect = has_icon.then(|| RECT {
+                    left: cursor,
+                    top: tab_mid_y - eff_icon_h / 2,
+                    right: cursor + eff_icon_w,
+                    bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
+                });
+                (icon_rect, label_rect, badge_rect)
+            };
+
+            tabs.push(MeasuredTab {
+                rect,
+                text,
+                label_w,
+                badge,
+                icon_index: item.iImage,
+                glyph,
+                icon_rect,
+                label_rect,
+                badge_rect,
+            });
+        }
+    });
+    tabs
+}
+
+/// Each tab's item rect, unclipped label width, painted label rect and badge
+/// rect, as `paint_fluent_tabs` lays them out in the control's font.
+#[cfg(test)]
+pub(super) fn fluent_tab_layout(hwnd: HWND) -> Vec<(RECT, i32, RECT, Option<RECT>)> {
+    // SAFETY: Test-only measurement on a live tab control on this thread.
+    unsafe {
+        let dc = GetDC(hwnd);
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        let previous = (!font.is_null()).then(|| SelectObject(dc, font));
+        let himl = SendMessageW(hwnd, TCM_GETIMAGELIST, 0, 0) as HIMAGELIST;
+        let tabs = measure_fluent_tabs(hwnd, dc, dpi(hwnd), false, himl);
+        if let Some(previous) = previous {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(hwnd, dc);
+        tabs.into_iter()
+            .map(|tab| (tab.rect, tab.label_w, tab.label_rect, tab.badge_rect))
+            .collect()
+    }
 }
 
 /// Paint modern Fluent underline or segmented tabs with hover highlights,
@@ -4049,10 +4373,6 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
         let tc = config.colors;
         let rtl = config.rtl && GetLayout(dc) & LAYOUT_RTL == 0;
         let himl = SendMessageW(hwnd, TCM_GETIMAGELIST, 0, 0) as HIMAGELIST;
-        let (mut icon_w, mut icon_h) = (0, 0);
-        if himl != 0 {
-            ImageList_GetIconSize(himl, &mut icon_w, &mut icon_h);
-        }
 
         let saved = SaveDC(dc);
         let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
@@ -4061,182 +4381,17 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
         }
         SetBkMode(dc, TRANSPARENT as i32);
 
-        let mut strip_left = i32::MAX;
-        let mut strip_top = i32::MAX;
-        let mut strip_right = client.left;
-        let mut strip_bottom = client.top;
-        let mut tabs = Vec::with_capacity(count);
-        let icon_gap = dip(6);
-        let badge_gap = dip(6);
-        let badge_pad_x = dip(6);
-        let badge_pad_y = dip(2);
         let text_flags =
             DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | if rtl { DT_RTLREADING } else { 0 };
-
-        with_tab_badges(hwnd, |badges| {
-            for index in 0..count {
-                let mut rect = RECT::default();
-                if SendMessageW(
-                    hwnd,
-                    TCM_GETITEMRECT,
-                    index,
-                    (&mut rect as *mut RECT) as LPARAM,
-                ) == 0
-                {
-                    continue;
-                }
-                strip_left = strip_left.min(rect.left);
-                strip_top = strip_top.min(rect.top);
-                strip_right = strip_right.max(rect.right);
-                strip_bottom = strip_bottom.max(rect.bottom);
-
-                let mut text_buf = [0u16; 128];
-                let mut item = TCITEMW {
-                    mask: TCIF_TEXT | if himl != 0 { TCIF_IMAGE } else { 0 },
-                    pszText: text_buf.as_mut_ptr(),
-                    cchTextMax: text_buf.len() as i32,
-                    iImage: -1,
-                    ..TCITEMW::default()
-                };
-                SendMessageW(
-                    hwnd,
-                    TCM_GETITEMW,
-                    index,
-                    (&mut item as *mut TCITEMW) as LPARAM,
-                );
-                let text_len = text_buf
-                    .iter()
-                    .position(|&unit| unit == 0)
-                    .unwrap_or(text_buf.len());
-                let mut text = text_buf[..text_len].to_vec();
-                text.push(0);
-
-                let label_w = if text_len > 0 {
-                    let mut measured = RECT::default();
-                    crate::native::draw_text(
-                        dc,
-                        text.as_ptr(),
-                        text_len as i32,
-                        &mut measured,
-                        text_flags | DT_CALCRECT,
-                    );
-                    (measured.right - measured.left).max(0)
-                } else {
-                    0
-                };
-
-                let badge_str = badges.get(index).map_or("", String::as_str);
-                let badge = if badge_str.is_empty() {
-                    Vec::new()
-                } else {
-                    wide(badge_str)
-                };
-                let (badge_w, badge_h) = if badge.len() > 1 {
-                    let mut measured = RECT::default();
-                    crate::native::draw_text(
-                        dc,
-                        badge.as_ptr(),
-                        -1,
-                        &mut measured,
-                        text_flags | DT_CALCRECT,
-                    );
-                    let tw = (measured.right - measured.left).max(0);
-                    let th = (measured.bottom - measured.top).max(dip(12));
-                    let max_h = ((rect.bottom - rect.top) - dip(6)).max(dip(12));
-                    let bh = (th + badge_pad_y).min(max_h).max(dip(14));
-                    let bw = (tw + badge_pad_x * 2).max(bh);
-                    (bw, bh)
-                } else {
-                    (0, 0)
-                };
-
-                let glyph = tab_glyph(hwnd, index);
-                let has_icon =
-                    glyph.is_some() || (himl != 0 && item.iImage >= 0 && icon_w > 0 && icon_h > 0);
-                let eff_icon_w = if glyph.is_some() { dip(16) } else { icon_w };
-                let eff_icon_h = if glyph.is_some() { dip(16) } else { icon_h };
-                let iw = if has_icon { eff_icon_w } else { 0 };
-                let g1 = if has_icon && label_w > 0 { icon_gap } else { 0 };
-                let g2 = if badge_w > 0 && (has_icon || label_w > 0) {
-                    badge_gap
-                } else {
-                    0
-                };
-                let avail_left = rect.left + dip(4);
-                let avail_right = (rect.right - dip(4)).max(avail_left);
-                let avail_w = (avail_right - avail_left).max(0);
-                let natural_total = iw + g1 + label_w + g2 + badge_w;
-                let shown_label_w = label_w.min((avail_w - iw - g1 - g2 - badge_w).max(0));
-                let total = (iw + g1 + shown_label_w + g2 + badge_w).min(natural_total);
-                let start_x = avail_left + ((avail_w - total) / 2).max(0);
-                let tab_mid_y = (rect.top + rect.bottom) / 2;
-
-                let (icon_rect, label_rect, badge_rect) = if !rtl {
-                    let mut cursor = start_x;
-                    let icon_rect = has_icon.then(|| {
-                        let r = RECT {
-                            left: cursor,
-                            top: tab_mid_y - eff_icon_h / 2,
-                            right: cursor + eff_icon_w,
-                            bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
-                        };
-                        cursor += eff_icon_w + g1;
-                        r
-                    });
-                    let label_rect = RECT {
-                        left: cursor,
-                        top: rect.top,
-                        right: (cursor + shown_label_w).min(avail_right),
-                        bottom: rect.bottom,
-                    };
-                    cursor += shown_label_w + g2;
-                    let badge_rect = (badge_w > 0).then(|| RECT {
-                        left: cursor,
-                        top: tab_mid_y - badge_h / 2,
-                        right: (cursor + badge_w).min(avail_right),
-                        bottom: tab_mid_y - badge_h / 2 + badge_h,
-                    });
-                    (icon_rect, label_rect, badge_rect)
-                } else {
-                    let mut cursor = start_x;
-                    let badge_rect = (badge_w > 0).then(|| {
-                        let r = RECT {
-                            left: cursor,
-                            top: tab_mid_y - badge_h / 2,
-                            right: (cursor + badge_w).min(avail_right),
-                            bottom: tab_mid_y - badge_h / 2 + badge_h,
-                        };
-                        cursor += badge_w + g2;
-                        r
-                    });
-                    let label_rect = RECT {
-                        left: cursor,
-                        top: rect.top,
-                        right: (cursor + shown_label_w).min(avail_right),
-                        bottom: rect.bottom,
-                    };
-                    cursor += shown_label_w + g1;
-                    let icon_rect = has_icon.then(|| RECT {
-                        left: cursor,
-                        top: tab_mid_y - eff_icon_h / 2,
-                        right: cursor + eff_icon_w,
-                        bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
-                    });
-                    (icon_rect, label_rect, badge_rect)
-                };
-
-                tabs.push(MeasuredTab {
-                    rect,
-                    text,
-                    badge,
-                    icon_index: item.iImage,
-                    glyph,
-                    icon_rect,
-                    label_rect,
-                    badge_rect,
-                });
-            }
-        });
+        let tabs = measure_fluent_tabs(hwnd, dc, dpi, rtl, himl);
+        let (mut strip_left, mut strip_top) = (i32::MAX, i32::MAX);
+        let (mut strip_right, mut strip_bottom) = (client.left, client.top);
+        for tab in &tabs {
+            strip_left = strip_left.min(tab.rect.left);
+            strip_top = strip_top.min(tab.rect.top);
+            strip_right = strip_right.max(tab.rect.right);
+            strip_bottom = strip_bottom.max(tab.rect.bottom);
+        }
 
         if tabs.is_empty() {
             FillRect(dc, &client, colors.brush);
@@ -4361,7 +4516,7 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                     tab.text.as_ptr(),
                     -1,
                     &mut label_rect,
-                    text_flags | DT_END_ELLIPSIS,
+                    tab_label_flags(text_flags) | DT_END_ELLIPSIS,
                 );
             }
             if let Some(mut badge_rect) = tab.badge_rect {

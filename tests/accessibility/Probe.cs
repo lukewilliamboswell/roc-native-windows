@@ -139,7 +139,9 @@ public static class RocWindowsAccessibility
         ToggleSwitch(root, "Accent title bar");
         ToggleSwitch(root, "Custom palette");
         Find(root, "Notifications", ControlType.CheckBox);
-        Find(root, "Sample pages", ControlType.Tab);
+        var pages = Find(root, "Sample pages", ControlType.Tab);
+        // A badged tab is named by its label alone, without its badge filler.
+        Find(pages, "Components", ControlType.TabItem);
     }
 
     // A toggle switch is a native check box: UIA reads its name and state

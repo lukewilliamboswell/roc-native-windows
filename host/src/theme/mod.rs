@@ -49,7 +49,8 @@ mod uxtheme;
 pub(crate) use brushes::Brushes;
 pub(crate) use paint::{
     attach_badge, attach_header, attach_link, attach_painter, attach_progress, ctl_color,
-    custom_draw, draw_item, erase, owner_draw_heights,
+    custom_draw, draw_item, erase, owner_draw_heights, tab_badge_fillers, tab_item_label,
+    tab_item_text,
 };
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
@@ -359,7 +360,8 @@ mod tests {
             let config = props::tab_style(hwnd).expect("fluent tab config in non-HC");
             assert!(!config.segmented);
 
-            // Native TCITEMW keeps the clean label without polluting it with the badge text.
+            // Native TCITEMW holds the clean label (then only filler that makes
+            // room for the badge), never the badge text.
             let mut buf = [0u16; 64];
             let mut item = TCITEMW {
                 mask: TCIF_TEXT,
@@ -370,7 +372,10 @@ mod tests {
             // SAFETY: Live tab control on this thread.
             unsafe { SendMessageW(hwnd, TCM_GETITEMW, 0, (&mut item as *mut TCITEMW) as LPARAM) };
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            assert_eq!(String::from_utf16_lossy(&buf[..len]), "Files");
+            assert_eq!(
+                String::from_utf16_lossy(tab_item_label(&buf[..len])),
+                "Files"
+            );
 
             // Underline paint includes the accent indicator bar and badge fill, with zero GDI allocations.
             let (width, height, underline_pixels, work) = capture_control(hwnd);
@@ -437,6 +442,189 @@ mod tests {
                 "expected segmented elevated active pill fill for {appearance}"
             );
         }
+    }
+
+    #[test]
+    fn fluent_tab_items_make_room_for_badges_without_ellipsizing_labels() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        // Every label paints at its full width, and its badge fits inside the
+        // item beside it.
+        let assert_unclipped = |hwnd: HWND, case: &str| {
+            // SAFETY: Live tab control on this thread.
+            let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
+            let inset = crate::layout::scale(dpi, paint::TAB_CONTENT_INSET);
+            let tabs = paint::fluent_tab_layout(hwnd);
+            assert_eq!(tabs.len(), 3, "{case}");
+            for (index, (rect, label_w, label, badge)) in tabs.into_iter().enumerate() {
+                assert!(label_w > 0, "{case}: tab {index} label measured");
+                assert_eq!(
+                    label.right - label.left,
+                    label_w,
+                    "{case}: tab {index} label ellipsized in a {}px item",
+                    rect.right - rect.left
+                );
+                if let Some(badge) = badge {
+                    assert!(
+                        badge.left >= label.right && badge.right <= rect.right - inset,
+                        "{case}: tab {index} badge {}..{} must follow label ..{} inside ..{}",
+                        badge.left,
+                        badge.right,
+                        label.right,
+                        rect.right - inset
+                    );
+                }
+            }
+        };
+        let item_width = |hwnd: HWND, index: usize| {
+            let mut rect = RECT::default();
+            // SAFETY: Live tab control on this thread.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    TCM_GETITEMRECT,
+                    index,
+                    (&mut rect as *mut RECT) as LPARAM,
+                )
+            };
+            rect.right - rect.left
+        };
+
+        for style in ["underline", "segmented"] {
+            let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-tabs")
+                    .attr(10, "label", Some("Sections"))
+                    .attr(10, "tab-style", Some(style))
+                    .attr(10, "selected", Some("t0"))
+                    .element(11, 10, 0, "ui-choice")
+                    .attr(11, "key", Some("t0"))
+                    .attr(11, "label", Some("Files & Templates"))
+                    .attr(11, "badge", Some("3"))
+                    .element(12, 10, 0, "ui-choice")
+                    .attr(12, "key", Some("t1"))
+                    .attr(12, "label", Some("Clean up"))
+                    .attr(12, "badge", Some("38"))
+                    .element(14, 10, 0, "ui-choice")
+                    .attr(14, "key", Some("t2"))
+                    .attr(14, "label", Some("Settings"))
+                    .element(13, 10, 0, "ui-tab-panel");
+            });
+            let hwnd = host
+                .surface()
+                .spec_handle(host.tree.key(10).unwrap())
+                .unwrap();
+            assert_unclipped(hwnd, &format!("{style} initial badges"));
+
+            // A wider badge widens only its own tab; the others keep their
+            // widths, so the room never pushes later tabs off the strip.
+            let before = item_width(hwnd, 0);
+            let others = (item_width(hwnd, 1), item_width(hwnd, 2));
+            host.apply(|c| {
+                c.attr(11, "badge", Some("38 new"));
+            });
+            assert_unclipped(hwnd, &format!("{style} wider badge"));
+            assert!(
+                item_width(hwnd, 0) > before,
+                "{style}: a wider badge must widen its tab"
+            );
+            assert_eq!(
+                (item_width(hwnd, 1), item_width(hwnd, 2)),
+                others,
+                "{style}: other tabs keep their widths"
+            );
+
+            // Dropping every badge gives the room back; a tab that never had
+            // a badge kept its plain width (label plus base padding) all along.
+            host.apply(|c| {
+                c.attr(11, "badge", None).attr(12, "badge", None);
+            });
+            assert_unclipped(hwnd, &format!("{style} no badges"));
+            assert!(
+                item_width(hwnd, 0) < before && item_width(hwnd, 1) < others.0,
+                "{style}: removing badges must narrow their tabs"
+            );
+            assert_eq!(
+                item_width(hwnd, 2),
+                others.1,
+                "{style}: a tab without a badge never widens"
+            );
+
+            // Badges that arrive after the strip was laid out (counts that
+            // load later) re-measure it too.
+            host.apply(|c| {
+                c.attr(11, "badge", Some("3")).attr(12, "badge", Some("38"));
+            });
+            assert_unclipped(hwnd, &format!("{style} late badges"));
+        }
+    }
+
+    #[test]
+    fn tab_items_expose_plain_names_and_badges_to_assistive_technology() {
+        use crate::test_host::{CONTENT, TestHost};
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+        use windows::core::Interface;
+
+        let _apartment = crate::accessibility::enter_apartment().unwrap();
+        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
+            c.element(3, CONTENT, 0, "ui-vstack")
+                .element(10, 3, 0, "ui-tabs")
+                .attr(10, "label", Some("Sample pages"))
+                .attr(10, "selected", Some("recent"))
+                .element(11, 10, 0, "ui-choice")
+                .attr(11, "key", Some("recent"))
+                .attr(11, "label", Some("Recent"))
+                .element(12, 10, 0, "ui-choice")
+                .attr(12, "key", Some("components"))
+                .attr(12, "label", Some("Components & parts"))
+                .attr(12, "badge", Some("New"))
+                .element(13, 10, 0, "ui-tab-panel");
+        });
+        let hwnd = host
+            .surface()
+            .spec_handle(host.tree.key(10).unwrap())
+            .unwrap();
+        // The native item text carries filler that makes room for the badge.
+        assert_eq!(paint::fluent_tab_layout(hwnd).len(), 2);
+        let accessible = || -> IAccessible {
+            let mut object: *mut std::ffi::c_void = null_mut();
+            // SAFETY: Live tab control on this thread; oleacc returns an
+            // owned IAccessible reference in `object`.
+            unsafe {
+                AccessibleObjectFromWindow(
+                    windows::Win32::Foundation::HWND(hwnd),
+                    OBJID_CLIENT as u32,
+                    &IAccessible::IID,
+                    &mut object,
+                )
+                .unwrap();
+                IAccessible::from_raw(object)
+            }
+        };
+        let read = |child: i32| {
+            let accessible = accessible();
+            let child = VARIANT::from(child);
+            // SAFETY: Plain MSAA property reads on this thread.
+            unsafe {
+                (
+                    accessible.get_accName(&child).unwrap().to_string(),
+                    accessible
+                        .get_accDescription(&child)
+                        .map(|text| text.to_string())
+                        .unwrap_or_default(),
+                )
+            }
+        };
+        assert_eq!(read(1), ("Recent".to_owned(), String::new()));
+        assert_eq!(read(2), ("Components & parts".to_owned(), "New".to_owned()));
+
+        // Badge and label changes follow; a removed badge leaves no description.
+        host.apply(|c| {
+            c.attr(12, "badge", None)
+                .attr(12, "label", Some("Components"));
+        });
+        assert_eq!(read(2), ("Components".to_owned(), String::new()));
     }
 
     #[test]
