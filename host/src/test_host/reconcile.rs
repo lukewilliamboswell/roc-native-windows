@@ -809,8 +809,8 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
         }
     };
 
-    let assets = std::env::temp_dir().join(format!("roc-app-font-{}", std::process::id()));
-    std::fs::create_dir_all(&assets).unwrap();
+    let scratch = Scratch::new("app-font");
+    let assets = scratch.path().to_owned();
     std::fs::write(assets.join("sans.ttf"), SANS).unwrap();
     std::fs::write(assets.join("mono.ttf"), MONO).unwrap();
 
@@ -924,7 +924,7 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
 
     drop(host);
     drop(reference);
-    let _ = std::fs::remove_dir_all(assets);
+    scratch.remove();
 }
 
 #[test]

@@ -471,6 +471,42 @@ fn unavailable(reason: String) -> ! {
     panic!("desktop unavailable or window obscured: {reason}")
 }
 
+/// A fresh directory under %TEMP% for a test's files, removed on drop,
+/// so a failing test leaves nothing behind either.
+pub(crate) struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    pub(crate) fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "roc-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// Remove the directory now, failing if any file in it is still open.
+    pub(crate) fn remove(mut self) {
+        let path = std::mem::take(&mut self.0);
+        std::fs::remove_dir_all(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 thread_local! {
     static ACTIVE_HOSTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
