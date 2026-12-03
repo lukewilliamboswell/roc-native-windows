@@ -30,6 +30,9 @@ pub(crate) fn summarize(db: &Db) -> Result<String, String> {
         ),
     );
     out.field("status", status(&q)?);
+    if let Some(lost) = summary_losses(&q)? {
+        out.field("summary lost", lost);
+    }
 
     out.blank();
     out.line(format!(
@@ -183,6 +186,26 @@ fn status(q: &Query) -> Result<String, String> {
     ))
 }
 
+/// Losses of summary families, which leave holes in the timing table
+/// (detail is shed first by design, so these mean the buffer ran dry).
+fn summary_losses(q: &Query) -> Result<Option<String>, String> {
+    let lost = q.rows(
+        "SELECT g.family, sum(g.lost) FROM gaps g          JOIN measurement_status m ON m.family = g.family          WHERE m.required_detail = 'summary' GROUP BY g.family ORDER BY 2 DESC",
+        2,
+    )?;
+    if lost.is_empty() {
+        return Ok(None);
+    }
+    let families: Vec<String> = lost
+        .iter()
+        .map(|row| format!("{} {}", text(&row[0]), thousands(num(&row[1]))))
+        .collect();
+    Ok(Some(format!(
+        "{}; the timing table below is incomplete",
+        families.join(", ")
+    )))
+}
+
 fn describe_turn(kind: &str, node: i64, handler: i64, effect_kind: i64) -> String {
     match kind {
         "effect-answer" => format!("answer to effect {handler} ({})", effect_name(effect_kind)),
@@ -325,6 +348,38 @@ mod tests {
         )
         .unwrap();
         eprintln!("{}", summarize(&db).unwrap());
+    }
+
+    #[test]
+    fn summary_family_losses_stand_out() {
+        use super::super::sqlite;
+        if let Err(error) = sqlite::available() {
+            eprintln!("skipping: {error}");
+            return;
+        }
+        let db = Db::open(
+            std::path::Path::new(":memory:"),
+            sqlite::OPEN_READWRITE | sqlite::OPEN_CREATE,
+        )
+        .unwrap();
+        db.exec(include_str!("schema.sql")).unwrap();
+        db.exec(
+            "INSERT INTO threads VALUES (1, 7, 'ui', 0);
+             INSERT INTO measurement_status (family, required_detail, status, reason) VALUES
+                 ('ticks', 'summary', 'partial', ''), ('turns', 'summary', 'partial', ''),
+                 ('allocations', 'full', 'partial', '');
+             INSERT INTO gaps (thread_id, family, lost, first_ns, last_ns) VALUES
+                 (1, 'allocations', 5000, 0, 1), (1, 'turns', 23, 0, 1),
+                 (1, 'ticks', 400, 0, 1), (1, 'ticks', 47, 2, 3);",
+        )
+        .unwrap();
+        assert_eq!(
+            summary_losses(&Query(&db)).unwrap().as_deref(),
+            Some("ticks 447, turns 23; the timing table below is incomplete")
+        );
+        db.exec("DELETE FROM gaps WHERE family <> 'allocations'")
+            .unwrap();
+        assert_eq!(summary_losses(&Query(&db)).unwrap(), None);
     }
 
     #[test]

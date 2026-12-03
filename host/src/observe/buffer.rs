@@ -8,9 +8,13 @@
 //! I/O: when no chunk is free, the record is counted as lost, per thread
 //! and family, and the writer later turns the count into a `gaps` row.
 //!
-//! Summary families may take any free chunk. Detail families take one
-//! only while more than `reserve` are free, so a backed-up writer sheds
-//! spans and allocations before it loses a tick or a turn.
+//! Summary families may take any free chunk. Detail families are
+//! admitted only while more than `reserve` chunks are free, checked for
+//! every detail record, not only when a thread takes a chunk: a thread's
+//! chunk holds every family it records, so a thread that took a reserve
+//! chunk for a tick would otherwise fill it with allocations. A
+//! backed-up writer therefore sheds spans and allocations, and the
+//! reserve stays for ticks and turns.
 
 use super::packet::{self, Family, Record};
 use super::{Detail, Ending};
@@ -161,7 +165,14 @@ pub(crate) struct Shared {
     next_thread: AtomicU32,
     omitted: [AtomicU64; FAMILIES],
     high_water: AtomicUsize,
+    /// Chunks in the free list, read without the lock by every detail
+    /// record. Written only under the pool lock, so its own cache line
+    /// keeps those writes from slowing the counters around it.
+    free: Padded,
 }
+
+#[repr(align(64))]
+struct Padded(AtomicUsize);
 
 impl Shared {
     /// A pool of `chunks` chunks, `reserve` of them for summary families.
@@ -183,6 +194,7 @@ impl Shared {
             next_thread: AtomicU32::new(1),
             omitted: [const { AtomicU64::new(0) }; FAMILIES],
             high_water: AtomicUsize::new(0),
+            free: Padded(AtomicUsize::new(chunks)),
         }
     }
 
@@ -242,6 +254,7 @@ impl Shared {
         } else {
             None
         };
+        self.free.0.store(pool.free.len(), Ordering::Relaxed);
         let out = self.chunks - pool.free.len();
         self.high_water.fetch_max(out, Ordering::Relaxed);
         (accepted, fresh)
@@ -280,6 +293,7 @@ impl Shared {
             chunk.thread = 0;
             pool.free.push(chunk);
         }
+        self.free.0.store(pool.free.len(), Ordering::Relaxed);
     }
 
     /// Ask the writer to finish.
@@ -366,6 +380,13 @@ impl Local {
         let (Some(shared), Some(entry)) = (&self.shared, &self.entry) else {
             return;
         };
+        // The reserve is for summaries, even in this thread's own chunk.
+        if family.detail() != Detail::Summary
+            && shared.free.0.load(Ordering::Relaxed) <= shared.reserve
+        {
+            shared.lose(Some(entry), family);
+            return;
+        }
         if let Some(chunk) = &mut self.chunk
             && let Some(len) = packet::encode_into(record, &mut chunk.data[chunk.len..])
         {
@@ -668,6 +689,61 @@ mod tests {
         assert_eq!(threads[0].take_pending().0, [0; FAMILIES]);
         assert!(shared.high_water() >= chunks.len());
         assert!(chunks.iter().all(|chunk| chunk.thread == threads[0].id));
+    }
+
+    fn allocation(n: u64) -> Record {
+        Record::Allocation {
+            at: n,
+            kind: packet::AllocKind::Alloc,
+            address: n * 64,
+            prior_address: 0,
+            bytes: 64,
+            prior_bytes: 0,
+            turn: n / 100,
+        }
+    }
+
+    /// One thread interleaving a flood of detail records with occasional
+    /// summaries, under a writer that never drains: once the pool is down
+    /// to its reserve, detail is refused even in the thread's own chunk,
+    /// so every summary still lands.
+    #[test]
+    fn the_reserve_holds_summaries_even_in_a_mixed_chunk() {
+        let _session = crate::observe::tests::session_lock();
+        let shared = Arc::new(Shared::new(12, RESERVE));
+        install(shared.clone());
+        const ROUNDS: u64 = 2_000;
+        const DETAIL_PER_ROUND: u64 = 50;
+        std::thread::spawn(|| {
+            for round in 0..ROUNDS {
+                for n in 0..DETAIL_PER_ROUND {
+                    emit(&allocation(round * DETAIL_PER_ROUND + n));
+                }
+                emit(&Record::Tick(Tick {
+                    id: round + 1,
+                    ..Tick::default()
+                }));
+            }
+            flush_current();
+        })
+        .join()
+        .unwrap();
+        uninstall(shared.generation);
+
+        let records = decode_all(&shared.close());
+        let placed = |family| records.iter().filter(|r| r.family() == family).count() as u64;
+        assert_eq!(placed(Family::Tick), ROUNDS, "a summary was lost");
+        assert_eq!(shared.omitted(Family::Tick), 0);
+        let detail = ROUNDS * DETAIL_PER_ROUND;
+        assert!(placed(Family::Allocation) > 0);
+        assert!(
+            shared.omitted(Family::Allocation) > 0,
+            "the pool never filled"
+        );
+        assert_eq!(
+            placed(Family::Allocation) + shared.omitted(Family::Allocation),
+            detail
+        );
     }
 
     /// A thread that exits without flushing still hands in its chunk.
