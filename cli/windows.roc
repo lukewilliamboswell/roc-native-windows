@@ -577,7 +577,13 @@ run_scenario! = |program, scenario, record_format, failure_screenshot, observe| 
 		.env("ROC_WINDOWS_SPEC_FILE", OsStr.from_str(scenario.path))
 		.env("ROC_WINDOWS_SPEC_RECORD", OsStr.from_str(record_format))
 		.env("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT", OsStr.from_str(if (failure_screenshot) "1" else ""))
-	recorded = if (observe) base.env("ROC_HOST_OBSERVE", absolute.join("observatory.db").to_os_str()) else base
+	# Without `observe`, clear any inherited ROC_HOST_OBSERVE so a test run
+	# never records into the default observatory under %LOCALAPPDATA%.
+	recorded =
+		if (observe)
+			base.env("ROC_HOST_OBSERVE", absolute.join("observatory.db").to_os_str())
+		else
+			base.env("ROC_HOST_OBSERVE", OsStr.from_str("")).env("ROC_HOST_OBSERVE_DETAIL", OsStr.from_str(""))
 	result = recorded
 		.stdin(Null)
 		.stdout(Capture)
