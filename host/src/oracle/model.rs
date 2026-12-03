@@ -600,7 +600,11 @@ fn tree_changes(tree: &Tree) -> (BTreeSet<Vec<usize>>, BTreeSet<Vec<usize>>) {
 /// compared from here on.
 /// `Ok(None)` when the model cannot predict the edit, else whether the
 /// edit applied.
-fn check_step(tree: &mut Tree, model: &mut ModelTree, edit: &Edit) -> Result<Option<bool>, String> {
+pub(super) fn check_step(
+    tree: &mut Tree,
+    model: &mut ModelTree,
+    edit: &Edit,
+) -> Result<Option<bool>, String> {
     let expected = model.apply(edit);
     if expected == Err(Outcome::Unmodelled) {
         return Ok(None);

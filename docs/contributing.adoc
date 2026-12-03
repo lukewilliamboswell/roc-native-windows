@@ -521,9 +521,12 @@ the change.
 
 The host's pure code is checked against simpler references, so a fix or
 an optimisation cannot quietly change behaviour. The oracles live in
-`host/src/oracle/` and run with `cargo test`. They need no extra crates, and
-share the generator and shrinker described in
-xref:#property-tests[Check layout against its reference model].
+`host/src/oracle/` and run with `cargo test`. Most share the generator and
+shrinker described in
+xref:#property-tests[Check layout against its reference model]. Properties
+over nested values use the dev-only `proptest` crate, which shrinks inside
+a value as well as across a list (see Proptest properties below). Nothing
+in `oracle/` links into the shipped host.
 
 The wire tree model::
 `oracle/model.rs` holds `ModelTree`, a naive reference for `wire::Tree`.
@@ -538,6 +541,13 @@ The tree and the model must agree on whether the edit applied. The tree
 must pass `Tree::check_invariants`. The two `canonical()` forms must be
 equal. The recorded `Tree::changes` must match the model's. A failure is
 shrunk with ddmin and printed with its seed.
++
+ddmin drops whole edits but cannot simplify the template inside one, so
+`oracle/template_prop.rs` checks templates on their own. It defines a
+random nested template, instantiates it and updates some of its holes,
+checking every step with the same comparison against `ModelTree`. proptest
+shrinks a failure to the smallest tree, hole list and field values that
+still fail, usually a three-node template with one hole.
 
 Tree invariants::
 `Tree::check_invariants` asserts the following:
@@ -641,6 +651,36 @@ plan cases and 2,000 fuzz inputs. Before a change to `wire.rs`, `windows.rs`
 or the sync in `view.rs`, run once with `ROC_HOST_ITERS=20000`. Set
 `ROC_HOST_TEST_REPORT=1` to print the scaling points and the generators'
 statistics.
+
+Proptest properties::
+Use proptest when a failing input is a nested value whose fields and shape
+should shrink, such as a template, a wire value or a layout tree with
+constraints. Keep `oracle/rng.rs` and ddmin for command streams generated
+from the state they change, mutation fuzzing and scaling checks.
++
+* Run the property through `TestRunner` with
+  `Config { cases: rng::iterations(256), rng_seed: RngSeed::Fixed(rng::seed() ^ SALT), failure_persistence: None, .. }`,
+  not the `proptest!` macro's defaults. `ROC_HOST_SEED` then replays it and
+  `ROC_HOST_ITERS` scales it like every other random test, and `cargo test`
+  stays deterministic. Give each property its own `SALT`, and print
+  `ROC_HOST_SEED` with the minimal case when it fails.
+* Avoid `prop_flat_map` in a strategy that must shrink. Shrinking the outer
+  value regenerates the inner one, so shrinking stalls at proptest's
+  iteration limit far from a small case. Draw the parts independently and
+  fit them together in `prop_map`, as `template_prop.rs` fits hole paths to
+  the tree.
+* Guard the generator: count the cases that reach the code under test, and
+  assert that enough do, as `tree_matches_the_reference_model` does.
+* Persistence is off. `proptest-regressions/` is ignored by git, and saved
+  seeds would go stale when a strategy changes. To keep a failure, copy the
+  minimal case into a named test.
+* Keep the default case count small, around 256, so `cargo test` stays
+  quick. Long campaigns, such as `ROC_HOST_ITERS=20000`, run locally and
+  never in CI.
+* `proptest` is a dev-dependency, pinned exactly with
+  `default-features = false` and only the `std` feature, and locked in
+  `host/Cargo.lock`. It is not shipped or vendored, so it is not listed in
+  `THIRD_PARTY_LICENSES.md`. Pin any further dev-dependency the same way.
 
 === Verify specs against a fresh mount
 
