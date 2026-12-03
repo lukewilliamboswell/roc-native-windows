@@ -881,7 +881,8 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     });
                     return (max_width, height);
                 }
-                let label_height = self.label_height(key, font, leaf.label.as_deref(), max_width);
+                let fill_label_height = avail_height
+                    .map(|_| self.label_height(key, font, leaf.label.as_deref(), max_width));
                 let detail_height = match &leaf.detail {
                     Detail::None | Detail::InfoBar { .. } => 0,
                     Detail::Radio => self
@@ -895,9 +896,15 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     ) + self.dip(4))
                     .max(self.dip(22)),
                 };
-                let control_avail_h = avail_height.map(|ah| (ah - label_height).max(0));
+                let control_avail_h =
+                    avail_height.map(|ah| (ah - fill_label_height.unwrap_or(0)).max(0));
                 let (width, height) =
                     self.natural(key, &leaf, max_width, detail_height, control_avail_h);
+                // A label wraps at the width of the control it sits above.
+                let label_height = match fill_label_height {
+                    Some(height) if width == max_width => height,
+                    _ => self.label_height(key, font, leaf.label.as_deref(), width),
+                };
                 let note_height = leaf.civil.map_or(0, |civil| {
                     (self.measure.wrap_height(
                         TextId::new(key, Slot::Note),

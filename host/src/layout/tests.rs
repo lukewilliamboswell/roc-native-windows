@@ -676,10 +676,39 @@ fn check(tree: &Tree, case: Case) -> Result<Coverage, String> {
         }
         cache.sweep();
     }
+    labels_fit(tree, case, &placements)?;
     Ok(Coverage {
         contained: invariants(&frames)?,
         collapsed: collapses(tree, case, &frames)?,
     })
+}
+
+/// Every control's label gets the height its text wraps to at the
+/// control's width, where the window positions the label, so none clips.
+fn labels_fit(tree: &Tree, case: Case, placements: &[Placement]) -> Result<(), String> {
+    for placement in placements {
+        let Some(Shape::Leaf {
+            label: Some(label),
+            font,
+            ..
+        }) = tree.shapes.get(&placement.key)
+        else {
+            continue;
+        };
+        let needed = Fake::default().wrap_height(
+            TextId::new(placement.key, Slot::Label),
+            *font,
+            label,
+            placement.width,
+        ) + scale(case.dpi, 3);
+        if placement.label_height < needed {
+            return Err(format!(
+                "{placement:?} gives its label {} pixels, but {label:?} needs {needed} at width {}",
+                placement.label_height, placement.width
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1475,6 +1504,57 @@ fn column_align_positions_and_stretches_children() {
         let b = placements.iter().find(|p| p.key == 1).unwrap();
         assert_eq!((b.x, b.width), (expected_x, expected_w), "{align:?}");
     }
+}
+
+// A control narrower than its column used to wrap its label at the
+// column's width, but the window positions the label at the control's
+// width, so a long label got too few lines and was clipped.
+#[test]
+fn a_label_wraps_at_its_controls_width() {
+    let label = "Choose the folder where exported reports are saved";
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Stack {
+                row: false,
+                padding: Edges::uniform(10),
+                spacing: 8,
+                stack_below: 0,
+                align: Align::Start,
+                justify: Justify::Start,
+            },
+        },
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::Leaf {
+                natural: Natural::Button { icon: 0 },
+                caption: "Go".into(),
+                label: Some(label.into()),
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    let case = Case {
+        width: 400,
+        dpi: 96,
+    };
+    let (_, placements, _, _) = optimised(&tree, case);
+    let button = placements.iter().find(|p| p.key == 1).unwrap();
+    // The button keeps its natural width, far narrower than the column.
+    assert_eq!(button.width, 80);
+    let mut fake = Fake::default();
+    let id = TextId::new(1, Slot::Label);
+    let lines = |fake: &mut Fake, width| fake.wrap_height(id, Font(1), label, width) / 14;
+    assert_eq!((lines(&mut fake, 380), lines(&mut fake, 80)), (1, 5));
+    assert_eq!(button.label_height, 5 * 14 + 3, "{button:?}");
+    labels_fit(&tree, case, &placements).unwrap();
+    check(&tree, case).unwrap();
 }
 
 #[test]

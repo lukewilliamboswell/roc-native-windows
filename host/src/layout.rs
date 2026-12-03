@@ -3337,7 +3337,13 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         avail_height: Option<i32>,
     ) -> (Size, Parts) {
         let font = leaf.font;
-        let label_height = self.label_height(key, font, leaf.label.as_deref(), max_width);
+        let label = leaf.label.as_deref();
+        // A fill-height control shares the available height with its
+        // label, so it needs the label's height before its own. Only
+        // controls as wide as `max_width` fill a height, so this label
+        // height at `max_width` is also its final one.
+        let fill_label_height =
+            avail_height.map(|_| self.label_height(key, font, label, max_width));
         let detail_height = match &leaf.detail {
             Detail::None => 0,
             Detail::Radio => self
@@ -3392,9 +3398,16 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 },
             );
         }
-        let control_avail_h = avail_height.map(|ah| (ah - label_height).max(0));
+        let control_avail_h = avail_height.map(|ah| (ah - fill_label_height.unwrap_or(0)).max(0));
         let (width, height, fixed, height_rigid) =
             self.natural(key, leaf, max_width, detail_height, control_avail_h);
+        // The label sits above the control at the control's width, so it
+        // wraps there. Wrapped at a wider `max_width`, a label over a
+        // narrower control got too few lines and was clipped.
+        let label_height = match fill_label_height {
+            Some(height) if width == max_width => height,
+            _ => self.label_height(key, font, label, width),
+        };
         let note_height = leaf.civil.map_or(0, |civil| {
             (self
                 .measure
