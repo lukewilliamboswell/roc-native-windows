@@ -250,13 +250,128 @@ pub(crate) fn set_image(window: HWND, pixels: Option<&Pixels>) {
     }
 }
 
-/// Repaint the controls after layout moved some over a shader backdrop. A
-/// layered child keeps its pixels when it moves, but a text or image that
-/// paints the backdrop under it must paint the part under its new place.
-pub(crate) fn moved(window: HWND) {
-    if baked(window) {
-        repaint_all(window);
+/// Repaint what layout moved over a shader backdrop. A layered child keeps
+/// its pixels when it moves, so only the parts of moved controls that paint
+/// the backdrop under them need painting again: a text's or image's whole
+/// area, a card's corners and shadow. Controls that only key the backdrop
+/// through, and everything inside cards, keep their pixels.
+pub(crate) fn moved(window: HWND, controls: &[HWND]) {
+    if !baked(window) || controls.is_empty() {
+        return;
     }
+    let painters = PAINTERS.with_borrow(|painters| {
+        painters
+            .iter()
+            .filter(|&(&painter, _)| {
+                let painter = painter as HWND;
+                controls.iter().any(|&control| {
+                    // SAFETY: IsChild only reads the window hierarchy.
+                    control == painter || unsafe { IsChild(control, painter) } != 0
+                })
+            })
+            .map(|(&painter, &band)| (painter as HWND, band))
+            .collect::<Vec<_>>()
+    });
+    repaint_painters(window, &painters);
+}
+
+/// Repaint the parts of `painters` that show the backdrop, and the ground
+/// under them, in one synchronous pass over just that region.
+fn repaint_painters(window: HWND, painters: &[(HWND, i32)]) {
+    let mut parts = Vec::new();
+    for &(painter, band) in painters {
+        let mut rect = RECT::default();
+        // SAFETY: Both windows are live on this thread; the points are
+        // writable.
+        unsafe {
+            if IsWindow(painter) == 0 || IsWindowVisible(painter) == 0 {
+                continue;
+            }
+            GetClientRect(painter, &mut rect);
+            MapWindowPoints(painter, window, (&raw mut rect).cast::<POINT>(), 2);
+        }
+        if band <= 0 || band * 2 >= (rect.right - rect.left).min(rect.bottom - rect.top) {
+            parts.push(rect);
+        } else {
+            parts.extend([
+                RECT {
+                    bottom: rect.top + band,
+                    ..rect
+                },
+                RECT {
+                    top: rect.bottom - band,
+                    ..rect
+                },
+                RECT {
+                    right: rect.left + band,
+                    ..rect
+                },
+                RECT {
+                    left: rect.right - band,
+                    ..rect
+                },
+            ]);
+        }
+    }
+    let mut client = RECT::default();
+    // SAFETY: The window is live on this thread.
+    unsafe { GetClientRect(window, &mut client) };
+    // Only what shows needs painting.
+    parts.retain_mut(|part| {
+        part.left = part.left.max(0);
+        part.top = part.top.max(0);
+        part.right = part.right.min(client.right);
+        part.bottom = part.bottom.min(client.bottom);
+        part.left < part.right && part.top < part.bottom
+    });
+    if parts.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    REPAINTED.with(|area| {
+        area.set(
+            area.get()
+                + parts
+                    .iter()
+                    .map(|part| {
+                        i64::from(part.right - part.left) * i64::from(part.bottom - part.top)
+                    })
+                    .sum::<i64>(),
+        )
+    });
+    crate::native::redraw_parts(
+        window,
+        &parts,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+    );
+}
+
+thread_local! {
+    /// Controls that paint the backdrop under them, by handle, with the
+    /// width of the edge band that does (0 for the whole control).
+    static PAINTERS: RefCell<HashMap<usize, i32>> = RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pixel area the backdrop repaints covered, for the work tests.
+    pub(crate) static REPAINTED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Remember that `hwnd` painted the backdrop under it, in a band this wide
+/// along its edges or (0) all over.
+fn note_painter(hwnd: HWND, band: i32) {
+    PAINTERS.with_borrow_mut(|painters| {
+        let entry = painters.entry(hwnd as usize).or_insert(band);
+        if *entry != 0 && (band == 0 || band > *entry) {
+            *entry = band;
+        }
+    });
+}
+
+/// Forget a control that no longer paints, such as a destroyed one.
+pub(crate) fn forget_painter(hwnd: HWND) {
+    PAINTERS.with_borrow_mut(|painters| painters.remove(&(hwnd as usize)));
 }
 
 /// Repaint `hwnd`'s ground and every control on it now, as the external
@@ -353,6 +468,7 @@ pub(crate) fn paint_under(hwnd: HWND, dc: HDC, rect: RECT, fill: COLORREF) -> bo
         let Some(image) = ground.image.as_ref().filter(|_| ground.key == fill) else {
             return false;
         };
+        note_painter(hwnd, 0);
         let mut origin = POINT::default();
         let mut client = RECT::default();
         // SAFETY: Both windows are live on this thread and `dc` paints `hwnd`.
@@ -398,6 +514,10 @@ pub(crate) fn backdrop_under(hwnd: HWND, rect: RECT, fill: COLORREF) -> Option<V
     GROUNDS.with_borrow(|grounds| {
         let ground = grounds.get(&(root as usize))?;
         let image = ground.image.as_ref().filter(|_| ground.key == fill)?;
+        note_painter(
+            hwnd,
+            (rect.right - rect.left).min(rect.bottom - rect.top).max(1),
+        );
         let mut origin = POINT::default();
         let mut client = RECT::default();
         // SAFETY: Both windows are live on this thread.
@@ -436,9 +556,16 @@ pub(crate) fn backdrop_under(hwnd: HWND, rect: RECT, fill: COLORREF) -> Option<V
 /// put, so the ground and the texts that paint it under them draw again.
 pub(crate) fn scrolled(hwnd: HWND) {
     // SAFETY: GetAncestor only reads the window hierarchy.
-    if baked(unsafe { GetAncestor(hwnd, GA_ROOT) }) {
-        repaint_all(hwnd);
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if !baked(root) {
+        return;
     }
+    // The window's own scroll shifted its ground; a scroll view's ground
+    // is the key, which shifts to itself.
+    if root == hwnd {
+        crate::native::redraw(root, RDW_INVALIDATE | RDW_ERASE);
+    }
+    moved(root, &[hwnd]);
 }
 
 /// Make every control on `window` a keyed layered child when `key` is

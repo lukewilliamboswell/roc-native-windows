@@ -182,6 +182,7 @@ fn worker_size(source: &Pixels, (width, height): (i32, i32), contain: bool) -> O
 
 impl Drop for Picture {
     fn drop(&mut self) {
+        crate::theme::ground::forget_painter(self.hwnd);
         // SAFETY: Unregister the callback before its state goes away.
         unsafe {
             RemoveWindowSubclass(self.hwnd, Some(paint_proc), SUBCLASS);

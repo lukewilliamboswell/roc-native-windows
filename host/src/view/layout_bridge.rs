@@ -712,7 +712,12 @@ impl Surface {
         }
         native::hide(&hidden);
         if !arranged.is_empty() {
-            theme::ground::moved(self.window);
+            let moved: Vec<HWND> = arranged
+                .iter()
+                .filter_map(|key| self.views.get(key))
+                .map(|view| view.handle)
+                .collect();
+            theme::ground::moved(self.window, &moved);
         }
         Ok(arranged)
     }

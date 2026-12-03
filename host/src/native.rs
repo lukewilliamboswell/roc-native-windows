@@ -15,9 +15,9 @@ use std::ptr::null;
 use windows_sys::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DeleteObject, DrawTextW,
-    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, RDW_ALLCHILDREN,
-    RDW_ERASE, RDW_FRAME, RedrawWindow,
+    CombineRgn, CreateFontIndirectW, CreateRectRgn, CreateRectRgnIndirect, CreateSolidBrush,
+    DT_CALCRECT, DeleteObject, DrawTextW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, LOGFONTW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RGN_OR, RedrawWindow,
 };
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -310,6 +310,31 @@ pub(crate) fn redraw(hwnd: HWND, flags: u32) -> bool {
     }
     // SAFETY: Null update rectangle and region name the whole window.
     unsafe { RedrawWindow(hwnd, null(), std::ptr::null_mut(), flags) != 0 }
+}
+
+/// `RedrawWindow` over the union of `parts`, in `hwnd`'s client
+/// coordinates, counted as one `redraw`. Children repaint only where they
+/// meet the parts, so it never counts as `redraw-all`.
+pub(crate) fn redraw_parts(hwnd: HWND, parts: &[RECT], flags: u32) -> bool {
+    touch(Op::Redraw, hwnd as usize);
+    // SAFETY: The region is created, used and deleted here; the rectangles
+    // outlive the calls that read them.
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_null() {
+            return false;
+        }
+        for part in parts {
+            let piece = CreateRectRgnIndirect(part);
+            if !piece.is_null() {
+                CombineRgn(region, region, piece, RGN_OR);
+                DeleteObject(piece);
+            }
+        }
+        let done = RedrawWindow(hwnd, null(), region, flags) != 0;
+        DeleteObject(region);
+        done
+    }
 }
 
 /// Erase and paint now whatever in `hwnd` and its children is already

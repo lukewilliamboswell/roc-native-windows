@@ -309,3 +309,73 @@ fn card_corners_and_shadows_blend_with_the_shader_backdrop() {
         }
     }
 }
+
+/// The pixel area the backdrop repainted during `f`.
+fn repainted(f: impl FnOnce()) -> i64 {
+    ground::REPAINTED.with(|area| area.set(0));
+    f();
+    ground::REPAINTED.with(std::cell::Cell::get)
+}
+
+// perf: while a shader backdrop showed, every layout move or scroll
+// repainted the window and all its controls synchronously. Now a move
+// repaints only what paints the backdrop under it (a ground text, a card's
+// corner and shadow bands), a change inside a card repaints nothing, and a
+// scroll repaints the same bands rather than every control.
+#[test]
+fn backdrop_repaints_only_what_shows_it() {
+    crate::shader::register_for_tests();
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .attr(3, "padding", Some("24"))
+            .attr(3, "spacing", Some("16"))
+            .element(10, 3, 0, "ui-text")
+            .text(11, 10, 0, "On the ground")
+            .element(12, 3, 0, "ui-panel")
+            .attr(12, "surface", Some("elevated"))
+            .attr(12, "radius", Some("8"))
+            .attr(12, "padding", Some("16"))
+            .element(13, 12, 0, "ui-vstack");
+        for row in 0..40 {
+            let id = 100 + row;
+            c.element(id, 13, 0, "ui-checkbox")
+                .attr(id, "title", Some("A setting on a card"));
+        }
+        c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
+    });
+    let window = host.window();
+    ground::set_image(window, Some(&flat_bake(window, [0x20, 0x60, 0xd0])));
+    host.show();
+    host.repaint();
+    let area = client(window);
+    let whole = i64::from(area.right) * i64::from(area.bottom);
+
+    let inside = repainted(|| {
+        host.apply(|c| {
+            c.attr(100, "checked", Some("true"));
+        });
+    });
+    assert_eq!(inside, 0, "a change inside a card repaints no backdrop");
+
+    let mut work = None;
+    let moved = repainted(|| {
+        work = Some(host.apply(|c| {
+            c.attr(10, "text-style", Some("title"));
+        }));
+    });
+    let work = work.unwrap();
+    assert!(moved > 0, "the moved text and card edges repaint\n{work}");
+    assert!(
+        moved < whole / 5,
+        "repainted {moved} of {whole} pixels\n{work}"
+    );
+    work.at_most(&[(Op::RedrawAllChildren, 0)]);
+
+    let scrolled = repainted(|| {
+        host.scroll_line();
+    });
+    assert!(
+        scrolled > 0 && scrolled < whole / 2,
+        "{scrolled} of {whole}"
+    );
+}

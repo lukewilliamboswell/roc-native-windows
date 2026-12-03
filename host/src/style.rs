@@ -3023,6 +3023,7 @@ pub(crate) mod native {
 
     impl Drop for StyledWindow {
         fn drop(&mut self) {
+            crate::theme::ground::forget_painter(self.hwnd);
             // SAFETY: Removal is idempotent if WM_NCDESTROY already detached the subclass.
             unsafe { RemoveWindowSubclass(self.hwnd, Some(styled_proc), 1) };
         }
