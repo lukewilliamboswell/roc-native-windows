@@ -14,6 +14,14 @@ use windows_sys::Win32::UI::Shell::UrlCombineW;
 const MAX_BODY: usize = 16 << 20;
 const MAX_HEADERS: usize = 256 << 10;
 const MAX_REDIRECTS: usize = 20;
+/// Find the proxy as the system does. Tests talk only to loopback servers
+/// and skip proxy discovery, which can stall or route loopback through a
+/// proxy on machines configured for one.
+const ACCESS_TYPE: u32 = if cfg!(test) {
+    WINHTTP_ACCESS_TYPE_NO_PROXY
+} else {
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+};
 
 pub(super) type Transport = fn(Request, Target, &Policy, &Stop, &dyn Fn(Vec<u8>)) -> Vec<u8>;
 
@@ -150,7 +158,7 @@ impl Request {
         let session = unsafe {
             Handle::new(WinHttpOpen(
                 wide("roc-native-windows")?.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                ACCESS_TYPE,
                 null(),
                 null(),
                 0,
@@ -607,27 +615,33 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    /// Accept the next connection, failing after 5 seconds instead of
+    /// hanging when the request never arrives.
+    fn accept(listener: &TcpListener, path: &str) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("waiting for {path}: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+    }
+
     fn serve(
         listener: TcpListener,
         exchanges: Vec<(&'static str, String)>,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
             for (path, response) in exchanges {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let mut socket = loop {
-                    match listener.accept() {
-                        Ok((socket, _)) => break socket,
-                        Err(error)
-                            if error.kind() == io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(error) => panic!("waiting for {path}: {error}"),
-                    }
-                };
-                socket.set_nonblocking(false).unwrap();
+                let mut socket = accept(&listener, path);
                 socket
                     .set_read_timeout(Some(Duration::from_secs(4)))
                     .unwrap();
@@ -706,7 +720,10 @@ mod tests {
             })
         };
         // Accept and read the request, then never answer.
-        let (socket, _) = host.accept().unwrap();
+        let socket = accept(&host, "/stall");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
         let mut line = String::new();
         BufReader::new(&socket).read_line(&mut line).unwrap();
         thread::sleep(Duration::from_millis(100));
