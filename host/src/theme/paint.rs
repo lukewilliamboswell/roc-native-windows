@@ -4350,6 +4350,166 @@ pub(super) fn fluent_tab_layout(hwnd: HWND) -> Vec<(RECT, i32, RECT, Option<RECT
     }
 }
 
+/// The up-down scroller a tab strip creates once its tabs overflow, if any.
+fn tab_scroller(tab: HWND) -> Option<HWND> {
+    // SAFETY: Read-only child lookup on a live tab control.
+    let scroller = unsafe { FindWindowExW(tab, null_mut(), w!("msctls_updown32"), null()) };
+    (!scroller.is_null()).then_some(scroller)
+}
+
+#[cfg(test)]
+pub(super) fn tab_scroller_for_test(tab: HWND) -> Option<HWND> {
+    tab_scroller(tab)
+}
+
+/// Restyle a Fluent tab strip's overflow scroller and keep tab paint out
+/// of it, so the scroller sits on the strip as two Fluent chevron buttons.
+unsafe fn adopt_tab_scroller(tab: HWND, dc: HDC) {
+    let Some(scroller) = tab_scroller(tab) else {
+        return;
+    };
+    // SAFETY: Both windows are live on this UI thread. Installing the same
+    // subclass again only refreshes it.
+    unsafe {
+        SetWindowSubclass(scroller, Some(tab_scroller_proc), 0x7473, 0);
+        if IsWindowVisible(scroller) != 0 {
+            let mut rect = RECT::default();
+            GetWindowRect(scroller, &mut rect);
+            MapWindowPoints(null_mut(), tab, (&mut rect as *mut RECT).cast(), 2);
+            ExcludeClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
+        }
+    }
+}
+
+unsafe extern "system" fn tab_scroller_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: Windows invokes this on the UI thread with valid payloads.
+    unsafe {
+        match message {
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(tab_scroller_proc), id);
+            }
+            WM_ERASEBKGND if tab_style(GetParent(hwnd)).is_some() => return 1,
+            WM_PAINT if tab_style(GetParent(hwnd)).is_some() => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                buffered(hwnd, dc, |target| paint_tab_scroller(hwnd, target));
+                EndPaint(hwnd, &paint);
+                return 0;
+            }
+            WM_PRINTCLIENT if tab_style(GetParent(hwnd)).is_some() => {
+                paint_tab_scroller(hwnd, wparam as HDC);
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                arm_mouse_leave(hwnd);
+                crate::native::invalidate(hwnd, false);
+            }
+            WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                crate::native::invalidate(hwnd, false);
+                return result;
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// Paint the scroller as two chevron buttons on the strip's background,
+/// with hover and pressed fills, and a muted chevron at either end.
+unsafe fn paint_tab_scroller(hwnd: HWND, dc: HDC) {
+    if dc.is_null() {
+        return;
+    }
+    // SAFETY: The scroller, its tab strip parent and the DC are live on
+    // this UI thread.
+    unsafe {
+        let tab = GetParent(hwnd);
+        let (Some(colors), Some(config)) = (colors(tab), tab_style(tab)) else {
+            return;
+        };
+        let tc = config.colors;
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        let dpi = dpi(hwnd);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let (mut low, mut high) = (0i32, 0i32);
+        SendMessageW(
+            hwnd,
+            UDM_GETRANGE32,
+            (&mut low as *mut i32) as WPARAM,
+            (&mut high as *mut i32) as LPARAM,
+        );
+        let position = SendMessageW(hwnd, UDM_GETPOS32, 0, 0) as i32;
+        let enabled = IsWindowEnabled(hwnd) != 0;
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor);
+        ScreenToClient(hwnd, &mut cursor);
+        let pressed = GetCapture() == hwnd
+            || windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x01) < 0;
+        let mid = (client.left + client.right) / 2;
+        let halves = [
+            (
+                RECT {
+                    right: mid,
+                    ..client
+                },
+                ChevronDirection::Left,
+                position > low.min(high),
+            ),
+            (
+                RECT {
+                    left: mid,
+                    ..client
+                },
+                ChevronDirection::Right,
+                position < high.max(low),
+            ),
+        ];
+        let mut canvas = Canvas::new(client, colors.background);
+        let inset = dip(2);
+        for (half, _, live) in halves {
+            if enabled && live && PtInRect(&half, cursor) != 0 {
+                let button = RECT {
+                    left: half.left + inset,
+                    top: half.top + inset,
+                    right: half.right - inset,
+                    bottom: half.bottom - inset,
+                };
+                let fill = if pressed {
+                    tc.active_fill
+                } else {
+                    tc.hover_fill
+                };
+                canvas.fill(button, dip(4) as f32, fill);
+            }
+        }
+        blit(dc, &canvas);
+        for (half, direction, live) in halves {
+            let color = if enabled && live {
+                tc.text
+            } else {
+                mix(tc.muted_text, colors.background, 45)
+            };
+            draw_chevron(
+                dc,
+                (half.left + half.right) / 2,
+                (half.top + half.bottom) / 2,
+                dpi,
+                color,
+                direction,
+            );
+        }
+    }
+}
+
 /// Paint modern Fluent underline or segmented tabs with hover highlights,
 /// rounded accent indicator bar, optional icons, optional pill badges, and
 /// focus ring. Uses a single antialiased `Canvas` blit and zero GDI allocations.
@@ -4375,6 +4535,7 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
         let himl = SendMessageW(hwnd, TCM_GETIMAGELIST, 0, 0) as HIMAGELIST;
 
         let saved = SaveDC(dc);
+        adopt_tab_scroller(hwnd, dc);
         let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
         if !font.is_null() {
             SelectObject(dc, font);

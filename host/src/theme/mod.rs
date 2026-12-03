@@ -628,6 +628,74 @@ mod tests {
     }
 
     #[test]
+    fn fluent_tab_overflow_scroller_paints_fluent_chevrons_on_the_strip() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let mut host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-tabs")
+                    .attr(10, "label", Some("Sections"))
+                    .attr(10, "selected", Some("t0"));
+                for i in 0..12u32 {
+                    c.element(20 + i, 10, 0, "ui-choice")
+                        .attr(20 + i, "key", Some(&format!("t{i}")))
+                        .attr(20 + i, "label", Some(&format!("Section number {i}")));
+                }
+                c.element(13, 10, 0, "ui-tab-panel");
+            });
+            host.show();
+            let tab = host
+                .surface()
+                .spec_handle(host.tree.key(10).unwrap())
+                .unwrap();
+            let scroller = paint::tab_scroller_for_test(tab).expect("the strip overflows");
+            let colors = props::colors(tab).unwrap();
+            let config = props::tab_style(tab).unwrap();
+            let chevrons = |pixels: &[u32]| {
+                (
+                    pixels.contains(&config.colors.text),
+                    pixels.iter().filter(|&&p| p == colors.background).count() * 2 > pixels.len(),
+                )
+            };
+
+            // At the start only the right chevron is live (text colour); the
+            // scroller sits on the strip's own background, not button face.
+            let (_, _, pixels, work) = capture_control(scroller);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert_eq!(chevrons(&pixels), (true, true), "{appearance} at start");
+
+            // Selecting the last tab scrolls it into view.
+            host.apply(|c| {
+                c.attr(10, "selected", Some("t11"));
+            });
+            host.pump();
+            let mut last = RECT::default();
+            let mut client = RECT::default();
+            let mut bounds = RECT::default();
+            // SAFETY: Live tab control and scroller on this thread.
+            unsafe {
+                SendMessageW(tab, TCM_GETITEMRECT, 11, (&mut last as *mut RECT) as LPARAM);
+                GetClientRect(tab, &mut client);
+                GetWindowRect(scroller, &mut bounds);
+                MapWindowPoints(null_mut(), tab, (&mut bounds as *mut RECT).cast(), 2);
+            }
+            assert!(
+                last.left >= client.left && last.right <= bounds.left,
+                "{appearance}: the selected last tab is fully visible beside the scroller"
+            );
+            let (_, _, pixels, _) = capture_control(scroller);
+            assert_eq!(chevrons(&pixels), (true, true), "{appearance} at end");
+        }
+    }
+
+    #[test]
     fn fluent_drop_target_paints_dashed_zone_drag_over_highlight_and_borderless() {
         use crate::test_host::{CONTENT, TestHost};
 
