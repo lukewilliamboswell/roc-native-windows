@@ -3285,6 +3285,16 @@ mod turn_tests {
     /// them at once, as a Roc `update_all` does.
     fn gallery_app(n: u32) -> (App, Sender<Event>) {
         let (mut app, send) = scripted_app();
+        // Shown, so an updated image's invalidation reaches Windows: one
+        // in a window never shown would paint nothing and is skipped.
+        let window = app.surface.handle(crate::wire::ROOT).unwrap();
+        // SAFETY: The test window is live on this thread.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                window,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            )
+        };
         let bindings = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let mut round = 0u8;
         app.script = Some(Box::new(move |event| {

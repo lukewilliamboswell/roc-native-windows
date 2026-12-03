@@ -405,6 +405,28 @@ pub(crate) fn shown(hwnd: HWND) -> bool {
         })
 }
 
+/// Whether `hwnd` is on screen: shown, as `shown` says, and so is every
+/// window it is a child of, as `IsWindowVisible` asks but with a held
+/// ancestor counted as shown. A window inside a hidden one, such as the
+/// header of a list held hidden until arrange ends, paints nothing until
+/// that ancestor shows, and showing it invalidates the whole subtree.
+pub(crate) fn on_screen(hwnd: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD;
+    let mut at = hwnd;
+    while !at.is_null() {
+        if !shown(at) {
+            return false;
+        }
+        // SAFETY: A live window on this thread; a destroyed one reads 0.
+        if unsafe { GetWindowLongPtrW(at, GWL_STYLE) } as u32 & WS_CHILD == 0 {
+            return true;
+        }
+        // SAFETY: As above; a child's parent is a live window or null.
+        at = unsafe { GetParent(at) };
+    }
+    true
+}
+
 /// Resume painting `hwnd` now if it is held, before it is hidden. One
 /// held hidden to be shown is let go hidden.
 pub(crate) fn release_redraw(hwnd: HWND) {
@@ -504,13 +526,15 @@ pub(crate) fn redraw_bulk(hwnd: HWND) -> bool {
 
 /// Invalidate the whole client area, erasing first when `erase` is set.
 ///
-/// A window not shown is skipped: Windows keeps no update region for it
-/// and invalidates all of it when it shows, so the call would do nothing.
-/// A sync styles each control it creates before arrange first shows it,
-/// so a mounted page would otherwise invalidate every new control once or
-/// twice for nothing. A held window counts as shown.
+/// A window not on screen, itself or through a hidden ancestor, is
+/// skipped: Windows keeps no update region for it and invalidates all of
+/// it when it, or that ancestor, shows, so the call would do nothing. A
+/// sync styles each control it creates before arrange first shows it, so
+/// a mounted page would otherwise invalidate every new control once or
+/// twice for nothing, and a new list's header, whose own `WS_VISIBLE` is
+/// set while the list is hidden, once. A held window counts as shown.
 pub(crate) fn invalidate(hwnd: HWND, erase: bool) -> bool {
-    if COVERED.with(std::cell::Cell::get) || !shown(hwnd) {
+    if COVERED.with(std::cell::Cell::get) || !on_screen(hwnd) {
         return true;
     }
     touch(
@@ -882,6 +906,7 @@ mod tests {
         let host = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Covered");
         });
+        host.show();
         let hwnd = host.handle(3);
 
         let (_, work) = measure(|| {
@@ -911,6 +936,27 @@ mod tests {
             invalidate(hwnd, true);
         });
         assert_eq!(work.get(Op::Invalidate) + work.get(Op::InvalidateErase), 0);
+    }
+
+    #[test]
+    fn invalidating_a_window_inside_a_hidden_one_costs_no_call() {
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Inside");
+        });
+        let hwnd = host.handle(3);
+        assert!(shown(hwnd), "the control itself is shown");
+        let (_, work) = measure(|| {
+            invalidate(hwnd, false);
+            invalidate(hwnd, true);
+        });
+        assert_eq!(
+            work.get(Op::Invalidate) + work.get(Op::InvalidateErase),
+            0,
+            "the window it is in was never shown"
+        );
+        host.show();
+        let (_, work) = measure(|| invalidate(hwnd, false));
+        assert_eq!(work.get(Op::Invalidate), 1);
     }
 
     thread_local! {

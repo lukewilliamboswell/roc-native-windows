@@ -544,8 +544,9 @@ fn tab_content(c: &mut Commands, tab: u32) {
 // frame were the new list's: shown by the move, it fitted its scroll bar
 // inside it. Held hidden through arrange and shown after, with its
 // columns fitted to the width it will have, it erases and frames
-// nothing in the sync. The invalidation left is its header's, styled
-// while the list is hidden.
+// nothing in the sync. The one invalidation left was its header's,
+// styled while the list was hidden: the header's own WS_VISIBLE is set,
+// so the check took it for shown. Checking its ancestors too, none.
 #[test]
 fn tab_switch_mounts_without_painting_or_invalidating_hidden_controls() {
     tab_switch(false);
@@ -595,7 +596,7 @@ fn tab_switch(pixels: bool) {
             (Op::Erase, 0),
             (Op::NcPaint, 0),
             (Op::Paint, 0),
-            (Op::Invalidate, 1),
+            (Op::Invalidate, 0),
             (Op::InvalidateErase, 0),
         ]);
         if pixels {

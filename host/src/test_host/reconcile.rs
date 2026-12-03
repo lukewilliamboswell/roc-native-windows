@@ -150,6 +150,7 @@ fn hue_change_invalidates_only_accent_controls() {
             .text(203, 202, 0, "Save");
     });
     host.resync();
+    host.show();
     let work = host.apply(|c| {
         c.attr(WINDOW, "appearance", Some(LIGHT_HUE));
     });
