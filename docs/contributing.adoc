@@ -496,7 +496,11 @@ To keep a failure as a regression test, copy the shrunk specs into a
 `#[test]` next to `nested_rows_layout_is_linear`.
 
 Scrolling keeps the layout and moves every child with one
-`ScrollWindowEx`. A control whose top lies beyond the 16-bit range
+`ScrollWindowEx`. A sync that shortens the content clamps the scroll
+position the same way when fewer controls changed their place in the
+content than kept it, and then moves only the changed ones;
+`clamped_scroll_moves_only_the_changed_controls` in
+`host/src/test_host/bulk.rs` bounds that work. A control whose top lies beyond the 16-bit range
 `SetWindowPos` accepts is parked at the clamp, and a scroll that brings it
 within reach moves it to its place;
 `content_taller_than_the_native_limit_stays_in_place` checks that at about

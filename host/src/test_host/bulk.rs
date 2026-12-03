@@ -200,3 +200,89 @@ fn removal(removed: u32, bulk: u64, pixels: bool) {
         assert_painted(&host);
     }
 }
+
+/// A column of `ROWS_LONG` buttons, wire ids `LONG + 2 * row`.
+const LONG: u32 = 5_000;
+const ROWS_LONG: u32 = 400;
+
+// Removing rows from a column scrolled to its bottom shortens the content,
+// so the scroll position clamps and the rows above the removed ones move
+// on screen by the same amount. Arrange treated a clamp as a change of
+// every placement and moved each such control with SetWindowPos, about
+// 0.2 ms each even with erasing deferred. Measured before, removing the
+// last 5 of 400: set-window-pos=400, arrange ~90-110 ms. Now one
+// ScrollWindowEx moves every row when fewer rows changed their place in
+// the content than kept it, and only the changed rows move one by one:
+// set-window-pos=5 (the hides), arrange ~2 ms.
+#[test]
+fn clamped_scroll_moves_only_the_changed_controls() {
+    for (name, first) in CLAMPS {
+        clamped_scroll(name, first, false);
+    }
+}
+
+// What the clamp's scroll leaves on screen must equal a fresh repaint.
+#[test]
+#[ignore = "needs a visible, unobscured window on an interactive desktop"]
+fn clamped_scroll_paints_like_a_fresh_repaint() {
+    for (name, first) in CLAMPS {
+        clamped_scroll(name, first, true);
+    }
+}
+
+/// Where to remove 5 rows: the end, the middle, and near the start.
+const CLAMPS: [(&str, u32); 3] = [("last", ROWS_LONG - 5), ("middle", 200), ("early", 20)];
+
+/// Remove 5 rows from `first` of a long column scrolled to its bottom.
+/// The rows above keep their place in the content and the rows below
+/// shift up, so either one scroll moves every row and the rows below move
+/// back, or the rows above move: whichever are fewer, plus hiding the 5.
+fn clamped_scroll(name: &str, first: u32, pixels: bool) {
+    let below = ROWS_LONG - first - 5;
+    let budget = u64::from(first.min(below)) + 5;
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(STACK, CONTENT, 0, "ui-vstack");
+        for row in 0..ROWS_LONG {
+            let id = LONG + 2 * row;
+            c.element(id, STACK, 0, "ui-button")
+                .text(id + 1, id, 0, &format!("Row {row}"));
+        }
+    });
+    host.resync();
+    host.show();
+    host.scroll_to(i32::MAX);
+    host.repaint();
+    let bottom = |host: &TestHost, row: u32| {
+        let (_, top, _, height) = host.rect(LONG + 2 * row);
+        top + height
+    };
+    let page_end = bottom(&host, ROWS_LONG - 1);
+    let work = timed(
+        &mut host,
+        &format!("clamped scroll, removing 5 {name}"),
+        |c| {
+            for row in first..first + 5 {
+                c.remove(LONG + 2 * row);
+            }
+        },
+    );
+    // Fewer rows below than above: one scroll moves them all.
+    assert_eq!(
+        work.get(Op::ScrollWindow),
+        u64::from(below < first),
+        "{work}"
+    );
+    work.at_most(&[(Op::SetWindowPos, budget), (Op::Erase, 0), (Op::NcPaint, 0)]);
+    // The content still ends at the bottom of the page.
+    let last = if first + 5 == ROWS_LONG {
+        first - 1
+    } else {
+        ROWS_LONG - 1
+    };
+    assert_eq!(bottom(&host, last), page_end, "the last row ends the page");
+    // Arranging from scratch agrees with every place the sync left.
+    host.arrange().at_most(&[(Op::SetWindowPos, 0)]);
+    if pixels {
+        assert_painted(&host);
+    }
+}

@@ -137,6 +137,14 @@ impl Surface {
             ..SCROLLINFO::default()
         };
         native::set_scroll_info(self.window, SB_VERT, &info, true);
+        self.scroll_children(delta)
+    }
+
+    /// Move every child window by `delta` with one `ScrollWindowEx`, as a
+    /// change of the scroll position does, and put back what does not
+    /// scroll with the content: far controls, the status bar, and the
+    /// places remembered for combo boxes and grids.
+    fn scroll_children(&mut self, delta: i32) -> Result<()> {
         let mut client = RECT::default();
         // SAFETY: The client rectangle and app HWND are live.
         unsafe { GetClientRect(self.window, &mut client) };
@@ -318,11 +326,15 @@ impl Surface {
         };
         let placed = place();
         let memo = layout.into_memo();
-        // A scroll position the content no longer reaches moved every
-        // control, and a scrollbar that came or went laid the window out at
-        // two widths, so every placement is a change.
+        // A scrollbar that came or went laid the window out at two widths,
+        // so every placement is a change. A scroll position the content no
+        // longer reaches moves the controls on screen. One scroll of the
+        // children moves them all, after which only the changed placements
+        // move one by one; without it, each control whose content place did
+        // not change moves instead. Take whichever moves fewer.
         let placed = placed.map(|(changes, resized)| {
-            if self.scroll_position == arranged_at && !resized {
+            let scrolled = self.scroll_position != arranged_at;
+            if !resized && (!scrolled || changes.len() * 2 <= self.views.len()) {
                 return (changes, fresh);
             }
             let mut after = None;
@@ -351,6 +363,9 @@ impl Surface {
         }
         // `everything` when the changes list every placement.
         let (changes, everything) = placed?;
+        if !everything && self.scroll_position != arranged_at {
+            self.scroll_children(arranged_at - self.scroll_position)?;
+        }
         let gone = self.layout_memo.take_gone();
         let mut arranged = Vec::with_capacity(changes.len());
         let mut arranged_lists = Vec::new();
