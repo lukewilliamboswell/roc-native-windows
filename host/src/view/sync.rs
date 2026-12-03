@@ -231,7 +231,7 @@ impl Surface {
                 shader.set_background(background);
             }
             let fill = if view.kind.is_field() {
-                self.palette.field()
+                self.palette.field_on(background)
             } else {
                 background
             };

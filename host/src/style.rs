@@ -837,12 +837,21 @@ pub(crate) mod native {
             self.dark
         }
 
-        /// The fill behind editable fields, lists and trees.
-        pub(crate) fn field(&self) -> COLORREF {
+        /// The fill behind editable fields, lists and trees on `surface`,
+        /// the fill of the panel or window they sit on. A light field is
+        /// never darker than that surface: on a card lighter than the field
+        /// fill, such as a custom palette's Elevated card, it takes the
+        /// card's fill instead of looking recessed. Dark and contrast
+        /// themes keep their fixed field fill.
+        pub(crate) fn field_on(&self, surface: COLORREF) -> COLORREF {
             if self.dark {
-                self.surface
+                return self.surface;
+            }
+            let field = self.system_field.unwrap_or(self.background);
+            if !self.high_contrast && luminance(surface) > luminance(field) {
+                surface
             } else {
-                self.system_field.unwrap_or(self.background)
+                field
             }
         }
 
@@ -2372,7 +2381,7 @@ pub(crate) mod native {
 
         /// Colors for a Fluent search input (`Ui.search_box`).
         pub(crate) fn search_box(&self, outer_bg: COLORREF) -> SearchBoxColors {
-            let fill = self.field();
+            let fill = self.field_on(outer_bg);
             if self.high_contrast {
                 // SAFETY: GetSysColor has no preconditions.
                 let (highlight, gray) =
@@ -3989,7 +3998,11 @@ pub(crate) mod native {
                             assert_eq!(panel.background, palette.background);
                         }
                         assert!(contrast(panel.border.unwrap(), panel.background) >= 3.0);
-                        for background in [panel.background, palette.background, palette.field()] {
+                        for background in [
+                            panel.background,
+                            palette.background,
+                            palette.field_on(palette.background),
+                        ] {
                             for tone in [
                                 "primary",
                                 "secondary",
@@ -4245,7 +4258,11 @@ pub(crate) mod native {
             for tokens in PALETTES {
                 for accent in ACCENTS {
                     let palette = palette(tokens, accent);
-                    for background in [palette.field(), palette.background, palette.surface] {
+                    for background in [
+                        palette.field_on(palette.background),
+                        palette.background,
+                        palette.surface,
+                    ] {
                         let case = format!("{tokens:x?} {accent:x} {background:x}");
                         let selection = palette.selection(background).unwrap();
                         assert!(contrast(selection.fill, background) >= 3.0, "{case}");
@@ -4308,7 +4325,7 @@ pub(crate) mod native {
             assert!(light.accent_button(0x00ff_ffff).is_some());
             let mut dark = palette(DARK, 0x00d4_7800);
             dark.custom = false;
-            assert!(dark.selection(dark.field()).is_none());
+            assert!(dark.selection(dark.field_on(dark.background)).is_none());
             assert!(dark.range(dark.background).is_some());
             let mut contrast_theme = palette(DARK, 0x00d4_7800);
             contrast_theme.high_contrast = true;
@@ -4513,6 +4530,103 @@ pub(crate) mod native {
         }
 
         #[test]
+        fn light_fields_are_never_darker_than_the_surface_they_sit_on() {
+            let surfaces = [
+                PanelSurface::Inset,
+                PanelSurface::Elevated,
+                PanelSurface::AccentTint,
+                PanelSurface::Transparent,
+            ];
+            // The Fluent preset's light tokens: a grey window under lighter cards.
+            let custom = palette(
+                (
+                    color(243, 243, 243),
+                    color(27, 27, 27),
+                    color(251, 251, 251),
+                ),
+                0x00d4_7800,
+            );
+            let window = custom.background;
+            let on = |surface| {
+                let card = custom.panel(window, surface, PanelBorder::Subtle, 8);
+                (card.background, custom.field_on(card.background))
+            };
+            assert_eq!(on(PanelSurface::Elevated), (0x00fd_fdfd, 0x00fd_fdfd));
+            assert_eq!(on(PanelSurface::Inset), (0x00fb_fbfb, 0x00fb_fbfb));
+            assert_eq!(on(PanelSurface::Transparent), (window, window));
+            let (tint, tint_field) = on(PanelSurface::AccentTint);
+            assert!(luminance(tint) < luminance(window));
+            assert_eq!(tint_field, window);
+            assert_eq!(custom.field_on(window), window);
+            for surface in surfaces {
+                let (card, field) = on(surface);
+                assert!(luminance(field) >= luminance(card), "{surface:?}");
+                // The outline is derived from the fill, so a field lifted
+                // onto a card keeps the outline it has on the window.
+                let colors = custom.field_colors(card, field).unwrap();
+                let on_window = custom.field_colors(window, window).unwrap();
+                let tolerance = 0.05;
+                assert!(
+                    contrast(colors.bottom_border, field) + tolerance
+                        >= contrast(on_window.bottom_border, window),
+                    "{surface:?}"
+                );
+                assert!(contrast(colors.border, card) > 1.2, "{surface:?}");
+                assert!(contrast(colors.focus, field) >= 4.5, "{surface:?}");
+            }
+            // A warm custom window with a darker surface: only Elevated lifts.
+            let warm = palette((0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed), 0x00d4_7800);
+            let card = warm.panel(
+                warm.background,
+                PanelSurface::Elevated,
+                PanelBorder::None,
+                8,
+            );
+            assert_eq!(
+                warm.field_on(card.background),
+                mix(0x00e4_eff5, 0x00ff_ffff, 85)
+            );
+            assert_eq!(warm.field_on(warm.surface), warm.background);
+
+            // System light (built-in Fluent): white fields everywhere.
+            let mut system = palette((0x00ff_ffff, 0, mix(0x00ff_ffff, 0, 4)), 0x00d4_7800);
+            system.custom = false;
+            for surface in surfaces {
+                let card = system.panel(0x00ff_ffff, surface, PanelBorder::Subtle, 8);
+                assert_eq!(system.field_on(card.background), 0x00ff_ffff, "{surface:?}");
+            }
+            // A light dialog face keeps the system window fill for fields.
+            let mut dialog = palette((0x00f0_f0f0, 0, mix(0x00f0_f0f0, 0, 4)), 0x00d4_7800);
+            dialog.custom = false;
+            dialog.system_field = Some(0x00ff_ffff);
+            for surface in surfaces {
+                let card = dialog.panel(0x00f0_f0f0, surface, PanelBorder::Subtle, 8);
+                assert_eq!(dialog.field_on(card.background), 0x00ff_ffff, "{surface:?}");
+            }
+
+            // Dark schemes keep the surface fill, custom or not.
+            let dark = palette(DARK, 0x00d4_7800);
+            let dark_custom = palette((0x0019_1d22, 0x00f0_e8e2, 0x0021_2824), 0x00d4_7800);
+            for palette in [&dark, &dark_custom] {
+                for surface in surfaces {
+                    let card = palette.panel(palette.background, surface, PanelBorder::None, 8);
+                    assert_eq!(palette.field_on(card.background), palette.surface);
+                }
+            }
+            assert_eq!(dark.field_on(0x00ff_ffff), DARK.2);
+
+            // Contrast themes keep the paired system window color.
+            for (window, text) in [(0, 0x00ff_ffff), (0x00ff_ffff, 0)] {
+                let mut contrast_theme = palette((window, text, window), 0x00d4_7800);
+                contrast_theme.high_contrast = true;
+                contrast_theme.dark = false;
+                for card in [0, 0x00ff_ffff, 0x0080_8080] {
+                    assert_eq!(contrast_theme.field_on(card), window);
+                }
+            }
+        }
+
+        #[test]
         fn rounded_elevated_panel_renders_antialiased_corners_without_gdi_allocations() {
             use crate::surfaces::OwnedWindow;
             use windows_sys::core::w;
@@ -4637,7 +4751,11 @@ pub(crate) mod native {
             for tokens in PALETTES {
                 for accent in ACCENTS {
                     let palette = palette(tokens, accent);
-                    for field in [palette.field(), palette.background, palette.surface] {
+                    for field in [
+                        palette.field_on(palette.background),
+                        palette.background,
+                        palette.surface,
+                    ] {
                         let list = palette.list(field);
                         assert!(!list.high_contrast);
                         assert!(
@@ -4685,7 +4803,7 @@ pub(crate) mod native {
             );
 
             let dark = palette(DARK, 0x00d4_7800);
-            let dark_list = dark.list(dark.field());
+            let dark_list = dark.list(dark.field_on(dark.background));
             assert_eq!(
                 dark_list.semantic.pill[CellTone::Positive.index()].fill,
                 color(0x1C, 0x3B, 0x1E)
