@@ -163,15 +163,46 @@ impl TestHost {
         self.finish(work)
     }
 
-    /// Show the window in front and let it paint.
+    /// Show the window without activating it and let it paint. Tests that
+    /// don't read screen pixels use this, so a test run never takes the
+    /// foreground from whatever the user is doing. Focus and activation
+    /// are per thread, so `SetFocus` and `GetFocus` still work on it.
     pub(crate) fn show(&self) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
         // SAFETY: The test window is live on this thread.
+        unsafe { ShowWindow(self.window(), SW_SHOWNOACTIVATE) };
+        self.pump();
+    }
+
+    /// Show the window in front and let it paint, for the ignored tests
+    /// that read the screen's pixels with `screen`. A test process isn't
+    /// the foreground process the user started, so Windows refuses its
+    /// `SetForegroundWindow`; sharing the foreground thread's input state
+    /// for the call lets these opt-in tests take the foreground they need.
+    pub(crate) fn show_in_front(&self) {
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+            SetForegroundWindow, ShowWindow,
+        };
+        let window = self.window();
+        // SAFETY: The test window is live on this thread; the input states
+        // are detached again before returning.
         unsafe {
-            ShowWindow(self.window(), SW_SHOWNORMAL);
-            SetForegroundWindow(self.window());
+            ShowWindow(window, SW_SHOWNORMAL);
+            let current = GetCurrentThreadId();
+            let foreground = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+            let attached = foreground != 0
+                && foreground != current
+                && AttachThreadInput(current, foreground, 1) != 0;
+            BringWindowToTop(window);
+            let raised = SetForegroundWindow(window);
+            if attached {
+                AttachThreadInput(current, foreground, 0);
+            }
+            if raised == 0 {
+                unavailable("Windows refused to bring the test window to the foreground".into());
+            }
         }
         self.pump();
     }
@@ -209,7 +240,10 @@ impl TestHost {
         self.pump();
     }
 
-    /// The client area's pixels as the screen shows them.
+    /// The client area's pixels as the screen shows them. The window must
+    /// be in front (`show_in_front`) and unobscured on an interactive
+    /// desktop; otherwise this panics rather than compare pixels that
+    /// aren't the window's, such as a locked desktop's zeros.
     pub(crate) fn screen(&self) -> (i32, i32, Vec<u32>) {
         use windows_sys::Win32::Foundation::{POINT, RECT};
         use windows_sys::Win32::Graphics::Gdi::{
@@ -227,7 +261,14 @@ impl TestHost {
             GetClientRect(self.window(), &mut client);
             ClientToScreen(self.window(), &mut origin);
             let (width, height) = (client.right.max(1), client.bottom.max(1));
+            self.require_on_screen(origin, width, height);
             let screen = GetDC(std::ptr::null_mut());
+            if screen.is_null() {
+                unavailable(format!(
+                    "GetDC(NULL) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
             let memory = CreateCompatibleDC(screen);
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -250,10 +291,12 @@ impl TestHost {
                 std::ptr::null_mut(),
                 0,
             );
+            assert!(!bitmap.is_null(), "{}", std::io::Error::last_os_error());
             let previous = SelectObject(memory, bitmap);
-            BitBlt(
+            let copied = BitBlt(
                 memory, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY,
             );
+            let copy_error = std::io::Error::last_os_error();
             GdiFlush();
             let pixels =
                 std::slice::from_raw_parts(bits.cast::<u32>(), (width * height) as usize).to_vec();
@@ -261,7 +304,64 @@ impl TestHost {
             crate::native::delete_object(bitmap);
             DeleteDC(memory);
             ReleaseDC(std::ptr::null_mut(), screen);
+            if copied == 0 {
+                unavailable(format!("BitBlt from the screen failed: {copy_error}"));
+            }
+            // Every test window shows controls on a background, so a capture
+            // of one colour is a blank or disconnected desktop.
+            if pixels.iter().all(|&pixel| pixel == pixels[0]) {
+                unavailable(format!(
+                    "the {width}x{height} capture is uniformly {:#010x}",
+                    pixels[0]
+                ));
+            }
             (width, height, pixels)
+        }
+    }
+
+    /// Panic unless the window is the foreground window and its client
+    /// area's corners and centre show it or one of its children, so a
+    /// capture reads the window's own pixels.
+    fn require_on_screen(&self, origin: windows_sys::Win32::Foundation::POINT, w: i32, h: i32) {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, IsChild, WindowFromPoint,
+        };
+        let window = self.window();
+        // SAFETY: These only query window state.
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground != window {
+            unavailable(format!(
+                "the foreground window is {foreground:?} ({}), not the test window {window:?}",
+                class_name(foreground)
+            ));
+        }
+        for (x, y) in [
+            (0, 0),
+            (w - 1, 0),
+            (0, h - 1),
+            (w - 1, h - 1),
+            (w / 2, h / 2),
+        ] {
+            let point = POINT {
+                x: origin.x + x,
+                y: origin.y + y,
+            };
+            // SAFETY: These only query window state.
+            let hit = unsafe { WindowFromPoint(point) };
+            if hit != window && unsafe { IsChild(window, hit) } == 0 {
+                unavailable(format!(
+                    "client point ({x}, {y}) shows window {hit:?} ({}), not the test window {window:?}",
+                    class_name(hit)
+                ));
+            }
+        }
+
+        fn class_name(hwnd: HWND) -> String {
+            let mut class = [0u16; 128];
+            // SAFETY: The buffer's length is passed; a stale handle yields 0.
+            let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+            String::from_utf16_lossy(&class[..len.max(0) as usize])
         }
     }
 
@@ -364,6 +464,11 @@ impl TestHost {
             .map(|&(_, hwnd)| hwnd)
             .collect()
     }
+}
+
+/// Fail a pixel test whose capture can't be the window's own pixels.
+fn unavailable(reason: String) -> ! {
+    panic!("desktop unavailable or window obscured: {reason}")
 }
 
 thread_local! {

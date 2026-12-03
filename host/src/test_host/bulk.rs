@@ -65,6 +65,16 @@ fn timed(host: &mut TestHost, name: &str, edit: impl FnOnce(&mut Commands)) -> W
     work
 }
 
+/// Show the window, in front only when the test reads screen pixels: the
+/// tests that don't must not take the foreground from the user.
+fn show(host: &TestHost, pixels: bool) {
+    if pixels {
+        host.show_in_front();
+    } else {
+        host.show();
+    }
+}
+
 /// Let the deferred paints run, then check the screen matches a repaint
 /// from scratch: nothing the sync suspended or deferred is left stale.
 fn assert_painted(host: &TestHost) {
@@ -121,7 +131,7 @@ fn list_growth(pixels: bool) {
         buttons(c);
     });
     host.resync();
-    host.show();
+    show(&host, pixels);
     host.repaint();
     let before = host.rect(BUTTONS.start);
     let work = timed(&mut host, "bulk list growth", |c| {
@@ -155,10 +165,10 @@ fn bulk_removal_defers_painting() {
 
 // What the deferred paints, the hides and the suspended redraw leave on
 // screen must equal a fresh repaint. Screen pixels need a visible,
-// unobscured window on an interactive desktop, so it is ignored unless
-// asked for, like `scrolled_pixels_match_a_full_repaint`.
+// foreground, unobscured window on an interactive desktop, so it is
+// ignored unless asked for, like `scrolled_pixels_match_a_full_repaint`.
 #[test]
-#[ignore = "needs a visible, unobscured window on an interactive desktop"]
+#[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
 fn bulk_syncs_paint_like_a_fresh_repaint() {
     list_growth(true);
     for (removed, bulk) in [(10, 0), (200, 1)] {
@@ -180,11 +190,16 @@ fn removal(removed: u32, bulk: u64, pixels: bool) {
         buttons(c);
     });
     host.resync();
-    host.show();
+    show(&host, pixels);
     host.repaint();
     let focused = host.handle(BUTTONS.start);
+    // Focus and activation belong to this thread's input queue, so this
+    // works with the window in the background and a user clicking other
+    // windows can't move it.
     // SAFETY: The button is live on this thread.
     unsafe { SetFocus(focused) };
+    // SAFETY: Read this thread's focus.
+    assert_eq!(unsafe { GetFocus() }, focused, "the button takes the focus");
     let before = host.rect(BUTTONS.start);
     let work = timed(&mut host, &format!("removing {removed} panels"), |c| {
         for panel in 0..removed {
@@ -223,7 +238,7 @@ fn clamped_scroll_moves_only_the_changed_controls() {
 
 // What the clamp's scroll leaves on screen must equal a fresh repaint.
 #[test]
-#[ignore = "needs a visible, unobscured window on an interactive desktop"]
+#[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
 fn clamped_scroll_paints_like_a_fresh_repaint() {
     for (name, first) in CLAMPS {
         clamped_scroll(name, first, true);
@@ -249,7 +264,7 @@ fn clamped_scroll(name: &str, first: u32, pixels: bool) {
         }
     });
     host.resync();
-    host.show();
+    show(&host, pixels);
     host.scroll_to(i32::MAX);
     host.repaint();
     let bottom = |host: &TestHost, row: u32| {

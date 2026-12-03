@@ -566,10 +566,10 @@ fn inserting_controls_keeps_the_fresh_mount_z_order() {
 
 // A scroll blits the client pixels and moves the children instead of
 // repainting them, so what it shows must equal a full repaint at the
-// new position. Screen pixels need a visible, unobscured window on an
-// interactive desktop, so it is ignored unless asked for.
+// new position. Screen pixels need a visible, foreground, unobscured
+// window on an interactive desktop, so it is ignored unless asked for.
 #[test]
-#[ignore = "needs a visible, unobscured window on an interactive desktop"]
+#[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
 fn scrolled_pixels_match_a_full_repaint() {
     let mut host = TestHost::mount(LIGHT, |c| {
         column(c, 60);
@@ -577,7 +577,7 @@ fn scrolled_pixels_match_a_full_repaint() {
             .attr(400, "text", Some("Ready"));
     });
     host.resync();
-    host.show();
+    host.show_in_front();
     host.repaint();
     for step in 0..6 {
         assert_eq!(host.scroll_line().get(Op::ScrollWindow), 1);
