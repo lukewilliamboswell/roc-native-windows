@@ -208,14 +208,38 @@ impl Entry {
     }
 
     pub(super) fn read_range(&self, start: u64, len: u64) -> io::Result<Vec<u8>> {
+        self.check_range(start, len)?;
+        let mut data = vec![0; len as usize];
+        self.read_range_into(start, &mut data)?;
+        Ok(data)
+    }
+
+    /// Whether `start..start + len` lies in the file and under the read
+    /// limit, so a caller can check before allocating `len` bytes.
+    pub(super) fn check_range(&self, start: u64, len: u64) -> io::Result<()> {
         if len > MAX_FILE_BYTES || !start.checked_add(len).is_some_and(|end| end <= self.size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "file range is outside the supported bounds",
             ));
         }
+        Ok(())
+    }
+
+    /// Fill `out` from `start`. A Roc worker reads straight into the list
+    /// it hands back, so a read costs one buffer of its size rather than a
+    /// growing `Vec` plus a copy of it.
+    pub(super) fn read_range_into(&self, start: u64, out: &mut [u8]) -> io::Result<()> {
+        self.check_range(start, out.len() as u64)?;
         let mut file = self.lock_file()?;
-        read_range(&mut file, start, len)
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(out).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(error.kind(), "file changed while being read")
+            } else {
+                error
+            }
+        })
     }
 
     pub(super) fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {

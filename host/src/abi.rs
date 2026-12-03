@@ -46,6 +46,32 @@ impl RocListWith<u8, false> {
         }
     }
 
+    /// A list of `len` bytes written in place by `fill`, or empty when
+    /// `fill` fails. Saves the copy `owned_bytes` makes of a host buffer.
+    pub(crate) fn owned_filled(len: usize, fill: impl FnOnce(&mut [u8]) -> bool) -> Self {
+        if len == 0 {
+            return Self::EMPTY;
+        }
+        // SAFETY: Allocated space covers the refcount plus the entire list.
+        // The bytes are zeroed before `fill` sees them, and a failed fill
+        // frees the allocation it was given before anything else holds it.
+        unsafe {
+            let base = roc_alloc(WORD + len, WORD);
+            let elements = base.cast::<u8>().add(WORD);
+            elements.write_bytes(0, len);
+            if !fill(slice::from_raw_parts_mut(elements, len)) {
+                roc_dealloc(base, WORD);
+                return Self::EMPTY;
+            }
+            base.cast::<usize>().write(1);
+            Self {
+                elements,
+                length: len,
+                capacity_or_alloc_ptr: len << 1,
+            }
+        }
+    }
+
     pub(crate) fn owned_handles(handles: &[u64]) -> Self {
         if handles.is_empty() {
             return Self::EMPTY;

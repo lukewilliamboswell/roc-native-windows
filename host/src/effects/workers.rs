@@ -202,10 +202,10 @@ extern "C" fn roc_task_size(token: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_read(token: u64, start: u64, len: u64) -> RocList {
-    let bytes = entry(token)
-        .and_then(|file| file.read_range(start, len).ok())
-        .unwrap_or_default();
-    RocList::owned_bytes(&bytes)
+    let Some(file) = entry(token).filter(|file| file.check_range(start, len).is_ok()) else {
+        return RocList::EMPTY;
+    };
+    RocList::owned_filled(len as usize, |out| file.read_range_into(start, out).is_ok())
 }
 
 #[unsafe(no_mangle)]
@@ -260,13 +260,15 @@ extern "C" fn roc_task_open(
     })
 }
 
+const MAX_BUILDER_BYTES: usize = 64 << 20;
+
 fn append(token: u64, bytes: &[u8]) -> u8 {
     WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
         let Some(Resource::Builder { data, .. }) = worker.get_mut(&token) else {
             return 2;
         };
-        if data.len().saturating_add(bytes.len()) > 64 << 20 {
+        if data.len().saturating_add(bytes.len()) > MAX_BUILDER_BYTES {
             return 1;
         }
         data.extend(bytes);
@@ -285,10 +287,26 @@ extern "C" fn roc_task_append(token: u64, bytes: RocList) -> u8 {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_append_file(token: u64, file: u64, start: u64, len: u64) -> u8 {
-    let Some(data) = entry(file).and_then(|file| file.read_range(start, len).ok()) else {
+    let Some(file) = entry(file).filter(|file| file.check_range(start, len).is_ok()) else {
         return 2;
     };
-    append(token, &data)
+    // Read straight onto the builder's tail rather than through a copy.
+    WORKER.with(|worker| {
+        let mut worker = worker.borrow_mut();
+        let Some(Resource::Builder { data, .. }) = worker.get_mut(&token) else {
+            return 2;
+        };
+        let at = data.len();
+        if at.saturating_add(len as usize) > MAX_BUILDER_BYTES {
+            return 1;
+        }
+        data.resize(at + len as usize, 0);
+        if file.read_range_into(start, &mut data[at..]).is_err() {
+            data.truncate(at);
+            return 2;
+        }
+        0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -308,4 +326,43 @@ extern "C" fn roc_task_finish(token: u64, destination: u64) -> u8 {
         worker.insert(destination, Resource::File(file));
         0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hold(resource: Resource) -> u64 {
+        let token = files::next_token();
+        WORKER.with(|worker| worker.borrow_mut().insert(token, resource));
+        token
+    }
+
+    #[test]
+    fn worker_reads_fill_lists_and_builders_in_place() {
+        let source = Entry::temporary("in.bin", "application/octet-stream", b"0123456789")
+            .expect("temporary file");
+        let file = hold(Resource::File(source));
+
+        let read = roc_task_read(file, 2, 5);
+        assert_eq!(read.bytes(), b"23456");
+        // SAFETY: The host owns the only reference to the list it made.
+        unsafe { read.release_bytes() };
+        for (start, len) in [(8, 5), (u64::MAX, 2)] {
+            assert!(roc_task_read(file, start, len).bytes().is_empty());
+        }
+
+        let builder = hold(Resource::Builder {
+            name: "out.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: b"ab".to_vec(),
+        });
+        assert_eq!(roc_task_append_file(builder, file, 7, 3), 0);
+        assert_eq!(roc_task_append_file(builder, file, 9, 2), 2);
+        WORKER.with(|worker| match worker.borrow().get(&builder) {
+            Some(Resource::Builder { data, .. }) => assert_eq!(data, b"ab789"),
+            _ => panic!("the builder is gone"),
+        });
+        WORKER.with(|worker| worker.borrow_mut().clear());
+    }
 }
