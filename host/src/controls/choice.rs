@@ -398,16 +398,15 @@ impl Choices {
         impl Drop for RedrawGuard {
             fn drop(&mut self) {
                 if self.1 {
-                    // SAFETY: Re-enable painting on the live choice control on this thread.
-                    unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+                    crate::native::set_redraw(self.0, true);
                     crate::native::invalidate(self.0, false);
                 }
             }
         }
         let _redraw = RedrawGuard(hwnd, bulk);
         if bulk {
-            // SAFETY: Suppress per-item repaints during bulk inserts/deletes.
-            unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+            // Suppress per-item repaints during bulk inserts/deletes.
+            crate::native::set_redraw(hwnd, false);
             let inserts: usize = edits
                 .iter()
                 .filter(|edit| matches!(edit, Edit::Insert(_)))

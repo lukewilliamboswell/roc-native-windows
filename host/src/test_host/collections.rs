@@ -246,6 +246,74 @@ fn one_cell_change_measures_one_cell() {
     ]);
 }
 
+// observatory: rewriting many cells of an auto column with a few
+// repeated values (a status, a date) measured every written cell.
+// Measured rewriting 200 cells cycling three strings: 200 texts beyond
+// a re-sync. Budget: one per distinct string.
+#[test]
+fn repeated_cell_values_are_measured_once() {
+    const VALUES: [&str; 3] = ["Pending", "Shipped", "Delivered"];
+    let mut list = Report::default();
+    let mut host = mount(|c, ids| list = report(c, ids, "ui-list-view", 200, 3));
+    host.apply(|c| {
+        for (row, texts) in list.texts.iter().enumerate() {
+            c.set_text(texts[1], VALUES[row % 3]);
+        }
+    });
+    let base = host.resync().get(Op::MeasureText);
+    let work = host.apply(|c| {
+        for (row, texts) in list.texts.iter().enumerate() {
+            c.set_text(texts[1], VALUES[(row + 1) % 3]);
+        }
+    });
+    let extra = work.get(Op::MeasureText).saturating_sub(base);
+    assert!(
+        extra <= 3,
+        "measured {extra} texts beyond a re-sync\n{work}"
+    );
+    work.at_most(&[
+        (Op::ListSetText, 200),
+        (Op::ListInsert, 0),
+        (Op::ListDelete, 0),
+    ]);
+}
+
+// observatory: hundreds of cell rewrites with a few inserts never
+// suspended redraw, because only inserts and deletes counted towards a
+// bulk change, so each LVM_SETITEMTEXTW repainted its row. Measured
+// with 150x3, every cell rewritten and five rows inserted: set-redraw=0.
+// Budget: redraw off and on once, one whole invalidation and no
+// per-row invalidation.
+#[test]
+fn many_cell_rewrites_suspend_redraw() {
+    let mut list = Report::default();
+    let mut ids = Ids::default();
+    let mut host = mount(|c, more| {
+        list = report(c, more, "ui-list-view", 150, 3);
+        ids = Ids(more.0);
+    });
+    let work = host.apply(|c| {
+        for (row, texts) in list.texts.iter().enumerate() {
+            for (column, &text) in texts.iter().enumerate() {
+                c.set_text(text, &format!("Rewritten {row} {column}"));
+            }
+        }
+        for extra in 0..5 {
+            let (row, _) = report_row(c, &mut ids, list.id, false, 900 + extra, 3);
+            c.attr(row, "list-key", Some(&format!("new{extra}")))
+                .move_before(row, list.rows[extra * 20]);
+        }
+    });
+    work.at_most(&[(Op::ListInsert, 5), (Op::ListDelete, 0)]);
+    assert!(work.get(Op::ListSetText) >= 450, "{work}");
+    let redraws = messages_to(&host, Op::SetRedraw, list.id);
+    assert_eq!(redraws, 2, "redraw was toggled {redraws} times\n{work}");
+    let partial = messages_to(&host, Op::InvalidateRect, list.id);
+    assert_eq!(partial, 0, "{work}");
+    let whole = messages_to(&host, Op::Invalidate, list.id);
+    assert!(whole <= 1, "the list was invalidated {whole} times\n{work}");
+}
+
 // data-2: remounting a row with the same key and text re-measured
 // everything, because row equality included the wire mount keys.
 // Measured with 400x3: 1203 texts beyond a re-sync. Budget: none.
@@ -313,6 +381,24 @@ fn inserting_one_row_inserts_one_row() {
         (Op::ListDelete, 0),
         (Op::ListSetText, 2),
     ]);
+}
+
+// observatory: a bulk option change turns redraw off and on once, and
+// a small one leaves it alone.
+#[test]
+fn bulk_option_edits_suspend_redraw_once() {
+    let mut options = (0, Vec::new());
+    let mut host = mount(|c, ids| options = choices(c, ids, "ui-combo-box", 40));
+    host.apply(|c| {
+        for (index, &node) in options.1.iter().enumerate() {
+            c.attr(node, "label", Some(&format!("Renamed {index}")));
+        }
+    });
+    assert_eq!(messages_to(&host, Op::SetRedraw, options.0), 2);
+    host.apply(|c| {
+        c.attr(options.1[3], "label", Some("Once more"));
+    });
+    assert_eq!(messages_to(&host, Op::SetRedraw, options.0), 0);
 }
 
 // data-7: moving the first option to the end deleted and re-inserted

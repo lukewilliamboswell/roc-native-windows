@@ -678,9 +678,7 @@ mod native {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{GetDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SelectObject};
     use windows_sys::Win32::UI::Controls::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, SendMessageW, WM_SETREDRAW,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SendMessageW};
 
     pub(crate) const HEADER_DIP: i32 = 32;
 
@@ -731,6 +729,8 @@ mod native {
         /// Client width last used for flex column distribution.
         last_client_width: Option<i32>,
         measured: Measured,
+        /// Text widths by string, so repeated cell values are measured once.
+        text_widths: TextWidths,
         /// Each mounted row's index by its element.
         rows_at: HashMap<Key, usize>,
         /// Each mounted row's index by its key, for O(1) duplicate and selection lookups.
@@ -811,26 +811,79 @@ mod native {
         }
     }
 
+    /// The most strings `TextWidths` remembers before it starts again.
+    const TEXT_WIDTHS_LIMIT: usize = 4096;
+
+    /// Measured text widths by string for one font and DPI, so a value
+    /// repeated across cells (a status, a date) is measured once. Widths
+    /// are the bare text; a pill's padding is added on top.
+    #[derive(Default)]
+    struct TextWidths {
+        font: Option<(usize, u32)>,
+        plain: HashMap<String, i32>,
+        tabular: HashMap<String, i32>,
+    }
+
+    impl TextWidths {
+        /// Forget every width unless they were measured with `font` at `dpi`.
+        fn use_font(&mut self, font: HFONT, dpi: u32) {
+            let key = Some((font as usize, dpi));
+            if self.font != key {
+                self.font = key;
+                self.plain.clear();
+                self.tabular.clear();
+            }
+        }
+
+        fn get(&self, text: &str, tabular: bool) -> Option<i32> {
+            if tabular {
+                self.tabular.get(text).copied()
+            } else {
+                self.plain.get(text).copied()
+            }
+        }
+
+        fn remember(&mut self, text: &str, tabular: bool, width: i32) {
+            let widths = if tabular {
+                &mut self.tabular
+            } else {
+                &mut self.plain
+            };
+            // Stay bounded: a list of unique values starts over rather
+            // than holding every string it has ever shown.
+            if widths.len() >= TEXT_WIDTHS_LIMIT {
+                widths.clear();
+            }
+            widths.insert(text.to_owned(), width);
+        }
+    }
+
     /// The list's DC with its font selected, acquired on the first
     /// measurement and released on drop.
-    struct Measure {
+    struct Measure<'a> {
         hwnd: HWND,
         font: HFONT,
         dc: HDC,
         original: HGDIOBJ,
+        known: &'a mut TextWidths,
     }
 
-    impl Measure {
-        fn new(hwnd: HWND, font: HFONT) -> Self {
+    impl<'a> Measure<'a> {
+        fn new(hwnd: HWND, font: HFONT, dpi: u32, known: &'a mut TextWidths) -> Self {
+            known.use_font(font, dpi);
             Self {
                 hwnd,
                 font,
                 dc: null_mut(),
                 original: null_mut(),
+                known,
             }
         }
 
         fn width(&mut self, text: &str, tabular: bool) -> Result<i32> {
+            if let Some(width) = self.known.get(text, tabular) {
+                return Ok(width);
+            }
             if self.dc.is_null() {
                 // SAFETY: This window lives on the calling thread. The font
                 // outlives the measurement and drop restores the original.
@@ -842,11 +895,13 @@ mod native {
                     self.original = SelectObject(self.dc, self.font);
                 }
             }
-            Ok(if tabular {
+            let width = if tabular {
                 crate::style::native::tabular_text_width(self.dc, text)
             } else {
                 text_width(self.dc, text)
-            })
+            };
+            self.known.remember(text, tabular, width);
+            Ok(width)
         }
 
         fn cell_width(&mut self, text: &str, pill: bool, tabular: bool, dpi: u32) -> Result<i32> {
@@ -874,7 +929,7 @@ mod native {
         }
     }
 
-    impl Drop for Measure {
+    impl Drop for Measure<'_> {
         fn drop(&mut self) {
             if !self.dc.is_null() {
                 // SAFETY: The DC was acquired from this window on this thread.
@@ -1264,14 +1319,17 @@ mod native {
             // Keep the measured widths in step with each native change, so
             // only written cells are measured again.
             let incremental = self.measured.font == Some((font as usize, dpi));
-            let mut measure = Measure::new(hwnd, font);
+            let mut measure = Measure::new(hwnd, font, dpi, &mut self.text_widths);
             let desired = &self.items;
             let has_clear = plan.iter().any(|change| matches!(change, Change::Clear));
             let structural_edits = plan
                 .iter()
                 .filter(|change| matches!(change, Change::Delete(_) | Change::Insert(_)))
                 .count();
-            let bulk_redraw = structural_edits > 8 || (has_clear && desired.rows.len() > 8);
+            // Any change of more than a few rows or cells repaints once at
+            // the end rather than once per native message: each
+            // LVM_SETITEMTEXTW invalidates its row as much as an insert does.
+            let bulk_redraw = plan.len() > 8 || (has_clear && desired.rows.len() > 8);
             let bulk_measure = incremental && structural_edits > 8 && !has_clear;
             if bulk_measure {
                 let old_mid_widths: Vec<Vec<i32>> = self
@@ -1311,16 +1369,18 @@ mod native {
             impl Drop for RedrawGuard {
                 fn drop(&mut self) {
                     if self.1 {
-                        // SAFETY: Re-enable painting on the live ListView on this thread.
-                        unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+                        // TODO(observatory): this repaints before `arrange`
+                        // moves and resizes the list. Deferring the re-enable
+                        // until the list is placed needs a view hook.
+                        crate::native::set_redraw(self.0, true);
                         crate::native::invalidate(self.0, false);
                     }
                 }
             }
             let _redraw = RedrawGuard(hwnd, bulk_redraw);
             if bulk_redraw {
-                // SAFETY: Suppress per-row repaints during bulk inserts/deletes.
-                unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+                // Suppress per-row repaints during the bulk change.
+                crate::native::set_redraw(hwnd, false);
                 if desired.rows.len() > old_len {
                     // SAFETY: Pre-allocate ListView storage for the target row count.
                     unsafe {
@@ -1514,7 +1574,10 @@ mod native {
         pub(crate) fn measure(&mut self, hwnd: HWND, font: HFONT, dpi: u32) -> Result<()> {
             self.sync_density(hwnd, dpi, self.density);
             let columns = &self.items.columns;
-            let mut measure = Measure::new(hwnd, font);
+            // A font or DPI change can hand back a recycled font handle, so
+            // a full measurement never trusts widths from before it.
+            self.text_widths = TextWidths::default();
+            let mut measure = Measure::new(hwnd, font, dpi, &mut self.text_widths);
             let mut measured = Measured {
                 font: Some((font as usize, dpi)),
                 headings: columns
