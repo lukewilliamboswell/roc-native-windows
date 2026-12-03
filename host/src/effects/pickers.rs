@@ -565,69 +565,232 @@ mod tests {
         assert_eq!(std::fs::read(real).unwrap(), b"original");
     }
 
+    /// How the test's own event sink resolves one Show.
+    #[derive(Clone, Copy)]
+    enum Act {
+        /// Press the dialog's OK button once it has opened its folder.
+        Confirm,
+        /// Press OK, then answer the overwrite confirmation it raises.
+        ConfirmAnswering(i32),
+        /// Close the dialog from inside its first event, as a user cancel.
+        Cancel,
+    }
+
+    const CONFIRM_SAVE_AS: &str = "Confirm Save As";
+
+    /// Drives a Common Item Dialog through its own event sink instead of a
+    /// person: the first OnFolderChange means the dialog is live, so the sink
+    /// either closes it as cancelled or posts OK to the window the dialog
+    /// itself reports. A watchdog closes anything still open on this thread
+    /// after a deadline, so the test fails rather than waiting for a human.
+    #[implement(IFileDialogEvents)]
+    struct Automation {
+        act: Act,
+        started: std::cell::Cell<bool>,
+        window: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IFileDialogEvents_Impl for Automation_Impl {
+        fn OnFileOk(&self, _: Ref<IFileDialog>) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnFolderChanging(
+            &self,
+            _: Ref<IFileDialog>,
+            _: Ref<IShellItem>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnFolderChange(&self, dialog: Ref<IFileDialog>) -> windows::core::Result<()> {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, PostMessageW, WM_COMMAND};
+
+            if self.started.replace(true) {
+                return Ok(());
+            }
+            let dialog = dialog.ok()?;
+            let window = dialog_owner(dialog, std::ptr::null_mut());
+            self.window
+                .store(window as isize, std::sync::atomic::Ordering::SeqCst);
+            match self.act {
+                // SAFETY: The Shell documents Close from inside event handlers.
+                Act::Cancel => unsafe { dialog.Close(HRESULT::from_win32(ERROR_CANCELLED)) },
+                Act::Confirm | Act::ConfirmAnswering(_) => {
+                    // SAFETY: The window is the live dialog that raised this
+                    // event; the posted OK runs after the handler returns.
+                    unsafe { PostMessageW(window, WM_COMMAND, IDOK as usize, 0) };
+                    Ok(())
+                }
+            }
+        }
+
+        fn OnSelectionChange(&self, _: Ref<IFileDialog>) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnShareViolation(
+            &self,
+            _: Ref<IFileDialog>,
+            _: Ref<IShellItem>,
+        ) -> windows::core::Result<FDE_SHAREVIOLATION_RESPONSE> {
+            Ok(FDESVR_DEFAULT)
+        }
+
+        fn OnTypeChange(&self, _: Ref<IFileDialog>) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnOverwrite(
+            &self,
+            _: Ref<IFileDialog>,
+            _: Ref<IShellItem>,
+        ) -> windows::core::Result<FDE_OVERWRITE_RESPONSE> {
+            Ok(FDEOR_DEFAULT)
+        }
+    }
+
+    fn window_title(window: HWND) -> String {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+
+        let mut buffer = [0u16; 128];
+        // SAFETY: The buffer length is passed with the buffer.
+        let count = unsafe { GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
+        String::from_utf16_lossy(&buffer[..count.max(0) as usize])
+    }
+
+    /// Visible top-level windows of one thread, owned popups included.
+    fn thread_windows(thread: u32) -> Vec<HWND> {
+        use windows_sys::Win32::Foundation::LPARAM;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible};
+
+        unsafe extern "system" fn collect(window: HWND, found: LPARAM) -> i32 {
+            // SAFETY: `found` is the vector borrowed for this enumeration.
+            unsafe {
+                if IsWindowVisible(window) != 0 {
+                    (*(found as *mut Vec<HWND>)).push(window);
+                }
+            }
+            1
+        }
+        let mut found = Vec::new();
+        // SAFETY: The callback only appends to `found`, which outlives the call.
+        unsafe { EnumThreadWindows(thread, Some(collect), &mut found as *mut _ as LPARAM) };
+        found
+    }
+
+    /// Shows `dialog` with the production sink and resolves it unattended.
+    fn drive(dialog: &IFileDialog, kind: Kind, act: Act) -> Option<Choice> {
+        use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IDCANCEL, IDNO, IsWindow, PostMessageW, WM_CLOSE, WM_COMMAND,
+        };
+
+        const DEADLINE: Duration = Duration::from_secs(30);
+        // SAFETY: GetCurrentThreadId has no preconditions.
+        let thread = unsafe { GetCurrentThreadId() };
+        let window = Arc::new(AtomicIsize::new(0));
+        let sink: IFileDialogEvents = Automation {
+            act,
+            started: std::cell::Cell::new(false),
+            window: Arc::clone(&window),
+        }
+        .into();
+        let fired = Arc::new(AtomicBool::new(false));
+        let (done, finished) = mpsc::channel::<()>();
+        let helper = {
+            let fired = Arc::clone(&fired);
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + DEADLINE;
+                let finished_by = |until: Instant| {
+                    !matches!(
+                        finished.recv_timeout(until.saturating_duration_since(Instant::now())),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    )
+                };
+                if let Act::ConfirmAnswering(answer) = act {
+                    // The overwrite prompt is a modal message box owned by the
+                    // dialog on the test thread, titled by this module.
+                    let confirm = loop {
+                        if let Some(confirm) = thread_windows(thread)
+                            .into_iter()
+                            .find(|&found| window_title(found) == CONFIRM_SAVE_AS)
+                        {
+                            break Some(confirm);
+                        }
+                        if Instant::now() >= deadline
+                            || finished_by(Instant::now() + Duration::from_millis(20))
+                        {
+                            break None;
+                        }
+                    };
+                    if let Some(confirm) = confirm {
+                        // SAFETY: The box belongs to this test's Save As flow.
+                        unsafe { PostMessageW(confirm, WM_COMMAND, answer as usize, 0) };
+                        if answer == IDNO {
+                            // Declining keeps Save As open; cancel it once the
+                            // prompt has returned to the dialog.
+                            // SAFETY: IsWindow only inspects the handle.
+                            while unsafe { IsWindow(confirm) } != 0 && Instant::now() < deadline {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            let dialog = window.load(Ordering::SeqCst) as HWND;
+                            // SAFETY: The dialog window reported itself above.
+                            unsafe { PostMessageW(dialog, WM_COMMAND, IDCANCEL as usize, 0) };
+                        }
+                    }
+                }
+                if finished_by(deadline) {
+                    return;
+                }
+                fired.store(true, Ordering::SeqCst);
+                loop {
+                    for open in thread_windows(thread) {
+                        // SAFETY: Only this test's dialogs live on its thread;
+                        // an overwrite prompt has no Cancel, so it gets No.
+                        unsafe {
+                            if window_title(open) == CONFIRM_SAVE_AS {
+                                PostMessageW(open, WM_COMMAND, IDNO as usize, 0);
+                            } else {
+                                PostMessageW(open, WM_COMMAND, IDCANCEL as usize, 0);
+                                PostMessageW(open, WM_CLOSE, 0, 0);
+                            }
+                        }
+                    }
+                    if finished_by(Instant::now() + Duration::from_millis(500)) {
+                        return;
+                    }
+                }
+            })
+        };
+        // SAFETY: The test sink lives through Show and is unadvised after it.
+        let cookie = unsafe { dialog.Advise(&sink) }.unwrap();
+        let shown = show(std::ptr::null_mut(), dialog, kind);
+        drop(done);
+        helper.join().unwrap();
+        // SAFETY: The cookie came from Advise on this dialog.
+        unsafe { dialog.Unadvise(cookie) }.unwrap();
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "the Common Item Dialog was still open after {DEADLINE:?}; the watchdog closed it"
+        );
+        shown.unwrap()
+    }
+
     #[test]
-    #[ignore = "needs an interactive Windows desktop"]
+    #[ignore = "opens real Shell dialogs, which need an interactive desktop session"]
     fn common_item_dialog_confirms_and_cancels_through_the_shell() {
         use std::io::Write;
         use std::os::windows::ffi::OsStrExt;
-        use std::time::{Duration, Instant};
         use windows::Win32::UI::Shell::SHCreateItemFromParsingName;
         use windows::core::w;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            FindWindowW, IDCANCEL, IDNO, IDOK, IsWindow, PostMessageW, WM_CLOSE, WM_COMMAND,
-        };
-
-        fn wait_for_window(title: PCWSTR) -> HWND {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                // SAFETY: Title points at a static NUL-terminated string.
-                let window = unsafe { FindWindowW(std::ptr::null(), title.0) };
-                if !window.is_null() || Instant::now() >= deadline {
-                    return window;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-
-        fn press(title: &'static [u16], command: i32, followup: Option<i32>) {
-            let title = PCWSTR(title.as_ptr());
-            let window = wait_for_window(title);
-            assert!(!window.is_null(), "common item dialog did not appear");
-            // SAFETY: Only standard command IDs are posted to the test dialog.
-            assert_ne!(
-                unsafe { PostMessageW(window, WM_COMMAND, command as usize, 0) },
-                0
-            );
-            if let Some(answer) = followup {
-                let confirm = wait_for_window(w!("Confirm Save As"));
-                if confirm.is_null() {
-                    // SAFETY: Close the test dialog so failed automation cannot hang Show.
-                    unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
-                    panic!("owned overwrite confirmation did not appear");
-                }
-                // SAFETY: The confirm window belongs to this test's Save As flow.
-                assert_ne!(
-                    unsafe { PostMessageW(confirm, WM_COMMAND, answer as usize, 0) },
-                    0
-                );
-                if answer == IDNO {
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    // SAFETY: IsWindow only checks the handle obtained above.
-                    while unsafe { IsWindow(confirm) } != 0 && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    // SAFETY: No should leave the original Save As dialog open.
-                    assert_ne!(
-                        unsafe { PostMessageW(window, WM_COMMAND, IDCANCEL as usize, 0) },
-                        0
-                    );
-                }
-            }
-        }
+        use windows_sys::Win32::UI::WindowsAndMessaging::IDNO;
 
         const TITLE: PCWSTR = w!("Roc native picker contract");
-        let title = unsafe { TITLE.as_wide() };
-        let owner = std::ptr::null_mut();
         let scratch = Scratch::new();
         let file = scratch.0.join("chosen.txt");
         std::fs::write(&file, b"chosen").unwrap();
@@ -651,9 +814,7 @@ mod tests {
             native.SetTitle(TITLE).unwrap();
             native.SetFolder(&folder).unwrap();
             native.SetFileName(w!("chosen.txt")).unwrap();
-            let click = std::thread::spawn(move || press(title, IDOK, None));
-            let choice = show(owner, &native, Kind::Open).unwrap();
-            click.join().unwrap();
+            let choice = drive(&native, Kind::Open, Act::Confirm);
             let Some(Choice::Open(opened)) = choice else {
                 panic!("Open did not return the confirmed selection");
             };
@@ -665,27 +826,35 @@ mod tests {
             let moved = scratch.0.join("moved-folder");
             std::fs::create_dir(&selected).unwrap();
             std::fs::write(selected.join("proof.txt"), b"confirmed").unwrap();
-            let native: IFileOpenDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).unwrap();
-            native
-                .SetOptions(native.GetOptions().unwrap() | COMMON_OPTIONS | FOS_PICKFOLDERS)
-                .unwrap();
-            const FOLDER_TITLE: PCWSTR = w!("Roc native folder picker contract");
-            let folder_title = FOLDER_TITLE.as_wide();
-            native.SetTitle(FOLDER_TITLE).unwrap();
-            native.SetFolder(&folder).unwrap();
-            native.SetFileName(w!("selected-folder")).unwrap();
-            let click = std::thread::spawn(move || press(folder_title, IDCANCEL, None));
-            assert!(show(owner, &native, Kind::Folder).unwrap().is_none());
-            click.join().unwrap();
+            // OK with a subfolder name typed navigates into it instead of
+            // choosing it, so open the dialog inside the folder to choose:
+            // OK with an empty name then picks the current folder. Each Show
+            // gets a fresh dialog, as in production.
+            let wide = selected
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>();
+            let chosen: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).unwrap();
+            let folder_dialog = || -> IFileOpenDialog {
+                let native: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).unwrap();
+                native
+                    .SetOptions(native.GetOptions().unwrap() | COMMON_OPTIONS | FOS_PICKFOLDERS)
+                    .unwrap();
+                native
+                    .SetTitle(w!("Roc native folder picker contract"))
+                    .unwrap();
+                native.SetFolder(&chosen).unwrap();
+                native
+            };
+            assert!(drive(&folder_dialog(), Kind::Folder, Act::Cancel).is_none());
 
-            let click = std::thread::spawn(move || press(folder_title, IDOK, None));
-            let choice = show(owner, &native, Kind::Folder).unwrap();
-            click.join().unwrap();
+            let choice = drive(&folder_dialog(), Kind::Folder, Act::Confirm);
             let Some(Choice::Folder(Some(entry))) = choice else {
                 panic!("Folder picker did not retain the confirmed directory");
             };
-            drop(native);
             std::fs::rename(&selected, &moved).unwrap();
             std::fs::create_dir(&selected).unwrap();
             std::fs::write(selected.join("proof.txt"), b"substitute").unwrap();
@@ -703,27 +872,35 @@ mod tests {
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].read_range(0, 9).unwrap(), b"confirmed");
 
-            let native: IFileDialog =
-                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).unwrap();
-            native
-                .SetOptions(COMMON_OPTIONS | FOS_NOTESTFILECREATE)
-                .unwrap();
-            native.SetTitle(TITLE).unwrap();
-            native.SetFolder(&folder).unwrap();
-            native.SetFileName(w!("chosen.txt")).unwrap();
-            let click = std::thread::spawn(move || press(title, IDCANCEL, None));
-            assert!(show(owner, &native, Kind::Save).unwrap().is_none());
-            click.join().unwrap();
+            let save_dialog = |name: PCWSTR| -> IFileDialog {
+                let native: IFileDialog =
+                    CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).unwrap();
+                native
+                    .SetOptions(COMMON_OPTIONS | FOS_NOTESTFILECREATE)
+                    .unwrap();
+                native.SetTitle(TITLE).unwrap();
+                native.SetFolder(&folder).unwrap();
+                native.SetFileName(name).unwrap();
+                native
+            };
+            assert!(drive(&save_dialog(w!("chosen.txt")), Kind::Save, Act::Cancel).is_none());
             assert_eq!(std::fs::read(&file).unwrap(), b"chosen");
 
-            let click = std::thread::spawn(move || press(title, IDOK, Some(IDNO)));
-            assert!(show(owner, &native, Kind::Save).unwrap().is_none());
-            click.join().unwrap();
+            assert!(
+                drive(
+                    &save_dialog(w!("chosen.txt")),
+                    Kind::Save,
+                    Act::ConfirmAnswering(IDNO),
+                )
+                .is_none()
+            );
             assert_eq!(std::fs::read(&file).unwrap(), b"chosen");
 
-            let click = std::thread::spawn(move || press(title, IDOK, Some(IDYES)));
-            let choice = show(owner, &native, Kind::Save).unwrap();
-            click.join().unwrap();
+            let choice = drive(
+                &save_dialog(w!("chosen.txt")),
+                Kind::Save,
+                Act::ConfirmAnswering(IDYES),
+            );
             let Some(Choice::Save(destination)) = choice else {
                 panic!("Save As did not return the confirmed destination");
             };
@@ -733,10 +910,7 @@ mod tests {
             drop(output);
             drop(destination);
             assert_eq!(std::fs::read(file).unwrap(), b"updated");
-            native.SetFileName(w!("new.txt")).unwrap();
-            let click = std::thread::spawn(move || press(title, IDOK, None));
-            let choice = show(owner, &native, Kind::Save).unwrap();
-            click.join().unwrap();
+            let choice = drive(&save_dialog(w!("new.txt")), Kind::Save, Act::Confirm);
             let Some(Choice::Save(destination)) = choice else {
                 panic!("Save As did not return the confirmed destination");
             };
