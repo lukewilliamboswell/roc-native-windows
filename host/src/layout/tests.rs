@@ -1506,6 +1506,78 @@ fn column_align_positions_and_stretches_children() {
     }
 }
 
+// A row's container child that fills whatever width it gets, such as a
+// column of texts beside an icon or a row around a stretched field, used
+// to reserve the row's whole width, so the row always stacked as a
+// column, even with `stack_below` 0 and plenty of room. It now shares the
+// leftover width like a flex control, and the row stacks only when that
+// leftover would be narrower than a flex control's minimum.
+#[test]
+fn a_row_keeps_a_filling_container_beside_its_siblings() {
+    let stack = |key, parent, row| Spec {
+        key,
+        parent,
+        shape: Shape::Stack {
+            row,
+            padding: Edges::uniform(0),
+            spacing: 8,
+            stack_below: 0,
+            align: Align::Start,
+            justify: Justify::Start,
+        },
+    };
+    let leaf = |key, parent, natural, caption: &str, flex| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Leaf {
+            natural,
+            caption: caption.into(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex,
+            font: Font(1),
+        },
+    };
+    let text = Natural::Text { ellipsize: false };
+    let titles = vec![
+        stack(0, None, true),
+        leaf(1, 0, text, "Name", false),
+        stack(2, Some(0), false),
+        leaf(3, 2, text, "Title", false),
+        leaf(4, 2, text, "Subtitle", false),
+    ];
+    let field = vec![
+        stack(0, None, true),
+        leaf(1, 0, text, "Name", false),
+        stack(2, Some(0), true),
+        leaf(3, 2, Natural::Field, "", true),
+        leaf(4, 2, Natural::Button { icon: 0 }, "Browse", false),
+    ];
+    // "Name" is 24 pixels wide in the fixed-pitch font, then 8 of spacing.
+    for (specs, last_right) in [(titles, 600), (field, 600)] {
+        let tree = Tree::build(&specs);
+        let case = Case {
+            width: 600,
+            dpi: 96,
+        };
+        let (_, placements, frames, _) = optimised(&tree, case);
+        let mode = |key| frames.iter().find(|f| f.key == key).unwrap().mode;
+        assert_eq!(mode(0), Mode::Row, "{placements:?}");
+        let at = |key| placements.iter().find(|p| p.key == key).unwrap();
+        assert_eq!((at(1).x, at(1).y), (0, 0));
+        assert_eq!((at(3).x, at(3).y), (32, 0), "{placements:?}");
+        assert_eq!(at(4).x + at(4).width, last_right, "{placements:?}");
+        check(&tree, case).unwrap();
+        // Too narrow for "Name" beside a 44-pixel share, it still stacks.
+        let narrow = Case { width: 60, dpi: 96 };
+        let (_, _, frames, _) = optimised(&tree, narrow);
+        let mode = |key| frames.iter().find(|f| f.key == key).unwrap().mode;
+        assert_eq!(mode(0), Mode::Column);
+        check(&tree, narrow).unwrap();
+    }
+}
+
 // A column whose flex child grows into the available height was first
 // measured without one, and that measurement claimed its height held at
 // any available height. Measured again inside a split pane's row, the

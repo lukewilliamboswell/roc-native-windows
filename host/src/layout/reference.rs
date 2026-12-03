@@ -5,9 +5,9 @@
 //! It is the specification the optimised layout must match exactly.
 
 use super::{
-    Align, Detail, Edges, Font, GridColumns, HeightSpec, Item, Justify, Leaf, Measure, Natural,
-    Placement, ScrollAxis, SizeSpec, Slot, Source, Stretch, TextId, distribute_flex_widths,
-    info_bar_metrics, justify_offsets, scale, switch_width,
+    Align, Detail, Edges, FILL_PROBE, Font, GridColumns, HeightSpec, Item, Justify, Leaf, Measure,
+    Natural, Placement, ScrollAxis, SizeSpec, Slot, Source, Stretch, TextId,
+    distribute_flex_widths, info_bar_metrics, justify_offsets, scale, switch_width,
 };
 use crate::wire::Key;
 
@@ -985,7 +985,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     let count = i32::try_from(children.len()).unwrap_or(i32::MAX);
                     let raw_room = inner - spacing.saturating_mul((count - 1).max(0));
                     let mut has_vfill = false;
-                    let kinds: Vec<RowKind> = children
+                    let mut kinds: Vec<RowKind> = children
                         .iter()
                         .map(|&child| {
                             let item = source.item(child);
@@ -1007,15 +1007,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                             }
                         })
                         .collect();
-                    let spacer_count = kinds
-                        .iter()
-                        .filter(|kind| matches!(kind, RowKind::Spacer))
-                        .count() as i32;
-                    let control_flex_count = kinds
-                        .iter()
-                        .filter(|kind| matches!(kind, RowKind::ControlFlex { .. }))
-                        .count() as i32;
-                    let total_flex_count = spacer_count + control_flex_count;
                     let row_avail_h = if has_vfill {
                         avail_height.map(|ah| (ah - padding.vertical()).max(0))
                     } else {
@@ -1023,8 +1014,8 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     };
                     let preferred = children
                         .iter()
-                        .zip(&kinds)
-                        .map(|(&child, &kind)| {
+                        .zip(kinds.iter_mut())
+                        .map(|(&child, kind)| {
                             if !matches!(kind, RowKind::Fixed) {
                                 return 0;
                             }
@@ -1056,18 +1047,52 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                                     None
                                 };
                             let mut measured = Vec::new();
-                            self.layout(
-                                child,
-                                inner,
-                                0,
-                                0,
-                                Stretch::default(),
-                                child_ah,
-                                &mut measured,
-                            )
-                            .0
+                            let width = self
+                                .layout(
+                                    child,
+                                    inner,
+                                    0,
+                                    0,
+                                    Stretch::default(),
+                                    child_ah,
+                                    &mut measured,
+                                )
+                                .0;
+                            // A container that takes every width it is
+                            // given shares the leftover like a flex control.
+                            if width >= inner
+                                && !matches!(source.item(child), Item::Leaf(_))
+                                && self
+                                    .layout(
+                                        child,
+                                        FILL_PROBE,
+                                        0,
+                                        0,
+                                        Stretch::default(),
+                                        child_ah,
+                                        &mut measured,
+                                    )
+                                    .0
+                                    >= FILL_PROBE
+                            {
+                                *kind = RowKind::ControlFlex {
+                                    weight: 1,
+                                    wrapper: false,
+                                };
+                                return 0;
+                            }
+                            width
                         })
                         .collect::<Vec<_>>();
+                    let spacer_count = kinds
+                        .iter()
+                        .filter(|kind| matches!(kind, RowKind::Spacer))
+                        .count() as i32;
+                    let control_flex_count = kinds
+                        .iter()
+                        .filter(|kind| matches!(kind, RowKind::ControlFlex { .. }))
+                        .count() as i32;
+                    let total_flex_count = spacer_count + control_flex_count;
                     let fixed: i32 = preferred
                         .iter()
                         .zip(&kinds)

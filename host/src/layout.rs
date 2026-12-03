@@ -20,6 +20,10 @@ use crate::wire::Key;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+/// A width wider than any window, for asking whether a row's child fills
+/// whatever width it gets.
+const FILL_PROBE: i32 = 1 << 20;
+
 pub(crate) fn scale(dpi: u32, value: i32) -> i32 {
     ((i64::from(value) * i64::from(dpi) + 48) / 96) as i32
 }
@@ -2735,7 +2739,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         // width to flex controls and flexible spacers.
         let mut has_vdivider = false;
         let mut has_vfill = false;
-        let kinds: Vec<RowKind> = children
+        let mut kinds: Vec<RowKind> = children
             .iter()
             .map(|&(_, child)| {
                 let item = self.source.item(child);
@@ -2766,6 +2770,71 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 }
             })
             .collect();
+        let row_avail_h = if has_vfill {
+            avail_height.map(|ah| (ah - padding.vertical()).max(0))
+        } else {
+            None
+        };
+        let mut rigid = justify == Justify::Start || children.is_empty();
+        let mut height_rigid = row_avail_h.is_none();
+        let mut preferred = Vec::with_capacity(children.len());
+        for (&(_, child), kind) in children.iter().zip(kinds.iter_mut()) {
+            // Stretched controls and spacers take leftover width, so
+            // their own preferred width is never used.
+            if !matches!(kind, RowKind::Fixed) {
+                preferred.push(0);
+                continue;
+            }
+            if let Item::Leaf(Leaf {
+                natural: Natural::Text { .. },
+                font,
+                caption,
+                ..
+            }) = self.source.item(child)
+            {
+                let width = caption
+                    .lines()
+                    .enumerate()
+                    .map(|(line, text)| {
+                        self.measure.text_width(
+                            TextId::new(child, Slot::Line(line as u32)),
+                            font,
+                            text,
+                        )
+                    })
+                    .max()
+                    .unwrap_or(1);
+                rigid &= width <= inner;
+                preferred.push(width.clamp(1, inner));
+                continue;
+            }
+            let child_ah = if row_avail_h.is_some() && self.wants_vfill_in_row(child) {
+                row_avail_h
+            } else {
+                None
+            };
+            let size = self.measured(child, inner, child_ah).size;
+            rigid &= size.rigid;
+            // A container that takes every width it is given, such as a
+            // column of texts or a row around a stretched field, has no
+            // width of its own to reserve. Reserving the whole row for it
+            // stacked the row whenever it had a sibling, so it shares the
+            // leftover width like a flex control instead. Fill-width leaf
+            // controls keep needing ill to share a row.
+            if !size.rigid
+                && size.width >= inner
+                && !matches!(self.source.item(child), Item::Leaf(_))
+                && self.fills(child, child_ah)
+            {
+                *kind = RowKind::ControlFlex {
+                    weight: 1,
+                    wrapper: false,
+                };
+                preferred.push(0);
+                continue;
+            }
+            preferred.push(size.width);
+        }
         let spacer_count = kinds
             .iter()
             .filter(|kind| matches!(kind, RowKind::Spacer))
@@ -2775,54 +2844,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             .filter(|kind| matches!(kind, RowKind::ControlFlex { .. }))
             .count() as i32;
         let total_flex_count = spacer_count + control_flex_count;
-        let row_avail_h = if has_vfill {
-            avail_height.map(|ah| (ah - padding.vertical()).max(0))
-        } else {
-            None
-        };
-        let mut rigid = total_flex_count == 0 && (justify == Justify::Start || children.is_empty());
-        let mut height_rigid = row_avail_h.is_none();
-        let preferred: Vec<i32> = children
-            .iter()
-            .zip(&kinds)
-            .map(|(&(_, child), &kind)| {
-                // Stretched controls and spacers take leftover width, so
-                // their own preferred width is never used.
-                if !matches!(kind, RowKind::Fixed) {
-                    return 0;
-                }
-                if let Item::Leaf(Leaf {
-                    natural: Natural::Text { .. },
-                    font,
-                    caption,
-                    ..
-                }) = self.source.item(child)
-                {
-                    let width = caption
-                        .lines()
-                        .enumerate()
-                        .map(|(line, text)| {
-                            self.measure.text_width(
-                                TextId::new(child, Slot::Line(line as u32)),
-                                font,
-                                text,
-                            )
-                        })
-                        .max()
-                        .unwrap_or(1);
-                    rigid &= width <= inner;
-                    return width.clamp(1, inner);
-                }
-                let child_ah = if row_avail_h.is_some() && self.wants_vfill_in_row(child) {
-                    row_avail_h
-                } else {
-                    None
-                };
-                let size = self.measured(child, inner, child_ah).size;
-                rigid &= size.rigid;
-                size.width
-            })
-            .collect();
+        rigid &= total_flex_count == 0;
         let fixed: i32 = preferred
             .iter()
             .zip(&kinds)
@@ -3322,6 +3344,13 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             );
         }
         size
+    }
+
+    /// Whether `key` takes every width it is given: laid out at a width
+    /// wider than any window, it is that wide. A control clamped to a
+    /// narrow row is not; it stays at its natural width there.
+    fn fills(&mut self, key: Key, avail_height: Option<i32>) -> bool {
+        self.measured(key, FILL_PROBE, avail_height).size.width >= FILL_PROBE
     }
 
     fn label_height(&mut self, key: Key, font: Font, label: Option<&str>, width: i32) -> i32 {
