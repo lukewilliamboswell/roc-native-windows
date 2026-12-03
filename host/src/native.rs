@@ -286,8 +286,9 @@ pub(crate) fn set_redraw(hwnd: HWND, on: bool) {
 
 thread_local! {
     /// Windows whose painting is held until the outermost `RedrawHold`
-    /// ends, each with its rectangle in its parent when held.
-    static HELD: RefCell<Vec<(HWND, RECT)>> = const { RefCell::new(Vec::new()) };
+    /// ends, each with its rectangle in its parent when held, or `None`
+    /// for one held hidden to be shown when it resumes.
+    static HELD: RefCell<Vec<(HWND, Option<RECT>)>> = const { RefCell::new(Vec::new()) };
     static HOLDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -359,7 +360,31 @@ pub(crate) fn hold_redraw(hwnd: HWND) -> bool {
     }
     let was = rect_in_parent(hwnd);
     set_redraw(hwnd, false);
-    HELD.with(|held| held.borrow_mut().push((hwnd, was)));
+    HELD.with(|held| held.borrow_mut().push((hwnd, Some(was))));
+    true
+}
+
+/// Hold `hwnd`, which arrange is about to show, until the outermost
+/// `RedrawHold` ends, and say whether a hold covers it, as `hold_redraw`.
+/// A hidden window stays hidden: the move that places it does not show
+/// it, and the hold's end shows it without painting, with its frame and
+/// children invalidated for `WM_PAINT`. A list view shown inside the move
+/// fits its scroll bars there, and that frame change erases its parent
+/// and paints its frame inside the sync. Its painting is not suspended
+/// instead, since a list view resuming painting does not fit its scroll
+/// bars at all. Held hidden, it has not fitted them yet when arrange lays
+/// out its columns, so those are fitted to the client width it will have.
+pub(crate) fn hold_redraw_to_show(hwnd: HWND) -> bool {
+    if HOLDS.with(std::cell::Cell::get) == 0 {
+        return false;
+    }
+    if held(hwnd) {
+        return true;
+    }
+    if style_visible(hwnd) {
+        return hold_redraw(hwnd);
+    }
+    HELD.with(|held| held.borrow_mut().push((hwnd, None)));
     true
 }
 
@@ -369,31 +394,75 @@ pub(crate) fn held(hwnd: HWND) -> bool {
     HELD.with(|held| held.borrow().iter().any(|&(at, _)| at == hwnd))
 }
 
-/// Whether `hwnd` is shown, or held and so shown again on resume.
+/// Whether `hwnd` is shown, or held and so shown again on resume. One
+/// held hidden is not yet: it is invalidated whole when it shows.
 pub(crate) fn shown(hwnd: HWND) -> bool {
-    style_visible(hwnd) || held(hwnd)
+    style_visible(hwnd)
+        || HELD.with(|held| {
+            held.borrow()
+                .iter()
+                .any(|&(at, was)| at == hwnd && was.is_some())
+        })
 }
 
-/// Resume painting `hwnd` now if it is held, before it is hidden.
+/// Resume painting `hwnd` now if it is held, before it is hidden. One
+/// held hidden to be shown is let go hidden.
 pub(crate) fn release_redraw(hwnd: HWND) {
     let at = HELD.with(|held| {
         let mut held = held.borrow_mut();
         let at = held.iter().position(|&(at, _)| at == hwnd)?;
         Some(held.swap_remove(at))
     });
-    if let Some((hwnd, was)) = at {
-        resume(hwnd, was);
+    if let Some((hwnd, Some(was))) = at {
+        resume(hwnd, Some(was));
     }
 }
 
 /// Resume painting a held window and invalidate it, and, if it moved
 /// while held, the place it left in its parent: a window that paints
-/// nothing is not visible to `SetWindowPos`, which uncovers nothing.
-fn resume(hwnd: HWND, was: RECT) {
+/// nothing is not visible to `SetWindowPos`, which uncovers nothing. One
+/// held hidden (`was` is `None`) shows as it resumes and has never
+/// painted, so its frame and children are invalidated too.
+fn resume(hwnd: HWND, was: Option<RECT>) {
     // SAFETY: A destroyed window reads as not a window and is skipped.
     if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) } == 0 {
         return;
     }
+    let Some(was) = was else {
+        // Shown where arrange placed it, painting nothing in the call,
+        // then the window, its frame and its children, such as a list's
+        // header, invalidated for `WM_PAINT`. That is one control, so it
+        // counts as a `redraw`, not `redraw-all`, which names a window.
+        touch(Op::SetWindowPos, hwnd as usize);
+        touch(Op::Redraw, hwnd as usize);
+        count(Op::RedrawErase);
+        count(Op::RedrawFrame);
+        // SAFETY: A live window on this thread; a null update rectangle
+        // and region name the whole window.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_NOREDRAW,
+            );
+            RedrawWindow(
+                hwnd,
+                null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+        return;
+    };
     set_redraw(hwnd, true);
     let now = rect_in_parent(hwnd);
     if (now.left, now.top, now.right, now.bottom) != (was.left, was.top, was.right, was.bottom) {

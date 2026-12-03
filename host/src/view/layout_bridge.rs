@@ -567,12 +567,16 @@ impl Surface {
                     after = editor;
                 }
                 // A list view resized while painting scrolls and repaints
-                // its rows inside the move; held, it paints once after.
-                if visible
-                    && (view.list_view.is_some() || view.grid.is_some())
-                    && size_in_parent(view.handle) != (edit_width, control_height)
-                {
-                    native::hold_redraw(view.handle);
+                // its rows inside the move, and one shown by the move fits
+                // its scroll bars and paints its frame inside it; held, it
+                // paints once after. Its columns are fitted to the client
+                // width it will have, not the one it shows while held.
+                if visible && (view.list_view.is_some() || view.grid.is_some()) {
+                    if !native::shown(view.handle) {
+                        native::hold_redraw_to_show(view.handle);
+                    } else if size_in_parent(view.handle) != (edit_width, control_height) {
+                        native::hold_redraw(view.handle);
+                    }
                 }
                 batch.position_visible(
                     view.handle,

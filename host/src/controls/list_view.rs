@@ -747,6 +747,9 @@ mod native {
         density_applied: Option<(RowDensity, u32)>,
         /// Owned 1px-wide image list controlling `LVS_REPORT` row height.
         row_height_imagelist: Option<HIMAGELIST>,
+        /// The height of a row as the list view lays them out, read once a
+        /// row exists and again after a font, DPI or density change.
+        row_height: Option<i32>,
         /// Per-row, per-column cell styles shared with custom draw.
         styles: TableStyles,
         /// HWND where `styles` is currently registered.
@@ -1018,6 +1021,7 @@ mod native {
             if self.density_applied == Some((density, dpi)) {
                 return false;
             }
+            self.row_height = None;
             let row_px = scale(dpi, density.row_dip()).max(1);
             // SAFETY: Create a private 1px-wide image list whose height controls LVS_REPORT row height.
             let next = unsafe { ImageList_Create(1, row_px, ILC_COLOR32, 1, 0) };
@@ -1667,6 +1671,7 @@ mod native {
         /// Measure every heading and cell again, as after a font or DPI change.
         pub(crate) fn measure(&mut self, hwnd: HWND, font: HFONT, dpi: u32) -> Result<()> {
             self.sync_density(hwnd, dpi, self.density);
+            self.row_height = None;
             let columns = &self.items.columns;
             // A font or DPI change can hand back a recycled font handle, so
             // a full measurement never trusts widths from before it.
@@ -1711,10 +1716,7 @@ mod native {
             if !self.has_flex_columns() {
                 return Ok(());
             }
-            let mut client = RECT::default();
-            // SAFETY: The list view is live on this thread and `client` is writable.
-            unsafe { GetClientRect(hwnd, &mut client) };
-            let client_width = client.right - client.left;
+            let client_width = self.fitted_client_width(hwnd, dpi);
             if client_width <= 0 {
                 return Ok(());
             }
@@ -1728,15 +1730,72 @@ mod native {
 
         fn apply_widths(&mut self, hwnd: HWND, dpi: u32) -> Result<()> {
             let client_width = if self.has_flex_columns() {
-                let mut client = RECT::default();
-                // SAFETY: The list view is live on this thread and `client` is writable.
-                unsafe { GetClientRect(hwnd, &mut client) };
-                let width = client.right - client.left;
+                let width = self.fitted_client_width(hwnd, dpi);
                 (width > 0).then_some(width)
             } else {
                 None
             };
             self.apply_widths_for(hwnd, dpi, client_width)
+        }
+
+        /// The client width the list view has once its vertical scroll bar
+        /// matches its rows: its width less its borders, and less a scroll
+        /// bar when its rows overflow the height below its header.
+        ///
+        /// Its own client rectangle can be stale. A list view hidden or
+        /// with its painting held does not fit its scroll bars to a new
+        /// size or row count until it shows or resumes, so one held through
+        /// the arrange that places it would have its columns fitted to the
+        /// width of the scroll bars it had before, and keep them once its
+        /// scroll bars change. A horizontal scroll bar is not counted:
+        /// flexible columns fill the width, so it shows only when fixed
+        /// columns alone are wider than the list.
+        fn fitted_client_width(&mut self, hwnd: HWND, dpi: u32) -> i32 {
+            use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GWL_STYLE, GetWindowLongPtrW, SM_CXVSCROLL, SM_CYHSCROLL, WS_HSCROLL, WS_VSCROLL,
+            };
+            let metric = |index| {
+                // SAFETY: Plain DPI system metric query.
+                let value = unsafe { GetSystemMetricsForDpi(index, dpi.max(96)) };
+                if value > 0 {
+                    value
+                } else {
+                    scale(dpi, 17).max(1)
+                }
+            };
+            let mut client = RECT::default();
+            // SAFETY: The list view is live on this thread and `client` is
+            // writable.
+            let style = unsafe {
+                GetClientRect(hwnd, &mut client);
+                GetWindowLongPtrW(hwnd, GWL_STYLE) as u32
+            };
+            let vertical = metric(SM_CXVSCROLL);
+            let horizontal = metric(SM_CYHSCROLL);
+            // The scroll bars the list has now are part of its client
+            // rectangle's shortfall; the rest is its borders.
+            let shown = |bar, size| if style & bar != 0 { size } else { 0 };
+            let width = client.right - client.left + shown(WS_VSCROLL, vertical);
+            let height = client.bottom - client.top + shown(WS_HSCROLL, horizontal);
+            let rows = self.items.rows.len();
+            if rows == 0 {
+                return width;
+            }
+            let row_height = match self.row_height {
+                Some(height) => height,
+                None => {
+                    let read = item_height(hwnd);
+                    self.row_height = read;
+                    read.unwrap_or_else(|| scale(dpi, self.density.row_dip()))
+                }
+            };
+            let body = height - header_height(hwnd);
+            if (rows as i64) * i64::from(row_height.max(1)) > i64::from(body) {
+                width - vertical
+            } else {
+                width
+            }
         }
 
         fn apply_widths_for(
@@ -1998,6 +2057,27 @@ mod native {
         if shift != 0 {
             send(hwnd, LVM_SCROLL, 0, shift as isize);
         }
+    }
+
+    /// The height of a list view's shown header, read from the header
+    /// window itself, which is not a list view message.
+    fn header_height(hwnd: HWND) -> i32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GWL_STYLE, GetWindowLongPtrW, WS_VISIBLE,
+        };
+        let mut rect = RECT::default();
+        // SAFETY: The list view is live on this thread; its header, if any,
+        // is its child, and the rectangle is writable.
+        unsafe {
+            let header = FindWindowExW(hwnd, null_mut(), WC_HEADERW, std::ptr::null());
+            if header.is_null()
+                || GetWindowLongPtrW(header, GWL_STYLE) as u32 & WS_VISIBLE == 0
+                || GetWindowRect(header, &mut rect) == 0
+            {
+                return 0;
+            }
+        }
+        rect.bottom - rect.top
     }
 
     fn item_height(hwnd: HWND) -> Option<i32> {

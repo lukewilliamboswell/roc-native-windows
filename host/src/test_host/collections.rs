@@ -2183,86 +2183,119 @@ fn random_option_edits_match_a_fresh_mount() {
     }
 }
 
+// Each case: the rows, whether they overflow the list so it shows a
+// vertical scroll bar, and whether the list is added to a shown window.
+// A list held hidden through the arrange that first shows it has not
+// fitted its scroll bars when its columns are laid out, so the client
+// width they fill is worked out, not read from the window.
 #[test]
 fn flex_columns_fill_exact_client_width_on_list_view_and_data_grid() {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::Controls::LVM_GETCOLUMNWIDTH;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetClientRect, GetWindowLongPtrW, SendMessageW, WS_VSCROLL,
+    };
+
+    fn table(c: &mut Commands, ids: &mut Ids, tag: &str, rows: u32) -> u32 {
+        let grid = tag == "ui-data-grid";
+        let table_id = ids.next();
+        c.element(table_id, STACK, 0, tag)
+            .attr(table_id, "label", Some("Tasks"))
+            .attr(table_id, "visible-rows", Some("4"));
+        for (key, heading, width) in [
+            ("id", "ID", "80"),
+            ("title", "Title", "fill:2"),
+            ("status", "Status", "fill"),
+        ] {
+            let col = ids.next();
+            c.element(col, table_id, 0, "ui-list-column")
+                .attr(col, "list-key", Some(key))
+                .attr(col, "list-width", Some(width))
+                .text(ids.next(), col, 0, heading);
+        }
+        for row in 0..rows {
+            let row_node = ids.next();
+            c.element(
+                row_node,
+                table_id,
+                0,
+                if grid { "ui-grid-row" } else { "ui-list-row" },
+            );
+            if !grid {
+                c.attr(row_node, "list-key", Some(&format!("r{row}")));
+            }
+            for (key, value) in [
+                ("id", format!("#{row}")),
+                ("title", format!("Task {row}")),
+                ("status", "Active".into()),
+            ] {
+                let cell = ids.next();
+                c.element(
+                    cell,
+                    row_node,
+                    0,
+                    if grid { "ui-grid-cell" } else { "ui-list-cell" },
+                )
+                .attr(cell, "list-key", Some(key))
+                .text(ids.next(), cell, 0, &value);
+            }
+        }
+        table_id
+    }
 
     for tag in ["ui-list-view", "ui-data-grid"] {
-        let grid = tag == "ui-data-grid";
-        let mut table_id = 0;
-        let mut host = mount(|c, ids| {
-            table_id = ids.next();
-            c.element(table_id, STACK, 0, tag)
-                .attr(table_id, "label", Some("Tasks"));
-            for (key, heading, width) in [
-                ("id", "ID", "80"),
-                ("title", "Title", "fill:2"),
-                ("status", "Status", "fill"),
-            ] {
-                let col = ids.next();
-                c.element(col, table_id, 0, "ui-list-column")
-                    .attr(col, "list-key", Some(key))
-                    .attr(col, "list-width", Some(width))
-                    .text(ids.next(), col, 0, heading);
-            }
-            for row in 0..3 {
-                let row_node = ids.next();
-                c.element(
-                    row_node,
-                    table_id,
-                    0,
-                    if grid { "ui-grid-row" } else { "ui-list-row" },
-                );
-                if !grid {
-                    c.attr(row_node, "list-key", Some(&format!("r{row}")));
-                }
-                for (key, value) in [
-                    ("id", format!("#{row}")),
-                    ("title", format!("Task {row}")),
-                    ("status", "Active".into()),
-                ] {
-                    let cell = ids.next();
-                    c.element(
-                        cell,
-                        row_node,
-                        0,
-                        if grid { "ui-grid-cell" } else { "ui-list-cell" },
-                    )
-                    .attr(cell, "list-key", Some(key))
-                    .text(ids.next(), cell, 0, &value);
-                }
-            }
-        });
-        let hwnd = host.handle(table_id);
-        let mut client = RECT::default();
-        // SAFETY: Plain read-only queries against a live ListView on this thread.
-        let widths: Vec<i32> = unsafe {
-            GetClientRect(hwnd, &mut client);
-            (0..3)
-                .map(|col| SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, col, 0) as i32)
-                .collect()
-        };
-        let client_w = client.right - client.left;
-        assert!(
-            client_w > 200,
-            "{tag}: expected arranged width > 200, got {client_w}"
-        );
-        assert_eq!(
-            widths.iter().sum::<i32>(),
-            client_w,
-            "{tag}: columns {widths:?} must fill client width {client_w} with zero stub"
-        );
-        assert!(
-            widths[1] > widths[2],
-            "{tag}: Weighted(2) column ({}) should be wider than Fill(1) ({})",
-            widths[1],
-            widths[2]
-        );
-        // Unchanged resync sends zero column-width messages.
-        let work = host.resync();
-        assert_eq!(messages_to(&host, Op::ListMessage, table_id), 0, "{work}");
+        for (rows, overflow, shown) in [(3, false, false), (30, true, false), (30, true, true)] {
+            let case = format!(
+                "{tag} with {rows} rows{}",
+                if shown { ", shown" } else { "" }
+            );
+            let mut table_id = 0;
+            let mut host = if shown {
+                let mut host = mount(|_, _| {});
+                host.show();
+                host.apply(|c| table_id = table(c, &mut Ids(100), tag, rows));
+                host
+            } else {
+                mount(|c, ids| table_id = table(c, ids, tag, rows))
+            };
+            host.pump();
+            let hwnd = host.handle(table_id);
+            let mut client = RECT::default();
+            // SAFETY: Plain read-only queries against a live ListView on this thread.
+            let (widths, scrolls): (Vec<i32>, bool) = unsafe {
+                GetClientRect(hwnd, &mut client);
+                (
+                    (0..3)
+                        .map(|col| SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, col, 0) as i32)
+                        .collect(),
+                    GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VSCROLL != 0,
+                )
+            };
+            assert_eq!(scrolls, overflow, "{case}: vertical scroll bar");
+            let client_w = client.right - client.left;
+            assert!(
+                client_w > 200,
+                "{case}: expected arranged width > 200, got {client_w}"
+            );
+            assert_eq!(
+                widths.iter().sum::<i32>(),
+                client_w,
+                "{case}: columns {widths:?} must fill client width {client_w} with zero stub"
+            );
+            assert!(
+                widths[1] > widths[2],
+                "{case}: Weighted(2) column ({}) should be wider than Fill(1) ({})",
+                widths[1],
+                widths[2]
+            );
+            // Unchanged resync sends zero column-width messages.
+            let work = host.resync();
+            assert_eq!(
+                messages_to(&host, Op::ListMessage, table_id),
+                0,
+                "{case}: {work}"
+            );
+        }
     }
 }
 

@@ -487,7 +487,7 @@ fn tab_rows(tab: u32) -> u32 {
 
 /// One tab's page: a stack of form rows, each a caption, a labelled text
 /// field, a checkbox and a button, as a settings page has.
-fn tab_content(c: &mut Commands, tab: u32, list: bool) {
+fn tab_content(c: &mut Commands, tab: u32) {
     let page = tab_page(tab);
     c.element(page, TAB_PANEL, 0, "ui-vstack");
     for row in 0..tab_rows(tab) {
@@ -505,7 +505,7 @@ fn tab_content(c: &mut Commands, tab: u32, list: bool) {
     }
     // A list on the second page, filled in the sync that creates it and
     // shown by that sync's arrange.
-    if list && tab == 1 {
+    if tab == 1 {
         let list = page + 900;
         c.element(list, page, 0, "ui-list-view")
             .attr(list, "label", Some("Recent"))
@@ -540,8 +540,12 @@ fn tab_content(c: &mut Commands, tab: u32, list: bool) {
 // invalidate-erase=129). Measured here before, debug build, leaving the
 // short page: 88-90 ms, 50 ms in window-pos, erase=8 nc-paint=7
 // invalidate=75 invalidate-erase=97; after: 61-66 ms, 22 ms in
-// window-pos, erase=1 nc-paint=1 (the list, below), and one
-// invalidation, of the new list once its painting resumes.
+// window-pos, erase=1 nc-paint=1 and one invalidation. The erase and
+// frame were the new list's: shown by the move, it fitted its scroll bar
+// inside it. Held hidden through arrange and shown after, with its
+// columns fitted to the width it will have, it erases and frames
+// nothing in the sync. The invalidation left is its header's, styled
+// while the list is hidden.
 #[test]
 fn tab_switch_mounts_without_painting_or_invalidating_hidden_controls() {
     tab_switch(false);
@@ -568,7 +572,7 @@ fn tab_switch(pixels: bool) {
                 .attr(choice, "label", Some(&format!("Tab {tab}")));
         }
         c.element(TAB_PANEL, TABS, 0, "ui-tab-panel");
-        tab_content(c, 0, !pixels);
+        tab_content(c, 0);
         buttons(c);
     });
     host.resync();
@@ -581,20 +585,15 @@ fn tab_switch(pixels: bool) {
         let work = timed(&mut host, &format!("tab switch {from} to {to}"), |c| {
             c.attr(TABS, "selected", Some(&format!("t{to}")))
                 .remove(tab_page(from));
-            tab_content(c, to, !pixels);
+            tab_content(c, to);
         });
         assert!(
             host.rect(BUTTONS.start).3 > 0,
             "the buttons below the page stay placed"
         );
-        // The new list, filled while hidden, gains a scroll bar inside the
-        // move that shows it, and that frame change erases its parent and
-        // frames it at once. Holding it hidden through arrange would keep
-        // it from updating its scroll bars before its columns are fitted.
-        let list = u64::from(to == 1 && !pixels);
         work.at_most(&[
-            (Op::Erase, list),
-            (Op::NcPaint, list),
+            (Op::Erase, 0),
+            (Op::NcPaint, 0),
             (Op::Paint, 0),
             (Op::Invalidate, 1),
             (Op::InvalidateErase, 0),
