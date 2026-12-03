@@ -4,6 +4,7 @@ mod bookmarks;
 mod files;
 mod folder_write;
 mod folders;
+pub(crate) mod heap;
 mod http;
 mod http_policy;
 mod images;
@@ -568,6 +569,51 @@ struct Queued {
     cancelled: Arc<Stop>,
     options: WorkOptions,
     run: Job,
+    /// Set for a Roc worker job.
+    worker: Option<WorkerTask>,
+}
+
+/// A Roc worker job's task and wait, for its `worker_jobs` row.
+struct WorkerTask {
+    /// The task's name: what identifies the worker function.
+    task: String,
+    /// When it was queued, in `work::ticks()`.
+    queued: u64,
+    wait: observe::WaitReason,
+}
+
+/// A running Roc worker job: its heap ledger and what it reports when
+/// its call returns.
+struct JobHeap {
+    task: WorkerTask,
+    /// `None` when every ledger was taken; the job then runs uncounted.
+    account: Option<heap::Account>,
+    started: u64,
+}
+
+impl JobHeap {
+    /// Write the job's `worker_jobs` row and close its ledger.
+    fn report(self, id: u32, cancelled: bool) {
+        if observe::on() {
+            let (peak, retained) = self
+                .account
+                .as_ref()
+                .map_or((0, 0), |account| (account.peak(), account.live()));
+            observe::emit(observe::Record::WorkerJob(Box::new(observe::WorkerJob {
+                effect_id: id,
+                task: self.task.task,
+                queued: self.task.queued,
+                started: self.started,
+                ended: work::ticks(),
+                wait: self.task.wait,
+                declared: 0,
+                reserved: 0,
+                peak,
+                retained,
+                cancelled,
+            })));
+        }
+    }
 }
 
 enum Outcome {
@@ -1050,6 +1096,26 @@ impl Effects {
         options: WorkOptions,
         run: impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static,
     ) {
+        self.enqueue(id, options, None, Box::new(run));
+    }
+
+    /// Queue Roc worker job `id` of `task`.
+    fn spawn_worker(
+        &mut self,
+        id: u32,
+        options: WorkOptions,
+        task: String,
+        run: impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static,
+    ) {
+        let worker = WorkerTask {
+            task,
+            queued: work::ticks(),
+            wait: observe::WaitReason::None,
+        };
+        self.enqueue(id, options, Some(worker), Box::new(run));
+    }
+
+    fn enqueue(&mut self, id: u32, options: WorkOptions, worker: Option<WorkerTask>, run: Job) {
         // From here the job, not `answer`, reports how the request ends.
         let kind = match self.request.take() {
             Some((request, kind)) if request == id => kind,
@@ -1092,7 +1158,8 @@ impl Effects {
             kind,
             cancelled,
             options,
-            run: Box::new(run),
+            run,
+            worker,
         });
         note(id, kind, EffectEvent::Queued, 0, "");
         self.start_queued();
@@ -1124,10 +1191,15 @@ impl Effects {
             worker: Option<Arc<AtomicUsize>>,
             sender: mpsc::Sender<Completion>,
             unavailable: Option<Vec<u8>>,
+            /// A Roc worker job's heap, reported when its call returns.
+            heap: Option<JobHeap>,
         }
 
         impl Drop for WorkerGuard {
             fn drop(&mut self) {
+                if let Some(job) = self.heap.take() {
+                    job.report(self.id, self.token.load(Ordering::Acquire));
+                }
                 if let Some(unavailable) = self.unavailable.take()
                     && !self.token.load(Ordering::Acquire)
                 {
@@ -1184,6 +1256,7 @@ impl Effects {
                 cancelled,
                 options,
                 run,
+                worker: task,
             }) = self.queued.remove(at)
             else {
                 break;
@@ -1206,6 +1279,11 @@ impl Effects {
             let token = Arc::clone(&cancelled);
             let sender = self.complete.clone();
             let fallback = options.unavailable.clone();
+            let job = task.map(|task| JobHeap {
+                task,
+                account: heap::Account::open(),
+                started: 0,
+            });
             if self
                 .pool
                 .run(move || {
@@ -1218,6 +1296,7 @@ impl Effects {
                         worker,
                         sender,
                         unavailable: Some(fallback),
+                        heap: job,
                     };
                     if !guard.token.load(Ordering::Acquire) {
                         // Allocations on this thread belong to this job.
@@ -1233,6 +1312,11 @@ impl Effects {
                             Span::EffectJob
                         };
                         let timed = work::span_with(span, u64::from(id));
+                        // The job's Roc allocations are charged to its ledger.
+                        let charging = guard.heap.as_mut().and_then(|job| {
+                            job.started = work::ticks();
+                            job.account.as_ref().map(heap::Account::enter)
+                        });
                         let outcome = run(&guard.token, &|payload| {
                             if !guard.token.load(Ordering::Acquire) {
                                 note(
@@ -1250,6 +1334,7 @@ impl Effects {
                                 crate::win32::wake_pump();
                             }
                         });
+                        drop(charging);
                         drop(timed);
                         guard.unavailable = None;
                         note(
@@ -1269,6 +1354,7 @@ impl Effects {
                         observe::set_current_turn(outer);
                     } else {
                         guard.unavailable = None;
+                        guard.heap = None;
                     }
                 })
                 .is_err()
@@ -1295,6 +1381,12 @@ impl Effects {
                 {
                     self.answer(id, options.unavailable);
                 }
+            }
+        }
+        // A worker job still queued waited for a slot or a thread.
+        for queued in &mut self.queued {
+            if let Some(task) = &mut queued.worker {
+                task.wait = observe::WaitReason::Cpu;
             }
         }
         self.note_queue();
@@ -1494,7 +1586,8 @@ impl Effects {
                     self.answer(id, service_answer(true, 11, 0, &[1]));
                     return Ok(());
                 };
-                self.spawn(
+                let task = order.task().to_owned();
+                self.spawn_worker(
                     id,
                     WorkOptions {
                         timeout: order.timeout,
@@ -1502,6 +1595,7 @@ impl Effects {
                         finish_on_cancel: order.finish_on_cancel,
                         unavailable: service_answer(true, 11, 0, &[6]),
                     },
+                    task,
                     move |stop, _| run(order, stop),
                 );
             }
@@ -2442,6 +2536,7 @@ mod tests {
         const REGIONAL: u32 = 7_000_002;
         const TIMER: u32 = 7_000_003;
         const INTERVAL: u32 = 7_000_004;
+        const WORKER: u32 = 7_000_005;
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
         let none = &mut Reader::new(&[]);
@@ -2457,10 +2552,31 @@ mod tests {
             .unwrap();
         assert_eq!(effects.kind_of(REGIONAL), Some(43));
         effects.cancel(INTERVAL);
-        let answered = answers(&mut effects, &receive, 3);
+        // A worker job whose scratch heap is freed before it returns and
+        // whose kept allocation is freed later, on this thread.
+        struct Held(crate::abi::RocList);
+        // SAFETY: The list moves to the test thread once the job is done
+        // with it, and only that thread touches it afterwards.
+        unsafe impl Send for Held {}
+        let (keep, kept) = mpsc::channel();
+        effects.request = Some((WORKER, WORKER_KIND));
+        effects.spawn_worker(
+            WORKER,
+            work_options(),
+            "example.org/heap/test".into(),
+            move |_, _| {
+                let scratch = crate::abi::RocList::owned_bytes(&vec![7u8; 1 << 20]);
+                // SAFETY: The job holds the only reference to its list.
+                unsafe { scratch.release_bytes() };
+                keep.send(Held(crate::abi::RocList::owned_bytes(&[1; 4096])))
+                    .unwrap();
+                Outcome::Bytes(vec![1])
+            },
+        );
+        let answered = answers(&mut effects, &receive, 4);
         assert_eq!(
             answered.keys().copied().collect::<Vec<_>>(),
-            vec![CLOCK, REGIONAL, TIMER]
+            vec![CLOCK, REGIONAL, TIMER, WORKER]
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         while !effects.work_done() && Instant::now() < deadline {
@@ -2518,6 +2634,33 @@ mod tests {
         assert_eq!(field(&regional[3], 4), job);
         assert_eq!(field(&events(CLOCK)[1], 3), "ok");
         assert_eq!(field(&events(INTERVAL)[1], 1), "4");
+
+        let job = rows(
+            &format!(
+                "SELECT task, wait, peak_bytes, retained_bytes, cancelled, \
+                 started_ns >= queued_ns AND ended_ns >= started_ns \
+                 FROM worker_jobs WHERE effect_id = {WORKER}"
+            ),
+            6,
+        );
+        assert_eq!(job.len(), 1, "{job:?}");
+        let number = |at: usize| field(&job[0], at).parse::<u64>().unwrap();
+        assert_eq!(field(&job[0], 0), "example.org/heap/test");
+        assert_eq!(field(&job[0], 1), "none");
+        assert!(
+            number(2) > 1 << 20,
+            "the peak counts the freed scratch list"
+        );
+        assert!(
+            (4096..8192).contains(&number(3)),
+            "the kept list is retained: {}",
+            number(3)
+        );
+        assert_eq!(number(4), 0);
+        assert_eq!(number(5), 1);
+        let Held(list) = kept.recv().unwrap();
+        // SAFETY: The finished job gave this thread its only reference.
+        unsafe { list.release_bytes() };
 
         let spans = rows(
             &format!(

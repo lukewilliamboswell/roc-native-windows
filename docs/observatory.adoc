@@ -83,6 +83,7 @@ roc-native-windows: observatory capture saved
   slowest turn  67.05 ms  answer to effect 10 (Roc worker)
   slowest sync  164.37 ms  1,794 nodes changed
   effects       87 (80 Roc worker, 1 open file, 1 bookmark, 5 other), 34 cancelled
+  workers       80 jobs; 12 deferred for a thread, longest wait 3.1 s; `classify` peaked 410 MiB
   sentry        49 findings (32 plan-visit per node, 17 over a frame)
   memory        peak 1,677 MiB private, 1,197 MiB Roc heap; GDI 217, USER 219
 
@@ -237,6 +238,7 @@ refer to. `host/src/observe/schema.sql` defines every column.
 |`findings` |The budget sentry's judgement of each sync after the mount, made whenever recording, whether or not the sentry logs. See xref:contributing.adoc#budget-sentry[Watch a running app's budget].
 |`effects` |Each effect's lifecycle: requested, queued, started, progress, completed, delivered, cancelled or timed out. A completed `ok` means the effect produced an answer, which may itself be an error the app handles. Other outcomes are `refused`, `unavailable`, `cancelled`, and `error` for timers. A timed-out job records `completed` `cancelled` when its thread returns.
 |`spans` |Timed phases on any thread: `effect-job` for effect jobs, `roc-work` for Roc worker jobs, `raster-decode`, `shader-render`, `storage-write` and `save-job`. `arg` is the effect id for jobs and the message id for `message` spans.
+|`worker_jobs` |One row per Roc worker job when its call returns: its task, when it was queued, started and ended, why it waited (`none`, `cpu` or `memory`), the heap it declared and was admitted with, the most Roc heap it held at once (`peak_bytes`) and what its allocations still held when it returned (`retained_bytes`, such as an answer not yet released). Heap bytes include each allocation's 16-byte header.
 |`input` |Each key and mouse message: when it arrived, the turn and sync it caused and when it was painted. The turn is the next event turn after the message, so latency is approximate when inputs queue up. An input whose turn never syncs is written after 1 s with no paint time.
 |`samples`, `thread_samples` |GDI and USER handles, working set, private bytes, queue depths and each running thread's CPU time, every 100 ms. Each sample also splits private bytes: the live and peak Roc heap (`roc_live_bytes`, `roc_peak_bytes`), the recorder's own buffers (`recorder_bytes`, of which `recorder_backlog_bytes` waits to be written), and `threads_live`, the recorded threads still running. `resources.sql` shows the split over time.
 |`logs` |`dbg` output, failed `expect` messages, crash messages and recorder notices.

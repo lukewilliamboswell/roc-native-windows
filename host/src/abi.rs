@@ -1,13 +1,14 @@
 //! The host boundary for platform/main.roc. The checked Roc layouts are
 //! covered by size and field-offset assertions below.
 
+use crate::effects::{self, heap};
 use crate::observe::{self, AllocKind, LogLevel};
 use crate::roc_platform_abi::{
     self as glue, AskForHost as Ask, InitForHost as Step, RocListWith, WorkerRuntimeKept,
     roc_engine_drop, roc_engine_event, roc_engine_files, roc_engine_init, roc_engine_keys,
     roc_engine_version,
 };
-use crate::{Event, Result, effects};
+use crate::{Event, Result};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
@@ -135,7 +136,7 @@ pub(crate) fn box_handle(token: u64) -> RocBox {
         let base = roc_alloc(WORD + size_of::<u64>(), align_of::<u64>());
         let header = base.cast::<Allocation>().sub(1);
         let mut meta = header.read();
-        meta.alignment |= HANDLE_BOX_FLAG;
+        meta.flags |= HANDLE_BOX_FLAG;
         header.write(meta);
         base.cast::<usize>().write(1);
         let payload = base.cast::<u8>().add(WORD).cast::<u64>();
@@ -273,29 +274,39 @@ impl Drop for Engine {
     }
 }
 
-const HANDLE_BOX_FLAG: usize = 1usize << (usize::BITS - 1);
+const HANDLE_BOX_FLAG: u16 = 1;
 
+/// The header before every Roc allocation. 16 bytes, so any alignment up
+/// to 16 keeps the allocation at one header's offset from its base.
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Allocation {
     size: usize,
-    alignment: usize,
+    alignment: u32,
+    /// The job the allocation is charged to (`effects::heap`), so a free
+    /// on any thread credits the job that allocated it.
+    ledger: u16,
+    flags: u16,
 }
 
+const _: () = assert!(size_of::<Allocation>() == 16);
+
 impl Allocation {
-    fn new(size: usize, alignment: usize) -> Self {
+    fn new(size: usize, alignment: usize, ledger: u16) -> Self {
         Self {
             size,
-            alignment: alignment & !HANDLE_BOX_FLAG,
+            alignment: u32::try_from(alignment).expect("invalid Roc alignment"),
+            ledger,
+            flags: 0,
         }
     }
 
     fn alignment(self) -> usize {
-        self.alignment & !HANDLE_BOX_FLAG
+        self.alignment as usize
     }
 
     fn is_handle_box(self) -> bool {
-        self.alignment & HANDLE_BOX_FLAG != 0
+        self.flags & HANDLE_BOX_FLAG != 0
     }
 }
 
@@ -321,8 +332,11 @@ extern "C" fn roc_alloc(size: usize, alignment: usize) -> *mut c_void {
     result
 }
 
+/// Allocate, charging the whole footprint, header and padding included,
+/// to the job running on this thread.
 fn allocate(size: usize, alignment: usize) -> *mut c_void {
     let (layout, header) = allocation_layout(size, alignment);
+    let ledger = heap::current();
     // SAFETY: The extra header bytes keep the returned address aligned,
     // while giving us the size needed to free it through Rust's allocator.
     unsafe {
@@ -330,11 +344,12 @@ fn allocate(size: usize, alignment: usize) -> *mut c_void {
         if base.is_null() {
             handle_alloc_error(layout);
         }
+        heap::charge(ledger, layout.size());
         let result = base.add(header);
         result
             .cast::<Allocation>()
             .sub(1)
-            .write(Allocation::new(size, alignment));
+            .write(Allocation::new(size, alignment, ledger));
         result.cast()
     }
 }
@@ -363,6 +378,7 @@ unsafe fn release(ptr: *mut c_void, note: bool) {
             effects::released_box(ptr);
         }
         let (layout, header) = allocation_layout(meta.size, meta.alignment());
+        heap::credit(meta.ledger, layout.size());
         dealloc(ptr.cast::<u8>().sub(header), layout);
     }
 }
@@ -387,6 +403,7 @@ unsafe extern "C" fn roc_realloc(ptr: *mut c_void, size: usize, alignment: usize
 }
 
 /// Resize a Roc allocation, returning the new address and the old size.
+/// The resized allocation belongs to the job running on this thread.
 ///
 /// # Safety
 /// `ptr` is a live, non-null Roc allocation preceded by its header.
@@ -404,11 +421,21 @@ unsafe fn reallocate(ptr: *mut c_void, size: usize, alignment: usize) -> (*mut c
             if new_base.is_null() {
                 handle_alloc_error(new_layout);
             }
+            let ledger = heap::current();
+            let (old, new) = (old_layout.size(), new_layout.size());
+            if ledger != previous.ledger {
+                heap::credit(previous.ledger, old);
+                heap::charge(ledger, new);
+            } else if new >= old {
+                heap::charge(ledger, new - old);
+            } else {
+                heap::credit(ledger, old - new);
+            }
             let result = new_base.add(new_header);
             result
                 .cast::<Allocation>()
                 .sub(1)
-                .write(Allocation::new(size, alignment));
+                .write(Allocation::new(size, alignment, ledger));
             return (result.cast(), previous.size);
         }
         let next = allocate(size, alignment);
@@ -552,6 +579,47 @@ mod tests {
             assert!(base.cast::<Allocation>().sub(1).read().is_handle_box());
             roc_dealloc(base, align_of::<u64>());
         }
+    }
+
+    /// The cost of charging allocations to a job's heap ledger. Local
+    /// only: `cargo test --release roc_alloc_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a local benchmark"]
+    fn roc_alloc_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ROUNDS: usize = 4_000_000;
+        // A ring of live allocations, so frees are not all of the last one.
+        const RING: usize = 1024;
+        let churn = || {
+            let mut ring = [null_mut::<c_void>(); RING];
+            let start = Instant::now();
+            for round in 0..ROUNDS {
+                let at = round % RING;
+                if !ring[at].is_null() {
+                    // SAFETY: Each slot holds a live allocation or null.
+                    unsafe { roc_dealloc(ring[at], 8) };
+                }
+                ring[at] = black_box(roc_alloc(16 + round % 112, 8));
+            }
+            for ptr in ring {
+                // SAFETY: As above.
+                unsafe { roc_dealloc(ptr, 8) };
+            }
+            start.elapsed().as_nanos() as f64 / ROUNDS as f64
+        };
+        churn();
+        let unattributed = churn();
+        let account = heap::Account::open().expect("a free ledger");
+        let charging = account.enter();
+        let charged = churn();
+        drop(charging);
+        assert_eq!(account.live(), 0);
+        eprintln!(
+            "alloc+free: {unattributed:.1} ns unattributed, {charged:.1} ns charged to a job \
+             ({:+.1} ns)",
+            charged - unattributed
+        );
     }
 
     #[test]

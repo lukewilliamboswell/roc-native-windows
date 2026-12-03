@@ -123,6 +123,9 @@ pub(crate) fn summarize(db: &Db) -> Result<String, String> {
         }
         out.field("effects", line);
     }
+    if let Some(line) = workers(&q)? {
+        out.field("workers", line);
+    }
     let findings = q.rows(
         "SELECT kind, coalesce(op, ''), count(*) FROM findings GROUP BY 1, 2 ORDER BY 3 DESC",
         3,
@@ -282,6 +285,49 @@ fn upper_first(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Roc worker jobs: how many waited and why, the longest wait, and the
+/// task whose job held the most heap beside what it declared.
+fn workers(q: &Query) -> Result<Option<String>, String> {
+    let jobs = q.int("SELECT count(*) FROM worker_jobs")?;
+    if jobs == 0 {
+        return Ok(None);
+    }
+    let mut parts = vec![format!("{} jobs", thousands(jobs))];
+    for (reason, label) in [("memory", "for memory"), ("cpu", "for a thread")] {
+        let Some(row) = q.row(
+            &format!(
+                "SELECT count(*), max(started_ns - queued_ns) FROM worker_jobs \
+                 WHERE wait = '{reason}'"
+            ),
+            2,
+        )?
+        else {
+            continue;
+        };
+        let deferred = num(&row[0]);
+        if deferred > 0 {
+            parts.push(format!(
+                "{} deferred {label}, longest wait {}",
+                thousands(deferred),
+                wait(num(&row[1]))
+            ));
+        }
+    }
+    if let Some(row) = q.row(
+        "SELECT task, peak_bytes, declared_bytes FROM worker_jobs \
+         ORDER BY peak_bytes DESC LIMIT 1",
+        3,
+    )? {
+        let mut peak = format!("`{}` peaked {}", text(&row[0]), mib(num(&row[1])));
+        let declared = num(&row[2]);
+        if declared > 0 {
+            peak.push_str(&format!(" (declared {})", mib(declared)));
+        }
+        parts.push(peak);
+    }
+    Ok(Some(parts.join("; ")))
+}
+
 fn describe_turn(kind: &str, node: i64, handler: i64, effect_kind: i64) -> String {
     match kind {
         "effect-answer" => format!("answer to effect {handler} ({})", effect_name(effect_kind)),
@@ -388,6 +434,15 @@ fn num(cell: &Option<String>) -> i64 {
 
 fn ms(ns: i64) -> String {
     format!("{:.2} ms", ns as f64 / 1e6)
+}
+
+/// A wait: milliseconds under a second, else seconds.
+fn wait(ns: i64) -> String {
+    if ns < 1_000_000_000 {
+        ms(ns)
+    } else {
+        format!("{:.1} s", ns as f64 / 1e9)
+    }
 }
 
 fn mib(bytes: i64) -> String {
@@ -505,6 +560,42 @@ mod tests {
         db.exec("UPDATE measurement_status SET omitted_events = 10")
             .unwrap();
         assert_eq!(detail_losses(&Query(&db)).unwrap(), None);
+    }
+
+    #[test]
+    fn worker_waits_and_heap_peaks_are_summarized() {
+        use super::super::sqlite;
+        if let Err(error) = sqlite::available() {
+            eprintln!("skipping: {error}");
+            return;
+        }
+        let db = Db::open(
+            std::path::Path::new(":memory:"),
+            sqlite::OPEN_READWRITE | sqlite::OPEN_CREATE,
+        )
+        .unwrap();
+        db.exec(include_str!("schema.sql")).unwrap();
+        assert_eq!(workers(&Query(&db)).unwrap(), None);
+        db.exec(
+            "INSERT INTO threads VALUES (1, 7, 'roc-effect', 0, NULL);
+             INSERT INTO worker_jobs (thread_id, effect_id, task, queued_ns, started_ns,
+                 ended_ns, wait, declared_bytes, reserved_bytes, peak_bytes,
+                 retained_bytes, cancelled) VALUES
+                 (1, 1, 'classify', 0, 3100000000, 4000000000, 'memory', 67108864,
+                  67108864, 429916160, 0, 0),
+                 (1, 2, 'classify', 0, 5000000, 9000000, 'cpu', 67108864,
+                  67108864, 1048576, 0, 0),
+                 (1, 3, 'count', 0, 0, 1000, 'none', 0, 16777216, 2048, 0, 1);",
+        )
+        .unwrap();
+        assert_eq!(
+            workers(&Query(&db)).unwrap().as_deref(),
+            Some(
+                "3 jobs; 1 deferred for memory, longest wait 3.1 s; \
+                 1 deferred for a thread, longest wait 5.00 ms; \
+                 `classify` peaked 410 MiB (declared 64 MiB)"
+            )
+        );
     }
 
     #[test]

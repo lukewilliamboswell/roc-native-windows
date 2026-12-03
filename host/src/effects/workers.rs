@@ -75,6 +75,11 @@ impl Order {
         })
     }
 
+    /// The task's name, which identifies the worker function.
+    pub(super) fn task(&self) -> &str {
+        &self.task
+    }
+
     pub(super) fn run(self, stop: &AtomicBool) -> super::Outcome {
         let mut output = Vec::new();
         let mut files = Vec::new();

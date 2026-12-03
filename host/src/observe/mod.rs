@@ -35,7 +35,7 @@ mod writer;
 #[allow(unused_imports)]
 pub(crate) use packet::{
     AllocKind, AllocTotal, Effect, EffectEvent, Family, FindingKind, Input, LogLevel, Record,
-    SpanRecord, SpecStep, Sync, Tick, TickKind, Turn, TurnKind,
+    SpanRecord, SpecStep, Sync, Tick, TickKind, Turn, TurnKind, WaitReason, WorkerJob,
 };
 
 pub(crate) use config::Config;
@@ -797,6 +797,7 @@ pub(crate) mod tests {
                 ("native_calls", Family::NativeCall),
                 ("allocations", Family::Allocation),
                 ("alloc_totals", Family::AllocTotal),
+                ("worker_jobs", Family::WorkerJob),
             ] {
                 assert_eq!(
                     count(&db, &format!("SELECT count(*) FROM {table} WHERE {mine}")),

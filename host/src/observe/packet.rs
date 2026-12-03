@@ -30,6 +30,7 @@ pub(crate) enum Family {
     Command,
     Allocation,
     AllocTotal,
+    WorkerJob,
 }
 
 impl Family {
@@ -50,6 +51,7 @@ impl Family {
         Family::Command,
         Family::Allocation,
         Family::AllocTotal,
+        Family::WorkerJob,
     ];
 
     /// The `measurement_status.family` and `gaps.family` name.
@@ -71,6 +73,7 @@ impl Family {
             Family::Command => "commands",
             Family::Allocation => "allocations",
             Family::AllocTotal => "alloc_totals",
+            Family::WorkerJob => "worker_jobs",
         }
     }
 
@@ -86,7 +89,8 @@ impl Family {
             | Family::Finding
             | Family::Log
             | Family::SpecStep
-            | Family::AllocTotal => Detail::Summary,
+            | Family::AllocTotal
+            | Family::WorkerJob => Detail::Summary,
             Family::Effect | Family::Span | Family::Input => Detail::Standard,
             Family::Message | Family::NativeCall | Family::Command | Family::Allocation => {
                 Detail::Full
@@ -276,6 +280,44 @@ pub(crate) struct Effect {
     pub(crate) turn: u64,
 }
 
+/// Why a worker job waited in the queue before it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WaitReason {
+    /// It started when it was requested.
+    None,
+    /// Every admission slot or worker thread was taken.
+    Cpu,
+    /// It did not fit the worker memory budget.
+    Memory,
+}
+
+/// One Roc worker job, written when its call returns: how long it waited
+/// and why, and how much Roc heap it held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerJob {
+    pub(crate) effect_id: u32,
+    /// The task's name, which identifies the worker function.
+    pub(crate) task: String,
+    pub(crate) queued: u64,
+    pub(crate) started: u64,
+    pub(crate) ended: u64,
+    /// The last reason it waited, `None` when it did not.
+    pub(crate) wait: WaitReason,
+    /// Heap bytes the request declared, 0 when it left that to the host.
+    pub(crate) declared: u64,
+    /// The heap bytes it was admitted with: its declaration or the host's
+    /// estimate from earlier jobs of the task.
+    pub(crate) reserved: u64,
+    /// The most live Roc heap the job held at once.
+    pub(crate) peak: u64,
+    /// Live Roc heap its allocations still held when it returned, such as
+    /// an answer the page has not released yet.
+    pub(crate) retained: u64,
+    /// Its request was cancelled before the call returned.
+    pub(crate) cancelled: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpanRecord {
     pub(crate) span: crate::work::Span,
@@ -391,6 +433,7 @@ pub(crate) enum Record {
         prior_weight: u32,
     },
     AllocTotal(AllocTotal),
+    WorkerJob(Box<WorkerJob>),
 }
 
 impl Record {
@@ -412,6 +455,7 @@ impl Record {
             Record::Command { .. } => Family::Command,
             Record::Allocation { .. } => Family::Allocation,
             Record::AllocTotal(_) => Family::AllocTotal,
+            Record::WorkerJob(_) => Family::WorkerJob,
         }
     }
 }
@@ -456,6 +500,7 @@ codes!(EffectEvent {
 });
 codes!(LogLevel { Dbg = "dbg", Expect = "expect", Crash = "crash", Notice = "notice" });
 codes!(AllocKind { Alloc = "alloc", Realloc = "realloc", Free = "free" });
+codes!(WaitReason { None = "none", Cpu = "cpu", Memory = "memory" });
 
 /// The header: `u16` total length, then the `u8` family tag.
 const HEADER: usize = 3;
@@ -694,6 +739,19 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
                 w.u64(class);
             }
         }
+        Record::WorkerJob(job) => {
+            w.u32(job.effect_id);
+            w.str(&job.task);
+            w.u64(job.queued);
+            w.u64(job.started);
+            w.u64(job.ended);
+            w.u8(job.wait as u8);
+            w.u64(job.declared);
+            w.u64(job.reserved);
+            w.u64(job.peak);
+            w.u64(job.retained);
+            w.bool(job.cancelled);
+        }
     }
     let len = w.pos;
     if !w.fits || len > usize::from(u16::MAX) {
@@ -903,6 +961,19 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
             released_bytes: r.u64()?,
             classes: [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?],
         }),
+        Family::WorkerJob => Record::WorkerJob(Box::new(WorkerJob {
+            effect_id: r.u32()?,
+            task: r.string()?,
+            queued: r.u64()?,
+            started: r.u64()?,
+            ended: r.u64()?,
+            wait: WaitReason::from_code(r.u8()?)?,
+            declared: r.u64()?,
+            reserved: r.u64()?,
+            peak: r.u64()?,
+            retained: r.u64()?,
+            cancelled: r.bool()?,
+        })),
     };
     r.bytes.is_empty().then_some((record, len))
 }
@@ -1258,6 +1329,19 @@ pub(crate) mod tests {
                 released_bytes: 92,
                 classes: [93, 94, 95, 96, 97],
             }),
+            Record::WorkerJob(Box::new(WorkerJob {
+                effect_id: 85,
+                task: "example.org/words/count".into(),
+                queued: 86,
+                started: 87,
+                ended: 88,
+                wait: WaitReason::Memory,
+                declared: 89,
+                reserved: 90,
+                peak: 91,
+                retained: 92,
+                cancelled: true,
+            })),
         ]
     }
 

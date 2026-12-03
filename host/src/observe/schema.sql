@@ -303,6 +303,27 @@ CREATE TABLE allocations (
     prior_weight INTEGER NOT NULL
 );
 CREATE INDEX allocations_by_turn ON allocations (turn_id);
+
+-- One row per Roc worker job, written when its call returns: the wait
+-- before it started and why, and its Roc heap (effects::heap). Bytes
+-- include each allocation's header. declared_bytes is 0 when the request
+-- left the reservation to the host.
+CREATE TABLE worker_jobs (
+    id INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads (id),
+    effect_id INTEGER NOT NULL,
+    task TEXT NOT NULL,
+    queued_ns INTEGER NOT NULL,
+    started_ns INTEGER NOT NULL,
+    ended_ns INTEGER NOT NULL,
+    wait TEXT NOT NULL CHECK (wait IN ('none', 'cpu', 'memory')),
+    declared_bytes INTEGER NOT NULL,
+    reserved_bytes INTEGER NOT NULL,
+    peak_bytes INTEGER NOT NULL,
+    retained_bytes INTEGER NOT NULL,
+    cancelled INTEGER NOT NULL
+);
+CREATE INDEX worker_jobs_by_task ON worker_jobs (task);
 -- allocations_by_address (address, ts_ns), which matches an alloc to its
 -- free, is built when the capture is finalized: rows arrive in random
 -- address order, and maintaining it per insert cut the writer's rate in
