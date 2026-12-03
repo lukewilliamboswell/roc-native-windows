@@ -1506,6 +1506,109 @@ fn column_align_positions_and_stretches_children() {
     }
 }
 
+// A column whose flex child grows into the available height was first
+// measured without one, and that measurement claimed its height held at
+// any available height. Measured again inside a split pane's row, the
+// stale height came back, so the row was sized for 48 pixels while the
+// column placed itself at 142 and spilled out of it.
+#[test]
+fn a_measurement_without_an_available_height_does_not_answer_for_one() {
+    let stack = |key, parent, row, padding, spacing, align, justify| Spec {
+        key,
+        parent,
+        shape: Shape::Stack {
+            row,
+            padding,
+            spacing,
+            stack_below: 0,
+            align,
+            justify,
+        },
+    };
+    let specs = vec![
+        stack(
+            0,
+            None,
+            false,
+            Edges::uniform(6),
+            1,
+            Align::End,
+            Justify::Center,
+        ),
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::SplitPane {
+                vertical: true,
+                primary_dip: 161,
+                min_primary: 62,
+                min_secondary: 95,
+                height: SizeSpec::Natural,
+            },
+        },
+        stack(
+            2,
+            Some(1),
+            true,
+            Edges::uniform(1),
+            6,
+            Align::End,
+            Justify::End,
+        ),
+        stack(
+            3,
+            Some(1),
+            true,
+            Edges {
+                top: 11,
+                right: 9,
+                bottom: 11,
+                left: 2,
+            },
+            9,
+            Align::Center,
+            Justify::Start,
+        ),
+        stack(
+            4,
+            Some(3),
+            true,
+            Edges::uniform(1),
+            10,
+            Align::Center,
+            Justify::Center,
+        ),
+        stack(
+            5,
+            Some(4),
+            false,
+            Edges::uniform(12),
+            6,
+            Align::Center,
+            Justify::SpaceBetween,
+        ),
+        Spec {
+            key: 6,
+            parent: Some(5),
+            shape: Shape::Flex { weight: 3 },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    let case = Case {
+        width: 1419,
+        dpi: 192,
+    };
+    check(&tree, case).unwrap();
+    let (_, _, frames, _) = optimised(&tree, case);
+    let frame = |key| frames.iter().find(|f| f.key == key).unwrap();
+    let (row, column) = (frame(4), frame(5));
+    assert_eq!(
+        row.size.3,
+        column.size.3 + row.padding.vertical(),
+        "{row:?} {column:?}"
+    );
+}
+
 // A control narrower than its column used to wrap its label at the
 // column's width, but the window positions the label at the control's
 // width, so a long label got too few lines and was clipped.

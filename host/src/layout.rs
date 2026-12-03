@@ -1169,7 +1169,12 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let entry = self.memo.entries.get_mut(&key)?.iter_mut().find(|entry| {
             let width_ok =
                 entry.max_width == max_width || (entry.size.rigid && entry.size.width <= max_width);
-            let height_ok = entry.avail_height == avail_height || entry.size.height_rigid;
+            // A measurement without an available height cannot say how a
+            // fill-height descendant would grow given one, so only one
+            // taken with an available height answers for another.
+            let height_ok = entry.avail_height == avail_height
+                || (entry.size.height_rigid
+                    && entry.avail_height.is_some() == avail_height.is_some());
             width_ok && height_ok
         })?;
         entry.used = generation;
