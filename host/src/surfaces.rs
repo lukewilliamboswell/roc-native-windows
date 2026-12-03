@@ -768,6 +768,7 @@ mod native {
         pub(crate) fn destroy(&mut self) {
             if !self.0.is_null() {
                 let hwnd = std::mem::replace(&mut self.0, null_mut());
+                crate::native::shown_by_app(hwnd, false);
                 // SAFETY: This owner belongs to the UI thread.
                 unsafe { DestroyWindow(hwnd) };
             }
@@ -1087,11 +1088,20 @@ mod native {
                     modal::position(hwnd, owner_hwnd, measure)?;
                     self.mounted.get_mut(&id).unwrap().surface.arrange(tree)?;
                     let guard = Modal::begin(owner_hwnd, hwnd);
-                    if !self.driven {
+                    if self.driven {
+                        // The driver keeps it hidden; the app shows it.
+                        crate::native::shown_by_app(hwnd, true);
+                    } else {
                         guard.show();
                     }
                     self.mounted.get_mut(&id).unwrap().modal = Some(guard);
-                } else if !self.driven {
+                } else if self.driven {
+                    // The driver keeps it hidden; the app shows it.
+                    crate::native::shown_by_app(
+                        hwnd,
+                        entry.declaration.startup.state != StartupState::Minimized,
+                    );
+                } else {
                     // SAFETY: The validated surface already owns all its native children.
                     let show = match entry.declaration.startup.state {
                         StartupState::Minimized => SW_SHOWMINNOACTIVE,

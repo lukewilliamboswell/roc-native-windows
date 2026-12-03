@@ -191,8 +191,9 @@ pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
     // SAFETY: The windows share one live parent on this thread.
     let parent = unsafe { GetParent(moves[0].hwnd) };
     // A hidden parent, or one whose painting is suspended, paints nothing
-    // now and everything when it shows or resumes.
-    if !parts.is_empty() && !parent.is_null() && style_visible(parent) {
+    // now and everything when it shows or resumes. A window the app shows
+    // but a spec keeps hidden counts as shown (shown_by_app).
+    if !parts.is_empty() && !parent.is_null() && on_screen(parent) && !held(parent) {
         redraw_parts(
             parent,
             &parts,
@@ -310,9 +311,60 @@ unsafe extern "system" fn paint_counter(
 /// visible window, and resume it before anything asks whether its
 /// controls are visible.
 pub(crate) fn set_redraw(hwnd: HWND, on: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD;
+    // SAFETY: A live window on this thread; a destroyed one reads 0.
+    if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_CHILD == 0 {
+        TOP_LEVELS.with(|top| {
+            let mut top = top.borrow_mut();
+            top.suspended.retain(|&at| at != hwnd as usize);
+            if !on {
+                top.suspended.push(hwnd as usize);
+            }
+        });
+    }
     send(Op::SetRedraw, hwnd, WM_SETREDRAW, usize::from(on), 0);
 }
 
+/// Top-level windows whose visibility the app and Windows disagree on.
+#[derive(Default)]
+struct TopLevels {
+    /// Shown as far as the app knows, but kept hidden by whatever drives
+    /// it: a spec, scenario or test host shows a window only to take
+    /// pictures of it, so specs never take over the desktop.
+    driven: Vec<usize>,
+    /// Painting suspended (`WM_SETREDRAW`), which clears `WS_VISIBLE`.
+    suspended: Vec<usize>,
+}
+
+thread_local! {
+    static TOP_LEVELS: RefCell<TopLevels> = RefCell::new(TopLevels::default());
+}
+
+/// Record that the app shows top-level `hwnd`, or no longer has it, while
+/// a driver keeps it hidden. Spec budgets then measure what the app does
+/// for a shown window, not what a hidden one would skip: invalidation
+/// (`invalidate`) and batched moves' repaints (`apply_window_pos_batch`)
+/// treat it as shown.
+pub(crate) fn shown_by_app(hwnd: HWND, shown: bool) {
+    TOP_LEVELS.with(|top| {
+        let mut top = top.borrow_mut();
+        top.driven.retain(|&at| at != hwnd as usize);
+        if shown {
+            top.driven.push(hwnd as usize);
+        }
+    });
+}
+
+/// Whether top-level `hwnd` is shown: visible, or shown by the app while a
+/// driver keeps it hidden, unless its painting is suspended.
+fn top_level_shown(hwnd: HWND) -> bool {
+    style_visible(hwnd)
+        || TOP_LEVELS.with(|top| {
+            let top = top.borrow();
+            let at = hwnd as usize;
+            top.driven.contains(&at) && !top.suspended.contains(&at)
+        })
+}
 thread_local! {
     /// Windows whose painting is held until the outermost `RedrawHold`
     /// ends, each with its rectangle in its parent when held, or `None`
@@ -438,17 +490,19 @@ pub(crate) fn shown(hwnd: HWND) -> bool {
 /// window it is a child of, as `IsWindowVisible` asks but with a held
 /// ancestor counted as shown. A window inside a hidden one, such as the
 /// header of a list held hidden until arrange ends, paints nothing until
-/// that ancestor shows, and showing it invalidates the whole subtree.
+/// that ancestor shows, and showing it invalidates the whole subtree. The
+/// top-level window counts as shown when the app shows it, even while a
+/// spec or test host keeps it hidden (shown_by_app).
 pub(crate) fn on_screen(hwnd: HWND) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD;
     let mut at = hwnd;
     while !at.is_null() {
-        if !shown(at) {
-            return false;
-        }
         // SAFETY: A live window on this thread; a destroyed one reads 0.
         if unsafe { GetWindowLongPtrW(at, GWL_STYLE) } as u32 & WS_CHILD == 0 {
-            return true;
+            return top_level_shown(at);
+        }
+        if !shown(at) {
+            return false;
         }
         // SAFETY: As above; a child's parent is a live window or null.
         at = unsafe { GetParent(at) };
@@ -986,27 +1040,55 @@ mod tests {
         assert_eq!(work.get(Op::Paint), 1, "{work}");
     }
 
+    // A list's header keeps its own WS_VISIBLE while the list is hidden;
+    // it paints nothing until the list shows.
     #[test]
     fn invalidating_a_window_inside_a_hidden_one_costs_no_call() {
+        use windows_sys::Win32::UI::Controls::LVM_GETHEADER;
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-list-view")
+                .attr(3, "label", Some("Items"))
+                .element(5, 3, 0, "ui-list-column")
+                .attr(5, "list-key", Some("name"))
+                .text(6, 5, 0, "Name");
+        });
+        host.show();
+        let list = host.handle(3);
+        // SAFETY: A plain query of the live list view on this thread.
+        let header = unsafe { SendMessageW(list, LVM_GETHEADER, 0, 0) } as HWND;
+        hide(&[list]);
+        assert!(shown(header), "the header itself is shown");
+        let (_, work) = measure(|| {
+            invalidate(header, false);
+            invalidate(header, true);
+        });
+        assert_eq!(work.get(Op::Invalidate) + work.get(Op::InvalidateErase), 0);
+    }
+
+    // A test host, like a spec run, keeps its window hidden so tests never
+    // take over the desktop, but the app has shown it, and its controls
+    // are invalidated as in a shown window, so budgets measure the app.
+    #[test]
+    fn a_window_the_app_shows_counts_as_shown_while_kept_hidden() {
         let host = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Inside");
         });
         let hwnd = host.handle(3);
-        assert!(shown(hwnd), "the control itself is shown");
-        let (_, work) = measure(|| {
-            invalidate(hwnd, false);
-            invalidate(hwnd, true);
-        });
-        assert_eq!(
-            work.get(Op::Invalidate) + work.get(Op::InvalidateErase),
-            0,
-            "the window it is in was never shown"
+        assert!(
+            !style_visible(host.window()),
+            "the test host keeps it hidden"
         );
-        host.show();
         let (_, work) = measure(|| invalidate(hwnd, false));
         assert_eq!(work.get(Op::Invalidate), 1);
+        // Its painting suspended, it is not, as a visible window is not.
+        set_redraw(host.window(), false);
+        let (_, work) = measure(|| invalidate(hwnd, false));
+        set_redraw(host.window(), true);
+        // Resuming sets WS_VISIBLE; the test host keeps the window hidden.
+        // SAFETY: The test window is live on this thread.
+        unsafe { ShowWindow(host.window(), SW_HIDE) };
+        assert_eq!(work.get(Op::Invalidate), 0);
     }
-
     thread_local! {
         /// The position and paint messages the logged windows received.
         static POSITIONS: RefCell<Vec<(usize, u32)>> = const { RefCell::new(Vec::new()) };
