@@ -698,8 +698,19 @@ pub(crate) mod native {
     /// Fluent's dark window, layer and text colors.
     const DARK: (COLORREF, COLORREF, COLORREF) = (0x0020_2020, 0x00ff_ffff, 0x002b_2b2b);
 
-    /// Fluent's light Mica base color.
-    const MICA_LIGHT: COLORREF = 0x00f3_f3f3;
+    /// The tone a system material settles to without a palette, from
+    /// Fluent's fallback colors: what text on it anti-aliases against.
+    pub(crate) fn material_tone(material: Material, dark: bool) -> Option<COLORREF> {
+        Some(match (material, dark) {
+            (Material::Mica, false) => 0x00f3_f3f3,
+            (Material::Mica, true) => 0x0020_2020,
+            (Material::MicaAlt, false) => 0x00da_dada,
+            (Material::MicaAlt, true) => 0x000a_0a0a,
+            (Material::Acrylic, false) => 0x00fc_fcfc,
+            (Material::Acrylic, true) => 0x002c_2c2c,
+            (Material::Solid | Material::Shader, _) => return None,
+        })
+    }
 
     /// The color that keys a backdrop through the controls on the window
     /// ground: the ground color one step less blue, which no fill derived
@@ -784,15 +795,22 @@ pub(crate) mod native {
                     if let (false, Some(tokens)) = (high_contrast, appearance.palette) {
                         let tokens = tokens[usize::from(dark)];
                         (tokens.window, tokens.text, tokens.surface)
+                    } else if let Some(tone) =
+                        material.and_then(|material| material_tone(material, dark))
+                    {
+                        // The material's own fallback tone, which text
+                        // anti-aliases against, with layers over it.
+                        if dark {
+                            (tone, DARK.1, DARK.2)
+                        } else {
+                            (
+                                tone,
+                                GetSysColor(COLOR_WINDOWTEXT),
+                                mix(tone, 0x00ff_ffff, 50),
+                            )
+                        }
                     } else if dark {
                         DARK
-                    } else if material.is_some_and(Material::system) {
-                        // Fluent's light Mica base, with layers half white over it.
-                        (
-                            MICA_LIGHT,
-                            GetSysColor(COLOR_WINDOWTEXT),
-                            mix(MICA_LIGHT, 0x00ff_ffff, 50),
-                        )
                     } else {
                         let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
                             system_field = Some(GetSysColor(COLOR_WINDOW));
@@ -1881,6 +1899,25 @@ pub(crate) mod native {
         }
 
         pub(crate) fn button(
+            &self,
+            background: COLORREF,
+            emphasis: ButtonEmphasis,
+            window_default: bool,
+        ) -> Option<ButtonPalette> {
+            let mut colors = self.button_states(background, emphasis, window_default)?;
+            // A hover or pressed fill in the ground key would show the
+            // backdrop instead of the state: step it off the key.
+            if let Some((_, key)) = self.ground {
+                for state in [&mut colors.hover, &mut colors.pressed] {
+                    if *state == key {
+                        *state = ground_key(key);
+                    }
+                }
+            }
+            Some(colors)
+        }
+
+        fn button_states(
             &self,
             background: COLORREF,
             emphasis: ButtonEmphasis,
@@ -3902,7 +3939,7 @@ pub(crate) mod native {
             if crate::theme::ground::supported(Material::Mica) {
                 assert_eq!(
                     palette.ground(),
-                    Some((Material::Mica, ground_key(MICA_LIGHT)))
+                    Some((Material::Mica, ground_key(0x00f3_f3f3)))
                 );
                 assert_eq!(palette.field_on(palette.background()), white);
             } else {
@@ -3912,6 +3949,47 @@ pub(crate) mod native {
                 Palette::new(&Appearance::default(), window.0).ground(),
                 None
             );
+        }
+
+        // Text on a system material anti-aliases against the window color,
+        // so each material keys on its own Fluent tone in each scheme, and
+        // a button's hover and pressed fills never take the key and vanish.
+        #[test]
+        fn system_materials_key_on_their_tone_and_button_states_avoid_the_key() {
+            crate::window::register_test_class();
+            let window = crate::window::create_window("material-tones").unwrap();
+            if !crate::theme::ground::supported(Material::Mica) {
+                return;
+            }
+            for material in [Material::Mica, Material::MicaAlt, Material::Acrylic] {
+                for (word, dark) in [("light", false), ("dark", true)] {
+                    let mut appearance =
+                        Appearance::parse(&format!("{word};system;system;system")).unwrap();
+                    appearance.material = material;
+                    let palette = Palette::new(&appearance, window.0);
+                    let tone = material_tone(material, dark).unwrap();
+                    assert_eq!(palette.ground(), Some((material, ground_key(tone))));
+                }
+            }
+            // A palette whose text is its window color makes a subtle
+            // button's hover mix to the key itself.
+            let mut appearance = Appearance::parse(
+                "light;system;243,243,243/250,250,250/243,243,243/32,32,32/40,40,40/255,255,255;system",
+            )
+            .unwrap();
+            appearance.material = Material::Mica;
+            let palette = Palette::new(&appearance, window.0);
+            let (_, key) = palette.ground().unwrap();
+            for emphasis in [
+                ButtonEmphasis::Standard,
+                ButtonEmphasis::Accent,
+                ButtonEmphasis::Subtle,
+                ButtonEmphasis::Critical,
+            ] {
+                let colors = palette.button(key, emphasis, false).unwrap();
+                assert_ne!(colors.hover, key, "{emphasis:?}");
+                assert_ne!(colors.pressed, key, "{emphasis:?}");
+            }
         }
 
         #[test]

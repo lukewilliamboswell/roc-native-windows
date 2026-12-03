@@ -616,8 +616,9 @@ appearance: Engine.const({ backdrop: Mica })
 
 * `Mica`, `MicaAlt` and `Acrylic` ask Windows 11 (22H2 or later) for its
   system material. The compositor draws it, so the app spends no GPU time
-  on it. Without a custom palette, a light window takes Fluent's Mica base
-  color (`#F3F3F3`) as its window color.
+  on it. Without a custom palette, the window color is the material's
+  Fluent tone for the scheme: `#F3F3F3` or `#202020` for Mica, `#DADADA`
+  or `#0A0A0A` for Mica Alt, and `#FCFCFC` or `#2C2C2C` for Acrylic.
 * `ShaderBackdrop({ shader, parameters })` draws a packaged `ps_5_0`
   pixel shader, as `Ui.shader_view` does, behind the whole client area.
   The host bakes it once into a cached bitmap. It bakes again only when
@@ -646,9 +647,11 @@ the compositor can draw it.
 Each control on a window with a backdrop is a layered child window keyed
 on a color one step from the window color. That needs the Windows 10
 `supportedOS` entry, which the platform's application manifest declares.
-Text anti-aliases against the window color on a system material, so pick
-a palette whose window color is near the material's tone. On a shader
-backdrop, text and images draw over the baked bitmap itself.
+Text anti-aliases against the window color on a system material, which is
+why the window color follows the material's tone. With a custom palette,
+pick a window color near that tone. Hover and pressed fills never take the
+key color, so they never vanish into the material. On a shader backdrop,
+text, images, card corners and shadows draw over the baked bitmap itself.
 
 The Appearance example's Backdrop box switches between the materials and
 an accent glow shader (`examples/appearance/shaders/glow.hlsl`) that bakes
