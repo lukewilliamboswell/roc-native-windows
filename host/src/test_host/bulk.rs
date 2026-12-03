@@ -77,7 +77,7 @@ fn show(host: &TestHost, pixels: bool) {
 
 /// Let the deferred paints run, then check the screen matches a repaint
 /// from scratch: nothing the sync suspended or deferred is left stale.
-fn assert_painted(host: &TestHost) {
+pub(super) fn assert_painted(host: &TestHost) {
     host.pump();
     let painted = host.screen();
     host.repaint();

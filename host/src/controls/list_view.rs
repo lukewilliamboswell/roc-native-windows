@@ -1765,14 +1765,36 @@ mod native {
                 })
                 .collect();
             let widths = compute_column_widths(&specs, &auto_widths, client_width, dpi);
-            for (index, &width) in widths.iter().enumerate() {
-                if self.widths.get(index) != Some(&width) {
-                    native_ok(
-                        send(hwnd, LVM_SETCOLUMNWIDTH, index, width as isize),
-                        "set a report column width",
-                    )?;
-                }
+            let changed = widths
+                .iter()
+                .enumerate()
+                .filter(|&(index, width)| self.widths.get(index) != Some(width))
+                .count();
+            // A shown list view scrolls and synchronously repaints the
+            // rows right of a column inside each LVM_SETCOLUMNWIDTH, a full
+            // paint of its visible rows per column. Hold its painting,
+            // until the sync or place around this ends if one is open, so
+            // the new widths paint once, from WM_PAINT. With no hold open,
+            // suspend it here when more than one column paints.
+            let held = changed > 0 && crate::native::hold_redraw(hwnd);
+            let suspended = !held && changed > 1 && crate::native::shown(hwnd);
+            if suspended {
+                crate::native::set_redraw(hwnd, false);
             }
+            let result = widths.iter().enumerate().try_for_each(|(index, &width)| {
+                if self.widths.get(index) == Some(&width) {
+                    return Ok(());
+                }
+                native_ok(
+                    send(hwnd, LVM_SETCOLUMNWIDTH, index, width as isize),
+                    "set a report column width",
+                )
+            });
+            if suspended {
+                crate::native::set_redraw(hwnd, true);
+                crate::native::invalidate(hwnd, false);
+            }
+            result?;
             self.widths = widths;
             self.last_client_width = client_width;
             Ok(())
