@@ -1,5 +1,6 @@
 //! Full and incremental wire-tree reconciliation, styling, and layout fingerprinting.
 
+use super::layout_bridge::number;
 use super::*;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -36,6 +37,7 @@ impl Surface {
         let repaint = std::mem::take(&mut self.repaint);
         let redrawn = native::covered(switched || repaint, || {
             let redrawn = theme::frame(self.window, &self.palette, brush, self.framed);
+            self.tooltips.set_theme(dark, self.dpi);
             self.style_status();
             self.style_node(tree, self.content, background, None)
                 .map(|()| redrawn)
@@ -63,6 +65,8 @@ impl Surface {
                 palette.foreground_on(background),
                 palette.dark(),
                 false,
+                palette.high_contrast(),
+                palette.rtl(),
             );
         }
     }
@@ -108,7 +112,9 @@ impl Surface {
         let before = view.surface_color;
         let background = self.inherited_background(tree, key);
         let below = self.style_view(tree, key, background)?;
-        if self.views[&key].kind == Control::Panel && before != Some(below) {
+        if matches!(self.views[&key].kind, Control::Panel | Control::Expander)
+            && before != Some(below)
+        {
             for &child in &tree.node(key).children {
                 self.style_node(tree, child, below, Some(styled))?;
             }
@@ -116,25 +122,27 @@ impl Surface {
         Ok(())
     }
 
-    /// The background the nearest panel above `key` paints, or the
-    /// window's.
+    /// The background the nearest non-transparent panel or expander above `key`
+    /// paints, or the window's.
     fn inherited_background(&self, tree: &Tree, key: Key) -> u32 {
         let mut at = key;
         while at != self.content {
             let Some(parent) = tree.parent(at) else { break };
-            if self
-                .views
-                .get(&parent)
-                .is_some_and(|view| view.kind == Control::Panel)
-            {
-                let node = tree.node(parent);
-                return self
-                    .palette
-                    .panel(
-                        node.attr("accent-tint").is_some_and(enabled_flag),
-                        node.attr("outline").is_some_and(enabled_flag),
-                    )
-                    .background;
+            if let Some(view) = self.views.get(&parent) {
+                if view.kind == Control::Panel {
+                    let node = tree.node(parent);
+                    let (surface, border, radius) = panel_style(node);
+                    if surface != PanelSurface::Transparent {
+                        let outer = self.inherited_background(tree, parent);
+                        return self
+                            .palette
+                            .panel(outer, surface, border, radius)
+                            .background;
+                    }
+                } else if view.kind == Control::Expander {
+                    let outer = self.inherited_background(tree, parent);
+                    return self.palette.expander(outer).fill;
+                }
             }
             at = parent;
         }
@@ -147,20 +155,63 @@ impl Surface {
         let node = tree.node(key);
         if let Some(view) = self.views.get_mut(&key) {
             if view.kind == Control::Panel {
-                let panel = self.palette.panel(
-                    node.attr("accent-tint").is_some_and(enabled_flag),
-                    node.attr("outline").is_some_and(enabled_flag),
-                );
+                let (surface, border, radius) = panel_style(node);
+                let panel = self.palette.panel(background, surface, border, radius);
                 background = panel.background;
                 view.surface_color = Some(background);
                 view.paint(panel)?;
+            } else if view.kind == Control::Divider {
+                view.paint(self.palette.divider(background))?;
+            } else if view.kind == Control::SplitPane {
+                if let Some(split) = &view.split_pane {
+                    split.set_colors(self.palette.splitter(background));
+                }
             } else if view.kind == Control::Text {
-                view.paint(self.palette.text(
+                view.paint(self.palette.text_styled(
                     background,
                     node.attr("text-tone").unwrap_or(""),
                     node.attr("text-align").unwrap_or(""),
                     view.props.ellipsize,
+                    view.props.tabular,
                 ))?;
+            } else if view.kind == Control::Icon {
+                let glyph = parse_glyph_hex(node.attr("glyph").unwrap_or(""));
+                let tone = CellTone::parse(node.attr("tone"));
+                view.paint(self.palette.icon(background, tone, glyph))?;
+            } else if view.kind == Control::Badge {
+                let tone = CellTone::parse(node.attr("badge-tone"));
+                let pill = self.palette.pill(tone, background);
+                theme::set_badge(
+                    view.handle,
+                    Some(theme::BadgeConfig {
+                        outer_bg: background,
+                        fill: pill.fill,
+                        text: pill.text,
+                        high_contrast: self.palette.high_contrast(),
+                        rtl: self.palette.rtl(),
+                    }),
+                );
+            } else if let Some(bar) = &mut view.info_bar {
+                let severity = InfoBarSeverity::parse(node.attr("severity"));
+                let colors = self.palette.info_bar(severity, background);
+                let fill_brush = self.brushes.get(colors.fill);
+                bar.style(&self.palette, colors, fill_brush);
+            } else if let Some(expander) = &mut view.expander {
+                let colors = self.palette.expander(background);
+                let caption_font = self
+                    .ui_fonts
+                    .as_ref()
+                    .and_then(|app| app.get(FontRole::Caption))
+                    .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
+                expander.style(view.handle, colors, self.fonts.body_strong(), caption_font);
+                background = colors.fill;
+                view.surface_color = Some(background);
+            }
+            if let Some(report) = &mut view.list_view {
+                report.set_rtl(view.handle, self.palette.rtl());
+            }
+            if let Some(grid) = &mut view.grid {
+                grid.report_mut().set_rtl(view.handle, self.palette.rtl());
             }
             if !view.label.is_null() {
                 let label = self.palette.text(background, "primary", "start", false);
@@ -187,56 +238,133 @@ impl Surface {
             let colors = (fill, self.palette.foreground_on(fill), self.palette.dark());
             let brush = self.brushes.get(fill);
             let chrome_brush = self.brushes.get(background);
-            apply_colors(view, colors, brush, chrome_brush, background);
+            if let Some(search) = &mut view.search_box {
+                let search_colors = self.palette.search_box(background);
+                search.style(&self.palette, search_colors, brush);
+            }
+            apply_colors(
+                view,
+                colors,
+                brush,
+                chrome_brush,
+                background,
+                self.palette.high_contrast(),
+                self.palette.rtl(),
+            );
             if view.kind == Control::ToggleSwitch {
                 theme::set_switch(view.handle, &self.palette, background);
             }
-            self.decorate(key, fill, background);
+            self.decorate(tree, key, fill, background);
         }
         Ok(background)
     }
 
     /// Record the custom-drawn parts a control paints with: accent
-    /// selection, column headers, accent and disabled buttons, and slider
-    /// and progress fills. Each falls back to native drawing when `None`.
-    fn decorate(&self, key: Key, fill: u32, background: u32) {
+    /// selection, column headers, Fluent push buttons, Fluent tabs
+    /// and drop targets, and slider and progress fills. Each falls back to
+    /// native drawing when `None`.
+    fn decorate(&self, tree: &Tree, key: Key, fill: u32, background: u32) {
         let Some(view) = self.views.get(&key) else {
             return;
         };
+        let node = tree.node(key);
         let palette = &self.palette;
-        // SAFETY: GetSysColor has no preconditions.
-        let custom_text =
-            palette.dark() || palette.foreground() != unsafe { GetSysColor(COLOR_WINDOWTEXT) };
         match view.kind {
-            Control::ListView
-            | Control::DataGrid
-            | Control::TreeView
-            | Control::ListBox
-            | Control::ComboBox => {
-                theme::set_selection(view.handle, palette.selection(fill));
-                if matches!(view.kind, Control::ListView | Control::DataGrid) {
-                    // SAFETY: The report view is live on this thread.
-                    let header = unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND;
-                    theme::set_header(
-                        header,
-                        custom_text.then(|| palette.header(fill)),
-                        palette.rtl(),
-                    );
+            Control::ListView | Control::DataGrid => {
+                theme::set_list_colors(view.handle, Some(palette.list(fill)));
+                // SAFETY: The report view is live on this thread.
+                let header = unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND;
+                theme::set_header(
+                    header,
+                    (!palette.high_contrast()).then(|| palette.header(fill)),
+                    palette.rtl(),
+                );
+            }
+            Control::Checkbox | Control::AggregateCheckbox => {
+                theme::set_check(view.handle, palette.check(background), palette.rtl());
+            }
+            Control::RadioGroup => {
+                let check = palette.check(background);
+                theme::set_check(view.handle, check, palette.rtl());
+                for &radio in view.choices.radios() {
+                    theme::set_check(radio, check, palette.rtl());
                 }
             }
-            Control::Button | Control::FileButton | Control::FolderButton => {
-                let accent = view
-                    .props
-                    .accent
-                    .then(|| palette.accent_button(background))
-                    .flatten();
-                let disabled = (accent.is_some() || custom_text)
-                    .then(|| palette.disabled_button(background))
-                    .flatten();
-                theme::set_button(view.handle, accent, disabled, palette.rtl());
+            Control::Edit | Control::TextArea | Control::DatePicker | Control::TimePicker => {
+                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
+                let invalid = !view.props.feedback.is_empty()
+                    || view.civil_edit.as_ref().is_some_and(CivilEdit::invalid);
+                theme::set_field_invalid(view.handle, invalid);
+                if let Some(chooser) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
+                    let button = palette.button(background, ButtonEmphasis::Standard, false);
+                    let disabled = palette.disabled_button(background);
+                    theme::set_button(chooser, button, disabled, palette.rtl());
+                }
             }
-            Control::Slider | Control::ProgressBar => {
+            Control::TreeView => {
+                theme::set_selection(view.handle, palette.selection(fill));
+                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
+                // Remove Win95 dotted connector lines outside High Contrast; keep them in HC.
+                // SAFETY: The TreeView handle is live on this UI thread.
+                unsafe {
+                    let style = GetWindowLongPtrW(view.handle, GWL_STYLE) as u32;
+                    let lines = TVS_HASLINES | TVS_LINESATROOT;
+                    let desired = if palette.high_contrast() {
+                        style | lines
+                    } else {
+                        style & !lines
+                    };
+                    if desired != style {
+                        SetWindowLongPtrW(view.handle, GWL_STYLE, desired as isize);
+                    }
+                }
+            }
+            Control::ListBox | Control::ComboBox => {
+                theme::set_selection(view.handle, palette.selection(fill));
+                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
+            }
+            Control::Button | Control::MenuButton | Control::FileButton | Control::FolderButton => {
+                let button =
+                    palette.button(background, view.props.emphasis, view.props.window_default);
+                let disabled = palette.disabled_button(background);
+                theme::set_button(view.handle, button, disabled, palette.rtl());
+            }
+            Control::Link => {
+                theme::set_link(view.handle, Some(palette.link(background)));
+            }
+            Control::Slider => {
                 theme::set_range(view.handle, palette.range(background));
+            }
+            Control::ProgressBar => {
+                let tone = CellTone::parse(node.attr("tone").or(Some("accent")));
+                theme::set_range(view.handle, palette.progress_range(background, tone));
+            }
+            Control::Tabs => {
+                let segmented = node.attr("tab-style") == Some("segmented");
+                let config = palette
+                    .tabs(background)
+                    .map(|colors| theme::TabStyleConfig {
+                        colors,
+                        segmented,
+                        rtl: palette.rtl(),
+                    });
+                theme::set_tab_style(view.handle, config);
+            }
+            Control::FileDropTarget => {
+                let borderless = node.attr("drop-style") == Some("borderless");
+                let show_label = !view.props.hide_label && !view.props.label.is_empty();
+                let radius = number(node, "radius", 8).clamp(0, 64);
+                let config =
+                    palette
+                        .drop_target(background)
+                        .map(|colors| theme::DropTargetConfig {
+                            colors,
+                            borderless,
+                            show_label,
+                            radius,
+                            rtl: palette.rtl(),
+                        });
+                theme::set_drop_target(view.handle, config);
             }
             _ => {}
         }
@@ -259,7 +387,7 @@ impl Surface {
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
         let focus = self.snapshot_focus();
         self.content = wrapper.content;
-        self.set_appearance(appearance);
+        self.set_appearance(appearance)?;
         self.taskbar_progress = wrapper.taskbar_progress;
         self.sync_status(wrapper.status)?;
         self.prune(owns);
@@ -316,7 +444,7 @@ impl Surface {
         } else {
             None
         };
-        let restyle = self.set_appearance(appearance);
+        let (restyle, font_relayout) = self.set_appearance(appearance)?;
         self.taskbar_progress = wrapper.taskbar_progress;
         let status = self.sync_status(wrapper.status)?;
         if !changes.removed.is_empty() {
@@ -411,7 +539,8 @@ impl Surface {
             }
         }
         // A packaged font resolved during the sync can reuse a handle.
-        let relayout = status == StatusChange::Presence || native::font_epoch() != epoch;
+        let relayout =
+            font_relayout || status == StatusChange::Presence || native::font_epoch() != epoch;
 
         if restyle {
             self.restyle(tree)?;
@@ -462,15 +591,91 @@ impl Surface {
         Ok(structure)
     }
 
-    fn set_appearance(&mut self, appearance: Appearance) -> bool {
+    fn set_appearance(&mut self, appearance: Appearance) -> Result<(bool, bool)> {
         if self.appearance == appearance {
-            return false;
+            return Ok((false, false));
         }
+        let font_changed = self.appearance.font != appearance.font;
         // Restyling repaints only the controls whose colors change; a
         // scheme switch repaints the whole frame in theme::frame.
         self.appearance = appearance;
-        self.palette = Palette::new(&appearance, self.window);
-        true
+        self.palette = Palette::new(&self.appearance, self.window);
+        let mut relayout = false;
+        if font_changed {
+            let ui_fonts = self.appearance.font.as_ref().and_then(|requested| {
+                AppFonts::resolve(
+                    self.window,
+                    &self.assets,
+                    &self.fonts,
+                    &self.font_registry,
+                    requested,
+                )
+            });
+            let font = ui_fonts
+                .as_ref()
+                .map_or_else(|| self.fonts.get(FontRole::Body), AppFonts::body);
+            let caption_font = ui_fonts
+                .as_ref()
+                .and_then(|app| app.get(FontRole::Caption))
+                .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
+            let strong_font = self.fonts.body_strong();
+            let effective_change =
+                font != self.font || ui_fonts.is_some() || self.ui_fonts.is_some();
+            if effective_change {
+                for view in self.views.values_mut() {
+                    if view.kind == Control::Text {
+                        let caption = view.props.caption.clone();
+                        view.rebuild_text_font(
+                            &self.fonts,
+                            ui_fonts.as_ref(),
+                            &self.font_registry,
+                            &self.assets,
+                            &caption,
+                        );
+                    } else if view.kind == Control::Icon {
+                        let icon_font = self.fonts.icon(view.props.icon_size).unwrap_or(null_mut());
+                        view.set_text_font(icon_font);
+                    } else if view.kind == Control::Badge {
+                        view.set_text_font(caption_font);
+                    } else {
+                        view.font(font);
+                    }
+                    if let Some(bar) = &mut view.info_bar {
+                        bar.set_fonts(font, strong_font);
+                    }
+                    if let Some(grid) = &view.grid {
+                        grid.font(font);
+                    }
+                }
+                if let Some(status) = &self.status {
+                    status.font(font);
+                }
+                self.font = font;
+                self.ui_fonts = ui_fonts;
+                for view in self.views.values_mut() {
+                    if let Some(report) = &mut view.list_view {
+                        report.measure(view.handle, font, self.dpi)?;
+                    }
+                    if let Some(grid) = &mut view.grid {
+                        grid.report_mut().measure(view.handle, font, self.dpi)?;
+                    }
+                    if view.kind == Control::Tabs {
+                        view.choices.sync_tab_metrics(
+                            view.handle,
+                            &self.assets,
+                            self.dpi,
+                            self.fonts.icon(16),
+                        );
+                    }
+                }
+                self.layout_memo.clear();
+                self.text_cache.clear();
+                self.prints.clear();
+                self.repaint = true;
+                relayout = true;
+            }
+        }
+        Ok((true, relayout))
     }
 
     fn sync_status(
@@ -522,9 +727,18 @@ impl Surface {
             if owns(key) {
                 true
             } else {
+                self.tooltips.remove(view.handle);
                 self.handles.remove(&(view.handle as usize));
                 if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     self.handles.remove(&(button as usize));
+                }
+                if let Some(bar) = &view.info_bar {
+                    for btn in [bar.action, bar.dismiss].into_iter().flatten() {
+                        self.handles.remove(&(btn as usize));
+                    }
+                }
+                if let Some(search) = &view.search_box {
+                    self.handles.remove(&(search.clear as usize));
                 }
                 for &radio in view.choices.radios() {
                     self.radio_handles.remove(&(radio as usize));
@@ -533,6 +747,7 @@ impl Surface {
                 self.grid_views.remove(key);
                 self.combo_views.remove(key);
                 self.default_buttons.remove(key);
+                self.expander_views.remove(key);
                 false
             }
         });
@@ -543,9 +758,18 @@ impl Surface {
         for &key in removed {
             self.raster_inputs.remove(&key);
             if let Some(view) = self.views.remove(&key) {
+                self.tooltips.remove(view.handle);
                 self.handles.remove(&(view.handle as usize));
                 if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     self.handles.remove(&(button as usize));
+                }
+                if let Some(bar) = &view.info_bar {
+                    for btn in [bar.action, bar.dismiss].into_iter().flatten() {
+                        self.handles.remove(&(btn as usize));
+                    }
+                }
+                if let Some(search) = &view.search_box {
+                    self.handles.remove(&(search.clear as usize));
                 }
                 for &radio in view.choices.radios() {
                     self.radio_handles.remove(&(radio as usize));
@@ -554,6 +778,7 @@ impl Surface {
                 self.grid_views.remove(&key);
                 self.combo_views.remove(&key);
                 self.default_buttons.remove(&key);
+                self.expander_views.remove(&key);
             }
         }
     }
@@ -680,6 +905,22 @@ impl Surface {
         Ok(())
     }
 
+    /// The native parent HWND for `key`: the nearest enclosing `Ui.scroll_view`,
+    /// or the top-level surface window.
+    pub(super) fn parent_hwnd(&self, tree: &Tree, key: Key) -> HWND {
+        let mut at = key;
+        while at != self.content {
+            let Some(parent) = tree.parent(at) else { break };
+            if let Some(view) = self.views.get(&parent)
+                && view.kind == Control::ScrollView
+            {
+                return view.handle;
+            }
+            at = parent;
+        }
+        self.window
+    }
+
     /// Bring one node's view up to date, and say how far the walk goes
     /// below it and whether a collection read its rows again. A collection
     /// whose subtree, font, DPI and enabled state are unchanged since it
@@ -699,12 +940,28 @@ impl Surface {
                 return Ok((Below::Nothing, false));
             }
             if let Some(kind) = Control::from_tag(tag)? {
+                let parent = self.parent_hwnd(tree, key);
+                let mut created = false;
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(key) {
-                    let view = View::new(self.window, self.font, kind)?;
+                    let caption_font = self
+                        .ui_fonts
+                        .as_ref()
+                        .and_then(|app| app.get(FontRole::Caption))
+                        .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
+                    let view = View::new(
+                        parent,
+                        self.font,
+                        self.fonts.body_strong(),
+                        caption_font,
+                        kind,
+                    )?;
                     self.handles.insert(view.handle as usize, key);
                     if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser)
                     {
                         self.handles.insert(button as usize, key);
+                    }
+                    if let Some(search) = &view.search_box {
+                        self.handles.insert(search.clear as usize, key);
                     }
                     if view.civil_edit.is_some() || view.shader.is_some() {
                         self.poll_views.insert(key);
@@ -715,20 +972,33 @@ impl Surface {
                     if kind == Control::ComboBox {
                         self.combo_views.insert(key);
                     }
+                    if kind == Control::Expander {
+                        self.expander_views.insert(key);
+                    }
                     slot.insert(view);
+                    created = true;
                 }
                 let caption = match kind {
-                    Control::Panel => String::new(),
-                    Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
-                        node.attr("title").unwrap_or("").into()
-                    }
-                    Control::Edit => node.attr("value").unwrap_or("").into(),
+                    Control::Panel
+                    | Control::Divider
+                    | Control::ScrollView
+                    | Control::SplitPane => String::new(),
+                    Control::Checkbox
+                    | Control::ToggleSwitch
+                    | Control::AggregateCheckbox
+                    | Control::Expander
+                    | Control::InfoBar => node.attr("title").unwrap_or("").into(),
+                    Control::MenuButton => node
+                        .attr("title")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| tree.caption(key)),
+                    Control::Edit | Control::SearchBox => node.attr("value").unwrap_or("").into(),
                     Control::RadioGroup
                     | Control::Tabs
                     | Control::TreeView
                     | Control::FileDropTarget => node.attr("label").unwrap_or("").into(),
                     Control::TextArea => canonical_lines(node.attr("value").unwrap_or("")),
-                    Control::Image | Control::ShaderView | Control::Toolbar => {
+                    Control::Image | Control::Icon | Control::ShaderView | Control::Toolbar => {
                         node.attr("label").unwrap_or("").into()
                     }
                     _ => tree.caption(key),
@@ -737,15 +1007,29 @@ impl Surface {
                     ShaderInputs::read(&self.assets, tree, key, |child| self.raster(child))
                 });
                 let view = self.views.get_mut(&key).unwrap();
+                view.reparent(parent);
                 view.tab_owner = tab_owner;
+                if let Some(split) = &view.split_pane {
+                    split.sync(
+                        node.attr("orientation") == Some("vertical"),
+                        number(node, "initial-primary", 260),
+                        number(node, "min-primary", 140),
+                        number(node, "min-secondary", 180),
+                        self.dpi,
+                    );
+                }
                 if kind == Control::Text {
                     let role = FontRole::read(node.attr("text-style").unwrap_or(""));
                     let typeface = Typeface::read(node);
-                    if role != view.font_role || typeface != view.typeface {
+                    if (created && self.ui_fonts.is_some())
+                        || role != view.font_role
+                        || typeface != view.typeface
+                    {
                         view.font_role = role;
                         view.typeface = typeface;
                         view.rebuild_text_font(
                             &self.fonts,
+                            self.ui_fonts.as_ref(),
                             &self.font_registry,
                             &self.assets,
                             &caption,
@@ -759,8 +1043,13 @@ impl Surface {
                         view.set_text_font(font);
                     }
                 }
+                let icon_size = number(node, "size", 16).clamp(8, 256) as u16;
+                if kind == Control::Icon && (created || icon_size != view.props.icon_size) {
+                    let icon_font = self.fonts.icon(icon_size).unwrap_or(null_mut());
+                    view.set_text_font(icon_font);
+                }
                 view.update(
-                    self.window,
+                    parent,
                     self.font,
                     Props {
                         caption,
@@ -769,6 +1058,7 @@ impl Surface {
                             .map(|mode| CivilValue::parse(mode, node.attr("value").unwrap_or("")))
                             .transpose()?,
                         label: node.attr("label").unwrap_or("").into(),
+                        hide_label: node.attr("label-visibility") == Some("accessible-only"),
                         placeholder: node.attr("placeholder").unwrap_or("").into(),
                         enabled: node.attr("enabled").is_none_or(enabled_flag),
                         check_state: if kind == Control::AggregateCheckbox {
@@ -781,10 +1071,15 @@ impl Surface {
                             u32::from(node.attr("checked").is_some_and(enabled_flag))
                         },
                         window_default: node.attr("window-default").is_some_and(enabled_flag),
-                        accent: node.attr("emphasis") == Some("accent"),
+                        emphasis: ButtonEmphasis::parse(node.attr("emphasis")),
                         command_icon: node.attr("command-icon").unwrap_or("").into(),
                         editable: node.attr("editable").is_some_and(enabled_flag),
+                        password: kind == Control::Edit
+                            && node.attr("input-mode") == Some("password"),
+                        feedback: node.attr("feedback").unwrap_or("").into(),
                         ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
+                        tabular: node.attr("text-numerals") == Some("tabular"),
+                        icon_size,
                     },
                 )?;
                 if view.props.window_default {
@@ -792,7 +1087,49 @@ impl Surface {
                 } else {
                     self.default_buttons.remove(&key);
                 }
-                if matches!(kind, Control::Image | Control::ShaderView) || tag == "ui-status-text" {
+                self.tooltips
+                    .set(view.handle, node.attr("tooltip").unwrap_or(""));
+                if let Some(bar) = &mut view.info_bar {
+                    let (added, removed) = bar.sync_content(
+                        parent,
+                        self.font,
+                        crate::controls::info_bar::InfoBarContent {
+                            title: node.attr("title").unwrap_or(""),
+                            message: node.attr("message").unwrap_or(""),
+                            has_action: node.attr("has-action").is_some_and(enabled_flag),
+                            action_label: node.attr("action-label").unwrap_or(""),
+                            dismissible: node.attr("dismissible").is_some_and(enabled_flag),
+                        },
+                    )?;
+                    for hwnd in removed {
+                        self.handles.remove(&(hwnd as usize));
+                    }
+                    for hwnd in added {
+                        self.handles.insert(hwnd as usize, key);
+                    }
+                    let semantic = Semantics {
+                        name: bar.announcement(),
+                        details: String::new(),
+                        role: Role::Status { polite: true },
+                    };
+                    if let Some(provider) = &view.semantics {
+                        provider.update(semantic);
+                    } else {
+                        view.semantics = Some(ElementProvider::new(view.handle, semantic)?);
+                        self.poll_views.insert(key);
+                    }
+                }
+                if let Some(expander) = &mut view.expander {
+                    expander.expanded = node.attr("expanded").is_some_and(enabled_flag);
+                    let subtitle = node.attr("subtitle").unwrap_or("");
+                    if expander.subtitle != subtitle {
+                        expander.subtitle.clear();
+                        expander.subtitle.push_str(subtitle);
+                    }
+                }
+                if matches!(kind, Control::Image | Control::Icon | Control::ShaderView)
+                    || tag == "ui-status-text"
+                {
                     let role = if tag == "ui-status-text" {
                         Role::Status {
                             polite: node.attr("announcement") == Some("polite"),
@@ -833,16 +1170,20 @@ impl Surface {
                     view.progress
                         .update(view.handle, requested, self.preferences.animations);
                 }
-                if kind == Control::Button {
+                if kind.is_push_button() {
                     view.button_icon.sync(
                         view.handle,
                         &self.assets,
                         &view.props.command_icon,
                         self.dpi,
+                        self.fonts.icon(16),
                     );
                 }
                 if let Some(grid) = &mut view.grid {
                     grid.mount_automation(view.handle, &view.props.label)?;
+                }
+                if kind == Control::MenuButton {
+                    return Ok((Below::Nothing, false));
                 }
                 if !kind.is_collection() {
                     return Ok((Below::Children, false));
@@ -873,9 +1214,19 @@ impl Surface {
                             self.radio_handles.remove(&(radio as usize));
                         }
                     }
-                    let result = view
-                        .choices
-                        .sync(view.handle, self.font, kind, tree, key, delta);
+                    let result = view.choices.sync(
+                        crate::controls::choice::ChoiceContext {
+                            hwnd: view.handle,
+                            font: self.font,
+                            icon_font: self.fonts.icon(16),
+                            kind,
+                            assets: &self.assets,
+                            dpi: self.dpi,
+                        },
+                        tree,
+                        key,
+                        delta,
+                    );
                     if kind == Control::RadioGroup {
                         for &radio in view.choices.radios() {
                             self.radio_handles.insert(radio as usize, key);
@@ -883,7 +1234,14 @@ impl Surface {
                     }
                     result?;
                 } else if let Some(toolbar) = &mut view.toolbar {
-                    toolbar.sync(view.handle, tree, key, &self.assets, self.dpi)?;
+                    toolbar.sync(
+                        view.handle,
+                        tree,
+                        key,
+                        &self.assets,
+                        self.dpi,
+                        self.fonts.icon(16),
+                    )?;
                 } else if let Some(grid) = &mut view.grid {
                     grid.sync(
                         tree,
@@ -919,6 +1277,25 @@ impl Surface {
     }
 }
 
+/// Decode a `ui-panel`'s surface, border and corner radius in DIPs, keeping
+/// backward compatibility with legacy `accent-tint` and `outline` flags.
+fn panel_style(node: &Node) -> (PanelSurface, PanelBorder, u16) {
+    let surface = PanelSurface::parse(
+        node.attr("surface"),
+        node.attr("accent-tint").is_some_and(enabled_flag),
+    );
+    let border = PanelBorder::parse(
+        node.attr("border"),
+        node.attr("outline").is_some_and(enabled_flag),
+    );
+    let radius = node
+        .attr("radius")
+        .and_then(|text| text.parse::<i32>().ok())
+        .unwrap_or(0)
+        .clamp(0, 256) as u16;
+    (surface, border, radius)
+}
+
 /// Record a control's `WM_CTLCOLOR*` colors and, when they change, switch
 /// its native theme class and list colors to match.
 pub(super) fn apply_colors(
@@ -927,14 +1304,34 @@ pub(super) fn apply_colors(
     brush: HBRUSH,
     chrome: HBRUSH,
     background: u32,
+    high_contrast: bool,
+    rtl: bool,
 ) {
     let (fill, text, dark) = colors;
     let field = view.kind.is_field();
     let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
     view.chrome = (chrome, background);
-    theme::set_colors(view.handle, brush, fill, text, dark, field);
+    theme::set_colors(
+        view.handle,
+        brush,
+        fill,
+        text,
+        dark,
+        field,
+        high_contrast,
+        rtl,
+    );
     if let Some(chooser) = chooser {
-        theme::set_colors(chooser, chrome, background, text, dark, false);
+        theme::set_colors(
+            chooser,
+            chrome,
+            background,
+            text,
+            dark,
+            false,
+            high_contrast,
+            rtl,
+        );
     }
     // The grid's status line answers WM_CTLCOLORSTATIC from the window
     // chrome. Restyle it here too: an appearance change may not arrange,
@@ -942,7 +1339,16 @@ pub(super) fn apply_colors(
     if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status())
         && !chrome.is_null()
     {
-        theme::set_colors(status, chrome, background, text, dark, false);
+        theme::set_colors(
+            status,
+            chrome,
+            background,
+            text,
+            dark,
+            false,
+            high_contrast,
+            rtl,
+        );
     }
     let mut combo = COMBOBOXINFO {
         cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
@@ -955,7 +1361,7 @@ pub(super) fn apply_colors(
     if let Some(combo) = &combo {
         for inner in [combo.hwndItem, combo.hwndList] {
             if !inner.is_null() {
-                theme::set_colors(inner, brush, fill, text, dark, true);
+                theme::set_colors(inner, brush, fill, text, dark, true, high_contrast, rtl);
             }
         }
     }
@@ -982,6 +1388,13 @@ pub(super) fn apply_colors(
                 unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND,
                 dark,
             );
+        }
+        if view.kind == Control::Toolbar {
+            // SAFETY: The toolbar is live on this thread.
+            let tip = unsafe { SendMessageW(view.handle, TB_GETTOOLTIPS, 0, 0) } as HWND;
+            if !tip.is_null() {
+                theme::control(tip, ControlTheme::Explorer, dark);
+            }
         }
     }
     // SAFETY: The list or tree is live; colors are plain COLORREF values.

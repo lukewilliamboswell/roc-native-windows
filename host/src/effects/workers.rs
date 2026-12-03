@@ -23,7 +23,7 @@ pub(super) struct Order {
 }
 
 impl Order {
-    pub(super) fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(super) fn read(handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
         let task = reader.string()?.to_owned();
         let len = reader.u32()? as usize;
         let input = reader.raw(len)?.to_vec();
@@ -31,9 +31,12 @@ impl Order {
         if count > MAX_HANDLES {
             return Err("too many worker file handles".into());
         }
+        if count != handles.len() {
+            return Err("worker file handle count mismatch".into());
+        }
         let mut files = Vec::with_capacity(count);
-        for _ in 0..count {
-            let entry = files::resolve(reader.u64()?)?;
+        for &token in handles {
+            let entry = files::resolve(token)?;
             let start = reader.u64()?;
             let len = reader.u64()?;
             if entry.folder.is_some() {
@@ -79,7 +82,9 @@ impl Order {
         WORKER.with(|worker| worker.borrow_mut().clear());
         match result {
             Ok(()) => super::Outcome::Work { output, files },
-            Err(reason) => super::Outcome::Bytes(vec![11, reason]),
+            Err(reason) => {
+                super::Outcome::Bytes(crate::wire::service_answer(true, 11, 0, &[reason]))
+            }
         }
     }
 

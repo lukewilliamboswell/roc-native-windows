@@ -1,5 +1,5 @@
 use super::collection::Delta;
-use super::list_view::ListView;
+use super::list_view::{ListView, RowDensity};
 use crate::Result;
 use crate::accessibility::grid::{
     self as automation, Action, Geometry, Operation, Projection, Snapshot, Table,
@@ -14,7 +14,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ptr::null_mut;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::{DrawFocusRect, HFONT, MapWindowPoints};
+use windows_sys::Win32::Graphics::Gdi::{
+    DrawFocusRect, GetDC, GetTextMetricsW, HFONT, MapWindowPoints, ReleaseDC, SelectObject,
+    TEXTMETRICW,
+};
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::Ime::{
@@ -351,6 +354,8 @@ impl MountedGrid for Grid {
         enabled: bool,
         delta: Option<&Delta>,
     ) -> Result<()> {
+        let density = RowDensity::parse(tree.node(key).attr("row-density"));
+        self.report.sync_density(hwnd, dpi, density);
         let update = self.report.read(tree, key, true, delta)?;
         let paste = tree.mounted_event(key, "grid-paste");
         let old = &self.report.projection().rows;
@@ -476,7 +481,9 @@ impl MountedGrid for Grid {
                 cell.listener
             }
             IntentSource::Paste { listener, revision }
-                if revision == self.revision && self.paste == Some(listener) =>
+                if self.accepts_paste()
+                    && revision == self.revision
+                    && self.paste == Some(listener) =>
             {
                 listener
             }
@@ -559,6 +566,7 @@ impl MountedGrid for Grid {
             // SAFETY: The report is on the UI thread and outlives the editor.
             unsafe { SetFocus(hwnd) };
         }
+        self.refresh_automation_interaction(hwnd);
     }
 
     fn font(&self, font: HFONT) {
@@ -580,7 +588,15 @@ impl MountedGrid for Grid {
         start: (usize, usize),
         end: (usize, usize),
     ) -> Result<()> {
-        let anchor = self.report.projection().rows[start.0].mounted[start.1];
+        let anchor = *self
+            .report
+            .projection()
+            .rows
+            .get(start.0)
+            .ok_or("grid row is not mounted")?
+            .mounted
+            .get(start.1)
+            .ok_or("unknown grid column")?;
         self.move_to(hwnd, end.0, end.1)?;
         // Measure the old range after any scroll the move made.
         let before = self.range_rect(hwnd);
@@ -646,6 +662,9 @@ impl MountedGrid for Grid {
                 // A focus request queued before F2 must not dismiss the new editor.
                 if self.editing.as_ref().map(|edit| edit.generation) != editor {
                     return Ok(None);
+                }
+                if self.editing.is_some() {
+                    self.cancel(hwnd, false);
                 }
                 // UIA can focus an item before requesting a selection change.
                 self.move_to(hwnd, row, column)?;
@@ -987,13 +1006,16 @@ impl MountedGrid for Grid {
             previous if previous == editing.handle => unsafe { GetWindow(previous, GW_HWNDPREV) },
             previous => previous,
         };
+        let row_height = (rect.bottom - rect.top).max(1);
+        let editor_height = editor_height(editing.handle, row_height);
+        let top = rect.top + (row_height - editor_height) / 2;
         position(
             editing.handle,
             if above.is_null() { HWND_TOP } else { above },
             rect.left,
-            rect.top,
+            top,
             rect.right - rect.left,
-            rect.bottom - rect.top,
+            editor_height,
         );
     }
 
@@ -1226,6 +1248,33 @@ pub(crate) fn derived_bounds_match_queried(
     Ok(visible)
 }
 
+fn editor_height(editor: HWND, row_height: i32) -> i32 {
+    // SAFETY: The in-place EDIT is live on this thread; the DC and font are restored.
+    unsafe {
+        let dc = GetDC(editor);
+        if dc.is_null() {
+            return row_height;
+        }
+        let font = SendMessageW(editor, WM_GETFONT, 0, 0) as HFONT;
+        let previous = if !font.is_null() {
+            SelectObject(dc, font)
+        } else {
+            null_mut()
+        };
+        let mut metrics = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(dc, &mut metrics) != 0;
+        if !font.is_null() {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(editor, dc);
+        if ok && metrics.tmHeight > 0 {
+            (metrics.tmHeight + 8).min(row_height).max(1)
+        } else {
+            row_height
+        }
+    }
+}
+
 fn win_rect(hwnd: HWND) -> RECT {
     let mut rect = RECT::default();
     // SAFETY: The RECT is writable and the HWND is owned by this thread.
@@ -1328,5 +1377,83 @@ mod tests {
             EnableWindow(owner.0, 1);
             assert!(grid.interaction_enabled(handle));
         }
+    }
+
+    #[test]
+    fn queued_paste_is_rejected_while_editor_is_open() {
+        // SAFETY: Both native windows stay offscreen and belong to this test thread.
+        let owner = OwnedWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Grid paste guard test"),
+                WS_POPUP,
+                -400,
+                -400,
+                100,
+                100,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        });
+        assert!(!owner.0.is_null());
+        let edit = child(owner.0, null_mut(), 0, w!("EDIT"), 0).unwrap();
+        let paste_listener = (
+            1,
+            Listener {
+                handler: 7,
+                kind: 1,
+                policies: 0,
+            },
+        );
+        let commit_listener = (
+            2,
+            Listener {
+                handler: 8,
+                kind: 1,
+                policies: 0,
+            },
+        );
+        let mut grid = Grid::default();
+        grid.enabled = true;
+        grid.active = Some(11);
+        grid.paste = Some(paste_listener);
+        grid.revision = 3;
+        let make_intent = || Intent {
+            grid: 1,
+            source: IntentSource::Paste {
+                listener: paste_listener,
+                revision: 3,
+            },
+            text: "payload".into(),
+        };
+        assert!(grid.resolve(make_intent()).is_some());
+
+        grid.editing = Some(Editing {
+            handle: edit,
+            cell: Cell {
+                key: 11,
+                listener: commit_listener,
+                value: "before".into(),
+            },
+            generation: 1,
+            name: None,
+            automation: None,
+        });
+        assert!(
+            grid.resolve(make_intent()).is_none(),
+            "a queued paste intent must not resolve while an in-place editor is open"
+        );
+    }
+
+    #[test]
+    fn select_range_rejects_out_of_bounds_anchor() {
+        let mut grid = Grid::default();
+        let err = grid
+            .select_range(null_mut(), (0, 0), (0, 0))
+            .expect_err("selecting on an empty grid must return an error, not panic");
+        assert!(err.contains("not mounted"), "unexpected error: {err}");
     }
 }

@@ -21,6 +21,58 @@ pub(crate) struct Tokens {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ButtonEmphasis {
+    #[default]
+    Standard,
+    Accent,
+    Subtle,
+    Critical,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ButtonEmphasis {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("accent") => Self::Accent,
+            Some("subtle") => Self::Subtle,
+            Some("critical") => Self::Critical,
+            _ => Self::Standard,
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InfoBarSeverity {
+    #[default]
+    Informational,
+    Positive,
+    Warning,
+    Critical,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl InfoBarSeverity {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("positive") => Self::Positive,
+            Some("warning") => Self::Warning,
+            Some("critical") => Self::Critical,
+            _ => Self::Informational,
+        }
+    }
+}
+
+/// A packaged TrueType or OpenType CFF font requested for a window's chrome and controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AppearanceFont {
+    pub(crate) asset: String,
+    pub(crate) family: String,
+    pub(crate) face: String,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Caption {
     #[default]
     System,
@@ -28,18 +80,47 @@ pub(crate) enum Caption {
     Custom(u32),
 }
 
+/// DWM window border color preference (`DWMWA_BORDER_COLOR`).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WindowBorder {
+    #[default]
+    System,
+    Accent,
+    Custom(u32),
+    None,
+}
+
+/// DWM window corner rounding preference (`DWMWA_WINDOW_CORNER_PREFERENCE`).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WindowCorners {
+    #[default]
+    System,
+    Rounded,
+    SmallRounded,
+    Square,
+}
+
 /// The decoded `appearance` attribute of `Ui.window`.
 ///
-/// The wire form is `scheme;accent;palette;caption`. Each field is `system`
-/// or a value: `light` or `dark`; `r,g,b`; six `/`-separated `r,g,b` colors
-/// for the light window, surface and text, then the dark ones; and `accent`
-/// or `r,g,b`. An empty attribute means every field follows the system.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The wire form is `scheme;accent;palette;caption` with an optional fifth
+/// field `system` or `packaged|face|family|asset` (with `%`, `;`, `|`
+/// percent-encoded in `family` and `asset`), and optional sixth and seventh
+/// fields `border;corners`. Each field is `system` or a value: `light` or
+/// `dark`; `r,g,b`; six `/`-separated `r,g,b` colors for the light window,
+/// surface and text, then the dark ones; `accent` or `r,g,b`; `accent`,
+/// `none` or `r,g,b`; and `rounded`, `small-rounded` or `square`. An empty
+/// attribute means every field follows the system.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Appearance {
     pub(crate) scheme: Scheme,
     pub(crate) accent: Option<u32>,
     pub(crate) palette: Option<[Tokens; 2]>,
     pub(crate) caption: Caption,
+    pub(crate) font: Option<AppearanceFont>,
+    pub(crate) border: WindowBorder,
+    pub(crate) corners: WindowCorners,
 }
 
 impl Appearance {
@@ -47,8 +128,27 @@ impl Appearance {
         if value.is_empty() {
             return Ok(Self::default());
         }
-        let [scheme, accent, palette, caption] = value.split(';').collect::<Vec<_>>()[..] else {
-            return Err("a window appearance needs scheme, accent, palette and caption".into());
+        let parts = value.split(';').collect::<Vec<_>>();
+        let (scheme, accent, palette, caption, font_part, border_part, corners_part) = match parts[..]
+        {
+            [scheme, accent, palette, caption] => {
+                (scheme, accent, palette, caption, None, None, None)
+            }
+            [scheme, accent, palette, caption, font] => {
+                (scheme, accent, palette, caption, Some(font), None, None)
+            }
+            [scheme, accent, palette, caption, font, border, corners] => (
+                scheme,
+                accent,
+                palette,
+                caption,
+                Some(font),
+                Some(border),
+                Some(corners),
+            ),
+            _ => {
+                return Err("a window appearance needs scheme, accent, palette and caption".into());
+            }
         };
         let scheme = match scheme {
             "system" => Scheme::FollowSystem,
@@ -86,12 +186,84 @@ impl Appearance {
             "accent" => Caption::Accent,
             color => Caption::Custom(rgb(color)?),
         };
+        let font = match font_part {
+            None | Some("system") => None,
+            Some(encoded) => Some(parse_appearance_font(encoded)?),
+        };
+        let border = match border_part {
+            None | Some("system") => WindowBorder::System,
+            Some("accent") => WindowBorder::Accent,
+            Some("none") => WindowBorder::None,
+            Some(color) => WindowBorder::Custom(rgb(color)?),
+        };
+        let corners = match corners_part {
+            None | Some("system") => WindowCorners::System,
+            Some("rounded") => WindowCorners::Rounded,
+            Some("small-rounded") => WindowCorners::SmallRounded,
+            Some("square") => WindowCorners::Square,
+            Some(other) => return Err(format!("unknown window corner preference {other:?}")),
+        };
         Ok(Self {
             scheme,
             accent,
             palette,
             caption,
+            font,
+            border,
+            corners,
         })
+    }
+}
+
+fn parse_appearance_font(encoded: &str) -> Result<AppearanceFont> {
+    let parts = encoded.split('|').collect::<Vec<_>>();
+    let ["packaged", face, family, asset] = parts[..] else {
+        return Err(format!("invalid appearance font {encoded:?}"));
+    };
+    if !matches!(face, "regular" | "bold" | "italic" | "bold-italic") {
+        return Err(format!("unknown appearance font face {face:?}"));
+    }
+    let family = unescape_appearance_part(family)?;
+    let asset = unescape_appearance_part(asset)?;
+    if family.is_empty() || asset.is_empty() || family.contains('\0') || asset.contains('\0') {
+        return Err("appearance font family and asset must be nonempty without NUL".into());
+    }
+    Ok(AppearanceFont {
+        asset,
+        family,
+        face: face.to_owned(),
+    })
+}
+
+fn unescape_appearance_part(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(format!("truncated percent escape in {value:?}"));
+            }
+            let hi = hex_nibble(bytes[index + 1])
+                .ok_or_else(|| format!("invalid percent escape in {value:?}"))?;
+            let lo = hex_nibble(bytes[index + 2])
+                .ok_or_else(|| format!("invalid percent escape in {value:?}"))?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("invalid UTF-8 in appearance field {value:?}"))
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -147,6 +319,77 @@ mod appearance_tests {
     }
 
     #[test]
+    fn parses_packaged_appearance_font_and_escapes() {
+        assert_eq!(
+            Appearance::parse("light;system;system;system;system")
+                .unwrap()
+                .font,
+            None
+        );
+        let plain = Appearance::parse(
+            "dark;system;system;system;packaged|regular|App Sans|fonts/App-Regular.ttf",
+        )
+        .unwrap();
+        assert_eq!(
+            plain.font,
+            Some(AppearanceFont {
+                asset: "fonts/App-Regular.ttf".into(),
+                family: "App Sans".into(),
+                face: "regular".into(),
+            })
+        );
+        let escaped = Appearance::parse(
+            "system;system;system;system;packaged|bold-italic|A%7CB%3BC%25D|fonts/100%25%7Csemi%3Bbold.ttf",
+        )
+        .unwrap();
+        assert_eq!(
+            escaped.font,
+            Some(AppearanceFont {
+                asset: "fonts/100%|semi;bold.ttf".into(),
+                family: "A|B;C%D".into(),
+                face: "bold-italic".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_window_border_and_corners_preserving_legacy_forms() {
+        let legacy4 = Appearance::parse("light;system;system;system").unwrap();
+        assert_eq!(legacy4.border, WindowBorder::System);
+        assert_eq!(legacy4.corners, WindowCorners::System);
+
+        let legacy5 = Appearance::parse("dark;system;system;system;system").unwrap();
+        assert_eq!(legacy5.border, WindowBorder::System);
+        assert_eq!(legacy5.corners, WindowCorners::System);
+
+        let accent_round =
+            Appearance::parse("dark;10,20,30;system;system;system;accent;rounded").unwrap();
+        assert_eq!(accent_round.border, WindowBorder::Accent);
+        assert_eq!(accent_round.corners, WindowCorners::Rounded);
+
+        let custom_small = Appearance::parse(
+            "light;system;system;system;packaged|regular|App Sans|a.otf;12,34,56;small-rounded",
+        )
+        .unwrap();
+        assert_eq!(custom_small.border, WindowBorder::Custom(0x0038_220C));
+        assert_eq!(custom_small.corners, WindowCorners::SmallRounded);
+        assert!(custom_small.font.is_some());
+
+        let none_square =
+            Appearance::parse("system;system;system;system;system;none;square").unwrap();
+        assert_eq!(none_square.border, WindowBorder::None);
+        assert_eq!(none_square.corners, WindowCorners::Square);
+
+        for bad in [
+            "light;system;system;system;system;purple;rounded",
+            "light;system;system;system;system;accent;beveled",
+            "light;system;system;system;system;accent;rounded;extra",
+        ] {
+            assert!(Appearance::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn rejects_malformed_appearance() {
         for bad in [
             "dark",
@@ -156,6 +399,14 @@ mod appearance_tests {
             "light;system;1,2,3/4,5,6;system",
             "light;system;system;system;extra",
             "light;system;system;teal",
+            "light;system;system;system;system;extra",
+            "light;system;system;system;packaged|regular|App",
+            "light;system;system;system;packaged|thin|App|a.ttf",
+            "light;system;system;system;packaged|regular||a.ttf",
+            "light;system;system;system;packaged|regular|App|",
+            "light;system;system;system;packaged|regular|A%2|a.ttf",
+            "light;system;system;system;packaged|regular|A%ZZ|a.ttf",
+            "light;system;system;system;packaged|regular|A%00|a.ttf",
         ] {
             assert!(Appearance::parse(bad).is_err(), "{bad}");
         }
@@ -164,35 +415,48 @@ mod appearance_tests {
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::{Appearance, Caption, Scheme};
+    use super::{
+        Appearance, ButtonEmphasis, Caption, InfoBarSeverity, Scheme, WindowBorder, WindowCorners,
+    };
     use crate::Result;
+    use crate::controls::list_view::CellTone;
     use crate::win32::{wide, window_text};
-    use std::ptr::null;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IREADINGLAYOUT};
-    use windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+        DWMWCP_ROUNDSMALL, DwmGetColorizationColor,
+    };
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-    use windows_sys::Win32::UI::HiDpi::SystemParametersInfoForDpi;
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) enum FontRole {
         #[default]
         Body,
+        BodyStrong,
         Caption,
         Heading,
+        Subtitle,
         Title,
         Display,
         Monospace,
     }
 
     impl FontRole {
-        const ALL: [Self; 6] = [
+        const ALL: [Self; 8] = [
             Self::Body,
+            Self::BodyStrong,
             Self::Caption,
             Self::Heading,
+            Self::Subtitle,
             Self::Title,
             Self::Display,
             Self::Monospace,
@@ -200,8 +464,10 @@ pub(crate) mod native {
 
         pub(crate) fn read(value: &str) -> Self {
             match value {
+                "body-strong" => Self::BodyStrong,
                 "caption" => Self::Caption,
                 "heading" => Self::Heading,
+                "subtitle" => Self::Subtitle,
                 "title" => Self::Title,
                 "display" => Self::Display,
                 "monospace" => Self::Monospace,
@@ -209,16 +475,20 @@ pub(crate) mod native {
             }
         }
 
-        fn metrics(self, mut font: LOGFONTW) -> LOGFONTW {
+        pub(crate) fn metrics(self, mut font: LOGFONTW) -> LOGFONTW {
             let size = match self {
                 Self::Caption => 90,
                 Self::Heading => 122,
+                Self::Subtitle => 140,
                 Self::Title => 166,
                 Self::Display => 280,
-                _ => 100,
+                Self::Body | Self::BodyStrong | Self::Monospace => 100,
             };
             font.lfHeight = font.lfHeight * size / 100;
-            if matches!(self, Self::Heading | Self::Title | Self::Display) {
+            if matches!(
+                self,
+                Self::BodyStrong | Self::Heading | Self::Subtitle | Self::Title | Self::Display
+            ) {
                 font.lfWeight = font.lfWeight.max(FW_SEMIBOLD as i32);
             }
             if self == Self::Monospace {
@@ -231,9 +501,79 @@ pub(crate) mod native {
         }
     }
 
+    unsafe extern "system" fn enum_font_found(
+        _: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        lparam: LPARAM,
+    ) -> i32 {
+        // SAFETY: `lparam` points to a stack `bool` in `font_family_installed`.
+        unsafe { *(lparam as *mut bool) = true };
+        0
+    }
+
+    fn font_family_installed(family: &str) -> bool {
+        // SAFETY: Screen DC is released immediately; `found` lives across the synchronous call.
+        unsafe {
+            let dc = GetDC(null_mut());
+            if dc.is_null() {
+                return false;
+            }
+            let mut query = LOGFONTW {
+                lfCharSet: DEFAULT_CHARSET,
+                ..LOGFONTW::default()
+            };
+            let encoded = wide(family);
+            let len = encoded.len().min(query.lfFaceName.len());
+            query.lfFaceName[..len].copy_from_slice(&encoded[..len]);
+            let mut found = false;
+            EnumFontFamiliesExW(
+                dc,
+                &query,
+                Some(enum_font_found),
+                std::ptr::from_mut(&mut found) as LPARAM,
+                0,
+            );
+            ReleaseDC(null_mut(), dc);
+            found
+        }
+    }
+
+    /// Detect the installed Fluent vector icon font: Windows 11 `"Segoe Fluent Icons"`,
+    /// falling back to Windows 10 `"Segoe MDL2 Assets"`, or `None` if neither is installed.
+    pub(crate) fn icon_font_family() -> Option<&'static str> {
+        static FAMILY: OnceLock<Option<&'static str>> = OnceLock::new();
+        *FAMILY.get_or_init(|| {
+            ["Segoe Fluent Icons", "Segoe MDL2 Assets"]
+                .into_iter()
+                .find(|&family| font_family_installed(family))
+        })
+    }
+
+    fn create_icon_font(family: &str, dpi: u32, size_dip: u16) -> Option<HFONT> {
+        let px = crate::layout::scale(dpi, i32::from(size_dip.clamp(8, 256))).max(1);
+        let mut lf = LOGFONTW {
+            lfHeight: -px,
+            lfWeight: FW_NORMAL as i32,
+            lfCharSet: DEFAULT_CHARSET,
+            lfQuality: CLEARTYPE_QUALITY,
+            ..LOGFONTW::default()
+        };
+        let encoded = wide(family);
+        let len = encoded.len().min(lf.lfFaceName.len());
+        lf.lfFaceName[..len].copy_from_slice(&encoded[..len]);
+        let handle = crate::native::create_font(&lf);
+        (!handle.is_null()).then_some(handle)
+    }
+
     pub(crate) struct Fonts {
         handles: Vec<HFONT>,
         message_font: LOGFONTW,
+        dpi: u32,
+        /// Cached 16-DIP vector icon font (Segoe Fluent Icons or MDL2 fallback).
+        icon_default: Option<HFONT>,
+        /// Lazily cached custom-size vector icon fonts for `Ui.icon`, freed on drop.
+        icon_sized: RefCell<BTreeMap<u16, HFONT>>,
     }
 
     impl Fonts {
@@ -264,6 +604,9 @@ pub(crate) mod native {
             let mut fonts = Self {
                 handles: Vec::with_capacity(FontRole::ALL.len()),
                 message_font: metrics.lfMessageFont,
+                dpi,
+                icon_default: None,
+                icon_sized: RefCell::new(BTreeMap::new()),
             };
             for role in FontRole::ALL {
                 let font = crate::native::create_font(&role.metrics(metrics.lfMessageFont));
@@ -275,11 +618,34 @@ pub(crate) mod native {
                 }
                 fonts.handles.push(font);
             }
+            fonts.icon_default =
+                icon_font_family().and_then(|family| create_icon_font(family, dpi, 16));
             Ok(fonts)
         }
 
         pub(crate) fn get(&self, role: FontRole) -> HFONT {
             self.handles[role as usize]
+        }
+
+        pub(crate) fn body_strong(&self) -> HFONT {
+            self.get(FontRole::BodyStrong)
+        }
+
+        /// Return the cached per-DPI Segoe Fluent Icons (or MDL2) font at `size_dip`
+        /// (16 DIP uses the pre-created default handle), or `None` if unavailable.
+        pub(crate) fn icon(&self, size_dip: u16) -> Option<HFONT> {
+            let size = size_dip.clamp(8, 256);
+            if size == 16 {
+                return self.icon_default;
+            }
+            let family = icon_font_family()?;
+            let mut sized = self.icon_sized.borrow_mut();
+            if let Some(&handle) = sized.get(&size) {
+                return Some(handle);
+            }
+            let handle = create_icon_font(family, self.dpi, size)?;
+            sized.insert(size, handle);
+            Some(handle)
         }
 
         pub(crate) fn packaged_metrics(&self, role: FontRole) -> LOGFONTW {
@@ -293,6 +659,12 @@ pub(crate) mod native {
                 // The callers have discarded all views, or selected the new fonts.
                 crate::native::delete_object(font);
             }
+            if let Some(font) = self.icon_default.take() {
+                crate::native::delete_object(font);
+            }
+            for (_, font) in std::mem::take(self.icon_sized.get_mut()) {
+                crate::native::delete_object(font);
+            }
         }
     }
 
@@ -302,6 +674,8 @@ pub(crate) mod native {
         surface: COLORREF,
         accent: COLORREF,
         caption: Option<COLORREF>,
+        border: WindowBorder,
+        corners: WindowCorners,
         high_contrast: bool,
         dark: bool,
         rtl: bool,
@@ -315,6 +689,52 @@ pub(crate) mod native {
 
     /// Fluent's dark window, layer and text colors.
     const DARK: (COLORREF, COLORREF, COLORREF) = (0x0020_2020, 0x00ff_ffff, 0x002b_2b2b);
+
+    /// Surface fill of a `Ui.panel`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum PanelSurface {
+        #[default]
+        Inset,
+        Elevated,
+        AccentTint,
+        Transparent,
+    }
+
+    impl PanelSurface {
+        pub(crate) fn parse(surface: Option<&str>, legacy_accent_tint: bool) -> Self {
+            match surface {
+                Some("elevated") => Self::Elevated,
+                Some("accent-tint") => Self::AccentTint,
+                Some("transparent") => Self::Transparent,
+                Some(_) => Self::Inset,
+                None if legacy_accent_tint => Self::AccentTint,
+                None => Self::Inset,
+            }
+        }
+    }
+
+    /// Border style of a `Ui.panel`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum PanelBorder {
+        #[default]
+        None,
+        Subtle,
+        TopSubtle,
+        Outline,
+    }
+
+    impl PanelBorder {
+        pub(crate) fn parse(border: Option<&str>, legacy_outline: bool) -> Self {
+            match border {
+                Some("subtle") => Self::Subtle,
+                Some("top-subtle") => Self::TopSubtle,
+                Some("outline") => Self::Outline,
+                Some(_) => Self::None,
+                None if legacy_outline => Self::Outline,
+                None => Self::None,
+            }
+        }
+    }
 
     impl Palette {
         pub(crate) fn new(appearance: &Appearance, window: HWND) -> Self {
@@ -359,6 +779,12 @@ pub(crate) mod native {
                         Caption::Accent => Some(accent),
                         Caption::Custom(color) => Some(color),
                     },
+                    border: if high_contrast {
+                        WindowBorder::System
+                    } else {
+                        appearance.border
+                    },
+                    corners: appearance.corners,
                     high_contrast,
                     dark,
                     rtl: system.rtl || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
@@ -372,8 +798,27 @@ pub(crate) mod native {
             self.background
         }
 
-        pub(crate) fn foreground(&self) -> COLORREF {
-            self.foreground
+        /// The DWM border color (`DWMWA_BORDER_COLOR`), ignoring overrides in High Contrast.
+        pub(crate) fn border_dwm(&self) -> u32 {
+            if self.high_contrast {
+                return DWMWA_COLOR_DEFAULT;
+            }
+            match self.border {
+                WindowBorder::System => DWMWA_COLOR_DEFAULT,
+                WindowBorder::Accent => self.accent,
+                WindowBorder::Custom(color) => color,
+                WindowBorder::None => DWMWA_COLOR_NONE,
+            }
+        }
+
+        /// The DWM corner rounding preference (`DWMWA_WINDOW_CORNER_PREFERENCE`).
+        pub(crate) fn corners_dwm(&self) -> u32 {
+            match self.corners {
+                WindowCorners::System => DWMWCP_DEFAULT as u32,
+                WindowCorners::Rounded => DWMWCP_ROUND as u32,
+                WindowCorners::SmallRounded => DWMWCP_ROUNDSMALL as u32,
+                WindowCorners::Square => DWMWCP_DONOTROUND as u32,
+            }
         }
 
         /// The text color for a control filled with `fill`: the palette's
@@ -414,16 +859,38 @@ pub(crate) mod native {
             })
         }
 
-        pub(crate) fn panel(&self, tinted: bool, outlined: bool) -> Paint {
-            let background = if self.high_contrast {
-                self.background
-            } else if tinted {
-                mix(self.background, self.accent, 13)
-            } else {
-                self.surface
+        pub(crate) fn panel(
+            &self,
+            parent_background: COLORREF,
+            surface: PanelSurface,
+            border: PanelBorder,
+            radius_dip: u16,
+        ) -> Paint {
+            let background = match surface {
+                PanelSurface::Transparent => parent_background,
+                _ if self.high_contrast => self.background,
+                PanelSurface::Inset => self.surface,
+                PanelSurface::Elevated => {
+                    if self.dark {
+                        mix(self.surface, 0x00ff_ffff, 6)
+                    } else if self.custom {
+                        mix(self.background, 0x00ff_ffff, 85)
+                    } else {
+                        0x00ff_ffff
+                    }
+                }
+                PanelSurface::AccentTint => mix(self.background, self.accent, 13),
             };
-            let border = if outlined {
-                Some(if self.high_contrast {
+            let border_color = match border {
+                PanelBorder::None => None,
+                PanelBorder::Subtle | PanelBorder::TopSubtle => Some(if self.high_contrast {
+                    self.foreground
+                } else if self.dark {
+                    mix(background, 0x00ff_ffff, 10)
+                } else {
+                    mix(background, self.foreground, 12)
+                }),
+                PanelBorder::Outline => Some(if self.high_contrast {
                     self.foreground
                 } else {
                     readable(
@@ -432,16 +899,71 @@ pub(crate) mod native {
                         background,
                         3.0,
                     )
-                })
-            } else {
-                None
+                }),
             };
+            let elevation = (surface == PanelSurface::Elevated && !self.high_contrast).then(|| {
+                if self.dark {
+                    mix(parent_background, 0, 35)
+                } else {
+                    mix(parent_background, 0, 10)
+                }
+            });
             Paint {
                 background,
                 foreground: self.foreground,
-                border,
+                border: border_color,
                 format: 0,
                 panel: true,
+                top_border_only: border == PanelBorder::TopSubtle,
+                tabular: false,
+                glyph: None,
+                outer_background: parent_background,
+                radius_dip,
+                elevation,
+            }
+        }
+
+        pub(crate) fn divider(&self, background: COLORREF) -> Paint {
+            let line = self.divider_color(background);
+            Paint {
+                background: line,
+                foreground: self.foreground,
+                border: None,
+                format: 0,
+                panel: true,
+                top_border_only: false,
+                tabular: false,
+                glyph: None,
+                outer_background: background,
+                radius_dip: 0,
+                elevation: None,
+            }
+        }
+
+        pub(crate) fn divider_color(&self, background: COLORREF) -> COLORREF {
+            if self.high_contrast {
+                self.foreground
+            } else if self.dark {
+                mix(background, 0x00ff_ffff, 10)
+            } else {
+                mix(background, self.foreground, 12)
+            }
+        }
+
+        pub(crate) fn splitter(&self, background: COLORREF) -> SplitterColors {
+            let hairline = self.divider_color(background);
+            let accent = if self.high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                unsafe { GetSysColor(COLOR_HIGHLIGHT) }
+            } else {
+                self.accent_fill(background)
+            };
+            SplitterColors {
+                background,
+                hairline,
+                accent,
+                focus: self.foreground_on(background),
+                high_contrast: self.high_contrast,
             }
         }
 
@@ -452,16 +974,18 @@ pub(crate) mod native {
             align: &str,
             ellipsis: bool,
         ) -> Paint {
-            let foreground = if self.high_contrast {
-                self.foreground
-            } else {
-                let preferred = match tone {
-                    "secondary" => mix(self.foreground, background, 34),
-                    "accent" => self.accent,
-                    _ => self.foreground,
-                };
-                readable(preferred, self.foreground, background, 4.5)
-            };
+            self.text_styled(background, tone, align, ellipsis, false)
+        }
+
+        pub(crate) fn text_styled(
+            &self,
+            background: COLORREF,
+            tone: &str,
+            align: &str,
+            ellipsis: bool,
+            tabular: bool,
+        ) -> Paint {
+            let foreground = self.semantic_text(CellTone::parse(Some(tone)), background);
             let horizontal = match align {
                 "center" => DT_CENTER,
                 "end" if !self.rtl => DT_RIGHT,
@@ -481,8 +1005,156 @@ pub(crate) mod native {
                 border: None,
                 format: horizontal | direction | lines | DT_NOPREFIX,
                 panel: false,
+                top_border_only: false,
+                tabular,
+                glyph: None,
+                outer_background: background,
+                radius_dip: 0,
+                elevation: None,
             }
         }
+
+        /// Paint parameters for a standalone `Ui.icon` vector glyph tinted with `tone`.
+        pub(crate) fn icon(
+            &self,
+            background: COLORREF,
+            tone: CellTone,
+            glyph: Option<char>,
+        ) -> Paint {
+            Paint {
+                background,
+                foreground: self.semantic_text(tone, background),
+                border: None,
+                format: DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                panel: false,
+                top_border_only: false,
+                tabular: false,
+                glyph,
+                outer_background: background,
+                radius_dip: 0,
+                elevation: None,
+            }
+        }
+
+        /// Semantic plain text foreground on `background`, guaranteed >= 4.5:1
+        /// outside High Contrast.
+        pub(crate) fn semantic_text(&self, tone: CellTone, background: COLORREF) -> COLORREF {
+            if self.high_contrast {
+                return self.foreground;
+            }
+            let dark_bg = luminance(background) < 0.2;
+            let preferred = match tone {
+                CellTone::Primary => self.foreground,
+                CellTone::Secondary => mix(self.foreground, background, 34),
+                CellTone::Accent => self.accent,
+                CellTone::Positive => {
+                    if dark_bg {
+                        color(0x6C, 0xCB, 0x5F)
+                    } else {
+                        color(0x0F, 0x7B, 0x0F)
+                    }
+                }
+                CellTone::Warning => {
+                    if dark_bg {
+                        color(0xFC, 0xE1, 0x00)
+                    } else {
+                        color(0x9D, 0x5D, 0x00)
+                    }
+                }
+                CellTone::Critical => {
+                    if dark_bg {
+                        color(0xFF, 0x99, 0xA4)
+                    } else {
+                        color(0xC4, 0x2B, 0x1C)
+                    }
+                }
+            };
+            readable(preferred, self.foreground, background, 4.5)
+        }
+
+        /// Tinted pill badge fill and WCAG AA >= 4.5:1 foreground text for `tone`
+        /// sitting on `field`. High Contrast uses system foreground + outline.
+        pub(crate) fn pill(&self, tone: CellTone, field: COLORREF) -> PillColors {
+            if self.high_contrast {
+                return PillColors {
+                    fill: field,
+                    text: self.foreground,
+                };
+            }
+            let dark_bg = luminance(field) < 0.2;
+            let fill = match tone {
+                CellTone::Primary => mix(field, self.foreground, if dark_bg { 16 } else { 10 }),
+                CellTone::Secondary => mix(field, self.foreground, if dark_bg { 12 } else { 8 }),
+                CellTone::Accent => mix(field, self.accent, if dark_bg { 22 } else { 14 }),
+                CellTone::Positive => {
+                    if dark_bg {
+                        color(0x1C, 0x3B, 0x1E)
+                    } else {
+                        color(0xDF, 0xF6, 0xDD)
+                    }
+                }
+                CellTone::Warning => {
+                    if dark_bg {
+                        color(0x43, 0x35, 0x19)
+                    } else {
+                        color(0xFF, 0xF4, 0xCE)
+                    }
+                }
+                CellTone::Critical => {
+                    if dark_bg {
+                        color(0x44, 0x27, 0x26)
+                    } else {
+                        color(0xFD, 0xE7, 0xE9)
+                    }
+                }
+            };
+            let dark_pill = luminance(fill) < 0.2;
+            let preferred = match tone {
+                CellTone::Primary => self.foreground,
+                CellTone::Secondary => mix(self.foreground, fill, 24),
+                CellTone::Accent => self.accent,
+                CellTone::Positive => {
+                    if dark_pill {
+                        color(0x6C, 0xCB, 0x5F)
+                    } else {
+                        color(0x0F, 0x7B, 0x0F)
+                    }
+                }
+                CellTone::Warning => {
+                    if dark_pill {
+                        color(0xFC, 0xE1, 0x00)
+                    } else {
+                        color(0x9D, 0x5D, 0x00)
+                    }
+                }
+                CellTone::Critical => {
+                    if dark_pill {
+                        color(0xFF, 0x99, 0xA4)
+                    } else {
+                        color(0xC4, 0x2B, 0x1C)
+                    }
+                }
+            };
+            PillColors {
+                fill,
+                text: readable(preferred, self.foreground, fill, 4.5),
+            }
+        }
+
+        pub(crate) fn semantic_colors(
+            &self,
+            background: COLORREF,
+            field: COLORREF,
+        ) -> SemanticColors {
+            SemanticColors {
+                text: CellTone::ALL.map(|tone| self.semantic_text(tone, background)),
+                pill: CellTone::ALL.map(|tone| self.pill(tone, field)),
+            }
+        }
+    }
+
+    const fn color(red: u8, green: u8, blue: u8) -> COLORREF {
+        u32::from_le_bytes([red, green, blue, 0])
     }
 
     fn mix(from: COLORREF, toward: COLORREF, percent: u16) -> COLORREF {
@@ -491,6 +1163,18 @@ pub(crate) mod native {
         u32::from_le_bytes(std::array::from_fn(|index| {
             ((u16::from(from[index]) * (100 - percent) + u16::from(toward[index]) * percent) / 100)
                 as u8
+        }))
+    }
+
+    /// Blend two `COLORREF` colors by `t` in `0.0..=1.0`.
+    pub(crate) fn mix_color(from: COLORREF, toward: COLORREF, t: f32) -> COLORREF {
+        let t = t.clamp(0.0, 1.0);
+        let from = from.to_le_bytes();
+        let toward = toward.to_le_bytes();
+        u32::from_le_bytes(std::array::from_fn(|index| {
+            (f32::from(from[index]) + (f32::from(toward[index]) - f32::from(from[index])) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
         }))
     }
 
@@ -707,6 +1391,7 @@ pub(crate) mod native {
 
     /// Antialiased BGRA pixels for the track rectangle, composited over the
     /// background, in top-down rows, written into a reusable thread-local buffer.
+    #[cfg(test)]
     pub(crate) fn with_switch_pixels<R>(
         layout: &SwitchLayout,
         colors: SwitchColors,
@@ -715,17 +1400,79 @@ pub(crate) mod native {
         stroke: f32,
         f: impl FnOnce(&[u32]) -> R,
     ) -> R {
-        let track = layout.track;
-        let (width, height) = (track.right - track.left, track.bottom - track.top);
-        let radius = height as f32 / 2.0;
-        let ends = (track.left as f32 + radius, track.right as f32 - radius);
-        let middle = track.top as f32 + radius;
         let thumb = layout.thumb;
         let thumb_radius = (thumb.right - thumb.left) as f32 / 2.0;
         let thumb_center = (
             (thumb.left + thumb.right) as f32 / 2.0,
             (thumb.top + thumb.bottom) as f32 / 2.0,
         );
+        with_switch_pixels_at(
+            layout.track,
+            thumb_center,
+            thumb_radius,
+            colors,
+            background,
+            if on { 1.0 } else { 0.0 },
+            stroke,
+            f,
+        )
+    }
+
+    /// Antialiased BGRA pixels for a toggle switch at continuous animation
+    /// `progress` in `0.0..=1.0` (`0.0` = off, `1.0` = on), smoothly gliding
+    /// the thumb X and crossfading track fill & thumb color.
+    pub(crate) fn with_switch_pixels_progress<R>(
+        layout: &SwitchLayout,
+        colors: SwitchColors,
+        background: COLORREF,
+        progress: f32,
+        rtl: bool,
+        stroke: f32,
+        f: impl FnOnce(&[u32]) -> R,
+    ) -> R {
+        let progress = progress.clamp(0.0, 1.0);
+        let track = layout.track;
+        let height = track.bottom - track.top;
+        let size = layout.thumb.right - layout.thumb.left;
+        let inset = (height - size) / 2;
+        let left_x = (track.left + inset) as f32 + size as f32 / 2.0;
+        let right_x = (track.right - inset - size) as f32 + size as f32 / 2.0;
+        let (off_x, on_x) = if rtl {
+            (right_x, left_x)
+        } else {
+            (left_x, right_x)
+        };
+        let thumb_center = (
+            off_x + (on_x - off_x) * progress,
+            (layout.thumb.top + layout.thumb.bottom) as f32 / 2.0,
+        );
+        with_switch_pixels_at(
+            track,
+            thumb_center,
+            size as f32 / 2.0,
+            colors,
+            background,
+            progress,
+            stroke,
+            f,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_switch_pixels_at<R>(
+        track: RECT,
+        thumb_center: (f32, f32),
+        thumb_radius: f32,
+        colors: SwitchColors,
+        background: COLORREF,
+        progress: f32,
+        stroke: f32,
+        f: impl FnOnce(&[u32]) -> R,
+    ) -> R {
+        let (width, height) = (track.right - track.left, track.bottom - track.top);
+        let radius = height as f32 / 2.0;
+        let ends = (track.left as f32 + radius, track.right as f32 - radius);
+        let middle = track.top as f32 + radius;
         let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
         let blend = |under: [f32; 3], color: COLORREF, amount: f32| {
             let color = color.to_le_bytes();
@@ -735,6 +1482,13 @@ pub(crate) mod native {
         };
         let base = background.to_le_bytes().map(f32::from);
         let base = [base[0], base[1], base[2]];
+        let knob = if progress <= 0.0 {
+            colors.off
+        } else if progress >= 1.0 {
+            colors.thumb
+        } else {
+            mix_color(colors.off, colors.thumb, progress)
+        };
         let count = (width.max(0) * height.max(0)) as usize;
         CANVAS_BGR.with(|scratch| {
             let mut pixels = scratch.borrow_mut();
@@ -746,16 +1500,19 @@ pub(crate) mod native {
                     let y = (track.top + row) as f32 + 0.5;
                     let nearest = x.clamp(ends.0, ends.1);
                     let edge = ((x - nearest).powi(2) + (y - middle).powi(2)).sqrt() - radius;
-                    let mut color = if on {
+                    let mut color = if progress >= 1.0 {
                         blend(base, colors.on, coverage(edge))
-                    } else {
+                    } else if progress <= 0.0 {
                         let ring = coverage(edge) - coverage(edge + stroke);
                         blend(base, colors.off, ring)
+                    } else {
+                        let ring = (coverage(edge) - coverage(edge + stroke)) * (1.0 - progress);
+                        let under = blend(base, colors.off, ring);
+                        blend(under, colors.on, coverage(edge) * progress)
                     };
                     let thumb_edge = ((x - thumb_center.0).powi(2) + (y - thumb_center.1).powi(2))
                         .sqrt()
                         - thumb_radius;
-                    let knob = if on { colors.thumb } else { colors.off };
                     color = blend(color, knob, coverage(thumb_edge));
                     // COLORREF is red-first; a DIB pixel is blue-first.
                     let [red, green, blue] = color.map(|channel| channel.round() as u8);
@@ -795,6 +1552,19 @@ pub(crate) mod native {
         }
     }
 
+    fn button_text(preferred: COLORREF, fills: [COLORREF; 3]) -> COLORREF {
+        let candidate = readable(preferred, preferred, fills[0], 4.5);
+        if fills.iter().all(|&bg| contrast(candidate, bg) >= 4.5) {
+            candidate
+        } else if fills.iter().all(|&bg| contrast(0, bg) >= 4.5) {
+            0
+        } else if fills.iter().all(|&bg| contrast(0x00ff_ffff, bg) >= 4.5) {
+            0x00ff_ffff
+        } else {
+            ink(fills[0])
+        }
+    }
+
     /// Selected rows in lists, trees and grids. The focused fill keeps 3:1
     /// against the field; both fills carry 4.5:1 text.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -805,14 +1575,16 @@ pub(crate) mod native {
         pub(crate) muted_text: COLORREF,
     }
 
-    /// An accent (primary) button: the fill keeps 3:1 against its container
-    /// and every state keeps 4.5:1 text.
+    /// A Fluent push button's colors across rest, hover, and pressed states.
+    /// Every state keeps at least 4.5:1 text contrast.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct AccentButton {
+    pub(crate) struct ButtonPalette {
         pub(crate) fill: COLORREF,
         pub(crate) hover: COLORREF,
         pub(crate) pressed: COLORREF,
         pub(crate) text: COLORREF,
+        pub(crate) border: Option<COLORREF>,
+        pub(crate) bottom_border: Option<COLORREF>,
     }
 
     /// A flat button face, used for disabled buttons that draw themselves.
@@ -838,6 +1610,171 @@ pub(crate) mod native {
         pub(crate) fill: COLORREF,
         pub(crate) text: COLORREF,
         pub(crate) line: COLORREF,
+    }
+
+    /// Tinted pill badge fill and foreground text.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct PillColors {
+        pub(crate) fill: COLORREF,
+        pub(crate) text: COLORREF,
+    }
+
+    /// Resolved semantic foreground and pill badge colors for every `CellTone`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SemanticColors {
+        pub(crate) text: [COLORREF; 6],
+        pub(crate) pill: [PillColors; 6],
+    }
+
+    /// Modern Fluent colors for report tables (`ListView` and `DataGrid`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ListColors {
+        pub(crate) field: COLORREF,
+        pub(crate) hover: COLORREF,
+        pub(crate) divider: COLORREF,
+        pub(crate) selected_fill: COLORREF,
+        pub(crate) selected_inactive: COLORREF,
+        pub(crate) accent_bar: COLORREF,
+        pub(crate) semantic: SemanticColors,
+        pub(crate) selected_semantic: SemanticColors,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
+    /// Colors for modern Fluent underline and segmented tab strips.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct TabColors {
+        pub(crate) accent: COLORREF,
+        pub(crate) surface: COLORREF,
+        pub(crate) hover_fill: COLORREF,
+        pub(crate) active_fill: COLORREF,
+        pub(crate) active_border: COLORREF,
+        pub(crate) line: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) muted_text: COLORREF,
+        pub(crate) badge_fill: COLORREF,
+        pub(crate) badge_text: COLORREF,
+        pub(crate) active_badge_fill: COLORREF,
+        pub(crate) active_badge_text: COLORREF,
+    }
+
+    /// Colors for an interactive `Ui.split_pane` splitter bar.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct SplitterColors {
+        pub(crate) background: COLORREF,
+        pub(crate) hairline: COLORREF,
+        pub(crate) accent: COLORREF,
+        pub(crate) focus: COLORREF,
+        pub(crate) high_contrast: bool,
+    }
+
+    /// Colors for modern Fluent rounded file drop targets.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct DropTargetColors {
+        pub(crate) accent: COLORREF,
+        pub(crate) idle_fill: COLORREF,
+        pub(crate) active_fill: COLORREF,
+        pub(crate) idle_border: COLORREF,
+        pub(crate) label_text: COLORREF,
+        pub(crate) active_label_text: COLORREF,
+    }
+
+    /// Colors for Fluent `Canvas`-painted checkboxes and radio buttons.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct CheckColors {
+        pub(crate) field: COLORREF,
+        pub(crate) field_hover: COLORREF,
+        pub(crate) field_pressed: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) border_hover: COLORREF,
+        pub(crate) accent: COLORREF,
+        pub(crate) accent_hover: COLORREF,
+        pub(crate) accent_pressed: COLORREF,
+        pub(crate) glyph: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) focus: COLORREF,
+    }
+
+    /// Colors for Fluent input fields, combo boxes, list boxes, and tree views.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct FieldColors {
+        pub(crate) outer: COLORREF,
+        pub(crate) fill: COLORREF,
+        pub(crate) fill_hover: COLORREF,
+        pub(crate) fill_pressed: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) border_hover: COLORREF,
+        pub(crate) bottom_border: COLORREF,
+        pub(crate) accent: COLORREF,
+        pub(crate) critical: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) muted_text: COLORREF,
+        pub(crate) selected_fill: COLORREF,
+        pub(crate) selected_inactive: COLORREF,
+        pub(crate) hover_row: COLORREF,
+        pub(crate) focus: COLORREF,
+        pub(crate) rtl: bool,
+    }
+
+    /// Colors for a Fluent inline notification banner (`Ui.info_bar`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct InfoBarColors {
+        pub(crate) severity: InfoBarSeverity,
+        pub(crate) outer_bg: COLORREF,
+        pub(crate) fill: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) icon_bg: COLORREF,
+        pub(crate) icon_fg: COLORREF,
+        pub(crate) title: COLORREF,
+        pub(crate) message: COLORREF,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
+    /// Colors for an accessible hyperlink (`Ui.link`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct LinkColors {
+        pub(crate) background: COLORREF,
+        pub(crate) text: COLORREF,
+        pub(crate) hover: COLORREF,
+        pub(crate) pressed: COLORREF,
+        pub(crate) disabled: COLORREF,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
+    /// Colors for a Fluent Windows 11 settings accordion card (`Ui.expander`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ExpanderColors {
+        pub(crate) outer_bg: COLORREF,
+        pub(crate) fill: COLORREF,
+        pub(crate) hover: COLORREF,
+        pub(crate) pressed: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) divider: COLORREF,
+        pub(crate) title: COLORREF,
+        pub(crate) subtitle: COLORREF,
+        pub(crate) chevron: COLORREF,
+        pub(crate) disabled_text: COLORREF,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
+    /// Colors for a Fluent search input (`Ui.search_box`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SearchBoxColors {
+        pub(crate) outer_bg: COLORREF,
+        pub(crate) fill: COLORREF,
+        pub(crate) border: COLORREF,
+        pub(crate) bottom_border: COLORREF,
+        pub(crate) focus_accent: COLORREF,
+        pub(crate) icon: COLORREF,
+        pub(crate) hover_fill: COLORREF,
+        pub(crate) pressed_fill: COLORREF,
+        pub(crate) disabled_fill: COLORREF,
+        pub(crate) disabled_text: COLORREF,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
     }
 
     impl Palette {
@@ -872,28 +1809,120 @@ pub(crate) mod native {
             })
         }
 
-        pub(crate) fn accent_button(&self, background: COLORREF) -> Option<AccentButton> {
+        pub(crate) fn button(
+            &self,
+            background: COLORREF,
+            emphasis: ButtonEmphasis,
+            window_default: bool,
+        ) -> Option<ButtonPalette> {
             if self.high_contrast {
                 return None;
             }
-            let fill = self.accent_fill(background);
-            let text = ink(fill);
-            // Fluent lightens hover and pressed fills toward the container,
-            // here only as far as the text stays readable.
-            let state = |percent: u16| {
-                (0..=percent)
-                    .rev()
-                    .step_by(2)
-                    .map(|step| mix(fill, background, step))
-                    .find(|&color| contrast(text, color) >= 4.5)
-                    .unwrap_or(fill)
-            };
-            Some(AccentButton {
-                fill,
-                hover: state(10),
-                pressed: state(20),
-                text,
+            Some(match emphasis {
+                ButtonEmphasis::Accent => {
+                    let fill = self.accent_fill(background);
+                    let text = ink(fill);
+                    // Fluent lightens hover and pressed fills toward the container,
+                    // here only as far as the text stays readable.
+                    let state = |percent: u16| {
+                        (0..=percent)
+                            .rev()
+                            .step_by(2)
+                            .map(|step| mix(fill, background, step))
+                            .find(|&color| contrast(text, color) >= 4.5)
+                            .unwrap_or(fill)
+                    };
+                    ButtonPalette {
+                        fill,
+                        hover: state(10),
+                        pressed: state(20),
+                        text,
+                        border: None,
+                        bottom_border: None,
+                    }
+                }
+                ButtonEmphasis::Standard => {
+                    let dark = self.dark || luminance(background) < 0.2;
+                    let (fill, hover, pressed, border, bottom_border) = if dark {
+                        (
+                            mix(background, 0x00ff_ffff, 7),
+                            mix(background, 0x00ff_ffff, 11),
+                            mix(background, 0x00ff_ffff, 4),
+                            Some(if window_default {
+                                self.accent_fill(background)
+                            } else {
+                                mix(background, 0x00ff_ffff, 14)
+                            }),
+                            None,
+                        )
+                    } else {
+                        let fill = mix(background, 0x00ff_ffff, 70);
+                        (
+                            fill,
+                            mix(fill, self.foreground, 4),
+                            mix(fill, self.foreground, 8),
+                            Some(if window_default {
+                                self.accent_fill(background)
+                            } else {
+                                mix(background, self.foreground, 14)
+                            }),
+                            (!window_default).then(|| mix(background, self.foreground, 22)),
+                        )
+                    };
+                    ButtonPalette {
+                        fill,
+                        hover,
+                        pressed,
+                        text: button_text(self.foreground, [fill, hover, pressed]),
+                        border,
+                        bottom_border,
+                    }
+                }
+                ButtonEmphasis::Subtle => {
+                    let fill = background;
+                    let hover = mix(background, self.foreground, 6);
+                    let pressed = mix(background, self.foreground, 11);
+                    ButtonPalette {
+                        fill,
+                        hover,
+                        pressed,
+                        text: button_text(self.foreground, [fill, hover, pressed]),
+                        border: None,
+                        bottom_border: None,
+                    }
+                }
+                ButtonEmphasis::Critical => {
+                    let dark = self.dark || luminance(background) < 0.2;
+                    let preferred = if dark {
+                        color(0xE0, 0x43, 0x43)
+                    } else {
+                        color(0xC4, 0x2B, 0x1C)
+                    };
+                    let fill = readable(preferred, self.foreground, background, 3.0);
+                    let text = ink(fill);
+                    let state = |percent: u16| {
+                        (0..=percent)
+                            .rev()
+                            .step_by(2)
+                            .map(|step| mix(fill, background, step))
+                            .find(|&color| contrast(text, color) >= 4.5)
+                            .unwrap_or(fill)
+                    };
+                    ButtonPalette {
+                        fill,
+                        hover: state(10),
+                        pressed: state(20),
+                        text,
+                        border: None,
+                        bottom_border: None,
+                    }
+                }
             })
+        }
+
+        #[cfg(test)]
+        pub(crate) fn accent_button(&self, background: COLORREF) -> Option<ButtonPalette> {
+            self.button(background, ButtonEmphasis::Accent, false)
         }
 
         /// A disabled button: a flat, faint face with dimmed text that is
@@ -908,9 +1937,50 @@ pub(crate) mod native {
         }
 
         pub(crate) fn range(&self, background: COLORREF) -> Option<RangeColors> {
-            if !self.custom_ranges() {
+            self.progress_range(background, CellTone::Accent)
+        }
+
+        /// Progress bar colors for a semantic tone. Defers to native in High Contrast
+        /// and on default light system windows when using the default `Accent` tone.
+        pub(crate) fn progress_range(
+            &self,
+            background: COLORREF,
+            tone: CellTone,
+        ) -> Option<RangeColors> {
+            if self.high_contrast {
                 return None;
             }
+            if tone == CellTone::Accent && !self.custom_ranges() {
+                return None;
+            }
+            let dark_bg = luminance(background) < 0.2;
+            let preferred_fill = match tone {
+                CellTone::Accent => self.accent,
+                CellTone::Primary => self.foreground,
+                CellTone::Secondary => mix(self.foreground, background, 34),
+                CellTone::Positive => {
+                    if dark_bg {
+                        color(0x6C, 0xCB, 0x5F)
+                    } else {
+                        color(0x0F, 0x7B, 0x0F)
+                    }
+                }
+                CellTone::Warning => {
+                    if dark_bg {
+                        color(0xFC, 0xE1, 0x00)
+                    } else {
+                        color(0x9D, 0x5D, 0x00)
+                    }
+                }
+                CellTone::Critical => {
+                    if dark_bg {
+                        color(0xF1, 0x70, 0x7A)
+                    } else {
+                        color(0xC4, 0x2B, 0x1C)
+                    }
+                }
+            };
+            let fill = readable(preferred_fill, self.foreground, background, 3.0);
             let track = readable(
                 mix(background, self.foreground, 40),
                 self.foreground,
@@ -922,11 +1992,7 @@ pub(crate) mod native {
             } else {
                 0x00ff_ffff
             };
-            Some(RangeColors {
-                fill: self.accent_fill(background),
-                track,
-                thumb,
-            })
+            Some(RangeColors { fill, track, thumb })
         }
 
         pub(crate) fn header(&self, field: COLORREF) -> HeaderColors {
@@ -937,11 +2003,425 @@ pub(crate) mod native {
                     line: self.foreground,
                 };
             }
-            let fill = mix(field, self.foreground, 6);
+            let fill = mix(field, self.foreground, 4);
             HeaderColors {
                 fill,
-                text: readable(self.foreground, self.foreground, fill, 4.5),
-                line: mix(fill, self.foreground, 22),
+                text: readable(mix(self.foreground, fill, 22), self.foreground, fill, 4.5),
+                line: mix(fill, self.foreground, 14),
+            }
+        }
+
+        /// Modern Fluent report table colors for both Light and Dark mode.
+        pub(crate) fn list(&self, field: COLORREF) -> ListColors {
+            if self.high_contrast {
+                let semantic = self.semantic_colors(field, field);
+                return ListColors {
+                    field,
+                    hover: field,
+                    divider: self.foreground,
+                    selected_fill: field,
+                    selected_inactive: field,
+                    accent_bar: self.foreground,
+                    semantic,
+                    selected_semantic: semantic,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let dark_bg = luminance(field) < 0.2;
+            let accent_bar = self.accent_fill(field);
+            let selected_fill = mix(field, accent_bar, if dark_bg { 20 } else { 12 });
+            let selected_inactive = mix(field, self.foreground, if dark_bg { 9 } else { 6 });
+            ListColors {
+                field,
+                hover: mix(field, self.foreground, 5),
+                divider: mix(field, self.foreground, 7),
+                selected_fill,
+                selected_inactive,
+                accent_bar,
+                semantic: self.semantic_colors(field, field),
+                selected_semantic: self.semantic_colors(selected_fill, field),
+                high_contrast: false,
+                rtl: self.rtl,
+            }
+        }
+
+        /// Fluent tab strip colors in both light and dark schemes; `None`
+        /// under contrast themes so native system painting takes over.
+        pub(crate) fn tabs(&self, background: COLORREF) -> Option<TabColors> {
+            if self.high_contrast {
+                return None;
+            }
+            let accent = self.accent_fill(background);
+            let text = self.foreground_on(background);
+            let muted_text = self.text(background, "secondary", "", false).foreground;
+            let surface = mix(background, self.foreground, if self.dark { 7 } else { 6 });
+            let hover_fill = mix(background, self.foreground, if self.dark { 8 } else { 6 });
+            let active_fill = if self.dark {
+                mix(background, 0x00ff_ffff, 14)
+            } else {
+                0x00ff_ffff
+            };
+            let active_border = mix(
+                active_fill,
+                self.foreground,
+                if self.dark { 18 } else { 14 },
+            );
+            let line = mix(background, self.foreground, if self.dark { 16 } else { 14 });
+            let badge_fill = mix(background, self.foreground, if self.dark { 14 } else { 10 });
+            let badge_text = readable(muted_text, self.foreground, badge_fill, 4.5);
+            let active_badge_fill = mix(background, accent, if self.dark { 26 } else { 16 });
+            let active_badge_text = readable(accent, self.foreground, active_badge_fill, 4.5);
+            Some(TabColors {
+                accent,
+                surface,
+                hover_fill,
+                active_fill,
+                active_border,
+                line,
+                text,
+                muted_text,
+                badge_fill,
+                badge_text,
+                active_badge_fill,
+                active_badge_text,
+            })
+        }
+
+        /// Fluent file drop target colors in both light and dark schemes;
+        /// `None` under contrast themes.
+        pub(crate) fn drop_target(&self, background: COLORREF) -> Option<DropTargetColors> {
+            if self.high_contrast {
+                return None;
+            }
+            let accent = self.accent_fill(background);
+            let idle_fill = mix(background, self.foreground, 3);
+            let active_fill = mix(background, accent, 12);
+            let idle_border = mix(idle_fill, self.foreground, if self.dark { 28 } else { 24 });
+            let label_text = self.text(idle_fill, "secondary", "", false).foreground;
+            let active_label_text = readable(accent, self.foreground, active_fill, 4.5);
+            Some(DropTargetColors {
+                accent,
+                idle_fill,
+                active_fill,
+                idle_border,
+                label_text,
+                active_label_text,
+            })
+        }
+
+        /// Fluent checkbox and radio button colors in both light and dark
+        /// schemes; `None` under contrast themes so native painting takes over.
+        pub(crate) fn check(&self, background: COLORREF) -> Option<CheckColors> {
+            if self.high_contrast {
+                return None;
+            }
+            let dark = self.dark || luminance(background) < 0.2;
+            let accent = self.accent_fill(background);
+            let glyph = ink(accent);
+            let accent_state = |percent: u16| {
+                (0..=percent)
+                    .rev()
+                    .step_by(2)
+                    .map(|step| mix(accent, background, step))
+                    .find(|&color| contrast(glyph, color) >= 4.5)
+                    .unwrap_or(accent)
+            };
+            let field = if dark {
+                mix(background, 0x00ff_ffff, 4)
+            } else {
+                mix(background, 0x00ff_ffff, 70)
+            };
+            let field_hover = if dark {
+                mix(background, 0x00ff_ffff, 9)
+            } else {
+                mix(field, self.foreground, 4)
+            };
+            let field_pressed = if dark {
+                mix(background, 0x00ff_ffff, 3)
+            } else {
+                mix(field, self.foreground, 8)
+            };
+            let border = readable(
+                mix(background, self.foreground, if dark { 42 } else { 40 }),
+                self.foreground,
+                background,
+                3.0,
+            );
+            let border_hover = mix(border, self.foreground, 25);
+            let text = self.foreground_on(background);
+            Some(CheckColors {
+                field,
+                field_hover,
+                field_pressed,
+                border,
+                border_hover,
+                accent,
+                accent_hover: accent_state(10),
+                accent_pressed: accent_state(20),
+                glyph,
+                text,
+                focus: text,
+            })
+        }
+
+        /// Fluent field, combo, list box, and tree view colors in both light
+        /// and dark schemes; `None` under contrast themes so native painting
+        /// takes over.
+        pub(crate) fn field_colors(&self, outer: COLORREF, fill: COLORREF) -> Option<FieldColors> {
+            if self.high_contrast {
+                return None;
+            }
+            let dark = self.dark || luminance(fill) < 0.2;
+            let accent = self.accent_fill(fill);
+            let critical = self.semantic_text(CellTone::Critical, fill);
+            let text = self.foreground_on(fill);
+            let muted_text = self.text(fill, "secondary", "", false).foreground;
+            let fill_hover = if dark {
+                mix(fill, 0x00ff_ffff, 6)
+            } else {
+                mix(fill, self.foreground, 3)
+            };
+            let fill_pressed = if dark {
+                mix(fill, 0x00ff_ffff, 3)
+            } else {
+                mix(fill, self.foreground, 6)
+            };
+            let border = mix(fill, self.foreground, if dark { 16 } else { 18 });
+            let border_hover = mix(fill, self.foreground, if dark { 28 } else { 30 });
+            let bottom_border = mix(fill, self.foreground, if dark { 44 } else { 46 });
+            let selected_fill = mix(fill, accent, if dark { 20 } else { 12 });
+            let selected_inactive = mix(fill, self.foreground, if dark { 9 } else { 6 });
+            let hover_row = mix(fill, self.foreground, 5);
+            Some(FieldColors {
+                outer,
+                fill,
+                fill_hover,
+                fill_pressed,
+                border,
+                border_hover,
+                bottom_border,
+                accent,
+                critical,
+                text,
+                muted_text,
+                selected_fill,
+                selected_inactive,
+                hover_row,
+                focus: text,
+                rtl: self.rtl,
+            })
+        }
+
+        /// Colors for a Fluent inline notification banner (`Ui.info_bar`).
+        pub(crate) fn info_bar(
+            &self,
+            severity: InfoBarSeverity,
+            outer_bg: COLORREF,
+        ) -> InfoBarColors {
+            if self.high_contrast {
+                return InfoBarColors {
+                    severity,
+                    outer_bg,
+                    fill: self.background,
+                    border: self.foreground,
+                    icon_bg: self.foreground,
+                    icon_fg: self.background,
+                    title: self.foreground,
+                    message: self.foreground,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let dark = self.dark || luminance(outer_bg) < 0.2;
+            let (fill, icon_bg) = match severity {
+                InfoBarSeverity::Informational => {
+                    let fill = if dark {
+                        mix(self.surface, 0x00ff_ffff, 4)
+                    } else {
+                        mix(self.background, self.accent, 8)
+                    };
+                    (fill, self.accent_fill(fill))
+                }
+                InfoBarSeverity::Positive => {
+                    if dark {
+                        (color(0x1C, 0x3B, 0x1E), color(0x6C, 0xCB, 0x5F))
+                    } else {
+                        (color(0xDF, 0xF6, 0xDD), color(0x0F, 0x7B, 0x0F))
+                    }
+                }
+                InfoBarSeverity::Warning => {
+                    if dark {
+                        (color(0x43, 0x35, 0x19), color(0xFC, 0xE1, 0x00))
+                    } else {
+                        (color(0xFF, 0xF4, 0xCE), color(0x9D, 0x5D, 0x00))
+                    }
+                }
+                InfoBarSeverity::Critical => {
+                    if dark {
+                        (color(0x44, 0x27, 0x26), color(0xFF, 0x99, 0xA4))
+                    } else {
+                        (color(0xFD, 0xE7, 0xE9), color(0xC4, 0x2B, 0x1C))
+                    }
+                }
+            };
+            let border = mix(fill, self.foreground, if dark { 16 } else { 14 });
+            let title = readable(self.foreground, self.foreground, fill, 4.5);
+            let message = readable(mix(self.foreground, fill, 22), self.foreground, fill, 4.5);
+            InfoBarColors {
+                severity,
+                outer_bg,
+                fill,
+                border,
+                icon_bg,
+                icon_fg: ink(icon_bg),
+                title,
+                message,
+                high_contrast: false,
+                rtl: self.rtl,
+            }
+        }
+
+        /// Colors for an accessible hyperlink (`Ui.link`).
+        pub(crate) fn link(&self, background: COLORREF) -> LinkColors {
+            if self.high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                let (hotlight, disabled) =
+                    unsafe { (GetSysColor(COLOR_HOTLIGHT), GetSysColor(COLOR_GRAYTEXT)) };
+                return LinkColors {
+                    background,
+                    text: hotlight,
+                    hover: hotlight,
+                    pressed: hotlight,
+                    disabled,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let text = readable(self.accent, self.foreground, background, 4.5);
+            let hover = readable(
+                mix(text, self.foreground, 18),
+                self.foreground,
+                background,
+                4.5,
+            );
+            let pressed = readable(mix(text, background, 18), self.foreground, background, 4.5);
+            let disabled = mix(self.foreground, background, 55);
+            LinkColors {
+                background,
+                text,
+                hover,
+                pressed,
+                disabled,
+                high_contrast: false,
+                rtl: self.rtl,
+            }
+        }
+
+        /// Colors for a Fluent Windows 11 settings accordion card (`Ui.expander`).
+        pub(crate) fn expander(&self, outer_bg: COLORREF) -> ExpanderColors {
+            let card = self.panel(outer_bg, PanelSurface::Elevated, PanelBorder::Subtle, 8);
+            let fill = card.background;
+            let border = card.border.unwrap_or(self.foreground);
+            if self.high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                let disabled_text = unsafe { GetSysColor(COLOR_GRAYTEXT) };
+                return ExpanderColors {
+                    outer_bg,
+                    fill,
+                    hover: fill,
+                    pressed: fill,
+                    border,
+                    divider: border,
+                    title: self.foreground,
+                    subtitle: self.foreground,
+                    chevron: self.foreground,
+                    disabled_text,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let dark = self.dark || luminance(fill) < 0.2;
+            let hover = if dark {
+                mix(fill, 0x00ff_ffff, 6)
+            } else {
+                mix(fill, self.foreground, 4)
+            };
+            let pressed = if dark {
+                mix(fill, 0x00ff_ffff, 3)
+            } else {
+                mix(fill, self.foreground, 8)
+            };
+            let title = self.foreground_on(fill);
+            let subtitle = self.semantic_text(CellTone::Secondary, fill);
+            ExpanderColors {
+                outer_bg,
+                fill,
+                hover,
+                pressed,
+                border,
+                divider: border,
+                title,
+                subtitle,
+                chevron: title,
+                disabled_text: mix(self.foreground, fill, 55),
+                high_contrast: false,
+                rtl: self.rtl,
+            }
+        }
+
+        /// Colors for a Fluent search input (`Ui.search_box`).
+        pub(crate) fn search_box(&self, outer_bg: COLORREF) -> SearchBoxColors {
+            let fill = self.field();
+            if self.high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                let (highlight, gray) =
+                    unsafe { (GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_GRAYTEXT)) };
+                return SearchBoxColors {
+                    outer_bg,
+                    fill,
+                    border: self.foreground,
+                    bottom_border: self.foreground,
+                    focus_accent: highlight,
+                    icon: self.foreground,
+                    hover_fill: fill,
+                    pressed_fill: fill,
+                    disabled_fill: fill,
+                    disabled_text: gray,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let dark = self.dark || luminance(fill) < 0.2;
+            let border = if dark {
+                mix(fill, 0x00ff_ffff, 14)
+            } else {
+                mix(fill, self.foreground, 14)
+            };
+            let bottom_border = if dark {
+                mix(fill, 0x00ff_ffff, 36)
+            } else {
+                mix(fill, self.foreground, 36)
+            };
+            let focus_accent = self.accent_fill(fill);
+            let icon = self.semantic_text(CellTone::Secondary, fill);
+            let hover_fill = mix(fill, self.foreground, 7);
+            let pressed_fill = mix(fill, self.foreground, 12);
+            let disabled_fill = mix(outer_bg, self.foreground, 4);
+            let disabled_text = mix(self.foreground, disabled_fill, 55);
+            SearchBoxColors {
+                outer_bg,
+                fill,
+                border,
+                bottom_border,
+                focus_accent,
+                icon,
+                hover_fill,
+                pressed_fill,
+                disabled_fill,
+                disabled_text,
+                high_contrast: false,
+                rtl: self.rtl,
             }
         }
     }
@@ -972,15 +2452,189 @@ pub(crate) mod native {
         /// Fill a rounded rectangle; a radius of half the shorter side makes
         /// a pill or circle.
         pub(crate) fn fill(&mut self, shape: RECT, radius: f32, color: COLORREF) {
-            self.shape(shape, radius, color, None);
+            self.shape(shape, radius, color, None, None);
         }
 
         /// Stroke a rounded rectangle's inside edge.
         pub(crate) fn ring(&mut self, shape: RECT, radius: f32, stroke: f32, color: COLORREF) {
-            self.shape(shape, radius, color, Some(stroke));
+            self.shape(shape, radius, color, Some(stroke), None);
         }
 
-        fn shape(&mut self, shape: RECT, radius: f32, color: COLORREF, stroke: Option<f32>) {
+        /// Stroke only the bottom inside edge of a rounded rectangle (Fluent
+        /// standard button elevation stroke).
+        pub(crate) fn bottom_stroke(
+            &mut self,
+            shape: RECT,
+            radius: f32,
+            stroke: f32,
+            color: COLORREF,
+        ) {
+            let min_y = (shape.bottom - stroke.ceil().max(1.0) as i32).max(shape.top);
+            self.shape(shape, radius, color, Some(stroke), Some(min_y));
+        }
+
+        /// Stroke an antialiased rounded-cap polyline in a single pass so
+        /// connected segments never double-blend at their vertices.
+        pub(crate) fn polyline(&mut self, points: &[(f32, f32)], width: f32, color: COLORREF) {
+            if points.len() < 2 || width <= 0.0 {
+                return;
+            }
+            let half = width / 2.0;
+            let margin = half + 1.5;
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for &(x, y) in points {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            let left = (min_x - margin).floor().max(self.area.left as f32) as i32;
+            let right = (max_x + margin).ceil().min(self.area.right as f32) as i32;
+            let top = (min_y - margin).floor().max(self.area.top as f32) as i32;
+            let bottom = (max_y + margin).ceil().min(self.area.bottom as f32) as i32;
+            if left >= right || top >= bottom {
+                return;
+            }
+            let columns = self.area.right - self.area.left;
+            let color = color.to_le_bytes().map(f32::from);
+            for y in top..bottom {
+                let py = y as f32 + 0.5;
+                for x in left..right {
+                    let px = x as f32 + 0.5;
+                    let mut best = f32::INFINITY;
+                    for pair in points.windows(2) {
+                        let (ax, ay) = pair[0];
+                        let (bx, by) = pair[1];
+                        let dx = bx - ax;
+                        let dy = by - ay;
+                        let len_sq = dx * dx + dy * dy;
+                        let t = if len_sq > 0.0 {
+                            (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let dist = (px - (ax + dx * t)).hypot(py - (ay + dy * t));
+                        best = best.min(dist);
+                    }
+                    let amount = (0.5 - (best - half)).clamp(0.0, 1.0);
+                    if amount <= 0.0 {
+                        continue;
+                    }
+                    let index = ((y - self.area.top) * columns + x - self.area.left) as usize;
+                    let pixel = &mut self.pixels[index];
+                    for channel in 0..3 {
+                        pixel[channel] += (color[channel] - pixel[channel]) * amount;
+                    }
+                }
+            }
+        }
+
+        /// Stroke a rounded rectangle's inside edge with antialiased dashes.
+        pub(crate) fn dashed_ring(
+            &mut self,
+            shape: RECT,
+            radius: f32,
+            stroke: f32,
+            dash: f32,
+            gap: f32,
+            color: COLORREF,
+        ) {
+            let (width, height) = (
+                (shape.right - shape.left) as f32,
+                (shape.bottom - shape.top) as f32,
+            );
+            if width <= 0.0 || height <= 0.0 || stroke <= 0.0 {
+                return;
+            }
+            if dash <= 0.0 || gap <= 0.0 {
+                self.ring(shape, radius, stroke, color);
+                return;
+            }
+            let radius = radius.clamp(0.0, width.min(height) / 2.0);
+            let ws = (width - 2.0 * radius).max(0.0);
+            let hs = (height - 2.0 * radius).max(0.0);
+            let arc = std::f32::consts::FRAC_PI_2 * radius;
+            let perimeter = 2.0 * ws + 2.0 * hs + 4.0 * arc;
+            if perimeter <= 0.0 {
+                return;
+            }
+            let count = (perimeter / (dash + gap)).round().max(4.0);
+            let period = perimeter / count;
+            let dash_len = period * (dash / (dash + gap));
+            let center = (
+                (shape.left + shape.right) as f32 / 2.0,
+                (shape.top + shape.bottom) as f32 / 2.0,
+            );
+            let half = (width / 2.0 - radius, height / 2.0 - radius);
+            let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
+            let color = color.to_le_bytes().map(f32::from);
+            let columns = self.area.right - self.area.left;
+            let left = shape.left.max(self.area.left);
+            let right = shape.right.min(self.area.right);
+            let top = shape.top.max(self.area.top);
+            let bottom = shape.bottom.min(self.area.bottom);
+            for y in top..bottom {
+                for x in left..right {
+                    let dx = x as f32 + 0.5 - center.0;
+                    let dy = y as f32 + 0.5 - center.1;
+                    let qx = dx.abs() - half.0;
+                    let qy = dy.abs() - half.1;
+                    let outside = qx.max(0.0).hypot(qy.max(0.0));
+                    let distance = outside + qx.max(qy).min(0.0) - radius;
+                    let ring_cov = coverage(distance) - coverage(distance + stroke);
+                    if ring_cov <= 0.0 {
+                        continue;
+                    }
+                    let s = if dx > half.0 && dy < -half.1 {
+                        ws + (dx - half.0).atan2(-(dy + half.1)) * radius
+                    } else if dx > half.0 && dy > half.1 {
+                        ws + arc + hs + (dy - half.1).atan2(dx - half.0) * radius
+                    } else if dx < -half.0 && dy > half.1 {
+                        2.0 * ws + 2.0 * arc + hs + (-(dx + half.0)).atan2(dy - half.1) * radius
+                    } else if dx < -half.0 && dy < -half.1 {
+                        2.0 * ws
+                            + 3.0 * arc
+                            + 2.0 * hs
+                            + (-(dy + half.1)).atan2(-(dx + half.0)) * radius
+                    } else if dy < 0.0 && dx.abs() <= half.0 {
+                        dx + half.0
+                    } else if dx > 0.0 && dy.abs() <= half.1 {
+                        ws + arc + (dy + half.1)
+                    } else if dy >= 0.0 && dx.abs() <= half.0 {
+                        ws + 2.0 * arc + hs + (half.0 - dx)
+                    } else {
+                        2.0 * ws + 3.0 * arc + hs + (half.1 - dy)
+                    };
+                    let t = s.rem_euclid(period);
+                    let dash_dist = if t <= dash_len {
+                        -t.min(dash_len - t)
+                    } else {
+                        (t - dash_len).min(period - t)
+                    };
+                    let amount = ring_cov * coverage(dash_dist);
+                    if amount <= 0.0 {
+                        continue;
+                    }
+                    let index = ((y - self.area.top) * columns + x - self.area.left) as usize;
+                    let pixel = &mut self.pixels[index];
+                    for channel in 0..3 {
+                        pixel[channel] += (color[channel] - pixel[channel]) * amount;
+                    }
+                }
+            }
+        }
+
+        fn shape(
+            &mut self,
+            shape: RECT,
+            radius: f32,
+            color: COLORREF,
+            stroke: Option<f32>,
+            min_y: Option<i32>,
+        ) {
             let (width, height) = (
                 (shape.right - shape.left) as f32,
                 (shape.bottom - shape.top) as f32,
@@ -999,7 +2653,10 @@ pub(crate) mod native {
             let columns = self.area.right - self.area.left;
             let left = shape.left.max(self.area.left);
             let right = shape.right.min(self.area.right);
-            let top = shape.top.max(self.area.top);
+            let top = shape
+                .top
+                .max(self.area.top)
+                .max(min_y.unwrap_or(self.area.top));
             let bottom = shape.bottom.min(self.area.bottom);
             for y in top..bottom {
                 for x in left..right {
@@ -1183,6 +2840,12 @@ pub(crate) mod native {
         border: Option<COLORREF>,
         format: u32,
         panel: bool,
+        top_border_only: bool,
+        tabular: bool,
+        glyph: Option<char>,
+        outer_background: COLORREF,
+        radius_dip: u16,
+        elevation: Option<COLORREF>,
     }
 
     pub(crate) struct StyledWindow {
@@ -1387,6 +3050,506 @@ pub(crate) mod native {
         }
     }
 
+    /// Blit a `Canvas` to its rectangle on `dc` without allocating GDI objects.
+    pub(crate) unsafe fn blit_canvas(dc: HDC, canvas: &Canvas) {
+        let area = canvas.area;
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
+        };
+        canvas.with_bgr(|pixels| {
+            // SAFETY: The pixel buffer holds width * height top-down DIB pixels.
+            unsafe {
+                SetDIBitsToDevice(
+                    dc,
+                    area.left,
+                    area.top,
+                    width as u32,
+                    height as u32,
+                    0,
+                    0,
+                    0,
+                    height as u32,
+                    pixels.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                );
+            }
+        });
+    }
+
+    unsafe fn fill_rect(dc: HDC, brush: HGDIOBJ, rect: RECT, color: COLORREF) {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        // SAFETY: `brush` is the stock DC_BRUSH and `dc` is live.
+        unsafe {
+            SetDCBrushColor(dc, color);
+            FillRect(dc, &rect, brush);
+        }
+    }
+
+    /// Paint a rounded (and optionally bordered / elevated) panel with crisp
+    /// antialiased corners and zero GDI allocations. Large panels render the
+    /// straight interior and edges via fast GDI `FillRect` and only the four
+    /// small corner tiles via `Canvas`, keeping memory bounded for arbitrarily
+    /// tall scrolling panels.
+    unsafe fn draw_rounded_panel(
+        dc: HDC,
+        brush: HGDIOBJ,
+        rect: RECT,
+        paint: Paint,
+        radius_px: i32,
+        stroke_px: i32,
+        shadow_px: i32,
+    ) {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        let card = RECT {
+            bottom: rect.bottom - shadow_px,
+            ..rect
+        };
+        let (card_w, card_h) = (card.right - card.left, card.bottom - card.top);
+        let r = radius_px.min(card_w / 2).min(card_h / 2);
+        let radius = r as f32;
+        let stroke = stroke_px as f32;
+        let shadow_rect = RECT {
+            top: rect.top + shadow_px,
+            ..rect
+        };
+        let paint_tile = |tile: RECT| {
+            let mut canvas = Canvas::new(tile, paint.outer_background);
+            if shadow_px > 0
+                && let Some(shadow) = paint.elevation
+            {
+                canvas.fill(shadow_rect, radius, shadow);
+            }
+            canvas.fill(card, radius, paint.background);
+            if let Some(border) = paint.border {
+                canvas.ring(card, radius, stroke, border);
+            }
+            // SAFETY: `dc` is live and `canvas` holds `tile`'s pixels.
+            unsafe { blit_canvas(dc, &canvas) };
+        };
+
+        let corner_w = r + stroke_px + 1;
+        let top_h = r + stroke_px + 1;
+        let bot_h = r + stroke_px + shadow_px + 1;
+        if corner_w * 2 < width && top_h + bot_h < height {
+            let cx0 = rect.left + corner_w;
+            let cx1 = rect.right - corner_w;
+            let mid_top = rect.top + top_h;
+            let mid_bot = rect.bottom - bot_h;
+            // SAFETY: `dc` and `brush` are valid for the duration of `draw`.
+            unsafe {
+                // Middle straight band.
+                if let Some(border) = paint.border {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: rect.left,
+                            top: mid_top,
+                            right: rect.left + stroke_px,
+                            bottom: mid_bot,
+                        },
+                        border,
+                    );
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: rect.right - stroke_px,
+                            top: mid_top,
+                            right: rect.right,
+                            bottom: mid_bot,
+                        },
+                        border,
+                    );
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: rect.left + stroke_px,
+                            top: mid_top,
+                            right: rect.right - stroke_px,
+                            bottom: mid_bot,
+                        },
+                        paint.background,
+                    );
+                } else {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: rect.left,
+                            top: mid_top,
+                            right: rect.right,
+                            bottom: mid_bot,
+                        },
+                        paint.background,
+                    );
+                }
+                // Top straight strip between corners.
+                if let Some(border) = paint.border {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: rect.top,
+                            right: cx1,
+                            bottom: rect.top + stroke_px,
+                        },
+                        border,
+                    );
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: rect.top + stroke_px,
+                            right: cx1,
+                            bottom: mid_top,
+                        },
+                        paint.background,
+                    );
+                } else {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: rect.top,
+                            right: cx1,
+                            bottom: mid_top,
+                        },
+                        paint.background,
+                    );
+                }
+                // Bottom straight strip between corners.
+                if let Some(border) = paint.border {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: mid_bot,
+                            right: cx1,
+                            bottom: card.bottom - stroke_px,
+                        },
+                        paint.background,
+                    );
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: card.bottom - stroke_px,
+                            right: cx1,
+                            bottom: card.bottom,
+                        },
+                        border,
+                    );
+                } else {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: mid_bot,
+                            right: cx1,
+                            bottom: card.bottom,
+                        },
+                        paint.background,
+                    );
+                }
+                if shadow_px > 0
+                    && let Some(shadow) = paint.elevation
+                {
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            left: cx0,
+                            top: card.bottom,
+                            right: cx1,
+                            bottom: rect.bottom,
+                        },
+                        shadow,
+                    );
+                }
+            }
+            // Four antialiased corner tiles.
+            paint_tile(RECT {
+                left: rect.left,
+                top: rect.top,
+                right: cx0,
+                bottom: mid_top,
+            });
+            paint_tile(RECT {
+                left: cx1,
+                top: rect.top,
+                right: rect.right,
+                bottom: mid_top,
+            });
+            paint_tile(RECT {
+                left: rect.left,
+                top: mid_bot,
+                right: cx0,
+                bottom: rect.bottom,
+            });
+            paint_tile(RECT {
+                left: cx1,
+                top: mid_bot,
+                right: rect.right,
+                bottom: rect.bottom,
+            });
+            return;
+        }
+
+        // Small panel or large radius where corner tiles would overlap:
+        // render in bounded horizontal strips so memory never exceeds MAX_SCRATCH_PIXELS.
+        let strip_h =
+            (MAX_SCRATCH_PIXELS / (width as usize).max(1)).clamp(1, height as usize) as i32;
+        let mut y = rect.top;
+        while y < rect.bottom {
+            let bottom = (y + strip_h).min(rect.bottom);
+            paint_tile(RECT {
+                left: rect.left,
+                top: y,
+                right: rect.right,
+                bottom,
+            });
+            y = bottom;
+        }
+    }
+
+    /// Return the uniform advance width in pixels of ASCII digits `'0'..='9'`
+    /// in the DC's currently selected font.
+    pub(crate) fn tabular_digit_width(dc: HDC) -> i32 {
+        let mut widths = [0i32; 10];
+        // SAFETY: `dc` is live with a font selected and `widths` holds 10 entries ('0'..='9').
+        let ok =
+            unsafe { GetCharWidth32W(dc, u32::from(b'0'), u32::from(b'9'), widths.as_mut_ptr()) };
+        if ok != 0 {
+            let max = widths.into_iter().max().unwrap_or(0);
+            if max > 0 {
+                return max;
+            }
+        }
+        let mut max_w = 0;
+        for d in b'0'..=b'9' {
+            let unit = [u16::from(d)];
+            max_w = max_w.max(crate::native::text_extent(dc, &unit).cx);
+        }
+        max_w.max(1)
+    }
+
+    fn is_ascii_digit_u16(unit: u16) -> bool {
+        (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
+    }
+
+    /// Measure the width in pixels of UTF-16 `units` rendered with uniform
+    /// `digit_w`-wide cells for every ASCII digit `'0'..='9'`.
+    pub(crate) fn tabular_units_width(dc: HDC, units: &[u16], digit_w: i32) -> i32 {
+        let mut width = 0i32;
+        let mut i = 0;
+        while i < units.len() {
+            if is_ascii_digit_u16(units[i]) {
+                width = width.saturating_add(digit_w);
+                i += 1;
+            } else {
+                let start = i;
+                while i < units.len() && !is_ascii_digit_u16(units[i]) {
+                    i += 1;
+                }
+                width = width.saturating_add(crate::native::text_extent(dc, &units[start..i]).cx);
+            }
+        }
+        width
+    }
+
+    /// Measure the single-line width in pixels of `text` with uniform tabular digit cells.
+    pub(crate) fn tabular_text_width(dc: HDC, text: &str) -> i32 {
+        if !text.bytes().any(|b| b.is_ascii_digit()) {
+            return crate::win32::text_width(dc, text);
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        tabular_units_width(dc, &units, tabular_digit_width(dc))
+    }
+
+    /// Draw a single line of UTF-16 text with fixed-width tabular digit cells,
+    /// supporting left/center/right alignment and end-ellipsis truncation.
+    unsafe fn draw_tabular_line(dc: HDC, units: &[u16], rect: RECT, format: u32, digit_w: i32) {
+        let avail = (rect.right - rect.left).max(0);
+        if units.is_empty() || avail == 0 {
+            return;
+        }
+        let total = tabular_units_width(dc, units, digit_w);
+        let ellipsis_unit = [0x2026u16];
+        let mut slice = units;
+        let mut append_ellipsis = false;
+        let mut drawn_w = total;
+
+        if format & DT_END_ELLIPSIS != 0 && total > avail {
+            let ell_w = crate::native::text_extent(dc, &ellipsis_unit).cx;
+            let budget = (avail - ell_w).max(0);
+            let mut acc = 0i32;
+            let mut keep = 0usize;
+            while keep < units.len() {
+                let step = if (0xD800..=0xDBFF).contains(&units[keep]) && keep + 1 < units.len() {
+                    2
+                } else {
+                    1
+                };
+                let w = if step == 1 && is_ascii_digit_u16(units[keep]) {
+                    digit_w
+                } else {
+                    crate::native::text_extent(dc, &units[keep..keep + step]).cx
+                };
+                if acc + w > budget {
+                    break;
+                }
+                acc += w;
+                keep += step;
+            }
+            slice = &units[..keep];
+            append_ellipsis = true;
+            drawn_w = acc + ell_w;
+        }
+
+        let mut x = if format & DT_RIGHT != 0 {
+            (rect.right - drawn_w).max(rect.left)
+        } else if format & DT_CENTER != 0 {
+            rect.left + ((avail - drawn_w) / 2).max(0)
+        } else {
+            rect.left
+        };
+        let vcenter = format & DT_VCENTER;
+        let rtl_read = format & DT_RTLREADING;
+        let mut i = 0;
+        // SAFETY: `dc` is live and slices point to valid UTF-16 buffers.
+        unsafe {
+            while i < slice.len() && x < rect.right {
+                if is_ascii_digit_u16(slice[i]) {
+                    let mut cell = RECT {
+                        left: x,
+                        top: rect.top,
+                        right: (x + digit_w).min(rect.right),
+                        bottom: rect.bottom,
+                    };
+                    crate::native::draw_text(
+                        dc,
+                        slice[i..=i].as_ptr(),
+                        1,
+                        &mut cell,
+                        DT_SINGLELINE | DT_CENTER | DT_NOPREFIX | vcenter,
+                    );
+                    x += digit_w;
+                    i += 1;
+                } else {
+                    let start = i;
+                    while i < slice.len() && !is_ascii_digit_u16(slice[i]) {
+                        i += 1;
+                    }
+                    let run = &slice[start..i];
+                    let run_w = crate::native::text_extent(dc, run).cx;
+                    let mut cell = RECT {
+                        left: x,
+                        top: rect.top,
+                        right: (x + run_w).min(rect.right),
+                        bottom: rect.bottom,
+                    };
+                    crate::native::draw_text(
+                        dc,
+                        run.as_ptr(),
+                        run.len() as i32,
+                        &mut cell,
+                        DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | vcenter | rtl_read,
+                    );
+                    x += run_w;
+                }
+            }
+            if append_ellipsis && x < rect.right {
+                let mut cell = RECT {
+                    left: x,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                };
+                crate::native::draw_text(
+                    dc,
+                    ellipsis_unit.as_ptr(),
+                    1,
+                    &mut cell,
+                    DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | vcenter,
+                );
+            }
+        }
+    }
+
+    /// Draw UTF-16 text into `rect` with uniform tabular advance for ASCII digits `'0'..='9'`.
+    pub(crate) unsafe fn draw_tabular_text(dc: HDC, units: &[u16], mut rect: RECT, format: u32) {
+        if !units.iter().any(|&u| is_ascii_digit_u16(u)) {
+            // SAFETY: Upheld by caller.
+            unsafe {
+                crate::native::draw_text(dc, units.as_ptr(), units.len() as i32, &mut rect, format);
+            }
+            return;
+        }
+        let digit_w = tabular_digit_width(dc);
+        if format & DT_SINGLELINE != 0 {
+            // SAFETY: Upheld by caller.
+            unsafe { draw_tabular_line(dc, units, rect, format, digit_w) };
+            return;
+        }
+        let mut tm = TEXTMETRICW::default();
+        // SAFETY: `dc` is live with a font selected.
+        let line_h = if unsafe { GetTextMetricsW(dc, &mut tm) } != 0 && tm.tmHeight > 0 {
+            tm.tmHeight + tm.tmExternalLeading
+        } else {
+            crate::native::text_extent(dc, &[u16::from(b'0')]).cy.max(1)
+        };
+        let mut y = rect.top;
+        for raw_line in units.split(|&u| u == u16::from(b'\n')) {
+            if y >= rect.bottom {
+                break;
+            }
+            let line = raw_line
+                .strip_suffix(&[u16::from(b'\r')])
+                .unwrap_or(raw_line);
+            let line_rect = RECT {
+                left: rect.left,
+                top: y,
+                right: rect.right,
+                bottom: (y + line_h).min(rect.bottom),
+            };
+            // SAFETY: Upheld by caller.
+            unsafe {
+                draw_tabular_line(
+                    dc,
+                    line,
+                    line_rect,
+                    (format & !DT_VCENTER) | DT_SINGLELINE,
+                    digit_w,
+                );
+            }
+            y += line_h;
+        }
+    }
+
     unsafe fn draw(hwnd: HWND, dc: HDC, paint: Paint) {
         if dc.is_null() {
             return;
@@ -1395,46 +3558,170 @@ pub(crate) mod native {
         unsafe {
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return;
+            }
             // The DC brush takes any colour without creating a GDI object.
             let brush = GetStockObject(DC_BRUSH);
             let prior_color = SetDCBrushColor(dc, paint.background);
+            if paint.panel {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let radius_px = crate::layout::scale(dpi, i32::from(paint.radius_dip)).max(0);
+                let stroke_px = crate::layout::scale(dpi, 1).max(1);
+                let height = rect.bottom - rect.top;
+                let shadow_px = if paint.elevation.is_some() && height > stroke_px * 2 {
+                    stroke_px
+                } else {
+                    0
+                };
+                if paint.top_border_only {
+                    FillRect(dc, &rect, brush);
+                    if let Some(border) = paint.border {
+                        fill_rect(
+                            dc,
+                            brush,
+                            RECT {
+                                bottom: (rect.top + stroke_px).min(rect.bottom),
+                                ..rect
+                            },
+                            border,
+                        );
+                    }
+                } else if radius_px > 0 {
+                    draw_rounded_panel(dc, brush, rect, paint, radius_px, stroke_px, shadow_px);
+                } else if shadow_px > 0
+                    && let Some(shadow) = paint.elevation
+                {
+                    let card = RECT {
+                        bottom: rect.bottom - shadow_px,
+                        ..rect
+                    };
+                    fill_rect(dc, brush, card, paint.background);
+                    if let Some(border) = paint.border {
+                        SetDCBrushColor(dc, border);
+                        if stroke_px == 1 {
+                            FrameRect(dc, &card, brush);
+                        } else {
+                            fill_rect(
+                                dc,
+                                brush,
+                                RECT {
+                                    bottom: card.top + stroke_px,
+                                    ..card
+                                },
+                                border,
+                            );
+                            fill_rect(
+                                dc,
+                                brush,
+                                RECT {
+                                    top: card.bottom - stroke_px,
+                                    ..card
+                                },
+                                border,
+                            );
+                            fill_rect(
+                                dc,
+                                brush,
+                                RECT {
+                                    right: card.left + stroke_px,
+                                    ..card
+                                },
+                                border,
+                            );
+                            fill_rect(
+                                dc,
+                                brush,
+                                RECT {
+                                    left: card.right - stroke_px,
+                                    ..card
+                                },
+                                border,
+                            );
+                        }
+                    }
+                    fill_rect(
+                        dc,
+                        brush,
+                        RECT {
+                            top: card.bottom,
+                            ..rect
+                        },
+                        shadow,
+                    );
+                } else {
+                    FillRect(dc, &rect, brush);
+                    if let Some(border) = paint.border {
+                        SetDCBrushColor(dc, border);
+                        FrameRect(dc, &rect, brush);
+                    }
+                }
+                SetDCBrushColor(dc, prior_color);
+                return;
+            }
             FillRect(dc, &rect, brush);
             if let Some(border) = paint.border {
                 SetDCBrushColor(dc, border);
                 FrameRect(dc, &rect, brush);
             }
             SetDCBrushColor(dc, prior_color);
-            if !paint.panel {
-                let prior = SaveDC(dc);
-                if prior == 0 {
-                    return;
-                }
-                let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+            let prior = SaveDC(dc);
+            if prior == 0 {
+                return;
+            }
+            let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+            if let Some(glyph) = paint.glyph {
                 if !font.is_null() {
                     SelectObject(dc, font);
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    SetTextColor(dc, paint.foreground);
+                    let mut buf = [0u16; 2];
+                    let encoded = glyph.encode_utf16(&mut buf);
+                    crate::native::draw_text(
+                        dc,
+                        encoded.as_ptr(),
+                        encoded.len() as i32,
+                        &mut rect,
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                    );
                 }
-                SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, paint.foreground);
-                CAPTION.with(|caption| {
-                    let Ok(mut text) = caption.try_borrow_mut() else {
-                        let text = wide(&window_text(hwnd));
+                RestoreDC(dc, prior);
+                return;
+            }
+            if !font.is_null() {
+                SelectObject(dc, font);
+            }
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, paint.foreground);
+            CAPTION.with(|caption| {
+                let Ok(mut text) = caption.try_borrow_mut() else {
+                    let text = wide(&window_text(hwnd));
+                    let len = text.len().saturating_sub(1);
+                    if paint.tabular {
+                        draw_tabular_text(dc, &text[..len], rect, paint.format);
+                    } else {
                         crate::native::draw_text(dc, text.as_ptr(), -1, &mut rect, paint.format);
-                        return;
-                    };
-                    let length = GetWindowTextLengthW(hwnd).max(0) as usize;
-                    text.clear();
-                    text.resize(length + 1, 0);
-                    let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+                    }
+                    return;
+                };
+                let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+                text.clear();
+                text.resize(length + 1, 0);
+                let copied =
+                    GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+                if paint.tabular {
+                    draw_tabular_text(dc, &text[..copied], rect, paint.format);
+                } else {
                     crate::native::draw_text(
                         dc,
                         text.as_ptr(),
-                        copied.max(0),
+                        copied as i32,
                         &mut rect,
                         paint.format,
                     );
-                });
-                RestoreDC(dc, prior);
-            }
+                }
+            });
+            RestoreDC(dc, prior);
         }
     }
 
@@ -1560,6 +3847,12 @@ pub(crate) mod native {
                     border: Some(0x0000_ff00),
                     format: DT_LEFT,
                     panel: false,
+                    top_border_only: false,
+                    tabular: false,
+                    glyph: None,
+                    outer_background: 0x0000_00ff,
+                    radius_dip: 0,
+                    elevation: None,
                 };
                 let _style = StyledWindow::new(child.0, paint).unwrap();
                 crate::view::position(child.0, HWND_TOP, 0, 0, 100, 80);
@@ -1599,6 +3892,52 @@ pub(crate) mod native {
             }
         }
 
+        #[test]
+        fn dashed_ring_draws_alternating_dashes_and_gaps_around_rounded_rect() {
+            let area = RECT {
+                left: 0,
+                top: 0,
+                right: 120,
+                bottom: 80,
+            };
+            let bg = 0x00ff_ffff;
+            let border = 0x00d7_7800;
+            let mut canvas = Canvas::new(area, bg);
+            canvas.dashed_ring(
+                RECT {
+                    left: 2,
+                    top: 2,
+                    right: 118,
+                    bottom: 78,
+                },
+                8.0,
+                2.0,
+                6.0,
+                4.0,
+                border,
+            );
+            // Sample along the top horizontal straight edge (y = 2) between corners.
+            let mut drawn = 0;
+            let mut gaps = 0;
+            for x in 14..106 {
+                let pixel = canvas.at(x, 2);
+                if pixel == border {
+                    drawn += 1;
+                } else if pixel == bg {
+                    gaps += 1;
+                }
+            }
+            assert!(
+                drawn > 20,
+                "expected dashed pixels along top edge, got {drawn}"
+            );
+            assert!(gaps > 10, "expected gap pixels along top edge, got {gaps}");
+            // Center interior remains untouched background.
+            assert_eq!(canvas.at(60, 40), bg);
+            // Outer rounded corner remains untouched background.
+            assert_eq!(canvas.at(2, 2), bg);
+        }
+
         fn palette(tokens: (COLORREF, COLORREF, COLORREF), accent: COLORREF) -> Palette {
             let (background, foreground, surface) = tokens;
             Palette {
@@ -1607,6 +3946,8 @@ pub(crate) mod native {
                 surface,
                 accent,
                 caption: Some(accent),
+                border: WindowBorder::System,
+                corners: WindowCorners::System,
                 high_contrast: false,
                 dark: luminance(background) < 0.2,
                 rtl: false,
@@ -1633,14 +3974,30 @@ pub(crate) mod native {
                     let palette = palette(tokens, accent);
                     let (_, text) = palette.caption().unwrap();
                     assert!(contrast(text, accent) >= 4.5);
-                    for tinted in [false, true] {
-                        let panel = palette.panel(tinted, true);
-                        if !tinted {
+                    for surface in [
+                        PanelSurface::Inset,
+                        PanelSurface::Elevated,
+                        PanelSurface::AccentTint,
+                        PanelSurface::Transparent,
+                    ] {
+                        let panel =
+                            palette.panel(palette.background, surface, PanelBorder::Outline, 8);
+                        if surface == PanelSurface::Inset {
                             assert_eq!(panel.background, tokens.2);
+                        }
+                        if surface == PanelSurface::Transparent {
+                            assert_eq!(panel.background, palette.background);
                         }
                         assert!(contrast(panel.border.unwrap(), panel.background) >= 3.0);
                         for background in [panel.background, palette.background, palette.field()] {
-                            for tone in ["primary", "secondary", "accent"] {
+                            for tone in [
+                                "primary",
+                                "secondary",
+                                "accent",
+                                "positive",
+                                "warning",
+                                "critical",
+                            ] {
                                 let text = palette.text(background, tone, "", false);
                                 assert!(
                                     contrast(text.foreground, background) >= 4.5,
@@ -1661,19 +4018,37 @@ pub(crate) mod native {
                 surface: 0x0012_3456,
                 accent: 0x00ff_ffff,
                 caption: None,
+                border: WindowBorder::System,
+                corners: WindowCorners::System,
                 high_contrast: true,
                 dark: false,
                 rtl: true,
                 custom: true,
                 system_field: None,
             };
-            let panel = palette.panel(true, true);
+            let panel = palette.panel(
+                palette.background,
+                PanelSurface::AccentTint,
+                PanelBorder::Outline,
+                8,
+            );
             let text = palette.text(panel.background, "accent", "start", false);
             assert_eq!(text.background, palette.background);
             assert_eq!(text.foreground, palette.foreground);
             assert_eq!(panel.border, Some(palette.foreground));
+            assert_eq!(panel.elevation, None);
             assert_ne!(text.format & DT_RIGHT, 0);
             assert_ne!(text.format & DT_RTLREADING, 0);
+            // High contrast subtle borders still use the foreground color.
+            let subtle = palette.panel(
+                palette.background,
+                PanelSurface::Elevated,
+                PanelBorder::Subtle,
+                8,
+            );
+            assert_eq!(subtle.background, palette.background);
+            assert_eq!(subtle.border, Some(palette.foreground));
+            assert_eq!(subtle.elevation, None);
         }
 
         fn rect(rect: RECT) -> (i32, i32, i32, i32) {
@@ -1728,8 +4103,14 @@ pub(crate) mod native {
                 // System blue, white, black, a pale yellow and a dark red.
                 for accent in [0x00d4_7800, 0x00ff_ffff, 0, 0x0080_ffff, 0x0000_0080] {
                     let palette = palette(tokens, accent);
-                    for tinted in [false, true] {
-                        let panel = palette.panel(tinted, false).background;
+                    for surface in [
+                        PanelSurface::Inset,
+                        PanelSurface::Elevated,
+                        PanelSurface::AccentTint,
+                    ] {
+                        let panel = palette
+                            .panel(palette.background, surface, PanelBorder::None, 0)
+                            .background;
                         for background in [panel, palette.background] {
                             let colors = palette.switch(background);
                             let case = format!("{tokens:x?} {accent:x} {background:x}");
@@ -1781,6 +4162,8 @@ pub(crate) mod native {
                 surface: 0,
                 accent: 0x0000_80ff,
                 caption: None,
+                border: WindowBorder::System,
+                corners: WindowCorners::System,
                 high_contrast: true,
                 dark: false,
                 rtl: false,
@@ -1877,6 +4260,27 @@ pub(crate) mod native {
                         for fill in [button.fill, button.hover, button.pressed] {
                             assert!(contrast(button.text, fill) >= 4.5, "{case}");
                         }
+                        for emphasis in [
+                            ButtonEmphasis::Standard,
+                            ButtonEmphasis::Subtle,
+                            ButtonEmphasis::Critical,
+                        ] {
+                            for default in [false, true] {
+                                let styled = palette.button(background, emphasis, default).unwrap();
+                                if emphasis == ButtonEmphasis::Critical {
+                                    assert!(
+                                        contrast(styled.fill, background) >= 3.0,
+                                        "{case} Critical fill"
+                                    );
+                                }
+                                for fill in [styled.fill, styled.hover, styled.pressed] {
+                                    assert!(
+                                        contrast(styled.text, fill) >= 4.5,
+                                        "{case} {emphasis:?} default={default}"
+                                    );
+                                }
+                            }
+                        }
                         let disabled = palette.disabled_button(background).unwrap();
                         assert!(
                             contrast(disabled.text, background)
@@ -1910,11 +4314,82 @@ pub(crate) mod native {
             contrast_theme.high_contrast = true;
             assert!(contrast_theme.selection(0).is_none());
             assert!(contrast_theme.accent_button(0).is_none());
+            assert!(
+                contrast_theme
+                    .button(0, ButtonEmphasis::Standard, false)
+                    .is_none()
+            );
+            assert!(
+                contrast_theme
+                    .button(0, ButtonEmphasis::Subtle, false)
+                    .is_none()
+            );
+            assert!(
+                contrast_theme
+                    .button(0, ButtonEmphasis::Critical, false)
+                    .is_none()
+            );
             assert!(contrast_theme.disabled_button(0).is_none());
             assert!(contrast_theme.range(0).is_none());
             let header = contrast_theme.header(0x0012_3456);
             assert_eq!(header.text, contrast_theme.foreground);
             assert_eq!(header.fill, 0x0012_3456);
+
+            // Light standard non-default has a border and bottom elevation stroke;
+            // default replaces it with an accent ring; subtle has no border and
+            // matches container at rest. Non-default Standard and Subtle are
+            // unaffected by accent hue changes.
+            let light_a = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
+            let light_b = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x0038_c800);
+            let std_a = light_a
+                .button(0x00ff_ffff, ButtonEmphasis::Standard, false)
+                .unwrap();
+            let std_b = light_b
+                .button(0x00ff_ffff, ButtonEmphasis::Standard, false)
+                .unwrap();
+            assert_eq!(std_a, std_b);
+            assert!(std_a.border.is_some());
+            assert!(std_a.bottom_border.is_some());
+            let std_def = light_a
+                .button(0x00ff_ffff, ButtonEmphasis::Standard, true)
+                .unwrap();
+            assert_ne!(std_def.border, std_a.border);
+            assert!(std_def.bottom_border.is_none());
+            let subtle_a = light_a
+                .button(0x00ff_ffff, ButtonEmphasis::Subtle, false)
+                .unwrap();
+            let subtle_b = light_b
+                .button(0x00ff_ffff, ButtonEmphasis::Subtle, false)
+                .unwrap();
+            assert_eq!(subtle_a, subtle_b);
+            assert_eq!(subtle_a.fill, 0x00ff_ffff);
+            assert_ne!(subtle_a.hover, subtle_a.fill);
+            assert_ne!(subtle_a.pressed, subtle_a.hover);
+            assert!(subtle_a.border.is_none());
+            assert!(subtle_a.bottom_border.is_none());
+            let dark_std = palette(DARK, 0x00d4_7800)
+                .button(DARK.0, ButtonEmphasis::Standard, false)
+                .unwrap();
+            assert!(dark_std.border.is_some());
+            assert!(dark_std.bottom_border.is_none());
+        }
+
+        #[test]
+        fn canvas_bottom_stroke_paints_only_the_bottom_edge() {
+            let area = RECT {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 20,
+            };
+            let mut canvas = Canvas::new(area, 0x00ff_ffff);
+            canvas.fill(area, 4.0, 0x00f0_f0f0);
+            canvas.bottom_stroke(area, 4.0, 1.0, 0x0010_1010);
+            // Top edge stays fill; bottom edge middle gets the bottom stroke; corner stays bg.
+            assert_eq!(canvas.at(20, 0), 0x00f0_f0f0);
+            assert_eq!(canvas.at(0, 0), 0x00ff_ffff);
+            assert_eq!(canvas.at(0, 19), 0x00ff_ffff);
+            assert_eq!(canvas.at(20, 19), 0x0010_1010);
         }
 
         #[test]
@@ -1979,6 +4454,490 @@ pub(crate) mod native {
             assert_eq!(rect(middle), (80, 8, 140, 12));
             let end = progress_fill(channel, None, 1999);
             assert!(end.left > 200 && end.right == 210);
+        }
+
+        #[test]
+        fn panel_surfaces_borders_and_legacy_parsing() {
+            assert_eq!(PanelSurface::parse(None, false), PanelSurface::Inset);
+            assert_eq!(PanelSurface::parse(None, true), PanelSurface::AccentTint);
+            assert_eq!(
+                PanelSurface::parse(Some("elevated"), false),
+                PanelSurface::Elevated
+            );
+            assert_eq!(
+                PanelSurface::parse(Some("transparent"), true),
+                PanelSurface::Transparent
+            );
+            assert_eq!(PanelBorder::parse(None, false), PanelBorder::None);
+            assert_eq!(PanelBorder::parse(None, true), PanelBorder::Outline);
+            assert_eq!(
+                PanelBorder::parse(Some("subtle"), false),
+                PanelBorder::Subtle
+            );
+            assert_eq!(PanelBorder::parse(Some("none"), true), PanelBorder::None);
+
+            // System light palette: Elevated is pure white, Subtle is decorative hairline (< 3:1).
+            let mut light = palette((0x00f3_f3f3, 0, 0x00ea_eaea), 0x00d4_7800);
+            light.custom = false;
+            light.dark = false;
+            let card = light.panel(0x00f3_f3f3, PanelSurface::Elevated, PanelBorder::Subtle, 8);
+            assert_eq!(card.background, 0x00ff_ffff);
+            assert_eq!(card.outer_background, 0x00f3_f3f3);
+            assert_eq!(card.radius_dip, 8);
+            assert_eq!(card.border, Some(mix(0x00ff_ffff, 0, 12)));
+            assert!(contrast(card.border.unwrap(), card.background) < 3.0);
+            assert_eq!(card.elevation, Some(mix(0x00f3_f3f3, 0, 10)));
+
+            // Custom light palette: Elevated lifts toward white without losing warm tint.
+            let custom_light = palette((0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed), 0x00d4_7800);
+            let custom_card =
+                custom_light.panel(0x00e4_eff5, PanelSurface::Elevated, PanelBorder::Subtle, 8);
+            assert_eq!(custom_card.background, mix(0x00e4_eff5, 0x00ff_ffff, 85));
+
+            // Dark palette: Elevated lifts above surface, Subtle mixes 10% white.
+            let dark = palette(DARK, 0x00d4_7800);
+            let dark_card = dark.panel(DARK.0, PanelSurface::Elevated, PanelBorder::Subtle, 8);
+            assert_eq!(dark_card.background, mix(DARK.2, 0x00ff_ffff, 6));
+            assert_eq!(
+                dark_card.border,
+                Some(mix(dark_card.background, 0x00ff_ffff, 10))
+            );
+            assert_eq!(dark_card.elevation, Some(mix(DARK.0, 0, 35)));
+
+            // Transparent inherits the supplied parent background.
+            let transparent =
+                dark.panel(0x0033_2211, PanelSurface::Transparent, PanelBorder::None, 0);
+            assert_eq!(transparent.background, 0x0033_2211);
+            assert_eq!(transparent.border, None);
+            assert_eq!(transparent.elevation, None);
+        }
+
+        #[test]
+        fn rounded_elevated_panel_renders_antialiased_corners_without_gdi_allocations() {
+            use crate::surfaces::OwnedWindow;
+            use windows_sys::core::w;
+
+            // SAFETY: Both HWNDs and GDI memory DC belong to this test on this thread.
+            unsafe {
+                let parent = OwnedWindow(CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    0,
+                    0,
+                    200,
+                    120,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    null(),
+                ));
+                let child = OwnedWindow(
+                    crate::win32::child(
+                        parent.0,
+                        std::ptr::null_mut(),
+                        0,
+                        w!("STATIC"),
+                        WS_VISIBLE,
+                    )
+                    .unwrap(),
+                );
+                let paint = Paint {
+                    background: 0x00ff_ffff,
+                    foreground: 0,
+                    border: Some(0x00d0_d0d0),
+                    format: 0,
+                    panel: true,
+                    top_border_only: false,
+                    tabular: false,
+                    glyph: None,
+                    outer_background: 0x00f0_f0f0,
+                    radius_dip: 8,
+                    elevation: Some(0x00d8_d8d8),
+                };
+                let _style = StyledWindow::new(child.0, paint).unwrap();
+                crate::view::position(child.0, HWND_TOP, 0, 0, 120, 80);
+                ShowWindow(parent.0, SW_SHOWNOACTIVATE);
+                // Warm up the shared back buffer.
+                crate::native::redraw(child.0, RDW_INVALIDATE | RDW_UPDATENOW);
+                let ((), work) = crate::work::measure(|| {
+                    for _ in 0..100 {
+                        crate::native::redraw(child.0, RDW_INVALIDATE | RDW_UPDATENOW);
+                    }
+                });
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+
+                // Verify pixels match a single full-rect Canvas bit-for-bit.
+                let screen = GetDC(std::ptr::null_mut());
+                let memory = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, 120, 80);
+                let previous = SelectObject(memory, bitmap);
+                SendMessageW(
+                    child.0,
+                    WM_PRINTCLIENT,
+                    memory as usize,
+                    PRF_CLIENT as isize,
+                );
+                let dpi = GetDpiForWindow(child.0).max(96);
+                let radius_px = crate::layout::scale(dpi, i32::from(paint.radius_dip));
+                let stroke_px = crate::layout::scale(dpi, 1).max(1);
+                let shadow_px = stroke_px;
+                let rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 120,
+                    bottom: 80,
+                };
+                let card = RECT {
+                    bottom: 80 - shadow_px,
+                    ..rect
+                };
+                let shadow_rect = RECT {
+                    top: shadow_px,
+                    ..rect
+                };
+                let mut reference = Canvas::new(rect, paint.outer_background);
+                reference.fill(shadow_rect, radius_px as f32, paint.elevation.unwrap());
+                reference.fill(card, radius_px as f32, paint.background);
+                reference.ring(
+                    card,
+                    radius_px as f32,
+                    stroke_px as f32,
+                    paint.border.unwrap(),
+                );
+
+                // Corner pixel stays outer_background; interior is card background;
+                // bottom center edge shows elevation shadow.
+                assert_eq!(GetPixel(memory, 0, 0), paint.outer_background);
+                assert_eq!(GetPixel(memory, 60, 40), paint.background);
+                assert_eq!(GetPixel(memory, 60, 79), paint.elevation.unwrap());
+                // Every pixel across corners and edges matches the reference Canvas.
+                for y in 0..80 {
+                    for x in 0..120 {
+                        assert_eq!(
+                            GetPixel(memory, x, y),
+                            reference.at(x, y),
+                            "pixel mismatch at ({x}, {y})"
+                        );
+                    }
+                }
+                SelectObject(memory, previous);
+                crate::native::delete_object(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(std::ptr::null_mut(), screen);
+            }
+        }
+
+        #[test]
+        fn semantic_table_and_pill_colors_meet_wcag_aa_across_light_and_dark_themes() {
+            for tokens in PALETTES {
+                for accent in ACCENTS {
+                    let palette = palette(tokens, accent);
+                    for field in [palette.field(), palette.background, palette.surface] {
+                        let list = palette.list(field);
+                        assert!(!list.high_contrast);
+                        assert!(
+                            contrast(list.accent_bar, field) >= 3.0,
+                            "{tokens:x?} {accent:x} {field:x}"
+                        );
+                        for tone in CellTone::ALL {
+                            let idx = tone.index();
+                            assert!(
+                                contrast(list.semantic.text[idx], field) >= 4.5,
+                                "plain text {tone:?} on {field:x} ({tokens:x?})"
+                            );
+                            assert!(
+                                contrast(list.selected_semantic.text[idx], list.selected_fill)
+                                    >= 4.5,
+                                "selected text {tone:?} on {:x} ({tokens:x?})",
+                                list.selected_fill
+                            );
+                            let pill = list.semantic.pill[idx];
+                            assert!(
+                                contrast(pill.text, pill.fill) >= 4.5,
+                                "pill {tone:?} text {:x} on fill {:x} ({tokens:x?})",
+                                pill.text,
+                                pill.fill
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Standard Light and Dark pill tint colors match Fluent specification.
+            let light = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
+            let light_list = light.list(0x00ff_ffff);
+            assert_eq!(
+                light_list.semantic.pill[CellTone::Positive.index()].fill,
+                color(0xDF, 0xF6, 0xDD)
+            );
+            assert_eq!(
+                light_list.semantic.pill[CellTone::Warning.index()].fill,
+                color(0xFF, 0xF4, 0xCE)
+            );
+            assert_eq!(
+                light_list.semantic.pill[CellTone::Critical.index()].fill,
+                color(0xFD, 0xE7, 0xE9)
+            );
+
+            let dark = palette(DARK, 0x00d4_7800);
+            let dark_list = dark.list(dark.field());
+            assert_eq!(
+                dark_list.semantic.pill[CellTone::Positive.index()].fill,
+                color(0x1C, 0x3B, 0x1E)
+            );
+            assert_eq!(
+                dark_list.semantic.pill[CellTone::Warning.index()].fill,
+                color(0x43, 0x35, 0x19)
+            );
+            assert_eq!(
+                dark_list.semantic.pill[CellTone::Critical.index()].fill,
+                color(0x44, 0x27, 0x26)
+            );
+
+            // High Contrast preserves system colors and sets high_contrast flag.
+            let mut hc = palette(DARK, 0x00d4_7800);
+            hc.high_contrast = true;
+            let hc_list = hc.list(0x0012_3456);
+            assert!(hc_list.high_contrast);
+            assert_eq!(
+                hc_list.semantic.text[CellTone::Positive.index()],
+                hc.foreground
+            );
+            assert_eq!(
+                hc_list.semantic.pill[CellTone::Critical.index()].fill,
+                0x0012_3456
+            );
+            assert_eq!(
+                hc_list.semantic.pill[CellTone::Critical.index()].text,
+                hc.foreground
+            );
+        }
+
+        #[test]
+        fn body_strong_and_subtitle_font_metrics_and_icon_font_cache_free_cleanly() {
+            assert_eq!(FontRole::read("body-strong"), FontRole::BodyStrong);
+            assert_eq!(FontRole::read("subtitle"), FontRole::Subtitle);
+            let base = LOGFONTW {
+                lfHeight: -20,
+                lfWeight: FW_NORMAL as i32,
+                ..LOGFONTW::default()
+            };
+            let strong = FontRole::BodyStrong.metrics(base);
+            assert_eq!(strong.lfHeight, -20);
+            assert_eq!(strong.lfWeight, FW_SEMIBOLD as i32);
+
+            let subtitle = FontRole::Subtitle.metrics(base);
+            assert_eq!(subtitle.lfHeight, -28);
+            assert_eq!(subtitle.lfWeight, FW_SEMIBOLD as i32);
+
+            // Creating Fonts + requesting cached icon fonts + dropping frees every created HFONT.
+            let ((), work) = crate::work::measure(|| {
+                let fonts = Fonts::new(96, 1.0).unwrap();
+                assert_ne!(fonts.get(FontRole::Body), fonts.get(FontRole::BodyStrong));
+                assert_ne!(fonts.get(FontRole::Body), fonts.get(FontRole::Subtitle));
+                let first = fonts.icon(24);
+                let second = fonts.icon(24);
+                assert_eq!(first, second);
+                let _ = fonts.icon(16);
+                drop(fonts);
+            });
+            assert_eq!(
+                work.get(crate::work::Op::CreateFont),
+                work.get(crate::work::Op::DeleteObject),
+                "every created font handle must be deleted on drop: {work}"
+            );
+        }
+
+        #[test]
+        fn progress_tones_meet_contrast_and_respect_system_and_high_contrast() {
+            for tokens in PALETTES {
+                for accent in ACCENTS {
+                    let p = palette(tokens, accent);
+                    for bg in [p.background, p.surface] {
+                        for tone in CellTone::ALL {
+                            let range = p.progress_range(bg, tone).unwrap();
+                            assert!(
+                                contrast(range.fill, bg) >= 3.0,
+                                "{tokens:x?} {accent:x} {tone:?} fill"
+                            );
+                            assert!(
+                                contrast(range.track, bg) >= 3.0,
+                                "{tokens:x?} {accent:x} {tone:?} track"
+                            );
+                        }
+                    }
+                }
+            }
+            // Light system palette defers default Accent to native, but custom-paints semantic tones.
+            let mut light_sys = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
+            light_sys.custom = false;
+            light_sys.dark = false;
+            assert!(
+                light_sys
+                    .progress_range(0x00ff_ffff, CellTone::Accent)
+                    .is_none()
+            );
+            let pos = light_sys
+                .progress_range(0x00ff_ffff, CellTone::Positive)
+                .unwrap();
+            let warn = light_sys
+                .progress_range(0x00ff_ffff, CellTone::Warning)
+                .unwrap();
+            let crit = light_sys
+                .progress_range(0x00ff_ffff, CellTone::Critical)
+                .unwrap();
+            assert_ne!(pos.fill, warn.fill);
+            assert_ne!(pos.fill, crit.fill);
+            assert_ne!(warn.fill, crit.fill);
+
+            // High Contrast always defers to native.
+            let mut hc = palette(DARK, 0x00d4_7800);
+            hc.high_contrast = true;
+            for tone in CellTone::ALL {
+                assert!(hc.progress_range(0, tone).is_none());
+            }
+        }
+
+        #[test]
+        fn window_border_and_corners_dwm_values_and_high_contrast_override() {
+            let mut p = palette(DARK, 0x00d7_7800);
+            assert_eq!(p.border_dwm(), DWMWA_COLOR_DEFAULT);
+            assert_eq!(p.corners_dwm(), DWMWCP_DEFAULT as u32);
+
+            p.border = WindowBorder::Accent;
+            assert_eq!(p.border_dwm(), 0x00d7_7800);
+            p.border = WindowBorder::Custom(0x0011_2233);
+            assert_eq!(p.border_dwm(), 0x0011_2233);
+            p.border = WindowBorder::None;
+            assert_eq!(p.border_dwm(), DWMWA_COLOR_NONE);
+
+            // High Contrast ignores border overrides.
+            p.high_contrast = true;
+            assert_eq!(p.border_dwm(), DWMWA_COLOR_DEFAULT);
+
+            p.corners = WindowCorners::Rounded;
+            assert_eq!(p.corners_dwm(), DWMWCP_ROUND as u32);
+            p.corners = WindowCorners::SmallRounded;
+            assert_eq!(p.corners_dwm(), DWMWCP_ROUNDSMALL as u32);
+            p.corners = WindowCorners::Square;
+            assert_eq!(p.corners_dwm(), DWMWCP_DONOTROUND as u32);
+        }
+
+        #[test]
+        fn tabular_numerals_align_digits_to_uniform_width_and_paint_without_gdi_leaks() {
+            let fonts = Fonts::new(96, 1.0).unwrap();
+            // SAFETY: Memory DC and bitmap are owned and freed before returning.
+            unsafe {
+                let screen = GetDC(null_mut());
+                let dc = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, 200, 60);
+                let prev_bmp = SelectObject(dc, bitmap);
+                let prev_font = SelectObject(dc, fonts.get(FontRole::Body));
+
+                let digit_w = tabular_digit_width(dc);
+                assert!(digit_w > 0);
+                // Strings with equal digit count and non-digit punctuation have identical tabular width.
+                let narrow_digits = tabular_text_width(dc, "$1,111.11");
+                let wide_digits = tabular_text_width(dc, "$8,888.88");
+                let mixed_digits = tabular_text_width(dc, "$1,234.50");
+                assert_eq!(narrow_digits, wide_digits);
+                assert_eq!(narrow_digits, mixed_digits);
+
+                let units = wide("$1,234.50");
+                let rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 200,
+                    bottom: 30,
+                };
+                let ((), work) = crate::work::measure(|| {
+                    draw_tabular_text(
+                        dc,
+                        &units[..units.len() - 1],
+                        rect,
+                        DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                });
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+
+                SelectObject(dc, prev_font);
+                SelectObject(dc, prev_bmp);
+                crate::native::delete_object(bitmap);
+                DeleteDC(dc);
+                ReleaseDC(null_mut(), screen);
+            }
+        }
+
+        #[test]
+        fn top_subtle_border_paints_only_top_hairline_for_dialog_footer() {
+            use crate::surfaces::OwnedWindow;
+            use windows_sys::core::w;
+
+            assert_eq!(
+                PanelBorder::parse(Some("top-subtle"), false),
+                PanelBorder::TopSubtle
+            );
+            let p = palette((0x00ff_ffff, 0, 0x00f3_f3f3), 0x00d4_7800);
+            let footer = p.panel(p.background, PanelSurface::Inset, PanelBorder::TopSubtle, 0);
+            assert!(footer.top_border_only);
+            let hairline = footer.border.unwrap();
+            assert_ne!(hairline, footer.background);
+
+            // SAFETY: Both HWNDs and memory DC belong to this test thread and are cleaned up.
+            unsafe {
+                let parent = OwnedWindow(CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    0,
+                    0,
+                    160,
+                    80,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                ));
+                let child = OwnedWindow(
+                    crate::win32::child(parent.0, null_mut(), 0, w!("STATIC"), WS_VISIBLE).unwrap(),
+                );
+                let _style = StyledWindow::new(child.0, footer).unwrap();
+                crate::view::position(child.0, HWND_TOP, 0, 0, 120, 40);
+                let screen = GetDC(null_mut());
+                let memory = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, 120, 40);
+                let previous = SelectObject(memory, bitmap);
+                let ((), work) = crate::work::measure(|| {
+                    SendMessageW(
+                        child.0,
+                        WM_PRINTCLIENT,
+                        memory as usize,
+                        PRF_CLIENT as isize,
+                    );
+                });
+                work.at_most(&[
+                    (crate::work::Op::CreateBrush, 0),
+                    (crate::work::Op::DeleteObject, 0),
+                ]);
+                // Top edge is the hairline; left/bottom/interior are the inset fill.
+                assert_eq!(GetPixel(memory, 60, 0), hairline);
+                assert_eq!(GetPixel(memory, 0, 20), footer.background);
+                assert_eq!(GetPixel(memory, 60, 39), footer.background);
+                assert_eq!(GetPixel(memory, 60, 20), footer.background);
+                SelectObject(memory, previous);
+                crate::native::delete_object(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(null_mut(), screen);
+            }
         }
     }
 }

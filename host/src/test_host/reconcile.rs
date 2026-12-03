@@ -678,3 +678,451 @@ fn repeated_window_resizes_scale_linearly_without_redundant_moves() {
         total
     });
 }
+
+#[test]
+fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
+    use crate::win32::window_text;
+    use windows_sys::Win32::UI::Controls::{BCM_GETIMAGELIST, BUTTON_IMAGELIST};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join("starter")
+        .join("assets");
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(3, CONTENT, 0, "ui-vstack");
+    });
+    host.surface_mut().set_assets(assets);
+    host.apply(|c| {
+        c.element(10, 3, 0, "ui-button")
+            .attr(10, "emphasis", Some("subtle"))
+            .text(11, 10, 0, "Formats & Leading Zeroes")
+            .element(12, 3, 0, "ui-file-button")
+            .attr(12, "emphasis", Some("accent"))
+            .attr(12, "command-icon", Some("reading-list.ico"))
+            .attr(12, "enabled", Some("false"))
+            .text(13, 12, 0, "Open & Inspect")
+            .element(14, 3, 0, "ui-folder-button")
+            .attr(14, "emphasis", Some("subtle"))
+            .attr(14, "command-icon", Some("reading-list.ico"))
+            .text(15, 14, 0, "Choose & Scan")
+            .element(16, 3, 0, "ui-checkbox")
+            .attr(16, "title", Some("Trim & Normalize"))
+            .element(17, 3, 0, "ui-toggle-switch")
+            .attr(17, "title", Some("Auto & Live"))
+            .element(18, 3, 0, "ui-aggregate-checkbox")
+            .attr(18, "title", Some("Select & All"))
+            .element(19, 3, 0, "ui-file-drop-target")
+            .attr(19, "label", Some("Drop & Load"))
+            .element(20, 3, 0, "ui-radio-group")
+            .attr(20, "label", Some("Mode & Style"))
+            .attr(20, "selected", Some("a"))
+            .element(21, 20, 0, "ui-choice")
+            .attr(21, "key", Some("a"))
+            .attr(21, "label", Some("Fast & Simple"));
+    });
+
+    // Native BUTTON window text escapes `&` to `&&` so Win32/UIA render literal `&`.
+    assert_eq!(window_text(host.handle(10)), "Formats && Leading Zeroes");
+    assert_eq!(window_text(host.handle(12)), "Open && Inspect");
+    assert_eq!(window_text(host.handle(14)), "Choose && Scan");
+    assert_eq!(window_text(host.handle(16)), "Trim && Normalize");
+    assert_eq!(window_text(host.handle(17)), "Auto && Live");
+    assert_eq!(window_text(host.handle(18)), "Select && All");
+    assert_eq!(window_text(host.handle(19)), "Drop && Load");
+    assert_eq!(window_text(host.handle(20)), "Mode && Style");
+    let radio = host.surface().radio_handles(host.tree.key(20).unwrap())[0];
+    assert_eq!(window_text(radio), "Fast && Simple");
+
+    // Spec helpers return the unescaped Roc captions.
+    for (id, kind, expected) in [
+        (10, "button", "Formats & Leading Zeroes"),
+        (12, "file-button", "Open & Inspect"),
+        (14, "folder-button", "Choose & Scan"),
+        (16, "checkbox", "Trim & Normalize"),
+        (17, "toggle-switch", "Auto & Live"),
+        (18, "aggregate-checkbox", "Select & All"),
+        (19, "file-drop-target", "Drop & Load"),
+        (20, "radio-group", "Mode & Style"),
+    ] {
+        let key = host.tree.key(id).unwrap();
+        assert_eq!(
+            host.surface().spec_label(key, kind).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(host.surface().spec_text(key).unwrap(), expected);
+    }
+
+    // FileButton and FolderButton attach command icons and respect enabled state.
+    for id in [12, 14] {
+        let mut images = BUTTON_IMAGELIST::default();
+        // SAFETY: Querying BCM_GETIMAGELIST on a live button HWND.
+        unsafe {
+            SendMessageW(
+                host.handle(id),
+                BCM_GETIMAGELIST,
+                0,
+                (&mut images as *mut BUTTON_IMAGELIST) as isize,
+            );
+        }
+        assert_ne!(images.himl, 0, "button {id} should have an icon image list");
+    }
+    // SAFETY: IsWindowEnabled queries a live HWND.
+    assert_eq!(unsafe { IsWindowEnabled(host.handle(12)) }, 0);
+    assert_ne!(unsafe { IsWindowEnabled(host.handle(14)) }, 0);
+}
+
+#[test]
+fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_back_safely() {
+    use crate::native_snapshot::NativeSnapshot;
+    use std::ffi::c_void;
+    use windows_sys::Win32::Graphics::Gdi::{GetObjectW, HFONT, HGDIOBJ, LOGFONTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_GETFONT};
+
+    const SANS: &[u8] = include_bytes!("../../tests/fixtures/fonts/IBMPlexSans-Bold.ttf");
+    const MONO: &[u8] =
+        include_bytes!("../../../examples/http/assets/fonts/IBMPlexMono-Regular.ttf");
+
+    let face_of = |hwnd| -> String {
+        // SAFETY: Querying WM_GETFONT + GetObjectW on a live HWND.
+        unsafe {
+            let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+            assert!(!font.is_null());
+            let mut log = LOGFONTW::default();
+            assert_ne!(
+                GetObjectW(
+                    font as HGDIOBJ,
+                    std::mem::size_of::<LOGFONTW>() as i32,
+                    (&mut log as *mut LOGFONTW).cast::<c_void>(),
+                ),
+                0
+            );
+            let len = log
+                .lfFaceName
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(log.lfFaceName.len());
+            String::from_utf16_lossy(&log.lfFaceName[..len])
+        }
+    };
+
+    let assets = std::env::temp_dir().join(format!("roc-app-font-{}", std::process::id()));
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("sans.ttf"), SANS).unwrap();
+    std::fs::write(assets.join("mono.ttf"), MONO).unwrap();
+
+    let build_controls = |c: &mut Commands| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .element(10, 3, 0, "ui-button")
+            .text(11, 10, 0, "Apply")
+            .element(12, 3, 0, "ui-file-button")
+            .text(13, 12, 0, "Open")
+            .element(14, 3, 0, "ui-folder-button")
+            .text(15, 14, 0, "Folder")
+            .element(16, 3, 0, "ui-text-field")
+            .attr(16, "label", Some("Name"))
+            .attr(16, "value", Some("Ada"))
+            .element(17, 3, 0, "ui-checkbox")
+            .attr(17, "title", Some("Enabled"))
+            .element(18, 3, 0, "ui-list-box")
+            .attr(18, "label", Some("List"))
+            .attr(18, "selected", Some("k1"))
+            .element(19, 18, 0, "ui-choice")
+            .attr(19, "key", Some("k1"))
+            .attr(19, "label", Some("One"))
+            .element(20, 3, 0, "ui-combo-box")
+            .attr(20, "label", Some("Combo"))
+            .attr(20, "selected", Some("c1"))
+            .element(21, 20, 0, "ui-choice")
+            .attr(21, "key", Some("c1"))
+            .attr(21, "label", Some("Alpha"))
+            .element(22, 3, 0, "ui-radio-group")
+            .attr(22, "label", Some("Choice"))
+            .attr(22, "selected", Some("r1"))
+            .element(23, 22, 0, "ui-choice")
+            .attr(23, "key", Some("r1"))
+            .attr(23, "label", Some("First"))
+            .element(24, 3, 0, "ui-toolbar")
+            .attr(24, "label", Some("Actions"))
+            .element(25, 24, 0, "ui-toolbar-button")
+            .attr(25, "command-key", Some("run"))
+            .text(26, 25, 0, "Run")
+            .element(30, 3, 0, "ui-text")
+            .text(31, 30, 0, "Body text")
+            .element(32, 3, 0, "ui-text")
+            .attr(32, "text-style", Some("heading"))
+            .text(33, 32, 0, "Heading text")
+            .element(34, 3, 0, "ui-text")
+            .attr(34, "text-style", Some("monospace"))
+            .text(35, 34, 0, "Monospace text")
+            .element(36, 3, 0, "ui-text")
+            .attr(36, "font-asset", Some("mono.ttf"))
+            .attr(36, "font-family", Some("IBM Plex Mono"))
+            .attr(36, "font-face", Some("regular"))
+            .text(37, 36, 0, "Override text");
+    };
+
+    let packaged = "light;system;system;system;packaged|bold|IBM Plex Sans|sans.ttf";
+
+    let mut host = TestHost::mount(LIGHT, |_| {});
+    host.surface_mut().set_assets(assets.clone());
+    host.apply(build_controls);
+    let system_face = face_of(host.handle(10));
+    assert_ne!(system_face, "IBM Plex Sans");
+
+    // Incrementally switch to the packaged appearance font.
+    host.apply(|c| {
+        c.attr(WINDOW, "appearance", Some(packaged));
+    });
+
+    for id in [10, 12, 14, 16, 17, 18, 20, 22, 24, 30, 32] {
+        assert_eq!(
+            face_of(host.handle(id)),
+            "IBM Plex Sans",
+            "control {id} should use the app packaged font"
+        );
+    }
+    let radio = host.surface().radio_handles(host.tree.key(22).unwrap())[0];
+    assert_eq!(face_of(radio), "IBM Plex Sans");
+    assert_eq!(face_of(host.handle(34)), "Consolas");
+    assert_eq!(face_of(host.handle(36)), "IBM Plex Mono");
+
+    // Fresh reference mount with the same packaged font produces an identical NativeSnapshot.
+    let mut reference = TestHost::reference(LIGHT, |_| {});
+    reference.surface_mut().set_assets(assets.clone());
+    reference.apply(|c| {
+        c.attr(WINDOW, "appearance", Some(packaged));
+        build_controls(c);
+    });
+    assert_eq!(
+        NativeSnapshot::take(host.window(), host.surface(), &host.tree),
+        NativeSnapshot::take(reference.window(), reference.surface(), &reference.tree)
+    );
+
+    // Invalid/missing packaged font falls back safely to the system font.
+    host.apply(|c| {
+        c.attr(
+            WINDOW,
+            "appearance",
+            Some("light;system;system;system;packaged|regular|Missing|missing.ttf"),
+        );
+    });
+    for id in [10, 16, 30, 32] {
+        assert_eq!(face_of(host.handle(id)), system_face);
+    }
+    assert_eq!(face_of(host.handle(34)), "Consolas");
+    assert_eq!(face_of(host.handle(36)), "IBM Plex Mono");
+
+    // Switching back to SystemFont restores the system font cleanly.
+    host.apply(|c| {
+        c.attr(WINDOW, "appearance", Some(LIGHT));
+    });
+    assert_eq!(face_of(host.handle(10)), system_face);
+
+    drop(host);
+    drop(reference);
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() {
+    use crate::native_snapshot::NativeSnapshot;
+
+    crate::controls::grid::enable_for_tests();
+
+    let build = |c: &mut Commands, visibility: &str| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .element(10, 3, 0, "ui-tabs")
+            .attr(10, "label", Some("Workspace tabs"))
+            .attr(10, "label-visibility", Some(visibility))
+            .attr(10, "selected", Some("t0"))
+            .element(11, 10, 0, "ui-choice")
+            .attr(11, "key", Some("t0"))
+            .attr(11, "label", Some("Home"))
+            .element(12, 10, 0, "ui-tab-panel")
+            .element(20, 3, 0, "ui-list-view")
+            .attr(20, "label", Some("Recent files"))
+            .attr(20, "label-visibility", Some(visibility))
+            .element(21, 20, 0, "ui-list-column")
+            .attr(21, "list-key", Some("c0"))
+            .text(22, 21, 0, "Name")
+            .element(30, 3, 0, "ui-tree-view")
+            .attr(30, "label", Some("Project tree"))
+            .attr(30, "label-visibility", Some(visibility))
+            .element(31, 30, 0, "ui-tree-node")
+            .attr(31, "key", Some("root"))
+            .attr(31, "label", Some("Root"))
+            .attr(31, "parent", Some(""))
+            .element(40, 3, 0, "ui-data-grid")
+            .attr(40, "label", Some("Metrics grid"))
+            .attr(40, "label-visibility", Some(visibility))
+            .element(41, 40, 0, "ui-list-column")
+            .attr(41, "list-key", Some("m0"))
+            .text(42, 41, 0, "Metric")
+            .element(50, 3, 0, "ui-file-drop-target")
+            .attr(50, "label", Some("Upload drop zone"))
+            .attr(50, "label-visibility", Some(visibility))
+            .element(51, 50, 0, "ui-text")
+            .text(52, 51, 0, "Drop here");
+    };
+
+    let visible = TestHost::mount(LIGHT, |c| build(c, "visible"));
+    let mut incremental = TestHost::mount(LIGHT, |c| build(c, "visible"));
+    incremental.apply(|c| {
+        for id in [10, 20, 30, 40, 50] {
+            c.attr(id, "label-visibility", Some("accessible-only"));
+        }
+    });
+    let fresh = TestHost::mount(LIGHT, |c| build(c, "accessible-only"));
+
+    // Every separate-label control reserves zero label height when accessible-only,
+    // while keeping spec_label (and UIA NativeName annotation) intact.
+    for (id, kind, expected) in [
+        (10, "tabs", "Workspace tabs"),
+        (20, "list-view", "Recent files"),
+        (30, "tree-view", "Project tree"),
+        (40, "data-grid", "Metrics grid"),
+        (50, "file-drop-target", "Upload drop zone"),
+    ] {
+        let key = fresh.tree.key(id).unwrap();
+        assert_eq!(
+            fresh.surface().spec_label(key, kind).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            incremental.surface().spec_label(key, kind).as_deref(),
+            Some(expected)
+        );
+        let vis_place = visible
+            .surface()
+            .placements()
+            .iter()
+            .find(|p| p.key == visible.tree.key(id).unwrap())
+            .unwrap();
+        let hid_place = fresh
+            .surface()
+            .placements()
+            .iter()
+            .find(|p| p.key == key)
+            .unwrap();
+        assert_eq!(
+            hid_place.label_height, 0,
+            "control {kind} should reserve zero label height"
+        );
+        assert!(
+            hid_place.height < vis_place.height,
+            "control {kind} should be shorter when accessible-only ({} vs {})",
+            hid_place.height,
+            vis_place.height
+        );
+    }
+
+    // Incremental transition visible -> accessible-only matches a fresh mount identically.
+    let inc_snap = NativeSnapshot::take(
+        incremental.window(),
+        incremental.surface(),
+        &incremental.tree,
+    );
+    let fresh_snap = NativeSnapshot::take(fresh.window(), fresh.surface(), &fresh.tree);
+    let diffs = inc_snap.differences(&fresh_snap, &incremental.tree);
+    assert!(
+        diffs.is_empty(),
+        "incremental vs fresh mismatch: {diffs:#?}"
+    );
+    assert_eq!(
+        incremental.surface().placements(),
+        fresh.surface().placements()
+    );
+
+    // Toggling back accessible-only -> visible matches a fresh visible mount identically.
+    incremental.apply(|c| {
+        for id in [10, 20, 30, 40, 50] {
+            c.attr(id, "label-visibility", Some("visible"));
+        }
+    });
+    let inc_vis = NativeSnapshot::take(
+        incremental.window(),
+        incremental.surface(),
+        &incremental.tree,
+    );
+    let fresh_vis = NativeSnapshot::take(visible.window(), visible.surface(), &visible.tree);
+    let diffs = inc_vis.differences(&fresh_vis, &incremental.tree);
+    assert!(diffs.is_empty(), "toggle-back mismatch: {diffs:#?}");
+    assert_eq!(
+        incremental.surface().placements(),
+        visible.surface().placements()
+    );
+}
+
+#[test]
+fn borderless_drop_target_has_zero_inset_and_matches_fresh_mount() {
+    use crate::native_snapshot::NativeSnapshot;
+
+    let build = |c: &mut Commands, style: &str| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .element(10, 3, 0, "ui-file-drop-target")
+            .attr(10, "label", Some("Drop anywhere"))
+            .attr(10, "drop-style", Some(style))
+            .element(11, 10, 0, "ui-text")
+            .text(12, 11, 0, "Content");
+    };
+
+    let mut incremental = TestHost::mount(LIGHT, |c| build(c, "drop-zone"));
+    let fresh_borderless = TestHost::mount(LIGHT, |c| build(c, "borderless"));
+
+    let drop_key = fresh_borderless.tree.key(10).unwrap();
+    let child_key = fresh_borderless.tree.key(11).unwrap();
+    let drop_place = fresh_borderless
+        .surface()
+        .placements()
+        .iter()
+        .find(|p| p.key == drop_key)
+        .unwrap();
+    let child_place = fresh_borderless
+        .surface()
+        .placements()
+        .iter()
+        .find(|p| p.key == child_key)
+        .unwrap();
+    assert_eq!(
+        (
+            drop_place.x,
+            drop_place.y,
+            drop_place.width,
+            drop_place.height
+        ),
+        (
+            child_place.x,
+            child_place.y,
+            child_place.width,
+            child_place.height
+        ),
+        "borderless drop target must add zero inset and zero header"
+    );
+
+    incremental.apply(|c| {
+        c.attr(10, "drop-style", Some("borderless"));
+    });
+    let inc_snap = NativeSnapshot::take(
+        incremental.window(),
+        incremental.surface(),
+        &incremental.tree,
+    );
+    let fresh_snap = NativeSnapshot::take(
+        fresh_borderless.window(),
+        fresh_borderless.surface(),
+        &fresh_borderless.tree,
+    );
+    let diffs = inc_snap.differences(&fresh_snap, &incremental.tree);
+    assert!(
+        diffs.is_empty(),
+        "borderless incremental vs fresh mismatch: {diffs:#?}"
+    );
+    assert_eq!(
+        incremental.surface().placements(),
+        fresh_borderless.surface().placements()
+    );
+}

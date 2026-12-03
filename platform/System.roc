@@ -1,5 +1,6 @@
-import engine.Port
+import engine.EngineHost
 import Engine
+import ServiceWire
 
 ## Native Windows clocks, regional presentation, and secure entropy.
 System := [].{
@@ -21,98 +22,157 @@ System := [].{
 	FormattedTime : { date : Str, time : Str }
 	TimestampProps := { zone : [Local, Utc] ?? Local, date : [ShortDate, LongDate] ?? ShortDate }
 
+	## Sample Windows' monotonic millisecond clock.
 	monotonic : {} -> Engine.Ask(Mark, Failure)
-	monotonic = |_| Engine.ask_of(Monotonic.{}, {})
+	monotonic = |_| EngineHost.service_ask(
+		{
+			kind: monotonic_kind,
+			payload: [],
+			handles: [],
+			policy: one_shot_policy,
+			local_refusal: None,
+		},
+		read_monotonic,
+	)
 
+	## Read Windows' current user format locale and time zone name.
 	regional_settings : {} -> Engine.Ask(RegionalSettings, Failure)
-	regional_settings = |_| Engine.ask_of(Regional.{}, {})
+	regional_settings = |_| EngineHost.service_ask(
+		{
+			kind: regional_kind,
+			payload: [],
+			handles: [],
+			policy: one_shot_policy,
+			local_refusal: None,
+		},
+		read_regional,
+	)
 
 	## Format up to 64 signed Unix millisecond values in Windows regional settings.
 	format_timestamps : List(I64), TimestampProps -> Engine.Ask(List(FormattedTime), FormatFailure)
-	format_timestamps = |instants, { zone, date }| Engine.ask_of(FormatTimes.{}, { instants, zone, date })
+	format_timestamps = |instants, { zone, date }| {
+		too_many = instants.len() > 64
+		payload = if too_many {
+			[]
+		} else {
+			zone_byte : U8
+			zone_byte = if (zone == Utc) 1 else 0
+			date_byte : U8
+			date_byte = if (date == LongDate) 1 else 0
+			head = ServiceWire.put_u32([zone_byte, date_byte], instants.len().to_u32_wrap())
+			instants.fold(head, ServiceWire.put_i64)
+		}
+		EngineHost.service_ask(
+			{
+				kind: format_time_kind,
+				payload,
+				handles: [],
+				policy: one_shot_policy,
+				local_refusal: if (too_many) Refused([3]) else None,
+			},
+			read_formatted_times,
+		)
+	}
 
 	## Draw up to 65,536 fresh bytes from Windows CNG. Zero yields an empty list.
 	secure_random : U64 -> Engine.Ask(List(U8), RandomFailure)
-	secure_random = |count| Engine.ask_of(Random.{}, count)
-
-	ports : {} -> List(Engine.PortRegistration)
-	ports = |_| Port.registrations({ format, monotonic: mark, regional })
+	secure_random = |count| EngineHost.service_ask(
+		{
+			kind: 21,
+			payload: if (count > 65_536) [] else ServiceWire.put_u64([1], count),
+			handles: [],
+			policy: one_shot_policy,
+			local_refusal: if (count > 65_536) Refused([2]) else None,
+		},
+		read_random,
+	)
 }
 
-mark : Port.Call({}, { code : U8, ticks : U64 })
-mark = Port.call({ name: "roc-native-windows/monotonic", timeout: Ms(15000) })
+monotonic_kind : U16
+monotonic_kind = 42
 
-regional : Port.Call({}, { code : U8, locale : Str, zone : Str })
-regional = Port.call({ name: "roc-native-windows/regional", timeout: Ms(15000) })
+regional_kind : U16
+regional_kind = 43
 
-FormatInput : { instants : List(I64), zone : [Local, Utc], date : [ShortDate, LongDate] }
+format_time_kind : U16
+format_time_kind = 44
 
-format : Port.Call(FormatInput, { code : U8, parts : List(System.FormattedTime) })
-format = Port.call({ name: "roc-native-windows/format-time", timeout: Ms(15000) })
+one_shot_policy : EngineHost.ServicePolicy
+one_shot_policy = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
 
-Monotonic := {}.{
-	request : Monotonic, {} -> Engine.Request
-	request = |_, input| mark.request(input)
-
-	result : Monotonic, Engine.Result -> Try(System.Mark, System.Failure)
-	result = |_, answer| match answer {
-		PortAnswer(_) => match mark.result(answer) {
-			Ok({ code: 0, ticks }) => Ok(System.Mark.(ticks))
-			Ok({ code: 2, .. }) => Err(Refused)
-			_ => Err(Unavailable)
+read_monotonic : EngineHost.ServiceOutcome -> Try(System.Mark, System.Failure)
+read_monotonic = |outcome| match outcome {
+	Answered({ tag: 44, payload: [0, .. as rest], handles: [] }) if rest.len() == 8 =>
+		match ServiceWire.get_u64(rest, 0) {
+			Ok(ticks) => Ok(System.Mark.(ticks))
+			Err(_) => Err(Unavailable)
 		}
-		Refused | PortRefused(_) => Err(Refused)
-		_ => Err(Unavailable)
-	}
+	Answered({ tag: 44, payload: [2], handles: [] }) | Refused => Err(Refused)
+	_ => Err(Unavailable)
 }
 
-Regional := {}.{
-	request : Regional, {} -> Engine.Request
-	request = |_, input| regional.request(input)
-
-	result : Regional, Engine.Result -> Try(System.RegionalSettings, System.Failure)
-	result = |_, answer| match answer {
-		PortAnswer(_) => match regional.result(answer) {
-			Ok({ code: 0, locale, zone }) => Ok({ format_locale: locale, zone: if (zone.is_empty()) UnnamedZone else WindowsZone(zone) })
-			Ok({ code: 2, .. }) => Err(Refused)
-			_ => Err(Unavailable)
+read_regional : EngineHost.ServiceOutcome -> Try(System.RegionalSettings, System.Failure)
+read_regional = |outcome| match outcome {
+	Answered({ tag: 45, payload: [0, .. as rest], handles: [] }) =>
+		match decode_regional(rest) {
+			Ok(settings) => Ok(settings)
+			Err(_) => Err(Unavailable)
 		}
-		Refused | PortRefused(_) => Err(Refused)
-		_ => Err(Unavailable)
-	}
+	Answered({ tag: 45, payload: [2], handles: [] }) | Refused => Err(Refused)
+	_ => Err(Unavailable)
 }
 
-FormatTimes := {}.{
-	request : FormatTimes, FormatInput -> Engine.Request
-	request = |_, input| if (input.instants.len() > 64) Self else format.request(input)
+decode_regional : List(U8) -> Try(System.RegionalSettings, Str)
+decode_regional = |bytes| {
+	(locale, after_locale) = ServiceWire.get_str(bytes, 0)?
+	(zone, end) = ServiceWire.get_str(bytes, after_locale)?
+	if end != bytes.len() {
+		return Err("trailing regional settings bytes")
+	}
+	Ok({ format_locale: locale, zone: if (zone.is_empty()) UnnamedZone else WindowsZone(zone) })
+}
 
-	result : FormatTimes, Engine.Result -> Try(List(System.FormattedTime), System.FormatFailure)
-	result = |_, answer| match answer {
-		PortAnswer(_) => match format.result(answer) {
-			Ok({ code: 0, parts }) => Ok(parts)
-			Ok({ code: 2, .. }) => Err(Refused)
-			Ok({ code: 3, .. }) => Err(TooLarge)
-			Ok({ code: 4, .. }) => Err(OutsideRange)
-			_ => Err(Unavailable)
+read_formatted_times : EngineHost.ServiceOutcome -> Try(List(System.FormattedTime), System.FormatFailure)
+read_formatted_times = |outcome| match outcome {
+	LocalRefused([3]) | Answered({ tag: 46, payload: [3], handles: [] }) => Err(TooLarge)
+	Answered({ tag: 46, payload: [0, .. as rest], handles: [] }) =>
+		match decode_formatted_times(rest) {
+			Ok(parts) => Ok(parts)
+			Err(_) => Err(Unavailable)
 		}
-		Now => Err(TooLarge)
-		Refused | PortRefused(_) => Err(Refused)
-		_ => Err(Unavailable)
-	}
+	Answered({ tag: 46, payload: [2], handles: [] }) | Refused => Err(Refused)
+	Answered({ tag: 46, payload: [4], handles: [] }) => Err(OutsideRange)
+	_ => Err(Unavailable)
 }
 
-Random := {}.{
-	request : Random, U64 -> Engine.Request
-	request = |_, count| if (count > 65_536) Self else Crypto(RandomBytes(count))
-
-	result : Random, Engine.Result -> Try(List(U8), System.RandomFailure)
-	result = |_, answer| match answer {
-		CryptoBytes(bytes) => Ok(bytes)
-		Now | CryptoFailed(TooLarge) => Err(TooLarge)
-		Refused | CryptoFailed(Refused) => Err(Refused)
-		_ => Err(Unavailable)
+decode_formatted_times : List(U8) -> Try(List(System.FormattedTime), Str)
+decode_formatted_times = |bytes| {
+	count = ServiceWire.get_u32(bytes, 0)?.to_u64()
+	var $at = 4.U64
+	var $parts = []
+	while $parts.len() < count {
+		(date, after_date) = ServiceWire.get_str(bytes, $at)?
+		(time, after_time) = ServiceWire.get_str(bytes, after_date)?
+		$parts = $parts.append({ date, time })
+		$at = after_time
 	}
+	if $at != bytes.len() {
+		return Err("trailing formatted timestamp bytes")
+	}
+	Ok($parts)
+}
+
+read_random : EngineHost.ServiceOutcome -> Try(List(U8), System.RandomFailure)
+read_random = |outcome| match outcome {
+	Answered({ tag: 28, payload, handles: [] }) => Ok(payload)
+	LocalRefused([2]) | Answered({ tag: 30, payload: [2], handles: [] }) => Err(TooLarge)
+	Refused | Answered({ tag: 30, payload: [5], handles: [] }) => Err(Refused)
+	_ => Err(Unavailable)
 }
 
 expect System.Mark.elapsed_ms_since(System.Mark.(12), System.Mark.(3)) == Ok(9)
 expect System.Mark.elapsed_ms_since(System.Mark.(3), System.Mark.(12)) == Err(OutOfOrder)
+
+expect read_monotonic(Answered({ tag: 44, payload: ServiceWire.put_u64([0], 98765), handles: [] })) == Ok(System.Mark.(98765))
+expect read_regional(Answered({ tag: 45, payload: ServiceWire.put_str(ServiceWire.put_str([0], "en-AU"), "AUS Eastern Standard Time"), handles: [] })) == Ok({ format_locale: "en-AU", zone: WindowsZone("AUS Eastern Standard Time") })
+expect read_formatted_times(Answered({ tag: 46, payload: ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u32([0], 1), "1/12/2026"), "9:30 AM"), handles: [] })) == Ok([{ date: "1/12/2026", time: "9:30 AM" }])

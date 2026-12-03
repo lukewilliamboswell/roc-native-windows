@@ -1,7 +1,9 @@
-import engine.Port
-import engine.Wire as ImageWire
+import engine.EngineHost
 import Engine exposing [Elem, Handler, HandlerOf, Signal]
+import FileInternal
 import Files
+import IconInternal
+import ServiceWire
 
 ## Native Windows controls backed by the roc-signals engine.
 Ui := [].{
@@ -44,6 +46,9 @@ Ui := [].{
 		accent : [SystemAccent, CustomAccent(Rgb)] ?? SystemAccent,
 		palette : [SystemPalette, CustomPalette({ light : Tokens, dark : Tokens })] ?? SystemPalette,
 		caption : [SystemCaption, AccentCaption, CustomCaption(Rgb)] ?? SystemCaption,
+		font : TextFont ?? SystemFont,
+		border : [SystemBorder, AccentBorder, CustomBorder(Rgb), NoBorder] ?? SystemBorder,
+		corners : [SystemCorners, Rounded, SmallRounded, Square] ?? SystemCorners,
 	}
 
 	WindowTitle := [AppTitle, Title(Str)]
@@ -113,22 +118,115 @@ Ui := [].{
 		title : Signal(ctx, Str),
 		open : Signal(ctx, Bool),
 		on_close_request : HandlerOf(ctx, {}),
+		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		footer : [NoFooter, Footer(Elem(ctx))] ?? NoFooter,
 	}
 
-	## Present an owned modal dialog while `open` is true.
+	## Present an owned modal dialog while `open` is true. Supplying `subtitle`
+	## or `footer` frames the dialog in Fluent ContentDialog structure.
 	dialog : DialogProps(ctx), Elem(ctx) -> Elem(ctx)
 	dialog = |props, content| Engine.when(
 		props.open,
-		|| Engine.element(
-			"ui-dialog",
-			[Engine.attr_s("dialog-title", props.title), close_listener(props.on_close_request)],
-			[Engine.element("ui-dialog-content", [], [content])],
-		),
+		|| {
+			has_subtitle = props.subtitle.map(|value| !value.is_empty())
+			header = Engine.when(
+				has_subtitle,
+				|| Ui.vstack(
+					{ spacing: 4, padding: 0, align: Stretch },
+					[
+						Ui.text_with(props.title, { style: Subtitle }),
+						Ui.text_with(props.subtitle, { tone: SecondaryText }),
+					],
+				),
+				|| Engine.text_s(Engine.const("")),
+			)
+			dialog_content = match props.footer {
+				NoFooter => Engine.element(
+					"ui-dialog-content",
+					[
+						Engine.attr_s("padding", has_subtitle.map(|show| if (show) "20" else "0")),
+						Engine.attr_s("spacing", has_subtitle.map(|show| if (show) "12" else "8")),
+						Engine.attr_s("align", has_subtitle.map(|show| if (show) "stretch" else "start")),
+					],
+					[header, content],
+				)
+				Footer(footer_content) => Engine.element(
+					"ui-dialog-content",
+					[
+						Engine.attr("padding", "0"),
+						Engine.attr("spacing", "0"),
+						Engine.attr("align", "stretch"),
+					],
+					[
+						Engine.element(
+							"ui-vstack",
+							[
+								Engine.attr("padding", "20"),
+								Engine.attr("spacing", "12"),
+								Engine.attr("stack-below", "0"),
+								Engine.attr("align", "stretch"),
+							],
+							[header, content],
+						),
+						Engine.element(
+							"ui-panel",
+							[
+								Engine.attr("surface", "inset"),
+								Engine.attr("border", "top-subtle"),
+								Engine.attr("radius", "0"),
+								Engine.attr("fill", "true"),
+								Engine.attr("padding", "16"),
+							],
+							[footer_content],
+						),
+					],
+				)
+			}
+			Engine.element(
+				"ui-dialog",
+				[
+					Engine.attr_s("dialog-title", props.title),
+					Engine.attr_s("dialog-subtitle", props.subtitle),
+					close_listener(props.on_close_request),
+				],
+				[dialog_content],
+			)
+		},
 		|| Engine.text_s(Engine.const("")),
 	)
 
-	## Stack spacing and padding in device-independent pixels.
-	StackProps := { spacing : U32 ?? 8, padding : U32 ?? 0, stack_below : U32 ?? 0 }
+	## Uniform, axis-paired or per-edge padding in device-independent pixels.
+	Padding := [Uniform(U32), Axes({ x : U32, y : U32 }), Edges({ top : U32, right : U32, bottom : U32, left : U32 })].{
+		from_numeral : Numeral -> Try(Padding, [InvalidNumeral(Str)])
+		from_numeral = |numeral| {
+			dip = U32.from_numeral(numeral)?
+			Ok(Padding.Uniform(dip))
+		}
+
+		is_eq : Padding, Padding -> Bool
+		is_eq = |left, right| padding_edges(left) == padding_edges(right)
+	}
+
+	## Natural, fixed-DIP, or available-space-filling sizing for containers.
+	SizeSpec : [Natural, Fixed(U32), Fill]
+
+	## Row-counted, fixed-DIP, or available-height-filling sizing for scrollable controls.
+	ControlHeight : [AutoRows, Fixed(U32), Fill]
+
+	## Cross-axis alignment of children inside a stack.
+	StackAlign : [Start, Center, End, Stretch]
+
+	## Main-axis distribution of leftover space inside a stack.
+	StackJustify : [Start, Center, End, SpaceBetween]
+
+	## Stack spacing, padding, responsive breakpoint, cross-axis alignment and main-axis justification.
+	StackProps := {
+		spacing : U32 ?? 8,
+		padding : Padding ?? 0,
+		stack_below : U32 ?? 0,
+		align : StackAlign ?? Start,
+		justify : StackJustify ?? Start,
+	}
 
 	## Lay out children vertically.
 	vstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
@@ -138,22 +236,156 @@ Ui := [].{
 	hstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
 	hstack = |props, children| stack("ui-hstack", props, children)
 
+	## A transparent flexible spacer that absorbs leftover space along a stack's main axis.
+	spacer : () -> Elem(ctx)
+	spacer = || Engine.element("ui-spacer", [], [])
+
+	## Give a child a weighted share of leftover space along its parent stack's main axis.
+	flex : U32, Elem(ctx) -> Elem(ctx)
+	flex = |weight, child| Engine.element("ui-flex", [Engine.attr("weight", weight.max(1).to_str())], [child])
+
+	## Orientation of a hairline divider.
+	DividerOrientation : [Horizontal, Vertical]
+
+	## Hairline divider properties.
+	DividerProps := {
+		orientation : DividerOrientation ?? Horizontal,
+	}
+
+	## A subtle 1px hairline separator drawn in the resolved palette divider color.
+	divider : DividerProps -> Elem(ctx)
+	divider = |props| Engine.element(
+		"ui-divider",
+		[Engine.attr("orientation", divider_orientation_word(props.orientation))],
+		[],
+	)
+
+	## Scrollable axis or axes of a `Ui.scroll_view`.
+	ScrollAxis : [Vertical, Horizontal, Both]
+
+	## Independent scroll container properties in device-independent pixels.
+	ScrollViewProps := {
+		axis : ScrollAxis ?? Vertical,
+		height : SizeSpec ?? Fill,
+		width : SizeSpec ?? Fill,
+		padding : Padding ?? 0,
+	}
+
+	## Mount content inside an independently scrollable viewport container.
+	scroll_view : ScrollViewProps, Elem(ctx) -> Elem(ctx)
+	scroll_view = |props, content| Engine.element(
+		"ui-scroll-view",
+		[
+			Engine.attr("axis", scroll_axis_word(props.axis)),
+			Engine.attr("height", size_spec_word(props.height)),
+			Engine.attr("width", size_spec_word(props.width)),
+			Engine.attr("padding", padding_word(props.padding)),
+		],
+		[content],
+	)
+
+	## Flow-wrapping layout properties in device-independent pixels.
+	WrapProps := {
+		spacing_x : U32 ?? 8,
+		spacing_y : U32 ?? 8,
+		padding : Padding ?? 0,
+	}
+
+	## Lay out children left-to-right, wrapping onto the next line when a child exceeds the available width.
+	wrap : WrapProps, List(Elem(ctx)) -> Elem(ctx)
+	wrap = |props, children| Engine.element(
+		"ui-wrap",
+		[
+			Engine.attr("spacing-x", props.spacing_x.to_str()),
+			Engine.attr("spacing-y", props.spacing_y.to_str()),
+			Engine.attr("padding", padding_word(props.padding)),
+		],
+		children,
+	)
+
+	## Column track specification for a responsive grid container.
+	GridColumns : [FixedColumns(U32), AutoFill({ min_width : U32 })]
+
+	## Responsive grid layout properties in device-independent pixels.
+	GridProps := {
+		columns : GridColumns ?? FixedColumns(2),
+		column_gap : U32 ?? 12,
+		row_gap : U32 ?? 12,
+		padding : Padding ?? 0,
+	}
+
+	## Lay out children in equal-width column tracks with equalized row heights.
+	grid : GridProps, List(Elem(ctx)) -> Elem(ctx)
+	grid = |props, children| Engine.element(
+		"ui-grid",
+		[
+			Engine.attr("columns", grid_columns_word(props.columns)),
+			Engine.attr("column-gap", props.column_gap.to_str()),
+			Engine.attr("row-gap", props.row_gap.to_str()),
+			Engine.attr("padding", padding_word(props.padding)),
+		],
+		children,
+	)
+
+	## Split direction of a resizable two-pane container.
+	SplitOrientation : [Horizontal, Vertical]
+
+	## Resizable two-pane split container properties in device-independent pixels.
+	SplitPaneProps := {
+		orientation : SplitOrientation ?? Horizontal,
+		initial_primary : U32 ?? 260,
+		min_primary : U32 ?? 140,
+		min_secondary : U32 ?? 180,
+		height : SizeSpec ?? Fill,
+	}
+
+	## Mount two resizable panes separated by an interactive splitter bar.
+	split_pane : SplitPaneProps, Elem(ctx), Elem(ctx) -> Elem(ctx)
+	split_pane = |props, primary, secondary| Engine.element(
+		"ui-split-pane",
+		[
+			Engine.attr("orientation", split_orientation_word(props.orientation)),
+			Engine.attr("initial-primary", props.initial_primary.to_str()),
+			Engine.attr("min-primary", props.min_primary.to_str()),
+			Engine.attr("min-secondary", props.min_secondary.to_str()),
+			Engine.attr("height", size_spec_word(props.height)),
+		],
+		[primary, secondary],
+	)
+
+	## Surface fill of a panel: inset layer, elevated card, accent tint or parent ground.
+	PanelSurface : [Inset, Elevated, AccentTint, Transparent]
+
+	## Border style of a panel: none, a decorative hairline or a high-contrast outline.
+	PanelBorder : [NoBorder, Subtle, Outline]
+
 	## A padded surface for grouping related content.
 	PanelProps := {
-		surface : [Inset, AccentTint] ?? Inset,
-		border : [NoBorder, Outline] ?? NoBorder,
-		padding : U32 ?? 12,
-		width : [Natural, Fill] ?? Natural,
+		surface : PanelSurface ?? Inset,
+		border : PanelBorder ?? NoBorder,
+		padding : Padding ?? 12,
+		width : SizeSpec ?? Natural,
+		min_width : U32 ?? 0,
+		max_width : U32 ?? 0,
+		height : SizeSpec ?? Natural,
+		min_height : U32 ?? 0,
+		radius : U32 ?? 0,
 	}
 
 	panel : PanelProps, Elem(ctx) -> Elem(ctx)
 	panel = |props, content| Engine.element(
 		"ui-panel",
 		[
-			Engine.attr("accent-tint", bool_word(props.surface == AccentTint)),
-			Engine.attr("outline", bool_word(props.border == Outline)),
+			Engine.attr("surface", panel_surface_word(props.surface)),
+			Engine.attr("border", panel_border_word(props.border)),
+			Engine.attr("radius", props.radius.to_str()),
 			Engine.attr("fill", bool_word(props.width == Fill)),
-			Engine.attr("padding", props.padding.to_str()),
+			Engine.attr("width", size_spec_word(props.width)),
+			Engine.attr("min-width", props.min_width.to_str()),
+			Engine.attr("max-width", props.max_width.to_str()),
+			Engine.attr("height", size_spec_word(props.height)),
+			Engine.attr("min-height", props.min_height.to_str()),
+			Engine.attr("padding", padding_word(props.padding)),
 		],
 		[content],
 	)
@@ -162,7 +394,7 @@ Ui := [].{
 	text : Signal(ctx, Str) -> Elem(ctx)
 	text = |value| Ui.text_with(value, {})
 
-	## A static TrueType face in the app's assets directory.
+	## A static TrueType (.ttf) or OpenType CFF (.otf) face in the app's assets directory.
 	PackagedFontProps := {
 		asset : Str,
 		family : Str,
@@ -175,10 +407,12 @@ Ui := [].{
 	## Wrapped text or a single line with an ellipsis when it does not fit.
 	TextProps := {
 		overflow : [Wrap, EllipsizeEnd] ?? Wrap,
-		style : [Body, Caption, Heading, Title, Display, Monospace] ?? Body,
-		tone : [PrimaryText, SecondaryText, AccentText] ?? PrimaryText,
+		style : [Body, BodyStrong, Caption, Heading, Subtitle, Title, Display, Monospace] ?? Body,
+		tone : [PrimaryText, SecondaryText, AccentText, PositiveText, WarningText, CriticalText] ?? PrimaryText,
 		align : [Start, Center, End] ?? Start,
+		numerals : [Proportional, Tabular] ?? Proportional,
 		font : TextFont ?? SystemFont,
+		width : [Natural, Fill] ?? Natural,
 	}
 
 	## The full caption remains available when the display truncates it.
@@ -200,8 +434,35 @@ Ui := [].{
 		[Engine.text_s(message)],
 	)
 
-	## An optional ICO asset beside a command's text.
-	CommandIcon := [NoIcon, IconAsset(Str)]
+	## A Windows 11 Segoe Fluent Icons glyph (with automatic Segoe MDL2 Assets
+	## fallback on Windows 10), or an explicit Unicode codepoint.
+	Glyph : IconInternal.Glyph
+
+	## An optional ICO asset or Segoe Fluent vector glyph beside a command's text.
+	CommandIcon : IconInternal.CommandIcon
+
+	## Visual emphasis for push buttons.
+	ButtonEmphasis : IconInternal.ButtonEmphasis
+
+	## Properties for a standalone vector icon rendered with Segoe Fluent Icons.
+	IconProps(ctx) := {
+		glyph : Signal(ctx, Glyph),
+		size : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
+		description : GraphicDescription(ctx) ?? Decorative,
+	}
+
+	## Render a crisp vector glyph tinted with the palette's semantic tone.
+	icon : IconProps(ctx) -> Elem(ctx)
+	icon = |props| Engine.element(
+		"ui-icon",
+		[
+			Engine.attr_s("glyph", props.glyph.map(IconInternal.glyph_code_hex)),
+			Engine.attr("size", props.size.to_str()),
+			Engine.attr_s("tone", props.tone.map(semantic_tone_word)),
+		].concat(graphic_attributes(props.description)),
+		[],
+	)
 
 	## A button's action and enabled state.
 	ButtonProps(ctx) := {
@@ -209,11 +470,13 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		enter_action : [Standard, WindowDefault] ?? Standard,
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
-		emphasis : [Standard, Accent] ?? Standard,
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	## A push button. Accent emphasis fills it with the window accent as the
-	## primary action; contrast themes draw it natively.
+	## primary action; Subtle draws a quiet borderless action; contrast themes
+	## draw it natively.
 	button : Signal(ctx, Str), ButtonProps(ctx) -> Elem(ctx)
 	button = |title, props|
 		Engine.element(
@@ -221,8 +484,9 @@ Ui := [].{
 			[
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr("window-default", bool_word(props.enter_action == WindowDefault)),
-				Engine.attr("emphasis", if (props.emphasis == Accent) "accent" else "standard"),
+				Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
 				Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
+				Engine.attr_s("tooltip", props.tooltip),
 				Engine.on_click(props.on_press),
 			],
 			[Engine.text_s(title)],
@@ -234,6 +498,9 @@ Ui := [].{
 		text : Signal(ctx, Str),
 		on_result : HandlerOf(ctx, CopyResult),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	## A native command that copies the currently committed plain text once.
@@ -243,6 +510,9 @@ Ui := [].{
 		"ui-button",
 		[
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
+			Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
+			Engine.attr_s("tooltip", props.tooltip),
 			Engine.attr_s("host-copy", props.text),
 			Engine.on(
 				"host-copy-result",
@@ -269,6 +539,7 @@ Ui := [].{
 		on_press : HandlerOf(ctx, Engine.Click),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	ToolbarItem(ctx) := [ToolbarCommand(Elem(ctx)), ToolbarSeparator]
@@ -282,6 +553,7 @@ Ui := [].{
 				Engine.attr("command-key", props.key),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
+				Engine.attr_s("tooltip", props.tooltip),
 				Engine.on_click(props.on_press),
 			],
 			[Engine.text_s(title)],
@@ -311,6 +583,9 @@ Ui := [].{
 		placeholder : Str ?? "",
 		label : Signal(ctx, Str),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		input_mode : [PlainText, Password] ?? PlainText,
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	## A single-line editable text field.
@@ -323,6 +598,9 @@ Ui := [].{
 				Engine.attr("placeholder", props.placeholder),
 				Engine.attr_s("label", props.label),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.attr("input-mode", input_mode_word(props.input_mode)),
+				Engine.attr_s("feedback", props.feedback.map(feedback_text)),
+				Engine.attr_s("tooltip", props.tooltip),
 				Engine.on("input", props.on_input),
 			],
 			[],
@@ -332,9 +610,11 @@ Ui := [].{
 	TextAreaProps(ctx) := {
 		label : Signal(ctx, Str),
 		rows : U32 ?? 5,
+		height : ControlHeight ?? AutoRows,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		mode : [ReadOnly, Editable(HandlerOf(ctx, Str))] ?? ReadOnly,
 		reference : Str ?? "",
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 	}
 
 	## A wrapped, selectable multiline edit control. Set a reference to request ApplyValue.
@@ -344,7 +624,9 @@ Ui := [].{
 			Engine.prop_s(Engine.Prop.value, value),
 			Engine.attr_s("label", props.label),
 			Engine.attr("rows", props.rows.to_str()),
+			Engine.attr("height", control_height_word(props.height)),
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.attr_s("feedback", props.feedback.map(feedback_text)),
 			Engine.ref(props.reference),
 		]
 		attrs = match props.mode {
@@ -536,6 +818,7 @@ Ui := [].{
 	ProgressBarProps(ctx) := {
 		label : Signal(ctx, Str),
 		height : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
 	}
 
 	## Show a native progress indicator. Idle keeps its space and hides the indicator.
@@ -547,6 +830,7 @@ Ui := [].{
 				Engine.attr_s("label", props.label),
 				Engine.attr("height", props.height.to_str()),
 				Engine.attr_s("progress", progress.map(progress_word)),
+				Engine.attr_s("tone", props.tone.map(semantic_tone_word)),
 			],
 			[],
 		)
@@ -667,7 +951,7 @@ Ui := [].{
 	## A write to some rows costs those rows. Use it for the options of a
 	## combo box or list box, the rows of a list view or data grid, and the
 	## nodes of a tree view.
-	rows_by : Engine.Cell(st, Engine.Table(k, v)), (k, v -> s), (Signal(Engine.Row(ctx, k), k), Engine.State(Engine.Row(ctx, k), v) -> Elem(Engine.Row(ctx, k))) -> Elem(ctx)
+	rows_by : Engine.Cell(st, Engine.Table(k, v)), (k, v -> s), (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Elem(Engine.ViewRow(ctx, k))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, k.order_relative_to : k, k -> [Before, Same, After], s.order_relative_to : s, s -> [Before, Same, After]]
 	rows_by = |table, sort, template|
 		Engine.table_view(
@@ -687,7 +971,7 @@ Ui := [].{
 	## options are its children: `options`, `options_s`, or `option` rows.
 	combo_box : ComboBoxProps(ctx), Elem(ctx) -> Elem(ctx)
 	combo_box = |props, choices|
-		choice_control("ui-combo-box", props.label, choices, props.selected, props.on_select, props.enabled, 1)
+		choice_control("ui-combo-box", props.label, choices, props.selected, props.on_select, props.enabled, 1, AutoRows)
 
 	ListBoxProps(ctx) := {
 		label : Signal(ctx, Str),
@@ -695,12 +979,13 @@ Ui := [].{
 		on_select : HandlerOf(ctx, Selection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 6,
+		height : ControlHeight ?? AutoRows,
 	}
 
 	## Select one option from a visible scrollable list of child options.
 	list_box : ListBoxProps(ctx), Elem(ctx) -> Elem(ctx)
 	list_box = |props, choices|
-		choice_control("ui-list-box", props.label, choices, props.selected, props.on_select, props.enabled, props.visible_rows)
+		choice_control("ui-list-box", props.label, choices, props.selected, props.on_select, props.enabled, props.visible_rows, props.height)
 
 	## One radio button: a key fixed for the group's lifetime, and a label
 	## and availability that can change.
@@ -821,6 +1106,10 @@ Ui := [].{
 	tree_literal : List(TreeLiteral), Signal(ctx, Set(Str)) -> Elem(ctx)
 	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), expanded)
 
+	## Whether a control's label renders visibly above it or serves assistive
+	## technology and specs only.
+	LabelVisibility : [Visible, AccessibleOnly]
+
 	TreeViewProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Selection),
@@ -828,6 +1117,8 @@ Ui := [].{
 		on_expand : HandlerOf(ctx, TreeExpansion),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
+		label_visibility : LabelVisibility ?? Visible,
 	}
 
 	## A tree with controlled selection and expansion. Its nodes are its
@@ -838,7 +1129,9 @@ Ui := [].{
 			"ui-tree-view",
 			[
 				Engine.attr_s("label", props.label),
+				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
 				Engine.attr("visible-rows", props.visible_rows.to_str()),
+				Engine.attr("height", control_height_word(props.height)),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr_s("selected", props.selected.map(selection_key)),
 				Engine.on("change", props.on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
@@ -856,22 +1149,50 @@ Ui := [].{
 			[nodes],
 		)
 
-	## One tab: a key fixed for the strip's lifetime and a label that can change.
-	Tab(ctx) := { key : Str, label : Signal(ctx, Str) }
+	## An optional pill badge shown beside a tab's label.
+	TabBadge : [NoBadge, Badge(Str)]
+
+	## Optional count badge and icon for one tab.
+	TabProps(ctx) := {
+		badge : Signal(ctx, TabBadge) ?? Engine.const(NoBadge),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+	}
+
+	## One tab: a key fixed for the strip's lifetime and a label, badge and icon that can change.
+	Tab(ctx) := {
+		key : Str,
+		label : Signal(ctx, Str),
+		badge : Signal(ctx, TabBadge),
+		icon : Signal(ctx, CommandIcon),
+	}
 
 	## A tab for `tabs`. A label change renames only this tab.
 	tab : Str, Signal(ctx, Str) -> Tab(ctx)
-	tab = |key, label| Tab.{ key, label }
+	tab = |key, label| Ui.tab_with(key, label, {})
+
+	## A tab with an optional count badge and/or icon.
+	tab_with : Str, Signal(ctx, Str), TabProps(ctx) -> Tab(ctx)
+	tab_with = |key, label, props| Tab.{
+		key,
+		label,
+		badge: props.badge,
+		icon: props.icon,
+	}
 
 	## Tabs with fixed labels.
 	tab_list : List(Choice) -> List(Tab(ctx))
 	tab_list = |choices| fresh_map(choices, |choice| Ui.tab(choice.key, Engine.const(choice.label)))
+
+	## Visual style for a native tab strip.
+	TabStyle : [Underline, Segmented]
 
 	## A native tab strip with an app-owned selection and active page.
 	TabsProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Str),
 		on_select : HandlerOf(ctx, Str),
+		style : TabStyle ?? Underline,
+		label_visibility : LabelVisibility ?? Visible,
 	}
 
 	## Use the selected key to mount the active page, for example with Engine.switch.
@@ -881,15 +1202,38 @@ Ui := [].{
 			"ui-tabs",
 			[
 				Engine.attr_s("label", props.label),
+				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
+				Engine.attr("tab-style", tab_style_word(props.style)),
 				Engine.attr_s("selected", props.selected),
 				Engine.on("change", props.on_select),
 			],
-			fresh_map(items, |item| Engine.element("ui-choice", [Engine.attr("key", item.key), Engine.attr_s("label", item.label)], []))
+			fresh_map(
+				items,
+				|item| Engine.element(
+					"ui-choice",
+					[
+						Engine.attr("key", item.key),
+						Engine.attr_s("label", item.label),
+						Engine.attr_s("badge", item.badge.map(tab_badge_word)),
+						Engine.attr_s("command-icon", item.icon.map(command_icon_path)),
+					],
+					[],
+				),
+			)
 				.append(Engine.element("ui-tab-panel", [], [page])),
 		)
 
+	## Visual style for a file drop target.
+	DropTargetStyle : [DropZone, Borderless]
+
 	## A labeled area that receives Explorer file drops.
-	FileDropTargetProps(ctx) := { label : Signal(ctx, Str), on_files : Engine.FilesHandler(ctx) }
+	FileDropTargetProps(ctx) := {
+		label : Signal(ctx, Str),
+		on_files : Engine.FilesHandler(ctx),
+		style : DropTargetStyle ?? DropZone,
+		label_visibility : LabelVisibility ?? Visible,
+		radius : U32 ?? 8,
+	}
 
 	## Mount content inside a native file drop target.
 	file_drop_target : FileDropTargetProps(ctx), Elem(ctx) -> Elem(ctx)
@@ -898,25 +1242,47 @@ Ui := [].{
 			"ui-file-drop-target",
 			[
 				Engine.attr_s("label", props.label),
+				Engine.attr("drop-style", drop_style_word(props.style)),
+				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
+				Engine.attr("radius", props.radius.to_str()),
 				Engine.on_files(Drop, props.on_files),
 			],
 			[content],
 		)
 
+	## A display label and allowed file extensions (without leading dots) for a file picker.
+	FileFilter : Files.FileFilter
+
 	## Receive handles for the files selected by the user.
 	FileButtonProps(ctx) := {
 		on_files : Engine.FilesHandler(ctx),
 		selection : [SingleFile, MultipleFiles] ?? SingleFile,
+		filters : List(FileFilter) ?? [],
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
 	## Open the system file picker.
 	file_button : Signal(ctx, Str), FileButtonProps(ctx) -> Elem(ctx)
-	file_button = |title, props|
-		Engine.element(
-			"ui-file-button",
-			[Engine.attr("multiple", bool_word(props.selection == MultipleFiles)), Engine.on_files(Change, props.on_files)],
-			[Engine.text_s(title)],
-		)
+	file_button = |title, props| {
+		base = [
+			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
+			Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
+			Engine.attr_s("tooltip", props.tooltip),
+			Engine.attr("multiple", bool_word(props.selection == MultipleFiles)),
+			Engine.on_files(Change, props.on_files),
+		]
+		encoded = encode_file_filters(props.filters)
+		attrs = if encoded.is_empty() {
+			base
+		} else {
+			base.append(Engine.attr("filters", encoded))
+		}
+		Engine.element("ui-file-button", attrs, [Engine.text_s(title)])
+	}
 
 	FolderButtonProps(ctx) : Files.FolderButtonProps(ctx)
 
@@ -924,8 +1290,26 @@ Ui := [].{
 	folder_button : Signal(ctx, Str), FolderButtonProps(ctx) -> Elem(ctx)
 	folder_button = Files.folder_button
 
+	## How a report column chooses its width.
+	ColumnWidth : [Auto, Fixed(U32), Fill, Weighted(U32)]
+
 	## A report column. Fixed widths are in device-independent pixels.
-	Column := { key : Str, heading : Str, width : [Auto, Fixed(U32)] ?? Auto }
+	Column := {
+		key : Str,
+		heading : Str,
+		width : ColumnWidth ?? Auto,
+		align : [Start, Center, End] ?? Start,
+		numerals : [Proportional, Tabular] ?? Proportional,
+	}
+
+	## Vertical spacing for report rows.
+	RowDensity : [Compact, Standard, Comfortable]
+
+	## Semantic tone for a report cell's text or pill badge.
+	SemanticTone : [Primary, Secondary, Accent, Positive, Warning, Critical]
+
+	## Presentation for a report cell's text.
+	CellPresentation : [Plain, Pill]
 
 	## The column whose header shows a sort arrow, and its direction. The
 	## app sorts the rows; the arrow only shows the order it chose.
@@ -942,6 +1326,9 @@ Ui := [].{
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
+		density : RowDensity ?? Standard,
+		label_visibility : LabelVisibility ?? Visible,
 	}
 
 	## Display rows in their engine order. Row and column keys are unique and nonempty.
@@ -959,9 +1346,12 @@ Ui := [].{
 			"ui-list-view",
 			[
 				Engine.attr_s("label", props.label),
+				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
 				Engine.attr_s("selected", props.selected.map(selection_key)),
 				Engine.attr_s("enabled", props.enabled.map(bool_word)),
 				Engine.attr("visible-rows", props.visible_rows.to_str()),
+				Engine.attr("height", control_height_word(props.height)),
+				Engine.attr("row-density", density_word(props.density)),
 				Engine.attr_s("sort", props.sort.map(sort_word)),
 				Engine.on("change", props.on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
 			].concat(activate).concat(press),
@@ -975,11 +1365,24 @@ Ui := [].{
 	list_row : ListRowProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	list_row = |props, cells| Engine.element("ui-list-row", [Engine.attr_s("list-key", props.key)], cells)
 
-	ListCellProps := { column : Str }
+	ListCellProps(ctx) := {
+		column : Str,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
+		presentation : Signal(ctx, CellPresentation) ?? Engine.const(Plain),
+	}
 
 	## A report cell. Its column names its position regardless of declaration order.
-	list_cell : Signal(ctx, Str), ListCellProps -> Elem(ctx)
-	list_cell = |value, props| Engine.element("ui-list-cell", [Engine.attr("list-key", props.column)], [Engine.text_s(value)])
+	list_cell : Signal(ctx, Str), ListCellProps(ctx) -> Elem(ctx)
+	list_cell = |value, props|
+		Engine.element(
+			"ui-list-cell",
+			[
+				Engine.attr("list-key", props.column),
+				Engine.attr_s("cell-tone", props.tone.map(semantic_tone_word)),
+				Engine.attr_s("cell-presentation", props.presentation.map(cell_presentation_word)),
+			],
+			[Engine.text_s(value)],
+		)
 
 	## A rectangular paste, in mounted view order with a one-based starting row.
 	GridPaste := { first_row : U64, columns : List(Str), rows : List(List(Str)) }
@@ -993,8 +1396,11 @@ Ui := [].{
 		columns : List(Column),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
+		density : RowDensity ?? Standard,
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPaste, GridPasteError)))] ?? Ignore,
+		label_visibility : LabelVisibility ?? Visible,
 	}
 
 	## Display rows from an Engine.table_view using its mounted identities.
@@ -1002,8 +1408,11 @@ Ui := [].{
 	data_grid = |props, rows| {
 		attrs = [
 			Engine.attr_s("label", props.label),
+			Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
 			Engine.attr_s("enabled", props.enabled.map(bool_word)),
 			Engine.attr("visible-rows", props.visible_rows.to_str()),
+			Engine.attr("height", control_height_word(props.height)),
+			Engine.attr("row-density", density_word(props.density)),
 			Engine.attr_s("sort", props.sort.map(sort_word)),
 		]
 		with_paste = match props.on_paste {
@@ -1023,6 +1432,8 @@ Ui := [].{
 		column : Str,
 		editor : [ReadOnly, TextEditor(HandlerOf(ctx, CellEdit))] ?? ReadOnly,
 		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
+		presentation : Signal(ctx, CellPresentation) ?? Engine.const(Plain),
 	}
 
 	## Place one cell per declared column in each rendered row.
@@ -1035,6 +1446,8 @@ Ui := [].{
 		attrs = [
 			Engine.attr("list-key", props.column),
 			Engine.attr_s("feedback", props.feedback.map(feedback_text)),
+			Engine.attr_s("cell-tone", props.tone.map(semantic_tone_word)),
+			Engine.attr_s("cell-presentation", props.presentation.map(cell_presentation_word)),
 		]
 		edit = match props.editor {
 			ReadOnly => []
@@ -1064,10 +1477,26 @@ Ui := [].{
 		details : Signal(ctx, [NoDetails, Details(Str)]) ?? Engine.const(NoDetails),
 	}
 
+	## A horizontal dimension in device-independent pixels, or all available width.
+	Width := [Fixed(U32), Fill].{
+		from_numeral : Numeral -> Try(Width, [InvalidNumeral(Str)])
+		from_numeral = |numeral| {
+			dip = U32.from_numeral(numeral)?
+			Ok(Width.Fixed(dip))
+		}
+
+		is_eq : Width, Width -> Bool
+		is_eq = |left, right| match (left, right) {
+			(Fixed(a), Fixed(b)) => a == b
+			(Fill, Fill) => Bool.True
+			_ => Bool.False
+		}
+	}
+
 	ShaderViewProps(ctx) := {
 		description : GraphicDescription(ctx),
 		shader : Str,
-		width : U32,
+		width : Width,
 		height : U32,
 		texture : Signal(ctx, ShaderTexture) ?? Engine.const(NoTexture),
 		second_texture : Signal(ctx, ShaderTexture) ?? Engine.const(NoTexture),
@@ -1082,13 +1511,15 @@ Ui := [].{
 		"ui-shader-view",
 		[
 			Engine.attr("shader", props.shader),
-			Engine.attr("width", props.width.to_str()),
 			Engine.attr("height", props.height.to_str()),
 			Engine.attr_s("texture", props.texture.map(shader_texture)),
 			Engine.attr_s("second-texture", props.second_texture.map(shader_texture)),
 			Engine.attr_s("parameters", props.parameters.map(shader_parameters)),
 			Engine.attr("sampling", if (props.sampling == Nearest) "nearest" else "linear"),
-		].concat(graphic_attributes(props.description)).concat(Ui.surface_input(props.input)),
+		]
+			.concat(shader_width_attrs(props.width))
+			.concat(graphic_attributes(props.description))
+			.concat(Ui.surface_input(props.input)),
 		[shader_raster("0", props.texture), shader_raster("1", props.second_texture)],
 	)
 
@@ -1134,7 +1565,19 @@ Ui := [].{
 
 	## Decode a selected file capability on a Windows worker.
 	decode_image : Engine.File -> Engine.Ask(Raster, RasterError)
-	decode_image = |file| Engine.ask_of(DecodeImage.{}, file)
+	decode_image = |file| {
+		{ start, len, .. } = FileInternal.file_ref(file)
+		EngineHost.service_ask(
+			{
+				kind: decode_image_kind,
+				payload: ServiceWire.put_u64(ServiceWire.put_u64([], start), len),
+				handles: [FileInternal.blob_handle(file)],
+				policy: { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 },
+				local_refusal: None,
+			},
+			read_decoded_image,
+		)
+	}
 
 	ImageSource : [NoImage, RasterImage(Raster)]
 	ImageProps(ctx) := {
@@ -1154,7 +1597,7 @@ Ui := [].{
 		Engine.element("ui-image", attrs.append(present).concat(graphic_attributes(props.description)).concat(Ui.surface_input(props.input)), [raster_input])
 	}
 
-	## The input identity crosses as a private typed port attachment.
+	## Bind raster data to a native image or shader slot through a host service command.
 	with_raster_binding : Signal(ctx, ImageSource), (Engine.Attr(Engine.In(ctx, U64)), Elem(Engine.In(ctx, U64)) -> Elem(Engine.In(ctx, U64))) -> Elem(ctx)
 	with_raster_binding = |source, build| Engine.state(
 		0.U64,
@@ -1163,15 +1606,180 @@ Ui := [].{
 			bind = Engine.on("roc-raster-bind", local.set_value(|_, token| U64.from_str(token) ?? 0))
 			attachment = Engine.watch(
 				update,
-				|{ binding, source: current }| if (binding == 0) [] else [Engine.command(attach_raster.send(raster_payload(binding, current)))],
+				|{ binding, source: current }| if (binding == 0) [] else [Engine.command(bind_raster_command(binding, current))],
 				Engine.ignore({}),
 			)
 			build(bind, attachment)
 		},
 	)
 
-	image_ports : {} -> List(Engine.PortRegistration)
-	image_ports = |_| Port.registrations({ attach: attach_raster, decode: decode_image_port })
+	## One selectable action inside a dropdown or context menu.
+	MenuActionProps(ctx) := {
+		key : Str,
+		label : Signal(ctx, Str),
+		shortcut : Str ?? "",
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		checked : Signal(ctx, Bool) ?? Engine.const(Bool.False),
+		on_select : HandlerOf(ctx, {}),
+	}
+
+	## An action or horizontal separator inside a popup menu.
+	MenuItem(ctx) := [MenuAction(MenuActionProps(ctx)), MenuSeparator]
+
+	## Availability, emphasis and tooltip of a dropdown menu button.
+	MenuButtonProps(ctx) := {
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## A push button with a trailing chevron that opens a native popup menu.
+	menu_button : Signal(ctx, Str), MenuButtonProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
+	menu_button = |title, props, items|
+		Engine.element(
+			"ui-menu-button",
+			[
+				Engine.attr_s("title", title),
+				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
+				Engine.attr_s("tooltip", props.tooltip),
+			],
+			fresh_map(items, menu_item_element),
+		)
+
+	## Attach a right-click and Shift+F10 native context menu to a child subtree.
+	context_menu : List(MenuItem(ctx)), Elem(ctx) -> Elem(ctx)
+	context_menu = |items, content|
+		Engine.element(
+			"ui-context-menu",
+			[],
+			[content].concat(fresh_map(items, menu_item_element)),
+		)
+
+	## Semantic tone of a standalone pill badge.
+	BadgeProps(ctx) := {
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+	}
+
+	## A compact rounded pill badge with semantic coloring.
+	badge : Signal(ctx, Str), BadgeProps(ctx) -> Elem(ctx)
+	badge = |label, props|
+		Engine.element(
+			"ui-badge",
+			[Engine.attr_s("badge-tone", props.tone.map(semantic_tone_word))],
+			[Engine.text_s(label)],
+		)
+
+	## Severity level of an inline notification banner.
+	InfoBarSeverity : [Informational, Positive, Warning, Critical]
+
+	## Optional action button inside an inline notification banner.
+	InfoBarAction(ctx) := [NoAction, Action({ label : Signal(ctx, Str), on_press : HandlerOf(ctx, Engine.Click) })]
+
+	## Configuration for a Fluent inline notification banner.
+	InfoBarProps(ctx) := {
+		severity : Signal(ctx, InfoBarSeverity) ?? Engine.const(Informational),
+		title : Signal(ctx, Str),
+		message : Signal(ctx, Str) ?? Engine.const(""),
+		dismiss : [NonDismissible, Dismissible(HandlerOf(ctx, {}))] ?? NonDismissible,
+		action : InfoBarAction(ctx) ?? NoAction,
+	}
+
+	## A Fluent inline notification banner with severity styling, optional action and optional dismiss button.
+	info_bar : InfoBarProps(ctx) -> Elem(ctx)
+	info_bar = |props| {
+		base = [
+			Engine.attr_s("severity", props.severity.map(info_bar_severity_word)),
+			Engine.attr_s("title", props.title),
+			Engine.attr_s("message", props.message),
+		]
+		with_dismiss = match props.dismiss {
+			NonDismissible => base
+			Dismissible(on_dismiss) =>
+				base
+					.append(Engine.attr("dismissible", "true"))
+					.append(Engine.on("dismiss", on_dismiss.from_payload_by(Engine.const({}), |_, _| {})))
+		}
+		attrs = match props.action {
+			NoAction => with_dismiss
+			Action(action) =>
+				with_dismiss
+					.append(Engine.attr("has-action", "true"))
+					.append(Engine.attr_s("action-label", action.label))
+					.append(Engine.on_click(action.on_press))
+		}
+		Engine.element("ui-info-bar", attrs, [])
+	}
+
+	## Action, availability and tooltip of an accessible hyperlink.
+	LinkProps(ctx) := {
+		on_press : HandlerOf(ctx, Engine.Click),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## A keyboard-focusable accessible hyperlink button.
+	link : Signal(ctx, Str), LinkProps(ctx) -> Elem(ctx)
+	link = |label, props|
+		Engine.element(
+			"ui-link",
+			[
+				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.attr_s("tooltip", props.tooltip),
+				Engine.on_click(props.on_press),
+			],
+			[Engine.text_s(label)],
+		)
+
+	## Header, expansion state and toggle handler of a collapsible accordion card.
+	ExpanderProps(ctx) := {
+		title : Signal(ctx, Str),
+		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		expanded : Signal(ctx, Bool),
+		on_toggle : HandlerOf(ctx, Bool),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## A Fluent Windows 11 settings accordion card whose header toggles its body.
+	expander : ExpanderProps(ctx), Elem(ctx) -> Elem(ctx)
+	expander = |props, body|
+		Engine.element(
+			"ui-expander",
+			[
+				Engine.attr_s("title", props.title),
+				Engine.attr_s("subtitle", props.subtitle),
+				Engine.attr_s("expanded", props.expanded.map(bool_word)),
+				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.on_checked(props.on_toggle),
+			],
+			[Engine.when(props.expanded, || body, || Engine.text_s(Engine.const("")))],
+		)
+
+	## Configuration for a Fluent search input with clear button and submit handler.
+	SearchBoxProps(ctx) := {
+		label : Signal(ctx, Str),
+		placeholder : Str ?? "Search...",
+		on_input : HandlerOf(ctx, Str),
+		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## A Fluent search field with leading magnifying-glass icon, trailing clear button, Escape-to-clear and Enter-to-submit.
+	search_box : Signal(ctx, Str), SearchBoxProps(ctx) -> Elem(ctx)
+	search_box = |value, props| {
+		base = [
+			Engine.attr_s("value", value),
+			Engine.attr("placeholder", props.placeholder),
+			Engine.attr_s("label", props.label),
+			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.on("input", props.on_input),
+		]
+		attrs = match props.on_submit {
+			Ignore => base
+			Handle(handler) => base.append(Engine.on("submit", handler))
+		}
+		Engine.element("ui-search-box", attrs, [])
+	}
 
 }
 
@@ -1200,42 +1808,46 @@ graphic_attributes = |description| match description {
 	]
 }
 
-RasterAttachment : { binding : U64, bytes : ImageWire.Bytes, files : List(Engine.File), height : U32, width : U32 }
+decode_image_kind : U16
+decode_image_kind = 41
 
-attach_raster : Port.Command(RasterAttachment)
-attach_raster = Port.command({ name: "roc-native-windows/bind-raster" })
+bind_raster_kind : U16
+bind_raster_kind = 120
 
-raster_payload : U64, Ui.ImageSource -> RasterAttachment
-raster_payload = |binding, source| {
-	empty = { binding, bytes: ImageWire.Bytes.from_list([]), files: [], height: 0, width: 0 }
-	match source {
-		NoImage => empty
-		RasterImage(Ui.Raster.{ data }) => match data {
-			Raw({ width, height, rgba }) => { ..empty, width, height, bytes: ImageWire.Bytes.from_list(rgba) }
-			Decoded(file) => { ..empty, files: [file] }
-		}
+bind_raster_command : U64, Ui.ImageSource -> Engine.Command
+bind_raster_command = |binding, source| match source {
+	NoImage => EngineHost.service_command({
+		kind: bind_raster_kind,
+		payload: ServiceWire.put_u64([], binding).append(0),
+		handles: [],
+	})
+	RasterImage(Ui.Raster.{ data: Raw({ width, height, rgba }) }) => EngineHost.service_command({
+		kind: bind_raster_kind,
+		payload: ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u64([], binding).append(1), width), height), rgba.len().to_u32_wrap()).concat(rgba),
+		handles: [],
+	})
+	RasterImage(Ui.Raster.{ data: Decoded(file) }) => {
+		{ start, len, .. } = FileInternal.file_ref(file)
+		EngineHost.service_command({
+			kind: bind_raster_kind,
+			payload: ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([], binding).append(2), start), len),
+			handles: [FileInternal.blob_handle(file)],
+		})
 	}
 }
 
-decode_image_port : Port.Call(Engine.File, { code : U8, files : List(Engine.File) })
-decode_image_port = Port.call({ name: "roc-native-windows/decode-image", timeout: Ms(15000) })
-
-DecodeImage := {}.{
-	request : DecodeImage, Engine.File -> Engine.Request
-	request = |_, file| decode_image_port.request(file)
-
-	result : DecodeImage, Engine.Result -> Try(Ui.Raster, Ui.RasterError)
-	result = |_, answer| match answer {
-		PortAnswer(_) => match decode_image_port.result(answer) {
-			Ok({ code: 0, files: [file] }) => Ok(Ui.Raster.{ data: Decoded(file) })
-			Ok({ code: 1, .. }) => Err(Unreadable)
-			Ok({ code: 2, .. }) => Err(UnsupportedFormat)
-			Ok({ code: 3, .. }) => Err(TooLarge)
-			Ok({ code: 4, .. }) => Err(DecodeFailed)
-			_ => Err(Unavailable)
+read_decoded_image : EngineHost.ServiceOutcome -> Try(Ui.Raster, Ui.RasterError)
+read_decoded_image = |outcome| match outcome {
+	Answered({ tag: 42, payload, handles: [handle] }) =>
+		match FileInternal.decode_single_snapshot(payload, handle) {
+			Ok(file) => Ok(Ui.Raster.{ data: Decoded(file) })
+			Err(_) => Err(Unavailable)
 		}
-		_ => Err(Unavailable)
-	}
+	Answered({ tag: 43, payload: [1], handles: [] }) => Err(Unreadable)
+	Answered({ tag: 43, payload: [2], handles: [] }) => Err(UnsupportedFormat)
+	Answered({ tag: 43, payload: [3], handles: [] }) => Err(TooLarge)
+	Answered({ tag: 43, payload: [4], handles: [] }) => Err(DecodeFailed)
+	_ => Err(Unavailable)
 }
 
 stack : Engine.Tag, Ui.StackProps, List(Elem(ctx)) -> Elem(ctx)
@@ -1244,11 +1856,197 @@ stack = |kind, props, children|
 		kind,
 		[
 			Engine.attr("spacing", props.spacing.to_str()),
-			Engine.attr("padding", props.padding.to_str()),
+			Engine.attr("padding", padding_word(props.padding)),
 			Engine.attr("stack-below", props.stack_below.to_str()),
+			Engine.attr("align", stack_align_word(props.align)),
+			Engine.attr("justify", stack_justify_word(props.justify)),
 		],
 		children,
 	)
+
+padding_edges : Ui.Padding -> { top : U32, right : U32, bottom : U32, left : U32 }
+padding_edges = |padding| match padding {
+	Uniform(all) => { top: all, right: all, bottom: all, left: all }
+	Axes({ x, y }) => { top: y, right: x, bottom: y, left: x }
+	Edges(edges) => edges
+}
+
+padding_word : Ui.Padding -> Str
+padding_word = |padding| {
+	{ top, right, bottom, left } = padding_edges(padding)
+	if top == right and right == bottom and bottom == left {
+		top.to_str()
+	} else {
+		"${top.to_str()},${right.to_str()},${bottom.to_str()},${left.to_str()}"
+	}
+}
+
+size_spec_word : Ui.SizeSpec -> Str
+size_spec_word = |spec| match spec {
+	Natural => "natural"
+	Fixed(dip) => dip.to_str()
+	Fill => "fill"
+}
+
+control_height_word : Ui.ControlHeight -> Str
+control_height_word = |height| match height {
+	AutoRows => "auto"
+	Fixed(dip) => dip.to_str()
+	Fill => "fill"
+}
+
+stack_align_word : Ui.StackAlign -> Str
+stack_align_word = |align| match align {
+	Start => "start"
+	Center => "center"
+	End => "end"
+	Stretch => "stretch"
+}
+
+stack_justify_word : Ui.StackJustify -> Str
+stack_justify_word = |justify| match justify {
+	Start => "start"
+	Center => "center"
+	End => "end"
+	SpaceBetween => "space-between"
+}
+
+divider_orientation_word : Ui.DividerOrientation -> Str
+divider_orientation_word = |orientation| match orientation {
+	Horizontal => "horizontal"
+	Vertical => "vertical"
+}
+
+scroll_axis_word : Ui.ScrollAxis -> Str
+scroll_axis_word = |axis| match axis {
+	Vertical => "vertical"
+	Horizontal => "horizontal"
+	Both => "both"
+}
+
+grid_columns_word : Ui.GridColumns -> Str
+grid_columns_word = |columns| match columns {
+	FixedColumns(count) => "fixed:${count.max(1).to_str()}"
+	AutoFill({ min_width }) => "auto-fill:${min_width.max(1).to_str()}"
+}
+
+split_orientation_word : Ui.SplitOrientation -> Str
+split_orientation_word = |orientation| match orientation {
+	Horizontal => "horizontal"
+	Vertical => "vertical"
+}
+
+panel_surface_word : Ui.PanelSurface -> Str
+panel_surface_word = |surface| match surface {
+	Inset => "inset"
+	Elevated => "elevated"
+	AccentTint => "accent-tint"
+	Transparent => "transparent"
+}
+
+panel_border_word : Ui.PanelBorder -> Str
+panel_border_word = |border| match border {
+	NoBorder => "none"
+	Subtle => "subtle"
+	Outline => "outline"
+}
+
+shader_width_word : Ui.Width -> Str
+shader_width_word = |width| match width {
+	Fixed(dip) => dip.to_str()
+	Fill => "fill"
+}
+
+shader_width_attrs : Ui.Width -> List(Engine.Attr(ctx))
+shader_width_attrs = |width| match width {
+	Fixed(dip) => [Engine.attr("width", dip.to_str())]
+	Fill => [
+		Engine.attr("width", "fill"),
+		Engine.attr("fill", "true"),
+	]
+}
+
+## Panel surfaces, borders, stack alignment and shader widths encode their wire tokens.
+expect {
+	surfaces = [Inset, Elevated, AccentTint, Transparent].map(panel_surface_word)
+	borders = [NoBorder, Subtle, Outline].map(panel_border_word)
+	aligns = [Start, Center, End, Stretch].map(stack_align_word)
+	widths = [shader_width_word(300), shader_width_word(Fixed(264)), shader_width_word(Fill)]
+	surfaces == ["inset", "elevated", "accent-tint", "transparent"]
+		and borders == ["none", "subtle", "outline"]
+		and aligns == ["start", "center", "end", "stretch"]
+		and widths == ["300", "264", "fill"]
+}
+
+## Padding encodes uniform numerals, axis pairs, and per-edge values, with canonical equality.
+expect {
+	numeral : Ui.Padding
+	numeral = 16
+	same_axes : Ui.Padding
+	same_axes = Axes({ x: 16, y: 16 })
+	asym_axes : Ui.Padding
+	asym_axes = Axes({ x: 20, y: 8 })
+	edges : Ui.Padding
+	edges = Edges({ top: 4, right: 8, bottom: 12, left: 16 })
+	numeral == Uniform(16)
+		and numeral == same_axes
+		and padding_word(numeral) == "16"
+		and padding_word(same_axes) == "16"
+		and padding_word(asym_axes) == "8,20,8,20"
+		and padding_word(edges) == "4,8,12,16"
+}
+
+## Stack justification, sizing specs, scroll axes, grid tracks, divider and split orientations encode cleanly.
+expect {
+	justifies = [Start, Center, End, SpaceBetween].map(stack_justify_word)
+	sizes = [Natural, Fixed(240), Fill].map(size_spec_word)
+	heights = [AutoRows, Fixed(320), Fill].map(control_height_word)
+	axes = [Vertical, Horizontal, Both].map(scroll_axis_word)
+	grids = [FixedColumns(3), FixedColumns(0), AutoFill({ min_width: 220 }), AutoFill({ min_width: 0 })].map(grid_columns_word)
+	dividers = [Horizontal, Vertical].map(divider_orientation_word)
+	splits = [Horizontal, Vertical].map(split_orientation_word)
+	justifies == ["start", "center", "end", "space-between"]
+		and sizes == ["natural", "240", "fill"]
+		and heights == ["auto", "320", "fill"]
+		and axes == ["vertical", "horizontal", "both"]
+		and grids == ["fixed:3", "fixed:1", "auto-fill:220", "auto-fill:1"]
+		and dividers == ["horizontal", "vertical"]
+		and splits == ["horizontal", "vertical"]
+}
+
+## New layout containers and backwards-compatible padding/sizing props type-check together.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_select = local.set_value(|_, _| {})
+			sidebar = Ui.panel(
+				{ width: Fixed(240), min_width: 180, max_width: 360, height: Fill, min_height: 120, padding: Axes({ x: 12, y: 16 }) },
+				Ui.scroll_view(
+					{ axis: Vertical, padding: 8 },
+					Ui.vstack(
+						{ padding: 12, justify: SpaceBetween },
+						[
+							Ui.text(Engine.const("Nav")),
+							Ui.divider({}),
+							Ui.list_box({ label: Engine.const("Items"), selected: Engine.const(NoSelection), on_select, height: Fill }, Ui.options([])),
+						],
+					),
+				),
+			)
+			main = Ui.vstack(
+				{ padding: Edges({ top: 8, right: 12, bottom: 8, left: 12 }) },
+				[
+					Ui.wrap({ spacing_x: 6, spacing_y: 6, padding: 4 }, [Ui.text(Engine.const("Tag 1")), Ui.divider({ orientation: Vertical }), Ui.text(Engine.const("Tag 2"))]),
+					Ui.grid({ columns: AutoFill({ min_width: 180 }), column_gap: 12, row_gap: 12, padding: 8 }, [Ui.panel({}, Ui.text(Engine.const("Card")))]),
+					Ui.flex(1, Ui.text_area(Engine.const("Draft"), { label: Engine.const("Notes"), height: Fill })),
+				],
+			)
+			Ui.split_pane({ orientation: Horizontal, initial_primary: 240, min_primary: 160, min_secondary: 200, height: Fill }, sidebar, main)
+		},
+	)
+	Bool.True
+}
 
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
@@ -1279,13 +2077,14 @@ selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
 fresh_map : List(item), (item -> out) -> List(out)
 fresh_map = |items, make| items.fold(List.with_capacity(items.len()), |built, item| built.append(make(item)))
 
-choice_control : Engine.Tag, Signal(ctx, Str), Elem(ctx), Signal(ctx, Ui.Selection), HandlerOf(ctx, Ui.Selection), Signal(ctx, Bool), U32 -> Elem(ctx)
-choice_control = |tag, label, choices, selected, on_select, enabled, rows|
+choice_control : Engine.Tag, Signal(ctx, Str), Elem(ctx), Signal(ctx, Ui.Selection), HandlerOf(ctx, Ui.Selection), Signal(ctx, Bool), U32, Ui.ControlHeight -> Elem(ctx)
+choice_control = |tag, label, choices, selected, on_select, enabled, rows, height|
 	Engine.element(
 		tag,
 		[
 			Engine.attr_s("label", label),
 			Engine.attr("visible-rows", rows.to_str()),
+			Engine.attr("height", control_height_word(height)),
 			Engine.attr_s("enabled", enabled.map(bool_word)),
 			Engine.attr_s("selected", selected.map(selection_key)),
 			Engine.on("change", on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
@@ -1314,13 +2113,91 @@ sort_word = |sort| match sort {
 expect sort_word(Descending("size")) == "-size"
 expect flatten_tree([Branch("docs", "Docs", [Leaf("a", "A"), Branch("b", "B", [Leaf("c", "C")])]), Leaf("d", "D")], Root).map(|node| (node.key, node.parent)) == [("docs", Root), ("a", ChildOf("docs")), ("b", ChildOf("docs")), ("c", ChildOf("b")), ("d", Root)]
 
+column_width_word : Ui.ColumnWidth -> Str
+column_width_word = |width| match width {
+	Auto => "auto"
+	Fixed(dip) => dip.to_str()
+	Fill => "fill"
+	Weighted(weight) => "fill:${weight.max(1).to_str()}"
+}
+
+density_word : Ui.RowDensity -> Str
+density_word = |density| match density {
+	Compact => "compact"
+	Standard => "standard"
+	Comfortable => "comfortable"
+}
+
+semantic_tone_word : Ui.SemanticTone -> Str
+semantic_tone_word = |tone| match tone {
+	Primary => "primary"
+	Secondary => "secondary"
+	Accent => "accent"
+	Positive => "positive"
+	Warning => "warning"
+	Critical => "critical"
+}
+
+cell_presentation_word : Ui.CellPresentation -> Str
+cell_presentation_word = |presentation| match presentation {
+	Plain => "plain"
+	Pill => "pill"
+}
+
+## Column width attributes encode Auto, Fixed DIP, Fill, and Weighted (clamping zero weight to 1).
+expect {
+	actual = [
+		column_width_word(Auto),
+		column_width_word(Fixed(120)),
+		column_width_word(Fill),
+		column_width_word(Weighted(3)),
+		column_width_word(Weighted(0)),
+	]
+	actual == ["auto", "120", "fill", "fill:3", "fill:1"]
+}
+
+## Row density attributes encode Compact, Standard, and Comfortable.
+expect [density_word(Compact), density_word(Standard), density_word(Comfortable)] == ["compact", "standard", "comfortable"]
+
+## Cell semantic tones and presentations encode their host attribute words.
+expect {
+	tones = [
+		semantic_tone_word(Primary),
+		semantic_tone_word(Secondary),
+		semantic_tone_word(Accent),
+		semantic_tone_word(Positive),
+		semantic_tone_word(Warning),
+		semantic_tone_word(Critical),
+	]
+	presentations = [cell_presentation_word(Plain), cell_presentation_word(Pill)]
+	tones == ["primary", "secondary", "accent", "positive", "warning", "critical"]
+		and presentations == ["plain", "pill"]
+}
+
 list_column : Ui.Column -> Elem(ctx)
-list_column = |column| {
-	width = match column.width {
-		Auto => "auto"
-		Fixed(dip) => dip.to_str()
-	}
-	Engine.element("ui-list-column", [Engine.attr("list-key", column.key), Engine.attr("list-width", width)], [Engine.text_s(Engine.const(column.heading))])
+list_column = |column|
+	Engine.element(
+		"ui-list-column",
+		[
+			Engine.attr("list-key", column.key),
+			Engine.attr("list-width", column_width_word(column.width)),
+			Engine.attr("list-align", align_word(column.align)),
+			Engine.attr("list-numerals", numerals_word(column.numerals)),
+		],
+		[Engine.text_s(Engine.const(column.heading))],
+	)
+
+align_word : [Start, Center, End] -> Str
+align_word = |align| match align {
+	Start => "start"
+	Center => "center"
+	End => "end"
+}
+
+numerals_word : [Proportional, Tabular] -> Str
+numerals_word = |numerals| match numerals {
+	Proportional => "proportional"
+	Tabular => "tabular"
 }
 
 two_digits : U8 -> Str
@@ -1385,11 +2262,26 @@ expect decode_time("24:00") == Err(InvalidTimePayload)
 expect decode_time("12:60") == Err(InvalidTimePayload)
 expect decode_time("") == Ok(NoTime)
 
+input_mode_word : [PlainText, Password] -> Str
+input_mode_word = |mode| match mode {
+	PlainText => "plain"
+	Password => "password"
+}
+
 feedback_text : Ui.Feedback -> Str
 feedback_text = |feedback| match feedback {
 	Clear => ""
 	Invalid(message) => message
 }
+
+## Text field input modes map to the wire words expected by the Windows host.
+expect input_mode_word(PlainText) == "plain"
+
+## Password mode encodes as "password" so the host enables ES_PASSWORD masking.
+expect input_mode_word(Password) == "password"
+
+## Clear feedback encodes as an empty string and Invalid preserves its error message.
+expect feedback_text(Clear) == "" and feedback_text(Invalid("Required")) == "Required"
 
 grid_paste_from_payload : Str -> Try(Ui.GridPaste, Ui.GridPasteError)
 grid_paste_from_payload = |payload| match payload.split_on("\u(0000)") {
@@ -1436,9 +2328,11 @@ progress_word = |state|
 		Determinate({ completed, total }) => "${completed.min(total).to_str()}/${total.to_str()}"
 	}
 
-## Encode `scheme;accent;palette;caption` for the host. Each field is
-## `system` or a value: `light`/`dark`, `r,g,b`, six `/`-separated colors
-## (light window, surface, text, then dark), or `accent`/`r,g,b`.
+## Encode `scheme;accent;palette;caption` (with optional `;font` and optional
+## `;border;corners`) for the host. Each field is `system` or a value:
+## `light`/`dark`, `r,g,b`, six `/`-separated colors (light window, surface,
+## text, then dark), `accent`/`r,g,b`, `packaged|face|family|asset`,
+## `system`/`accent`/`none`/`r,g,b`, and `system`/`rounded`/`small-rounded`/`square`.
 appearance_word : Ui.AppearanceProps -> Str
 appearance_word = |appearance| {
 	scheme = match appearance.scheme {
@@ -1459,25 +2353,324 @@ appearance_word = |appearance| {
 		AccentCaption => "accent"
 		CustomCaption(rgb) => rgb_word(rgb)
 	}
-	"${scheme};${accent};${palette};${caption}"
+	font = match appearance.font {
+		SystemFont => "system"
+		PackagedFont(props) => "packaged|${face_word(props.face)}|${escape_appearance_part(props.family)}|${escape_appearance_part(props.asset)}"
+	}
+	border = match appearance.border {
+		SystemBorder => "system"
+		AccentBorder => "accent"
+		CustomBorder(rgb) => rgb_word(rgb)
+		NoBorder => "none"
+	}
+	corners = match appearance.corners {
+		SystemCorners => "system"
+		Rounded => "rounded"
+		SmallRounded => "small-rounded"
+		Square => "square"
+	}
+	base = "${scheme};${accent};${palette};${caption}"
+	if border != "system" or corners != "system" {
+		"${base};${font};${border};${corners}"
+	} else if font != "system" {
+		"${base};${font}"
+	} else {
+		base
+	}
 }
+
+button_emphasis_word : Ui.ButtonEmphasis -> Str
+button_emphasis_word = IconInternal.button_emphasis_wire
+
+face_word : [Regular, Bold, Italic, BoldItalic] -> Str
+face_word = |face| match face {
+	Regular => "regular"
+	Bold => "bold"
+	Italic => "italic"
+	BoldItalic => "bold-italic"
+}
+
+escape_appearance_part : Str -> Str
+escape_appearance_part = |text|
+	text
+		.replace_each("%", "%25")
+		.replace_each(";", "%3B")
+		.replace_each("|", "%7C")
 
 rgb_word : Ui.Rgb -> Str
 rgb_word = |rgb| "${rgb.red.to_str()},${rgb.green.to_str()},${rgb.blue.to_str()}"
 
+## Default appearance encodes to four system fields without a font segment.
 expect appearance_word({}) == "system;system;system;system"
+
+## Custom dark scheme, accent, and accent caption encode to four fields.
 expect appearance_word({ scheme: Dark, accent: CustomAccent({ red: 1, green: 2, blue: 3 }), caption: AccentCaption }) == "dark;1,2,3;system;accent"
+
+## Custom light/dark palette tokens and custom caption encode cleanly.
 expect {
 	tokens = |n| { window: { red: n, green: n, blue: n }, surface: { red: n, green: 0, blue: 0 }, text: { red: 0, green: 0, blue: n } }
 	word = appearance_word({ scheme: Light, palette: CustomPalette({ light: tokens(9), dark: tokens(8) }), caption: CustomCaption({ red: 4, green: 5, blue: 6 }) })
 	word == "light;system;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6"
 }
 
-command_icon_path : Ui.CommandIcon -> Str
-command_icon_path = |icon| match icon {
-	NoIcon => ""
-	IconAsset(path) => path
+## Packaged appearance fonts append a fifth segment with percent-escaped family and asset.
+expect {
+	plain = appearance_word({
+		scheme: Dark,
+		font: PackagedFont({ asset: "fonts/App-Regular.ttf", family: "App Sans" }),
+	})
+	escaped = appearance_word({
+		font: PackagedFont({
+			asset: "fonts/100%|semi;bold.ttf",
+			family: "A|B;C%D",
+			face: BoldItalic,
+		}),
+	})
+	plain == "dark;system;system;system;packaged|regular|App Sans|fonts/App-Regular.ttf"
+		and escaped == "system;system;system;system;packaged|bold-italic|A%7CB%3BC%25D|fonts/100%25%7Csemi%3Bbold.ttf"
 }
+
+## Button emphasis maps Standard, Accent, Subtle, and Critical to wire words.
+expect [Standard, Accent, Subtle, Critical].map(button_emphasis_word) == ["standard", "accent", "subtle", "critical"]
+
+## Appearance border and corners append sixth and seventh segments while keeping defaults at four or five segments.
+expect {
+	accent_rounded = appearance_word({
+		scheme: Dark,
+		border: AccentBorder,
+		corners: Rounded,
+	})
+	custom_small = appearance_word({
+		font: PackagedFont({ asset: "fonts/App.otf", family: "App Sans" }),
+		border: CustomBorder({ red: 12, green: 34, blue: 56 }),
+		corners: SmallRounded,
+	})
+	none_square = appearance_word({
+		border: NoBorder,
+		corners: Square,
+	})
+	accent_rounded == "dark;system;system;system;system;accent;rounded"
+		and custom_small == "system;system;system;system;packaged|regular|App Sans|fonts/App.otf;12,34,56;small-rounded"
+		and none_square == "system;system;system;system;system;none;square"
+}
+
+## Semantic vector glyphs encode to standard Segoe Fluent Icons codepoints and CommandIcon keeps ICO paths compatible.
+expect {
+	glyphs : List(Ui.Glyph)
+	glyphs = [
+		Add,
+		Back,
+		Calendar,
+		Check,
+		ChevronDown,
+		ChevronRight,
+		ChevronUp,
+		Close,
+		Copy,
+		Delete,
+		Download,
+		Edit,
+		Error,
+		Eye,
+		File,
+		Filter,
+		Folder,
+		Forward,
+		Home,
+		Info,
+		Link,
+		Lock,
+		Mail,
+		Menu,
+		More,
+		Refresh,
+		Save,
+		Search,
+		Settings,
+		Star,
+		Upload,
+		Warning,
+		Codepoint(0xE909),
+	]
+	encoded = glyphs.map(IconInternal.glyph_code_hex)
+	expected = [
+		"E710",
+		"E72B",
+		"E787",
+		"E73E",
+		"E70D",
+		"E76C",
+		"E70E",
+		"E711",
+		"E8C8",
+		"E74D",
+		"E896",
+		"E70F",
+		"E783",
+		"E890",
+		"E8A5",
+		"E71C",
+		"E8B7",
+		"E72A",
+		"E80F",
+		"E946",
+		"E71B",
+		"E72E",
+		"E715",
+		"E700",
+		"E712",
+		"E72C",
+		"E74E",
+		"E721",
+		"E713",
+		"E734",
+		"E898",
+		"E7BA",
+		"E909",
+	]
+	icons = [NoIcon, IconAsset("save.ico"), IconGlyph(Save), IconGlyph(Codepoint(0xE710))].map(command_icon_path)
+	encoded == expected and icons == ["", "save.ico", "glyph:E74E", "glyph:E710"]
+}
+
+## Column alignment and numeral modes encode their wire tokens cleanly.
+expect [Start, Center, End].map(align_word) == ["start", "center", "end"]
+	and [Proportional, Tabular].map(numerals_word) == ["proportional", "tabular"]
+
+## Ui.icon, Critical buttons, typography roles, tabular columns, semantic progress tones, and framed dialogs construct cleanly.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_press = local.set_value(|_, _| {})
+			on_close = local.set_value(|_, _| {})
+			on_select = local.set_value(|_, _| {})
+			icon_default = Ui.icon({ glyph: Engine.const(Settings) })
+			icon_custom = Ui.icon({
+				glyph: Engine.const(Warning),
+				size: 24,
+				tone: Engine.const(Warning),
+				description: Described({ label: Engine.const("Warning") }),
+			})
+			danger = Ui.button(
+				Engine.const("Delete"),
+				{
+					on_press,
+					emphasis: Critical,
+					icon: Engine.const(IconGlyph(Delete)),
+				},
+			)
+			strong = Ui.text_with(Engine.const("Section"), { style: BodyStrong })
+			subtitle = Ui.text_with(Engine.const("Overview"), { style: Subtitle })
+			price = Ui.text_with(Engine.const("$1,234.50"), { align: End, numerals: Tabular })
+			bar = Ui.progress_bar(
+				Engine.const(Determinate({ completed: 3, total: 4 })),
+				{ label: Engine.const("Upload"), tone: Engine.const(Positive) },
+			)
+			table = Ui.list_view(
+				{
+					label: Engine.const("Ledger"),
+					columns: [
+						{ key: "name", heading: "Item", width: Fill },
+						{ key: "status", heading: "Status", align: Center },
+						{ key: "total", heading: "Total", align: End, numerals: Tabular },
+					],
+					selected: Engine.const(NoSelection),
+					on_select,
+				},
+				[],
+			)
+			dlg_plain = Ui.dialog(
+				{ title: Engine.const("Plain"), open: Engine.const(Bool.False), on_close_request: on_close },
+				Ui.text(Engine.const("Body")),
+			)
+			dlg_framed = Ui.dialog(
+				{
+					title: Engine.const("Delete file?"),
+					subtitle: Engine.const("This action cannot be undone."),
+					open: Engine.const(Bool.False),
+					on_close_request: on_close,
+					footer: Footer(Ui.hstack({ spacing: 8 }, [Ui.spacer(), danger])),
+				},
+				Ui.text(Engine.const("Confirm deletion.")),
+			)
+			Ui.vstack({}, [icon_default, icon_custom, strong, subtitle, price, bar, table, dlg_plain, dlg_framed])
+		},
+	)
+	Bool.True
+}
+
+## Button, copy_button, and file_button accept defaulted props and explicit emphasis, icon, and enabled options.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_press = local.set_value(|_, _| {})
+			on_result = local.set_value(|_, _| {})
+			on_files = local.set_value(|_, _| {})
+			standard = Ui.button(Engine.const("Save"), { on_press: on_press })
+			subtle = Ui.button(Engine.const("Cancel"), { on_press, emphasis: Subtle })
+			copy = Ui.copy_button(
+				Engine.const("Copy"),
+				{
+					text: Engine.const("value"),
+					on_result,
+					icon: Engine.const(IconAsset("copy.ico")),
+					emphasis: Accent,
+				},
+			)
+			file_default = Ui.file_button(Engine.const("Open"), { on_files: on_files })
+			file_styled = Ui.file_button(
+				Engine.const("Browse"),
+				{
+					on_files,
+					enabled: Engine.const(Bool.False),
+					icon: Engine.const(IconAsset("open.ico")),
+					emphasis: Subtle,
+				},
+			)
+			Ui.vstack({}, [standard, subtle, copy, file_default, file_styled])
+		},
+	)
+	Bool.True
+}
+
+label_visibility_word : Ui.LabelVisibility -> Str
+label_visibility_word = |visibility| match visibility {
+	Visible => "visible"
+	AccessibleOnly => "accessible-only"
+}
+
+tab_badge_word : Ui.TabBadge -> Str
+tab_badge_word = |badge| match badge {
+	NoBadge => ""
+	Badge(text) => text
+}
+
+tab_style_word : Ui.TabStyle -> Str
+tab_style_word = |style| match style {
+	Underline => "underline"
+	Segmented => "segmented"
+}
+
+drop_style_word : Ui.DropTargetStyle -> Str
+drop_style_word = |style| match style {
+	DropZone => "drop-zone"
+	Borderless => "borderless"
+}
+
+## Label visibility encodes Visible and AccessibleOnly to wire attribute strings.
+expect label_visibility_word(Visible) == "visible" and label_visibility_word(AccessibleOnly) == "accessible-only"
+
+## Tab badges encode NoBadge as empty text and Badge as its display string.
+expect tab_badge_word(NoBadge) == "" and tab_badge_word(Badge("12")) == "12"
+
+## Tab styles encode Underline and Segmented for the native tab painter.
+expect tab_style_word(Underline) == "underline" and tab_style_word(Segmented) == "segmented"
+
+## Drop target styles encode DropZone and Borderless for the native drop zone.
+expect drop_style_word(DropZone) == "drop-zone" and drop_style_word(Borderless) == "borderless"
+command_icon_path : Ui.CommandIcon -> Str
+command_icon_path = IconInternal.command_icon_wire
 
 window_title : Ui.WindowTitle -> Str
 window_title = |title| match title {
@@ -1534,8 +2727,10 @@ text_attributes = |props| [
 		"text-style",
 		match props.style {
 			Body => "body"
+			BodyStrong => "body-strong"
 			Caption => "caption"
 			Heading => "heading"
+			Subtitle => "subtitle"
 			Title => "title"
 			Display => "display"
 			Monospace => "monospace"
@@ -1547,16 +2742,14 @@ text_attributes = |props| [
 			PrimaryText => "primary"
 			SecondaryText => "secondary"
 			AccentText => "accent"
+			PositiveText => "positive"
+			WarningText => "warning"
+			CriticalText => "critical"
 		},
 	),
-	Engine.attr(
-		"text-align",
-		match props.align {
-			Start => "start"
-			Center => "center"
-			End => "end"
-		},
-	),
+	Engine.attr("text-align", align_word(props.align)),
+	Engine.attr("text-numerals", numerals_word(props.numerals)),
+	Engine.attr("fill", bool_word(props.width == Fill)),
 ].concat(font_attrs(props.font))
 
 font_attrs : Ui.TextFont -> List(Engine.Attr(ctx))
@@ -1565,14 +2758,189 @@ font_attrs = |font| match font {
 	PackagedFont(props) => [
 		Engine.attr("font-asset", props.asset),
 		Engine.attr("font-family", props.family),
-		Engine.attr(
-			"font-face",
-			match props.face {
-				Regular => "regular"
-				Bold => "bold"
-				Italic => "italic"
-				BoldItalic => "bold-italic"
-			},
-		),
+		Engine.attr("font-face", face_word(props.face)),
 	]
+}
+
+encode_file_filters : List(Ui.FileFilter) -> Str
+encode_file_filters = |filters| {
+	var $lines = []
+	for filter in filters {
+		label = sanitize_filter_label(filter.label)
+		extensions = sanitize_filter_extensions(filter.extensions)
+		if !label.is_empty() and !extensions.is_empty() {
+			$lines = $lines.append("${label}\t${Str.join_with(extensions, ",")}")
+		}
+	}
+	Str.join_with($lines, "\n")
+}
+
+sanitize_filter_label : Str -> Str
+sanitize_filter_label = |label|
+	label
+		.replace_each("\r", " ")
+		.replace_each("\n", " ")
+		.replace_each("\t", " ")
+		.trim()
+
+sanitize_filter_extensions : List(Str) -> List(Str)
+sanitize_filter_extensions = |extensions| {
+	var $clean = []
+	for raw in extensions {
+		ext = strip_leading_dots(raw.trim())
+		if is_filter_extension(ext) {
+			$clean = $clean.append(ext)
+		}
+	}
+	$clean
+}
+
+strip_leading_dots : Str -> Str
+strip_leading_dots = |text| {
+	var $current = text
+	while $current.starts_with(".") {
+		$current = $current.drop_prefix(".")
+	}
+	$current
+}
+
+is_filter_extension : Str -> Bool
+is_filter_extension = |ext|
+	!ext.is_empty()
+		and ext.to_utf8().all(
+			|byte|
+				(byte >= 'a' and byte <= 'z')
+					or (byte >= 'A' and byte <= 'Z')
+					or (byte >= '0' and byte <= '9')
+					or byte == '-'
+					or byte == '_',
+		)
+
+## File filters encode as tab-separated labels and comma-separated extensions, stripping leading dots and control characters.
+expect {
+	actual = encode_file_filters([
+		{ label: "Spreadsheets\t(Excel)\n", extensions: [".xlsx", "xls", ".csv"] },
+		{ label: "Data_Files", extensions: ["json-ld", "my_ext"] },
+	])
+	actual == "Spreadsheets (Excel)\txlsx,xls,csv\nData_Files\tjson-ld,my_ext"
+}
+
+## Empty or invalid file filters are omitted from the encoded attribute.
+expect {
+	actual =
+		\\empty-list: ${encode_file_filters([])}
+		\\blank-label: ${encode_file_filters([{ label: " \t\n ", extensions: ["csv"] }])}
+		\\no-exts: ${encode_file_filters([{ label: "Empty", extensions: [] }])}
+		\\bad-exts: ${encode_file_filters([{ label: "Bad", extensions: ["", ".", "*.csv", "a;b", "dir/ext"] }])}
+		\\mixed: ${encode_file_filters([{ label: "Valid", extensions: ["*.bad", ".txt", ""] }])}
+	expected =
+		\\empty-list: 
+		\\blank-label: 
+		\\no-exts: 
+		\\bad-exts: 
+		\\mixed: Valid	txt
+	actual == expected
+}
+
+menu_item_element : Ui.MenuItem(ctx) -> Elem(ctx)
+menu_item_element = |item| match item {
+	MenuSeparator => Engine.element("ui-menu-separator", [], [])
+	MenuAction(props) => Engine.element(
+		"ui-menu-item",
+		[
+			Engine.attr("menu-key", props.key),
+			Engine.attr_s("label", props.label),
+			Engine.attr("shortcut", props.shortcut),
+			Engine.attr_s("enabled", props.enabled.map(bool_word)),
+			Engine.attr_s("checked", props.checked.map(bool_word)),
+			Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, _| {})),
+		],
+		[],
+	)
+}
+
+info_bar_severity_word : Ui.InfoBarSeverity -> Str
+info_bar_severity_word = |severity| match severity {
+	Informational => "informational"
+	Positive => "positive"
+	Warning => "warning"
+	Critical => "critical"
+}
+
+## InfoBar severities encode their wire attribute words cleanly.
+expect [Informational, Positive, Warning, Critical].map(info_bar_severity_word) == ["informational", "positive", "warning", "critical"]
+
+## Tooltips, menus, badges, info bars, links, expanders and search boxes compose cleanly with defaulted and explicit props.
+expect {
+	_ = Engine.state(
+		{ query: "", open: Bool.False },
+		|local| {
+			on_click = local.set_value(|state, _| state)
+			on_unit = local.set_value(|state, _| state)
+			on_toggle = local.set_value(|state, open| { ..state, open })
+			on_input = local.set_value(|state, query| { ..state, query })
+			on_copy = local.set_value(|state, _| state)
+			on_files = local.set_value(|state, _| state)
+			on_folder = local.set_value(|state, _| state)
+			items : List(Ui.MenuItem(_))
+			items = [
+				MenuAction({
+					key: "save",
+					label: Engine.const("Save"),
+					shortcut: "Ctrl+S",
+					on_select: on_unit,
+				}),
+				MenuSeparator,
+				MenuAction({
+					key: "wrap",
+					label: Engine.const("Word Wrap"),
+					checked: Engine.const(Bool.True),
+					enabled: Engine.const(Bool.False),
+					on_select: on_unit,
+				}),
+			]
+			Ui.vstack(
+				{},
+				[
+					Ui.button(Engine.const("Save"), { on_press: on_click, tooltip: Engine.const("Save document") }),
+					Ui.copy_button(Engine.const("Copy"), { text: Engine.const("hi"), on_result: on_copy, tooltip: Engine.const("Copy text") }),
+					Ui.file_button(Engine.const("Open"), { on_files, tooltip: Engine.const("Pick file") }),
+					Ui.folder_button(Engine.const("Folder"), { on_folder, tooltip: Engine.const("Pick folder") }),
+					Ui.toolbar({ label: Engine.const("Actions") }, [Ui.toolbar_button(Engine.const("Run"), { key: "run", on_press: on_click, tooltip: Engine.const("Run task") })]),
+					Ui.text_field(local.signal().map(|s| s.query), { label: Engine.const("Name"), on_input, tooltip: Engine.const("Enter name") }),
+					Ui.menu_button(Engine.const("Actions"), { emphasis: Accent, tooltip: Engine.const("Open menu") }, items),
+					Ui.context_menu(items, Ui.badge(Engine.const("Beta"), { tone: Engine.const(Positive) })),
+					Ui.badge(Engine.const("Default"), {}),
+					Ui.info_bar({
+						severity: Engine.const(Warning),
+						title: Engine.const("Update available"),
+						message: Engine.const("Restart to apply changes."),
+						dismiss: Dismissible(on_unit),
+						action: Action({ label: Engine.const("Restart"), on_press: on_click }),
+					}),
+					Ui.info_bar({ title: Engine.const("Heads up") }),
+					Ui.link(Engine.const("Documentation"), { on_press: on_click, tooltip: Engine.const("Open docs") }),
+					Ui.expander(
+						{
+							title: Engine.const("Advanced"),
+							subtitle: Engine.const("Proxy and diagnostics"),
+							expanded: local.signal().map(|s| s.open),
+							on_toggle,
+						},
+						Ui.text(Engine.const("Details")),
+					),
+					Ui.search_box(
+						local.signal().map(|s| s.query),
+						{
+							label: Engine.const("Filter"),
+							on_input,
+							on_submit: Handle(on_input),
+						},
+					),
+					Ui.search_box(local.signal().map(|s| s.query), { label: Engine.const("Quick find"), on_input }),
+				],
+			)
+		},
+	)
+	Bool.True
 }

@@ -12,6 +12,7 @@ pub(crate) mod resources;
 
 use crate::Result;
 use crate::native;
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -31,6 +32,8 @@ use windows_sys::core::{PCWSTR, w};
 pub(crate) const WAKE_PUMP: u32 = WM_APP + 7;
 /// Posted by a multiline edit subclass after focus loss or IME composition end.
 pub(crate) const APPLY_PENDING_EDIT: u32 = WM_APP + 3;
+/// Posted by a `Ui.split_pane` splitter bar when the user drags or nudges it.
+pub(crate) const SPLIT_PANE_CHANGED: u32 = WM_APP + 9;
 
 static PUMP_WINDOW: AtomicUsize = AtomicUsize::new(0);
 
@@ -58,6 +61,16 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
         .map(|word| if word == 0 { 0xfffd } else { word })
         .chain([0])
         .collect()
+}
+
+/// Escape `&` as `&&` so Win32 `BUTTON`-class controls display literal `&`
+/// characters instead of consuming them as mnemonic prefixes.
+pub(crate) fn escape_mnemonic(text: &str) -> Cow<'_, str> {
+    if text.contains('&') {
+        Cow::Owned(text.replace('&', "&&"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 pub(crate) fn set_text(hwnd: HWND, text: &str) {
@@ -117,14 +130,12 @@ pub(crate) fn addr_of<T>(value: &mut T) -> isize {
     std::ptr::from_mut(value) as isize
 }
 
-pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
+/// Read the file paths carried by an `HDROP` without releasing the handle.
+pub(crate) fn paths_from_hdrop(drop: HDROP) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let mut point = POINT::default();
-    let client;
-    // SAFETY: The drop handle came from WM_DROPFILES; each UTF-16 buffer
-    // includes room for the nul terminator, and DragFinish consumes it.
+    // SAFETY: Caller supplies a live HDROP; each UTF-16 buffer includes room
+    // for the nul terminator.
     unsafe {
-        client = DragQueryPoint(drop, &mut point) != 0;
         let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
         for index in 0..count {
             let len = DragQueryFileW(drop, index, null_mut(), 0);
@@ -134,7 +145,38 @@ pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
                 paths.push(PathBuf::from(OsString::from_wide(&name[..len as usize])));
             }
         }
+    }
+    paths
+}
+
+pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
+    let mut point = POINT::default();
+    let client;
+    let paths;
+    // SAFETY: The drop handle came from WM_DROPFILES and DragFinish consumes it.
+    unsafe {
+        client = DragQueryPoint(drop, &mut point) != 0;
+        paths = paths_from_hdrop(drop);
         DragFinish(drop);
     }
     (client.then_some(point), paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_mnemonic_borrows_plain_text_and_doubles_ampersands() {
+        assert!(matches!(escape_mnemonic("Save"), Cow::Borrowed("Save")));
+        assert!(matches!(escape_mnemonic(""), Cow::Borrowed("")));
+        assert_eq!(
+            escape_mnemonic("Formats & Leading Zeroes"),
+            Cow::<str>::Owned("Formats && Leading Zeroes".into())
+        );
+        assert_eq!(
+            escape_mnemonic("A & B && C"),
+            Cow::<str>::Owned("A && B &&&& C".into())
+        );
+    }
 }

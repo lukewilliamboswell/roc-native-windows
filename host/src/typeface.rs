@@ -25,6 +25,14 @@ pub(crate) struct Typeface {
 }
 
 impl Typeface {
+    pub(crate) fn new(asset: String, family: String, face: String) -> Self {
+        Self {
+            asset,
+            family,
+            face,
+        }
+    }
+
     pub(crate) fn read(node: &Node) -> Option<Self> {
         Some(Self {
             asset: node.attr("font-asset")?.into(),
@@ -67,7 +75,7 @@ impl Selection {
         base.lfItalic = u8::from(self.italic);
         base.lfCharSet = DEFAULT_CHARSET;
         base.lfPitchAndFamily = DEFAULT_PITCH;
-        base.lfOutPrecision = OUT_TT_ONLY_PRECIS;
+        base.lfOutPrecision = OUT_OUTLINE_PRECIS;
         base.lfFaceName = [0; LF_FACESIZE as usize];
         base.lfFaceName[..self.name.len()].copy_from_slice(&self.name);
         base
@@ -227,6 +235,20 @@ struct Registration {
     bytes: Vec<u8>,
 }
 
+/// Validate that `bytes` holds a single static TrueType (`0x00010000` with
+/// `glyf` + `loca`) or static OpenType CFF (`"OTTO"` with `CFF `) face,
+/// rejecting variable fonts (`fvar`) and font collections (`ttcf`).
+fn validate_static_font(bytes: &[u8]) -> Result<()> {
+    let is_ttf = bytes.starts_with(&[0, 1, 0, 0])
+        && table(bytes, b"glyf").is_some()
+        && table(bytes, b"loca").is_some();
+    let is_otf = bytes.starts_with(b"OTTO") && table(bytes, b"CFF ").is_some();
+    if (!is_ttf && !is_otf) || table(bytes, b"fvar").is_some() {
+        return Err("expected a single static TrueType or OpenType CFF face".into());
+    }
+    Ok(())
+}
+
 impl Registration {
     fn open(file: File, selection: &Selection) -> Result<Self> {
         let mut bytes = Vec::new();
@@ -236,13 +258,7 @@ impl Registration {
         if bytes.len() as u64 > MAX_FONT_BYTES {
             return Err("font file exceeds 16 MiB".into());
         }
-        if !bytes.starts_with(&[0, 1, 0, 0])
-            || table(&bytes, b"glyf").is_none()
-            || table(&bytes, b"loca").is_none()
-            || table(&bytes, b"fvar").is_some()
-        {
-            return Err("expected a single static TrueType face".into());
-        }
+        validate_static_font(&bytes)?;
         selection.check(&bytes)?;
         let mut count = 0;
         // SAFETY: Windows copies the bounded buffer on success and writes the face
@@ -292,6 +308,10 @@ impl std::ops::Deref for PackagedFont {
 }
 
 impl PackagedFont {
+    pub(crate) fn handle(&self) -> HFONT {
+        self.handle
+    }
+
     pub(crate) fn for_caption(&self, window: HWND, caption: &str, fallback: HFONT) -> HFONT {
         // Tabs and line breaks are handled by DrawText, independent of glyph coverage.
         let units = caption
@@ -435,6 +455,65 @@ mod tests {
         os2[62..64].copy_from_slice(&flags.to_be_bytes());
         bytes.extend_from_slice(&os2);
         bytes
+    }
+
+    /// Build a minimal SFNT container with `sfnt` tag and the listed table tags
+    /// (plus an optional OS/2 table body).
+    fn fake_sfnt(sfnt: [u8; 4], tables: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let count = tables.len() as u16;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&sfnt);
+        bytes.extend_from_slice(&count.to_be_bytes());
+        bytes.extend_from_slice(&[0; 6]);
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, body) in tables {
+            bytes.extend_from_slice(*tag);
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&(offset as u32).to_be_bytes());
+            bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            offset += body.len();
+        }
+        for (_, body) in tables {
+            bytes.extend_from_slice(body);
+        }
+        bytes
+    }
+
+    #[test]
+    fn validates_static_ttf_and_otf_headers_and_rejects_variable_fonts() {
+        let mut os2 = [0_u8; 64];
+        os2[4..6].copy_from_slice(&400_u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&0x0040_u16.to_be_bytes());
+
+        let valid_ttf = fake_sfnt(
+            [0, 1, 0, 0],
+            &[(b"glyf", &[1]), (b"loca", &[1]), (b"OS/2", &os2)],
+        );
+        assert!(validate_static_font(&valid_ttf).is_ok());
+
+        let valid_otf = fake_sfnt(*b"OTTO", &[(b"CFF ", &[1, 0, 4, 1]), (b"OS/2", &os2)]);
+        assert!(validate_static_font(&valid_otf).is_ok());
+        let regular = request("face.otf", "MyOTF", "regular").selection().unwrap();
+        assert_eq!(regular.check(&valid_otf), Ok(400));
+
+        // Reject variable OTF and variable TTF (containing `fvar`).
+        let var_otf = fake_sfnt(
+            *b"OTTO",
+            &[(b"CFF ", &[1]), (b"fvar", &[1]), (b"OS/2", &os2)],
+        );
+        assert!(validate_static_font(&var_otf).is_err());
+        let var_ttf = fake_sfnt(
+            [0, 1, 0, 0],
+            &[(b"glyf", &[1]), (b"loca", &[1]), (b"fvar", &[1])],
+        );
+        assert!(validate_static_font(&var_ttf).is_err());
+
+        // Reject OTF without CFF, TTF without loca, and collections.
+        let otf_no_cff = fake_sfnt(*b"OTTO", &[(b"OS/2", &os2)]);
+        assert!(validate_static_font(&otf_no_cff).is_err());
+        let ttf_no_loca = fake_sfnt([0, 1, 0, 0], &[(b"glyf", &[1])]);
+        assert!(validate_static_font(&ttf_no_loca).is_err());
+        assert!(validate_static_font(b"ttcf\0\x01\0\0").is_err());
     }
 
     #[test]

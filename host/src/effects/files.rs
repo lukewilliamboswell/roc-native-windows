@@ -1,10 +1,11 @@
-use super::{Result, folders::Folder, pickers, put_string, tagged};
+use super::{Result, folders::Folder, pickers, put_string};
 use crate::rooted::identity;
-use crate::wire::Reader;
+use crate::wire::{Reader, service_answer};
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -12,18 +13,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_TYPE_DISK, GetFileType,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType,
+    GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
 
-const MAX_FILE_BYTES: u64 = 256 << 20;
-pub(super) const MAX_HANDLES: usize = 64;
+pub(super) const MAX_FILE_BYTES: u64 = 256 << 20;
+pub(super) const MAX_HANDLES: usize = 512;
 
 #[derive(Clone)]
 pub(super) struct Entry {
     pub(super) size: u64,
     name: String,
     mime: String,
+    pub(super) path: Option<PathBuf>,
     pub(super) folder: Option<Arc<Folder>>,
     file: Option<Arc<Mutex<File>>>,
     pub(super) image: Option<Arc<crate::raster::Pixels>>,
@@ -40,6 +43,47 @@ impl Entry {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         Self::from_path(path, file)
+    }
+
+    pub(super) fn open_file_at(path: &Path) -> io::Result<Self> {
+        if remaining_handles() == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reparse points are not allowed",
+            ));
+        }
+        if meta.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::IsADirectory));
+        }
+        Self::from_path(path, file)
+    }
+
+    pub(super) fn open_folder_at(path: PathBuf) -> io::Result<Self> {
+        match Self::for_folder(path.clone()) {
+            Ok(entry) => Ok(entry),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                if let Ok(meta) = std::fs::symlink_metadata(&path)
+                    && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    && !meta.is_dir()
+                {
+                    return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn from_path(path: &Path, file: File) -> io::Result<Self> {
@@ -63,6 +107,7 @@ impl Entry {
             size: meta.len(),
             name,
             mime,
+            path: Some(clean_win32_path(path.to_path_buf())),
             folder: None,
             file: Some(Arc::new(Mutex::new(file))),
             image: None,
@@ -83,19 +128,43 @@ impl Entry {
             size: 0,
             name,
             mime: String::new(),
+            path: Some(clean_win32_path(path)),
             folder: Some(folder),
             file: None,
             image: None,
         })
     }
 
+    pub(super) fn child_folder(name: String, folder: Folder) -> Self {
+        let path = folder.with_handle(final_path);
+        Self {
+            size: 0,
+            name,
+            mime: String::new(),
+            path,
+            folder: Some(Arc::new(folder)),
+            file: None,
+            image: None,
+        }
+    }
+
     pub(super) fn folder_file(path: PathBuf, file: File, size: u64) -> Self {
-        let name = path.to_string_lossy().into_owned();
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
         let mime = mime(&path).into();
+        let resolved_path = if path.is_absolute() {
+            Some(clean_win32_path(path))
+        } else {
+            final_path(&file)
+        };
         Self {
             size,
             name,
             mime,
+            path: resolved_path,
             folder: None,
             file: Some(Arc::new(Mutex::new(file))),
             image: None,
@@ -119,6 +188,7 @@ impl Entry {
             size: bytes.len() as u64,
             name: name.into(),
             mime: mime.into(),
+            path: None,
             folder: None,
             file: Some(Arc::new(Mutex::new(file))),
             image: None,
@@ -130,6 +200,7 @@ impl Entry {
             size: 0,
             name: "Image".into(),
             mime: "application/x-roc-windows-raster".into(),
+            path: None,
             folder: None,
             file: None,
             image: Some(pixels),
@@ -147,7 +218,7 @@ impl Entry {
         read_range(&mut file, start, len)
     }
 
-    fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
+    pub(super) fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
         let file = self.file.as_ref().ok_or_else(|| {
             if self.folder.is_some() {
                 io::Error::from(io::ErrorKind::IsADirectory)
@@ -163,6 +234,16 @@ impl Entry {
         record.extend(self.size.to_le_bytes());
         put_string(record, &self.name);
         put_string(record, &self.mime);
+    }
+
+    #[cfg(test)]
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[cfg(test)]
+    pub(super) fn mime(&self) -> &str {
+        &self.mime
     }
 }
 
@@ -183,6 +264,7 @@ struct Handles {
     files: HashMap<u64, Entry>,
     boxes: HashMap<usize, u64>,
     released: Vec<u64>,
+    reserved: usize,
 }
 
 static HANDLES: std::sync::LazyLock<Mutex<Handles>> = std::sync::LazyLock::new(|| {
@@ -190,13 +272,16 @@ static HANDLES: std::sync::LazyLock<Mutex<Handles>> = std::sync::LazyLock::new(|
         files: HashMap::new(),
         boxes: HashMap::new(),
         released: Vec::new(),
+        reserved: 0,
     })
 });
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static LIVE_BOXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(super) fn next_token() -> u64 {
-    NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
+    let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    // Bits 16..24 carry handle kind 1 (Blob), matching FileInternal.handle_kind.
+    ((id & !0xffff) << 8) | (1 << 16) | (id & 0xffff)
 }
 
 pub(crate) fn register_handle_box(base: *mut c_void, token: u64) {
@@ -249,7 +334,46 @@ pub(super) struct Selection {
 }
 
 pub(super) fn remaining_handles() -> usize {
-    MAX_HANDLES.saturating_sub(HANDLES.lock().unwrap().files.len())
+    let table = HANDLES.lock().unwrap();
+    MAX_HANDLES.saturating_sub(table.files.len() + table.reserved)
+}
+
+/// RAII reservation of one handle-table slot so mutating folder operations
+/// refuse cleanly before touching the filesystem when at `MAX_HANDLES`.
+pub(super) struct HandleReservation {
+    active: bool,
+}
+
+pub(super) fn reserve_handle() -> Option<HandleReservation> {
+    let mut table = HANDLES.lock().unwrap();
+    if table.files.len() + table.reserved >= MAX_HANDLES {
+        return None;
+    }
+    table.reserved += 1;
+    Some(HandleReservation { active: true })
+}
+
+impl HandleReservation {
+    pub(super) fn mint(mut self, entry: Entry, record: &mut Vec<u8>) -> u64 {
+        let mut table = HANDLES.lock().unwrap();
+        debug_assert!(self.active && table.reserved > 0);
+        self.active = false;
+        table.reserved -= 1;
+        let token = next_token();
+        entry.encode(record);
+        table.files.insert(token, entry);
+        token
+    }
+}
+
+impl Drop for HandleReservation {
+    fn drop(&mut self) {
+        if self.active {
+            let mut table = HANDLES.lock().unwrap();
+            table.reserved = table.reserved.saturating_sub(1);
+            self.active = false;
+        }
+    }
 }
 
 pub(super) fn selection(paths: Vec<PathBuf>) -> Option<(Vec<u8>, Vec<u64>)> {
@@ -277,7 +401,7 @@ pub(super) fn selection_record(selection: Selection) -> Option<(Vec<u8>, Vec<u64
 
 pub(super) fn mint_entries(entries: Vec<Entry>, record: &mut Vec<u8>) -> Option<Vec<u64>> {
     let mut table = HANDLES.lock().unwrap();
-    if entries.len() > MAX_HANDLES.saturating_sub(table.files.len()) {
+    if entries.len() > MAX_HANDLES.saturating_sub(table.files.len() + table.reserved) {
         return None;
     }
     let mut handles = Vec::with_capacity(entries.len());
@@ -317,9 +441,12 @@ pub(super) struct FileTask {
 }
 
 impl FileTask {
-    pub(super) fn read(kind: u8, reader: &mut Reader<'_>) -> Result<Self> {
+    pub(super) fn read(kind: u16, handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
+        if handles.len() != 1 {
+            return Err("file effect requires one file handle".into());
+        }
         let mode = if kind == 14 { 0 } else { reader.u8()? };
-        let entry = resolve(reader.u64()?)?;
+        let entry = resolve(handles[0])?;
         let start = reader.u64()?;
         let len = reader.u64()?;
         let operation = match (kind, mode) {
@@ -339,25 +466,27 @@ impl FileTask {
     pub(super) fn run(self, stop: &AtomicBool) -> Vec<u8> {
         if let Operation::Url = self.operation {
             // A file URL would give the pathname rather than the opened object.
-            return vec![13, 3];
+            return service_answer(true, 13, 0, &[3]);
         }
         let limit = match self.operation {
             Operation::Read(_, limit) => limit,
             _ => MAX_FILE_BYTES,
         };
         if self.len > limit.min(MAX_FILE_BYTES) {
-            return vec![13, 2];
+            return service_answer(true, 13, 0, &[2]);
         }
         if stop.load(Ordering::Relaxed) {
-            return vec![13, 3];
+            return service_answer(true, 13, 0, &[3]);
         }
         let Ok(data) = self.entry.read_range(self.start, self.len) else {
-            return vec![13, 1];
+            return service_answer(true, 13, 0, &[1]);
         };
         match self.operation {
-            Operation::Read(tag, _) => tagged(tag, &data),
-            Operation::Digest => crate::win32::crypto::sha256(&data)
-                .map_or_else(|| vec![13, 3], |digest| tagged(18, &digest)),
+            Operation::Read(tag, _) => service_answer(true, u16::from(tag), 0, &data),
+            Operation::Digest => crate::win32::crypto::sha256(&data).map_or_else(
+                || service_answer(true, 13, 0, &[3]),
+                |digest| service_answer(true, 18, 0, &digest),
+            ),
             Operation::Url => unreachable!(),
         }
     }
@@ -439,6 +568,52 @@ fn write_range(
 fn is_disk_file(file: &File) -> bool {
     // SAFETY: The handle is live for the duration of the Win32 call.
     unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
+}
+
+fn final_path(file: &File) -> Option<PathBuf> {
+    // SAFETY: Query the required UTF-16 buffer length (including NUL) for the live handle.
+    let required = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    if required == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; required as usize];
+    // SAFETY: `buffer` holds `required` UTF-16 code units for the live handle.
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    if written == 0 || written as usize >= buffer.len() {
+        return None;
+    }
+    Some(clean_win32_path(PathBuf::from(OsString::from_wide(
+        &buffer[..written as usize],
+    ))))
+}
+
+fn clean_win32_path(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str() {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 fn file_error(error: io::Error) -> String {
@@ -524,7 +699,10 @@ mod tests {
             len: 5,
             operation: Operation::Url,
         };
-        assert_eq!(url.run(&AtomicBool::new(false)), [13, 3]);
+        assert_eq!(
+            url.run(&AtomicBool::new(false)),
+            service_answer(true, 13, 0, &[3])
+        );
         write_range(entry, 1, 3, || open_fixture_export(&exported)).unwrap();
         assert_eq!(std::fs::read(exported).unwrap(), b"irs");
         assert_eq!(std::fs::read(selected).unwrap(), b"other");

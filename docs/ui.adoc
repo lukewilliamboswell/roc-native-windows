@@ -77,28 +77,44 @@ for state, stores, and worker tasks.
 [cols="1,2,3",options="header"]
 |===
 | Builder | Native role | Inputs
-| `Ui.vstack` | Vertical layout | Children, `spacing` and `padding`
-| `Ui.hstack` | Horizontal layout | Children, `spacing` and `padding`
-| `Ui.panel` | Padded grouping surface | Content and optional `surface`, `border`, `padding` and `width`
-| `Ui.text`, `Ui.text_with` | Label | Text signal and optional `style`, `tone`, `align`, `overflow` and `font` with `text_with`
-| `Ui.button` | Push button | Title, `on_press`, optional `enabled`
-| `Ui.toolbar` | Command toolbar | Group label, ordered commands and separators
-| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder` and `enabled`
-| `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `enabled`, `mode` and `reference`
+| `Ui.vstack` | Vertical layout | Children, `spacing`, `padding` (`Uniform`, `Axes`, `Edges`), cross-axis `align`, and main-axis `justify` (`Start`, `Center`, `End`, `SpaceBetween`)
+| `Ui.hstack` | Horizontal layout | Children, `spacing`, `padding`, `stack_below`, cross-axis `align`, and main-axis `justify`
+| `Ui.spacer` | Flexible space | Expands to absorb leftover main-axis space inside a stack without creating a native control
+| `Ui.flex` | Weighted flex wrapper | Positive integer weight and child element for proportional space distribution inside a stack
+| `Ui.divider` | Hairline separator | `orientation` (`Horizontal`, `Vertical`)
+| `Ui.scroll_view` | Independent scroll container | Child content and optional `axis` (`Vertical`, `Horizontal`, `Both`), `width`, `height`, and `padding`
+| `Ui.wrap` | Flow-wrapping layout | Children and optional `spacing_x`, `spacing_y`, and `padding`
+| `Ui.grid` | Responsive column grid | Children and optional `columns` (`FixedColumns`, `AutoFill`), `column_gap`, `row_gap`, and `padding`
+| `Ui.split_pane` | Resizable split container | Primary and secondary panes with `orientation`, `initial_primary`, `min_primary`, `min_secondary`, and `height`
+| `Ui.panel` | Padded grouping surface | Content and optional `surface` (`Inset`, `Elevated`, `AccentTint`, `Transparent`), `border` (`NoBorder`, `Subtle`, `Outline`), `radius`, `padding`, `width`, `min_width`, `max_width`, `height`, and `min_height`
+| `Ui.text`, `Ui.text_with` | Label | Text signal and optional `style` (`Body`, `BodyStrong`, `Caption`, `Heading`, `Subtitle`, `Title`, `Display`, `Monospace`), `tone`, `align`, `overflow`, `width`, `numerals` (`Proportional`, `Tabular`), and `font`
+| `Ui.icon` | Vector icon glyph | `glyph` (Segoe Fluent Icons / MDL2), optional `size`, `tone`, and `description`
+| `Ui.badge` | Standalone status pill | Label signal and optional `tone` (`SemanticTone`)
+| `Ui.info_bar` | Inline notification banner | `severity` (`Informational`, `Positive`, `Warning`, `Critical`), `title`, optional `message`, `dismiss`, and `action`
+| `Ui.link` | Accessible hyperlink | Label signal, `on_press`, optional `enabled` and `tooltip`
+| `Ui.expander` | Collapsible settings card | `title`, optional `subtitle`, `expanded`, `on_toggle`, `enabled`, and collapsible body element
+| `Ui.button` | Push button | Title, `on_press`, optional `enabled`, `enter_action`, `icon` (`IconAsset` or `IconGlyph`), `emphasis` (`Standard`, `Accent`, `Subtle`, `Critical`), and `tooltip`
+| `Ui.menu_button` | Dropdown action button | Title, optional `enabled`, `emphasis`, `tooltip`, and a list of `MenuItem` actions/separators
+| `Ui.context_menu` | Context popup menu wrapper | List of `MenuItem` actions/separators and target child content
+| `Ui.toolbar` | Command toolbar | Group label, ordered commands (with optional `icon` and `tooltip`) and separators
+| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder`, `enabled`, `input_mode` (`PlainText`, `Password`), `feedback`, and `tooltip`
+| `Ui.search_box` | Search input with clear action | Query signal, `label`, `on_input`, optional `placeholder`, `on_submit`, and `enabled`
+| `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `height`, `enabled`, `mode`, `feedback`, and `reference`
 | `Ui.checkbox` | Check box | Title, `checked`, `on_change`, optional `enabled`
 | `Ui.toggle_switch` | On/off switch (a check box to assistive technology) | Title, `checked`, `on_change`, optional `enabled`
 | `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, and its options as children
-| `Ui.list_box` | Single-selection list | `label`, `selected`, `on_select`, optional `enabled` and `visible_rows` (default 6), and its options as children
+| `Ui.list_box` | Single-selection list | `label`, `selected`, `on_select`, optional `enabled`, `visible_rows` (default 6), `height`, and its options as children
 | `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`
 | `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`
-| `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP)
+| `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP) and `tone` (`SemanticTone`)
 | `Ui.radio_group` | Labeled radio buttons | `label`, `selected` key, `on_select`, optional `enabled`, and a fixed list of `Ui.radio` items
-| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled` and `visible_rows` (default 8), and its nodes as children
-| `Ui.tabs` | Tab strip and active page | `label`, `selected` key, `on_select`, a fixed list of `Ui.tab` items and the page element
-| `Ui.file_drop_target` | Labeled Explorer drop area | `label`, `on_files` and content
-| `Ui.file_button` | System file picker | Title, `on_files` handler, and optional `selection` (`SingleFile` or `MultipleFiles`)
-| `Ui.list_view` | Single-selection report | Label, columns, rows, selected key, handlers and optional `sort`
-| `Ui.data_grid` | Editable report grid | Label, columns, table rows and optional `sort`
+| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled`, `visible_rows` (default 8), `height`, and its nodes as children
+| `Ui.tabs` | Tab strip and active page | `label`, `selected` key, `on_select`, optional `style` (`Underline`, `Segmented`) and `label_visibility`, a fixed list of `Ui.tab` / `Ui.tab_with` items, and the page element
+| `Ui.file_drop_target` | Explorer drop area | `label`, `on_files`, optional `style` (`DropZone`, `Borderless`), `label_visibility`, `radius`, and content
+| `Ui.file_button` | System file picker | Title, `on_files`, and optional `selection`, `filters`, `enabled`, `icon`, `emphasis`, and `tooltip`
+| `Ui.folder_button` | System folder picker | Title, `on_folder`, and optional `enabled`, `icon`, `emphasis`, and `tooltip`
+| `Ui.list_view` | Single-selection report | `label`, `columns` (`Auto`, `Fixed`, `Fill`, `Weighted`, `align`, `numerals`), rows, `selected`, handlers, optional `sort`, `density`, `height`, and `label_visibility`
+| `Ui.data_grid` | Editable report grid | `label`, `columns`, table rows, optional `sort`, `density`, `height`, `on_paste`, and `label_visibility`
 | `Ui.asset_image` | Packaged image | Asset path, `description`, `width`, `height` and optional `fit`
 | `Ui.image` | Raster image | Raster source signal, `description`, `width`, `height` and optional `fit`
 | `Ui.shader_view` | Shader-drawn surface | Packaged pixel shader, `description`, size, optional textures and parameter signals
@@ -236,8 +252,14 @@ descendant has no visible selection until it is revealed again.
 [#tabs]
 === Tabs
 
-`Ui.tabs(props, tabs, page)` displays a native tab strip above the active
-page. Make each tab with `Ui.tab(key, label)`, or fixed tabs from a
+`Ui.tabs(props, tabs, page)` displays a Fluent tab strip above the active
+page (using native styling in contrast themes). Set `style` to `Underline`
+(default, with an accent active indicator bar) or `Segmented` (pill tray).
+Set `label_visibility: AccessibleOnly` on `tabs`, `list_view`, `data_grid`,
+`tree_view`, or `file_drop_target` to keep the accessible name for screen
+readers and specs while hiding redundant visible label text. Make each tab
+with `Ui.tab(key, label)`, add an optional count badge or icon with
+`Ui.tab_with(key, label, { badge, icon })`, or build fixed tabs from a
 `List(Ui.Choice)` with `Ui.tab_list(choices)`. A tab's key is fixed for
 the strip's lifetime, and a change of its label signal renames that tab in
 place. Use at least one tab with a unique key and supply one of those keys
@@ -253,14 +275,21 @@ space while idle. With client-area animation disabled, an indeterminate
 indicator displays steady busy text.
 
 `Ui.file_drop_target(props, content)` accepts an Explorer file drop over
-its frame or content. A drop over nested targets goes to the innermost
+its frame or content, highlighting in the window accent when files are
+dragged over it. The default `style: DropZone` renders a rounded dashed
+drop surface (`radius` defaults to 8 DIP). Use `style: Borderless` (often
+with `label_visibility: AccessibleOnly`) to wrap an existing panel or table
+without extra padding or visible framing while still showing a subtle accent
+highlight ring on drag-over. A drop over nested targets goes to the innermost
 target. Its `on_files` handler receives the same file capabilities and
 refusal count as the file picker. Keep a file picker in the area so users
 can also open files with the keyboard.
 
 The Windows Open dialog binds each accepted file to a read handle before
-it closes. A multi-file confirmation delivers its files and refusal count
-in one event. Cancelling leaves the app's selection alone.
+it closes. Pass `filters` (`List(Ui.FileFilter)`, each with a `label` and
+`extensions` without leading dots) on `Ui.file_button` to narrow the native
+Windows file-type filter. A multi-file confirmation delivers its files and
+refusal count in one event. Cancelling leaves the app's selection alone.
 Reads, hashes, image decoding, and export use the held file even if its
 name changes. Windows may still allow another program to edit that file
 in place.
@@ -275,14 +304,30 @@ leaves existing files alone. Save As supports ordinary files in
 drive-letter paths and refuses reparse points and multiply linked targets.
 
 `Ui.folder_button` delivers either `FolderChosen(folder)` or
-`FolderRefused(Unavailable)`. The picker retains the chosen directory
-before it closes. Cancelling keeps the previous selection. Use
-`folder.name()` for display and `folder.files({})` in an engine request to obtain up to 16 immediate
-ordinary files. Set `limit` to request fewer. Results are ordered by
-UTF-16 filename and report a partial listing when the scan or result
-limit is reached or an entry is skipped. Enumeration skips subdirectories
-and reports reparse points as skipped entries. The returned files support
-reading, hashing, and saving a copy. The host keeps their paths private.
+`FolderRefused(Unavailable)`. Toolbar actions, menus, and keyboard shortcuts
+can also open the native pickers programmatically with `Files.pick_files`
+and `Files.pick_folder`. The picker retains the chosen directory before it
+closes. Cancelling keeps the previous selection. Use `folder.name()` for
+display and:
+
+* `folder.files({ limit, after })` to list up to 256 immediate ordinary files
+  per page in UTF-16 filename order (default `limit: 16`), resuming with
+  `after: After(last_name)`.
+* `folder.children({ limit, after })` to list both immediate ordinary files
+  (`ChildFile`) and subdirectories (`ChildFolder`), up to 256 per page
+  (default `limit: 64`).
+* `folder.subdirectory(rel_path)` and `folder.file(rel_path)` to open nested
+  subdirectories or files relative to the held folder handle, rejecting
+  traversal segments (`..`), invalid Windows names, and reparse points.
+* `folder.create_dir`, `folder.write_bytes`, `folder.write_file`,
+  `folder.copy_file`, `folder.rename_file`, and `folder.delete_file` for
+  scoped in-place directory writes anchored to the held folder handle with
+  explicit `on_conflict` (`Overwrite` or `FailIfExists`).
+* `folder.path()` / `Files.file_path(file)` to query the native filesystem
+  path when backed by disk, `folder.bookmark()` / `Files.open_bookmark` to
+  persist and reopen folder capabilities across sessions, and
+  `Files.open_folder_at` / `Files.open_file_at` to open local drive or UNC
+  paths directly.
 
 [#toolbar]
 == Command toolbars
@@ -309,17 +354,24 @@ Windows displays the image at the appropriate size for the window DPI.
 [#list-view]
 == Report lists
 
-Use `Ui.list_view(props, rows)` to display records with native headers and
+Use `Ui.list_view(props, rows)` to display records with Fluent headers and
 single-row selection. Define `columns` with unique nonempty `key` values
 and a `heading` for each. The default width, `Auto`, measures the heading
 and mounted cells and clamps the result to 48–360 device-independent pixels.
-Use `Fixed(width)` for a positive width in device-independent pixels.
+Use `Fixed(width)` for a positive width in device-independent pixels, or
+`Fill` / `Weighted(weight)` to distribute remaining client width proportionally
+across flex columns with no trailing header gap. Set `density` to `Compact`
+(24 DIP), `Standard` (34 DIP, default), or `Comfortable` (42 DIP).
 The list scrolls independently. Set `visible_rows` to budget space for
 1–64 rows. The default is eight.
 
 Build rows with `Ui.list_row({ key }, cells)` and
-`Ui.list_cell(value, { column })`. Give each row a stable, unique, nonempty
-key and one cell per column. The column key determines where the cell appears.
+`Ui.list_cell(value, { column, tone, presentation })`. Give each row a
+stable, unique, nonempty key and one cell per column. The column key
+determines where the cell appears. Optional `tone` (`Primary`, `Secondary`,
+`Accent`, `Positive`, `Warning`, `Critical`) and `presentation` (`Plain` or
+`Pill` badge) signals style individual cells in both `list_view` and
+`data_grid` while preserving WCAG AA text contrast in light and dark modes.
 For dynamic rows, pass the element produced by `Engine.each` or
 `Engine.table_view` in the list's child array.
 
@@ -455,12 +507,16 @@ Win.Ui.window(
   also use `surface`.
 * `caption` is `SystemCaption`, `AccentCaption` or `CustomCaption(rgb)`
   for the title bar. Windows 11 draws a custom caption.
+* `font` is `SystemFont` or `PackagedFont(PackagedFontProps)` to apply a
+  packaged static TrueType face across interactive controls and default text
+  labels (with automatic fallback to Segoe UI if unavailable, and `Monospace`
+  preserving Consolas).
 
 The host derives tints, outlines and secondary and accent text from these
-colors. Text keeps at least 4.5:1 contrast and outlines 3:1, whatever
-colors the app supplies. Owned dialogs inherit their window's appearance.
-Windows contrast themes use the system colors and ignore the scheme,
-palette and caption.
+colors. Text keeps at least 4.5:1 contrast and interactive outlines 3:1,
+whatever colors the app supplies. Owned dialogs inherit their window's
+appearance. Windows contrast themes use the system colors and ignore the
+scheme, palette and caption.
 
 `Ui.toggle_switch` draws a 40×20 DIP switch. When on, its track fills with
 the accent at 3:1 or better against the background. When off, it is outlined
@@ -468,15 +524,21 @@ in the secondary tone. It mirrors right to left and uses system colors in
 contrast themes. Narrators read a check box with the Toggle pattern, and
 specs find it with `toggle-switch`.
 
-Set `emphasis: Accent` on `Ui.button` for the primary action. It stays a
-native push button, so focus, Enter and narrators behave as before, but
-draws a 4 DIP rounded accent fill with black or white text at 4.5:1, and
-lighter hover and pressed fills. `emphasis` defaults to `Standard`.
+Push buttons (`Ui.button`, `Ui.file_button`, `Ui.folder_button`, and
+`Ui.copy_button`) share unified Fluent 4 DIP rounded styling in both light
+and dark modes (keeping native drawing in contrast themes). Set `emphasis`
+to `Standard` (default elevated surface), `Accent` (primary action filled
+with the window accent), or `Subtle` (quiet borderless action with rounded
+hover pill). Literal `&` characters in button, checkbox, radio, and drop-target
+captions are escaped automatically so they display as `&` rather than being
+swallowed as Win32 mnemonics. `Ui.toolbar` draws matching 4 DIP rounded
+hover/pressed pills for both icon and text-only commands.
 
 Lists, list boxes, trees, grids and dropdowns select rows in the accent
-when the app sets an accent or palette. A focused list fills selected
-rows with the accent at 3:1 against the field, and an unfocused list uses
-a muted mix. Other windows keep the system selection.
+when the app sets an accent or palette. Report tables (`Ui.list_view` and
+`Ui.data_grid`) draw Fluent headers, row dividers, hover highlights, rounded
+accent-bar row selection, semantic cell tones, and pill badges in both light
+and dark modes. Other windows keep the system selection.
 
 Sliders and progress bars draw a Fluent track, an accent fill and a round
 slider thumb unless the window uses the light system palette. Progress
@@ -491,19 +553,28 @@ In dark windows, stock controls use the Windows dark control themes.
 Date picker calendars and toolbar icons keep their light drawing, and
 other controls may differ from the native dark style.
 
-`Ui.text_with` defaults to `Body` style, `PrimaryText` tone and `Start`
-alignment. Other styles are `Caption`, `Heading`, `Title`, `Display` and
-`Monospace`. `SecondaryText` de-emphasizes supporting labels, and
-`AccentText` draws from the window accent with a readable foreground.
-Alignment can be `Start`, `Center` or `End`. Start and end follow the
-interface reading direction. Text wraps by default. Use `EllipsizeEnd`
-for a single line that retains its full accessible caption.
+`Ui.text_with` defaults to `Body` style, `PrimaryText` tone, `Start`
+alignment and `Natural` width. Other styles are `Caption`, `Heading`,
+`Title`, `Display` and `Monospace`. Additional tones are `SecondaryText`,
+`AccentText`, `PositiveText`, `WarningText`, and `CriticalText`, all
+contrast-checked against the enclosing surface. Alignment can be `Start`,
+`Center` or `End`. Start and end follow the interface reading direction.
+Text wraps by default. Use `EllipsizeEnd` for a single line that retains
+its full accessible caption, and `width: Fill` to stretch text across
+remaining horizontal space inside an `hstack`.
 
 `Ui.panel(props, content)` defaults to `Inset` surface, `NoBorder`,
-12 DIP of padding and `Natural` width. Use `AccentTint` for a tinted
-surface, `Outline` for a border, and `Fill` for the width available after
-fixed-width siblings and gaps. A panel uses a single element as its
-content. Use a stack inside it to group several controls.
+`radius: 0`, 12 DIP of padding and `Natural` width. Use `Elevated` for a
+lifted card surface with subtle elevation shadow, `AccentTint` for a tinted
+surface, `Transparent` to pass the parent surface through, `Subtle` for a
+decorative hairline border, `Outline` for a 3:1 contrast border, `radius`
+(in DIP, e.g. `6` or `8`) for antialiased rounded corners, and `Fill` for
+the width available after fixed-width siblings and gaps. A panel uses a
+single element as its content. Use a stack inside it to group several controls.
+
+`Ui.shader_view` accepts either a fixed DIP width (e.g. `width: 300` or
+`Fixed(n)`) or `width: Fill` to track available horizontal width on window
+resize.
 
 Counter keeps the default Windows look with a `Display` value in an
 `Inset` card. Reading List and Todos each define a palette, accent and
@@ -550,8 +621,9 @@ selected face against the file and uses the system role when the face
 cannot be loaded or selected, or when the text needs complex shaping or
 glyphs the packaged face lacks. Use a Windows system role for text
 that regularly mixes scripts. The native label retains its full text as
-its accessible name. Editors, commands, and other native controls keep
-their system fonts.
+its accessible name. To apply a packaged font across interactive controls as
+well, set `font` on `Ui.AppearanceProps` (with safe Segoe UI fallback if the
+asset cannot be loaded).
 
 The ordinary build, ZIP, and MSI asset flow carries the font. Check that
 its license permits redistribution and keep the license text alongside

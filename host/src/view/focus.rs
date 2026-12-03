@@ -33,7 +33,12 @@ impl Surface {
             .filter(|view| {
                 matches!(
                     view.kind,
-                    Control::Button | Control::FileButton | Control::FolderButton
+                    Control::Button
+                        | Control::MenuButton
+                        | Control::FileButton
+                        | Control::FolderButton
+                        | Control::Link
+                        | Control::Expander
                 )
             })
             .unwrap_or(default);
@@ -44,13 +49,31 @@ impl Surface {
         let Some(view) = self.key(handle).and_then(|key| self.views.get_mut(&key)) else {
             return;
         };
-        if view.kind == Control::TextArea
-            && !composing(handle)
-            && (view.force_pending || !edit_is_active(handle))
-        {
-            view.force_pending = false;
-            view.write_edit(&view.props.caption);
+        if composing(handle) {
+            return;
         }
+        if let Some(editor) = &mut view.civil_edit {
+            editor.settle(handle);
+            return;
+        }
+        match view.kind {
+            Control::TextArea if view.force_pending || !edit_is_active(handle) => {
+                view.force_pending = false;
+                view.write_edit(&view.props.caption);
+            }
+            Control::Edit | Control::SearchBox if view.force_pending => {
+                view.force_pending = false;
+                view.write_edit(&view.props.caption);
+                if let Some(search) = &mut view.search_box {
+                    search.set_has_text(!window_text(handle).is_empty());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn input_eligible(&self, handle: HWND) -> bool {
+        self.focus_eligible(handle)
     }
     /// The focused control and its key, cheaply.
     pub(super) fn focused(&self) -> Option<(HWND, Key)> {
@@ -343,7 +366,8 @@ pub(super) unsafe extern "system" fn edit_subclass(
             RemoveWindowSubclass(hwnd, Some(edit_subclass), id);
         }
         let result = DefSubclassProc(hwnd, message, wparam, lparam);
-        if multiline != 0 && matches!(message, WM_KILLFOCUS | WM_IME_ENDCOMPOSITION) {
+        let _ = multiline;
+        if matches!(message, WM_KILLFOCUS | WM_IME_ENDCOMPOSITION) {
             PostMessageW(GetParent(hwnd), APPLY_PENDING_EDIT, 0, hwnd as LPARAM);
         }
         result

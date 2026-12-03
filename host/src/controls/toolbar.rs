@@ -9,6 +9,7 @@ struct Item {
     title: String,
     enabled: bool,
     icon: String,
+    tooltip: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +86,7 @@ impl Commands {
 #[cfg(windows)]
 mod native {
     use super::{Commands, Entry, Item, Key, Result};
-    use crate::controls::command_icon::Images;
+    use crate::controls::command_icon::{CommandIconSpec, Images, parse_command_icon};
     use crate::layout::scale;
     use crate::win32::{addr_of as address, wide};
     use crate::wire::enabled_flag;
@@ -94,6 +95,7 @@ mod native {
     use std::path::Path;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
+    use windows_sys::Win32::Graphics::Gdi::HFONT;
     use windows_sys::Win32::UI::Controls::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClientRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOZORDER, SendMessageW,
@@ -109,19 +111,41 @@ mod native {
     struct ToolbarIcons {
         names: BTreeSet<String>,
         dpi: u32,
+        font_key: usize,
         indices: BTreeMap<String, i32>,
         list: Option<Images>,
     }
 
     impl ToolbarIcons {
-        fn sync(&mut self, hwnd: HWND, entries: &[Entry], assets: &Path, dpi: u32) -> bool {
+        fn sync(
+            &mut self,
+            hwnd: HWND,
+            entries: &[Entry],
+            assets: &Path,
+            dpi: u32,
+            icon_font: Option<HFONT>,
+        ) -> bool {
+            let font_key = icon_font.map_or(0, |font| font as usize);
+            let mut glyph_map = BTreeMap::new();
+            for entry in entries {
+                if entry.item.key.is_some()
+                    && let CommandIconSpec::Glyph(ch) = parse_command_icon(&entry.item.icon)
+                    && icon_font.is_some()
+                {
+                    glyph_map.insert(entry.id, ch);
+                }
+            }
+            crate::theme::set_toolbar_glyphs(hwnd, glyph_map, icon_font);
+
             let names = entries
                 .iter()
                 .map(|entry| &entry.item.icon)
                 .filter(|name| !name.is_empty())
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            if names == self.names && (names.is_empty() || dpi == self.dpi) {
+            if names == self.names
+                && (names.is_empty() || (dpi == self.dpi && font_key == self.font_key))
+            {
                 return false;
             }
             let mut indices = BTreeMap::new();
@@ -129,9 +153,26 @@ mod native {
                 .then(|| Images::new(dpi, names.len() as i32))
                 .flatten()
                 .filter(|list| {
+                    let mut blank_slot = None;
                     for name in &names {
-                        if let Some(index) = list.add(assets, name, dpi) {
-                            indices.insert(name.clone(), index);
+                        match parse_command_icon(name) {
+                            CommandIconSpec::None => {}
+                            CommandIconSpec::Asset(path) => {
+                                if let Some(index) = list.add(assets, path, dpi) {
+                                    indices.insert(name.clone(), index);
+                                }
+                            }
+                            CommandIconSpec::Glyph(_) if icon_font.is_some() => {
+                                let slot = blank_slot.or_else(|| {
+                                    let slot = list.add_blank();
+                                    blank_slot = slot;
+                                    slot
+                                });
+                                if let Some(index) = slot {
+                                    indices.insert(name.clone(), index);
+                                }
+                            }
+                            CommandIconSpec::Glyph(_) => {}
                         }
                     }
                     !indices.is_empty()
@@ -145,6 +186,7 @@ mod native {
             }
             self.names = names;
             self.dpi = dpi;
+            self.font_key = font_key;
             self.indices = indices;
             self.list = list;
             true
@@ -174,9 +216,10 @@ mod native {
             key: Key,
             assets: &Path,
             dpi: u32,
+            icon_font: Option<HFONT>,
         ) -> Result<()> {
             let desired = self.commands.project(read(tree, key)?)?;
-            let images_changed = self.icons.sync(hwnd, &desired, assets, dpi);
+            let images_changed = self.icons.sync(hwnd, &desired, assets, dpi, icon_font);
             if !images_changed && desired == self.commands.mounted {
                 return Ok(());
             }
@@ -267,6 +310,13 @@ mod native {
                 .map(|entry| entry.id)
         }
 
+        pub(crate) fn tooltip(&self, id: u16) -> Option<&str> {
+            self.commands
+                .entry(id)
+                .map(|entry| entry.item.tooltip.as_str())
+                .filter(|tip| !tip.is_empty())
+        }
+
         pub(crate) fn text(&self, hwnd: HWND, id: u16) -> Option<String> {
             let length = send(hwnd, TB_GETBUTTONTEXTW, usize::from(id), 0);
             let length = usize::try_from(length).ok()?;
@@ -320,6 +370,7 @@ mod native {
                     title: String::new(),
                     enabled: false,
                     icon: String::new(),
+                    tooltip: String::new(),
                 },
                 "ui-toolbar-button" => {
                     let logical = child.attr("command-key").unwrap_or("");
@@ -340,6 +391,7 @@ mod native {
                         title,
                         enabled: child.attr("enabled").is_none_or(enabled_flag),
                         icon: child.attr("command-icon").unwrap_or("").into(),
+                        tooltip: child.attr("tooltip").unwrap_or("").into(),
                     }
                 }
                 _ => return Err(format!("{tag} is not a toolbar item")),
@@ -420,6 +472,7 @@ mod tests {
             title: title.into(),
             enabled,
             icon: String::new(),
+            tooltip: String::new(),
         }
     }
 

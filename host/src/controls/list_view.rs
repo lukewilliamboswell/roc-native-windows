@@ -1,15 +1,247 @@
 //! The report projection keeps native indices private and uses Roc keys for identity.
 
 use crate::Result;
+use crate::layout::scale;
 use crate::wire::{Key, Kind, Node, Tree};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+
+pub(crate) const AUTO_CAP_DIP: i32 = 360;
+pub(crate) const MIN_COLUMN_DIP: i32 = 48;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnWidth {
+    Auto,
+    Fixed(u32),
+    /// Flex column with positive relative weight (`Fill` => `Fill(1)`).
+    Fill(u32),
+}
+
+impl ColumnWidth {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "fill" => Ok(Self::Fill(1)),
+            _ if value.starts_with("fill:") => {
+                let weight = value[5..].parse::<u32>().ok().filter(|&w| w > 0).ok_or(
+                    "report column width must be Auto, Fill, Weighted(>0), or a positive DIP value",
+                )?;
+                Ok(Self::Fill(weight))
+            }
+            _ => {
+                let dip = value.parse::<u32>().ok().filter(|&dip| dip > 0).ok_or(
+                    "report column width must be Auto, Fill, Weighted(>0), or a positive DIP value",
+                )?;
+                Ok(Self::Fixed(dip))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_fill(self) -> bool {
+        matches!(self, Self::Fill(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RowDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl RowDensity {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("compact") => Self::Compact,
+            Some("comfortable") => Self::Comfortable,
+            _ => Self::Standard,
+        }
+    }
+
+    pub(crate) fn row_dip(self) -> i32 {
+        match self {
+            Self::Compact => 24,
+            Self::Standard => 34,
+            Self::Comfortable => 42,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CellTone {
+    #[default]
+    Primary,
+    Secondary,
+    Accent,
+    Positive,
+    Warning,
+    Critical,
+}
+
+impl CellTone {
+    #[cfg(windows)]
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Primary,
+        Self::Secondary,
+        Self::Accent,
+        Self::Positive,
+        Self::Warning,
+        Self::Critical,
+    ];
+
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("secondary") => Self::Secondary,
+            Some("accent") => Self::Accent,
+            Some("positive") => Self::Positive,
+            Some("warning") => Self::Warning,
+            Some("critical") => Self::Critical,
+            _ => Self::Primary,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CellStyle {
+    pub(crate) tone: CellTone,
+    pub(crate) pill: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) type TableStyles = Rc<RefCell<Vec<Vec<CellStyle>>>>;
+
+/// Compute pixel widths for every column, distributing remaining client width
+/// proportionally across any `Fill`/`Weighted` columns so the total fills
+/// `client_width` with zero trailing empty header stub.
+pub(crate) fn compute_column_widths(
+    specs: &[ColumnWidth],
+    auto_widths: &[i32],
+    client_width: Option<i32>,
+    dpi: u32,
+) -> Vec<i32> {
+    let min_px = scale(dpi, MIN_COLUMN_DIP).max(1);
+    let cap_px = scale(dpi, AUTO_CAP_DIP).max(min_px);
+    let mut widths = vec![0i32; specs.len()];
+    let mut flex = Vec::new();
+    let mut non_flex_sum: i64 = 0;
+
+    for (index, &spec) in specs.iter().enumerate() {
+        match spec {
+            ColumnWidth::Fixed(dip) => {
+                let px = scale(dpi, dip.min(32767) as i32);
+                widths[index] = px;
+                non_flex_sum += i64::from(px);
+            }
+            ColumnWidth::Auto => {
+                let px = auto_widths
+                    .get(index)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(min_px, cap_px);
+                widths[index] = px;
+                non_flex_sum += i64::from(px);
+            }
+            ColumnWidth::Fill(weight) => {
+                flex.push((index, u64::from(weight.max(1))));
+            }
+        }
+    }
+
+    if flex.is_empty() {
+        return widths;
+    }
+
+    let Some(client) = client_width.filter(|&w| w > 0) else {
+        for (index, _) in flex {
+            widths[index] = min_px;
+        }
+        return widths;
+    };
+
+    let remaining = (i64::from(client) - non_flex_sum).max(0);
+    let min_i64 = i64::from(min_px);
+    if remaining <= (flex.len() as i64) * min_i64 {
+        for (index, _) in flex {
+            widths[index] = min_px;
+        }
+        return widths;
+    }
+
+    let mut active = flex;
+    let mut pool = remaining;
+    loop {
+        let total_weight: u64 = active.iter().map(|&(_, weight)| weight).sum();
+        let mut pinned = false;
+        let mut next_active = Vec::with_capacity(active.len());
+        for (index, weight) in active {
+            let share = (i128::from(pool) * i128::from(weight) / i128::from(total_weight)) as i64;
+            if share < min_i64 {
+                widths[index] = min_px;
+                pool -= min_i64;
+                pinned = true;
+            } else {
+                next_active.push((index, weight));
+            }
+        }
+        if !pinned || next_active.is_empty() {
+            let total_weight: u64 = next_active.iter().map(|&(_, weight)| weight).sum();
+            let last_pos = next_active.len().saturating_sub(1);
+            let mut assigned: i64 = 0;
+            for (pos, (index, weight)) in next_active.into_iter().enumerate() {
+                let share = if pos == last_pos {
+                    pool - assigned
+                } else {
+                    (i128::from(pool) * i128::from(weight) / i128::from(total_weight)) as i64
+                };
+                widths[index] = share.clamp(min_i64, i64::from(i32::MAX)) as i32;
+                assigned += share;
+            }
+            break;
+        }
+        active = next_active;
+    }
+
+    widths
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ColumnAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+impl ColumnAlign {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("center") => Self::Center,
+            Some("end") => Self::End,
+            _ => Self::Start,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Column {
     pub(crate) key: String,
     pub(crate) heading: String,
-    /// A fixed width in DIPs. None measures the heading and mounted cells.
-    pub(crate) fixed_width: Option<u32>,
+    pub(crate) width: ColumnWidth,
+    pub(crate) align: ColumnAlign,
+    pub(crate) tabular: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +249,7 @@ pub(crate) struct Row {
     pub(crate) key: String,
     pub(crate) mount: Key,
     pub(crate) cells: Vec<String>,
+    pub(crate) styles: Vec<CellStyle>,
     pub(crate) mounted: Vec<Key>,
 }
 
@@ -59,18 +292,15 @@ impl Report {
                     if by_key.insert(key_value, columns.len()).is_some() {
                         return Err(format!("duplicate report column {key_value:?}"));
                     }
-                    let fixed_width = match node.attr("list-width").unwrap_or("auto") {
-                        "auto" => None,
-                        value => {
-                            Some(value.parse::<u32>().ok().filter(|&value| value > 0).ok_or(
-                                "report column width must be Auto or a positive DIP value",
-                            )?)
-                        }
-                    };
+                    let width = ColumnWidth::parse(node.attr("list-width").unwrap_or("auto"))?;
+                    let align = ColumnAlign::parse(node.attr("list-align"));
+                    let tabular = node.attr("list-numerals") == Some("tabular");
                     columns.push(Column {
                         key: key_value.into(),
                         heading: caption(tree, key)?,
-                        fixed_width,
+                        width,
+                        align,
+                        tabular,
                     });
                     column_mounts.push(key);
                 }
@@ -130,33 +360,43 @@ fn read_row(
         if tag != cell_tag {
             return Err(format!("report row {key_value:?} contains {tag}"));
         }
-        let column = item_key(tree.node(cell))?;
+        let cell_node = tree.node(cell);
+        let column = item_key(cell_node)?;
         let &index = by_key
             .get(column)
             .ok_or_else(|| format!("report row {key_value:?} names unknown column {column:?}"))?;
-        if cells[index].replace((caption(tree, cell)?, cell)).is_some() {
+        let style = CellStyle {
+            tone: CellTone::parse(cell_node.attr("cell-tone")),
+            pill: cell_node.attr("cell-presentation") == Some("pill"),
+        };
+        if cells[index]
+            .replace((caption(tree, cell)?, style, cell))
+            .is_some()
+        {
             return Err(format!(
                 "report row {key_value:?} repeats column {column:?}"
             ));
         }
     }
-    let cells = cells
-        .into_iter()
-        .zip(columns)
-        .map(|(value, column)| {
-            value.ok_or_else(|| {
-                format!(
-                    "report row {key_value:?} is missing column {:?}",
-                    column.key
-                )
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let (cells, mounted) = cells.into_iter().unzip();
+    let mut text_cells = Vec::with_capacity(columns.len());
+    let mut styles = Vec::with_capacity(columns.len());
+    let mut mounted = Vec::with_capacity(columns.len());
+    for (value, column) in cells.into_iter().zip(columns) {
+        let (text, style, cell) = value.ok_or_else(|| {
+            format!(
+                "report row {key_value:?} is missing column {:?}",
+                column.key
+            )
+        })?;
+        text_cells.push(text);
+        styles.push(style);
+        mounted.push(cell);
+    }
     Ok(Row {
         key: key_value,
         mount: key,
-        cells,
+        cells: text_cells,
+        styles,
         mounted,
     })
 }
@@ -427,8 +667,8 @@ pub(crate) use super::collection::increasing;
 mod native {
     use super::super::collection::{Delta, child_of, common_ends};
     use super::{
-        Change, Column, Key, Kind, Report, Result, Row, Tree, check_size, plan_update, read_row,
-        tags,
+        Change, Column, ColumnAlign, Key, Kind, Report, Result, Row, RowDensity, TableStyles, Tree,
+        check_size, compute_column_widths, plan_update, read_row, tags,
     };
     use crate::layout::scale;
     use crate::win32::{addr_of, text_width, wide};
@@ -438,12 +678,21 @@ mod native {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{GetDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SelectObject};
     use windows_sys::Win32::UI::Controls::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SendMessageW, WM_SETREDRAW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, SendMessageW, WM_SETREDRAW,
+    };
 
-    pub(crate) const ROW_DIP: i32 = 24;
-    pub(crate) const HEADER_DIP: i32 = 26;
-    pub(crate) const AUTO_CAP_DIP: i32 = 360;
-    const MIN_COLUMN_DIP: i32 = 48;
+    pub(crate) const HEADER_DIP: i32 = 32;
+
+    #[cfg(test)]
+    thread_local! {
+        static LIVE_IMAGELISTS: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_imagelist_count() -> isize {
+        LIVE_IMAGELISTS.with(std::cell::Cell::get)
+    }
 
     /// A report change ready to apply: the rows that replace a range of the
     /// mounted rows, and rows read again where they stand.
@@ -479,6 +728,8 @@ mod native {
         /// Where the controlled row was, as a hint for finding it again.
         controlled_at: Option<usize>,
         widths: Vec<i32>,
+        /// Client width last used for flex column distribution.
+        last_client_width: Option<i32>,
         measured: Measured,
         /// Each mounted row's index by its element.
         rows_at: HashMap<Key, usize>,
@@ -490,6 +741,34 @@ mod native {
         /// The header item that shows a sort arrow, and whether it points
         /// up (ascending).
         sort: Option<(usize, bool)>,
+        /// Active row density.
+        density: RowDensity,
+        /// Last `(density, dpi)` applied to the row-height image list.
+        density_applied: Option<(RowDensity, u32)>,
+        /// Owned 1px-wide image list controlling `LVS_REPORT` row height.
+        row_height_imagelist: Option<HIMAGELIST>,
+        /// Per-row, per-column cell styles shared with custom draw.
+        styles: TableStyles,
+        /// HWND where `styles` is currently registered.
+        styles_hwnd: Option<HWND>,
+        /// Last RTL setting applied to column and header alignment flags.
+        rtl: bool,
+    }
+
+    impl Drop for ListView {
+        fn drop(&mut self) {
+            if let Some(hwnd) = self.styles_hwnd.take() {
+                crate::theme::set_list_styles(hwnd, None);
+                crate::theme::set_list_tabular(hwnd, Vec::new());
+            }
+            if let Some(himl) = self.row_height_imagelist.take() {
+                // SAFETY: `ListView` owns this image list (`LVS_SHAREIMAGELISTS` keeps
+                // ComCtl32 from destroying it on `WM_DESTROY`).
+                unsafe { ImageList_Destroy(himl) };
+                #[cfg(test)]
+                LIVE_IMAGELISTS.with(|count| count.set(count.get() - 1));
+            }
+        }
     }
 
     /// Text widths kept in step with the mounted rows, so a change measures
@@ -498,10 +777,10 @@ mod native {
     struct Measured {
         /// The font and DPI the widths were measured with.
         font: Option<(usize, u32)>,
-        /// Each auto column's heading width; 0 for fixed columns.
+        /// Each auto column's heading width; 0 for fixed and fill columns.
         headings: Vec<i32>,
         /// Each row's auto column cell widths, in native order; 0 for fixed
-        /// columns.
+        /// and fill columns.
         rows: Vec<Vec<i32>>,
         /// For each column, how many cells have each width.
         columns: Vec<BTreeMap<i32, usize>>,
@@ -551,7 +830,7 @@ mod native {
             }
         }
 
-        fn width(&mut self, text: &str) -> Result<i32> {
+        fn width(&mut self, text: &str, tabular: bool) -> Result<i32> {
             if self.dc.is_null() {
                 // SAFETY: This window lives on the calling thread. The font
                 // outlives the measurement and drop restores the original.
@@ -563,17 +842,33 @@ mod native {
                     self.original = SelectObject(self.dc, self.font);
                 }
             }
-            Ok(text_width(self.dc, text))
+            Ok(if tabular {
+                crate::style::native::tabular_text_width(self.dc, text)
+            } else {
+                text_width(self.dc, text)
+            })
         }
 
-        /// Each auto column's cell width in `row`, and 0 for fixed columns.
-        fn row(&mut self, columns: &[Column], row: &Row) -> Result<Vec<i32>> {
+        fn cell_width(&mut self, text: &str, pill: bool, tabular: bool, dpi: u32) -> Result<i32> {
+            let width = self.width(text, tabular)?;
+            Ok(if pill {
+                width.saturating_add(scale(dpi, 16))
+            } else {
+                width
+            })
+        }
+
+        /// Each auto column's cell width in `row`, and 0 for fixed and fill columns.
+        fn row(&mut self, columns: &[Column], row: &Row, dpi: u32) -> Result<Vec<i32>> {
             columns
                 .iter()
-                .zip(&row.cells)
-                .map(|(column, text)| match column.fixed_width {
-                    Some(_) => Ok(0),
-                    None => self.width(text),
+                .enumerate()
+                .map(|(index, column)| {
+                    if !column.width.is_auto() {
+                        return Ok(0);
+                    }
+                    let pill = row.styles.get(index).is_some_and(|style| style.pill);
+                    self.cell_width(&row.cells[index], pill, column.tabular, dpi)
                 })
                 .collect()
         }
@@ -600,6 +895,35 @@ mod native {
                 styles as usize,
                 styles as isize,
             );
+            let header = send(hwnd, LVM_GETHEADER, 0, 0) as HWND;
+            if !header.is_null() {
+                crate::theme::attach_header(header);
+            }
+        }
+
+        /// Apply the configured row density via an owned 1px-wide small image list.
+        pub(crate) fn sync_density(&mut self, hwnd: HWND, dpi: u32, density: RowDensity) -> bool {
+            self.density = density;
+            if self.density_applied == Some((density, dpi)) {
+                return false;
+            }
+            let row_px = scale(dpi, density.row_dip()).max(1);
+            // SAFETY: Create a private 1px-wide image list whose height controls LVS_REPORT row height.
+            let next = unsafe { ImageList_Create(1, row_px, ILC_COLOR32, 1, 0) };
+            if next == 0 {
+                return false;
+            }
+            #[cfg(test)]
+            LIVE_IMAGELISTS.with(|count| count.set(count.get() + 1));
+            send(hwnd, LVM_SETIMAGELIST, LVSIL_SMALL as usize, next);
+            if let Some(old) = self.row_height_imagelist.replace(next) {
+                // SAFETY: `old` is detached from `hwnd` and owned by `ListView`.
+                unsafe { ImageList_Destroy(old) };
+                #[cfg(test)]
+                LIVE_IMAGELISTS.with(|count| count.set(count.get() - 1));
+            }
+            self.density_applied = Some((density, dpi));
+            true
         }
 
         /// Read the report under `key` and project it, reading only the
@@ -614,6 +938,8 @@ mod native {
             key: Key,
             delta: Option<&Delta>,
         ) -> Result<()> {
+            let density = RowDensity::parse(tree.node(key).attr("row-density"));
+            self.sync_density(hwnd, dpi, density);
             let update = self.read(tree, key, false, delta)?;
             self.apply(hwnd, font, dpi, update, tree.node(key).attr("selected"))?;
             Ok(())
@@ -811,7 +1137,8 @@ mod native {
                 for (index, column) in desired.iter().enumerate() {
                     let mut heading = wide(&column.heading);
                     let mut native = LVCOLUMNW {
-                        mask: LVCF_TEXT,
+                        mask: LVCF_TEXT | LVCF_FMT,
+                        fmt: lv_align_fmt(column.align, self.rtl),
                         pszText: heading.as_mut_ptr(),
                         ..LVCOLUMNW::default()
                     };
@@ -819,14 +1146,38 @@ mod native {
                         return Err("could not insert a report column".into());
                     }
                 }
+                apply_column_alignments(hwnd, desired, self.rtl);
+                crate::theme::set_list_tabular(
+                    hwnd,
+                    desired.iter().map(|column| column.tabular).collect(),
+                );
                 self.items.rows.clear();
                 self.rows_at.clear();
                 self.keys.clear();
                 self.widths.clear();
+                self.last_client_width = None;
                 self.measured = Measured::default();
+                self.styles.borrow_mut().clear();
                 // New header items show no arrow.
                 self.sort = None;
                 (start, removed) = (0, 0);
+            }
+            if self.styles_hwnd != Some(hwnd) {
+                if let Some(previous) = self.styles_hwnd.replace(hwnd) {
+                    crate::theme::set_list_styles(previous, None);
+                    crate::theme::set_list_tabular(previous, Vec::new());
+                }
+                crate::theme::set_list_styles(hwnd, Some(self.styles.clone()));
+                if !replaced_columns {
+                    crate::theme::set_list_tabular(
+                        hwnd,
+                        self.items
+                            .columns
+                            .iter()
+                            .map(|column| column.tabular)
+                            .collect(),
+                    );
+                }
             }
             if let Some((columns, mounts)) = columns {
                 self.items.columns = columns;
@@ -846,6 +1197,18 @@ mod native {
                 .into_iter()
                 .map(|(index, row)| (index, std::mem::replace(&mut self.items.rows[index], row)))
                 .collect();
+            {
+                let mut published = self.styles.borrow_mut();
+                published.splice(
+                    start..start + removed,
+                    self.items.rows[start..start + inserted]
+                        .iter()
+                        .map(|row| row.styles.clone()),
+                );
+                for (index, _) in &rewritten {
+                    published[*index] = self.items.rows[*index].styles.clone();
+                }
+            }
             let plan = plan_update(old_len, start, &old_mid, &rewritten, &self.items.rows);
             self.index_rows(start, inserted, &old_mid, &rewritten);
             let moved = |index: i32| -> Option<usize> {
@@ -858,6 +1221,45 @@ mod native {
                     None
                 }
             };
+
+            // Track rows whose cell styles changed even if their text did not,
+            // so custom draw repaints updated tones/pills immediately.
+            let mut style_invalidations: Vec<usize> = Vec::new();
+            let mut pill_remeasure: Vec<(usize, usize)> = Vec::new();
+            let plan_touched_row = |target: usize| {
+                plan.iter().any(|change| match *change {
+                    Change::Clear => true,
+                    Change::Insert(row) | Change::Cell { row, .. } => row == target,
+                    Change::Delete(_) => false,
+                })
+            };
+            for (index, old) in &rewritten {
+                let current = &self.items.rows[*index];
+                if old.styles != current.styles {
+                    if !plan_touched_row(*index) {
+                        style_invalidations.push(*index);
+                    }
+                    for (column, (before, after)) in
+                        old.styles.iter().zip(&current.styles).enumerate()
+                    {
+                        if before.pill != after.pill
+                            && self.items.columns[column].width.is_auto()
+                            && old.cells[column] == current.cells[column]
+                        {
+                            pill_remeasure.push((*index, column));
+                        }
+                    }
+                }
+            }
+            if inserted == removed {
+                for (offset, old) in old_mid.iter().enumerate() {
+                    let index = start + offset;
+                    let current = &self.items.rows[index];
+                    if old.styles != current.styles && !plan_touched_row(index) {
+                        style_invalidations.push(index);
+                    }
+                }
+            }
 
             // Keep the measured widths in step with each native change, so
             // only written cells are measured again.
@@ -877,19 +1279,28 @@ mod native {
                     .rows
                     .splice(start..start + removed, std::iter::empty())
                     .collect();
-                let mut reusable: HashMap<&str, (&[String], Vec<i32>)> =
+                let mut reusable: HashMap<&str, (&Row, Vec<i32>)> =
                     HashMap::with_capacity(old_mid.len());
                 for (row, widths) in old_mid.iter().zip(old_mid_widths) {
                     for (column, &width) in widths.iter().enumerate() {
                         self.measured.forget(column, width);
                     }
-                    reusable.insert(row.key.as_str(), (row.cells.as_slice(), widths));
+                    reusable.insert(row.key.as_str(), (row, widths));
                 }
                 let mut new_mid_widths = Vec::with_capacity(inserted);
                 for row in &desired.rows[start..start + inserted] {
                     let widths = match reusable.remove(row.key.as_str()) {
-                        Some((cells, widths)) if cells == row.cells.as_slice() => widths,
-                        _ => measure.row(&desired.columns, row)?,
+                        Some((old, widths))
+                            if old.cells == row.cells
+                                && old
+                                    .styles
+                                    .iter()
+                                    .zip(&row.styles)
+                                    .all(|(a, b)| a.pill == b.pill) =>
+                        {
+                            widths
+                        }
+                        _ => measure.row(&desired.columns, row, dpi)?,
                     };
                     self.measured.count(&widths);
                     new_mid_widths.push(widths);
@@ -944,7 +1355,7 @@ mod native {
                         let row = &desired.rows[index];
                         insert(hwnd, index, row)?;
                         if incremental && !bulk_measure {
-                            let widths = measure.row(&desired.columns, row)?;
+                            let widths = measure.row(&desired.columns, row, dpi)?;
                             self.measured.count(&widths);
                             self.measured.rows.insert(index, widths);
                         }
@@ -954,9 +1365,18 @@ mod native {
                         set_cell(hwnd, row, column, text)?;
                         if incremental
                             && (!bulk_measure || !(start..start + inserted).contains(&row))
-                            && desired.columns[column].fixed_width.is_none()
+                            && desired.columns[column].width.is_auto()
                         {
-                            let width = measure.width(text)?;
+                            let pill = desired.rows[row]
+                                .styles
+                                .get(column)
+                                .is_some_and(|style| style.pill);
+                            let width = measure.cell_width(
+                                text,
+                                pill,
+                                desired.columns[column].tabular,
+                                dpi,
+                            )?;
                             let old =
                                 std::mem::replace(&mut self.measured.rows[row][column], width);
                             self.measured.forget(column, old);
@@ -965,8 +1385,34 @@ mod native {
                     }
                 }
             }
+            if incremental {
+                for &(row, column) in &pill_remeasure {
+                    let text = &desired.rows[row].cells[column];
+                    let pill = desired.rows[row]
+                        .styles
+                        .get(column)
+                        .is_some_and(|style| style.pill);
+                    let width =
+                        measure.cell_width(text, pill, desired.columns[column].tabular, dpi)?;
+                    let old = std::mem::replace(&mut self.measured.rows[row][column], width);
+                    self.measured.forget(column, old);
+                    *self.measured.columns[column].entry(width).or_default() += 1;
+                }
+            }
             drop(measure);
             drop(_redraw);
+
+            if !bulk_redraw {
+                for row in &style_invalidations {
+                    let mut rect = RECT {
+                        left: LVIR_BOUNDS as i32,
+                        ..RECT::default()
+                    };
+                    if send(hwnd, LVM_GETITEMRECT, *row, addr_of(&mut rect)) != 0 {
+                        crate::native::invalidate_rect(hwnd, &rect, false);
+                    }
+                }
+            }
 
             let rows = &self.items.rows;
             let keys = &self.keys;
@@ -993,7 +1439,7 @@ mod native {
             {
                 state(hwnd, index, LVIS_FOCUSED, LVIS_FOCUSED)?;
             }
-            if replaced_columns || !plan.is_empty() {
+            if replaced_columns || !plan.is_empty() || !pill_remeasure.is_empty() {
                 if incremental {
                     self.apply_widths(hwnd, dpi)?;
                 } else {
@@ -1009,7 +1455,7 @@ mod native {
                     || anchor as i32 != top_index
                     || plan.iter().any(|op| !matches!(op, Change::Cell { .. })))
             {
-                scroll_to(hwnd, anchor, dpi);
+                scroll_to(hwnd, anchor, dpi, self.density);
             }
             self.current = true;
             Ok(replaced_columns || !plan.is_empty())
@@ -1052,48 +1498,116 @@ mod native {
         pub(crate) fn row_index(&self, mount: Key) -> Option<usize> {
             self.rows_at.get(&mount).copied()
         }
-        /// Measure every heading and cell again, as after a font change.
+        /// Update RTL column and header alignment flags when the reading direction changes.
+        pub(crate) fn set_rtl(&mut self, hwnd: HWND, rtl: bool) {
+            if self.rtl == rtl {
+                return;
+            }
+            self.rtl = rtl;
+            if !self.items.columns.is_empty() {
+                apply_column_alignments(hwnd, &self.items.columns, rtl);
+                crate::native::invalidate(hwnd, false);
+            }
+        }
+
+        /// Measure every heading and cell again, as after a font or DPI change.
         pub(crate) fn measure(&mut self, hwnd: HWND, font: HFONT, dpi: u32) -> Result<()> {
+            self.sync_density(hwnd, dpi, self.density);
             let columns = &self.items.columns;
             let mut measure = Measure::new(hwnd, font);
             let mut measured = Measured {
                 font: Some((font as usize, dpi)),
                 headings: columns
                     .iter()
-                    .map(|column| match column.fixed_width {
-                        Some(_) => Ok(0),
-                        None => measure.width(&column.heading),
+                    .map(|column| {
+                        if column.width.is_auto() {
+                            measure.width(&column.heading, false)
+                        } else {
+                            Ok(0)
+                        }
                     })
                     .collect::<Result<_>>()?,
                 rows: Vec::with_capacity(self.items.rows.len()),
                 columns: vec![BTreeMap::new(); columns.len()],
             };
             for row in &self.items.rows {
-                let widths = measure.row(columns, row)?;
+                let widths = measure.row(columns, row, dpi)?;
                 measured.count(&widths);
                 measured.rows.push(widths);
             }
             drop(measure);
             self.measured = measured;
+            self.last_client_width = None;
             self.apply_widths(hwnd, dpi)
         }
 
+        fn has_flex_columns(&self) -> bool {
+            self.items
+                .columns
+                .iter()
+                .any(|column| column.width.is_fill())
+        }
+
+        /// Redistribute `Fill`/`Weighted` columns whenever the table's client
+        /// width changes (called from `apply_widths` and `Surface::place`).
+        pub(crate) fn layout_columns(&mut self, hwnd: HWND, dpi: u32) -> Result<()> {
+            if !self.has_flex_columns() {
+                return Ok(());
+            }
+            let mut client = RECT::default();
+            // SAFETY: The list view is live on this thread and `client` is writable.
+            unsafe { GetClientRect(hwnd, &mut client) };
+            let client_width = client.right - client.left;
+            if client_width <= 0 {
+                return Ok(());
+            }
+            if self.last_client_width == Some(client_width)
+                && self.widths.len() == self.items.columns.len()
+            {
+                return Ok(());
+            }
+            self.apply_widths_for(hwnd, dpi, Some(client_width))
+        }
+
         fn apply_widths(&mut self, hwnd: HWND, dpi: u32) -> Result<()> {
-            let widths = self
+            let client_width = if self.has_flex_columns() {
+                let mut client = RECT::default();
+                // SAFETY: The list view is live on this thread and `client` is writable.
+                unsafe { GetClientRect(hwnd, &mut client) };
+                let width = client.right - client.left;
+                (width > 0).then_some(width)
+            } else {
+                None
+            };
+            self.apply_widths_for(hwnd, dpi, client_width)
+        }
+
+        fn apply_widths_for(
+            &mut self,
+            hwnd: HWND,
+            dpi: u32,
+            client_width: Option<i32>,
+        ) -> Result<()> {
+            let specs: Vec<_> = self
+                .items
+                .columns
+                .iter()
+                .map(|column| column.width)
+                .collect();
+            let auto_widths: Vec<_> = self
                 .items
                 .columns
                 .iter()
                 .enumerate()
                 .map(|(index, column)| {
-                    if let Some(dip) = column.fixed_width {
-                        return scale(dpi, dip.min(32767) as i32);
+                    if column.width.is_auto() {
+                        self.measured.widest(index).saturating_add(scale(dpi, 28))
+                    } else {
+                        0
                     }
-                    self.measured
-                        .widest(index)
-                        .saturating_add(scale(dpi, 24))
-                        .clamp(scale(dpi, MIN_COLUMN_DIP), scale(dpi, AUTO_CAP_DIP))
                 })
-                .collect::<Vec<_>>();
+                .collect();
+            let widths = compute_column_widths(&specs, &auto_widths, client_width, dpi);
             for (index, &width) in widths.iter().enumerate() {
                 if self.widths.get(index) != Some(&width) {
                     native_ok(
@@ -1103,11 +1617,13 @@ mod native {
                 }
             }
             self.widths = widths;
+            self.last_client_width = client_width;
             Ok(())
         }
 
         pub(crate) fn height(&self, hwnd: HWND, rows: i32, dpi: u32) -> i32 {
-            let height = item_height(hwnd).unwrap_or_else(|| scale(dpi, ROW_DIP));
+            let row_px = scale(dpi, self.density.row_dip());
+            let height = item_height(hwnd).unwrap_or(row_px).max(row_px);
             let header = send(hwnd, LVM_GETHEADER, 0, 0) as HWND;
             let mut rect = RECT::default();
             // SAFETY: Win32 owns the optional header. The RECT is writable.
@@ -1296,9 +1812,9 @@ mod native {
         send(hwnd, LVM_GETNEXTITEM, usize::MAX, kind as isize) as i32
     }
 
-    fn scroll_to(hwnd: HWND, anchor: usize, dpi: u32) {
+    fn scroll_to(hwnd: HWND, anchor: usize, dpi: u32, density: RowDensity) {
         let top = send(hwnd, LVM_GETTOPINDEX, 0, 0) as i32;
-        let height = item_height(hwnd).unwrap_or_else(|| scale(dpi, ROW_DIP));
+        let height = item_height(hwnd).unwrap_or_else(|| scale(dpi, density.row_dip()));
         let shift = (anchor as i32 - top).saturating_mul(height);
         if shift != 0 {
             send(hwnd, LVM_SCROLL, 0, shift as isize);
@@ -1325,6 +1841,52 @@ mod native {
         // Callers use the window on its owning thread. Any pointed-to
         // message data remains live until the synchronous message returns.
         crate::native::send(op, hwnd, message, w_param, l_param)
+    }
+
+    fn lv_align_fmt(align: ColumnAlign, rtl: bool) -> i32 {
+        match (align, rtl) {
+            (ColumnAlign::Center, _) => LVCFMT_CENTER,
+            (ColumnAlign::End, false) | (ColumnAlign::Start, true) => LVCFMT_RIGHT,
+            (ColumnAlign::Start, false) | (ColumnAlign::End, true) => LVCFMT_LEFT,
+        }
+    }
+
+    fn hd_align_fmt(align: ColumnAlign, rtl: bool) -> i32 {
+        match (align, rtl) {
+            (ColumnAlign::Center, _) => HDF_CENTER,
+            (ColumnAlign::End, false) | (ColumnAlign::Start, true) => HDF_RIGHT,
+            (ColumnAlign::Start, false) | (ColumnAlign::End, true) => HDF_LEFT,
+        }
+    }
+
+    fn apply_column_alignments(hwnd: HWND, columns: &[Column], rtl: bool) {
+        let header = send(hwnd, LVM_GETHEADER, 0, 0) as HWND;
+        for (index, column) in columns.iter().enumerate() {
+            let mut lv = LVCOLUMNW {
+                mask: LVCF_FMT,
+                ..LVCOLUMNW::default()
+            };
+            if send(hwnd, LVM_GETCOLUMNW, index, addr_of(&mut lv)) != 0 {
+                let desired = (lv.fmt & !LVCFMT_JUSTIFYMASK) | lv_align_fmt(column.align, rtl);
+                if lv.fmt != desired {
+                    lv.fmt = desired;
+                    send(hwnd, LVM_SETCOLUMNW, index, addr_of(&mut lv));
+                }
+            }
+            if !header.is_null() {
+                let mut hd = HDITEMW {
+                    mask: HDI_FORMAT,
+                    ..HDITEMW::default()
+                };
+                if send(header, HDM_GETITEMW, index, addr_of(&mut hd)) != 0 {
+                    let desired = (hd.fmt & !HDF_JUSTIFYMASK) | hd_align_fmt(column.align, rtl);
+                    if hd.fmt != desired {
+                        hd.fmt = desired;
+                        send(header, HDM_SETITEMW, index, addr_of(&mut hd));
+                    }
+                }
+            }
+        }
     }
 
     /// Give one header item an up or down sort arrow, or none.
@@ -1360,6 +1922,8 @@ mod native {
 
 #[cfg(windows)]
 pub(crate) use native::ListView;
+#[cfg(all(windows, test))]
+pub(crate) use native::live_imagelist_count;
 
 #[cfg(test)]
 mod tests {
@@ -1370,6 +1934,7 @@ mod tests {
             key: key.into(),
             mount: 0,
             cells: cells.iter().map(|cell| (*cell).into()).collect(),
+            styles: vec![CellStyle::default(); cells.len()],
             mounted: Vec::new(),
         }
     }
@@ -1526,6 +2091,7 @@ mod tests {
                     cells: (0..columns)
                         .map(|_| TEXTS[random.index(TEXTS.len())].into())
                         .collect(),
+                    styles: vec![CellStyle::default(); columns],
                     mounted: Vec::new(),
                 }
             })
@@ -1665,5 +2231,229 @@ mod tests {
             }
         }
         assert!(ranged > 10_000, "{ranged}");
+    }
+
+    #[test]
+    fn column_width_parsing_accepts_auto_fixed_fill_weighted_and_rejects_invalid() {
+        assert_eq!(ColumnWidth::parse("auto").unwrap(), ColumnWidth::Auto);
+        assert_eq!(ColumnWidth::parse("120").unwrap(), ColumnWidth::Fixed(120));
+        assert_eq!(ColumnWidth::parse("fill").unwrap(), ColumnWidth::Fill(1));
+        assert_eq!(ColumnWidth::parse("fill:1").unwrap(), ColumnWidth::Fill(1));
+        assert_eq!(ColumnWidth::parse("fill:3").unwrap(), ColumnWidth::Fill(3));
+        for bad in [
+            "", "0", "-10", "fill:", "fill:0", "fill:-1", "fill:abc", "wide",
+        ] {
+            assert!(ColumnWidth::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn flex_columns_distribute_exact_client_width_with_zero_trailing_stub() {
+        // Equal Fill columns split an odd client width cleanly, remainder to last column.
+        let equal = compute_column_widths(
+            &[
+                ColumnWidth::Fill(1),
+                ColumnWidth::Fill(1),
+                ColumnWidth::Fill(1),
+            ],
+            &[0, 0, 0],
+            Some(500),
+            96,
+        );
+        assert_eq!(equal, vec![166, 166, 168]);
+        assert_eq!(equal.iter().sum::<i32>(), 500);
+
+        // Mixed Fixed + Auto + Weighted columns fill exact client width.
+        let mixed = compute_column_widths(
+            &[
+                ColumnWidth::Fixed(100),
+                ColumnWidth::Auto,
+                ColumnWidth::Fill(1),
+                ColumnWidth::Fill(2),
+            ],
+            &[0, 90, 0, 0],
+            Some(640),
+            96,
+        );
+        assert_eq!(mixed, vec![100, 90, 150, 300]);
+        assert_eq!(mixed.iter().sum::<i32>(), 640);
+
+        // Low-weight flex column respects MIN_COLUMN_DIP floor while total still sums exactly.
+        let floored = compute_column_widths(
+            &[ColumnWidth::Fill(1), ColumnWidth::Fill(100)],
+            &[0, 0],
+            Some(500),
+            96,
+        );
+        assert_eq!(floored, vec![48, 452]);
+        assert_eq!(floored.iter().sum::<i32>(), 500);
+
+        // Narrow viewport clamps each flex column to >= scaled MIN_COLUMN_DIP (144 DPI => 72px).
+        let narrow = compute_column_widths(
+            &[ColumnWidth::Fill(1), ColumnWidth::Fill(2)],
+            &[0, 0],
+            Some(100),
+            144,
+        );
+        assert_eq!(narrow, vec![72, 72]);
+
+        // Unarranged (no client width yet) falls back cleanly to MIN_COLUMN_DIP.
+        let unarranged = compute_column_widths(
+            &[ColumnWidth::Fixed(80), ColumnWidth::Fill(2)],
+            &[0, 0],
+            None,
+            96,
+        );
+        assert_eq!(unarranged, vec![80, 48]);
+    }
+
+    #[test]
+    fn row_density_and_cell_tone_parsing_defaults_and_maps_all_variants() {
+        assert_eq!(RowDensity::parse(None), RowDensity::Standard);
+        assert_eq!(RowDensity::parse(Some("compact")).row_dip(), 24);
+        assert_eq!(RowDensity::parse(Some("standard")).row_dip(), 34);
+        assert_eq!(RowDensity::parse(Some("comfortable")).row_dip(), 42);
+        assert_eq!(RowDensity::parse(Some("unknown")).row_dip(), 34);
+
+        assert_eq!(CellTone::parse(None), CellTone::Primary);
+        assert_eq!(CellTone::parse(Some("secondary")), CellTone::Secondary);
+        assert_eq!(CellTone::parse(Some("accent")), CellTone::Accent);
+        assert_eq!(CellTone::parse(Some("positive")), CellTone::Positive);
+        assert_eq!(CellTone::parse(Some("warning")), CellTone::Warning);
+        assert_eq!(CellTone::parse(Some("critical")), CellTone::Critical);
+        assert_eq!(CellTone::parse(Some("other")), CellTone::Primary);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn column_alignment_and_tabular_flags_apply_to_list_and_header_in_ltr_and_rtl() {
+        use crate::test_host::{CONTENT, TestHost};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::Win32::UI::Controls::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        assert_eq!(ColumnAlign::parse(None), ColumnAlign::Start);
+        assert_eq!(ColumnAlign::parse(Some("start")), ColumnAlign::Start);
+        assert_eq!(ColumnAlign::parse(Some("center")), ColumnAlign::Center);
+        assert_eq!(ColumnAlign::parse(Some("end")), ColumnAlign::End);
+
+        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
+            c.element(3, CONTENT, 0, "ui-vstack")
+                .element(10, 3, 0, "ui-list-view")
+                .attr(10, "label", Some("Invoices"))
+                .element(11, 10, 0, "ui-list-column")
+                .attr(11, "list-key", Some("name"))
+                .attr(11, "list-width", Some("fill"))
+                .attr(11, "list-align", Some("start"))
+                .text(12, 11, 0, "Item")
+                .element(13, 10, 0, "ui-list-column")
+                .attr(13, "list-key", Some("status"))
+                .attr(13, "list-width", Some("100"))
+                .attr(13, "list-align", Some("center"))
+                .text(14, 13, 0, "Status")
+                .element(15, 10, 0, "ui-list-column")
+                .attr(15, "list-key", Some("amount"))
+                .attr(15, "list-width", Some("120"))
+                .attr(15, "list-align", Some("end"))
+                .attr(15, "list-numerals", Some("tabular"))
+                .text(16, 15, 0, "Amount")
+                .element(20, 10, 0, "ui-list-row")
+                .attr(20, "list-key", Some("r1"))
+                .element(21, 20, 0, "ui-list-cell")
+                .attr(21, "list-key", Some("name"))
+                .text(22, 21, 0, "License")
+                .element(23, 20, 0, "ui-list-cell")
+                .attr(23, "list-key", Some("status"))
+                .text(24, 23, 0, "Paid")
+                .element(25, 20, 0, "ui-list-cell")
+                .attr(25, "list-key", Some("amount"))
+                .text(26, 25, 0, "$1,234.50");
+        });
+        let list_key = host.tree.key(10).unwrap();
+        let (hwnd, report) = host.surface().report(list_key).unwrap();
+        let cols = &report.projection().columns;
+        assert_eq!(cols[0].align, ColumnAlign::Start);
+        assert!(!cols[0].tabular);
+        assert_eq!(cols[1].align, ColumnAlign::Center);
+        assert_eq!(cols[2].align, ColumnAlign::End);
+        assert!(cols[2].tabular);
+
+        // Verify native LVCOLUMNW and HDITEMW justification flags.
+        // SAFETY: Live ListView and its Header on this thread.
+        unsafe {
+            let header = SendMessageW(hwnd, LVM_GETHEADER, 0, 0) as HWND;
+            let expected_lv = [LVCFMT_LEFT, LVCFMT_CENTER, LVCFMT_RIGHT];
+            let expected_hd = [HDF_LEFT, HDF_CENTER, HDF_RIGHT];
+            for col in 0..3 {
+                let mut lv = LVCOLUMNW {
+                    mask: LVCF_FMT,
+                    ..LVCOLUMNW::default()
+                };
+                assert_ne!(
+                    SendMessageW(
+                        hwnd,
+                        LVM_GETCOLUMNW,
+                        col,
+                        (&mut lv as *mut LVCOLUMNW) as LPARAM
+                    ),
+                    0
+                );
+                assert_eq!(lv.fmt & LVCFMT_JUSTIFYMASK, expected_lv[col]);
+
+                let mut hd = HDITEMW {
+                    mask: HDI_FORMAT,
+                    ..HDITEMW::default()
+                };
+                assert_ne!(
+                    SendMessageW(
+                        header,
+                        HDM_GETITEMW,
+                        col,
+                        (&mut hd as *mut HDITEMW) as LPARAM
+                    ),
+                    0
+                );
+                assert_eq!(hd.fmt & HDF_JUSTIFYMASK, expected_hd[col]);
+            }
+        }
+
+        // Switching to RTL mirrors Start/End while keeping Center centered.
+        let (hwnd_rtl, _) = host.surface().report(list_key).unwrap();
+        let mut standalone = ListView::default();
+        let update = standalone.read(&host.tree, list_key, false, None).unwrap();
+        let font = host.surface().grid_coordinates().1;
+        standalone.apply(hwnd_rtl, font, 96, update, None).unwrap();
+        standalone.set_rtl(hwnd_rtl, true);
+        // SAFETY: Live ListView and its Header on this thread.
+        unsafe {
+            let header = SendMessageW(hwnd_rtl, LVM_GETHEADER, 0, 0) as HWND;
+            let expected_lv_rtl = [LVCFMT_RIGHT, LVCFMT_CENTER, LVCFMT_LEFT];
+            let expected_hd_rtl = [HDF_RIGHT, HDF_CENTER, HDF_LEFT];
+            for col in 0..3 {
+                let mut lv = LVCOLUMNW {
+                    mask: LVCF_FMT,
+                    ..LVCOLUMNW::default()
+                };
+                SendMessageW(
+                    hwnd_rtl,
+                    LVM_GETCOLUMNW,
+                    col,
+                    (&mut lv as *mut LVCOLUMNW) as LPARAM,
+                );
+                assert_eq!(lv.fmt & LVCFMT_JUSTIFYMASK, expected_lv_rtl[col]);
+                let mut hd = HDITEMW {
+                    mask: HDI_FORMAT,
+                    ..HDITEMW::default()
+                };
+                SendMessageW(
+                    header,
+                    HDM_GETITEMW,
+                    col,
+                    (&mut hd as *mut HDITEMW) as LPARAM,
+                );
+                assert_eq!(hd.fmt & HDF_JUSTIFYMASK, expected_hd_rtl[col]);
+            }
+        }
+        let _ = &mut host;
     }
 }

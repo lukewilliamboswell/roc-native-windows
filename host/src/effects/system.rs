@@ -1,75 +1,46 @@
-//! Private port and crypto wire adapters for Windows system services.
+//! Binary wire adapters for Windows system services (clocks, regional settings,
+//! timestamp formatting, and CNG entropy).
 
 use crate::Result;
 use crate::regional::{self, FormatError, TimeZone};
-use crate::wire::{Reader, put_str};
+use crate::wire::{Reader, put_str, service_answer};
 
 const MAX_FORMATTED: usize = 64;
+pub(super) const TIMEOUT_MS: u32 = 15_000;
 
-pub(super) fn port_body<'a>(reader: &mut Reader<'a>) -> Result<(Option<&'a str>, u32)> {
-    let value = reader.string()?;
-    let blobs = reader.u32()?;
-    for _ in 0..blobs {
-        let length = reader.u32()? as usize;
-        reader.raw(length)?;
-    }
-    let files = reader.u32()? as usize;
-    reader.raw(
-        files
-            .checked_mul(24)
-            .ok_or("native system attachment size overflow")?,
-    )?;
-    Ok(((blobs == 0 && files == 0).then_some(value), reader.u32()?))
-}
-
-pub(super) fn crypto_count(reader: &mut Reader<'_>) -> Result<Option<u64>> {
-    let byte_arg = |reader: &mut Reader<'_>| -> Result<()> {
-        let length = reader.u32()? as usize;
-        reader.raw(length)?;
-        Ok(())
-    };
+pub(super) fn crypto_count(handles: &[u64], reader: &mut Reader<'_>) -> Result<Option<u64>> {
     match reader.u8()? {
-        1 => return reader.u64().map(Some),
-        2 => {
-            reader.raw(5)?;
-            reader.string()?;
-            byte_arg(reader)?;
+        1 => {
+            if !handles.is_empty() {
+                return Err("random bytes takes no handles".into());
+            }
+            reader.u64().map(Some)
         }
-        3 => {
-            reader.u64()?;
-            byte_arg(reader)?;
-            byte_arg(reader)?;
-        }
-        4 => {
-            reader.u64()?;
-            byte_arg(reader)?;
-            byte_arg(reader)?;
-            byte_arg(reader)?;
-        }
-        5 => {
-            reader.u8()?;
-            byte_arg(reader)?;
-        }
-        _ => return Err("unknown crypto request".into()),
+        _ => Err("unknown crypto request".into()),
     }
-    Ok(None)
 }
 
 pub(super) fn secure_random(count: u64) -> Vec<u8> {
     if count > regional::MAX_RANDOM {
-        return vec![30, 2];
+        return service_answer(true, 30, 0, &[2]);
     }
-    let mut bytes = vec![0; count as usize + 1];
-    if crate::win32::crypto::random(&mut bytes[1..]) {
-        bytes[0] = 28;
-        bytes
+    let mut bytes = vec![0; count as usize];
+    if crate::win32::crypto::random(&mut bytes) {
+        service_answer(true, 28, 0, &bytes)
     } else {
-        vec![30, 6]
+        service_answer(true, 30, 0, &[6])
     }
 }
 
 pub(super) fn monotonic(code: u8, ticks: u64) -> Vec<u8> {
-    answer(format!(r#"{{"code":{code},"ticks":"{}"}}"#, ticks))
+    if code == 0 {
+        let mut body = Vec::with_capacity(9);
+        body.push(0);
+        body.extend_from_slice(&ticks.to_le_bytes());
+        service_answer(true, 44, 0, &body)
+    } else {
+        service_answer(true, 44, 0, &[code])
+    }
 }
 
 pub(super) fn regional_settings() -> Vec<u8> {
@@ -83,11 +54,14 @@ pub(super) fn regional_settings() -> Vec<u8> {
 }
 
 pub(super) fn regional_answer(code: u8, locale: &str, zone: Option<&str>) -> Vec<u8> {
-    answer(format!(
-        r#"{{"code":{code},"locale":{},"zone":{}}}"#,
-        json_str(locale),
-        json_str(zone.unwrap_or_default())
-    ))
+    if code == 0 {
+        let mut body = vec![0];
+        put_str(&mut body, locale);
+        put_str(&mut body, zone.unwrap_or_default());
+        service_answer(true, 45, 0, &body)
+    } else {
+        service_answer(true, 45, 0, &[code])
+    }
 }
 
 pub(super) struct FormatRequest {
@@ -97,41 +71,32 @@ pub(super) struct FormatRequest {
 }
 
 impl FormatRequest {
-    pub(super) fn read(input: &str) -> Result<Option<Self>> {
-        let (date, rest) = input
-            .strip_prefix(r#"{"date":""#)
-            .and_then(|text| text.split_once(r#"","instants":["#))
-            .ok_or("invalid timestamp request fields")?;
-        let (instants, zone) = rest
-            .strip_suffix(r#""}"#)
-            .and_then(|text| text.split_once(r#"],"zone":""#))
-            .ok_or("invalid timestamp request fields")?;
-        let long = match date {
-            "LongDate" => true,
-            "ShortDate" => false,
-            _ => return Err("unknown date format".into()),
+    pub(super) fn read(reader: &mut Reader<'_>) -> Result<Option<Self>> {
+        let local = match reader.u8()? {
+            0 => true,
+            1 => false,
+            mode => return Err(format!("unknown time zone mode {mode}")),
         };
-        let local = match zone {
-            "Local" => true,
-            "Utc" => false,
-            _ => return Err("unknown time zone mode".into()),
+        let long = match reader.u8()? {
+            0 => false,
+            1 => true,
+            style => return Err(format!("unknown date format {style}")),
         };
-        let mut values = Vec::new();
-        if !instants.is_empty() {
-            for text in instants.split(',') {
-                if values.len() >= MAX_FORMATTED {
-                    return Ok(None);
-                }
-                let at = text
-                    .strip_prefix('"')
-                    .and_then(|text| text.strip_suffix('"'))
-                    .and_then(|text| text.parse().ok())
-                    .ok_or("invalid signed timestamp")?;
-                values.push(at);
-            }
+        let count = reader.u32()? as usize;
+        if count > MAX_FORMATTED {
+            reader.raw(
+                count
+                    .checked_mul(8)
+                    .ok_or("timestamp request size overflow")?,
+            )?;
+            return Ok(None);
+        }
+        let mut instants = Vec::with_capacity(count);
+        for _ in 0..count {
+            instants.push(reader.i64()?);
         }
         Ok(Some(Self {
-            instants: values,
+            instants,
             long,
             local,
         }))
@@ -147,38 +112,17 @@ impl FormatRequest {
 }
 
 pub(super) fn formatted_answer(code: u8, parts: &[(String, String)]) -> Vec<u8> {
-    let items = parts
-        .iter()
-        .map(|(date, time)| format!(r#"{{"date":{},"time":{}}}"#, json_str(date), json_str(time)))
-        .collect::<Vec<_>>()
-        .join(",");
-    answer(format!(r#"{{"code":{code},"parts":[{items}]}}"#))
-}
-
-fn answer(json: String) -> Vec<u8> {
-    let mut bytes = vec![14];
-    put_str(&mut bytes, &json);
-    bytes.extend([0; 8]); // no binary or file attachments
-    bytes
-}
-
-fn json_str(text: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            '\0'..='\x1f' => {
-                write!(out, "\\u{:04x}", c as u32).unwrap();
-            }
-            _ => out.push(c),
+    if code == 0 {
+        let mut body = vec![0];
+        body.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        for (date, time) in parts {
+            put_str(&mut body, date);
+            put_str(&mut body, time);
         }
+        service_answer(true, 46, 0, &body)
+    } else {
+        service_answer(true, 46, 0, &[code])
     }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]
@@ -187,23 +131,31 @@ mod tests {
 
     #[test]
     fn random_size_and_result_are_framed() {
-        assert_eq!(secure_random(0), [28]);
-        assert_eq!(secure_random(65_537), [30, 2]);
+        assert_eq!(secure_random(0), service_answer(true, 28, 0, &[]));
+        assert_eq!(secure_random(65_537), service_answer(true, 30, 0, &[2]));
         let first = secure_random(65_536);
         let second = secure_random(65_536);
-        assert_eq!(first.len(), 65_537);
-        assert_eq!((first[0], second[0]), (28, 28));
+        assert_eq!(first.len(), 65_536 + 12);
+        assert!(first.starts_with(&[32, 1, 28, 0]));
+        assert!(second.starts_with(&[32, 1, 28, 0]));
         assert_ne!(first, second);
     }
 
     #[test]
-    fn formatting_preserves_signed_values_and_escapes_regional_text() {
-        let format =
-            FormatRequest::read(r#"{"date":"LongDate","instants":["-1","123"],"zone":"Utc"}"#)
-                .unwrap()
-                .unwrap();
+    fn formatting_preserves_signed_values_and_frames_binary_answers() {
+        let mut bytes = vec![1, 1];
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(-1i64).to_le_bytes());
+        bytes.extend_from_slice(&123i64.to_le_bytes());
+        let mut reader = Reader::new(&bytes);
+        let format = FormatRequest::read(&mut reader).unwrap().unwrap();
+        assert!(reader.done());
         assert!(format.long && !format.local);
         assert_eq!(format.instants, [-1, 123]);
-        assert_eq!(json_str("a\\\"é\n"), "\"a\\\\\\\"é\\u000a\"");
+
+        let answer = formatted_answer(0, &[("2026-12-01".into(), "09:30".into())]);
+        assert!(answer.starts_with(&[32, 1, 46, 0]));
+        assert_eq!(monotonic(0, 42)[12..], [0, 42, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(regional_answer(0, "en-AU", Some("UTC")).starts_with(&[32, 1, 45, 0]));
     }
 }

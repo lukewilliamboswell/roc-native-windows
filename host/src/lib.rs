@@ -24,6 +24,8 @@ mod controls;
 #[cfg(windows)]
 mod display_preferences;
 #[cfg(windows)]
+mod drop_target;
+#[cfg(windows)]
 mod effects;
 #[cfg(any(test, windows))]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -89,6 +91,23 @@ mod work;
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
 #[cfg(windows)]
+thread_local! {
+    static SPEC_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host is currently running under a deterministic spec runner.
+#[cfg(windows)]
+pub(crate) fn spec_active() -> bool {
+    SPEC_ACTIVE.with(std::cell::Cell::get)
+}
+
+/// Record whether the host is running under a spec runner.
+#[cfg(windows)]
+pub(crate) fn set_spec_active(active: bool) {
+    SPEC_ACTIVE.with(|cell| cell.set(active));
+}
+
+#[cfg(windows)]
 pub(crate) enum Event {
     Turn {
         node: u32,
@@ -99,6 +118,6 @@ pub(crate) enum Event {
         node: u32,
         handler: u32,
         record: Vec<u8>,
-        handles: Vec<u64>,
+        handles: effects::FileHandles,
     },
 }

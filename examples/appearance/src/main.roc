@@ -39,6 +39,10 @@ store = Engine.store(
 		volume: Engine.cell(60.I32),
 		page: Engine.cell("recent"),
 		recent: Engine.cell(Win.Ui.Selection.Selected("report")),
+		search: Engine.cell(""),
+		details_open: Engine.cell(Bool.False),
+		banner_visible: Engine.cell(Bool.True),
+		passcode: Engine.cell(""),
 	}.Engine.Cells,
 )
 
@@ -208,10 +212,12 @@ preview = || {
 			group([
 				Win.Ui.text_with("Aa", { style: Display, tone: AccentText }),
 				Win.Ui.text_with("Title text", { style: Title }),
+				Win.Ui.text_with("Subtitle text", { style: Subtitle }),
 				Win.Ui.text_with("Heading text", { style: Heading }),
+				Win.Ui.text_with("Body strong text for labels", { style: BodyStrong }),
 				Win.Ui.text_with("Body text sets the reading size for labels and paragraphs.", {}),
 				Win.Ui.text_with("Caption text for hints and metadata", { style: Caption }),
-				Win.Ui.text_with("Monospace 0123456789", { style: Monospace }),
+				Win.Ui.text_with("Monospace 0123456789", { style: Monospace, numerals: Tabular }),
 				Win.Ui.hstack(
 					design.tones,
 					[
@@ -231,8 +237,18 @@ preview = || {
 		Win.Ui.hstack(
 			design.row,
 			[
-				Win.Ui.button("Save", { on_press: Engine.handle(|_| []), enter_action: WindowDefault, emphasis: Accent }),
-				Win.Ui.button("Cancel", { on_press: Engine.handle(|_| []) }),
+				Win.Ui.button(
+					"Save",
+					{
+						on_press: Engine.handle(|_| []),
+						enter_action: WindowDefault,
+						emphasis: Accent,
+						icon: Engine.const(IconGlyph(Save)),
+						tooltip: Engine.const("Save current appearance preferences"),
+					},
+				),
+				Win.Ui.button("Cancel", { on_press: Engine.handle(|_| []), emphasis: Subtle }),
+				Win.Ui.button("Reset", { on_press: Engine.handle(|_| [cells.choices.set(initial)]), emphasis: Critical, icon: Engine.const(IconGlyph(Refresh)) }),
 				Win.Ui.button("Unavailable", { on_press: Engine.handle(|_| []), enabled: Engine.const(Bool.False) }),
 			],
 		),
@@ -242,27 +258,94 @@ preview = || {
 				selected: cells.page.signal(),
 				on_select: Engine.handle(|key| [cells.page.set(key)]),
 			},
-			[Win.Ui.tab("recent", "Recent"), Win.Ui.tab("about", "About")],
+			[
+				Win.Ui.tab_with("recent", "Recent", { icon: Engine.const(IconGlyph(File)) }),
+				Win.Ui.tab_with("components", "Components", { icon: Engine.const(IconGlyph(Settings)), badge: Engine.const(Badge("New")) }),
+				Win.Ui.tab_with("about", "About", { icon: Engine.const(IconGlyph(Info)) }),
+			],
 			Engine.switch(
 				cells.page.signal(),
-				["recent", "about"],
-				|key|
-					if key == "recent" {
-						Win.Ui.list_box(
-							{
-								label: "Recent files",
-								selected: cells.recent.signal(),
-								on_select: Engine.handle(|selection| [cells.recent.set(selection)]),
-								visible_rows: 4,
-							},
-							Win.Ui.options([choice("report", "Quarterly report.docx"), choice("budget", "Budget.xlsx"), choice("photo", "Harbour at dusk.jpg"), choice("notes", "Meeting notes.txt")]),
-						)
-					} else {
-						Win.Ui.vstack(design.tab_page, [Win.Ui.text_with("Tabs and lists take the window colours in both schemes.", design.hint)])
-					},
+				["recent", "components", "about"],
+				|key| match key {
+					"recent" => Win.Ui.list_box(
+						{
+							label: "Recent files",
+							selected: cells.recent.signal(),
+							on_select: Engine.handle(|selection| [cells.recent.set(selection)]),
+							visible_rows: 4,
+						},
+						Win.Ui.options([choice("report", "Quarterly report.docx"), choice("budget", "Budget.xlsx"), choice("photo", "Harbour at dusk.jpg"), choice("notes", "Meeting notes.txt")]),
+					)
+					"components" => components_tab()
+					_ => Win.Ui.vstack(design.tab_page, [Win.Ui.text_with("Tabs and lists take the window colours in both schemes.", design.hint)])
+				},
 			),
 		),
 	])
+}
+
+components_tab : () -> Elem(Engine.StoreRoot(_))
+components_tab = || {
+	Win.Ui.vstack(
+		design.tab_page,
+		[
+			Win.Ui.search_box(
+				cells.search.signal(),
+				{
+					label: "Filter controls",
+					placeholder: "Search settings...",
+					on_input: Engine.handle(|query| [cells.search.set(query)]),
+				},
+			),
+			Engine.when(
+				cells.banner_visible.signal(),
+				|| Win.Ui.info_bar({
+					severity: Engine.const(Informational),
+					title: Engine.const("Fluent 2 components"),
+					message: Engine.const("Badges, banners, links, expanders, menus and vector glyphs adapt automatically to Light, Dark and High Contrast."),
+					dismiss: Dismissible(Engine.handle(|_| [cells.banner_visible.set(Bool.False)])),
+				}),
+				|| Win.Ui.link("Restore info bar", { on_press: Engine.handle(|_| [cells.banner_visible.set(Bool.True)]) }),
+			),
+			Win.Ui.wrap(
+				design.wrap_row,
+				[
+					Win.Ui.badge("Accent", { tone: Engine.const(Accent) }),
+					Win.Ui.badge("Positive", { tone: Engine.const(Positive) }),
+					Win.Ui.badge("Warning", { tone: Engine.const(Warning) }),
+					Win.Ui.badge("Critical", { tone: Engine.const(Critical) }),
+					Win.Ui.menu_button(
+						"Actions",
+						{ tooltip: Engine.const("More theme actions") },
+						[
+							MenuAction({ key: "reset", label: Engine.const("Reset to Fluent"), shortcut: "Ctrl+R", on_select: Engine.handle(|_| [cells.choices.set(initial)]) }),
+							MenuSeparator,
+							MenuAction({ key: "dark", label: Engine.const("Switch to Dark"), on_select: Engine.handle(|_| [cells.choices.update(|c| { ..c, mode: "dark" })]) }),
+						],
+					),
+				],
+			),
+			Win.Ui.divider({}),
+			Win.Ui.expander(
+				{
+					title: Engine.const("Security credentials"),
+					subtitle: Engine.const("Masked password input with inline validation"),
+					expanded: cells.details_open.signal(),
+					on_toggle: Engine.handle(|open| [cells.details_open.set(open)]),
+				},
+				Win.Ui.text_field(
+					cells.passcode.signal(),
+					{
+						label: "Passcode",
+						placeholder: "At least 6 characters",
+						input_mode: Password,
+						on_input: Engine.handle(|value| [cells.passcode.set(value)]),
+						feedback: cells.passcode.signal().map(|text| if (!text.is_empty() and text.to_utf8().len() < 6) Invalid("Use at least 6 characters") else Clear),
+					},
+				),
+			),
+		],
+	)
 }
 
 card : List(Elem(ctx)) -> Elem(ctx)

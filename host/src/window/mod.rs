@@ -2,6 +2,7 @@ use crate::abi::Engine;
 use crate::civil::calendar::native::{Action as CalendarAction, Calendar};
 use crate::civil::edit::Commit as CivilCommit;
 use crate::controls::grid::Intent as GridIntent;
+use crate::controls::menu::{self, PendingMenu, PopupMenu};
 use crate::controls::tree_view::TreeIntent;
 use crate::display_preferences::DisplaySettings;
 use crate::effects::{Effects, SpecOptions};
@@ -12,7 +13,8 @@ use crate::taskbar::native::Taskbar;
 use crate::view::composing;
 use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
 use crate::win32::{
-    APPLY_PENDING_EDIT, WAKE_PUMP, clear_pump_window, last_error, set_pump_window, wide,
+    APPLY_PENDING_EDIT, SPLIT_PANE_CHANGED, WAKE_PUMP, clear_pump_window, last_error,
+    set_pump_window, wide,
 };
 use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, Tree, enabled_flag};
 use crate::{Event, Result};
@@ -30,12 +32,13 @@ use windows_sys::Win32::UI::Controls::{
     ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_STATE,
     LVIS_SELECTED, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NM_CLICK, NM_CUSTOMDRAW,
     NM_DBLCLK, NM_RETURN, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMTREEVIEWW,
-    TCN_SELCHANGE, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW, WM_MOUSEHOVER,
-    WM_MOUSELEAVE,
+    NMTTDISPINFOW, TCN_SELCHANGE, TTN_GETDISPINFOW, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
+    TVN_SELCHANGEDW, WM_MOUSEHOVER, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4,
-    VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F2, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -52,6 +55,8 @@ const GRID_EVENTS: u32 = WM_APP + 2;
 const CLOSE_EVENTS: u32 = WM_APP + 6;
 /// Posted to the pump to run a modal shell dialog outside `APP.borrow_mut()`.
 const DIALOG_EVENTS: u32 = WM_APP + 8;
+/// Posted to the pump to track a native popup menu outside `APP.borrow_mut()`.
+const MENU_EVENTS: u32 = WM_APP + 9;
 /// The pump's tick while there is work to poll.
 const PUMP_MS: u32 = 15;
 /// Idle ticks before the pump stops its timer. Any message, turn or
@@ -82,6 +87,8 @@ struct App {
     close_requests: VecDeque<(Key, usize)>,
     dialogs: VecDeque<crate::effects::ModalDialog>,
     dialog_active: bool,
+    pending_menu: Option<PendingMenu>,
+    menu_active: bool,
     input: InputState,
     quit_posted: bool,
     effects: Effects,
@@ -113,6 +120,7 @@ impl App {
     fn start(window: OwnedWindow, options: Option<SpecOptions>) -> Result<Self> {
         let (send, incoming) = channel();
         let driven = options.is_some();
+        crate::set_spec_active(driven);
         crate::shader::configure(driven);
         let pump = create_pump()?;
         let title = app_name();
@@ -128,6 +136,8 @@ impl App {
             close_requests: VecDeque::new(),
             dialogs: VecDeque::new(),
             dialog_active: false,
+            pending_menu: None,
+            menu_active: false,
             input: InputState::default(),
             quit_posted: false,
             effects,
@@ -228,7 +238,15 @@ impl App {
         }
         self.surface.poll();
         self.automation_actions()?;
-        self.effects.poll();
+        for dialog in self.effects.poll() {
+            if self.driven {
+                if let crate::effects::ModalDialog::SaveError { message, .. } = dialog {
+                    eprintln!("spec save failed: {message}");
+                }
+            } else {
+                self.queue_dialog(dialog);
+            }
+        }
         let (images, resized) = self.rasters.poll()?;
         // Arrived rasters share the tick's one flush with its turns.
         if self.publish_rasters(images) {
@@ -294,6 +312,7 @@ impl App {
             || !crate::shader::ready()
             || self.opportunity.is_some()
             || !self.private.is_empty()
+            || self.input_pending()
             || self.unsynced
     }
 
@@ -337,51 +356,16 @@ impl App {
                 continue;
             }
             match opcode {
-                13 => {
+                14 => {
                     let id = reader.u32()?;
-                    let kind = reader.u8()?;
-                    self.effects.start(id, kind, &mut reader)?;
+                    self.effects.cancel(id);
+                    self.dialogs.retain(|dialog| dialog.ask_id() != Some(id));
                 }
-                14 => self.effects.cancel(reader.u32()?),
-                15 => {
-                    reader.u8()?;
-                    reader.str()?;
-                }
-                16 => {
-                    let op = reader.u8()?;
-                    let key = reader.string()?;
-                    let value = if op == 1 || op == 3 {
-                        Some(reader.str()?)
-                    } else {
-                        None
-                    };
-                    self.effects.storage(op, key, value)?;
-                }
-                17 => self.surface.set_legacy_title(reader.str()?),
                 18 => {
                     let op = reader.u8()?;
                     let id = reader.u32()?;
                     read_reference(op, &mut reader)?;
                     references.push((op, id));
-                }
-                19 => self.rasters.defer(Attachment::read(&mut reader)?),
-                20 => {
-                    let token = reader.u64()?;
-                    let start = reader.u64()?;
-                    let length = reader.u64()?;
-                    let owner = self
-                        .surface
-                        .legacy_handle()
-                        .ok_or("Save As needs an explicit owner in a managed window collection")?;
-                    if let Some(dialog) = self.effects.prepare_save(
-                        owner,
-                        token,
-                        start,
-                        length,
-                        reader.string()?.to_owned(),
-                    )? {
-                        self.queue_dialog(dialog);
-                    }
                 }
                 24 => {
                     for _ in 0..reader.u32()? {
@@ -407,6 +391,90 @@ impl App {
                         0 => {}
                         1 => self.opportunity = Some(generation),
                         _ => return Err(format!("unknown opportunity action {action}")),
+                    }
+                }
+                32 => {
+                    let id = reader.u32()?;
+                    let kind = reader.u16()?;
+                    let progress_ms = reader.u32()?;
+                    let count = reader.u32()? as usize;
+                    let mut handles = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        handles.push(reader.u64()?);
+                    }
+                    let len = reader.u32()? as usize;
+                    let mut body = Reader::new(reader.raw(len)?);
+                    if matches!(kind, 59 | 60) {
+                        let owner = self
+                            .surface
+                            .handle(self.surface.selected())
+                            .or_else(|| self.surface.legacy_handle())
+                            .unwrap_or(null_mut());
+                        if let Some(dialog) = self
+                            .effects
+                            .prepare_picker(id, kind, owner, &handles, &mut body)?
+                        {
+                            self.queue_dialog(dialog);
+                        }
+                    } else {
+                        self.effects
+                            .start(id, kind, progress_ms, &handles, &mut body)?;
+                    }
+                    if !body.done() {
+                        return Err(format!("trailing bytes in service request {kind}"));
+                    }
+                }
+                33 => {
+                    let kind = reader.u16()?;
+                    let count = reader.u32()? as usize;
+                    let mut handles = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        handles.push(reader.u64()?);
+                    }
+                    let len = reader.u32()? as usize;
+                    let mut body = Reader::new(reader.raw(len)?);
+                    match kind {
+                        63 => {
+                            if handles.len() != 1 {
+                                return Err("download command requires one file handle".into());
+                            }
+                            let start = body.u64()?;
+                            let length = body.u64()?;
+                            let name = body.string()?.to_owned();
+                            let owner = self.surface.legacy_handle().ok_or(
+                                "Save As needs an explicit owner in a managed window collection",
+                            )?;
+                            if let Some(dialog) = self
+                                .effects
+                                .prepare_save(owner, handles[0], start, length, name)?
+                            {
+                                self.queue_dialog(dialog);
+                            }
+                        }
+                        102 => self.surface.set_legacy_title(body.str()?),
+                        103 => {
+                            let key = body.string()?;
+                            let value = body.str()?;
+                            self.effects.storage(1, key, Some(value))?;
+                        }
+                        104 => {
+                            let key = body.string()?;
+                            self.effects.storage(2, key, None)?;
+                        }
+                        105 => {
+                            let key = body.string()?;
+                            let value = body.str()?;
+                            self.effects.storage(3, key, Some(value))?;
+                        }
+                        106 => {
+                            let key = body.string()?;
+                            self.effects.storage(4, key, None)?;
+                        }
+                        120 => self.rasters.defer(Attachment::read(&handles, &mut body)?),
+                        _ => return Err(format!("unsupported service command {kind}")),
+                    }
+                    if !body.done() {
+                        return Err(format!("trailing bytes in service command {kind}"));
                     }
                 }
                 _ => return Err(format!("unsupported command {opcode}")),
@@ -454,7 +522,7 @@ impl App {
         for (op, id) in references {
             if let Some(key) = self.tree.reference(id)
                 && let Some(owner) = self.surface.for_key(key)
-                && !self.surface.blocked(owner)
+                && !self.window_blocked(owner)
                 && let Some(surface) = self.surface.at_mut(owner)
             {
                 surface.reference(&self.tree, op, key)?;
@@ -584,23 +652,23 @@ impl App {
             .flatten()
     }
 
+    fn window_blocked(&self, id: Key) -> bool {
+        self.surface.blocked(id) || self.calendars.contains_key(&id)
+    }
+
     fn select_key(&mut self, key: Key) -> bool {
         self.surface_for_key(key)
-            .is_some_and(|id| !self.surface.blocked(id) && self.surface.select(id))
+            .is_some_and(|id| !self.window_blocked(id) && self.surface.select(id))
     }
 
     fn select_message(&mut self, handle: HWND) -> bool {
         self.surface
             .for_handle(handle)
-            .is_some_and(|id| self.select_surface(id).is_ok())
+            .is_some_and(|id| !self.window_blocked(id) && self.select_surface(id).is_ok())
     }
 
     fn request_close(&mut self, id: Key) -> Result<()> {
-        let Some(hwnd) = self
-            .surface
-            .handle(id)
-            .filter(|_| !self.surface.blocked(id))
-        else {
+        let Some(hwnd) = self.surface.handle(id).filter(|_| !self.window_blocked(id)) else {
             return Ok(());
         };
         let request = (id, hwnd as usize);
@@ -616,8 +684,12 @@ impl App {
 
     fn drain_closes(&mut self) -> Result<()> {
         while let Some((id, address)) = self.close_requests.pop_front() {
+            if self.exited() {
+                self.close_requests.clear();
+                break;
+            }
             if self.surface.handle(id).map(|hwnd| hwnd as usize) != Some(address)
-                || self.surface.blocked(id)
+                || self.window_blocked(id)
                 || self.select_surface(id).is_err()
             {
                 continue;
@@ -634,6 +706,9 @@ impl App {
                     }
                 }
                 Some(None) => {
+                    for (_, calendar) in std::mem::take(&mut self.calendars) {
+                        calendar.close(false);
+                    }
                     self.surface.shutdown();
                     self.finish_exit();
                 }
@@ -648,10 +723,16 @@ impl App {
     }
 
     fn finish_exit(&mut self) {
-        if self.exited() && !self.quit_posted {
-            self.quit_posted = true;
-            // SAFETY: The host owns the UI thread queue, and there are no app surfaces.
-            unsafe { PostQuitMessage(0) };
+        if self.exited() {
+            self.clear_input();
+            self.close_requests.clear();
+            self.dialogs.clear();
+            self.pending_menu = None;
+            if !self.quit_posted {
+                self.quit_posted = true;
+                // SAFETY: The host owns the UI thread queue, and there are no app surfaces.
+                unsafe { PostQuitMessage(0) };
+            }
         }
     }
 
@@ -729,9 +810,32 @@ impl App {
         use crate::view::Control;
         let (event_name, value) = match (view_kind, u32::from(notification)) {
             (Control::Edit | Control::TextArea, EN_CHANGE) => ("input", surface.input(key)),
+            (Control::SearchBox, EN_CHANGE) => {
+                let value = surface.input(key);
+                if let Some(surface) = self.surface.at_mut(selected) {
+                    surface.search_box_sync_ui(key);
+                }
+                ("input", value)
+            }
+            (Control::SearchBox, EN_SETFOCUS | EN_KILLFOCUS) => {
+                if let Some(surface) = self.surface.at_mut(selected) {
+                    surface.search_box_sync_ui(key);
+                }
+                return Ok(());
+            }
+            (Control::SearchBox, BN_CLICKED) if surface.is_search_clear(key, control) => {
+                let cleared = self
+                    .surface
+                    .at_mut(selected)
+                    .is_some_and(|surface| surface.search_box_clear(key));
+                if cleared {
+                    return self.control_event(key, "input", String::new());
+                }
+                return Ok(());
+            }
             (Control::Button, BN_CLICKED) => {
                 if let Some(text) = self.tree.node(key).attr("host-copy") {
-                    if surface.spec_disabled(key)? || self.surface.blocked(selected) {
+                    if surface.spec_disabled(key)? || self.window_blocked(selected) {
                         return Ok(());
                     }
                     let Some(owner) = self.surface.handle(selected) else {
@@ -741,6 +845,21 @@ impl App {
                     return self.control_event(key, "host-copy-result", report.into());
                 }
                 ("click", String::new())
+            }
+            (Control::MenuButton, BN_CLICKED) => {
+                self.open_menu_button(key);
+                return Ok(());
+            }
+            (Control::Link, BN_CLICKED) => ("click", String::new()),
+            (Control::Expander, BN_CLICKED) => {
+                let next = !surface.expander_expanded(key).unwrap_or(false);
+                ("change", next.to_string())
+            }
+            (Control::InfoBar, BN_CLICKED) => {
+                let Some(event) = surface.info_bar_button(key, control) else {
+                    return Ok(());
+                };
+                (event, String::new())
             }
             (
                 Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox,
@@ -764,6 +883,12 @@ impl App {
                         .node(key)
                         .attr("multiple")
                         .is_some_and(enabled_flag);
+                    let filters = self
+                        .tree
+                        .node(key)
+                        .attr("filters")
+                        .map(crate::effects::parse_filters)
+                        .unwrap_or_default();
                     let Some(owner) = self.surface.handle(selected) else {
                         return Ok(());
                     };
@@ -772,6 +897,7 @@ impl App {
                         node,
                         handler: listener.handler,
                         multiple,
+                        filters,
                     });
                 }
                 return Ok(());
@@ -796,11 +922,86 @@ impl App {
     }
 
     fn queue_dialog(&mut self, dialog: crate::effects::ModalDialog) {
+        if self.exited() {
+            return;
+        }
         self.dialogs.push_back(dialog);
         if !self.dialog_active {
             // SAFETY: The pump HWND is live for the lifetime of `App`.
             unsafe { PostMessageW(self.pump.0, DIALOG_EVENTS, 0, 0) };
         }
+    }
+
+    fn queue_menu(&mut self, menu: PendingMenu) {
+        if self.exited()
+            || self.driven
+            || self.menu_active
+            || self.dialog_active
+            || menu.items.is_empty()
+        {
+            return;
+        }
+        self.pending_menu = Some(menu);
+        // SAFETY: The pump HWND is live for the lifetime of `App`.
+        unsafe { PostMessageW(self.pump.0, MENU_EVENTS, 0, 0) };
+    }
+
+    fn open_menu_button(&mut self, key: Key) {
+        let selected = self.surface.selected();
+        if self.window_blocked(selected) {
+            return;
+        }
+        let Some(owner_hwnd) = self.surface.handle(selected) else {
+            return;
+        };
+        let Some((anchor, align_right)) = self
+            .surface
+            .at(selected)
+            .and_then(|surface| surface.menu_button_anchor(key))
+        else {
+            return;
+        };
+        let items = menu::read_menu_items(&self.tree, key);
+        if items.is_empty() {
+            return;
+        }
+        self.queue_menu(PendingMenu {
+            owner_surface: selected,
+            owner_hwnd,
+            source_key: key,
+            anchor,
+            align_right,
+            items,
+        });
+    }
+
+    fn open_context_menu(&mut self, id: Key, target_hwnd: HWND, screen_pt: POINT) -> bool {
+        if self.window_blocked(id) {
+            return false;
+        }
+        let Some(owner_hwnd) = self.surface.handle(id) else {
+            return false;
+        };
+        let Some((menu_key, anchor, align_right)) = self
+            .surface
+            .at(id)
+            .and_then(|surface| surface.context_menu_target(&self.tree, target_hwnd, screen_pt))
+        else {
+            return false;
+        };
+        let items = menu::read_menu_items(&self.tree, menu_key);
+        if items.is_empty() {
+            return false;
+        }
+        self.queue_menu(PendingMenu {
+            owner_surface: id,
+            owner_hwnd,
+            source_key: menu_key,
+            anchor,
+            align_right,
+            items,
+        });
+        true
     }
 
     fn reconcile_calendars(&mut self) -> Result<()> {
@@ -828,7 +1029,7 @@ impl App {
             return Ok(());
         };
         let surface = self.surface.selected();
-        if self.calendars.contains_key(&surface) || self.surface.blocked(surface) {
+        if self.window_blocked(surface) {
             return Ok(());
         }
         if !composing(origin.edit) {
@@ -866,6 +1067,7 @@ impl App {
             Some(window_proc),
         )?;
         self.calendars.insert(surface, calendar);
+        self.reconcile_input();
         self.surface.refresh_automation_interaction();
         Ok(())
     }
@@ -1574,6 +1776,7 @@ pub(crate) fn register_test_class() {
 fn run() -> Result<i32> {
     let mode = execution_mode()?;
     let _accessibility = crate::accessibility::enter_apartment()?;
+    let _ole = crate::win32::com::Apartment::ole().ok();
     register_class()?;
     let title = app_name();
     let window = create_window(&title)?;
@@ -1686,13 +1889,15 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
             };
             return Ok((dialog, false, handled));
         }
-        if !app.select_message(message.hwnd) {
+        let Some(id) = app.surface.for_handle(message.hwnd) else {
             return Ok(unrelated);
-        }
-        let id = app.surface.selected();
+        };
         let owner = app.surface.handle(id).expect("native route is mounted");
-        if app.surface.blocked(id) || app.calendars.contains_key(&id) {
+        if app.window_blocked(id) {
             return Ok((owner, false, true));
+        }
+        if app.select_surface(id).is_err() {
+            return Ok(unrelated);
         }
         if message.message == WM_SYSKEYDOWN
             && message.wParam as u16 == VK_F4
@@ -1703,6 +1908,23 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 app.request_close(id)?;
             }
             return Ok((owner, false, true));
+        }
+        if message.message == WM_SYSKEYDOWN
+            && message.wParam as u16 == VK_DOWN
+            && message.lParam & (1 << 29) != 0
+            && message.lParam & (1 << 30) == 0
+        {
+            // SAFETY: Query the focus on this UI thread.
+            let focus = unsafe { GetFocus() };
+            if let Some(key) = app.surface.at(id).and_then(|s| s.key(focus))
+                && app
+                    .surface
+                    .at(id)
+                    .is_some_and(|s| s.kind(key) == crate::view::Control::MenuButton)
+            {
+                app.open_menu_button(key);
+                return Ok((owner, false, true));
+            }
         }
         if app.surface_key(message)? {
             return Ok((owner, false, true));
@@ -1724,6 +1946,43 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 || modal::has_open_popup(focus))
         {
             return Ok((owner, true, false));
+        }
+        if plain
+            && message.lParam & (1 << 30) == 0
+            && let Some(focused_key) = app.surface.at(id).and_then(|s| s.key(focus))
+        {
+            use crate::view::Control;
+            let focused_kind = app.surface.at(id).map(|s| s.kind(focused_key));
+            match (focused_kind, key) {
+                (Some(Control::MenuButton), VK_RETURN | VK_DOWN) => {
+                    app.open_menu_button(focused_key);
+                    return Ok((owner, false, true));
+                }
+                (Some(Control::Link | Control::Expander), VK_RETURN) => {
+                    app.command(focus, BN_CLICKED as u16)?;
+                    return Ok((owner, false, true));
+                }
+                (Some(Control::SearchBox), VK_ESCAPE) => {
+                    let cleared = app
+                        .surface
+                        .at_mut(id)
+                        .is_some_and(|s| s.search_box_clear(focused_key));
+                    if cleared {
+                        app.control_event(focused_key, "input", String::new())?;
+                        return Ok((owner, false, true));
+                    }
+                }
+                (Some(Control::SearchBox), VK_RETURN) => {
+                    let text = app
+                        .surface
+                        .at(id)
+                        .map(|s| s.input(focused_key))
+                        .unwrap_or_default();
+                    app.deliver_control_event(focused_key, "submit", text)?;
+                    return Ok((owner, false, true));
+                }
+                _ => {}
+            }
         }
         if key == VK_RETURN
             && plain
@@ -1782,6 +2041,8 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                     key,
                     VK_RETURN | VK_SPACE | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN
                 ) && surface.toolbar(message.hwnd).is_some())
+                || (matches!(key, VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_HOME | VK_END)
+                    && surface.is_split_bar(message.hwnd))
         });
         let handled = if !native && key == VK_RETURN && plain {
             app.enter(focus, Some(message))?
@@ -1803,10 +2064,8 @@ fn mount(window: OwnedWindow, options: Option<SpecOptions>) -> Result<()> {
 
 fn clear_app() {
     clear_pump_window();
-    APP.with(|state| {
-        let mut state = state.borrow_mut();
-        drop(state.take());
-    });
+    let app = APP.with(|state| state.borrow_mut().take());
+    drop(app);
     crate::shader::shutdown();
     crate::accessibility::disconnect_retired();
 }
@@ -1880,9 +2139,29 @@ pub(crate) unsafe extern "system" fn window_proc(
         if theme_change {
             // Palettes read the system settings again after a broadcast.
             crate::style::native::system_changed();
+            crate::theme::motion::system_changed();
         }
         if message == WM_NOTIFY && lparam != 0 {
             let header = &*(lparam as *const NMHDR);
+            if header.code == TTN_GETDISPINFOW {
+                let filled = APP.with(|state| {
+                    let state = state.try_borrow().ok()?;
+                    let app = state.as_ref()?;
+                    let id = app.surface.for_handle(hwnd)?;
+                    let surface = app.surface.at(id)?;
+                    let tip = surface.toolbar_tooltip(header.idFrom as u16)?;
+                    let info = &mut *(lparam as *mut NMTTDISPINFOW);
+                    let encoded = wide(tip);
+                    let max_len = info.szText.len().saturating_sub(1);
+                    let copy_len = encoded.len().saturating_sub(1).min(max_len);
+                    info.szText[..copy_len].copy_from_slice(&encoded[..copy_len]);
+                    info.szText[copy_len] = 0;
+                    Some(())
+                });
+                if filled.is_some() {
+                    return 0;
+                }
+            }
             if header.code == NM_CUSTOMDRAW
                 && let Some(result) = crate::theme::custom_draw(lparam)
             {
@@ -1908,9 +2187,14 @@ pub(crate) unsafe extern "system" fn window_proc(
             run_queued_dialogs(hwnd);
             return 0;
         }
+        if message == MENU_EVENTS {
+            run_pending_menu(hwnd);
+            return 0;
+        }
         match message {
             WM_CLOSE
             | WM_COMMAND
+            | WM_CONTEXTMENU
             | WM_NOTIFY
             | REPORT_EVENTS
             | GRID_EVENTS
@@ -1922,13 +2206,17 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_VSCROLL
             | WM_HSCROLL
             | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
             | WM_DROPFILES
             | WM_THEMECHANGED
             | WM_SYSCOLORCHANGE
             | WM_SETTINGCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED
             | APPLY_PENDING_EDIT
-            | APPLY_TREE_INTENT => {
+            | APPLY_TREE_INTENT
+            | SPLIT_PANE_CHANGED
+            | WM_ACTIVATE
+            | WM_CANCELMODE => {
                 let paths = (message == WM_DROPFILES)
                     .then(|| crate::effects::take_drop(wparam as HDROP))
                     .flatten();
@@ -1991,11 +2279,11 @@ pub(crate) unsafe extern "system" fn window_proc(
                         // Let standard controls and dialogs refresh their native theme resources.
                         return Ok(false);
                     }
-                    if !app.select_message(hwnd) {
+                    let Some(id) = app.surface.for_handle(hwnd) else {
                         return Ok(false);
-                    }
-                    let id = app.surface.selected();
-                    if (app.surface.blocked(id) || app.calendars.contains_key(&id))
+                    };
+                    let blocked = app.window_blocked(id);
+                    if blocked
                         && matches!(
                             message,
                             WM_CLOSE
@@ -2009,8 +2297,19 @@ pub(crate) unsafe extern "system" fn window_proc(
                     {
                         return Ok(true);
                     }
+                    if !blocked && app.select_surface(id).is_err() {
+                        return Ok(false);
+                    }
                     match message {
                         WM_CLOSE => app.request_close(id)?,
+                        WM_COMMAND
+                            if lparam == 0
+                                && (wparam as u16) == IDCANCEL as u16
+                                && app.surface.is_dialog(id)
+                                && !app.driven =>
+                        {
+                            app.request_close(id)?;
+                        }
                         WM_COMMAND if lparam != 0 && !app.driven => {
                             let source = lparam as HWND;
                             let notification = (wparam >> 16) as u16;
@@ -2022,12 +2321,22 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 app.command(source, notification)?;
                             }
                         }
+                        WM_CONTEXTMENU if !app.driven => {
+                            let target = wparam as HWND;
+                            let screen_pt = POINT {
+                                x: (lparam as i16) as i32,
+                                y: ((lparam >> 16) as i16) as i32,
+                            };
+                            if !app.open_context_menu(id, target, screen_pt) {
+                                return Ok(false);
+                            }
+                        }
                         APPLY_PENDING_EDIT => {
                             let handle = lparam as HWND;
                             if let Some(surface) = app.surface.at_mut(id) {
                                 surface.settle_edit(handle);
                             }
-                            if GetFocus() != handle && !composing(handle) {
+                            if !blocked && GetFocus() != handle && !composing(handle) {
                                 app.commit_civil(handle)?;
                             }
                         }
@@ -2091,12 +2400,42 @@ pub(crate) unsafe extern "system" fn window_proc(
                         }
                         WM_MOUSEWHEEL => {
                             if let Some(surface) = app.surface.at_mut(id) {
-                                surface.scroll(&app.tree, 0, Some((wparam >> 16) as i16))?;
+                                let delta = (wparam >> 16) as i16;
+                                let pt = POINT {
+                                    x: (lparam & 0xffff) as i16 as i32,
+                                    y: ((lparam >> 16) & 0xffff) as i16 as i32,
+                                };
+                                if !surface.wheel_at(pt, true, delta) {
+                                    surface.scroll(&app.tree, 0, Some(delta))?;
+                                }
+                            }
+                        }
+                        WM_MOUSEHWHEEL => {
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                let delta = (wparam >> 16) as i16;
+                                let pt = POINT {
+                                    x: (lparam & 0xffff) as i16 as i32,
+                                    y: ((lparam >> 16) & 0xffff) as i16 as i32,
+                                };
+                                surface.wheel_at(pt, false, delta);
+                            }
+                        }
+                        SPLIT_PANE_CHANGED => {
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                surface.split_pane_changed(&app.tree, lparam as HWND)?;
                             }
                         }
                         WM_DROPFILES if !app.driven => {
                             let (point, files) = paths.unwrap_or_default();
                             app.dropped(point, files)?;
+                        }
+                        WM_ACTIVATE if (wparam & 0xffff) as u32 == WA_INACTIVE => {
+                            app.cancel_surface_drag(id);
+                            return Ok(false);
+                        }
+                        WM_CANCELMODE => {
+                            app.cancel_surface_drag(id);
+                            return Ok(false);
                         }
                         _ => return Ok::<_, String>(false),
                     }
@@ -2137,25 +2476,57 @@ pub(crate) unsafe extern "system" fn window_proc(
 }
 
 fn run_queued_dialogs(hwnd: HWND) {
+    enum NextDialog {
+        Run(crate::effects::ModalDialog),
+        Retry,
+        Done,
+    }
+
+    let mut entered = false;
     loop {
-        let dialog = APP.with(|state| {
+        let next = APP.with(|state| {
             let Ok(mut state) = state.try_borrow_mut() else {
-                return None;
+                return NextDialog::Retry;
             };
-            let app = state.as_mut()?;
+            let Some(app) = state.as_mut() else {
+                return NextDialog::Done;
+            };
             if app.pump.0 != hwnd {
-                return None;
+                return NextDialog::Done;
+            }
+            if !entered && app.dialog_active {
+                return NextDialog::Done;
+            }
+            if app.exited() {
+                app.dialogs.clear();
+                app.dialog_active = false;
+                app.effects.clear_active_modal();
+                return NextDialog::Done;
             }
             if let Some(dialog) = app.dialogs.pop_front() {
+                app.cancel_drag();
                 app.dialog_active = true;
-                Some(dialog)
+                app.effects.begin_modal(&dialog);
+                NextDialog::Run(dialog)
             } else {
                 app.dialog_active = false;
-                None
+                app.effects.clear_active_modal();
+                NextDialog::Done
             }
         });
-        let Some(dialog) = dialog else {
-            break;
+        let dialog = match next {
+            NextDialog::Run(dialog) => {
+                entered = true;
+                dialog
+            }
+            NextDialog::Retry => {
+                // Re-post so a re-entrant DIALOG_EVENTS dispatched while `APP`
+                // is mutably borrowed cannot strand queued dialogs.
+                // SAFETY: `hwnd` is the pump window receiving `DIALOG_EVENTS`.
+                unsafe { PostMessageW(hwnd, DIALOG_EVENTS, 0, 0) };
+                break;
+            }
+            NextDialog::Done => break,
         };
         let result = dialog.run();
         let delivered = APP.with(|state| {
@@ -2165,13 +2536,22 @@ fn run_queued_dialogs(hwnd: HWND) {
             let Some(app) = state.as_mut() else {
                 return Ok(());
             };
+            if app.exited() {
+                app.effects.clear_active_modal();
+                app.dialogs.clear();
+                app.dialog_active = false;
+                return Ok(());
+            }
             match result {
                 Ok(outcome) => {
                     app.effects.finish_modal(outcome)?;
                     app.wake();
                     Ok(())
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    app.effects.clear_active_modal();
+                    Err(error)
+                }
             }
         });
         if let Err(error) = delivered {
@@ -2180,10 +2560,130 @@ fn run_queued_dialogs(hwnd: HWND) {
                     && let Some(app) = state.as_mut()
                 {
                     app.dialog_active = false;
+                    app.effects.clear_active_modal();
                 }
             });
             fail_thread(error);
             break;
+        }
+    }
+}
+
+fn run_pending_menu(hwnd: HWND) {
+    let pending = APP.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            // Re-post so a re-entrant MENU_EVENTS never gets lost.
+            // SAFETY: `hwnd` is the pump window receiving `MENU_EVENTS`.
+            unsafe { PostMessageW(hwnd, MENU_EVENTS, 0, 0) };
+            return None;
+        };
+        let app = state.as_mut()?;
+        if app.pump.0 != hwnd || app.menu_active || app.exited() {
+            return None;
+        }
+        let pending = app.pending_menu.take()?;
+        app.cancel_drag();
+        app.menu_active = true;
+        Some(pending)
+    });
+    let Some(pending) = pending else {
+        return;
+    };
+    let chosen = match PopupMenu::build(&pending.items) {
+        Ok(popup) => Ok(popup.track(pending.owner_hwnd, pending.anchor, pending.align_right)),
+        Err(error) => Err(error),
+    };
+    let result = APP.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return Ok(());
+        };
+        let Some(app) = state.as_mut() else {
+            return Ok(());
+        };
+        app.menu_active = false;
+        if app.exited() {
+            return Ok(());
+        }
+        let chosen_id = chosen?;
+        if let Some(item_node) =
+            menu::validate_choice(&app.tree, pending.source_key, &pending.items, chosen_id)
+            && app.select_key(pending.source_key)
+            && app.surface.selected() == pending.owner_surface
+            && let Some((node, listener)) = app.tree.mounted_event(item_node, "select")
+        {
+            app.deliver(Event::Turn {
+                node,
+                handler: listener.handler,
+                payload: Vec::new(),
+            })?;
+            app.drain_private()?;
+            app.wake();
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        fail_thread(error);
+    }
+}
+
+/// Resolve the innermost `FileDropTarget` HWND under `client_pt` and whether
+/// `window` accepts a file drop there. Called by the OLE `IDropTarget` on the
+/// UI thread during `DragEnter` / `DragOver`.
+pub(crate) fn ole_drag_over(window: HWND, client_pt: POINT) -> (Option<HWND>, bool) {
+    APP.with(|state| {
+        let Ok(state) = state.try_borrow() else {
+            return (None, false);
+        };
+        let Some(app) = state.as_ref() else {
+            return (None, false);
+        };
+        if app.driven {
+            return (None, false);
+        }
+        let Some(id) = app.surface.for_handle(window) else {
+            return (None, false);
+        };
+        if app.window_blocked(id) {
+            return (None, false);
+        }
+        let Some(surface) = app.surface.at(id) else {
+            return (None, false);
+        };
+        if let Some(target) = surface.drop_target(&app.tree, client_pt) {
+            let accepts = app.tree.event(target, "drop").is_some();
+            let hwnd = accepts.then(|| surface.spec_handle(target)).flatten();
+            return (hwnd, accepts);
+        }
+        let accepts = app.tree.event(id, "drop").is_some();
+        (None, accepts)
+    })
+}
+
+/// Deliver paths dropped via OLE `IDropTarget::Drop` through the same pipeline
+/// as `WM_DROPFILES`. Returns whether a handler accepted the drop.
+pub(crate) fn ole_drop_files(window: HWND, client_pt: POINT, paths: Vec<PathBuf>) -> bool {
+    let result = APP.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return Ok(false);
+        };
+        let Some(app) = state.as_mut() else {
+            return Ok(false);
+        };
+        if app.driven || !app.select_message(window) {
+            return Ok(false);
+        }
+        let id = app.surface.selected();
+        if app.window_blocked(id) {
+            return Ok(false);
+        }
+        app.dropped(Some(client_pt), paths)?;
+        Ok::<_, String>(true)
+    });
+    match result {
+        Ok(delivered) => delivered,
+        Err(error) => {
+            fail_thread(error);
+            false
         }
     }
 }
@@ -2253,6 +2753,8 @@ mod turn_tests {
             close_requests: VecDeque::new(),
             dialogs: VecDeque::new(),
             dialog_active: false,
+            pending_menu: None,
+            menu_active: false,
             input: InputState::default(),
             quit_posted: false,
             effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
@@ -2479,20 +2981,20 @@ mod turn_tests {
     }
 
     fn attach_raster(out: &mut Vec<u8>, binding: &str, rgba: [u8; 4]) {
-        out.push(19);
-        crate::wire::put_str(out, crate::wire::ATTACH_RASTER_PORT);
-        crate::wire::put_str(
-            out,
-            &format!(
-                r#"{{"binding":"{binding}","bytes":{{"$bytes":0}},"files":[],"height":2,"width":2}}"#
-            ),
-        );
-        out.extend(1u32.to_le_bytes());
-        out.extend(16u32.to_le_bytes());
+        let mut body = Vec::new();
+        body.extend(binding.parse::<u64>().unwrap().to_le_bytes());
+        body.push(1);
+        body.extend(2u32.to_le_bytes());
+        body.extend(2u32.to_le_bytes());
+        body.extend(16u32.to_le_bytes());
         for _ in 0..4 {
-            out.extend(rgba);
+            body.extend(rgba);
         }
+        out.push(33);
+        out.extend(120u16.to_le_bytes());
         out.extend(0u32.to_le_bytes());
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
     }
 
     fn raster(app: &App) -> Option<std::sync::Arc<crate::raster::Pixels>> {
@@ -2871,5 +3373,983 @@ mod turn_tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn located_files_and_folder_steps_target_specific_picker_buttons() {
+        use crate::spec::plan::Step;
+        use crate::wire_builder::Commands;
+        use std::rc::Rc;
+
+        crate::effects::register_files_for_tests();
+        let (mut app, _send) = scripted_app();
+        let received = Rc::new(RefCell::new(Vec::<(u32, usize)>::new()));
+        let sink = Rc::clone(&received);
+        app.script = Some(Box::new(move |event| {
+            if let Event::Files {
+                handler, handles, ..
+            } = event
+            {
+                sink.borrow_mut().push((*handler, handles.len()));
+            }
+            vec![0]
+        }));
+
+        let mut cmds = Commands::new();
+        cmds.element(401, 3, 0, "ui-file-button")
+            .attr(401, "multiple", Some("false"))
+            .listen(401, 11, "change")
+            .text(402, 401, 0, "Import A")
+            .element(403, 3, 0, "ui-file-button")
+            .attr(403, "multiple", Some("true"))
+            .listen(403, 12, "change")
+            .text(404, 403, 0, "Import B")
+            .element(405, 3, 0, "ui-folder-button")
+            .listen(405, 21, "change")
+            .text(406, 405, 0, "Master Folder")
+            .element(407, 3, 0, "ui-folder-button")
+            .listen(407, 22, "change")
+            .text(408, 407, 0, "Output Folder")
+            .element(409, 3, 0, "ui-button")
+            .listen(409, 31, "click")
+            .text(410, 409, 0, "Regular");
+        let mut batch = vec![0];
+        batch.extend_from_slice(cmds.bytes());
+        app.apply(&batch).unwrap();
+
+        let step = |command: &'static str, args: Vec<&'static str>| Step {
+            line: 1,
+            column: 1,
+            command,
+            args,
+        };
+
+        // Ambiguous bare steps fail when multiple pickers exist.
+        assert!(app.spec_step(&step("files", vec!["Cargo.toml"])).is_err());
+        assert!(app.spec_step(&step("folder", vec!["src"])).is_err());
+
+        // Located files-at hits only Import B and supports multiple files.
+        app.spec_step(&step(
+            "files-at",
+            vec!["1", "file-button", "Import B", "Cargo.toml", "Cargo.toml"],
+        ))
+        .unwrap();
+        assert_eq!(*received.borrow(), vec![(12, 2)]);
+
+        // Import A is single-file, so multiple files fail.
+        assert!(
+            app.spec_step(&step(
+                "files-at",
+                vec!["1", "file-button", "Import A", "Cargo.toml", "Cargo.toml"],
+            ))
+            .is_err()
+        );
+
+        // Located folder-at cancel form succeeds without firing any handler.
+        app.spec_step(&step(
+            "folder-at",
+            vec!["1", "folder-button", "Master Folder"],
+        ))
+        .unwrap();
+        assert_eq!(*received.borrow(), vec![(12, 2)]);
+
+        // Located folder-at with directory hits only Master Folder.
+        app.spec_step(&step(
+            "folder-at",
+            vec!["1", "folder-button", "Master Folder", "src"],
+        ))
+        .unwrap();
+        assert_eq!(*received.borrow(), vec![(12, 2), (21, 1)]);
+
+        // Wrong control kind is rejected cleanly.
+        assert!(
+            app.spec_step(&step(
+                "files-at",
+                vec!["1", "button", "Regular", "Cargo.toml"],
+            ))
+            .is_err()
+        );
+        assert!(
+            app.spec_step(&step(
+                "folder-at",
+                vec!["1", "file-button", "Import A", "src"],
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn selected_surface_never_stays_on_modal_blocked_owner() {
+        use crate::wire_builder::Commands;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        register_test_class();
+        let window = create_window("managed").unwrap();
+        let pump = create_pump().unwrap();
+        let (send, incoming) = channel();
+        let mut app = App {
+            engine: Engine::default(),
+            tree: Tree::new(),
+            calendars: BTreeMap::new(),
+            surface: SurfaceRegistry::new(
+                window,
+                "managed".into(),
+                true,
+                DisplayPreferences {
+                    text_scale: 1.0,
+                    animations: false,
+                },
+            ),
+            pump,
+            close_requests: VecDeque::new(),
+            dialogs: VecDeque::new(),
+            dialog_active: false,
+            pending_menu: None,
+            menu_active: false,
+            input: InputState::default(),
+            quit_posted: false,
+            effects: Effects::new(send, Declarations::default()).unwrap(),
+            rasters: RasterBridge::default(),
+            incoming,
+            private: VecDeque::new(),
+            opportunity: None,
+            report_selection: BTreeSet::new(),
+            report_actions: VecDeque::new(),
+            grid_intents: VecDeque::new(),
+            focus_departures: BTreeSet::new(),
+            driven: true,
+            display_settings: DisplaySettings::new(),
+            coalescing: false,
+            unsynced: false,
+            pump_armed: true,
+            idle_ticks: 0,
+            sentry: None,
+            script: Some(Box::new(|_| vec![0])),
+        };
+
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch).unwrap();
+        };
+
+        let mut mount = Commands::new();
+        mount
+            .element(1, 0, 0, "ui-windows")
+            .element(10, 1, 0, "ui-window")
+            .listen(10, 10, "close-request")
+            .element(11, 10, 0, "ui-window-content")
+            .element(12, 11, 0, "ui-vstack")
+            .element(20, 1, 0, "ui-window")
+            .listen(20, 20, "close-request")
+            .element(21, 20, 0, "ui-window-content")
+            .element(22, 21, 0, "ui-vstack");
+        apply_cmds(&mut app, mount);
+
+        let w1 = app.tree.key(10).unwrap();
+        let w2 = app.tree.key(20).unwrap();
+        let w1_hwnd = app.surface.handle(w1).unwrap();
+        app.select_surface(w1).unwrap();
+        assert_eq!(app.surface.selected(), w1);
+
+        // Opening a modal dialog on selected W1 moves selection off blocked W1 onto D1.
+        let mut open_modal = Commands::new();
+        open_modal
+            .element(30, 12, 0, "ui-dialog")
+            .attr(30, "dialog-title", Some("Confirm"))
+            .listen(30, 30, "close-request")
+            .element(31, 30, 0, "ui-dialog-content")
+            .element(32, 31, 0, "ui-text");
+        apply_cmds(&mut app, open_modal);
+
+        let d1 = app.tree.key(30).unwrap();
+        let d1_hwnd = app.surface.handle(d1).unwrap();
+        assert_eq!(app.surface.selected(), d1);
+        assert!(app.surface.blocked(w1));
+        assert_eq!(unsafe { IsWindowEnabled(w1_hwnd) }, 0);
+        assert_ne!(unsafe { IsWindowEnabled(d1_hwnd) }, 0);
+
+        // Selecting W2 and then unmounting W2 while W1 is blocked by D1 must select D1, not W1.
+        app.select_surface(w2).unwrap();
+        assert_eq!(app.surface.selected(), w2);
+        let mut close_w2 = Commands::new();
+        close_w2.remove(20);
+        apply_cmds(&mut app, close_w2);
+        assert_eq!(app.surface.selected(), d1);
+        assert!(!app.surface.blocked(app.surface.selected()));
+
+        // Remount W2 as another window, keep D1 selected, then close D1:
+        // selection returns to D1's restored owner W1 and re-enables W1.
+        let mut remount_w2 = Commands::new();
+        remount_w2
+            .element(40, 1, 0, "ui-window")
+            .listen(40, 40, "close-request")
+            .element(41, 40, 0, "ui-window-content")
+            .element(42, 41, 0, "ui-vstack");
+        apply_cmds(&mut app, remount_w2);
+        assert_eq!(app.surface.selected(), d1);
+
+        let mut close_d1 = Commands::new();
+        close_d1.remove(30);
+        apply_cmds(&mut app, close_d1);
+        assert_eq!(app.surface.selected(), w1);
+        assert!(!app.surface.blocked(w1));
+        assert_ne!(unsafe { IsWindowEnabled(w1_hwnd) }, 0);
+    }
+
+    #[test]
+    fn queued_close_request_is_skipped_while_calendar_is_open() {
+        use crate::wire_builder::Commands;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        let (mut app, _send) = scripted_app();
+        let mut cmds = Commands::new();
+        cmds.element(500, 3, 0, "ui-date-picker")
+            .attr(500, "value", Some("2026-04-05"))
+            .listen(500, 50, "change");
+        let mut batch = vec![0];
+        batch.extend_from_slice(cmds.bytes());
+        app.apply(&batch).unwrap();
+
+        let root = crate::wire::ROOT;
+        let root_hwnd = app.surface.handle(root).unwrap();
+        let surface = app.surface.at(root).unwrap();
+        let mut button = null_mut();
+        // SAFETY: Enumerates child HWNDs owned by this thread's test window.
+        let mut child = unsafe { GetWindow(root_hwnd, GW_CHILD) };
+        while !child.is_null() {
+            if surface.calendar_origin(child).is_some() {
+                button = child;
+                break;
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+        assert!(!button.is_null(), "expected date-picker calendar button");
+
+        // Queue a pending WM_CLOSE before the calendar opens on the same window.
+        app.close_requests.push_back((root, root_hwnd as usize));
+        app.open_calendar(button).unwrap();
+        assert!(app.calendars.contains_key(&root));
+        assert_eq!(unsafe { IsWindowEnabled(root_hwnd) }, 0);
+
+        // Draining close_requests or requesting close while calendar is open must not
+        // shut down the window or orphan the calendar.
+        app.drain_closes().unwrap();
+        app.request_close(root).unwrap();
+        assert!(!app.exited());
+        assert!(app.calendars.contains_key(&root));
+        assert!(app.close_requests.is_empty());
+
+        // Dismissing the calendar re-enables the owner so a subsequent close exits cleanly.
+        assert!(app.calendar_action(root, CalendarAction::Close).unwrap());
+        assert!(app.calendars.is_empty());
+        assert_ne!(unsafe { IsWindowEnabled(root_hwnd) }, 0);
+
+        app.request_close(root).unwrap();
+        assert!(app.exited());
+        assert!(app.quit_posted);
+        assert!(app.calendars.is_empty());
+        assert!(app.close_requests.is_empty());
+    }
+
+    struct AppGuard(HWND);
+
+    impl AppGuard {
+        fn install(app: App) -> Self {
+            let pump = app.pump.0;
+            APP.with(|state| {
+                *state.borrow_mut() = Some(app);
+            });
+            Self(pump)
+        }
+    }
+
+    impl Drop for AppGuard {
+        fn drop(&mut self) {
+            let app = APP.with(|state| state.borrow_mut().take());
+            drop(app);
+            FAILURE.with(|failure| failure.borrow_mut().take());
+            let mut msg = MSG::default();
+            // SAFETY: Drains test-posted messages from this thread's own queue.
+            unsafe {
+                while PeekMessageW(&mut msg, self.0, DIALOG_EVENTS, DIALOG_EVENTS, PM_REMOVE) != 0 {
+                }
+                while PeekMessageW(&mut msg, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) != 0 {}
+            }
+        }
+    }
+
+    fn take_posted_dialog_event(pump: HWND) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: Reads this thread's own message queue for the test pump HWND.
+        unsafe { PeekMessageW(&mut msg, pump, DIALOG_EVENTS, DIALOG_EVENTS, PM_REMOVE) != 0 }
+    }
+
+    #[test]
+    fn queued_modal_dialogs_clear_on_exit_and_never_run_after_exit() {
+        let (mut app, _send) = scripted_app();
+        let pump = app.pump.0;
+        app.queue_dialog(crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 7,
+            multiple: false,
+            filters: Vec::new(),
+        });
+        assert_eq!(app.dialogs.len(), 1);
+
+        // Exiting clears any queued modal dialogs and blocks queuing new ones.
+        app.surface.shutdown();
+        app.finish_exit();
+        assert!(app.exited());
+        assert!(app.quit_posted);
+        assert!(app.dialogs.is_empty());
+
+        app.queue_dialog(crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 8,
+            multiple: false,
+            filters: Vec::new(),
+        });
+        assert!(app.dialogs.is_empty());
+
+        // Even if a stale dialog were present when DIALOG_EVENTS runs after exit,
+        // `run_queued_dialogs` discards it without running it.
+        app.dialogs.push_back(crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 9,
+            multiple: false,
+            filters: Vec::new(),
+        });
+        let _guard = AppGuard::install(app);
+        run_queued_dialogs(pump);
+
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert!(app.dialogs.is_empty());
+            assert!(!app.dialog_active);
+        });
+        assert!(FAILURE.with(|failure| failure.borrow().is_none()));
+    }
+
+    #[test]
+    fn cancelling_active_modal_picker_ask_suppresses_delivery_and_releases_handles() {
+        crate::effects::register_files_for_tests();
+        let (mut app, _send) = scripted_app();
+
+        // Simulate ask 42 currently executing its modal dialog while ask 43 sits queued.
+        let active_dialog = crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 42,
+            multiple: false,
+            filters: Vec::new(),
+        };
+        app.effects.begin_modal(&active_dialog);
+        app.dialogs.push_back(crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 43,
+            multiple: false,
+            filters: Vec::new(),
+        });
+
+        // Opcode 14 cancels both the active ask (42) and the queued ask (43).
+        let mut cancel_cmd = vec![0];
+        cancel_cmd.push(14);
+        cancel_cmd.extend(42u32.to_le_bytes());
+        cancel_cmd.push(14);
+        cancel_cmd.extend(43u32.to_le_bytes());
+        app.apply(&cancel_cmd).unwrap();
+        assert!(app.dialogs.is_empty());
+
+        let (outcome, tokens) =
+            crate::effects::test_ask_files_outcome(42, PathBuf::from("Cargo.toml"));
+        assert_eq!(tokens.len(), 1);
+        assert!(crate::effects::file_handle_live(tokens[0]));
+
+        // Finishing the cancelled active ask suppresses delivery and drops its handles.
+        app.effects.finish_modal(outcome).unwrap();
+        assert!(app.incoming.try_recv().is_err());
+        assert!(!crate::effects::file_handle_live(tokens[0]));
+
+        // An uncancelled active ask still delivers its answer and keeps its handles live.
+        let live_dialog = crate::effects::ModalDialog::OpenAsk {
+            owner: null_mut(),
+            id: 44,
+            multiple: false,
+            filters: Vec::new(),
+        };
+        app.effects.begin_modal(&live_dialog);
+        let (outcome, live_tokens) =
+            crate::effects::test_ask_files_outcome(44, PathBuf::from("Cargo.toml"));
+        app.effects.finish_modal(outcome).unwrap();
+        let event = app
+            .incoming
+            .try_recv()
+            .expect("uncancelled picker ask should deliver");
+        assert!(matches!(event, Event::Files { handler: 44, .. }));
+        assert!(crate::effects::file_handle_live(live_tokens[0]));
+        crate::effects::discard_test_file_handles(live_tokens);
+    }
+
+    #[test]
+    fn save_errors_defer_from_poll_into_modal_dialog_queue() {
+        // Interactive mode queues SaveError as a modal dialog outside `APP.borrow_mut()`.
+        let (mut app, _send) = scripted_app();
+        app.driven = false;
+        let pump = app.pump.0;
+        let owner = app.surface.handle(crate::wire::ROOT).unwrap();
+        while take_posted_dialog_event(pump) {}
+
+        app.effects
+            .queue_save_failure_for_test(owner, "disk full".into());
+        app.poll().unwrap();
+
+        assert_eq!(app.dialogs.len(), 1);
+        match app.dialogs.pop_front().unwrap() {
+            crate::effects::ModalDialog::SaveError {
+                owner: queued_owner,
+                message,
+            } => {
+                assert_eq!(queued_owner, owner);
+                assert_eq!(message, "disk full");
+            }
+            _ => panic!("expected deferred SaveError modal dialog"),
+        }
+        assert!(take_posted_dialog_event(pump));
+
+        // Driven/spec mode skips modal MessageBoxW queuing.
+        let (mut driven_app, _send) = scripted_app();
+        assert!(driven_app.driven);
+        let driven_pump = driven_app.pump.0;
+        while take_posted_dialog_event(driven_pump) {}
+        driven_app
+            .effects
+            .queue_save_failure_for_test(null_mut(), "spec disk full".into());
+        driven_app.poll().unwrap();
+        assert!(driven_app.dialogs.is_empty());
+        assert!(!take_posted_dialog_event(driven_pump));
+    }
+
+    #[test]
+    fn reentrant_dialog_events_reposts_when_app_is_borrowed() {
+        let (mut app, _send) = scripted_app();
+        let pump = app.pump.0;
+        while take_posted_dialog_event(pump) {}
+        app.dialogs
+            .push_back(crate::effects::ModalDialog::SaveError {
+                owner: null_mut(),
+                message: "deferred".into(),
+            });
+        let _guard = AppGuard::install(app);
+
+        // Re-entrant DIALOG_EVENTS while `APP` is mutably borrowed must re-post itself
+        // instead of stranding queued dialogs.
+        APP.with(|state| {
+            let borrowed = state.borrow_mut();
+            // SAFETY: Calling `window_proc` directly on this UI thread with `DIALOG_EVENTS`.
+            let result = unsafe { window_proc(pump, DIALOG_EVENTS, 0, 0) };
+            assert_eq!(result, 0);
+            let app = borrowed.as_ref().unwrap();
+            assert_eq!(app.dialogs.len(), 1);
+            assert!(!app.dialog_active);
+        });
+        assert!(take_posted_dialog_event(pump));
+
+        // A nested DIALOG_EVENTS while another modal dialog is already active must not
+        // pop a second dialog or clear `dialog_active`.
+        APP.with(|state| {
+            state.borrow_mut().as_mut().unwrap().dialog_active = true;
+        });
+        run_queued_dialogs(pump);
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(app.dialogs.len(), 1);
+            assert!(app.dialog_active);
+        });
+    }
+
+    #[test]
+    fn capture_cancels_on_disable_calendar_deactivation_and_blocked_capturechanged() {
+        use crate::surface_input::{CAPTURE, PACED, Phase};
+        use crate::wire_builder::Commands;
+        use std::rc::Rc;
+
+        let (mut app, _send) = scripted_app();
+        let delivered = Rc::new(RefCell::new(Vec::<(u32, Vec<u8>)>::new()));
+        let log = Rc::clone(&delivered);
+        app.script = Some(Box::new(move |event| {
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                log.borrow_mut().push((*handler, payload.clone()));
+            }
+            vec![0]
+        }));
+
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch).unwrap();
+        };
+
+        let mut mount = Commands::new();
+        mount
+            .element(400, 3, 0, "ui-panel")
+            .prop(400, 3, "pad")
+            .listen_with(400, 10, "pointerdown", 3, CAPTURE)
+            .listen_with(400, 11, "pointermove", 3, PACED)
+            .listen_with(400, 12, "pointerup", 3, 0)
+            .listen_with(400, 13, "pointercancel", 3, 0)
+            .element(401, 3, 0, "ui-date-picker")
+            .attr(401, "value", Some("2026-04-05"))
+            .listen(401, 20, "change");
+        apply_cmds(&mut app, mount);
+
+        let root = crate::wire::ROOT;
+        let root_hwnd = app.surface.handle(root).unwrap();
+        let pad_key = app.tree.key(400).unwrap();
+        let pad_hwnd = app.surface.at(root).unwrap().spec_handle(pad_key).unwrap();
+
+        // 1. Disabling the captured surface mid-drag cancels capture and queues Cancel.
+        app.spec_pointer(pad_key, Phase::Down, Some((1000, 2000)))
+            .unwrap();
+        app.drain_input().unwrap();
+        assert!(app.has_captured_drag());
+        delivered.borrow_mut().clear();
+
+        let mut disable = Commands::new();
+        disable.attr(400, "enabled", Some("false"));
+        apply_cmds(&mut app, disable);
+        assert!(!app.has_captured_drag());
+
+        // Subsequent pointer-down while disabled must not capture or enqueue.
+        app.spec_pointer(pad_key, Phase::Down, Some((1500, 2500)))
+            .unwrap();
+        assert!(!app.has_captured_drag());
+
+        app.drain_input().unwrap();
+        let handlers: Vec<u32> = delivered.borrow().iter().map(|(h, _)| *h).collect();
+        assert_eq!(handlers, vec![13]);
+        delivered.borrow_mut().clear();
+
+        // Re-enable panel for calendar and deactivation checks.
+        let mut enable = Commands::new();
+        enable.attr(400, "enabled", Some("true"));
+        apply_cmds(&mut app, enable);
+
+        // 2. Opening a Calendar popup mid-drag cancels capture and delivers Cancel.
+        let mut button = null_mut();
+        // SAFETY: Enumerates child HWNDs owned by this thread's test window.
+        let mut child = unsafe { GetWindow(root_hwnd, GW_CHILD) };
+        while !child.is_null() {
+            if app
+                .surface
+                .at(root)
+                .unwrap()
+                .calendar_origin(child)
+                .is_some()
+            {
+                button = child;
+                break;
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+        assert!(!button.is_null());
+
+        app.spec_pointer(pad_key, Phase::Down, Some((2000, 3000)))
+            .unwrap();
+        app.drain_input().unwrap();
+        assert!(app.has_captured_drag());
+        delivered.borrow_mut().clear();
+
+        app.open_calendar(button).unwrap();
+        assert!(!app.has_captured_drag());
+        app.drain_input().unwrap();
+        let handlers: Vec<u32> = delivered.borrow().iter().map(|(h, _)| *h).collect();
+        assert_eq!(handlers, vec![13]);
+        delivered.borrow_mut().clear();
+
+        assert!(app.calendar_action(root, CalendarAction::Close).unwrap());
+
+        // 3. WM_ACTIVATE(WA_INACTIVE) cancels active drag on that surface, and
+        //    WM_CAPTURECHANGED arriving while blocked still cancels idempotently.
+        app.spec_pointer(pad_key, Phase::Down, Some((3000, 4000)))
+            .unwrap();
+        app.drain_input().unwrap();
+        assert!(app.has_captured_drag());
+        delivered.borrow_mut().clear();
+
+        app.driven = false;
+        let _guard = AppGuard::install(app);
+        // SAFETY: Dispatching WM_ACTIVATE(WA_INACTIVE) to our thread's test HWND.
+        unsafe { window_proc(root_hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0) };
+        // Duplicate WM_CAPTURECHANGED after capture was already released must be a no-op.
+        queue_surface_mouse(pad_hwnd, WM_CAPTURECHANGED, 0, 0);
+
+        APP.with(|state| {
+            let mut state = state.borrow_mut();
+            let app = state.as_mut().unwrap();
+            assert!(!app.has_captured_drag());
+            app.drain_input().unwrap();
+        });
+        let handlers: Vec<u32> = delivered.borrow().iter().map(|(h, _)| *h).collect();
+        assert_eq!(handlers, vec![13]);
+    }
+
+    #[test]
+    fn stale_pointer_zone_is_dropped_for_move_and_stripped_for_up() {
+        use crate::surface_input::{CAPTURE, PACED, Phase};
+        use crate::wire_builder::Commands;
+        use std::rc::Rc;
+
+        let (mut app, _send) = scripted_app();
+        let delivered = Rc::new(RefCell::new(Vec::<(u32, Vec<u8>)>::new()));
+        let log = Rc::clone(&delivered);
+        app.script = Some(Box::new(move |event| {
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                log.borrow_mut().push((*handler, payload.clone()));
+            }
+            vec![0]
+        }));
+
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch).unwrap();
+        };
+
+        let mut mount = Commands::new();
+        mount
+            .element(410, 3, 0, "ui-panel")
+            .prop(410, 3, "zone-a")
+            .listen_with(410, 30, "pointerdown", 3, CAPTURE)
+            .listen_with(410, 31, "pointermove", 3, PACED)
+            .listen_with(410, 32, "pointerup", 3, 0)
+            .element(411, 3, 0, "ui-panel")
+            .prop(411, 3, "zone-b");
+        apply_cmds(&mut app, mount);
+
+        let key_a = app.tree.key(410).unwrap();
+        let key_b = app.tree.key(411).unwrap();
+
+        app.pointer_for_test(key_a, Phase::Down, Some((key_a, 1000, 1000)));
+        app.pointer_for_test(key_a, Phase::Move, Some((key_b, 4000, 5000)));
+        app.pointer_for_test(key_a, Phase::Up, Some((key_b, 4200, 5200)));
+
+        // Rename zone-b before draining so queued samples referencing "zone-b" are stale.
+        let mut rename = Commands::new();
+        rename.prop(411, 3, "zone-b-renamed");
+        apply_cmds(&mut app, rename);
+
+        app.drain_input().unwrap();
+        let events = delivered.borrow();
+        let handlers: Vec<u32> = events.iter().map(|(h, _)| *h).collect();
+        // Down (fresh on zone-a) and Up (preserved, location stripped) deliver; stale Move is dropped.
+        assert_eq!(handlers, vec![30, 32]);
+        assert_eq!(events[0].1[10], 1, "Down kept fresh zone-a location");
+        assert_eq!(
+            events[1].1[10], 0,
+            "Up stripped stale zone-b coordinates instead of dropping release"
+        );
+    }
+
+    #[test]
+    fn ime_composition_defers_sync_restore_and_apply_value_across_edit_controls() {
+        use crate::win32::{set_text, window_text};
+        use crate::wire_builder::Commands;
+
+        let (mut app, _send) = scripted_app();
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch).unwrap();
+        };
+
+        let mut mount = Commands::new();
+        mount
+            .element(420, 3, 0, "ui-text-field")
+            .attr(420, "value", Some("init-edit"))
+            .element(421, 3, 0, "textarea")
+            .attr(421, "value", Some("init-area"))
+            .attr(421, "editable", Some("true"))
+            .element(422, 3, 0, "ui-date-picker")
+            .attr(422, "value", Some("2026-04-05"));
+        apply_cmds(&mut app, mount);
+
+        let root = crate::wire::ROOT;
+        let root_hwnd = app.surface.handle(root).unwrap();
+        let edit_key = app.tree.key(420).unwrap();
+        let area_key = app.tree.key(421).unwrap();
+        let date_key = app.tree.key(422).unwrap();
+        let edit_hwnd = app.surface.at(root).unwrap().spec_handle(edit_key).unwrap();
+        let area_hwnd = app.surface.at(root).unwrap().spec_handle(area_key).unwrap();
+        let date_hwnd = app.surface.at(root).unwrap().spec_handle(date_key).unwrap();
+
+        let take_apply_pending = |expected: HWND| -> bool {
+            let mut msg = MSG::default();
+            let mut saw = false;
+            // SAFETY: Reads posted APPLY_PENDING_EDIT messages on this test thread.
+            unsafe {
+                while PeekMessageW(
+                    &mut msg,
+                    root_hwnd,
+                    APPLY_PENDING_EDIT,
+                    APPLY_PENDING_EDIT,
+                    PM_REMOVE,
+                ) != 0
+                {
+                    if msg.lParam as HWND == expected {
+                        saw = true;
+                    }
+                }
+            }
+            saw
+        };
+
+        // 1. Control::Edit: controlled value sync, restore_controlled_value, and ApplyValue
+        //    must not clobber active IME composition, and must settle on WM_IME_ENDCOMPOSITION.
+        // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
+        unsafe { SendMessageW(edit_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
+        assert!(composing(edit_hwnd));
+        set_text(edit_hwnd, "composing-edit");
+
+        let mut update_edit = Commands::new();
+        update_edit.attr(420, "value", Some("server-edit"));
+        apply_cmds(&mut app, update_edit);
+        assert_eq!(window_text(edit_hwnd), "composing-edit");
+
+        app.surface
+            .at_mut(root)
+            .unwrap()
+            .restore_controlled_value(edit_key)
+            .unwrap();
+        assert_eq!(window_text(edit_hwnd), "composing-edit");
+
+        app.surface
+            .at_mut(root)
+            .unwrap()
+            .reference(&app.tree, 4, edit_key)
+            .unwrap();
+        assert_eq!(window_text(edit_hwnd), "composing-edit");
+
+        // SAFETY: Ending IME composition on this thread's live child HWND.
+        unsafe { SendMessageW(edit_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
+        assert!(!composing(edit_hwnd));
+        assert!(
+            take_apply_pending(edit_hwnd),
+            "Control::Edit must post APPLY_PENDING_EDIT when IME composition ends"
+        );
+        app.surface.at_mut(root).unwrap().settle_edit(edit_hwnd);
+        assert_eq!(window_text(edit_hwnd), "server-edit");
+
+        // 2. Control::TextArea: becoming read-only during IME composition defers until end.
+        // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
+        unsafe { SendMessageW(area_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
+        assert!(composing(area_hwnd));
+        set_text(area_hwnd, "composing-area");
+
+        let mut lock_area = Commands::new();
+        lock_area
+            .attr(421, "editable", Some("false"))
+            .attr(421, "value", Some("locked-area"));
+        apply_cmds(&mut app, lock_area);
+        assert_eq!(window_text(area_hwnd), "composing-area");
+
+        // SAFETY: Ending IME composition on this thread's live child HWND.
+        unsafe { SendMessageW(area_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
+        assert!(!composing(area_hwnd));
+        assert!(take_apply_pending(area_hwnd));
+        app.surface.at_mut(root).unwrap().settle_edit(area_hwnd);
+        assert_eq!(window_text(area_hwnd), "locked-area");
+
+        // 3. CivilEdit (DatePicker): controlled value sync defers during IME composition.
+        // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
+        unsafe { SendMessageW(date_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
+        assert!(composing(date_hwnd));
+        set_text(date_hwnd, "2026-04-xx");
+
+        let mut update_date = Commands::new();
+        update_date.attr(422, "value", Some("2026-05-01"));
+        apply_cmds(&mut app, update_date);
+        assert_eq!(window_text(date_hwnd), "2026-04-xx");
+
+        // SAFETY: Ending IME composition on this thread's live child HWND.
+        unsafe { SendMessageW(date_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
+        assert!(!composing(date_hwnd));
+        assert!(take_apply_pending(date_hwnd));
+        app.surface.at_mut(root).unwrap().settle_edit(date_hwnd);
+        assert_ne!(window_text(date_hwnd), "2026-04-xx");
+        assert!(
+            window_text(date_hwnd).contains("2026"),
+            "CivilEdit should reconcile to the deferred controlled date after IME ends"
+        );
+    }
+
+    #[test]
+    fn link_expander_info_bar_search_box_and_menu_button_dispatch_interactions() {
+        use crate::win32::{set_text, window_text};
+        use crate::wire_builder::Commands;
+
+        let (mut app, _send) = scripted_app();
+        app.driven = false;
+        let received = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u32, Vec<u8>)>::new()));
+        app.script = Some(Box::new({
+            let received = received.clone();
+            move |event| {
+                if let Event::Turn {
+                    handler, payload, ..
+                } = event
+                {
+                    received.borrow_mut().push((*handler, payload.clone()));
+                }
+                vec![0]
+            }
+        }));
+
+        let mut mount = Commands::new();
+        mount
+            // Link (500)
+            .element(500, 3, 0, "ui-link")
+            .text(501, 500, 0, "Learn more")
+            .listen_with(500, 1001, "click", 10, 0)
+            // Expander (510)
+            .element(510, 3, 0, "ui-expander")
+            .attr(510, "title", Some("Advanced"))
+            .attr(510, "expanded", Some("false"))
+            .listen_with(510, 1002, "change", 5, 0)
+            .element(511, 510, 0, "ui-text")
+            .text(512, 511, 0, "Hidden")
+            // InfoBar (520)
+            .element(520, 3, 0, "ui-info-bar")
+            .attr(520, "severity", Some("warning"))
+            .attr(520, "title", Some("Warn"))
+            .attr(520, "has-action", Some("true"))
+            .attr(520, "action-label", Some("Fix"))
+            .attr(520, "dismissible", Some("true"))
+            .listen_with(520, 1003, "click", 10, 0)
+            .listen_with(520, 1004, "dismiss", 1, 0)
+            // SearchBox (530)
+            .element(530, 3, 0, "ui-search-box")
+            .attr(530, "label", Some("Filter"))
+            .attr(530, "value", Some("hello"))
+            .listen_with(530, 1005, "input", 1, 0)
+            .listen_with(530, 1006, "submit", 1, 0)
+            // MenuButton (540)
+            .element(540, 3, 0, "ui-menu-button")
+            .attr(540, "title", Some("More"))
+            .element(541, 540, 0, "ui-menu-item")
+            .attr(541, "menu-key", Some("rename"))
+            .attr(541, "label", Some("Rename"))
+            .listen_with(541, 1007, "select", 1, 0)
+            // Toolbar with tooltip (550)
+            .element(550, 3, 0, "ui-toolbar")
+            .attr(550, "label", Some("Main"))
+            .element(551, 550, 0, "ui-toolbar-button")
+            .attr(551, "command-key", Some("run"))
+            .attr(551, "tooltip", Some("Run build"))
+            .text(552, 551, 0, "Run");
+        let mut batch = vec![0];
+        batch.extend_from_slice(mount.bytes());
+        app.apply(&batch).unwrap();
+
+        let root = crate::wire::ROOT;
+        let link_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(app.tree.key(500).unwrap())
+            .unwrap();
+        let exp_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(app.tree.key(510).unwrap())
+            .unwrap();
+        let bar_key = app.tree.key(520).unwrap();
+        let (action_hwnd, dismiss_hwnd) = app
+            .surface
+            .at(root)
+            .unwrap()
+            .info_bar_handles(bar_key)
+            .unwrap();
+        let search_key = app.tree.key(530).unwrap();
+        let search_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(search_key)
+            .unwrap();
+        let (_, clear_hwnd) = app
+            .surface
+            .at(root)
+            .unwrap()
+            .search_box_handles(search_key)
+            .unwrap();
+        let menu_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(app.tree.key(540).unwrap())
+            .unwrap();
+        let tb_btn_key = app.tree.key(551).unwrap();
+        let (_, tb_cmd_id) = app
+            .surface
+            .at(root)
+            .unwrap()
+            .toolbar_command(tb_btn_key)
+            .unwrap();
+
+        // 1. Toolbar tooltip lookup works for command ID.
+        assert_eq!(
+            app.surface.at(root).unwrap().toolbar_tooltip(tb_cmd_id),
+            Some("Run build")
+        );
+
+        // 2. Link click delivers handler 1001.
+        app.command(link_hwnd, BN_CLICKED as u16).unwrap();
+        assert_eq!(received.borrow().last().map(|(h, _)| *h), Some(1001));
+
+        // 3. Expander click toggles false -> true (handler 1002, payload [1]).
+        app.command(exp_hwnd, BN_CLICKED as u16).unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1002, vec![1])));
+
+        // 4. InfoBar action & dismiss buttons fire handlers 1003 and 1004.
+        app.command(action_hwnd.unwrap(), BN_CLICKED as u16)
+            .unwrap();
+        assert_eq!(received.borrow().last().map(|(h, _)| *h), Some(1003));
+        app.command(dismiss_hwnd.unwrap(), BN_CLICKED as u16)
+            .unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1004, Vec::new())));
+
+        // 5. SearchBox: clicking clear button clears text and fires input("") (handler 1005).
+        assert_eq!(window_text(search_hwnd), "hello");
+        app.command(clear_hwnd, BN_CLICKED as u16).unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1005, Vec::new())));
+
+        // Typing into SearchBox + EN_CHANGE fires input with text, and submit fires handler 1006.
+        set_text(search_hwnd, "rust");
+        app.command(search_hwnd, EN_CHANGE as u16).unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1005, b"rust".to_vec())));
+        app.deliver_control_event(search_key, "submit", "rust".into())
+            .unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1006, b"rust".to_vec())));
+
+        // 6. MenuButton click queues a PendingMenu (without blocking or borrowing).
+        app.command(menu_hwnd, BN_CLICKED as u16).unwrap();
+        let pending = app
+            .pending_menu
+            .take()
+            .expect("menu button should queue PendingMenu");
+        assert_eq!(pending.items.len(), 1);
+        assert_eq!(pending.items[0].key, "rename");
+        assert_eq!(
+            menu::validate_choice(&app.tree, pending.source_key, &pending.items, 1),
+            Some(app.tree.key(541).unwrap())
+        );
     }
 }

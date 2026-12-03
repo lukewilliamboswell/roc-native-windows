@@ -1,19 +1,131 @@
 import engine.Engine
+import engine.EngineHost
+import Boot
+import ServiceWire
 
-## Windows can refuse a refresh after admission if native facts are unavailable.
-## The pinned wire has no host-refusal tag, so the host sends the empty Timeout result.
+## Environment facts and media reports are platform services. Their requests use
+## the ordinary engine effect lifecycle and their typed readers own decoding.
+## Windows can refuse a refresh after admission if native facts are unavailable;
+## the host sends the empty Timeout result (tag 7), which maps to Refused.
 Environment := [].{
-	snapshot : {} -> Engine.Ask(Engine.Boot, [Refused])
-	snapshot = |_| Engine.ask_of(Refresh.{}, {})
+
+	## Service kind used to subscribe to a declared media query.
+	media_kind : U16
+	media_kind = 16
+
+	## Service kind used to read the live environment snapshot.
+	snapshot_kind : U16
+	snapshot_kind = 22
+
+	## Result tag for the current match of one media query.
+	media_answer : U16
+	media_answer = 22
+
+	## Result tag for an encoded environment snapshot.
+	snapshot_answer : U16
+	snapshot_answer = 31
+
+	## Observe the active match state of a declared query.
+	media_changes : Str -> Engine.Ask(Bool, [Refused])
+	media_changes = |query| EngineHost.service_ask(
+		{
+			kind: Environment.media_kind,
+			payload: ServiceWire.put_str([], query),
+			handles: [],
+			policy: { dispose: Cancel, supersede: Cancel, keep_current: Forbid, delivery: Subscription, exclusive: 0 },
+			local_refusal: None,
+		},
+		|outcome| match outcome {
+			Answered({ tag, payload: [flag], handles: [] }) if tag == Environment.media_answer and flag <= 1 => Ok(flag == 1)
+			Refused => Err(Refused)
+			_ => crash "contract: media changes received a malformed result"
+		},
+	)
+
+	## Decode the single query in a media request.
+	media_query : List(U8) -> Try(Str, Str)
+	media_query = |bytes| {
+		(query, end) = ServiceWire.get_str(bytes, 0)?
+		if (end == bytes.len()) Ok(query) else Err("media request has trailing bytes")
+	}
+
+	## Sample declared environment facts in an ordinary result turn.
+	snapshot : {} -> Engine.Ask(Boot.Facts, [Refused])
+	snapshot = |_| EngineHost.service_ask(
+		{
+			kind: Environment.snapshot_kind,
+			payload: [],
+			handles: [],
+			policy: { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 },
+			local_refusal: None,
+		},
+		|outcome| match outcome {
+			Answered({ tag, payload, handles: [] }) if tag == Environment.snapshot_answer =>
+				Ok(read_snapshot(payload) ?? crash "contract: malformed environment snapshot result")
+			Answered({ tag: 7, payload: [], handles: [] }) | Refused => Err(Refused)
+			_ => crash "contract: environment snapshot received an unrelated result"
+		},
+	)
+
+	## Build the immutable validation prefix a snapshot reader needs. Flags on
+	## the wire have no query names. The declaration is the only authority for
+	## their order and for the local/session keys a sampler may return.
+	snapshot_declarations : Boot.ProgramProps -> List(U8)
+	snapshot_declarations = |props| named_list(named_list(named_list([], props.media), props.storage_keys), props.session_keys)
+
+	## Attach immutable declaration facts at the platform-to-engine boundary.
+	## Reject malformed original framing before forwarding it to the engine.
+	prepare_result : List(U8), List(U8) -> List(U8)
+	prepare_result = |declarations, record| match record {
+		[32, terminal, 31, 0, ..] => {
+			if terminal != 1 or ServiceWire.get_u32(record, 4) != Ok(0) or ServiceWire.get_u32(record, 8).map_ok(|count| count.to_u64() + 12) != Ok(record.len()) {
+				crash "contract: malformed environment snapshot envelope"
+			}
+			size = declarations.len() + record.len() - 12
+			if size > 0xffffffff {
+				crash "contract: oversized environment snapshot envelope"
+			}
+			ServiceWire.put_u32(record.take_first(8), size.to_u32_wrap()).concat(declarations).concat(record.drop_first(12))
+		}
+		_ => record
+	}
 }
 
-Refresh := {}.{
-	request : Refresh, {} -> Engine.Request
-	request = |_, _| EnvironmentSnapshot
+named_list : List(U8), List(Str) -> List(U8)
+named_list = |bytes, names| names.fold(ServiceWire.put_u32(bytes, names.len().to_u32_wrap()), ServiceWire.put_str)
 
-	result : Refresh, Engine.Result -> Try(Engine.Boot, [Refused])
-	result = |_, answer| match answer {
-		Environment(facts) => Ok(facts)
-		_ => Err(Refused)
+take_names : List(U8), U64 -> Try((List(Str), U64), Str)
+take_names = |bytes, at| {
+	count = ServiceWire.get_u32(bytes, at)?.to_u64()
+	var $next = at + 4
+	var $names = []
+	while $names.len() < count {
+		(name, after_name) = ServiceWire.get_str(bytes, $next)?
+		$names = $names.append(name)
+		$next = after_name
 	}
+	Ok(($names, $next))
+}
+
+read_snapshot : List(U8) -> Try(Boot.Facts, Str)
+read_snapshot = |payload| {
+	(media, after_media) = take_names(payload, 0)?
+	(local_keys, after_local) = take_names(payload, after_media)?
+	(session_keys, after_session) = take_names(payload, after_local)?
+	if after_session == payload.len() {
+		return Err("missing environment snapshot body")
+	}
+	facts = Boot.read_environment(payload.drop_first(after_session), media)?
+	Boot.check_keys(facts, { local_keys, session_keys })?
+	Ok(facts)
+}
+
+expect {
+	props : Boot.ProgramProps
+	props = { media: ["(color)"], storage_keys: ["theme"], session_keys: ["draft"] }
+	facts : Boot.Facts
+	facts = { url: "/route?query#fragment", now_ms: -7, seed: 41, media: [("(color)", True)], storage: [("theme", "dark")], session: [("draft", "x")] }
+	prefix = Environment.snapshot_declarations(props)
+	bytes = Boot.write_environment(facts)
+	read_snapshot(prefix.concat(bytes)) == Ok(facts)
 }

@@ -3,15 +3,15 @@
 ## back to Roc. Each UI call runs on the window thread, and workers use
 ## separate Roc instances with platform-provided file effects.
 ##
-## Engine, Layout, Wire, and Worker re-export modules from the released
-## engine package.
+## Engine, Layout, Wire, and Worker build on the released roc-signals engine
+## package.
 platform ""
 	requires {
 		[Store : st] for main : Engine.Program(st),
 		native : Features.Config
 	}
 	exposes [Clipboard, Engine, Files, Layout, System, Ui, Win, Wire, Worker]
-	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.8.0-rc2/engine-GKiw1oqhZ1Q3sWgo1mSinHwACzFUCU8cCZPRY7SXYSgh.tar.zst" }
+	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.8.0/engine-AEVCB1CEes94BPmRU1bhqgPThmYHVZ1HUziniyVwbXLU.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
 		"roc_engine_drop": drop_for_host,
@@ -55,11 +55,13 @@ import Features
 import Files
 import Hosted
 import Layout
+import ProgramCore
 import System
 import Ui
 import Win
 import Wire
 import Worker
+import WorkerRuntime
 
 ## One host call's result: the state (owned by the host until the next call),
 ## this turn's command bytes and the instance's work record (both owned
@@ -70,21 +72,15 @@ Step : { cmds : List(U8), state : Handle, work : List(U8) }
 ## back to Roc without reading its contents.
 Handle : Box(EngineHost.App(Store))
 
-native_ports : () -> List(Engine.PortRegistration)
-native_ports = || Files.folder_ports().concat(Ui.image_ports({})).concat(System.ports({}))
-
-## The wire protocol version the engine speaks (design.md, Appendix B).
+## The wire protocol version the engine speaks.
 version_for_host : () -> U32
-version_for_host = || (EngineHost.driver(main.with_ports(native_ports()))).version
+version_for_host = || (ProgramCore.driver(main)).version
 
-## The program's declaration sections (2, 5, 6, 10, 11 and 14), which tell
-## the host what to read before mount: storage keys, media queries, the zone
-## span and the startup profile. roc-signals appends section 12 (protocol
-## facts, a CBOR item) here with `ProtocolFacts.append_declaration`; this
-## host binds no roles from it and would need the cbor package to build it,
-## so the declarations cross as the engine writes them.
+## The program's declaration sections (2, 6, 10, 11 and 14), which tell the
+## host what to read before mount: storage keys, media queries, the zone span
+## and the startup profile.
 keys_for_host : () -> List(U8)
-keys_for_host = || ((EngineHost.driver(main.with_ports(native_ports()))).keys)()
+keys_for_host = || ((ProgramCore.driver(main)).keys)()
 
 ## Mount with the boot bytes the host read for those declarations.
 init_for_host! : List(U8) => Step
@@ -92,7 +88,7 @@ init_for_host! = |boot| {
 	for register! in native.register {
 		_ = register!()
 	}
-	(state, cmds, work) = ((EngineHost.driver(main.with_ports(native_ports()))).init)(boot)
+	(state, cmds, work) = ((ProgramCore.driver(main)).init)(boot)
 	{ cmds, state: Box.box(state), work }
 }
 
@@ -100,48 +96,42 @@ init_for_host! = |boot| {
 ## turn, reusing the previous call's command and work buffers.
 event_for_host : Handle, List(U8), List(U8), U32, U32, List(U8) -> Step
 event_for_host = |boxed, buf, wbuf, node, handler, payload| {
-	(next, cmds, work) = ((EngineHost.driver(main.with_ports(native_ports()))).event)(Box.unbox(boxed), buf, wbuf, node, handler, payload)
+	(next, cmds, work) = ((ProgramCore.driver(main)).event)(Box.unbox(boxed), buf, wbuf, node, handler, payload)
 	{ cmds, state: Box.box(next), work }
 }
 
-## Copied from roc-signals `platform/main.roc`: a files-kind event, the file
-## record and the handles the host minted for its files, which move into the
-## engine with the call.
+## Route a handle-bearing event or service result (node id, handler number,
+## record bytes, and staged handles) through one turn.
 files_for_host : Handle, List(U8), List(U8), U32, U32, List(U8), List(Box(U64)) -> Step
 files_for_host = |boxed, buf, wbuf, node, handler, record, blobs| {
-	(next, cmds, work) = ((EngineHost.driver(main.with_ports(native_ports()))).files)(Box.unbox(boxed), buf, wbuf, node, handler, record, blobs)
+	(next, cmds, work) = ((ProgramCore.driver(main)).handles)(Box.unbox(boxed), buf, wbuf, node, handler, record, blobs)
 	{ cmds, state: Box.box(next), work }
 }
 
-## Copied from roc-signals `platform/main.roc`: a worker instance's job
-## (design.md, "Workers"): run the task named in the payload
-## (`name:str input:rest`) with the handles the host minted for the job's
-## files, which move into Roc with the call, and return its answer,
-## `n:u32 (token:u64)* output:rest`. The engine gets the platform's hosted
-## effects with the call (`Effects.job`), and the job's files and builders
-## carry them. A worker instance never mounts.
+## A worker instance's job: run the task named in the payload (`name:str
+## input:rest`) with the handles the host minted for the job's files, which
+## move into Roc with the call, and return its answer, `n:u32 (token:u64)*
+## output:rest`.
 work_for_host! : List(U8), List(Box(U64)) => List(U8)
-work_for_host! = |payload, handles| EngineHost.work!(main, Effects.job, payload, handles)
+work_for_host! = |payload, handles| WorkerRuntime.work!(ProgramCore.workers(main), Effects.job, payload, handles)
 
-## Copied from roc-signals `platform/main.roc`: a worker instance's
-## preparation (design.md, "Prepared state"): run the preparation named in
-## `prep:str init:rest` with the handles of its files and return the state
-## the instance keeps, which the host owns until a job runs a task on it or
-## the instance forgets it.
-prepare_for_host! : List(U8), List(Box(U64)) => Box(EngineHost.Kept)
-prepare_for_host! = |payload, handles| Box.box(EngineHost.work_prepare!(main, Effects.job, payload, handles))
+## A worker instance's preparation: run the preparation named in
+## `prep:str init:rest` with the handles of its files and return the state the
+## instance keeps.
+prepare_for_host! : List(U8), List(Box(U64)) => Box(WorkerRuntime.Kept)
+prepare_for_host! = |payload, handles| Box.box(WorkerRuntime.work_prepare!(ProgramCore.workers(main), Effects.job, payload, handles))
 
-## Copied from roc-signals `platform/main.roc`: a job of a preparation's task
-## on the held state; the state moves in and back out with the job's answer.
-ask_for_host! : Box(EngineHost.Kept), List(U8), List(Box(U64)) => { held : Box(EngineHost.Kept), out : List(U8) }
+## A job of a preparation's task on the held state; the state moves in and
+## back out with the job's answer.
+ask_for_host! : Box(WorkerRuntime.Kept), List(U8), List(Box(U64)) => { held : Box(WorkerRuntime.Kept), out : List(U8) }
 ask_for_host! = |boxed, payload, handles| {
 	state = Box.unbox(boxed)
-	out = EngineHost.work_ask!(state, payload, handles)
+	out = WorkerRuntime.work_ask!(state, payload, handles)
 	{ held: Box.box(state), out }
 }
 
 ## Let go of the held state: the instance evicts it or prepares another.
-forget_for_host : Box(EngineHost.Kept) -> {}
+forget_for_host : Box(WorkerRuntime.Kept) -> {}
 forget_for_host = |_boxed| {}
 
 ## Teardown: the state and both buffers are released with the call.

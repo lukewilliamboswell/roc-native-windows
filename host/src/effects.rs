@@ -1,6 +1,8 @@
 //! Operating-system effects requested by the engine. Only the UI thread delivers turns.
 
+mod bookmarks;
 mod files;
+mod folder_write;
 mod folders;
 mod http;
 mod http_policy;
@@ -26,16 +28,17 @@ use crate::clipboard;
 use crate::regional::{self, Snapshot};
 use crate::spec::effects::{self as spec_effects, Simulated};
 use crate::spec::plan::valid_file_name;
-use crate::wire::{self, Declarations, Reader};
+use crate::wire::{Declarations, Reader, service_answer};
 use crate::{Event, Result};
 
 pub(crate) use files::{register_handle_box, released_box};
+pub(crate) use pickers::parse_filters;
 
 const EFFECT_NODE: u32 = u32::MAX;
 const MAX_TIMEOUT: u32 = 600_000;
 // The pinned environment adapter maps any non-environment result to Refused.
 // Timeout is the supported empty wire result for an unsuccessful refresh.
-const REFRESH_FAILED: u8 = 7;
+const REFRESH_FAILED: u16 = 7;
 /// The most jobs admitted at once, unless a spec sets its own pool size.
 const WORKER_LIMIT: usize = 32;
 /// The most effect threads alive at once. A cancelled job gives back its
@@ -73,7 +76,8 @@ impl Stop {
     /// blocked in, so its thread returns instead of waiting out a timeout.
     pub(crate) fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
-        if let Some((handle, close)) = self.abort.lock().unwrap().take() {
+        let mut abort = self.abort.lock().unwrap();
+        if let Some((handle, close)) = abort.take() {
             close(handle);
         }
     }
@@ -85,6 +89,7 @@ impl Stop {
         if self.flag.load(Ordering::Acquire) {
             return false;
         }
+        debug_assert!(abort.is_none(), "Stop already guards an active handle");
         *abort = Some((handle, close));
         true
     }
@@ -104,17 +109,23 @@ impl Stop {
 
 type WorkerRun = fn(workers::Order, &AtomicBool) -> Outcome;
 type NativeSave = fn(HWND, u64, u64, u64, &str) -> Result<Option<files::SaveJob>>;
-type FolderList = fn(folders::Request, &AtomicBool) -> Outcome;
+type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
+type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
+type FolderWrite = fn(folder_write::Request, &AtomicBool) -> Outcome;
 type CopyText = fn(HWND, &str) -> bool;
 type DroppedPaths = (Option<POINT>, Vec<PathBuf>);
 
 #[derive(Clone, Copy)]
 struct FileOperations {
-    open: fn(HWND, bool) -> Result<Option<files::Selection>>,
+    open: fn(HWND, bool, &[pickers::FileFilter]) -> Result<Option<files::Selection>>,
     folder: fn(HWND) -> pickers::FolderChoice,
     save: NativeSave,
     run: fn(files::FileTask, &AtomicBool) -> Vec<u8>,
     list: FolderList,
+    entries: FolderList,
+    subdirectory: FolderOpen,
+    open_file: FolderOpen,
+    write: FolderWrite,
     take_drop: fn(HDROP) -> DroppedPaths,
     accept_drops: unsafe extern "system" fn(HWND, i32),
 }
@@ -137,10 +148,42 @@ extern "C" fn roc_windows_register_files() -> u8 {
             })
         },
         run: files::FileTask::run,
-        list: |request, stop| match request.folder.list(request.limit, stop) {
+        list: |request, stop| match request.folder.list(request.limit, &request.after, stop) {
             Ok((files, flags)) => Outcome::Folder { files, flags },
-            Err(_) => Outcome::Bytes(vec![15, 3]),
+            Err(_) => Outcome::Bytes(service_answer(true, 41, 0, &[])),
         },
+        entries: |request, stop| match request.folder.list_entries(
+            request.limit,
+            &request.after,
+            stop,
+        ) {
+            Ok((entries, kinds, flags)) => Outcome::FolderEntries {
+                flags,
+                kinds,
+                entries,
+            },
+            Err(_) => Outcome::Bytes(service_answer(true, 52, 0, &[])),
+        },
+        subdirectory: |request, stop| match request
+            .folder
+            .open_subdirectory(&request.rel_path, stop)
+        {
+            Ok(entry) => Outcome::FolderOpen {
+                tag: 47,
+                error_tag: 48,
+                entry,
+            },
+            Err(error) => Outcome::Bytes(service_answer(true, 48, 0, &[error.code()])),
+        },
+        open_file: |request, stop| match request.folder.open_file(&request.rel_path, stop) {
+            Ok(entry) => Outcome::FolderOpen {
+                tag: 49,
+                error_tag: 50,
+                entry,
+            },
+            Err(error) => Outcome::Bytes(service_answer(true, 50, 0, &[error.code()])),
+        },
+        write: folder_write::Request::run,
         take_drop: crate::win32::paths_from_drop,
         accept_drops: DragAcceptFiles,
     }));
@@ -159,6 +202,16 @@ extern "C" fn roc_windows_register_clipboard() -> u8 {
     0
 }
 
+#[cfg(test)]
+fn register_files_for_test() {
+    roc_windows_register_files();
+}
+
+#[cfg(test)]
+fn clear_files_for_test() {
+    FILES.set(None);
+}
+
 fn file_operations() -> Result<FileOperations> {
     FILES
         .get()
@@ -169,17 +222,33 @@ pub(crate) fn require_file_operations() -> Result<()> {
     file_operations().map(|_| ())
 }
 
+#[cfg(test)]
+pub(crate) fn register_files_for_tests() {
+    roc_windows_register_files();
+}
+
 pub(crate) enum ModalDialog {
     Open {
         owner: HWND,
         node: u32,
         handler: u32,
         multiple: bool,
+        filters: Vec<pickers::FileFilter>,
     },
     Folder {
         owner: HWND,
         node: u32,
         handler: u32,
+    },
+    OpenAsk {
+        owner: HWND,
+        id: u32,
+        multiple: bool,
+        filters: Vec<pickers::FileFilter>,
+    },
+    FolderAsk {
+        owner: HWND,
+        id: u32,
     },
     Save {
         owner: HWND,
@@ -188,13 +257,29 @@ pub(crate) enum ModalDialog {
         len: u64,
         name: String,
     },
+    SaveError {
+        owner: HWND,
+        message: String,
+    },
 }
 
 pub(crate) struct FileHandles(Vec<u64>);
 
 impl FileHandles {
-    fn take(mut self) -> Vec<u64> {
+    pub(crate) fn new(handles: Vec<u64>) -> Self {
+        Self(handles)
+    }
+
+    pub(crate) fn take(mut self) -> Vec<u64> {
         std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for FileHandles {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        &self.0
     }
 }
 
@@ -213,6 +298,11 @@ pub(crate) enum ModalOutcome {
         record: Vec<u8>,
         handles: FileHandles,
     },
+    AskFiles {
+        id: u32,
+        record: Vec<u8>,
+        handles: FileHandles,
+    },
     Save {
         owner: HWND,
         job: files::SaveJob,
@@ -221,9 +311,23 @@ pub(crate) enum ModalOutcome {
 }
 
 impl ModalDialog {
+    pub(crate) fn ask_id(&self) -> Option<u32> {
+        match *self {
+            Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } => Some(id),
+            Self::Open { .. }
+            | Self::Folder { .. }
+            | Self::Save { .. }
+            | Self::SaveError { .. } => None,
+        }
+    }
+
     /// Run a modal shell dialog on the UI thread with no `App` borrow held,
     /// so paint, resize, timer, and sibling-window messages stay responsive.
     pub(crate) fn run(self) -> Result<ModalOutcome> {
+        if let Self::SaveError { owner, message } = self {
+            show_save_error(owner, &message);
+            return Ok(ModalOutcome::Canceled);
+        }
         let operations = file_operations()?;
         match self {
             Self::Open {
@@ -231,8 +335,9 @@ impl ModalDialog {
                 node,
                 handler,
                 multiple,
+                filters,
             } => {
-                let selection = (operations.open)(owner, multiple)?;
+                let selection = (operations.open)(owner, multiple, &filters)?;
                 Ok(match selection.and_then(files::selection_record) {
                     Some((record, handles)) => ModalOutcome::Files {
                         node,
@@ -261,6 +366,67 @@ impl ModalDialog {
                     handles: FileHandles(handles),
                 })
             }
+            Self::OpenAsk {
+                owner,
+                id,
+                multiple,
+                filters,
+            } => Ok(match (operations.open)(owner, multiple, &filters) {
+                Ok(Some(selection)) if selection.requested == 0 => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 76, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+                Ok(Some(selection)) => match files::selection_record(selection) {
+                    Some((body, handles)) => ModalOutcome::AskFiles {
+                        id,
+                        record: service_answer(true, 75, handles.len(), &body),
+                        handles: FileHandles(handles),
+                    },
+                    None => ModalOutcome::AskFiles {
+                        id,
+                        record: service_answer(true, 77, 0, &[]),
+                        handles: FileHandles(Vec::new()),
+                    },
+                },
+                Ok(None) => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 76, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+                Err(_) => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 77, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+            }),
+            Self::FolderAsk { owner, id } => Ok(match (operations.folder)(owner) {
+                pickers::FolderChoice::Chosen(entry) => {
+                    let mut body = Vec::new();
+                    match files::mint_entries(vec![entry], &mut body) {
+                        Some(handles) => ModalOutcome::AskFiles {
+                            id,
+                            record: service_answer(true, 78, handles.len(), &body),
+                            handles: FileHandles(handles),
+                        },
+                        None => ModalOutcome::AskFiles {
+                            id,
+                            record: service_answer(true, 80, 0, &[]),
+                            handles: FileHandles(Vec::new()),
+                        },
+                    }
+                }
+                pickers::FolderChoice::Canceled => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 79, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+                pickers::FolderChoice::Refused => ModalOutcome::AskFiles {
+                    id,
+                    record: service_answer(true, 80, 0, &[]),
+                    handles: FileHandles(Vec::new()),
+                },
+            }),
             Self::Save {
                 owner,
                 token,
@@ -271,8 +437,17 @@ impl ModalDialog {
                 Some(job) => ModalOutcome::Save { owner, job },
                 None => ModalOutcome::Canceled,
             }),
+            Self::SaveError { .. } => unreachable!(),
         }
     }
+}
+
+fn show_save_error(owner: HWND, message: &str) {
+    // The owner may have closed while the copy ran; an unowned
+    // message box still tells the user the file was not saved.
+    // SAFETY: IsWindow accepts any handle value, including stale ones.
+    let live = unsafe { IsWindow(owner) } != 0;
+    pickers::save_error(if live { owner } else { null_mut() }, message);
 }
 
 pub(crate) fn take_drop(drop: HDROP) -> Option<DroppedPaths> {
@@ -288,7 +463,7 @@ pub(crate) fn accept_drops(window: HWND, accept: bool) {
 
 struct WorkOptions {
     timeout: u32,
-    timeout_tag: u8,
+    timeout_tag: u16,
     finish_on_cancel: bool,
     unavailable: Vec<u8>,
 }
@@ -312,6 +487,26 @@ enum Outcome {
         flags: u8,
         files: Vec<files::Entry>,
     },
+    FolderEntries {
+        flags: u8,
+        kinds: Vec<u8>,
+        entries: Vec<files::Entry>,
+    },
+    FolderOpen {
+        tag: u16,
+        error_tag: u16,
+        entry: files::Entry,
+    },
+    Entry {
+        tag: u16,
+        entry: files::Entry,
+        unavailable: Vec<u8>,
+    },
+    FolderWrite {
+        tag: u16,
+        entry: files::Entry,
+        reservation: files::HandleReservation,
+    },
 }
 
 struct Timer {
@@ -322,7 +517,7 @@ struct Timer {
 
 struct Flight {
     cancelled: Arc<Stop>,
-    deadline: Option<(Instant, u8)>,
+    deadline: Option<(Instant, u16)>,
     finish_on_cancel: bool,
     delivers: bool,
 }
@@ -378,6 +573,7 @@ pub(crate) struct Effects {
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
     local: Option<storage::Store>,
+    bookmarks: Option<bookmarks::Store>,
     /// Save As copies running off the UI thread, and their failures.
     saving: Arc<AtomicUsize>,
     saved: (mpsc::Sender<SaveFailure>, mpsc::Receiver<SaveFailure>),
@@ -385,12 +581,18 @@ pub(crate) struct Effects {
     /// be written in full instead of leaving it truncated.
     save_threads: Vec<std::thread::JoinHandle<()>>,
     queued: VecDeque<Queued>,
+    /// Currently open modal picker ask `(id, cancelled)`, so opcode 14 can
+    /// suppress its delivery and discard any minted handles when it returns.
+    active_modal_ask: Option<(u32, bool)>,
     spec: Option<SpecState>,
 }
 
 impl Effects {
     pub(crate) fn new(send: mpsc::Sender<Event>, declarations: Declarations) -> Result<Self> {
         let (complete, completed) = mpsc::channel();
+        let local_root = storage::Local::discover();
+        let bookmarks = local_root.clone().map(bookmarks::Store::new);
+        let local = local_root.map(storage::Store::start);
         Ok(Self {
             started: Instant::now(),
             declarations,
@@ -403,11 +605,13 @@ impl Effects {
             admitted: Arc::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
-            local: storage::Local::discover().map(storage::Store::start),
+            local,
+            bookmarks,
             saving: Arc::default(),
             saved: mpsc::channel(),
             save_threads: Vec::new(),
             queued: VecDeque::new(),
+            active_modal_ask: None,
             spec: None,
         })
     }
@@ -425,7 +629,9 @@ impl Effects {
     }
 
     pub(crate) fn configure_spec(&mut self, mut options: SpecOptions) -> Result<()> {
-        self.local = storage::Local::fixture(&options.storage).map(storage::Store::start);
+        let local_root = storage::Local::fixture(&options.storage);
+        self.bookmarks = local_root.clone().map(bookmarks::Store::new);
+        self.local = local_root.map(storage::Store::start);
         for (key, value) in std::mem::take(&mut options.local) {
             self.storage(1, &key, Some(value))?;
         }
@@ -490,7 +696,7 @@ impl Effects {
             .as_mut()
             .and_then(|spec| spec.simulated.next_timeout())
         {
-            self.answer(id, vec![7]);
+            self.answer(id, service_answer(true, 7, 0, &[]));
             true
         } else {
             false
@@ -518,14 +724,14 @@ impl Effects {
         self.spec_mut()?.simulated.stage(
             "",
             if timeout {
-                vec![7]
+                service_answer(true, 7, 0, &[])
             } else {
                 http::failure(detail)
             },
         )
     }
 
-    pub(crate) fn poll(&mut self) {
+    pub(crate) fn poll(&mut self) -> Vec<ModalDialog> {
         let now = Instant::now();
         let mut answers = Vec::new();
         self.timers.retain(|&id, timer| {
@@ -533,13 +739,14 @@ impl Effects {
                 return true;
             }
             let payload = match regional::unix_ms(SystemTime::now()) {
-                Ok(timestamp) => crate::wire::timer_tick(timestamp),
-                Err(_) => vec![REFRESH_FAILED],
+                Ok(timestamp) => crate::wire::timer_tick(timestamp, timer.recurring),
+                Err(_) => service_answer(true, REFRESH_FAILED, 0, &[]),
             };
             answers.push((id, payload));
             timer.next = now + timer.interval;
             timer.recurring
         });
+        let mut timed_out = false;
         self.flights.retain(|&id, flight| {
             if let Some((deadline, tag)) = flight.deadline
                 && now >= deadline
@@ -547,14 +754,19 @@ impl Effects {
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
                 if flight.delivers {
-                    answers.push((id, vec![tag]));
+                    answers.push((id, service_answer(true, tag, 0, &[])));
                 }
+                timed_out = true;
                 return false;
             }
             true
         });
+        if timed_out {
+            self.queued
+                .retain(|queued| !queued.cancelled.load(Ordering::Acquire));
+        }
         files::collect_released();
-        self.report_save_failures();
+        let save_errors = self.drain_save_errors();
         for (id, token, outcome) in self.completed.try_iter() {
             let Some(flight) = self
                 .flights
@@ -573,27 +785,85 @@ impl Effects {
                         answers.push((id, payload))
                     }
                     Outcome::Work { output, files } => {
-                        let mut record = vec![10];
-                        record.extend((files.len() as u32).to_le_bytes());
-                        self.file_answer(id, record, files, &output, vec![11, 2]);
+                        let prefix = (files.len() as u32).to_le_bytes().to_vec();
+                        self.file_answer(
+                            id,
+                            10,
+                            prefix,
+                            files,
+                            &output,
+                            service_answer(true, 11, 0, &[2]),
+                        );
                     }
                     Outcome::Raster(pixels) => {
                         self.file_answer(
                             id,
-                            images::answer(0, true),
+                            42,
+                            Vec::new(),
                             vec![files::Entry::image(pixels)],
                             &[],
-                            images::answer(5, false),
+                            images::error(5),
                         );
                     }
                     Outcome::Folder { flags, files } => {
                         self.file_answer(
                             id,
-                            folders::answer_prefix(files.len(), flags),
+                            40,
+                            folders::answer_body(files.len(), flags),
                             files,
                             &[],
-                            vec![15, 2],
+                            service_answer(true, 41, 0, &[]),
                         );
+                    }
+                    Outcome::FolderEntries {
+                        flags,
+                        kinds,
+                        entries,
+                    } => {
+                        self.file_answer(
+                            id,
+                            51,
+                            folders::entries_answer_body(&kinds, flags),
+                            entries,
+                            &[],
+                            service_answer(true, 52, 0, &[]),
+                        );
+                    }
+                    Outcome::FolderOpen {
+                        tag,
+                        error_tag,
+                        entry,
+                    } => {
+                        self.file_answer(
+                            id,
+                            tag,
+                            Vec::new(),
+                            vec![entry],
+                            &[],
+                            service_answer(
+                                true,
+                                error_tag,
+                                0,
+                                &[folders::OpenError::Unavailable.code()],
+                            ),
+                        );
+                    }
+                    Outcome::Entry {
+                        tag,
+                        entry,
+                        unavailable,
+                    } => {
+                        self.file_answer(id, tag, Vec::new(), vec![entry], &[], unavailable);
+                    }
+                    Outcome::FolderWrite {
+                        tag,
+                        entry,
+                        reservation,
+                    } => {
+                        let mut body = Vec::new();
+                        let token = reservation.mint(entry, &mut body);
+                        let record = service_answer(true, tag, 1, &body);
+                        let _ = self.send_files(EFFECT_NODE, id, record, vec![token]);
                     }
                 }
             }
@@ -602,21 +872,24 @@ impl Effects {
             self.answer(id, payload);
         }
         self.start_queued();
+        save_errors
     }
 
     fn file_answer(
         &self,
         id: u32,
-        mut record: Vec<u8>,
+        tag: u16,
+        mut body: Vec<u8>,
         entries: Vec<files::Entry>,
         suffix: &[u8],
         unavailable: Vec<u8>,
     ) {
-        let Some(handles) = files::mint_entries(entries, &mut record) else {
+        let Some(handles) = files::mint_entries(entries, &mut body) else {
             self.answer(id, unavailable);
             return;
         };
-        record.extend_from_slice(suffix);
+        body.extend_from_slice(suffix);
+        let record = service_answer(true, tag, handles.len(), &body);
         if handles.is_empty() {
             self.answer(id, record);
         } else {
@@ -670,6 +943,33 @@ impl Effects {
     }
 
     fn start_queued(&mut self) {
+        struct WorkerGuard {
+            id: u32,
+            token: Arc<Stop>,
+            admitted: Arc<AtomicUsize>,
+            running: Arc<AtomicUsize>,
+            sender: mpsc::Sender<Completion>,
+            unavailable: Option<Vec<u8>>,
+        }
+
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                if let Some(unavailable) = self.unavailable.take()
+                    && !self.token.load(Ordering::Acquire)
+                {
+                    let _ = self.sender.send((
+                        self.id,
+                        Arc::clone(&self.token),
+                        Outcome::Bytes(unavailable),
+                    ));
+                }
+                self.token.release(&self.admitted);
+                self.running.fetch_sub(1, Ordering::Release);
+                // The pump may have stopped its timer while idle.
+                crate::win32::wake_pump();
+            }
+        }
+
         let limit = self
             .spec
             .as_ref()
@@ -686,7 +986,7 @@ impl Effects {
             else {
                 break;
             };
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.load(Ordering::Acquire) {
                 continue;
             }
             self.running.fetch_add(1, Ordering::Relaxed);
@@ -696,27 +996,37 @@ impl Effects {
             let admitted = Arc::clone(&self.admitted);
             let token = Arc::clone(&cancelled);
             let sender = self.complete.clone();
+            let fallback = options.unavailable.clone();
             if std::thread::Builder::new()
                 .name("roc-effect".into())
                 .stack_size(8 << 20)
                 .spawn(move || {
-                    if !token.load(Ordering::Relaxed) {
-                        let outcome = run(&token, &|payload| {
-                            if !token.load(Ordering::Relaxed) {
-                                let _ = sender.send((
-                                    id,
-                                    Arc::clone(&token),
+                    let mut guard = WorkerGuard {
+                        id,
+                        token,
+                        admitted,
+                        running,
+                        sender,
+                        unavailable: Some(fallback),
+                    };
+                    if !guard.token.load(Ordering::Acquire) {
+                        let outcome = run(&guard.token, &|payload| {
+                            if !guard.token.load(Ordering::Acquire) {
+                                let _ = guard.sender.send((
+                                    guard.id,
+                                    Arc::clone(&guard.token),
                                     Outcome::Progress(payload),
                                 ));
                                 crate::win32::wake_pump();
                             }
                         });
-                        let _ = sender.send((id, Arc::clone(&token), outcome));
+                        guard.unavailable = None;
+                        let _ = guard
+                            .sender
+                            .send((guard.id, Arc::clone(&guard.token), outcome));
+                    } else {
+                        guard.unavailable = None;
                     }
-                    token.release(&admitted);
-                    running.fetch_sub(1, Ordering::Release);
-                    // The pump may have stopped its timer while idle.
-                    crate::win32::wake_pump();
                 })
                 .is_err()
             {
@@ -734,6 +1044,11 @@ impl Effects {
     }
 
     pub(crate) fn cancel(&mut self, id: u32) {
+        if let Some((active_id, cancelled)) = &mut self.active_modal_ask
+            && *active_id == id
+        {
+            *cancelled = true;
+        }
         if let Some(spec) = &mut self.spec {
             spec.simulated.cancel(id);
         }
@@ -750,15 +1065,27 @@ impl Effects {
                 let flight = self.flights.remove(&id).unwrap();
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
+                self.queued
+                    .retain(|queued| !Arc::ptr_eq(&queued.cancelled, &flight.cancelled));
                 self.start_queued();
             }
         }
     }
 
-    pub(crate) fn start(&mut self, id: u32, kind: u8, reader: &mut Reader<'_>) -> Result<()> {
+    pub(crate) fn start(
+        &mut self,
+        id: u32,
+        kind: u16,
+        progress_ms: u32,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<()> {
         match kind {
             1 => {
-                let request = http::Request::read(reader)?;
+                if !handles.is_empty() {
+                    return Err("HTTP request takes no handles".into());
+                }
+                let request = http::Request::read(progress_ms, reader)?;
                 let target = match request.target() {
                     Ok(target) => target,
                     Err(error) => {
@@ -795,9 +1122,10 @@ impl Effects {
             }
             2 | 17 => {
                 let key = reader.string()?;
-                let payload = self
-                    .boot_value(kind == 17, key)
-                    .map_or_else(|| vec![4], |value| tagged(3, value.as_bytes()));
+                let payload = self.boot_value(kind == 17, key).map_or_else(
+                    || service_answer(true, 4, 0, &[]),
+                    |value| service_answer(true, 3, 0, value.as_bytes()),
+                );
                 self.answer(id, payload);
             }
             3 | 4 => {
@@ -821,11 +1149,13 @@ impl Effects {
                     );
                 }
             }
-            5..=7 | 20 => {}
+            20 => {}
             21 => {
-                let payload = match system::crypto_count(reader)? {
-                    Some(count) if count > regional::MAX_RANDOM => vec![30, 2],
-                    Some(0) => vec![28],
+                let payload = match system::crypto_count(handles, reader)? {
+                    Some(count) if count > regional::MAX_RANDOM => {
+                        service_answer(true, 30, 0, &[2])
+                    }
+                    Some(0) => service_answer(true, 28, 0, &[]),
                     Some(count)
                         if self
                             .spec
@@ -836,7 +1166,7 @@ impl Effects {
                         return Ok(());
                     }
                     Some(count) => system::secure_random(count),
-                    None => vec![30, 1],
+                    None => service_answer(true, 30, 0, &[1]),
                 };
                 self.answer(id, payload);
             }
@@ -845,12 +1175,12 @@ impl Effects {
                 // A raw request carries no native Copy gesture. Consume the
                 // whole frame and deny it before the simulator or clipboard.
                 clipboard::request(reader)?;
-                self.answer(id, vec![24, 1]);
+                self.answer(id, service_answer(true, 24, 0, &[1]));
             }
             8 => {
-                let order = workers::Order::read(reader)?;
+                let order = workers::Order::read(handles, reader)?;
                 let Some(run) = WORKER_RUN.get() else {
-                    self.answer(id, vec![11, 1]);
+                    self.answer(id, service_answer(true, 11, 0, &[1]));
                     return Ok(());
                 };
                 self.spawn(
@@ -859,116 +1189,344 @@ impl Effects {
                         timeout: order.timeout,
                         timeout_tag: 7,
                         finish_on_cancel: order.finish_on_cancel,
-                        unavailable: vec![11, 6],
+                        unavailable: service_answer(true, 11, 0, &[6]),
                     },
                     move |stop, _| run(order, stop),
                 );
             }
-            9 => match reader.string()? {
-                crate::wire::FOLDER_PORT => {
-                    if let (Some(request), Some(operations)) =
-                        (folders::request(reader)?, FILES.get())
-                    {
-                        self.spawn(
-                            id,
-                            WorkOptions {
-                                timeout: request.timeout,
-                                timeout_tag: 7,
-                                finish_on_cancel: false,
-                                unavailable: vec![15, 2],
-                            },
-                            move |stop, _| (operations.list)(request, stop),
-                        );
-                    } else {
-                        self.answer(id, vec![15, 3]);
-                    }
+            40 => {
+                if let (Some(request), Some(operations)) =
+                    (folders::list_request(handles, reader)?, FILES.get())
+                {
+                    self.spawn(
+                        id,
+                        WorkOptions {
+                            timeout: folders::TIMEOUT_MS,
+                            timeout_tag: 41,
+                            finish_on_cancel: false,
+                            unavailable: service_answer(true, 41, 0, &[]),
+                        },
+                        move |stop, _| (operations.list)(request, stop),
+                    );
+                } else {
+                    self.answer(id, service_answer(true, 41, 0, &[]));
                 }
-                crate::wire::DECODE_IMAGE_PORT => {
-                    let request = images::Request::read(reader)?;
-                    let Some((_, decoder)) = crate::raster::decoders() else {
-                        self.answer(id, images::answer(5, false));
-                        return Ok(());
+            }
+            45 | 46 => {
+                let error_tag = if kind == 45 { 48 } else { 50 };
+                let unavailable = service_answer(
+                    true,
+                    error_tag,
+                    0,
+                    &[folders::OpenError::Unavailable.code()],
+                );
+                if let (Some(request), Some(operations)) =
+                    (folders::open_request(handles, reader)?, FILES.get())
+                {
+                    let open = if kind == 45 {
+                        operations.subdirectory
+                    } else {
+                        operations.open_file
                     };
                     self.spawn(
                         id,
                         WorkOptions {
-                            timeout: request.timeout,
-                            timeout_tag: 7,
+                            timeout: folders::TIMEOUT_MS,
+                            timeout_tag: error_tag,
                             finish_on_cancel: false,
-                            unavailable: images::answer(5, false),
+                            unavailable,
                         },
-                        move |_, _| match request.decode(decoder) {
-                            Ok(pixels) => Outcome::Raster(pixels),
-                            Err(code) => Outcome::Bytes(images::answer(code, false)),
-                        },
+                        move |stop, _| open(request, stop),
                     );
+                } else {
+                    self.answer(id, unavailable);
                 }
-                wire::MONOTONIC_PORT => {
-                    let (body, _) = system::port_body(reader)?;
-                    let answer = if !matches!(body, Some("{}" | "null")) {
-                        system::monotonic(2, 0)
+            }
+            47 => {
+                if let (Some(request), Some(operations)) =
+                    (folders::list_request(handles, reader)?, FILES.get())
+                {
+                    self.spawn(
+                        id,
+                        WorkOptions {
+                            timeout: folders::TIMEOUT_MS,
+                            timeout_tag: 52,
+                            finish_on_cancel: false,
+                            unavailable: service_answer(true, 52, 0, &[]),
+                        },
+                        move |stop, _| (operations.entries)(request, stop),
+                    );
+                } else {
+                    self.answer(id, service_answer(true, 52, 0, &[]));
+                }
+            }
+            53..=58 => {
+                let err_tag = folder_write::error_tag(kind);
+                files::collect_released();
+                let parsed = folder_write::Request::read(kind, handles, reader)?;
+                let Some(operations) = FILES.get() else {
+                    self.answer(
+                        id,
+                        folder_write::error(err_tag, folder_write::WriteError::Unavailable),
+                    );
+                    return Ok(());
+                };
+                let request = match parsed {
+                    Ok(request) => request,
+                    Err(code) => {
+                        self.answer(id, folder_write::error(err_tag, code));
+                        return Ok(());
+                    }
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 0,
+                        timeout_tag: 0,
+                        finish_on_cancel: false,
+                        unavailable: folder_write::error(
+                            err_tag,
+                            folder_write::WriteError::Unavailable,
+                        ),
+                    },
+                    move |stop, _| (operations.write)(request, stop),
+                );
+            }
+            41 => {
+                let request = images::Request::read(handles, reader)?;
+                let Some((_, decoder)) = crate::raster::decoders() else {
+                    self.answer(id, images::error(5));
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: images::TIMEOUT_MS,
+                        timeout_tag: 7,
+                        finish_on_cancel: false,
+                        unavailable: images::error(5),
+                    },
+                    move |_, _| match request.decode(decoder) {
+                        Ok(pixels) => Outcome::Raster(pixels),
+                        Err(code) => Outcome::Bytes(images::error(code)),
+                    },
+                );
+            }
+            42 => {
+                if !handles.is_empty() {
+                    return Err("monotonic clock request takes no handles".into());
+                }
+                let mark =
+                    if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.options.live_time) {
+                        Some(spec.simulated.mono)
                     } else {
-                        let mark = if let Some(spec) =
+                        u64::try_from(self.started.elapsed().as_millis()).ok()
+                    };
+                let answer = system::monotonic(u8::from(mark.is_none()), mark.unwrap_or_default());
+                self.answer(id, answer);
+            }
+            43 => {
+                if !handles.is_empty() {
+                    return Err("regional settings request takes no handles".into());
+                }
+                if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.options.live_time) {
+                    self.answer(
+                        id,
+                        system::regional_answer(
+                            0,
+                            &spec.options.regional.locale,
+                            spec.options.regional.name.as_deref(),
+                        ),
+                    );
+                } else {
+                    self.system_request(id, system::TIMEOUT_MS, system::regional_settings);
+                }
+            }
+            44 => {
+                if !handles.is_empty() {
+                    return Err("timestamp format request takes no handles".into());
+                }
+                match system::FormatRequest::read(reader)? {
+                    Some(request) => {
+                        if let Some(spec) =
                             self.spec.as_ref().filter(|spec| !spec.options.live_time)
                         {
-                            Some(spec.simulated.mono)
+                            let result = spec.options.regional.format(
+                                &request.instants,
+                                request.local,
+                                request.long,
+                            );
+                            let answer = match result {
+                                Ok(parts) => system::formatted_answer(0, &parts),
+                                Err(code) => system::formatted_answer(code, &[]),
+                            };
+                            self.answer(id, answer);
                         } else {
-                            u64::try_from(self.started.elapsed().as_millis()).ok()
-                        };
-                        system::monotonic(u8::from(mark.is_none()), mark.unwrap_or_default())
-                    };
-                    self.answer(id, answer);
-                }
-                wire::REGIONAL_PORT => {
-                    let (body, timeout) = system::port_body(reader)?;
-                    if !matches!(body, Some("{}" | "null")) {
-                        self.answer(id, system::regional_answer(2, "", None));
-                    } else if let Some(spec) =
-                        self.spec.as_ref().filter(|spec| !spec.options.live_time)
-                    {
-                        self.answer(
-                            id,
-                            system::regional_answer(
-                                0,
-                                &spec.options.regional.locale,
-                                spec.options.regional.name.as_deref(),
-                            ),
-                        );
-                    } else {
-                        self.system_request(id, timeout, system::regional_settings);
-                    }
-                }
-                wire::FORMAT_TIME_PORT => {
-                    let (body, timeout) = system::port_body(reader)?;
-                    match body.map(system::FormatRequest::read) {
-                        Some(Ok(Some(request))) => {
-                            if let Some(spec) =
-                                self.spec.as_ref().filter(|spec| !spec.options.live_time)
-                            {
-                                let result = spec.options.regional.format(
-                                    &request.instants,
-                                    request.local,
-                                    request.long,
-                                );
-                                let answer = match result {
-                                    Ok(parts) => system::formatted_answer(0, &parts),
-                                    Err(code) => system::formatted_answer(code, &[]),
-                                };
-                                self.answer(id, answer);
-                            } else {
-                                self.system_request(id, timeout, move || request.format());
-                            }
+                            self.system_request(id, system::TIMEOUT_MS, move || request.format());
                         }
-                        Some(Ok(None)) => self.answer(id, system::formatted_answer(3, &[])),
-                        _ => self.answer(id, system::formatted_answer(2, &[])),
                     }
+                    None => self.answer(id, system::formatted_answer(3, &[])),
                 }
-                port => return Err(format!("unsupported native port {port:?}")),
-            },
+            }
+            48 => {
+                if handles.len() != 1 {
+                    return Err("file path request requires one file handle".into());
+                }
+                let payload = if FILES.get().is_some()
+                    && let Ok(entry) = files::resolve(handles[0])
+                    && let Some(path) = entry.path().and_then(std::path::Path::to_str)
+                    && !path.is_empty()
+                {
+                    bookmarks::path_ok(path)
+                } else {
+                    bookmarks::path_err()
+                };
+                self.answer(id, payload);
+            }
+            49 => {
+                if handles.len() != 1 {
+                    return Err("folder bookmark request requires one folder handle".into());
+                }
+                let payload = if FILES.get().is_some()
+                    && let Ok(entry) = files::resolve(handles[0])
+                    && entry.folder.is_some()
+                    && let Some(path) = entry.path()
+                    && let Some(store) = self.bookmarks.as_mut()
+                    && let Ok(token) = store.bookmark(path)
+                {
+                    bookmarks::bookmark_ok(&token)
+                } else {
+                    bookmarks::bookmark_err()
+                };
+                self.answer(id, payload);
+            }
+            50 => {
+                if !handles.is_empty() {
+                    return Err("open bookmark request takes no handles".into());
+                }
+                let token = reader.string()?.to_owned();
+                if FILES.get().is_none() {
+                    self.answer(
+                        id,
+                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
+                    );
+                    return Ok(());
+                }
+                let Some(store) = self.bookmarks.as_ref() else {
+                    self.answer(
+                        id,
+                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
+                    );
+                    return Ok(());
+                };
+                let Some(path) = store.lookup(&token).map(std::path::Path::to_path_buf) else {
+                    self.answer(
+                        id,
+                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_NOT_FOUND),
+                    );
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: bookmarks::OPEN_TIMEOUT_MS,
+                        timeout_tag: 58,
+                        finish_on_cancel: false,
+                        unavailable: bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
+                    },
+                    move |_, _| match files::Entry::for_folder(path) {
+                        Ok(entry) => Outcome::Entry {
+                            tag: 57,
+                            entry,
+                            unavailable: bookmarks::open_bookmark_err(
+                                bookmarks::BOOKMARK_UNAVAILABLE,
+                            ),
+                        },
+                        Err(error) if bookmarks::is_not_found(&error) => Outcome::Bytes(
+                            bookmarks::open_bookmark_err(bookmarks::BOOKMARK_NOT_FOUND),
+                        ),
+                        Err(_) => Outcome::Bytes(bookmarks::open_bookmark_err(
+                            bookmarks::BOOKMARK_UNAVAILABLE,
+                        )),
+                    },
+                );
+            }
+            51 => {
+                if !handles.is_empty() {
+                    return Err("open folder request takes no handles".into());
+                }
+                let raw = reader.string()?.to_owned();
+                if FILES.get().is_none() {
+                    self.answer(id, bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE));
+                    return Ok(());
+                }
+                let path = match bookmarks::validate_path(&raw, self.spec.is_some()) {
+                    Ok(path) => path,
+                    Err(code) => {
+                        self.answer(id, bookmarks::open_folder_err(code));
+                        return Ok(());
+                    }
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: bookmarks::OPEN_TIMEOUT_MS,
+                        timeout_tag: 60,
+                        finish_on_cancel: false,
+                        unavailable: bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE),
+                    },
+                    move |_, _| match files::Entry::open_folder_at(path) {
+                        Ok(entry) => Outcome::Entry {
+                            tag: 59,
+                            entry,
+                            unavailable: bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE),
+                        },
+                        Err(error) => Outcome::Bytes(bookmarks::open_folder_err(
+                            bookmarks::classify_folder_error(&error),
+                        )),
+                    },
+                );
+            }
+            52 => {
+                if !handles.is_empty() {
+                    return Err("open file request takes no handles".into());
+                }
+                let raw = reader.string()?.to_owned();
+                if FILES.get().is_none() {
+                    self.answer(id, bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE));
+                    return Ok(());
+                }
+                let path = match bookmarks::validate_path(&raw, self.spec.is_some()) {
+                    Ok(path) => path,
+                    Err(code) => {
+                        self.answer(id, bookmarks::open_file_err(code));
+                        return Ok(());
+                    }
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: bookmarks::OPEN_TIMEOUT_MS,
+                        timeout_tag: 62,
+                        finish_on_cancel: false,
+                        unavailable: bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE),
+                    },
+                    move |_, _| match files::Entry::open_file_at(&path) {
+                        Ok(entry) => Outcome::Entry {
+                            tag: 61,
+                            entry,
+                            unavailable: bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE),
+                        },
+                        Err(error) => Outcome::Bytes(bookmarks::open_file_err(
+                            bookmarks::classify_file_error(&error),
+                        )),
+                    },
+                );
+            }
             11 | 13 | 14 => {
-                let task = files::FileTask::read(kind, reader)?;
+                let task = files::FileTask::read(kind, handles, reader)?;
                 let Some(operations) = FILES.get() else {
-                    self.answer(id, vec![13, 3]);
+                    self.answer(id, service_answer(true, 13, 0, &[3]));
                     return Ok(());
                 };
                 self.spawn(
@@ -977,7 +1535,7 @@ impl Effects {
                         timeout: 0,
                         timeout_tag: 0,
                         finish_on_cancel: false,
-                        unavailable: vec![13, 3],
+                        unavailable: service_answer(true, 13, 0, &[3]),
                     },
                     move |stop, _| Outcome::Bytes((operations.run)(task, stop)),
                 );
@@ -1023,18 +1581,17 @@ impl Effects {
         let session = sampled(true, &declarations.session_keys);
         let encode = move |facts: Result<Snapshot>| match facts {
             Ok(facts) => {
-                let mut payload = vec![31];
-                payload.extend(declarations.environment(&facts, |is_session, key| {
+                let body = declarations.environment(&facts, |is_session, key| {
                     if is_session {
                         session.get(key)
                     } else {
                         local.get(key)
                     }
                     .cloned()
-                }));
-                payload
+                });
+                service_answer(true, 31, 0, &body)
             }
-            Err(_) => vec![REFRESH_FAILED],
+            Err(_) => service_answer(true, REFRESH_FAILED, 0, &[]),
         };
         if self
             .spec
@@ -1066,7 +1623,7 @@ impl Effects {
                 timeout,
                 timeout_tag: REFRESH_FAILED,
                 finish_on_cancel: false,
-                unavailable: vec![REFRESH_FAILED],
+                unavailable: service_answer(true, REFRESH_FAILED, 0, &[]),
             },
             move |_, _| Outcome::Bytes(work()),
         );
@@ -1134,7 +1691,16 @@ impl Effects {
         Ok(())
     }
 
+    pub(crate) fn begin_modal(&mut self, dialog: &ModalDialog) {
+        self.active_modal_ask = dialog.ask_id().map(|id| (id, false));
+    }
+
+    pub(crate) fn clear_active_modal(&mut self) {
+        self.active_modal_ask = None;
+    }
+
     pub(crate) fn finish_modal(&mut self, outcome: ModalOutcome) -> Result<()> {
+        let active = self.active_modal_ask.take();
         match outcome {
             ModalOutcome::Files {
                 node,
@@ -1142,8 +1708,86 @@ impl Effects {
                 record,
                 handles,
             } => self.send_files(node, handler, record, handles.take()),
+            ModalOutcome::AskFiles {
+                id,
+                record,
+                handles,
+            } => {
+                if active == Some((id, true)) {
+                    // Dropping `handles` releases any minted entries cleanly.
+                    return Ok(());
+                }
+                let handles = handles.take();
+                if handles.is_empty() {
+                    self.answer(id, record);
+                    Ok(())
+                } else {
+                    self.send_files(EFFECT_NODE, id, record, handles)
+                }
+            }
             ModalOutcome::Save { owner, job } => self.spawn_save_job(owner, job),
             ModalOutcome::Canceled => Ok(()),
+        }
+    }
+
+    /// Decode a programmatic file or folder picker service ask (kinds 59 and 60).
+    /// Returns `Ok(None)` and answers Unavailable cleanly in spec mode or when
+    /// `Win.Features.files!` is not registered.
+    pub(crate) fn prepare_picker(
+        &mut self,
+        id: u32,
+        kind: u16,
+        owner: HWND,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<Option<ModalDialog>> {
+        match kind {
+            59 => {
+                if !handles.is_empty() {
+                    return Err("pick files request takes no handles".into());
+                }
+                let multiple = match reader.u8()? {
+                    0 => false,
+                    1 => true,
+                    other => return Err(format!("invalid pick files selection mode {other}")),
+                };
+                let filter_count = reader.u32()? as usize;
+                let mut filters = Vec::new();
+                for _ in 0..filter_count {
+                    let label = pickers::sanitize_label(reader.string()?);
+                    let ext_count = reader.u32()? as usize;
+                    let mut extensions = Vec::new();
+                    for _ in 0..ext_count {
+                        if let Some(ext) = pickers::sanitize_extension(reader.string()?) {
+                            extensions.push(ext);
+                        }
+                    }
+                    if !label.is_empty() && !extensions.is_empty() {
+                        filters.push(pickers::FileFilter { label, extensions });
+                    }
+                }
+                if self.spec.is_some() || FILES.get().is_none() {
+                    self.answer(id, service_answer(true, 77, 0, &[]));
+                    return Ok(None);
+                }
+                Ok(Some(ModalDialog::OpenAsk {
+                    owner,
+                    id,
+                    multiple,
+                    filters,
+                }))
+            }
+            60 => {
+                if !handles.is_empty() {
+                    return Err("pick folder request takes no handles".into());
+                }
+                if self.spec.is_some() || FILES.get().is_none() {
+                    self.answer(id, service_answer(true, 80, 0, &[]));
+                    return Ok(None);
+                }
+                Ok(Some(ModalDialog::FolderAsk { owner, id }))
+            }
+            _ => Err(format!("unsupported picker effect kind {kind}")),
         }
     }
 
@@ -1178,13 +1822,16 @@ impl Effects {
         record: Vec<u8>,
         handles: Vec<u64>,
     ) -> Result<()> {
-        if let Err(mpsc::SendError(Event::Files { handles, .. })) = self.send.send(Event::Files {
-            node,
-            handler,
-            record,
-            handles,
-        }) {
-            files::discard_entries(handles);
+        if self
+            .send
+            .send(Event::Files {
+                node,
+                handler,
+                record,
+                handles: FileHandles::new(handles),
+            })
+            .is_err()
+        {
             return Err("window closed while delivering file capabilities".into());
         }
         Ok(())
@@ -1247,20 +1894,50 @@ impl Effects {
         }
     }
 
-    fn report_save_failures(&self) {
-        for (owner, error) in self.saved.1.try_iter() {
+    fn drain_save_errors(&self) -> Vec<ModalDialog> {
+        let mut dialogs = Vec::new();
+        for (owner, message) in self.saved.1.try_iter() {
             if self.spec.is_some() {
-                eprintln!("spec save failed: {error}");
+                eprintln!("spec save failed: {message}");
                 continue;
             }
-            // The owner may have closed while the copy ran; an unowned
-            // message box still tells the user the file was not saved.
-            let owner = owner as HWND;
-            // SAFETY: IsWindow accepts any handle value, including stale ones.
-            let live = unsafe { IsWindow(owner) } != 0;
-            pickers::save_error(if live { owner } else { null_mut() }, &error);
+            dialogs.push(ModalDialog::SaveError {
+                owner: owner as HWND,
+                message,
+            });
         }
+        dialogs
     }
+
+    #[cfg(test)]
+    pub(crate) fn queue_save_failure_for_test(&self, owner: HWND, message: String) {
+        let _ = self.saved.0.send((owner as usize, message));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_ask_files_outcome(id: u32, path: PathBuf) -> (ModalOutcome, Vec<u64>) {
+    let (body, handles) = files::selection(vec![path]).expect("mint test file handle");
+    let tokens = handles.clone();
+    let record = service_answer(true, 75, handles.len(), &body);
+    (
+        ModalOutcome::AskFiles {
+            id,
+            record,
+            handles: FileHandles(handles),
+        },
+        tokens,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn file_handle_live(token: u64) -> bool {
+    files::resolve(token).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) fn discard_test_file_handles(tokens: Vec<u64>) {
+    files::discard_entries(tokens);
 }
 
 impl Drop for Effects {
@@ -1273,7 +1950,11 @@ impl Drop for Effects {
         for thread in self.save_threads.drain(..) {
             let _ = thread.join();
         }
-        self.report_save_failures();
+        for dialog in self.drain_save_errors() {
+            if let ModalDialog::SaveError { owner, message } = dialog {
+                show_save_error(owner, &message);
+            }
+        }
         files::collect_released();
     }
 }
@@ -1296,12 +1977,6 @@ fn storage_error(error: io::Error) -> String {
 }
 fn millis(ms: u32) -> Duration {
     Duration::from_millis(u64::from(ms))
-}
-fn tagged(tag: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(1 + bytes.len());
-    output.push(tag);
-    output.extend(bytes);
-    output
 }
 fn put_string(output: &mut Vec<u8>, string: &str) {
     output.extend((string.len() as u32).to_le_bytes());
@@ -1441,6 +2116,45 @@ mod tests {
     }
 
     #[test]
+    fn stop_cancel_synchronizes_close_before_unguard_returns() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CLOSE_ENTERED: AtomicBool = AtomicBool::new(false);
+        static CLOSE_FINISHED: AtomicBool = AtomicBool::new(false);
+        static CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        fn slow_close(_handle: usize) {
+            CLOSE_COUNT.fetch_add(1, Ordering::AcqRel);
+            CLOSE_ENTERED.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(50));
+            CLOSE_FINISHED.store(true, Ordering::Release);
+        }
+
+        CLOSE_ENTERED.store(false, Ordering::Release);
+        CLOSE_FINISHED.store(false, Ordering::Release);
+        CLOSE_COUNT.store(0, Ordering::Release);
+
+        let stop = Arc::new(Stop::default());
+        assert!(stop.guard(0x1234, slow_close));
+
+        let canceller = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || stop.cancel())
+        };
+        while !CLOSE_ENTERED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // `unguard()` must wait for `cancel()`'s `slow_close` to finish.
+        assert!(!stop.unguard());
+        assert!(
+            CLOSE_FINISHED.load(Ordering::Acquire),
+            "unguard returned before cancel finished closing the handle"
+        );
+        canceller.join().unwrap();
+        assert_eq!(CLOSE_COUNT.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn raw_clipboard_denial_leaves_a_native_copy_and_its_fixture_available() {
         roc_windows_register_clipboard();
         let (send, receive) = mpsc::channel();
@@ -1459,7 +2173,7 @@ mod tests {
         }));
         effects.spec_mut().unwrap().clipboard_busy = true;
         let mut request = Reader::new(b"\x01\0\0\0a\x00\x55");
-        effects.start(42, 19, &mut request).unwrap();
+        effects.start(42, 19, 0, &[], &mut request).unwrap();
         assert_eq!(request.u8().unwrap(), 0x55);
         let Event::Turn {
             node,
@@ -1469,7 +2183,10 @@ mod tests {
         else {
             panic!("expected a clipboard denial");
         };
-        assert_eq!((node, handler, payload), (EFFECT_NODE, 42, vec![24, 1]));
+        assert_eq!(
+            (node, handler, payload),
+            (EFFECT_NODE, 42, service_answer(true, 24, 0, &[1]))
+        );
         assert_eq!(effects.pending(), 0);
         assert_eq!(effects.spec().unwrap().clipboard_writes, 0);
         assert_eq!(
@@ -1481,5 +2198,357 @@ mod tests {
             "copied"
         );
         assert_eq!(effects.spec().unwrap().clipboard_text, "a");
+    }
+
+    #[test]
+    fn folder_service_kinds_deliver_expected_wire_tags_and_handles() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn wait_event(
+            effects: &mut Effects,
+            receive: &mpsc::Receiver<Event>,
+        ) -> (u32, Vec<u8>, Vec<u64>) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                effects.poll();
+                if let Ok(event) = receive.try_recv() {
+                    return match event {
+                        Event::Turn {
+                            handler, payload, ..
+                        } => (handler, payload, Vec::new()),
+                        Event::Files {
+                            handler,
+                            record,
+                            handles,
+                            ..
+                        } => (handler, record, handles.take()),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("timed out waiting for folder service event");
+        }
+
+        fn decode_answer(bytes: &[u8]) -> (u16, u32, &[u8]) {
+            let mut r = Reader::new(bytes);
+            assert_eq!(r.u8().unwrap(), 32);
+            assert_eq!(r.u8().unwrap(), 1);
+            let tag = r.u16().unwrap();
+            let handles = r.u32().unwrap();
+            let len = r.u32().unwrap() as usize;
+            let body = r.raw(len).unwrap();
+            assert!(r.done());
+            (tag, handles, body)
+        }
+
+        roc_windows_register_files();
+        let root = Scratch(std::env::temp_dir().join(format!(
+            "roc-effects-folders-{}-{}",
+            std::process::id(),
+            files::next_token()
+        )));
+        std::fs::create_dir_all(root.0.join("sub")).unwrap();
+        std::fs::write(root.0.join("alpha.txt"), "hello").unwrap();
+        std::fs::write(root.0.join("sub").join("inner.csv"), "1,2").unwrap();
+
+        let (_, folder_tokens) = files::folder_selection(Some(root.0.clone()));
+        let folder_token = folder_tokens[0];
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        // Kind 40: Folder.files
+        let mut list_req = Vec::new();
+        list_req.extend_from_slice(&0u64.to_le_bytes());
+        list_req.extend_from_slice(&0u64.to_le_bytes());
+        list_req.extend_from_slice(&16u16.to_le_bytes());
+        put_string(&mut list_req, "");
+        effects
+            .start(1, 40, 0, &[folder_token], &mut Reader::new(&list_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 1);
+        let (tag, handle_count, body) = decode_answer(&record);
+        assert_eq!((tag, handle_count, handles.len()), (40, 1, 1));
+        assert_eq!(body[0], 0);
+        assert_eq!(u32::from_le_bytes(body[1..5].try_into().unwrap()), 1);
+        files::discard_entries(handles);
+
+        // Kind 47: Folder.children / entries
+        effects
+            .start(2, 47, 0, &[folder_token], &mut Reader::new(&list_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 2);
+        let (tag, handle_count, body) = decode_answer(&record);
+        assert_eq!((tag, handle_count, handles.len()), (51, 2, 2));
+        assert_eq!(body[0], 0);
+        assert_eq!(u32::from_le_bytes(body[1..5].try_into().unwrap()), 2);
+        assert_eq!(&body[5..7], &[0, 1]);
+        files::discard_entries(handles);
+
+        // Kind 45: Folder.subdirectory (Ok -> tag 47, InvalidName -> tag 48 code 2)
+        let mut sub_req = Vec::new();
+        sub_req.extend_from_slice(&0u64.to_le_bytes());
+        sub_req.extend_from_slice(&0u64.to_le_bytes());
+        put_string(&mut sub_req, "sub");
+        effects
+            .start(3, 45, 0, &[folder_token], &mut Reader::new(&sub_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 3);
+        let (tag, handle_count, _) = decode_answer(&record);
+        assert_eq!((tag, handle_count, handles.len()), (47, 1, 1));
+        assert!(files::resolve(handles[0]).unwrap().folder.is_some());
+        files::discard_entries(handles);
+
+        let mut bad_req = Vec::new();
+        bad_req.extend_from_slice(&0u64.to_le_bytes());
+        bad_req.extend_from_slice(&0u64.to_le_bytes());
+        put_string(&mut bad_req, "../escape");
+        effects
+            .start(4, 45, 0, &[folder_token], &mut Reader::new(&bad_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 4);
+        assert!(handles.is_empty());
+        assert_eq!(decode_answer(&record), (48, 0, &[2u8][..]));
+
+        // Kind 46: Folder.file (Ok -> tag 49, NotFound -> tag 50 code 1)
+        let mut file_req = Vec::new();
+        file_req.extend_from_slice(&0u64.to_le_bytes());
+        file_req.extend_from_slice(&0u64.to_le_bytes());
+        put_string(&mut file_req, "sub/inner.csv");
+        effects
+            .start(5, 46, 0, &[folder_token], &mut Reader::new(&file_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 5);
+        let (tag, handle_count, _) = decode_answer(&record);
+        assert_eq!((tag, handle_count, handles.len()), (49, 1, 1));
+        assert_eq!(
+            files::resolve(handles[0])
+                .unwrap()
+                .read_range(0, 3)
+                .unwrap(),
+            b"1,2"
+        );
+        files::discard_entries(handles);
+
+        let mut missing_req = Vec::new();
+        missing_req.extend_from_slice(&0u64.to_le_bytes());
+        missing_req.extend_from_slice(&0u64.to_le_bytes());
+        put_string(&mut missing_req, "sub/missing.csv");
+        effects
+            .start(6, 46, 0, &[folder_token], &mut Reader::new(&missing_req))
+            .unwrap();
+        let (id, record, handles) = wait_event(&mut effects, &receive);
+        assert_eq!(id, 6);
+        assert!(handles.is_empty());
+        assert_eq!(decode_answer(&record), (50, 0, &[1u8][..]));
+
+        files::discard_entries(folder_tokens);
+    }
+
+    #[test]
+    fn programmatic_pickers_return_unavailable_without_files_or_in_spec_mode() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        let mut payload = vec![1];
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        put_string(&mut payload, "CSV Files");
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        put_string(&mut payload, ".csv");
+        put_string(&mut payload, "*.bad");
+
+        // Unregistered FILES feature answers Unavailable cleanly for both kinds.
+        FILES.set(None);
+        let mut reader = Reader::new(&payload);
+        assert!(
+            effects
+                .prepare_picker(10, 59, null_mut(), &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        assert!(reader.done());
+        let mut empty = Reader::new(&[]);
+        assert!(
+            effects
+                .prepare_picker(11, 60, null_mut(), &[], &mut empty)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            node: 0xffff_ffff,
+            handler: 10,
+            payload: files_answer,
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected pick_files unavailable answer");
+        };
+        assert_eq!(files_answer, service_answer(true, 77, 0, &[]));
+        let Event::Turn {
+            node: 0xffff_ffff,
+            handler: 11,
+            payload: folder_answer,
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected pick_folder unavailable answer");
+        };
+        assert_eq!(folder_answer, service_answer(true, 80, 0, &[]));
+
+        // Registered FILES feature queues modal dialogs in live mode.
+        roc_windows_register_files();
+        let mut reader = Reader::new(&payload);
+        let Some(ModalDialog::OpenAsk {
+            id: 12,
+            multiple: true,
+            filters,
+            ..
+        }) = effects
+            .prepare_picker(12, 59, null_mut(), &[], &mut reader)
+            .unwrap()
+        else {
+            panic!("expected queued OpenAsk modal dialog");
+        };
+        assert!(reader.done());
+        assert_eq!(
+            filters,
+            vec![pickers::FileFilter {
+                label: "CSV Files".into(),
+                extensions: vec!["csv".into()],
+            }]
+        );
+        let mut empty = Reader::new(&[]);
+        let Some(ModalDialog::FolderAsk { id: 13, .. }) = effects
+            .prepare_picker(13, 60, null_mut(), &[], &mut empty)
+            .unwrap()
+        else {
+            panic!("expected queued FolderAsk modal dialog");
+        };
+
+        // Spec mode answers Unavailable without blocking even when FILES is registered.
+        effects.spec = Some(SpecState::new(spec_options(1)));
+        let mut reader = Reader::new(&payload);
+        assert!(
+            effects
+                .prepare_picker(14, 59, null_mut(), &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let mut empty = Reader::new(&[]);
+        assert!(
+            effects
+                .prepare_picker(15, 60, null_mut(), &[], &mut empty)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 14,
+            payload: spec_files,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec pick_files unavailable answer");
+        };
+        assert_eq!(spec_files, service_answer(true, 77, 0, &[]));
+        let Event::Turn {
+            handler: 15,
+            payload: spec_folder,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec pick_folder unavailable answer");
+        };
+        assert_eq!(spec_folder, service_answer(true, 80, 0, &[]));
+    }
+
+    #[test]
+    fn cancelling_queued_jobs_frees_queue_capacity_while_pool_is_saturated() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.spec = Some(SpecState::new(spec_options(1)));
+        let gate: Gate = Arc::default();
+
+        // Saturate the 1-slot worker pool so subsequent jobs queue.
+        effects.spawn(1, work_options(), stalled(&gate, 1));
+        for id in 2..=(MAX_QUEUED as u32 + 1) {
+            effects.spawn(id, work_options(), |_, _| Outcome::Bytes(vec![2]));
+        }
+        assert_eq!(effects.queued.len(), MAX_QUEUED);
+
+        // Cancelling queued jobs must immediately free their queue slots.
+        for id in 2..=(MAX_QUEUED as u32 + 1) {
+            effects.cancel(id);
+        }
+        assert!(effects.queued.is_empty());
+
+        let next_id = MAX_QUEUED as u32 + 2;
+        effects.spawn(next_id, work_options(), |_, _| Outcome::Bytes(vec![99]));
+        assert_eq!(effects.queued.len(), 1);
+        assert!(receive.try_recv().is_err());
+
+        open(&gate);
+        let got = answers(&mut effects, &receive, 2);
+        assert_eq!(got.get(&1), Some(&vec![1]));
+        assert_eq!(got.get(&next_id), Some(&vec![99]));
+        assert!(effects.idle());
+    }
+
+    #[test]
+    fn panicking_worker_releases_slots_and_delivers_unavailable() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.spec = Some(SpecState::new(spec_options(1)));
+
+        effects.spawn(1, work_options(), |_, _| panic!("simulated worker panic"));
+        let first = answers(&mut effects, &receive, 1);
+        assert_eq!(first.get(&1), Some(&vec![11, 6]));
+        assert_eq!(effects.running.load(Ordering::Acquire), 0);
+        assert_eq!(effects.admitted.load(Ordering::Acquire), 0);
+        assert!(effects.idle());
+
+        // Pool slot must be usable for subsequent work.
+        effects.spawn(2, work_options(), |_, _| Outcome::Bytes(vec![77]));
+        let second = answers(&mut effects, &receive, 1);
+        assert_eq!(second.get(&2), Some(&vec![77]));
+        assert!(effects.idle());
+    }
+
+    #[test]
+    fn dropping_undelivered_files_event_reclaims_handle_table_entries() {
+        roc_windows_register_files();
+        let root = std::env::temp_dir().join(format!(
+            "roc-effects-drop-event-{}-{}",
+            std::process::id(),
+            files::next_token()
+        ));
+        std::fs::create_dir(&root).unwrap();
+
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects
+            .deliver_folder(EFFECT_NODE, 1, Some(root.clone()))
+            .unwrap();
+        let event = receive.try_recv().unwrap();
+        let token = match &event {
+            Event::Files { handles, .. } => {
+                assert_eq!(handles.len(), 1);
+                handles[0]
+            }
+            Event::Turn { .. } => panic!("expected Event::Files"),
+        };
+        assert!(files::resolve(token).is_ok());
+
+        // Dropping the undelivered event (e.g., on app exit) must discard its handles.
+        drop(event);
+        assert!(files::resolve(token).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

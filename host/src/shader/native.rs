@@ -6,6 +6,7 @@ use crate::raster::Pixels;
 use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ const SUBCLASS: usize = 0x5348_4452;
 thread_local! {
     static BACKEND: Cell<Option<Backend>> = const { Cell::new(None) };
     static RENDERER: RefCell<Option<Worker>> = const { RefCell::new(None) };
+    static PENDING_SUBMIT: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
     static NEXT_SURFACE: Cell<u64> = const { Cell::new(1) };
     static DRIVEN: Cell<bool> = const { Cell::new(false) };
 }
@@ -44,8 +46,14 @@ extern "C" fn roc_windows_register_direct3d() -> u8 {
     crate::raster::register_codecs();
     BACKEND.set(Some(Backend {
         attach: |hwnd| Ok(Box::new(NativeShaderView::attach(hwnd)?)),
-        ready: || RENDERER.with_borrow(|worker| worker.as_ref().is_none_or(Worker::idle)),
-        shutdown: || drop(RENDERER.with_borrow_mut(Option::take)),
+        ready: || {
+            PENDING_SUBMIT.with_borrow(BTreeSet::is_empty)
+                && RENDERER.with_borrow(|worker| worker.as_ref().is_none_or(Worker::idle))
+        },
+        shutdown: || {
+            PENDING_SUBMIT.with_borrow_mut(BTreeSet::clear);
+            drop(RENDERER.with_borrow_mut(Option::take));
+        },
     }));
     0
 }
@@ -176,7 +184,7 @@ impl Inputs {
 pub(super) struct Snapshot {
     pub(super) revision: u64,
     pub(super) size: FrameSize,
-    inputs: Inputs,
+    pub(super) inputs: Inputs,
 }
 
 impl std::ops::Deref for Snapshot {
@@ -270,20 +278,25 @@ impl NativeShaderView {
 
 impl ShaderView for NativeShaderView {
     fn set_inputs(&mut self, wanted: Inputs) {
-        if self
+        let sources_changed = self
             .wanted
             .as_ref()
-            .is_some_and(|previous| previous.sources != wanted.sources)
-        {
+            .is_some_and(|previous| previous.sources != wanted.sources);
+        self.wanted = Some(wanted);
+        if sources_changed {
             // Keep the last frame on screen until the new one is ready;
             // the status still reports pending until it commits.
             if self.display.display.borrow().pixels().is_some() {
                 self.stale = true;
             } else {
+                if self.sent.take().is_some() {
+                    self.awaiting_frame = false;
+                    self.retire();
+                }
                 self.publish(Display::Pending);
             }
         }
-        self.wanted = Some(wanted);
+        self.sync_pending();
     }
 
     fn set_background(&mut self, color: u32) {
@@ -298,18 +311,34 @@ impl ShaderView for NativeShaderView {
     fn set_size(&mut self, width: i32, height: i32) {
         if width == 0 || height == 0 {
             self.size = None;
+            if self.sent.take().is_some() {
+                self.awaiting_frame = false;
+                self.retire();
+            }
+            self.sync_pending();
             return;
         }
         match FrameSize::checked(width, height) {
-            Ok(size) => self.size = Some(size),
+            Ok(size) => {
+                self.size = Some(size);
+                self.sync_pending();
+            }
             Err(error) => {
                 self.size = None;
+                if self.sent.take().is_some() {
+                    self.awaiting_frame = false;
+                    self.retire();
+                }
                 self.publish(Display::Failed(error, None));
+                self.sync_pending();
             }
         }
     }
 
     fn poll(&mut self, root: HWND) {
+        PENDING_SUBMIT.with_borrow_mut(|pending| {
+            pending.remove(&self.id);
+        });
         let visible =
             DRIVEN.get() || unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(root) == 0 };
         if !visible || self.size.is_none() {
@@ -322,11 +351,7 @@ impl ShaderView for NativeShaderView {
         let (Some(size), Some(inputs)) = (self.size, self.wanted.as_ref()) else {
             return;
         };
-        let needs_submit = self
-            .sent
-            .as_ref()
-            .is_none_or(|(sent_size, sent_inputs)| *sent_size != size || sent_inputs != inputs);
-        if needs_submit {
+        if self.needs_submit() {
             self.revision = self.revision.wrapping_add(1);
             let cloned = inputs.clone();
             let request = Snapshot {
@@ -388,6 +413,38 @@ impl ShaderView for NativeShaderView {
 }
 
 impl NativeShaderView {
+    fn needs_submit(&self) -> bool {
+        let (Some(size), Some(inputs)) = (self.size, self.wanted.as_ref()) else {
+            return false;
+        };
+        self.sent
+            .as_ref()
+            .is_none_or(|(sent_size, sent_inputs)| *sent_size != size || sent_inputs != inputs)
+    }
+
+    fn matches_committed(&self) -> bool {
+        !self.awaiting_frame
+            && matches!(
+                (self.size, self.wanted.as_ref(), self.sent.as_ref()),
+                (Some(size), Some(inputs), Some((sent_size, sent_inputs)))
+                    if *sent_size == size && sent_inputs == inputs
+            )
+    }
+
+    fn sync_pending(&mut self) {
+        if self.matches_committed() {
+            self.stale = false;
+        }
+        let needs = self.needs_submit();
+        PENDING_SUBMIT.with_borrow_mut(|pending| {
+            if needs {
+                pending.insert(self.id);
+            } else {
+                pending.remove(&self.id);
+            }
+        });
+    }
+
     fn retire(&self) {
         RENDERER.with_borrow(|worker| {
             if let Some(worker) = worker {
@@ -418,6 +475,9 @@ impl NativeShaderView {
 
 impl Drop for NativeShaderView {
     fn drop(&mut self) {
+        PENDING_SUBMIT.with_borrow_mut(|pending| {
+            pending.remove(&self.id);
+        });
         self.retire();
         // SAFETY: Detach before dropping the Box registered as native user data.
         unsafe { RemoveWindowSubclass(self.hwnd, Some(paint), SUBCLASS) };
@@ -548,5 +608,123 @@ mod tests {
     fn placeholder_text_contrasts_with_its_background() {
         assert_eq!(placeholder_text(0x00ff_ffff), 0);
         assert_eq!(placeholder_text(0x0020_2020), 0x00ff_ffff);
+    }
+
+    #[test]
+    fn ready_tracks_unsubmitted_changes_until_poll_or_drop() {
+        crate::window::register_test_class();
+        roc_windows_register_direct3d();
+        configure(false);
+        shutdown();
+        assert!(ready());
+
+        let window = crate::window::create_window("shader-ready").unwrap();
+        let mut view = NativeShaderView::attach(window.0).unwrap();
+        assert!(ready());
+
+        view.set_inputs(inputs(Source::NoTexture));
+        view.set_size(64, 64);
+        assert!(!ready());
+
+        // Hidden window poll clears pending submission without starting work.
+        view.poll(window.0);
+        assert!(ready());
+
+        // Updating size again marks pending until dropped.
+        view.set_size(128, 64);
+        assert!(!ready());
+        drop(view);
+        assert!(ready());
+        shutdown();
+    }
+
+    #[test]
+    fn transient_texture_toggle_back_to_committed_clears_stale_status() {
+        crate::window::register_test_class();
+        roc_windows_register_direct3d();
+        shutdown();
+
+        let window = crate::window::create_window("shader-toggle").unwrap();
+        let mut view = NativeShaderView::attach(window.0).unwrap();
+        let a = inputs(Source::Asset("a.png".into()));
+        let b = inputs(Source::Asset("b.png".into()));
+        let size = FrameSize {
+            width: 1,
+            height: 1,
+        };
+
+        view.set_inputs(a.clone());
+        view.set_size(1, 1);
+        view.sent = Some((size, a.clone()));
+        view.awaiting_frame = false;
+        view.publish(Display::Rendered(pixels()));
+        view.sync_pending();
+        assert_eq!(view.status(), "rendered");
+        assert!(ready());
+
+        // Toggle A -> B -> A before poll(): returns cleanly to committed A.
+        view.set_inputs(b.clone());
+        assert_eq!(view.status(), "pending");
+        assert!(!ready());
+
+        view.set_inputs(a.clone());
+        assert_eq!(view.status(), "rendered");
+        assert_eq!(view.pixel(0, 0).unwrap(), [255, 0, 0]);
+        assert!(ready());
+
+        // If the committed state was an error (no pixels), toggling A -> B -> A
+        // must clear `sent` so `poll()` re-submits instead of sticking in Pending.
+        view.publish(Display::Failed("bad shader".into(), None));
+        view.set_inputs(b);
+        assert_eq!(view.status(), "pending");
+        assert!(view.sent.is_none());
+        view.set_inputs(a);
+        assert!(view.needs_submit());
+        assert!(!ready());
+        drop(view);
+        shutdown();
+    }
+
+    #[test]
+    fn invalid_size_clears_sent_so_returning_to_prior_size_resubmits() {
+        crate::window::register_test_class();
+        roc_windows_register_direct3d();
+        shutdown();
+
+        let window = crate::window::create_window("shader-size").unwrap();
+        let mut view = NativeShaderView::attach(window.0).unwrap();
+        let a = inputs(Source::NoTexture);
+        let size = FrameSize {
+            width: 32,
+            height: 32,
+        };
+
+        view.set_inputs(a.clone());
+        view.set_size(32, 32);
+        view.sent = Some((size, a));
+        view.awaiting_frame = false;
+        view.publish(Display::Rendered(pixels()));
+        view.sync_pending();
+        assert_eq!(view.status(), "rendered");
+
+        // An invalid size publishes Failed and clears `sent`.
+        view.set_size(5000, 32);
+        assert_eq!(view.status(), "error");
+        assert!(view.sent.is_none());
+
+        // Returning to the previous valid size before poll() must schedule a resubmit.
+        view.set_size(32, 32);
+        assert!(view.needs_submit());
+        assert!(!ready());
+
+        // Collapsing to zero size retires any submitted request immediately.
+        view.sent = Some((size, inputs(Source::NoTexture)));
+        view.awaiting_frame = true;
+        view.set_size(0, 0);
+        assert!(view.sent.is_none());
+        assert!(!view.awaiting_frame);
+        assert!(ready());
+        drop(view);
+        shutdown();
     }
 }

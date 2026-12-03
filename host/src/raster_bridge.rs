@@ -27,9 +27,7 @@
 
 use crate::controls::picture::Resize;
 use crate::raster::{self, AssetDecoder, MAX_PIXELS, Pixels, byte_count};
-use crate::wire::{
-    ASSET_IMAGE_TAG, ATTACH_RASTER_PORT, Key, Kind, RASTER_BIND_EVENT, Reader, Tree,
-};
+use crate::wire::{ASSET_IMAGE_TAG, Key, Kind, RASTER_BIND_EVENT, Reader, Tree};
 use crate::work::Op;
 use crate::{Event, Result};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -110,59 +108,44 @@ impl Source {
 }
 
 impl Attachment {
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self> {
-        if reader.string()? != ATTACH_RASTER_PORT {
-            return Err("unsupported native port command".into());
-        }
-        let (key, width, height, file) = parse_attachment(reader.string()?)?;
-        if reader.u32()? != 1 {
-            return Err("a raster update needs one bounded byte attachment".into());
-        }
-        let size = reader.u32()? as usize;
-        if size > MAX_PIXELS * 4 {
-            return Err("raster attachment exceeds the pixel limit".into());
-        }
-        let bytes = reader.raw(size)?;
-        let source = match (reader.u32()?, file, width, height, size) {
-            (0, false, 0, 0, 0) => Source::Ready(None),
-            (0, false, width, height, size) if byte_count(width, height) == Some(size) => {
+    pub(crate) fn read(handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
+        let key = usize::try_from(reader.u64()?).map_err(|_| "raster binding id overflow")?;
+        let source = match reader.u8()? {
+            0 => {
+                if !handles.is_empty() {
+                    return Err("empty raster attachment takes no handles".into());
+                }
+                Source::Ready(None)
+            }
+            1 => {
+                if !handles.is_empty() {
+                    return Err("raw raster attachment takes no handles".into());
+                }
+                let width = reader.u32()?;
+                let height = reader.u32()?;
+                let size = reader.u32()? as usize;
+                if size > MAX_PIXELS * 4 || byte_count(width, height) != Some(size) {
+                    return Err("invalid raw raster attachment dimensions or size".into());
+                }
+                let rgba = reader.raw(size)?.to_vec();
                 Source::Raw {
                     width,
                     height,
-                    rgba: bytes.to_vec(),
+                    rgba,
                 }
             }
-            (1, true, 0, 0, 0) => {
+            2 => {
+                if handles.len() != 1 {
+                    return Err("decoded raster attachment expects one handle".into());
+                }
                 let decoded =
-                    crate::effects::resolve_raster(reader.u64()?, reader.u64()?, reader.u64()?)?;
+                    crate::effects::resolve_raster(handles[0], reader.u64()?, reader.u64()?)?;
                 Source::Ready(Some(decoded))
             }
-            _ => return Err("invalid raster attachment shape".into()),
+            mode => return Err(format!("invalid raster attachment mode {mode}")),
         };
         Ok(Self { key, source })
     }
-}
-
-fn parse_attachment(json: &str) -> Result<(Key, u32, u32, bool)> {
-    let parse = || {
-        let (key, tail) = json
-            .strip_prefix(r#"{"binding":""#)?
-            .split_once(r#"","bytes":{"$bytes":0},"files":"#)?;
-        let (files, tail) = tail.split_once(r#","height":"#)?;
-        let (height, width) = tail.strip_suffix('}')?.split_once(r#","width":"#)?;
-        let file = match files {
-            "[]" => false,
-            r#"[{"$file":0}]"# => true,
-            _ => return None,
-        };
-        Some((
-            key.parse().ok()?,
-            width.parse().ok()?,
-            height.parse().ok()?,
-            file,
-        ))
-    };
-    parse().ok_or_else(|| "invalid raster binding metadata".into())
 }
 
 #[derive(Default)]
@@ -374,18 +357,25 @@ impl Bridge {
         let ready = worker.take(&mut self.batches);
         let mut sources = Vec::new();
         let mut resized = Vec::new();
+        let mut error = None;
         for (job, (revision, result)) in ready {
             if self.pending.get(&job).map(|(pending, _)| *pending) == Some(revision) {
                 self.unpend(job);
-                match result? {
-                    Prepared::Source(pixels) => sources.push((job.key(), Some(pixels))),
-                    Prepared::Resize(source, image) => resized.push(ResizeUpdate {
-                        key: job.key(),
-                        source,
-                        image,
-                    }),
+                if error.is_none() {
+                    match result {
+                        Ok(Prepared::Source(pixels)) => sources.push((job.key(), Some(pixels))),
+                        Ok(Prepared::Resize(source, image)) => resized.push(ResizeUpdate {
+                            key: job.key(),
+                            source,
+                            image,
+                        }),
+                        Err(err) => error = Some(err),
+                    }
                 }
             }
+        }
+        if let Some(err) = error {
+            return Err(err);
         }
         Ok((sources, resized))
     }
@@ -458,12 +448,18 @@ impl Worker {
         state.queued.retain(|_, (job, _)| tree.contains(job.key()));
         state.index.retain(|job, _| tree.contains(job.key()));
         state.completed.retain(|job, _| tree.contains(job.key()));
+        if state.completed.is_empty() {
+            state.since = None;
+        }
     }
 
     fn cancel(&self, job: Job) {
         let mut state = self.shared.0.lock().unwrap();
         state.unqueue(job);
         state.completed.remove(&job);
+        if state.completed.is_empty() {
+            state.since = None;
+        }
     }
 
     /// Queue `job`, replacing its waiting or unpublished older input.
@@ -477,6 +473,9 @@ impl Worker {
         // The worker drops a result whose job is queued again.
         state.unqueue(job);
         state.completed.remove(&job);
+        if state.completed.is_empty() {
+            state.since = None;
+        }
         state.index.insert(job, revision);
         state.queued.insert(revision, (job, source));
         ready.notify_one();
@@ -706,27 +705,36 @@ mod tests {
     }
 
     #[test]
-    fn attachment_uses_a_mount_id_and_typed_blobs_or_file() {
-        assert_eq!(
-            parse_attachment(
-                r#"{"binding":"18","bytes":{"$bytes":0},"files":[],"height":2,"width":4}"#
-            )
-            .unwrap(),
-            (18, 4, 2, false)
-        );
-        assert_eq!(
-            parse_attachment(
-                r#"{"binding":"29","bytes":{"$bytes":0},"files":[{"$file":0}],"height":0,"width":0}"#
-            )
-            .unwrap(),
-            (29, 0, 0, true)
-        );
-        assert!(
-            parse_attachment(
-                r#"{"binding":"1","bytes":{"$bytes":0},"files":[{"$file":12}],"height":1,"width":1}"#
-            )
-            .is_err()
-        );
+    fn attachment_reads_empty_raw_and_rejects_invalid_modes() {
+        let mut clear = Vec::new();
+        clear.extend_from_slice(&18u64.to_le_bytes());
+        clear.push(0);
+        let parsed = Attachment::read(&[], &mut Reader::new(&clear)).unwrap();
+        assert_eq!(parsed.key, 18);
+        assert!(matches!(parsed.source, Source::Ready(None)));
+
+        let mut raw_bytes = Vec::new();
+        raw_bytes.extend_from_slice(&29u64.to_le_bytes());
+        raw_bytes.push(1);
+        raw_bytes.extend_from_slice(&4u32.to_le_bytes());
+        raw_bytes.extend_from_slice(&2u32.to_le_bytes());
+        raw_bytes.extend_from_slice(&32u32.to_le_bytes());
+        raw_bytes.extend(vec![7u8; 32]);
+        let parsed = Attachment::read(&[], &mut Reader::new(&raw_bytes)).unwrap();
+        assert_eq!(parsed.key, 29);
+        assert!(matches!(
+            parsed.source,
+            Source::Raw {
+                width: 4,
+                height: 2,
+                ..
+            }
+        ));
+
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        bad.push(9);
+        assert!(Attachment::read(&[], &mut Reader::new(&bad)).is_err());
     }
 
     /// `n` raster-bound images, as `Ui.image` mounts them.
@@ -941,5 +949,126 @@ mod tests {
         let (_, work) = measure(|| flush(&mut bridge, &mut tree));
         assert_eq!(work.get(Op::BridgeVisit), 0);
         assert_eq!(settle(&mut bridge).len(), 1);
+    }
+
+    #[test]
+    fn clearing_last_completed_result_resets_stale_since_timestamp() {
+        let mut tree = images(1);
+        let mut bridge = Bridge {
+            worker: Some(idle_worker()),
+            ..Bridge::default()
+        };
+        flush(&mut bridge, &mut tree);
+        let key = tree.listening(BIND).next().unwrap();
+
+        // Finish a job and backdate `since` past PUBLISH_AFTER, then cancel it.
+        bridge.queue(Job::Source(key), one_pixel()).unwrap();
+        finish_one(bridge.worker.as_ref().unwrap());
+        bridge
+            .worker
+            .as_ref()
+            .unwrap()
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .since = Instant::now().checked_sub(PUBLISH_AFTER);
+        bridge.cancel(key);
+        assert!(
+            bridge
+                .worker
+                .as_ref()
+                .unwrap()
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .since
+                .is_none()
+        );
+
+        // Superseding the sole completed result must also clear `since`.
+        bridge.queue(Job::Source(key), one_pixel()).unwrap();
+        finish_one(bridge.worker.as_ref().unwrap());
+        bridge
+            .worker
+            .as_ref()
+            .unwrap()
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .since = Instant::now().checked_sub(PUBLISH_AFTER);
+        bridge.queue(Job::Source(key), one_pixel()).unwrap();
+        assert!(
+            bridge
+                .worker
+                .as_ref()
+                .unwrap()
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .since
+                .is_none()
+        );
+
+        // Removing the node via `sync` must also clear `since`.
+        finish_one(bridge.worker.as_ref().unwrap());
+        bridge
+            .worker
+            .as_ref()
+            .unwrap()
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .since = Instant::now().checked_sub(PUBLISH_AFTER);
+        Commands::new().remove(100).apply(&mut tree).unwrap();
+        flush(&mut bridge, &mut tree);
+        assert!(
+            bridge
+                .worker
+                .as_ref()
+                .unwrap()
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .since
+                .is_none()
+        );
+        assert_eq!((bridge.pending.len(), bridge.pending_bytes), (0, 0));
+    }
+
+    #[test]
+    fn poll_error_still_unpends_all_taken_jobs_and_bytes() {
+        let mut bridge = Bridge {
+            worker: Some(idle_worker()),
+            ..Bridge::default()
+        };
+        bridge.queue(Job::Source(1), one_pixel()).unwrap();
+        bridge.queue(Job::Source(2), one_pixel()).unwrap();
+        assert_eq!((bridge.pending.len(), bridge.pending_bytes), (2, 8));
+
+        {
+            let mut state = bridge.worker.as_ref().unwrap().shared.0.lock().unwrap();
+            let (rev1, (job1, _)) = state.queued.pop_first().unwrap();
+            state.index.remove(&job1);
+            let (rev2, (job2, _)) = state.queued.pop_first().unwrap();
+            state.index.remove(&job2);
+            state
+                .completed
+                .insert(job1, (rev1, Err("simulated decode failure".into())));
+            let ok_pixels = Pixels::from_rgba(1, 1, vec![0; 4]).map(Arc::new);
+            state
+                .completed
+                .insert(job2, (rev2, ok_pixels.map(Prepared::Source)));
+            state.since.get_or_insert_with(Instant::now);
+        }
+
+        assert!(bridge.poll().is_err());
+        assert_eq!((bridge.pending.len(), bridge.pending_bytes), (0, 0));
+        assert!(bridge.ready());
     }
 }

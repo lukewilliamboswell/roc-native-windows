@@ -180,10 +180,22 @@ impl Commands {
 
     /// Opcode 11: listen for `event` with `handler`.
     pub(crate) fn listen(&mut self, id: u32, handler: u32, event: &str) -> &mut Self {
+        self.listen_with(id, handler, event, 1, 0)
+    }
+
+    /// Opcode 11: listen for `event` with explicit wire `kind` and `policies`.
+    pub(crate) fn listen_with(
+        &mut self,
+        id: u32,
+        handler: u32,
+        event: &str,
+        kind: u8,
+        policies: u32,
+    ) -> &mut Self {
         self.op(11, &[id, handler]);
         put_str(&mut self.0, event);
-        self.0.push(1);
-        self.0.extend_from_slice(&0u32.to_le_bytes());
+        self.0.push(kind);
+        self.0.extend_from_slice(&policies.to_le_bytes());
         self
     }
 
