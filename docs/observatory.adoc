@@ -82,6 +82,12 @@ To print the summary of an existing capture, run
 The numbers come from the capture, so they match what the query pack
 reports.
 
+Apps are Windows GUI programs and start without a console. When one
+records, runs as a dev build or has the budget sentry forced on, and its
+standard error is the launching terminal's console, the host attaches to
+that console so these lines appear there. A pipe or file the launcher
+chose is left alone, and Ctrl+C in the terminal does not end the app.
+
 The host uses the SQLite that ships with Windows, `winsqlite3.dll`, so the
 platform bundles nothing for it. Where that DLL is missing, as under Wine,
 or the file cannot be created, the host prints one line to standard error

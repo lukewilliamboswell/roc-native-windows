@@ -5,6 +5,7 @@
 //! cycles into `view` or `window`.
 
 pub(crate) mod com;
+pub(crate) mod console;
 pub(crate) mod crypto;
 pub(crate) mod gdi;
 pub(crate) mod locale;

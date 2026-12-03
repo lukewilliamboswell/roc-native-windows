@@ -1563,6 +1563,19 @@ struct Sentry {
 /// The budget sentry watches real apps, never specs, which assert their
 /// own budgets. It is on in dev builds (`windows.roc dev`) and off in
 /// a shipped app. `ROC_HOST_BUDGET_SENTRY=0` turns it off and `=1` on.
+/// Whether this run prints to stderr for a developer to read: a dev
+/// build (the sentry, `dbg`), a recording (its path and summary), or a
+/// sentry forced on.
+fn speaks_on_stderr(mode: ExecutionMode) -> bool {
+    mode == ExecutionMode::Development
+        || std::env::var_os("ROC_HOST_OBSERVE").is_some_and(|value| !value.is_empty())
+        || std::env::var("ROC_HOST_BUDGET_SENTRY").as_deref() == Ok("1")
+        || std::env::args_os().any(|arg| {
+            arg.to_str()
+                .is_some_and(|arg| arg.starts_with("--host-observe"))
+        })
+}
+
 fn sentry_enabled(driven: bool) -> bool {
     if driven {
         return false;
@@ -1767,6 +1780,9 @@ pub(crate) fn register_test_class() {
 
 fn run() -> Result<i32> {
     let mode = execution_mode()?;
+    if mode != ExecutionMode::Scenario && speaks_on_stderr(mode) {
+        crate::win32::console::reach_parent_console();
+    }
     crate::observe::name_thread("ui");
     crate::observe::start_from_environment();
     install_panic_hook();
