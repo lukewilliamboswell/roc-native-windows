@@ -243,6 +243,11 @@ extern "C" fn roc_task_open(
     let data = if from == 0 {
         Vec::new()
     } else {
+        // The starting range is copied into the builder, so it counts
+        // against the builder bound like any append; refuse before reading.
+        if len > MAX_BUILDER_BYTES as u64 {
+            return 1;
+        }
         let Some(data) = entry(from).and_then(|file| file.read_range(start, len).ok()) else {
             return 2;
         };
@@ -267,13 +272,32 @@ extern "C" fn roc_task_open(
 
 const MAX_BUILDER_BYTES: usize = 64 << 20;
 
+/// Make room for `extra` more bytes, or false when that would pass the
+/// builder bound. Capacity still grows geometrically, so many small
+/// appends stay linear, but never past the bound: a builder near it
+/// cannot reserve up to twice the bound.
+fn grow(data: &mut Vec<u8>, extra: usize) -> bool {
+    let Some(needed) = data
+        .len()
+        .checked_add(extra)
+        .filter(|&needed| needed <= MAX_BUILDER_BYTES)
+    else {
+        return false;
+    };
+    if needed > data.capacity() {
+        let target = needed.max(data.capacity().saturating_mul(2).min(MAX_BUILDER_BYTES));
+        data.reserve_exact(target - data.len());
+    }
+    true
+}
+
 fn append(token: u64, bytes: &[u8]) -> u8 {
     WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
         let Some(Resource::Builder { data, .. }) = worker.get_mut(&token) else {
             return 2;
         };
-        if data.len().saturating_add(bytes.len()) > MAX_BUILDER_BYTES {
+        if !grow(data, bytes.len()) {
             return 1;
         }
         data.extend(bytes);
@@ -302,7 +326,7 @@ extern "C" fn roc_task_append_file(token: u64, file: u64, start: u64, len: u64) 
             return 2;
         };
         let at = data.len();
-        if at.saturating_add(len as usize) > MAX_BUILDER_BYTES {
+        if !grow(data, len as usize) {
             return 1;
         }
         data.resize(at + len as usize, 0);
@@ -443,5 +467,74 @@ mod tests {
         // Ending the job closed both OS files, deleting the temporary ones.
         assert!(source_file.upgrade().is_none());
         assert!(output_file.upgrade().is_none());
+    }
+
+    #[test]
+    fn builders_never_hold_more_than_their_bound() {
+        let empty = || {
+            let token = roc_task_mint();
+            // SAFETY: A fresh handle box holding its token.
+            let id = unsafe { token.cast::<u64>().read() };
+            // SAFETY: We hold the only reference to the box.
+            unsafe { free_box(token) };
+            id
+        };
+        // A starting range past the bound is refused before any read, and
+        // the handle stays unopened; one at the bound opens.
+        let past = vec![1u8; MAX_BUILDER_BYTES + 1];
+        let source = hold(Resource::File(
+            Entry::temporary("big.bin", "application/octet-stream", &past).expect("temporary file"),
+        ));
+        drop(past);
+        let refused = empty();
+        assert_eq!(
+            roc_task_open(
+                refused,
+                RocList::EMPTY,
+                RocList::EMPTY,
+                source,
+                0,
+                MAX_BUILDER_BYTES as u64 + 1
+            ),
+            1
+        );
+        WORKER.with(|worker| {
+            assert!(matches!(
+                worker.borrow().get(&refused),
+                Some(Resource::Empty)
+            ));
+        });
+        let opened = empty();
+        assert_eq!(
+            roc_task_open(
+                opened,
+                RocList::EMPTY,
+                RocList::EMPTY,
+                source,
+                1,
+                MAX_BUILDER_BYTES as u64
+            ),
+            0
+        );
+        assert_eq!(append(opened, &[0]), 1);
+
+        // Appends grow capacity geometrically but never past the bound.
+        let builder = hold(Resource::Builder {
+            name: "out.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Vec::new(),
+        });
+        let chunk = vec![7u8; 5 << 20];
+        while append(builder, &chunk) == 0 {}
+        assert_eq!(append(builder, &[0; 4 << 20]), 0);
+        assert_eq!(append(builder, &[0]), 1);
+        WORKER.with(|worker| match worker.borrow().get(&builder) {
+            Some(Resource::Builder { data, .. }) => {
+                assert_eq!(data.len(), MAX_BUILDER_BYTES);
+                assert!(data.capacity() <= MAX_BUILDER_BYTES);
+            }
+            _ => panic!("the builder is gone"),
+        });
+        WORKER.with(|worker| worker.borrow_mut().clear());
     }
 }

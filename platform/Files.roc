@@ -413,7 +413,8 @@ Files := [].{
 	## How a builder starts: the new file's `name`, its media `mime` type
 	## (`Auto`: the type of the file it starts from, or none), and what it
 	## starts with: nothing (`Empty`), or the bytes of a file the job holds
-	## (`From(file)`), by reference, without copying them.
+	## (`From(file)`). A builder holds at most 64 MiB, so starting from a
+	## larger file faults the job.
 	BuildProps : FileInternal.BuildProps
 
 	## In a task's job: a new builder for a file the job writes. Append to

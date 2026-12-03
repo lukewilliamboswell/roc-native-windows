@@ -190,8 +190,8 @@ FileInternal := [].{
 			status => builder_refused(b, "append!", status)
 		}
 
-		## Append a file the job holds, or a range of one, by reference without
-		## copying its bytes.
+		## Append a file the job holds, or a range of one. A builder holds at
+		## most 64 MiB; an append past that faults the job.
 		append_file! : Builder, File => {}
 		append_file! = |b, f| {
 			{ start, len, blob, .. } = f
@@ -239,6 +239,9 @@ FileInternal := [].{
 				from = blob.token()
 				(effects.open!)(token, called.to_utf8(), type.to_utf8(), from, start, len)
 			}
+		}
+		if status == 1 {
+			crash "resource: Files.build! of \"${called}\" starts from more than a builder holds (64 MiB)"
 		}
 		if status != 0 {
 			crash "internal: the host could not open a builder (status ${status.to_str()})"
@@ -509,6 +512,9 @@ read_within! = |file, start, len| match file.reach {
 
 builder_refused : FileInternal.Builder, Str, U8 -> a
 builder_refused = |b, what, status| {
+	if status == 1 {
+		crash "resource: Builder.${what} on \"${b.name}\" would take it past what a builder holds (64 MiB)"
+	}
 	if status == 3 {
 		crash "contract: Builder.${what} on \"${b.name}\", a builder that outlived the call that opened it; a builder never leaves its job, so keep the file it finishes instead"
 	}

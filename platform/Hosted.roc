@@ -39,9 +39,10 @@ Hosted := [].{
 	mint! : () => Box(U64)
 
 	## Make the handle `token` a builder of a file named `name` (UTF-8) of
-	## media type `mime`, starting with the range `start`, `len` of the file
-	## behind `from` (by reference, no copy), or empty when `from` is 0.
-	## Answers 0.
+	## media type `mime`, starting with a copy of the range `start`, `len`
+	## of the file behind `from`, or empty when `from` is 0. Answers 0, 1
+	## when that range is more than a builder holds (nothing was opened),
+	## or 2 when `token` is not a fresh handle or the range is unreadable.
 	open! : U64, List(U8), List(U8), U64, U64, U64 => U8
 
 	## Append a copy of `bytes` to the builder `token`. Answers 0 when it
@@ -50,8 +51,8 @@ Hosted := [].{
 	## opened it has returned.
 	append! : U64, List(U8) => U8
 
-	## Append the range `start`, `len` of the file behind `file` to the
-	## builder `token`, by reference. Answers as `append!`, never 1.
+	## Append a copy of the range `start`, `len` of the file behind `file`
+	## to the builder `token`. Answers as `append!`.
 	append_file! : U64, U64, U64, U64 => U8
 
 	## Finish the builder `token` into an immutable file behind the fresh
