@@ -312,6 +312,25 @@ pub(crate) fn redraw(hwnd: HWND, flags: u32) -> bool {
     unsafe { RedrawWindow(hwnd, null(), std::ptr::null_mut(), flags) != 0 }
 }
 
+/// Erase and paint now whatever in `hwnd` and its children is already
+/// invalid, invalidating nothing more: the `WM_PAINT`s a busy queue would
+/// otherwise hold back. Counted as a `redraw`, not `redraw-all`, since it
+/// repaints only what is pending.
+pub(crate) fn paint_pending(hwnd: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASENOW, RDW_UPDATENOW};
+    touch(Op::Redraw, hwnd as usize);
+    // SAFETY: Null update rectangle and region; without RDW_INVALIDATE
+    // this only processes the existing update regions.
+    unsafe {
+        RedrawWindow(
+            hwnd,
+            null(),
+            std::ptr::null_mut(),
+            RDW_UPDATENOW | RDW_ERASENOW | RDW_ALLCHILDREN,
+        ) != 0
+    }
+}
+
 /// Enable or disable a control's input, as a control's `enabled` asks.
 pub(crate) fn enable(hwnd: HWND, enabled: bool) {
     touch(Op::EnableWindow, hwnd as usize);

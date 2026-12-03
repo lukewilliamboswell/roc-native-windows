@@ -1351,7 +1351,15 @@ impl Surface {
             return Ok(());
         };
         self.prints.remove(&key);
-        self.relayout_node(tree, key)
+        self.relayout_node(tree, key)?;
+        // The relayout's moves leave erasing and painting to WM_PAINT,
+        // which Windows makes only once the queue is empty. A captured drag
+        // keeps mouse input queued, so the old bar and the panes' uncovered
+        // strips stayed on screen until the pointer paused. A split change
+        // is one user step, never part of a sync, so finish its frame now:
+        // erase and paint only what the moves left pending.
+        native::paint_pending(self.window);
+        Ok(())
     }
 
     /// Route a mouse wheel event at screen coordinates `point` to the innermost
