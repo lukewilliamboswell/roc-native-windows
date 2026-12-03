@@ -1344,46 +1344,148 @@ unsafe fn erase_column_lines(control: HWND, dc: HDC, background: COLORREF) {
     }
 }
 
-/// Compute the horizontal chevron box and label start for a Fluent tree row
-/// at nesting depth `level`.
-fn tree_row_geometry(bounds: RECT, level: i32, indent: i32, dpi: u32, rtl: bool) -> (RECT, RECT) {
+/// The horizontal boxes of a Fluent tree row at nesting depth `level`:
+/// its chevron, its icon when the tree reserves `icon` pixels for one, and
+/// its label, in reading order from the row's start edge.
+struct TreeRow {
+    chevron: RECT,
+    icon: Option<RECT>,
+    label: RECT,
+}
+
+fn tree_row_geometry(
+    bounds: RECT,
+    level: i32,
+    indent: i32,
+    dpi: u32,
+    rtl: bool,
+    icon: Option<i32>,
+) -> TreeRow {
     let dip = |value| crate::layout::scale(dpi, value);
     let chev_w = dip(16).max(12);
     let lead = dip(8) + level.max(0) * indent;
     let gap = dip(4);
+    let icon_gap = dip(8);
     let pad_end = dip(8);
+    let row = |left: i32, right: i32| RECT {
+        left,
+        top: bounds.top,
+        right,
+        bottom: bounds.bottom,
+    };
     if rtl {
         let chev_right = (bounds.right - lead).max(bounds.left);
         let chev_left = (chev_right - chev_w).max(bounds.left);
-        let chevron = RECT {
-            left: chev_left,
-            top: bounds.top,
-            right: chev_right,
-            bottom: bounds.bottom,
-        };
-        let label = RECT {
-            left: bounds.left + pad_end,
-            top: bounds.top,
-            right: (chev_left - gap).max(bounds.left + pad_end),
-            bottom: bounds.bottom,
-        };
-        (chevron, label)
+        let mut end = chev_left - gap;
+        let icon = icon.map(|edge| {
+            let right = end.max(bounds.left);
+            end = right - edge - icon_gap;
+            row((right - edge).max(bounds.left), right)
+        });
+        TreeRow {
+            chevron: row(chev_left, chev_right),
+            icon,
+            label: row(bounds.left + pad_end, end.max(bounds.left + pad_end)),
+        }
     } else {
         let chev_left = bounds.left + lead;
         let chev_right = (chev_left + chev_w).min(bounds.right);
-        let chevron = RECT {
-            left: chev_left,
-            top: bounds.top,
-            right: chev_right,
-            bottom: bounds.bottom,
+        let mut start = chev_right + gap;
+        let icon = icon.map(|edge| {
+            let left = start.min(bounds.right);
+            start = left + edge + icon_gap;
+            row(left, (left + edge).min(bounds.right))
+        });
+        TreeRow {
+            chevron: row(chev_left, chev_right),
+            icon,
+            label: row(start.min(bounds.right), (bounds.right - pad_end).max(start)),
+        }
+    }
+}
+
+/// The tree's icon image list and the edge of its icons, if it has one.
+fn tree_images(control: HWND) -> Option<(HIMAGELIST, i32)> {
+    // SAFETY: Plain queries of a live tree view and its image list.
+    unsafe {
+        let himl = SendMessageW(control, TVM_GETIMAGELIST, TVSIL_NORMAL as usize, 0);
+        if himl == 0 {
+            return None;
+        }
+        let (mut width, mut height) = (0, 0);
+        ImageList_GetIconSize(himl, &mut width, &mut height);
+        (width > 0).then_some((himl, width))
+    }
+}
+
+/// Draw the glyph a tree item's blank image slot stands for, where the
+/// native tree drew the slot, in the item's native text color. High
+/// Contrast trees paint natively and take their glyphs this way.
+unsafe fn paint_native_tree_glyph(
+    control: HWND,
+    draw: &NMTVCUSTOMDRAW,
+    selection: Option<Selection>,
+) {
+    // SAFETY: The DC and item handle come from this live tree's paint cycle.
+    unsafe {
+        let hitem = draw.nmcd.dwItemSpec as HTREEITEM;
+        let mut item = TVITEMW {
+            mask: TVIF_IMAGE | TVIF_STATE,
+            hItem: hitem,
+            stateMask: TVIS_SELECTED,
+            ..TVITEMW::default()
         };
-        let label = RECT {
-            left: (chev_right + gap).min(bounds.right),
-            top: bounds.top,
-            right: (bounds.right - pad_end).max(chev_right + gap),
-            bottom: bounds.bottom,
+        SendMessageW(
+            control,
+            TVM_GETITEMW,
+            0,
+            (&mut item as *mut TVITEMW) as LPARAM,
+        );
+        let Some((glyph, font)) = tree_glyph(control, item.iImage) else {
+            return;
         };
-        (chevron, label)
+        let Some((_, edge)) = tree_images(control) else {
+            return;
+        };
+        let mut text = RECT::default();
+        std::ptr::write_unaligned((&mut text as *mut RECT).cast::<HTREEITEM>(), hitem);
+        if SendMessageW(
+            control,
+            TVM_GETITEMRECT,
+            1,
+            (&mut text as *mut RECT) as LPARAM,
+        ) == 0
+        {
+            return;
+        }
+        // The native tree draws the image `edge` pixels wide, three
+        // pixels before the text.
+        let right = text.left - 3;
+        let rect = RECT {
+            left: right - edge,
+            top: text.top,
+            right,
+            bottom: text.bottom,
+        };
+        let focused = GetFocus() == control;
+        let color = if IsWindowEnabled(control) == 0 {
+            GetSysColor(COLOR_GRAYTEXT)
+        } else if item.state & TVIS_SELECTED != 0 {
+            match selection {
+                Some(selection) => selected_colors(control, selection).1,
+                None if focused => GetSysColor(COLOR_HIGHLIGHTTEXT),
+                None => GetSysColor(COLOR_WINDOWTEXT),
+            }
+        } else {
+            match SendMessageW(control, TVM_GETTEXTCOLOR, 0, 0) as i32 {
+                -1 => GetSysColor(COLOR_WINDOWTEXT),
+                color => color as COLORREF,
+            }
+        };
+        // The native row leaves its selection fill as the text background.
+        let previous = SetBkMode(draw.nmcd.hdc, TRANSPARENT as i32);
+        draw_glyph(draw.nmcd.hdc, glyph, font, color, rect);
+        SetBkMode(draw.nmcd.hdc, previous);
     }
 }
 
@@ -1401,19 +1503,31 @@ fn tree_draw(lparam: LPARAM, control: HWND) -> Option<LRESULT> {
             _ => None,
         };
     }
-    let selection = selection(control)?;
+    let selection = selection(control);
+    let glyphs = has_tree_glyphs(control);
+    if selection.is_none() && !glyphs {
+        return None;
+    }
     // SAFETY: Tree views send the extended custom-draw payload.
     let draw = unsafe { &mut *(lparam as *mut NMTVCUSTOMDRAW) };
     match draw.nmcd.dwDrawStage {
         CDDS_PREPAINT => Some(CDRF_NOTIFYITEMDRAW as LRESULT),
         CDDS_ITEMPREPAINT => {
-            if draw.nmcd.uItemState & CDIS_SELECTED != 0 {
+            if let Some(selection) = selection
+                && draw.nmcd.uItemState & CDIS_SELECTED != 0
+            {
                 let (fill, text) = selected_colors(control, selection);
                 draw.clrText = text;
                 draw.clrTextBk = fill;
                 draw.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_HOT);
                 fill_rect(draw.nmcd.hdc, &draw.nmcd.rc, fill);
             }
+            let post = if glyphs { CDRF_NOTIFYPOSTPAINT } else { 0 };
+            Some((CDRF_DODEFAULT | post) as LRESULT)
+        }
+        CDDS_ITEMPOSTPAINT => {
+            // SAFETY: The DC and item handle come from this live tree's paint cycle.
+            unsafe { paint_native_tree_glyph(control, draw, selection) };
             Some(CDRF_DODEFAULT as LRESULT)
         }
         _ => None,
@@ -1452,7 +1566,7 @@ unsafe fn paint_fluent_tree_row(control: HWND, draw: &NMTVCUSTOMDRAW, fc: FieldC
 
         let mut text_buf = [0u16; 260];
         let mut item = TVITEMW {
-            mask: TVIF_TEXT | TVIF_STATE,
+            mask: TVIF_TEXT | TVIF_STATE | TVIF_IMAGE,
             hItem: hitem,
             pszText: text_buf.as_mut_ptr(),
             cchTextMax: text_buf.len() as i32,
@@ -1468,8 +1582,19 @@ unsafe fn paint_fluent_tree_row(control: HWND, draw: &NMTVCUSTOMDRAW, fc: FieldC
         let has_children = SendMessageW(control, TVM_GETNEXTITEM, TVGN_CHILD as usize, hitem) != 0;
         let expanded = item.state & TVIS_EXPANDED != 0;
         let indent = (SendMessageW(control, TVM_GETINDENT, 0, 0) as i32).clamp(dip(14), dip(24));
-        let (chevron_rect, mut label_rect) =
-            tree_row_geometry(bounds, draw.iLevel, indent, dpi, rtl);
+        let images = tree_images(control);
+        let TreeRow {
+            chevron: chevron_rect,
+            icon: icon_rect,
+            label: mut label_rect,
+        } = tree_row_geometry(
+            bounds,
+            draw.iLevel,
+            indent,
+            dpi,
+            rtl,
+            images.map(|(_, edge)| edge),
+        );
 
         let inset_x = dip(4);
         let inset_y = dip(2);
@@ -1556,6 +1681,43 @@ unsafe fn paint_fluent_tree_row(control: HWND, draw: &NMTVCUSTOMDRAW, fc: FieldC
         }
         blit(dc, &canvas);
 
+        let text_color = if enabled {
+            fc.text
+        } else {
+            mix(fc.text, fc.fill, 45)
+        };
+        if let (Some((himl, edge)), Some(icon)) = (images, icon_rect)
+            && icon.right > icon.left
+        {
+            // The icon is decorative: it takes the label's color, and an
+            // asset fades toward the row like disabled text.
+            if let Some((glyph, font)) = tree_glyph(control, item.iImage) {
+                let previous = SetBkMode(dc, TRANSPARENT as i32);
+                draw_glyph(dc, glyph, font, text_color, icon);
+                SetBkMode(dc, previous);
+            } else if item.iImage > 0 {
+                let y = icon.top + (icon.bottom - icon.top - edge) / 2;
+                const NONE: COLORREF = CLR_NONE as COLORREF;
+                let (style, blend) = if enabled {
+                    (ILD_TRANSPARENT, NONE)
+                } else {
+                    (ILD_TRANSPARENT | ILD_BLEND50, row_bg)
+                };
+                ImageList_DrawEx(
+                    himl,
+                    item.iImage,
+                    dc,
+                    icon.left,
+                    y,
+                    edge,
+                    edge,
+                    NONE,
+                    blend,
+                    style,
+                );
+            }
+        }
+
         let text_len = text_buf
             .iter()
             .position(|&unit| unit == 0)
@@ -1567,14 +1729,7 @@ unsafe fn paint_fluent_tree_row(control: HWND, draw: &NMTVCUSTOMDRAW, fc: FieldC
                 SelectObject(dc, font);
             }
             SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(
-                dc,
-                if enabled {
-                    fc.text
-                } else {
-                    mix(fc.text, fc.fill, 45)
-                },
-            );
+            SetTextColor(dc, text_color);
             let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
             if rtl {
                 format |= DT_RIGHT | DT_RTLREADING;
@@ -3259,7 +3414,8 @@ unsafe extern "system" fn painter(
                             let rtl = fc.rtl
                                 || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING
                                     != 0;
-                            let (chevron, _) = tree_row_geometry(bounds, level, indent, dpi, rtl);
+                            let chevron =
+                                tree_row_geometry(bounds, level, indent, dpi, rtl, None).chevron;
                             if x >= chevron.left && x < chevron.right {
                                 // Trigger native expand/collapse via double-click on the item's
                                 // text rect so TVN_ITEMEXPANDINGW / TVN_ITEMEXPANDEDW always fire.

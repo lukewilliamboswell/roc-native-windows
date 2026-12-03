@@ -77,6 +77,9 @@ pub(crate) fn clear_props(hwnd: HWND) {
     TAB_GLYPHS.with(|map| {
         map.borrow_mut().remove(&key);
     });
+    TREE_GLYPHS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
     CHECK_COLORS.with(|map| {
         map.borrow_mut().remove(&key);
     });
@@ -712,6 +715,12 @@ struct ToolbarGlyphs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeGlyphs {
+    font: usize,
+    glyphs: BTreeMap<i32, char>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TabGlyphs {
     font: usize,
     glyphs: Vec<Option<char>>,
@@ -733,6 +742,8 @@ thread_local! {
     static TOOLBAR_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, ToolbarGlyphs>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     static TAB_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, TabGlyphs>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TREE_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, TreeGlyphs>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -793,6 +804,42 @@ pub(super) fn toolbar_glyph(hwnd: HWND, command_id: u16) -> Option<(char, HFONT)
 
 pub(super) fn has_toolbar_glyphs(hwnd: HWND) -> bool {
     TOOLBAR_GLYPHS.with(|map| map.borrow().contains_key(&(hwnd as usize)))
+}
+
+/// Record the vector glyph each blank image-list slot of a tree view shows,
+/// and the cached icon `HFONT` to draw them with.
+pub(crate) fn set_tree_glyphs(hwnd: HWND, glyphs: BTreeMap<i32, char>, font: Option<HFONT>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let next = (!glyphs.is_empty())
+        .then_some(font)
+        .flatten()
+        .map(|font| TreeGlyphs {
+            font: font as usize,
+            glyphs,
+        });
+    let changed = TREE_GLYPHS.with(|map| {
+        let mut map = map.borrow_mut();
+        match next {
+            Some(value) => map.insert(hwnd as usize, value.clone()) != Some(value),
+            None => map.remove(&(hwnd as usize)).is_some(),
+        }
+    });
+    repaint_if(hwnd, changed);
+}
+
+pub(super) fn tree_glyph(hwnd: HWND, image: i32) -> Option<(char, HFONT)> {
+    TREE_GLYPHS.with(|map| {
+        let map = map.borrow();
+        let entry = map.get(&(hwnd as usize))?;
+        let &ch = entry.glyphs.get(&image)?;
+        Some((ch, entry.font as HFONT))
+    })
+}
+
+pub(super) fn has_tree_glyphs(hwnd: HWND) -> bool {
+    TREE_GLYPHS.with(|map| map.borrow().contains_key(&(hwnd as usize)))
 }
 
 /// Record per-tab vector glyphs and cached icon `HFONT` for a tab strip.

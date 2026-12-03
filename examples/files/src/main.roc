@@ -651,8 +651,8 @@ group_nodes = |queue| {
 			if (types.contains(extension)) types else types.append(extension)
 		},
 	)
-	roots = extensions.map(|extension| Win.Ui.TreeNode.{ key: group_key(extension), label: group_title(queue, extension), parent: Root })
-	leaves = entries.map(|item| Win.Ui.TreeNode.{ key: item.key, label: item.file.name(), parent: ChildOf(group_key(file_type(item.file))) })
+	roots = extensions.map(|extension| Win.Ui.TreeNode.{ key: group_key(extension), label: group_title(queue, extension), parent: Root, icon: IconGlyph(Folder) })
+	leaves = entries.map(|item| Win.Ui.TreeNode.{ key: item.key, label: item.file.name(), parent: ChildOf(group_key(file_type(item.file))), icon: IconGlyph(File) })
 	roots.concat(leaves)
 }
 

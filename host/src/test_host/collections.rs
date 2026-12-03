@@ -493,6 +493,79 @@ fn one_tree_label_reads_one_node() {
     ]);
 }
 
+// A tree node's icon changes only its own item: one tree-read and one
+// TVM_SETITEM, plus attaching the tree's image list for its first icon
+// and detaching it with its last. Its label, the accessible name, stays.
+#[test]
+fn one_tree_icon_reads_one_node_and_edits_one_item() {
+    use windows_sys::Win32::UI::Controls::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let mut branches = (0, Vec::new());
+    let mut host = mount(|c, ids| branches = tree(c, ids, 200));
+    host.surface_mut().set_assets(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("starter")
+            .join("assets"),
+    );
+    let hwnd = host.handle(branches.0);
+    // SAFETY: Plain queries of the live tree.
+    let item = (0..120).fold(
+        unsafe { SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) },
+        |item, _| unsafe { SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_NEXT as usize, item) },
+    );
+    let native = || {
+        let mut buffer = [0u16; 64];
+        let mut native = TVITEMW {
+            mask: TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
+            hItem: item,
+            pszText: buffer.as_mut_ptr(),
+            cchTextMax: buffer.len() as i32,
+            ..TVITEMW::default()
+        };
+        // SAFETY: The tree writes within the buffer the item describes.
+        unsafe {
+            SendMessageW(hwnd, TVM_GETITEMW, 0, &mut native as *mut _ as isize);
+            let list = SendMessageW(hwnd, TVM_GETIMAGELIST, TVSIL_NORMAL as usize, 0);
+            let length = buffer.iter().position(|&unit| unit == 0).unwrap();
+            assert_eq!(native.iImage, native.iSelectedImage);
+            (
+                String::from_utf16_lossy(&buffer[..length]),
+                native.iImage,
+                list != 0,
+            )
+        }
+    };
+    let glyph_slot = if crate::style::native::icon_font_family().is_some() {
+        2
+    } else {
+        0
+    };
+    for (icon, edits, image, attached) in [
+        ("reading-list.ico", 2, 1, true),
+        ("glyph:E8B7", 1, glyph_slot, true),
+        ("reading-list.ico", 1, 1, true),
+        ("", 2, 0, false),
+    ] {
+        let work = host.apply(|c| {
+            c.attr(branches.1[120], "command-icon", Some(icon));
+        });
+        work.at_most(&[
+            (Op::TreeRead, 1),
+            (Op::TreeEdit, edits),
+            (Op::CollectionScan, 0),
+            (Op::IconDecode, 1),
+        ]);
+        assert_eq!(
+            native(),
+            ("Node b120".into(), image, attached),
+            "{icon:?}\n{work}"
+        );
+    }
+}
+
 /// A radio group with `n` radios, each with an `enabled` attribute.
 fn radios(c: &mut Commands, ids: &mut Ids, n: usize) -> (u32, Vec<u32>) {
     let id = ids.next();

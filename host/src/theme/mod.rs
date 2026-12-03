@@ -60,7 +60,7 @@ pub(crate) use props::{
     set_drop_target, set_drop_target_active, set_expander_header, set_field_colors,
     set_field_invalid, set_header, set_icon_button, set_link, set_list_colors, set_list_styles,
     set_list_tabular, set_menu_chevron, set_range, set_selection, set_switch, set_tab_badges,
-    set_tab_glyphs, set_tab_style, set_toolbar_glyphs,
+    set_tab_glyphs, set_tab_style, set_toolbar_glyphs, set_tree_glyphs,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
 
@@ -1653,6 +1653,142 @@ mod tests {
                     "clicking chevron should expand root"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn tree_node_glyph_icons_paint_between_chevron_and_label_in_fluent_and_native_rows() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        if crate::style::native::icon_font_family().is_none() {
+            return;
+        }
+        // The first column holding a pixel other than `fill`, within `columns`.
+        let ink = |pixels: &[u32], width: i32, fill: u32, columns: std::ops::Range<i32>| {
+            columns.into_iter().find(|&x| {
+                pixels
+                    .iter()
+                    .skip(x as usize)
+                    .step_by(width as usize)
+                    .any(|&pixel| pixel != fill)
+            })
+        };
+        let (width, height) = (240, 28);
+        const MAGENTA: COLORREF = 0x00FF_00FF;
+        const GREEN: COLORREF = 0x0000_FF00;
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-tree-view")
+                    .attr(10, "label", Some("Files"))
+                    .element(11, 10, 0, "ui-tree-node")
+                    .attr(11, "key", Some("docs"))
+                    .attr(11, "label", Some("Documents"))
+                    .attr(11, "command-icon", Some("glyph:E8B7"))
+                    .element(12, 10, 0, "ui-tree-node")
+                    .attr(12, "key", Some("notes"))
+                    .attr(12, "label", Some("Notes"));
+            });
+            let tree = host.handle(10);
+            let fc = props::field_colors(tree).expect("fluent tree colors");
+            // SAFETY: Query the mounted root items.
+            let (docs, notes) = unsafe {
+                let docs = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0);
+                (
+                    docs,
+                    SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, docs),
+                )
+            };
+            let paint = |item: isize, stage: u32| {
+                capture_dib(width, height, |dc| {
+                    let mut draw = NMTVCUSTOMDRAW::default();
+                    draw.nmcd.hdr.hwndFrom = tree;
+                    draw.nmcd.hdr.code = NM_CUSTOMDRAW;
+                    draw.nmcd.dwDrawStage = stage;
+                    draw.nmcd.dwItemSpec = item as usize;
+                    draw.nmcd.hdc = dc;
+                    draw.nmcd.rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    };
+                    if stage == CDDS_ITEMPOSTPAINT {
+                        // Stand in for the native row with a color no
+                        // scheme's text uses.
+                        // SAFETY: The capture's own DC and the stock DC brush.
+                        unsafe {
+                            SetDCBrushColor(dc, MAGENTA);
+                            FillRect(dc, &draw.nmcd.rc, GetStockObject(DC_BRUSH) as HBRUSH);
+                        }
+                    }
+                    // A row's paint leaves its own text background
+                    // behind, which the glyph must not fill.
+                    // SAFETY: The capture's own DC.
+                    unsafe { SetBkColor(dc, GREEN) };
+                    custom_draw(std::ptr::from_mut(&mut draw) as LPARAM);
+                })
+            };
+            // At 96 DPI a root row's chevron ends at 24, its 16-pixel icon
+            // box spans 28..44, and its label starts 8 pixels later, at 52.
+            let (with_icon, work) = paint(docs, CDDS_ITEMPREPAINT);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(
+                ink(&with_icon, width, fc.fill, 28..44).is_some(),
+                "{appearance}: glyph"
+            );
+            assert_eq!(
+                ink(&with_icon, width, fc.fill, 44..52),
+                None,
+                "{appearance}: gap"
+            );
+            assert!(ink(&with_icon, width, fc.fill, 52..width).is_some());
+            assert!(
+                !with_icon.contains(&GREEN),
+                "{appearance}: glyph background"
+            );
+            // A row without an icon keeps the slot, so labels align.
+            let (without, _) = paint(notes, CDDS_ITEMPREPAINT);
+            assert_eq!(
+                ink(&without, width, fc.fill, 24..52),
+                None,
+                "{appearance}: blank slot"
+            );
+            assert!(ink(&without, width, fc.fill, 52..width).is_some());
+
+            // High Contrast trees paint natively; the glyph is drawn over
+            // the blank image slot once the native row is done.
+            set_field_colors(tree, None);
+            let mut draw = NMTVCUSTOMDRAW::default();
+            draw.nmcd.hdr.hwndFrom = tree;
+            draw.nmcd.hdr.code = NM_CUSTOMDRAW;
+            draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+            draw.nmcd.dwItemSpec = docs as usize;
+            let result = custom_draw(std::ptr::from_mut(&mut draw) as LPARAM).unwrap();
+            assert_ne!(result & CDRF_NOTIFYPOSTPAINT as LRESULT, 0);
+            let mut text = RECT::default();
+            // SAFETY: TVM_GETITEMRECT reads the item handle from the RECT.
+            unsafe {
+                std::ptr::write_unaligned((&mut text as *mut RECT).cast::<HTREEITEM>(), docs);
+                SendMessageW(tree, TVM_GETITEMRECT, 1, (&mut text as *mut RECT) as LPARAM);
+            }
+            let (native, _) = paint(docs, CDDS_ITEMPOSTPAINT);
+            let glyph = ink(&native, width, MAGENTA, 0..width).expect("native glyph");
+            assert!(
+                !native.contains(&GREEN),
+                "{appearance}: native glyph background"
+            );
+            assert!(
+                (text.left - 3 - 16..text.left - 3).contains(&glyph),
+                "{appearance}: glyph at {glyph}, text at {}",
+                text.left
+            );
         }
     }
 

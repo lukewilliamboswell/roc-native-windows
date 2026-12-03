@@ -1031,44 +1031,31 @@ Ui := [].{
 			),
 		)
 
-	## A keyed tree item. The list order defines the order of siblings.
-	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)] }
+	## A keyed tree item with an optional icon before its label. The list
+	## order defines the order of siblings.
+	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon }
 
 	Expansion : [Expanded, Collapsed]
 	TreeExpansion : { key : Str, expansion : Expansion }
 
-	## A tree node's key, its parent, and whether it is expanded. Keys are
-	## unique and nonempty, and a parent names another node of the tree.
+	## A tree node's key, its parent, whether it is expanded, and an optional
+	## icon. Keys are unique and nonempty, and a parent names another node of
+	## the tree.
 	TreeNodeProps(ctx) := {
 		key : Signal(ctx, Str),
 		parent : Signal(ctx, [Root, ChildOf(Str)]),
 		expanded : Signal(ctx, Bool) ?? Engine.const(Bool.False),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
 	}
 
 	## One node of a tree view, shown with `label`. Nodes are flat children
 	## of the tree: each names its parent, and siblings keep the order in
-	## which the tree's children list them. A label or expansion change
-	## updates only this node.
+	## which the tree's children list them. An icon is a Segoe Fluent glyph
+	## or an `.ico` asset drawn before the label; it is decorative, so the
+	## node's accessible name stays its label. A label, icon or expansion
+	## change updates only this node.
 	tree_node : Signal(ctx, Str), TreeNodeProps(ctx) -> Elem(ctx)
-	tree_node = |label, props|
-		Engine.element(
-			"ui-tree-node",
-			[
-				Engine.attr_s("key", props.key),
-				Engine.attr_s("label", label),
-				Engine.attr_s(
-					"parent",
-					props.parent.map(
-						|parent| match parent {
-							Root => ""
-							ChildOf(key) => "1${key}"
-						},
-					),
-				),
-				Engine.attr_s("expanded", props.expanded.map(bool_word)),
-			],
-			[],
-		)
+	tree_node = |label, props| tree_node_element(label, props.key, props.parent, props.expanded, props.icon.map(command_icon_path))
 
 	## Tree nodes that follow a list and an expanded set, matched by key
 	## across changes. Prefer `rows_by` with `tree_node` when the nodes live
@@ -1077,20 +1064,19 @@ Ui := [].{
 	tree_nodes = |nodes, expanded| {
 		rows = { nodes, expanded }.Signal.map(
 			|{ nodes: items, expanded: open }|
-				items.map(|item| { key: item.key, label: item.label, parent: item.parent, expanded: open.contains(item.key) }),
+				items.map(|item| { key: item.key, label: item.label, parent: item.parent, icon: command_icon_path(item.icon), expanded: open.contains(item.key) }),
 		)
 		Engine.each(
 			rows,
 			|item| item.key,
 			|row| {
 				node = row.item()
-				Ui.tree_node(
+				tree_node_element(
 					node.map(|item| item.label),
-					{
-						key: node.map(|item| item.key),
-						parent: node.map(|item| item.parent),
-						expanded: node.map(|item| item.expanded),
-					},
+					node.map(|item| item.key),
+					node.map(|item| item.parent),
+					node.map(|item| item.expanded),
+					node.map(|item| item.icon),
 				)
 			},
 		)
@@ -2093,12 +2079,35 @@ choice_control = |tag, label, choices, selected, on_select, enabled, rows, heigh
 	)
 
 ## A nested tree literal as flat nodes, each branch before its children.
+## A tree node element; `icon` is the command icon's wire value.
+tree_node_element : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, [Root, ChildOf(Str)]), Signal(ctx, Bool), Signal(ctx, Str) -> Elem(ctx)
+tree_node_element = |label, key, parent, expanded, icon|
+	Engine.element(
+		"ui-tree-node",
+		[
+			Engine.attr_s("key", key),
+			Engine.attr_s("label", label),
+			Engine.attr_s(
+				"parent",
+				parent.map(
+					|value| match value {
+						Root => ""
+						ChildOf(owner) => "1${owner}"
+					},
+				),
+			),
+			Engine.attr_s("expanded", expanded.map(bool_word)),
+			Engine.attr_s("command-icon", icon),
+		],
+		[],
+	)
+
 flatten_tree : List(Ui.TreeLiteral), [Root, ChildOf(Str)] -> List(Ui.TreeNode)
 flatten_tree = |items, parent|
 	items.join_map(
 		|item| match item {
-			Leaf(key, label) => [Ui.TreeNode.{ key, label, parent }]
-			Branch(key, label, children) => [Ui.TreeNode.{ key, label, parent }].concat(flatten_tree(children, ChildOf(key)))
+			Leaf(key, label) => [Ui.TreeNode.{ key, label, parent, icon: NoIcon }]
+			Branch(key, label, children) => [Ui.TreeNode.{ key, label, parent, icon: NoIcon }].concat(flatten_tree(children, ChildOf(key)))
 		},
 	)
 
@@ -2112,6 +2121,45 @@ sort_word = |sort| match sort {
 
 expect sort_word(Descending("size")) == "-size"
 expect flatten_tree([Branch("docs", "Docs", [Leaf("a", "A"), Branch("b", "B", [Leaf("c", "C")])]), Leaf("d", "D")], Root).map(|node| (node.key, node.parent)) == [("docs", Root), ("a", ChildOf("docs")), ("b", ChildOf("docs")), ("c", ChildOf("b")), ("d", Root)]
+
+## Literal tree nodes have no icon.
+expect flatten_tree([Branch("docs", "Docs", [Leaf("a", "A")])], Root).map(|node| command_icon_path(node.icon)) == ["", ""]
+
+## Tree nodes accept a defaulted or explicit glyph or asset icon.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_select = local.set_value(|_, _| {})
+			on_expand = local.set_value(|_, _| {})
+			plain = Ui.tree_node(Engine.const("Notes"), { key: Engine.const("notes"), parent: Engine.const(Root) })
+			glyph = Ui.tree_node(
+				Engine.const("Documents"),
+				{
+					key: Engine.const("docs"),
+					parent: Engine.const(Root),
+					expanded: Engine.const(Bool.True),
+					icon: Engine.const(IconGlyph(Folder)),
+				},
+			)
+			asset = Ui.tree_node(
+				Engine.const("CV.docx"),
+				{ key: Engine.const("cv"), parent: Engine.const(ChildOf("docs")), icon: Engine.const(IconAsset("doc.ico")) },
+			)
+			listed = Ui.tree_nodes(
+				Engine.const([Ui.TreeNode.{ key: "a", label: "A", parent: Root, icon: IconGlyph(File) }]),
+				Engine.const(Set.empty()),
+			)
+			Ui.vstack(
+				{},
+				[plain, glyph, asset, listed].map(
+					|nodes| Ui.tree_view({ label: Engine.const("Files"), selected: Engine.const(NoSelection), on_select, on_expand }, nodes),
+				),
+			)
+		},
+	)
+	Bool.True
+}
 
 column_width_word : Ui.ColumnWidth -> Str
 column_width_word = |width| match width {

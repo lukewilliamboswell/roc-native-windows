@@ -14,6 +14,8 @@ pub(crate) struct TreeItem {
     pub(crate) label: String,
     pub(crate) parent: Option<String>,
     pub(crate) expanded: bool,
+    /// The `command-icon` wire value: empty, a glyph or an `.ico` asset.
+    pub(crate) icon: String,
 }
 
 impl TreeItem {
@@ -197,6 +199,7 @@ mod tests {
             label: "Été 東京 🐈".into(),
             parent: parent.map(str::to_owned),
             expanded: true,
+            icon: String::new(),
         }
     }
 

@@ -1258,7 +1258,17 @@ impl Surface {
                 let delta = delta.filter(|_| view.collection_synced.is_some());
                 view.collection_synced = None;
                 if kind == Control::TreeView {
-                    view.tree.sync(view.handle, tree, key, delta)?;
+                    view.tree.sync(
+                        view.handle,
+                        tree,
+                        key,
+                        delta,
+                        crate::controls::tree_view::IconContext {
+                            assets: &self.assets,
+                            dpi: self.dpi,
+                            icon_font: self.fonts.icon(16),
+                        },
+                    )?;
                 } else if kind.is_choice() {
                     if kind == Control::RadioGroup {
                         for &radio in view.choices.radios() {

@@ -1986,6 +1986,16 @@ impl Surface {
                 view.choices
                     .sync_tab_metrics(view.handle, &self.assets, dpi, icon_16);
             }
+            if view.kind == Control::TreeView {
+                view.tree.refresh_icons(
+                    view.handle,
+                    crate::controls::tree_view::IconContext {
+                        assets: &self.assets,
+                        dpi,
+                        icon_font: icon_16,
+                    },
+                );
+            }
         }
         if let Some(status) = &self.status {
             status.font(font);
