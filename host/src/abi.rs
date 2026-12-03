@@ -73,7 +73,18 @@ impl RocListWith<u8, false> {
         }
     }
 
+    /// A UI-side list of handle boxes, each tracked in the global handle
+    /// table so freeing it releases its file.
     pub(crate) fn owned_handles(handles: &[u64]) -> Self {
+        Self::boxed_handles(handles, box_handle)
+    }
+
+    /// A worker-side list of handle boxes. See `box_worker_handle`.
+    pub(crate) fn owned_worker_handles(handles: &[u64]) -> Self {
+        Self::boxed_handles(handles, box_worker_handle)
+    }
+
+    fn boxed_handles(handles: &[u64], boxed: fn(u64) -> RocBox) -> Self {
         if handles.is_empty() {
             return Self::EMPTY;
         }
@@ -85,7 +96,7 @@ impl RocListWith<u8, false> {
             base.add(1).write(1);
             let elements = base.add(2).cast::<RocBox>();
             for (index, token) in handles.iter().copied().enumerate() {
-                elements.add(index).write(box_handle(token));
+                elements.add(index).write(boxed(token));
             }
             Self {
                 elements: elements.cast(),
@@ -127,23 +138,41 @@ impl RocListWith<u8, false> {
     }
 }
 
-pub(crate) fn box_handle(token: u64) -> RocBox {
+/// Allocate a Box(U64) holding `token`, returning its base (the refcount)
+/// and the payload pointer Roc holds.
+fn new_handle_box(token: u64) -> (*mut c_void, RocBox) {
     // SAFETY: Box(U64) has a one-word refcount followed by its aligned
-    // U64 payload. Mark the allocation header and register the address
-    // before giving it to Roc so `roc_dealloc` only locks the handle table
-    // when freeing an actual handle box.
+    // U64 payload.
     unsafe {
         let base = roc_alloc(WORD + size_of::<u64>(), align_of::<u64>());
+        base.cast::<usize>().write(1);
+        let payload = base.cast::<u8>().add(WORD).cast::<u64>();
+        payload.write(token);
+        (base, payload.cast())
+    }
+}
+
+pub(crate) fn box_handle(token: u64) -> RocBox {
+    let (base, payload) = new_handle_box(token);
+    // SAFETY: `base` is a live Roc allocation preceded by its header. Mark
+    // it and register the address before giving it to Roc so `roc_dealloc`
+    // only locks the handle table when freeing an actual handle box.
+    unsafe {
         let header = base.cast::<Allocation>().sub(1);
         let mut meta = header.read();
         meta.flags |= HANDLE_BOX_FLAG;
         header.write(meta);
-        base.cast::<usize>().write(1);
-        let payload = base.cast::<u8>().add(WORD).cast::<u64>();
-        payload.write(token);
-        effects::register_handle_box(base, token);
-        payload.cast()
     }
+    effects::register_handle_box(base, token);
+    payload
+}
+
+/// A handle box for a worker's own thread-local handle table. The worker
+/// table owns the handle until its job ends, so freeing the box has nothing
+/// to release, and neither minting nor freeing it may take the global handle
+/// table's lock that the UI thread and every other worker contend on.
+pub(crate) fn box_worker_handle(token: u64) -> RocBox {
+    new_handle_box(token).1
 }
 
 const _: () = {
@@ -577,6 +606,15 @@ mod tests {
         unsafe {
             let base = payload.cast::<u8>().sub(WORD).cast::<c_void>();
             assert!(base.cast::<Allocation>().sub(1).read().is_handle_box());
+            roc_dealloc(base, align_of::<u64>());
+        }
+
+        let payload = box_worker_handle(0x101_9998);
+        // SAFETY: As above.
+        unsafe {
+            let base = payload.cast::<u8>().sub(WORD).cast::<c_void>();
+            assert_eq!(payload.cast::<u64>().read(), 0x101_9998);
+            assert!(!base.cast::<Allocation>().sub(1).read().is_handle_box());
             roc_dealloc(base, align_of::<u64>());
         }
     }

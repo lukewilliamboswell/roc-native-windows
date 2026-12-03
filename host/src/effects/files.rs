@@ -269,6 +269,13 @@ impl Entry {
     pub(super) fn mime(&self) -> &str {
         &self.mime
     }
+
+    /// Watches the OS file this entry shares, which closes when the last
+    /// clone holding it drops.
+    #[cfg(test)]
+    pub(super) fn file_watch(&self) -> Option<std::sync::Weak<Mutex<File>>> {
+        self.file.as_ref().map(Arc::downgrade)
+    }
 }
 
 fn read_range(file: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {
@@ -346,6 +353,12 @@ pub(super) fn discard_entries(tokens: Vec<u64>) {
     for token in tokens {
         handles.files.remove(&token);
     }
+}
+
+/// Hold the global handle table, as a busy UI thread or worker would.
+#[cfg(test)]
+pub(super) fn lock_handles() -> impl Drop {
+    HANDLES.lock().unwrap()
 }
 
 pub(super) fn resolve(token: u64) -> Result<Entry> {

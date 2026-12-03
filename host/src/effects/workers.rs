@@ -1,7 +1,7 @@
 use super::files::{self, Entry};
 use super::{MAX_TIMEOUT, Result, put_string};
 use crate::abi::{
-    RocBox, RocList, box_handle, roc_engine_ask, roc_engine_forget, roc_engine_prepare,
+    RocBox, RocList, box_worker_handle, roc_engine_ask, roc_engine_forget, roc_engine_prepare,
     roc_engine_work,
 };
 use crate::wire::Reader;
@@ -189,7 +189,7 @@ fn mint_inputs(files: &[Entry]) -> std::result::Result<RocList, u8> {
             worker.insert(token, Resource::File(file.clone()));
             tokens.push(token);
         }
-        Ok(RocList::owned_handles(&tokens))
+        Ok(RocList::owned_worker_handles(&tokens))
     })
 }
 
@@ -222,7 +222,7 @@ extern "C" fn roc_task_mint() -> RocBox {
             worker.insert(token, Resource::Empty);
         }
     });
-    box_handle(token)
+    box_worker_handle(token)
 }
 
 #[unsafe(no_mangle)]
@@ -369,5 +369,79 @@ mod tests {
             _ => panic!("the builder is gone"),
         });
         WORKER.with(|worker| worker.borrow_mut().clear());
+    }
+
+    /// Free a Box(U64) given its payload pointer.
+    ///
+    /// # Safety
+    /// `payload` is a host-made handle box with one reference.
+    unsafe fn free_box(payload: RocBox) {
+        // SAFETY: The box's allocation starts one word before its payload.
+        unsafe {
+            crate::roc_platform_abi::roc_dealloc(payload.cast::<usize>().sub(1).cast(), 8);
+        }
+    }
+
+    #[test]
+    fn worker_handle_boxes_skip_the_global_handle_table() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // A worker must mint, use and free its handle boxes while the UI
+        // thread (or another worker) holds the global handle table.
+        let held = files::lock_handles();
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let source = Entry::temporary("in.bin", "application/octet-stream", b"abc")
+                .expect("temporary file");
+            let source_file = source.file_watch().expect("an OS file");
+            let list = mint_inputs(std::slice::from_ref(&source)).expect("a free slot");
+            drop(source);
+            // SAFETY: The list holds one owned box, and Box(U64) lists
+            // store their count and refcount in the two words before it.
+            unsafe {
+                let boxes = list.elements.cast::<RocBox>();
+                free_box(boxes.read());
+                crate::roc_platform_abi::roc_dealloc(boxes.cast::<usize>().sub(2).cast(), 8);
+            }
+
+            let builder = roc_task_mint();
+            let destination = roc_task_mint();
+            // SAFETY: Both are live handle boxes holding their tokens.
+            let (builder_token, destination_token) = unsafe {
+                (
+                    builder.cast::<u64>().read(),
+                    destination.cast::<u64>().read(),
+                )
+            };
+            assert_eq!(
+                roc_task_open(builder_token, RocList::EMPTY, RocList::EMPTY, 0, 0, 0),
+                0
+            );
+            assert_eq!(
+                roc_task_append(builder_token, RocList::owned_bytes(b"xyz")),
+                0
+            );
+            assert_eq!(roc_task_finish(builder_token, destination_token), 0);
+            let output = entry(destination_token).expect("the finished file");
+            let output_file = output.file_watch().expect("an OS file");
+            drop(output);
+            // SAFETY: Roc would free these at refcount zero; we hold the only ones.
+            unsafe {
+                free_box(builder);
+                free_box(destination);
+            }
+            // The worker table, not the box, owns the handle until the job ends.
+            assert!(entry(destination_token).is_some());
+            WORKER.with(|worker| worker.borrow_mut().clear());
+            done.send((source_file, output_file)).unwrap();
+        });
+        let result = finished.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        let (source_file, output_file) =
+            result.expect("worker handle boxes waited on the global handle table");
+        // Ending the job closed both OS files, deleting the temporary ones.
+        assert!(source_file.upgrade().is_none());
+        assert!(output_file.upgrade().is_none());
     }
 }
