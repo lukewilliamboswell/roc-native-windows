@@ -2369,13 +2369,27 @@ mod tests {
     ) -> impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static {
         let gate = Arc::clone(gate);
         move |_, _| {
-            let (open, opened) = &*gate;
-            let mut open = open.lock().unwrap();
-            while !*open {
-                open = opened.wait(open).unwrap();
-            }
+            wait_open(&gate);
             Outcome::Bytes(vec![answer])
         }
+    }
+
+    /// Block until the test opens the gate. The deadline is far beyond any
+    /// healthy run; it turns a failed assertion that never opens the gate
+    /// into a panic instead of a worker thread stuck forever.
+    fn wait_open(gate: &Gate) {
+        const DEADLINE: Duration = Duration::from_secs(60);
+        let (open, opened) = &**gate;
+        let guard = open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_open, waited) = opened
+            .wait_timeout_while(guard, DEADLINE, |open| !*open)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !waited.timed_out(),
+            "test gate stayed closed for {DEADLINE:?}; the test failed before opening it"
+        );
     }
 
     fn open(gate: &Gate) {
@@ -2989,12 +3003,7 @@ mod tests {
                 let now = live.fetch_add(1, Ordering::AcqRel) + 1;
                 peak.fetch_max(now, Ordering::AcqRel);
                 // Like a Roc call, the job ignores its stop flag.
-                let (open, opened) = &*gate;
-                let mut open = open.lock().unwrap();
-                while !*open {
-                    open = opened.wait(open).unwrap();
-                }
-                drop(open);
+                wait_open(&gate);
                 live.fetch_sub(1, Ordering::AcqRel);
                 Outcome::Bytes(vec![id as u8])
             }
