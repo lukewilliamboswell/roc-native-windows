@@ -838,7 +838,7 @@ fn optimised_layout_matches_the_reference_model() {
             );
         }
     }
-    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!(
             "layout property: seed {seed:#x}, {iterations} trees, {nodes} nodes, {rows} rows, depth up to {deepest}, containment checked on {contained} trees, {collapsed} rows stacked below their breakpoint"
         );
@@ -1278,7 +1278,7 @@ fn resumed_memo_matches_a_fresh_layout() {
             }
         }
     }
-    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!(
             "resumed memo: {visits} layout visits after a change, {fresh_visits} for fresh layouts, {skipped} placements kept, {} layouts placed only their changed leaves",
             SETTLED.with(std::cell::Cell::get)

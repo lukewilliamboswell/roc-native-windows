@@ -45,6 +45,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
 mod input_runtime;
+mod recording;
 mod spec_run;
 use input_runtime::InputState;
 pub(crate) use input_runtime::queue_surface_mouse;
@@ -111,6 +112,8 @@ struct App {
     idle_ticks: u8,
     /// Names disproportionate syncs in a running app; see `sentry_enabled`.
     sentry: Option<Sentry>,
+    /// Measures each sync for the sentry and the observatory.
+    probes: recording::SyncProbes,
     /// Test turns replace the Roc engine.
     #[cfg(test)]
     script: Option<Script>,
@@ -156,6 +159,7 @@ impl App {
             pump_armed: true,
             idle_ticks: 0,
             sentry: sentry_enabled(driven).then(Sentry::default),
+            probes: recording::SyncProbes::default(),
             #[cfg(test)]
             script: None,
         };
@@ -166,31 +170,49 @@ impl App {
         let facts = app.effects.snapshot(true)?;
         let boot =
             declarations.boot(&facts, |session, key| app.effects.boot_value(session, key))?;
+        let _tick = recording::tick(crate::observe::TickKind::Deliver);
+        let turn = recording::turn(None, false);
         let output = {
             let _span = crate::work::span(crate::work::Span::Turn);
             crate::work::count(crate::work::Op::RocTurn);
             app.engine.mount(&boot)
         };
+        if let Some(turn) = turn {
+            turn.finish(output.len());
+        }
         app.apply(&output)?;
         app.drain_private()?;
         Ok(app)
     }
 
     fn deliver(&mut self, event: Event) -> Result<()> {
+        let _tick = recording::tick(crate::observe::TickKind::Deliver);
         crate::work::count(crate::work::Op::RocTurn);
+        let mut turn = recording::turn(Some(&event), self.coalescing);
+        if let Some(turn) = &mut turn
+            && let Some(id) = turn.effect_id()
+        {
+            turn.set_effect_kind(self.effects.kind_of(id));
+        }
         #[cfg(test)]
         if let Some(script) = &mut self.script {
             let output = {
                 let _span = crate::work::span(crate::work::Span::Turn);
                 script(&event)
             };
+            if let Some(turn) = turn {
+                turn.finish(output.len());
+            }
             return self.apply(&output);
         }
         let output = {
             let _span = crate::work::span(crate::work::Span::Turn);
-            self.engine.event(event)?
+            self.engine.event(event)
         };
-        self.apply(&output)
+        if let Some(turn) = turn {
+            turn.finish(output.as_ref().map_or(0, Vec::len));
+        }
+        self.apply(&output?)
     }
 
     /// Deliver the private turns, such as raster bindings. Like queued
@@ -219,6 +241,7 @@ impl App {
     }
 
     fn poll(&mut self) -> Result<()> {
+        let _tick = recording::tick(crate::observe::TickKind::Poll);
         let _span = crate::work::span(crate::work::Span::Pump);
         crate::work::count(crate::work::Op::PumpTick);
         crate::accessibility::disconnect_retired();
@@ -332,6 +355,7 @@ impl App {
     }
 
     fn apply(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut commands = recording::commands();
         if bytes.is_empty() {
             return Ok(());
         }
@@ -352,7 +376,11 @@ impl App {
             let opcode = reader.u8()?;
             if self.tree.command(opcode, &mut reader)? {
                 listeners |= opcode == LISTEN;
-                crate::wire::record_command(&start[..start.len() - reader.rest().len()]);
+                let command = &start[..start.len() - reader.rest().len()];
+                crate::wire::record_command(command);
+                if let Some(commands) = &mut commands {
+                    commands.add(opcode, command.len());
+                }
                 continue;
             }
             match opcode {
@@ -394,6 +422,7 @@ impl App {
                     }
                 }
                 32 => {
+                    recording::effect_requested();
                     let id = reader.u32()?;
                     let kind = reader.u16()?;
                     let progress_ms = reader.u32()?;
@@ -479,6 +508,12 @@ impl App {
                 }
                 _ => return Err(format!("unsupported command {opcode}")),
             }
+            if let Some(commands) = &mut commands {
+                commands.add(opcode, start.len() - reader.rest().len());
+            }
+        }
+        if let Some(commands) = commands {
+            commands.finish();
         }
         self.wake();
         let structural = self.tree.structure_changed_since(structure) || listeners;
@@ -492,15 +527,12 @@ impl App {
     /// Bring native windows, calendars, input and rasters up to date with
     /// the tree, then run the references the last turn asked for.
     fn flush(&mut self, references: Vec<(u8, u32)>) -> Result<()> {
+        let _tick = recording::tick(crate::observe::TickKind::Other);
         let _span = crate::work::span(crate::work::Span::Sync);
-        let watch = self.sentry.is_some().then(|| {
-            (
-                crate::work::Work::now(),
-                crate::work::Spans::now(),
-                crate::work::ticks(),
-                self.surface.all().len(),
-            )
-        });
+        // One probe measures the sync for the budget sentry and the
+        // observatory alike.
+        let probe = (self.sentry.is_some() || crate::observe::on())
+            .then(|| self.probes.begin(self.surface.all().len()));
         self.unsynced = false;
         crate::work::count(crate::work::Op::SurfaceSync);
         self.reconcile_calendars()?;
@@ -528,8 +560,12 @@ impl App {
                 surface.reference(&self.tree, op, key)?;
             }
         }
-        if let Some((work, spans, began, windows)) = watch {
-            self.watch_sync(work, spans, began, windows, &changes);
+        if let Some(start) = probe {
+            let windows = self.surface.all().len();
+            let probe = self.probes.finish(start, &self.tree, &changes, windows);
+            let findings = probe.findings();
+            recording::record_sync(&probe, &findings, &self.tree, &changes);
+            self.watch_sync(&probe, &findings);
         }
         self.finish_exit();
         Ok(())
@@ -537,57 +573,19 @@ impl App {
 
     /// Log a sync whose work is out of proportion to its change. See
     /// docs/contributing.adoc#budget-sentry.
-    fn watch_sync(
-        &mut self,
-        start: crate::work::Work,
-        spans: crate::work::Spans,
-        began: u64,
-        windows: usize,
-        changes: &crate::wire::Changes,
-    ) {
-        use crate::work::{Op, Span, Spans, Work, micros, sentry, ticks};
-        let elapsed = ticks().wrapping_sub(began);
-        let work = Work::since(start);
-        // Spans close as they end, so the turns before this sync are in
-        // the spans before it, and its layout, arrange and paint since.
-        let inside = Spans::since(spans);
-        let opened = windows != self.surface.all().len();
+    fn watch_sync(&mut self, probe: &recording::Probe, findings: &[crate::work::sentry::Finding]) {
+        use crate::work::{Span, micros, sentry, ticks};
         let Some(watch) = &mut self.sentry else {
             return;
         };
-        let turns = Work::since(watch.work);
-        let before = spans.minus(&watch.spans);
-        watch.work = Work::now();
-        watch.spans = Spans::now();
-        // A window's appearance changing restyles and redraws it whole.
-        let mut restyle = opened;
-        for &key in &changes.changed {
-            if let Some(appearance) = self.tree.node(key).attr("appearance") {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                appearance.hash(&mut hasher);
-                let hash = hasher.finish();
-                restyle |= watch.appearance.insert(key, hash) != Some(hash);
-            }
-        }
         watch.syncs += 1;
-        // The mount builds every window and is expected to be big.
-        if watch.syncs == 1 {
-            return;
-        }
-        let changed: BTreeSet<Key> = changes
-            .changed
-            .iter()
-            .chain(&changes.structure)
-            .copied()
-            .collect();
-        let findings = sentry::judge(&work, changed.len(), elapsed, restyle);
         if findings.is_empty() {
             return;
         }
         let Some(held) = watch.limit.allow(micros(ticks())) else {
             return;
         };
+        let changed = &probe.changed;
         let shown: Vec<String> = changed
             .iter()
             .take(6)
@@ -595,19 +593,16 @@ impl App {
             .collect();
         let more = changed.len() - shown.len();
         let plural = |n: u64| if n == 1 { "" } else { "s" };
-        let (turn_count, nodes, us) = (
-            turns.get(Op::RocTurn),
-            changed.len() as u64,
-            micros(elapsed),
-        );
+        let (turn_count, nodes, us) = (probe.turns, changed.len() as u64, micros(probe.elapsed()));
+        let work = probe.work;
         let mut line = format!(
             "roc-native-windows: budget: a sync after {turn_count} turn{} ({} command bytes) changed {nodes} node{} and took {}.{} ms: {}; changed: {}",
             plural(turn_count),
-            turns.get(Op::CommandBytes),
+            probe.command_bytes,
             plural(nodes),
             us / 1000,
             us % 1000 / 100,
-            sentry::describe(&findings, changed.len()),
+            sentry::describe(findings, changed.len()),
             if shown.is_empty() {
                 "nothing".to_owned()
             } else {
@@ -620,11 +615,11 @@ impl App {
         let ms = |us: u64| format!("{}.{} ms", us / 1000, us % 1000 / 100);
         line.push_str(&format!(
             "; timing: turns {}, sync {} (layout {}, arrange {}, paint {}); work: {work}",
-            ms(before.micros(Span::Turn)),
+            ms(probe.before.micros(Span::Turn)),
             ms(us),
-            ms(inside.micros(Span::Layout)),
-            ms(inside.micros(Span::Arrange)),
-            ms(inside.micros(Span::Paint)),
+            ms(probe.inside.micros(Span::Layout)),
+            ms(probe.inside.micros(Span::Arrange)),
+            ms(probe.inside.micros(Span::Paint)),
         ));
         if held > 0 {
             line.push_str(&format!("; {held} more such syncs were not logged"));
@@ -1554,15 +1549,12 @@ fn read_reference(op: u8, reader: &mut Reader<'_>) -> Result<()> {
 /// `ROC_WINDOWS_FULL_SYNC=1` syncs every batch with the full reference
 /// walk instead of only what changed, to tell an incremental sync bug from
 /// an app bug, or to measure what incremental sync saves.
-/// What the budget sentry remembers between syncs.
+/// What the budget sentry remembers between syncs. It reads each sync
+/// from the shared probe (`recording::SyncProbes`).
 #[derive(Default)]
 struct Sentry {
     limit: crate::work::sentry::RateLimit,
-    /// The appearance of each window node as of the last sync, by hash.
-    appearance: BTreeMap<Key, u64>,
-    /// Counters and spans at the end of the last sync.
-    work: crate::work::Work,
-    spans: crate::work::Spans,
+    /// Syncs watched so far.
     syncs: u64,
     /// The last line logged, for tests.
     last: Option<String>,
@@ -1775,6 +1767,9 @@ pub(crate) fn register_test_class() {
 
 fn run() -> Result<i32> {
     let mode = execution_mode()?;
+    crate::observe::name_thread("ui");
+    crate::observe::start_from_environment();
+    install_panic_hook();
     let _accessibility = crate::accessibility::enter_apartment()?;
     let _ole = crate::win32::com::Apartment::ole().ok();
     register_class()?;
@@ -1788,10 +1783,65 @@ fn run() -> Result<i32> {
         mount(window, None).and_then(|()| run_message_loop(mode))
     };
     clear_app();
-    if let Some(error) = FAILURE.with(|failure| failure.borrow_mut().take()) {
-        return Err(error);
-    }
+    let result = match FAILURE.with(|failure| failure.borrow_mut().take()) {
+        Some(error) => Err(error),
+        None => result,
+    };
+    stop_recording(mode, &result);
     result
+}
+
+/// Finish the observatory's capture as `run` ends. A failed spec is a
+/// finished run; any other error ends the app like a crash.
+fn stop_recording(mode: ExecutionMode, result: &Result<i32>) {
+    use crate::observe::{Ending, LogLevel, Record};
+    let ending = match result {
+        Ok(RELOAD_EXIT) if mode == ExecutionMode::Development => Ending::Reload,
+        Ok(_) => Ending::Normal,
+        Err(error) => {
+            let scenario = mode == ExecutionMode::Scenario;
+            if crate::observe::on() {
+                crate::observe::emit(Record::Log {
+                    at: crate::work::ticks(),
+                    level: if scenario {
+                        LogLevel::Notice
+                    } else {
+                        LogLevel::Crash
+                    },
+                    text: error.clone(),
+                });
+            }
+            if scenario {
+                Ending::Normal
+            } else {
+                Ending::Crashed
+            }
+        }
+    };
+    crate::observe::stop(ending);
+}
+
+/// Record a host panic and finish the capture before the process ends.
+/// Release builds abort on a panic, after this hook runs. A panic that
+/// unwinds on a worker thread leaves the app running, so it only logs.
+fn install_panic_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if crate::observe::on() {
+                crate::observe::emit(crate::observe::Record::Log {
+                    at: crate::work::ticks(),
+                    level: crate::observe::LogLevel::Crash,
+                    text: format!("host panic: {info}"),
+                });
+            }
+            previous(info);
+            if cfg!(panic = "abort") || crate::abi::on_main_thread() {
+                crate::observe::stop(crate::observe::Ending::Crashed);
+            }
+        }));
+    });
 }
 
 fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
@@ -1831,14 +1881,52 @@ fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
                 continue;
             }
             if owner.is_null() || native || IsDialogMessageW(owner, &message) == 0 {
-                let _paint = (message.message == WM_PAINT).then(|| {
-                    crate::work::touch(crate::work::Op::Paint, message.hwnd as usize);
-                    crate::work::span(crate::work::Span::Paint)
-                });
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
+                recording::input_received(message.message, message.time);
+                dispatch(&message);
             }
         }
+    }
+}
+
+/// Translate and dispatch one message from the loop, timed as a `message`
+/// span; a paint is also its own tick and the end of input latency.
+///
+/// # Safety
+/// Call on the UI thread with a message from its own queue.
+unsafe fn dispatch(message: &MSG) {
+    let paint = message.message == WM_PAINT;
+    let _tick = paint.then(|| recording::tick(crate::observe::TickKind::Paint));
+    let full = crate::observe::admits(crate::observe::Detail::Full);
+    let start = if full { crate::work::ticks() } else { 0 };
+    let before = if full { recording::last_tick() } else { 0 };
+    {
+        let _message = crate::work::span_with(crate::work::Span::Message, message.message.into());
+        let _paint = paint.then(|| {
+            crate::work::touch(crate::work::Op::Paint, message.hwnd as usize);
+            crate::work::span(crate::work::Span::Paint)
+        });
+        // SAFETY: The caller passes a message from this thread's queue.
+        unsafe {
+            TranslateMessage(message);
+            DispatchMessageW(message);
+        }
+    }
+    if full {
+        // A message that opened a tick (a delivery, a paint) belongs to it.
+        let tick = match recording::current_tick() {
+            0 => Some(recording::last_tick()).filter(|&tick| tick != before),
+            tick => Some(tick),
+        };
+        crate::observe::emit(crate::observe::Record::Message {
+            tick: tick.unwrap_or(0),
+            msg: message.message,
+            hwnd: message.hwnd as u64,
+            start,
+            end: crate::work::ticks(),
+        });
+    }
+    if paint {
+        recording::painted(crate::work::ticks());
     }
 }
 
@@ -2773,6 +2861,7 @@ mod turn_tests {
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
+            probes: recording::SyncProbes::default(),
             script: Some(Box::new(|event| {
                 let mut out = vec![0];
                 if let Event::Turn {
@@ -2823,7 +2912,7 @@ mod turn_tests {
         let (mut app, send) = scripted_app();
         completions(&send);
         let ((), work) = measure(|| app.poll().unwrap());
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("work: {work}");
         }
         work.at_most(&[(Op::SurfaceSync, 1), (Op::Arrange, 1)]);
@@ -3190,7 +3279,7 @@ mod turn_tests {
         // The scripted column, the images, the bind turns' one sync and the
         // images' one publish.
         assert!(syncs.iter().all(|&(_, syncs)| syncs == 4), "{syncs:?}");
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("mount: bridge visits {visits:?}, surface syncs {syncs:?}");
         }
     }
@@ -3332,6 +3421,8 @@ mod turn_tests {
             syncs: 1,
             ..Sentry::default()
         });
+        // Those rows stand in for the mount, which the sentry never judges.
+        app.probes.syncs = 1;
 
         // One text changes: proportionate.
         completions_for(&send, &[3]);
@@ -3362,6 +3453,211 @@ mod turn_tests {
         assert!(line.contains("per changed node"), "{line}");
         assert!(line.contains("changed: ui-vstack [0, 0, 0]"), "{line}");
         assert!(line.contains("; timing: turns "), "{line}");
+    }
+
+    /// A recorded session: the capture's turns, syncs and their work match
+    /// the script and the `Work` the host counted, the sentry's judgement
+    /// lands in `findings` though the sentry is off, and `full` detail
+    /// names each sync's native calls and each turn's commands.
+    #[test]
+    fn a_recorded_session_matches_the_script_and_its_work() {
+        use crate::observe::sqlite::{self, Db};
+        use crate::observe::{Config, Detail, Ending};
+        use crate::wire_builder::Commands;
+        let _session = crate::observe::tests::session_lock();
+        if let Err(error) = sqlite::available() {
+            eprintln!("skipping: {error}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("roc-turns-recorded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.db");
+        crate::observe::start(Config::new(path.clone(), Detail::Full)).unwrap();
+        // Other tests may run app code while this one records; its rows
+        // are the ones on this thread.
+        crate::observe::name_thread("turn-test-recorded");
+
+        let (mut app, send) = scripted_app();
+        assert!(app.sentry.is_none());
+        completions(&send);
+        let ((), coalesced) = measure(|| app.poll().unwrap());
+
+        const EXTRA: u32 = 400;
+        let mut rows = Commands::new();
+        for i in 0..EXTRA {
+            rows.element(1000 + i, 3, 0, "ui-text")
+                .text(5000 + i, 1000 + i, 0, "Row");
+        }
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(rows.bytes());
+        app.apply(&bytes).unwrap();
+        app.script = Some(Box::new(|event| {
+            let mut out = vec![0];
+            if let Event::Turn { handler: 99, .. } = event {
+                let mut batch = Commands::new();
+                batch.move_before(1000 + EXTRA - 1, 100);
+                out.extend_from_slice(batch.bytes());
+            }
+            out
+        }));
+        completions_for(&send, &[99]);
+        let ((), moved) = measure(|| app.poll().unwrap());
+        drop(app);
+        crate::observe::stop(Ending::Normal);
+
+        let db = Db::open(&path, sqlite::OPEN_READWRITE).unwrap();
+        let count = |sql: &str| db.query_i64(sql).unwrap().unwrap_or(0);
+        let mine = "thread_id = (SELECT id FROM threads WHERE name = 'turn-test-recorded')";
+        assert_eq!(
+            count("SELECT count(*) FROM threads WHERE name = 'turn-test-recorded'"),
+            1
+        );
+
+        // Twenty answers in one poll: twenty turns, one tick, one sync.
+        let poll = format!("SELECT id FROM ticks WHERE {mine} AND kind = 'poll' ORDER BY start_ns");
+        let first_poll = count(&format!("{poll} LIMIT 1"));
+        assert_eq!(count(&format!("SELECT count(*) FROM ({poll})")), 2);
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM turns WHERE {mine} AND tick_id = {first_poll} \
+                 AND kind = 'effect-answer' AND coalesced = 1 AND effect_id = handler"
+            )),
+            i64::from(ROWS)
+        );
+        assert_eq!(
+            count(&format!("SELECT turns FROM ticks WHERE id = {first_poll}")),
+            coalesced.get(Op::RocTurn) as i64
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT command_bytes FROM ticks WHERE id = {first_poll}"
+            )),
+            coalesced.get(Op::CommandBytes) as i64
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT sum(command_bytes) FROM turns WHERE tick_id = {first_poll}"
+            )),
+            coalesced.get(Op::CommandBytes) as i64
+        );
+        let sync = count(&format!(
+            "SELECT id FROM syncs WHERE {mine} AND tick_id = {first_poll}"
+        ));
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM syncs WHERE tick_id = {first_poll}"
+            )),
+            1
+        );
+        assert_eq!(
+            count(&format!("SELECT turns FROM syncs WHERE id = {sync}")),
+            i64::from(ROWS)
+        );
+        assert_eq!(
+            count(&format!("SELECT changed FROM syncs WHERE id = {sync}")),
+            i64::from(ROWS)
+        );
+        // The sync's counters are the poll's, less the poll's own.
+        let synced = db
+            .query_rows(
+                &format!("SELECT op, count FROM sync_work WHERE sync_id = {sync}"),
+                2,
+            )
+            .unwrap();
+        assert!(!synced.is_empty());
+        for row in synced {
+            let op = Op::parse(row[0].as_deref().unwrap()).unwrap();
+            let n: u64 = row[1].as_deref().unwrap().parse().unwrap();
+            assert!(n > 0 && n <= coalesced.get(op), "{op:?} = {n}");
+        }
+        for op in [Op::SurfaceSync, Op::SetText] {
+            assert_eq!(
+                count(&format!(
+                    "SELECT count FROM sync_work WHERE sync_id = {sync} AND op = '{}'",
+                    op.name()
+                )),
+                coalesced.get(op) as i64,
+                "{op:?}"
+            );
+        }
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM findings WHERE sync_id = {sync} AND kind != 'slow'"
+            )),
+            0
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM effects WHERE {mine} AND event = 'delivered'"
+            )),
+            i64::from(ROWS) + 1
+        );
+
+        // Moving one row to the front of 420 is judged though the sentry
+        // is off.
+        let second_poll = count(&format!("{poll} LIMIT 1 OFFSET 1"));
+        let moved_sync = count(&format!(
+            "SELECT id FROM syncs WHERE {mine} AND tick_id = {second_poll}"
+        ));
+        assert_eq!(
+            count(&format!(
+                "SELECT count FROM sync_work WHERE sync_id = {moved_sync} AND op = 'set-window-pos'"
+            )),
+            moved.get(Op::SetWindowPos) as i64
+        );
+        assert!(
+            count(&format!(
+                "SELECT count(*) FROM findings WHERE sync_id = {moved_sync} \
+                 AND kind = 'per-node' AND op = 'set-window-pos'"
+            )) == 1
+        );
+        let paths = db
+            .query_rows(
+                &format!("SELECT changed_paths FROM syncs WHERE id = {moved_sync}"),
+                1,
+            )
+            .unwrap();
+        assert!(
+            paths[0][0]
+                .as_deref()
+                .unwrap()
+                .contains("ui-vstack [0, 0, 0]"),
+            "{paths:?}"
+        );
+        // The mount's sync is never judged, and the 400-row sync's work is
+        // in proportion, however slow an unoptimised build is.
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM findings WHERE sync_id IN \
+                 (SELECT id FROM syncs WHERE {mine}) AND sync_id != {moved_sync} \
+                 AND kind != 'slow'"
+            )),
+            0
+        );
+
+        // Full detail: native calls name their sync, turns their commands.
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM native_calls WHERE {mine} AND sync_id = {moved_sync} \
+                 AND op = 'set-window-pos'"
+            )),
+            moved.get(Op::SetWindowPos) as i64
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT sum(count) FROM commands WHERE turn_id IN \
+                 (SELECT id FROM turns WHERE tick_id = {first_poll}) AND opcode = 12"
+            )),
+            i64::from(ROWS)
+        );
+        assert!(
+            db.query_rows("PRAGMA foreign_key_check", 4)
+                .unwrap()
+                .is_empty()
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn completions_for(send: &Sender<Event>, handlers: &[u32]) {
@@ -3524,6 +3820,7 @@ mod turn_tests {
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
+            probes: recording::SyncProbes::default(),
             script: Some(Box::new(|_| vec![0])),
         };
 

@@ -1,7 +1,7 @@
 //! Complexity oracles for the wire tree. Each test counts the tree's own
 //! bookkeeping (`tree-scan`: child lookups and ref sweeps, `tree-shift`:
 //! siblings moved by an insert or remove) at n, 2n and 4n.
-//! `ROC_HOST_WORK_REPORT=1` prints the measured points.
+//! `ROC_HOST_TEST_REPORT=1` prints the measured points.
 
 use super::scale::{CONSTANT, LINEAR, assert_scales};
 use crate::wire::Tree;
@@ -15,7 +15,7 @@ const ROW: u32 = 1000;
 const TEMPLATE: u32 = 9;
 
 fn report(what: &str, points: &[(usize, u64)]) {
-    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!("{what}: {points:?}");
     }
 }

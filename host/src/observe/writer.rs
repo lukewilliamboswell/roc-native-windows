@@ -1,0 +1,1339 @@
+//! The `roc-observe` thread: drains the chunk pool into SQLite.
+//!
+//! It runs below normal priority, so it takes spare CPU from the app
+//! rather than competing with the UI thread. Each wake (a ready chunk,
+//! a stop request, or 50 ms) writes everything ready in one transaction
+//! of prepared inserts, so WAL commits stay few and a hard kill loses at
+//! most the batch in flight. Every 100 ms it also samples the process.
+//!
+//! The writer owns the capture's honesty: it turns producer losses into
+//! `gaps` rows, enforces the size cap, records its own cost, and at stop
+//! finalizes `measurement_status`, `recorder_health` and the metadata
+//! that says whether the capture is complete. When SQLite fails it stops
+//! the session but keeps draining, so producers' chunks are freed.
+
+use super::buffer::{Chunk, FAMILIES, Shared, Stop, ThreadEntry};
+use super::config::Config;
+use super::packet::{self, Family, Record, TickKind};
+use super::sqlite::{self, Db, Stmt};
+use super::{Detail, Ending};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{JoinHandle, ThreadId};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SCHEMA: &str = include_str!("schema.sql");
+const SCHEMA_VERSION: u32 = 1;
+const WAIT: Duration = Duration::from_millis(50);
+const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+
+/// A started writer, for `stop` to signal and join.
+pub(crate) struct Running {
+    pub(crate) thread: JoinHandle<()>,
+    /// Signalled when the capture is finalized.
+    pub(crate) done: Receiver<()>,
+    pub(crate) id: ThreadId,
+}
+
+/// Create the capture and start the writer. Returns once the file, the
+/// schema and the start metadata are written, so a failure is reported
+/// before the app mounts.
+pub(crate) fn spawn(config: Config, shared: Arc<Shared>) -> Result<Running, String> {
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("roc-observe".into())
+        .spawn(move || {
+            let writer = match Writer::open(config, shared) {
+                Ok(writer) => writer,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(()));
+            writer.run();
+            let _ = done_tx.send(());
+        })
+        .map_err(|error| format!("start the writer thread: {error}"))?;
+    let id = thread.thread().id();
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(Running { thread, done, id }),
+        Ok(Err(error)) => {
+            let _ = thread.join();
+            Err(error)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err("the writer thread exited while starting".into())
+        }
+    }
+}
+
+/// Raw performance-counter ticks to capture nanoseconds.
+#[derive(Clone, Copy)]
+struct Clock {
+    origin: u64,
+    frequency: u64,
+}
+
+impl Clock {
+    /// A timestamp, relative to the session origin.
+    fn at(self, ticks: u64) -> i64 {
+        ((i128::from(ticks) - i128::from(self.origin)) * 1_000_000_000 / i128::from(self.frequency))
+            as i64
+    }
+
+    /// A duration.
+    fn dur(self, ticks: u64) -> i64 {
+        (i128::from(ticks) * 1_000_000_000 / i128::from(self.frequency)) as i64
+    }
+
+    fn now(self) -> i64 {
+        self.at(crate::work::ticks())
+    }
+}
+
+/// One bound parameter.
+enum V<'a> {
+    I(i64),
+    T(&'a str),
+    Null,
+}
+
+use V::{I, Null, T};
+
+fn u(value: u64) -> V<'static> {
+    I(value as i64)
+}
+
+fn opt(value: Option<i64>) -> V<'static> {
+    value.map_or(Null, I)
+}
+
+/// Bind `values` to parameters 1.. and run the statement.
+fn put(stmt: &mut Stmt, values: &[V<'_>]) -> Result<(), String> {
+    for (i, value) in values.iter().enumerate() {
+        match *value {
+            I(value) => stmt.bind_i64(i + 1, value)?,
+            T(value) => stmt.bind_text(i + 1, value)?,
+            Null => stmt.bind_null(i + 1)?,
+        }
+    }
+    stmt.run()
+}
+
+fn insert_sql(table: &str, columns: &[&str]) -> String {
+    let params: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
+    format!(
+        "INSERT INTO {table} ({}) VALUES ({})",
+        columns.join(", "),
+        params.join(", ")
+    )
+}
+
+struct Statements {
+    thread: Stmt,
+    tick: Stmt,
+    turn: Stmt,
+    sync: Stmt,
+    sync_work: Stmt,
+    finding: Stmt,
+    log: Stmt,
+    spec_step: Stmt,
+    spec_step_work: Stmt,
+    spec_step_span: Stmt,
+    effect: Stmt,
+    span: Stmt,
+    input: Stmt,
+    message: Stmt,
+    native_call: Stmt,
+    command: Stmt,
+    allocation: Stmt,
+    gap: Stmt,
+    sample: Stmt,
+    thread_sample: Stmt,
+    metadata: Stmt,
+    status: Stmt,
+}
+
+impl Statements {
+    fn prepare(db: &Db) -> Result<Statements, String> {
+        let insert = |table: &str, columns: &[&str]| db.prepare(&insert_sql(table, columns));
+        Ok(Statements {
+            thread: db.prepare(
+                "INSERT INTO threads (id, os_tid, name, first_ns) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+            )?,
+            tick: insert(
+                "ticks",
+                &[
+                    "id",
+                    "thread_id",
+                    "kind",
+                    "start_ns",
+                    "end_ns",
+                    "turn_ns",
+                    "apply_ns",
+                    "sync_ns",
+                    "layout_ns",
+                    "arrange_ns",
+                    "paint_ns",
+                    "turns",
+                    "command_bytes",
+                    "effects_started",
+                    "effects_completed",
+                    "rasters_queued",
+                    "alloc_bytes",
+                    "alloc_calls",
+                    "free_calls",
+                    "live_bytes",
+                    "peak_live_bytes",
+                ],
+            )?,
+            turn: insert(
+                "turns",
+                &[
+                    "id",
+                    "thread_id",
+                    "tick_id",
+                    "kind",
+                    "start_ns",
+                    "end_ns",
+                    "node",
+                    "handler",
+                    "effect_id",
+                    "payload_bytes",
+                    "command_bytes",
+                    "alloc_bytes",
+                    "alloc_calls",
+                    "coalesced",
+                ],
+            )?,
+            sync: insert(
+                "syncs",
+                &[
+                    "id",
+                    "thread_id",
+                    "tick_id",
+                    "start_ns",
+                    "end_ns",
+                    "turns",
+                    "command_bytes",
+                    "changed",
+                    "structure",
+                    "removed",
+                    "full_sync",
+                    "layout_ns",
+                    "arrange_ns",
+                    "paint_ns",
+                    "changed_paths",
+                ],
+            )?,
+            // A producer may report one op twice for a sync; sum them
+            // rather than fail the capture.
+            sync_work: db.prepare(
+                "INSERT INTO sync_work (sync_id, op, count) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (sync_id, op) DO UPDATE SET count = count + excluded.count",
+            )?,
+            finding: insert("findings", &["sync_id", "kind", "op", "value", "per_node"])?,
+            log: insert("logs", &["thread_id", "ts_ns", "level", "text"])?,
+            spec_step: insert(
+                "spec_steps",
+                &[
+                    "spec",
+                    "test",
+                    "step",
+                    "args",
+                    "line",
+                    "column",
+                    "start_ns",
+                    "end_ns",
+                    "gdi_before",
+                    "gdi_after",
+                    "user_before",
+                    "user_after",
+                    "peak_working_set",
+                    "expectation",
+                    "passed",
+                ],
+            )?,
+            spec_step_work: db.prepare(
+                "INSERT INTO spec_step_work (step_id, op, count) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (step_id, op) DO UPDATE SET count = count + excluded.count",
+            )?,
+            spec_step_span: db.prepare(
+                "INSERT INTO spec_step_spans (step_id, span, total_ns, calls) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (step_id, span) DO UPDATE SET \
+                 total_ns = total_ns + excluded.total_ns, calls = calls + excluded.calls",
+            )?,
+            effect: insert(
+                "effects",
+                &[
+                    "thread_id",
+                    "effect_id",
+                    "kind",
+                    "event",
+                    "ts_ns",
+                    "bytes",
+                    "outcome",
+                    "turn_id",
+                ],
+            )?,
+            span: insert(
+                "spans",
+                &["thread_id", "span", "start_ns", "end_ns", "depth", "arg"],
+            )?,
+            input: insert(
+                "input",
+                &[
+                    "id",
+                    "thread_id",
+                    "msg",
+                    "os_time_ms",
+                    "received_ns",
+                    "turn_id",
+                    "turn_end_ns",
+                    "sync_id",
+                    "sync_end_ns",
+                    "painted_ns",
+                ],
+            )?,
+            message: insert(
+                "messages",
+                &["thread_id", "tick_id", "msg", "hwnd", "start_ns", "end_ns"],
+            )?,
+            native_call: insert(
+                "native_calls",
+                &["thread_id", "sync_id", "ts_ns", "op", "hwnd"],
+            )?,
+            command: db.prepare(
+                "INSERT INTO commands (turn_id, opcode, count, bytes) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (turn_id, opcode) DO UPDATE SET \
+                 count = count + excluded.count, bytes = bytes + excluded.bytes",
+            )?,
+            allocation: insert(
+                "allocations",
+                &[
+                    "thread_id",
+                    "ts_ns",
+                    "kind",
+                    "address",
+                    "prior_address",
+                    "bytes",
+                    "prior_bytes",
+                    "turn_id",
+                ],
+            )?,
+            gap: insert(
+                "gaps",
+                &["thread_id", "family", "lost", "first_ns", "last_ns"],
+            )?,
+            sample: insert(
+                "samples",
+                &[
+                    "ts_ns",
+                    "gdi_handles",
+                    "user_handles",
+                    "working_set",
+                    "private_bytes",
+                    "effects_queued",
+                    "workers_running",
+                    "raster_backlog",
+                    "storage_queued",
+                ],
+            )?,
+            thread_sample: insert(
+                "thread_samples",
+                &["sample_id", "thread_id", "user_ns", "kernel_ns"],
+            )?,
+            metadata: db.prepare(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )?,
+            status: db.prepare(
+                "UPDATE measurement_status SET status = ?2, reason = ?3, \
+                 rows_recorded = ?4, omitted_events = ?5 WHERE family = ?1",
+            )?,
+        })
+    }
+}
+
+/// Rows a batch wrote, merged into the totals only once it commits.
+#[derive(Default)]
+struct Tally {
+    records: [u64; FAMILIES],
+    rows: u64,
+    samples: u64,
+    threads: Vec<u32>,
+}
+
+struct Writer {
+    // Statements drop before the connection.
+    stmts: Statements,
+    db: Db,
+    config: Config,
+    shared: Arc<Shared>,
+    clock: Clock,
+    own: Arc<ThreadEntry>,
+    /// Records written, by family.
+    records: [u64; FAMILIES],
+    /// Records that reached the writer but were not written.
+    discarded: [u64; FAMILIES],
+    /// Records stranded in thread chunks at stop.
+    unflushed: [u64; FAMILIES],
+    threads_written: HashSet<u32>,
+    samples: u64,
+    rows_written: u64,
+    transactions: u64,
+    corrupt_chunks: u64,
+    page_size: i64,
+    output_bytes: i64,
+    /// When the soft size cap stopped detail families.
+    limited_at: Option<i64>,
+    /// The hard cap stopped recording.
+    halted: bool,
+    failed: Option<String>,
+    active: Duration,
+    idle: Duration,
+}
+
+impl Writer {
+    fn open(config: Config, shared: Arc<Shared>) -> Result<Writer, String> {
+        lower_priority();
+        sqlite::available()?;
+        // The file is created here, so an existing capture is never
+        // opened, let alone overwritten.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&config.path)
+            .map_err(|error| format!("create {}: {error}", config.path.display()))?;
+        let path = config.path.clone();
+        Writer::create(config, shared).inspect_err(|_| {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut name = path.clone().into_os_string();
+                name.push(suffix);
+                let _ = std::fs::remove_file(name);
+            }
+        })
+    }
+
+    fn create(config: Config, shared: Arc<Shared>) -> Result<Writer, String> {
+        let db = Db::open(
+            &config.path,
+            sqlite::OPEN_READWRITE | sqlite::OPEN_FULLMUTEX,
+        )?;
+        db.busy_timeout(5_000);
+        db.exec(SCHEMA)?;
+        let stmts = Statements::prepare(&db)?;
+        let page_size = db.query_i64("PRAGMA page_size")?.unwrap_or(4096);
+        let clock = Clock {
+            origin: crate::work::ticks(),
+            frequency: crate::work::frequency(),
+        };
+        let utc_origin = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let own = shared.register("roc-observe".into());
+        let mut writer = Writer {
+            stmts,
+            db,
+            config,
+            shared,
+            clock,
+            own,
+            records: [0; FAMILIES],
+            discarded: [0; FAMILIES],
+            unflushed: [0; FAMILIES],
+            threads_written: HashSet::new(),
+            samples: 0,
+            rows_written: 0,
+            transactions: 0,
+            corrupt_chunks: 0,
+            page_size,
+            output_bytes: 0,
+            limited_at: None,
+            halted: false,
+            failed: None,
+            active: Duration::ZERO,
+            idle: Duration::ZERO,
+        };
+        let tally = writer.transaction(|w| {
+            w.start_metadata(utc_origin)?;
+            w.seed_status()?;
+            let mut tally = Tally::default();
+            w.sync_threads(&mut tally)?;
+            Ok(tally)
+        })?;
+        writer.rows_written += tally.rows;
+        writer.threads_written.extend(tally.threads);
+        Ok(writer)
+    }
+
+    fn start_metadata(&mut self, utc_origin: Duration) -> Result<(), String> {
+        let config = &self.config;
+        let build = match crate::win32::resources::execution_mode() {
+            Ok(crate::win32::resources::ExecutionMode::Shipping) => "shipping",
+            Ok(crate::win32::resources::ExecutionMode::Development) => "development",
+            Ok(crate::win32::resources::ExecutionMode::Scenario) => "scenario",
+            Err(_) => "unknown",
+        };
+        let exe = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let chunk_bytes = super::buffer::CHUNK_BYTES;
+        let entries: Vec<(&str, String)> = vec![
+            ("schema_version", SCHEMA_VERSION.to_string()),
+            ("host_version", env!("CARGO_PKG_VERSION").into()),
+            ("wire_version", crate::wire::VERSION.to_string()),
+            ("app_name", super::config::app_name()),
+            ("exe_path", exe),
+            ("build_kind", build.into()),
+            ("arch", std::env::consts::ARCH.into()),
+            ("os_version", os_version()),
+            ("detail_requested", config.detail.name().into()),
+            ("detail_effective", config.detail.name().into()),
+            (
+                "buffer_bytes",
+                (self.shared.chunks * chunk_bytes).to_string(),
+            ),
+            ("chunk_bytes", chunk_bytes.to_string()),
+            ("chunk_count", self.shared.chunks.to_string()),
+            ("reserve_chunks", self.shared.reserve.to_string()),
+            ("max_bytes", config.max_bytes.to_string()),
+            ("qpc_frequency", self.clock.frequency.to_string()),
+            ("clock_source", "QueryPerformanceCounter".into()),
+            ("utc_origin_unix_ns", utc_origin.as_nanos().to_string()),
+            (
+                "started_utc",
+                super::config::utc_stamp(utc_origin.as_secs()),
+            ),
+            (
+                "cpu_count",
+                std::thread::available_parallelism()
+                    .map_or(0, usize::from)
+                    .to_string(),
+            ),
+            ("pid", std::process::id().to_string()),
+            ("path", config.path.display().to_string()),
+            ("clean_shutdown", "0".into()),
+            ("final_state", "recording".into()),
+        ];
+        for (key, value) in &entries {
+            put(&mut self.stmts.metadata, &[T(key), T(value)])?;
+        }
+        Ok(())
+    }
+
+    fn seed_status(&mut self) -> Result<(), String> {
+        let mut seed = self.db.prepare(
+            "INSERT INTO measurement_status (family, required_detail, status, reason) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for &family in Family::ALL {
+            put(
+                &mut seed,
+                &[
+                    T(family.name()),
+                    T(family.detail().name()),
+                    T("unfinalized"),
+                    T("the session has not finished"),
+                ],
+            )?;
+        }
+        put(
+            &mut seed,
+            &[
+                T("samples"),
+                T("summary"),
+                T("unfinalized"),
+                T("the session has not finished"),
+            ],
+        )?;
+        put(
+            &mut seed,
+            &[
+                T("gpu_timing"),
+                T("full"),
+                T("unavailable"),
+                T("the host does not time GPU work"),
+            ],
+        )
+    }
+
+    /// Run `body` in one `BEGIN IMMEDIATE` ... `COMMIT`.
+    fn transaction<R>(
+        &mut self,
+        body: impl FnOnce(&mut Writer) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.db.exec("BEGIN IMMEDIATE")?;
+        let result = body(self).and_then(|value| self.db.exec("COMMIT").map(|()| value));
+        match result {
+            Ok(value) => {
+                self.transactions += 1;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = self.db.exec("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    fn writing(&self) -> bool {
+        self.failed.is_none() && !self.halted
+    }
+
+    fn fail(&mut self, error: String) {
+        if self.failed.is_none() {
+            self.failed = Some(error);
+        }
+        super::halt();
+    }
+
+    fn run(mut self) {
+        let mut last_sample: Option<Instant> = None;
+        loop {
+            let waited = Instant::now();
+            let (chunks, stop) = self.shared.wait(WAIT);
+            let woke = Instant::now();
+            self.idle += woke - waited;
+            if let Some(stop) = stop {
+                self.finish(chunks, stop);
+                return;
+            }
+            let sample = last_sample.is_none_or(|last| woke - last >= SAMPLE_EVERY);
+            if sample {
+                last_sample = Some(woke);
+            }
+            if !chunks.is_empty() || sample {
+                self.batch(chunks, sample, None);
+            }
+            self.active += woke.elapsed();
+        }
+    }
+
+    /// Write `chunks`, the gaps found since the last batch and, when
+    /// asked, a sample and the records stranded at stop.
+    fn batch(&mut self, chunks: Vec<Chunk>, sample: bool, stranded_at: Option<u64>) {
+        let stranded = stranded_at.map(|at| self.stranded(at)).unwrap_or_default();
+        let gaps = self.losses();
+        if self.writing() {
+            let result = self.transaction(|w| {
+                let mut tally = Tally::default();
+                w.sync_threads(&mut tally)?;
+                for chunk in &chunks {
+                    w.insert_chunk(chunk, &mut tally)?;
+                }
+                for &(thread, family, lost, first, last) in gaps.iter().chain(&stranded) {
+                    w.insert_gap(thread, family, lost, first, last)?;
+                    tally.rows += 1;
+                }
+                if sample {
+                    w.sample(&mut tally)?;
+                }
+                Ok(tally)
+            });
+            match result {
+                Ok(tally) => {
+                    for (total, n) in self.records.iter_mut().zip(tally.records) {
+                        *total += n;
+                    }
+                    self.rows_written += tally.rows;
+                    self.samples += tally.samples;
+                    self.threads_written.extend(tally.threads);
+                }
+                Err(error) => {
+                    self.fail(error);
+                    self.discard(&chunks);
+                }
+            }
+            self.check_size();
+        } else {
+            self.discard(&chunks);
+        }
+        self.shared.recycle(chunks);
+    }
+
+    /// Count the records in chunks that will not be written.
+    fn discard(&mut self, chunks: &[Chunk]) {
+        for chunk in chunks {
+            let mut bytes = chunk.bytes();
+            while let Some((record, len)) = packet::decode(bytes) {
+                self.discarded[record.family() as usize] += 1;
+                bytes = &bytes[len..];
+            }
+        }
+    }
+
+    /// Producer losses since the last call, as gap rows.
+    fn losses(&self) -> Vec<(u32, Family, u64, u64, u64)> {
+        let mut gaps = Vec::new();
+        for entry in self.shared.threads() {
+            for (loss, &family) in entry.take_losses().iter().zip(Family::ALL) {
+                if loss.lost > 0 {
+                    gaps.push((entry.id, family, loss.lost, loss.first, loss.last));
+                }
+            }
+        }
+        gaps
+    }
+
+    /// Records still in threads' own chunks at stop, which the stopping
+    /// thread could not reach. They are lost; say so.
+    fn stranded(&mut self, at: u64) -> Vec<(u32, Family, u64, u64, u64)> {
+        let mut gaps = Vec::new();
+        for entry in self.shared.threads() {
+            let (counts, since) = entry.take_pending();
+            for (&count, &family) in counts.iter().zip(Family::ALL) {
+                if count > 0 {
+                    self.unflushed[family as usize] += u64::from(count);
+                    gaps.push((entry.id, family, u64::from(count), since, at));
+                }
+            }
+        }
+        gaps
+    }
+
+    /// Write `threads` rows for new or renamed threads, before any row
+    /// that refers to them.
+    fn sync_threads(&mut self, tally: &mut Tally) -> Result<(), String> {
+        for entry in self.shared.threads() {
+            if !entry.take_dirty() {
+                continue;
+            }
+            let name = entry.name();
+            let first = self.clock.at(entry.first);
+            let written = put(
+                &mut self.stmts.thread,
+                &[
+                    I(entry.id.into()),
+                    I(entry.os_tid.into()),
+                    T(&name),
+                    I(first),
+                ],
+            );
+            if let Err(error) = written {
+                // Retry with the next batch.
+                entry.mark_dirty();
+                return Err(error);
+            }
+            tally.rows += 1;
+            tally.threads.push(entry.id);
+        }
+        Ok(())
+    }
+
+    fn insert_chunk(&mut self, chunk: &Chunk, tally: &mut Tally) -> Result<(), String> {
+        let mut bytes = chunk.bytes();
+        while !bytes.is_empty() {
+            let Some((record, len)) = packet::decode(bytes) else {
+                self.corrupt_chunks += 1;
+                break;
+            };
+            bytes = &bytes[len..];
+            let family = record.family();
+            tally.rows += self.insert(chunk.thread, record)?;
+            tally.records[family as usize] += 1;
+        }
+        Ok(())
+    }
+
+    /// Insert one record's rows; returns how many.
+    fn insert(&mut self, thread: u32, record: Record) -> Result<u64, String> {
+        let c = self.clock;
+        let t = I(thread.into());
+        let s = &mut self.stmts;
+        match record {
+            Record::Thread {
+                id,
+                os_tid,
+                name,
+                first,
+            } => put(
+                &mut s.thread,
+                &[I(id.into()), I(os_tid.into()), T(&name), I(c.at(first))],
+            )?,
+            Record::Tick(k) => put(
+                &mut s.tick,
+                &[
+                    u(k.id),
+                    t,
+                    T(k.kind.unwrap_or(TickKind::Other).name()),
+                    I(c.at(k.start)),
+                    I(c.at(k.end)),
+                    I(c.dur(k.turn)),
+                    I(c.dur(k.apply)),
+                    I(c.dur(k.sync)),
+                    I(c.dur(k.layout)),
+                    I(c.dur(k.arrange)),
+                    I(c.dur(k.paint)),
+                    I(k.turns.into()),
+                    u(k.command_bytes),
+                    I(k.effects_started.into()),
+                    I(k.effects_completed.into()),
+                    I(k.rasters_queued.into()),
+                    u(k.alloc_bytes),
+                    u(k.alloc_calls),
+                    u(k.free_calls),
+                    u(k.live_bytes),
+                    u(k.peak_live_bytes),
+                ],
+            )?,
+            Record::Turn(k) => put(
+                &mut s.turn,
+                &[
+                    u(k.id),
+                    t,
+                    u(k.tick),
+                    T(k.kind.name()),
+                    I(c.at(k.start)),
+                    I(c.at(k.end)),
+                    I(k.node.into()),
+                    I(k.handler.into()),
+                    I(k.effect_id.into()),
+                    I(k.payload_bytes.into()),
+                    I(k.command_bytes.into()),
+                    u(k.alloc_bytes),
+                    u(k.alloc_calls),
+                    I(k.coalesced.into()),
+                ],
+            )?,
+            Record::Sync(k) => put(
+                &mut s.sync,
+                &[
+                    u(k.id),
+                    t,
+                    u(k.tick),
+                    I(c.at(k.start)),
+                    I(c.at(k.end)),
+                    I(k.turns.into()),
+                    u(k.command_bytes),
+                    I(k.changed.into()),
+                    I(k.structure.into()),
+                    I(k.removed.into()),
+                    I(k.full.into()),
+                    I(c.dur(k.layout)),
+                    I(c.dur(k.arrange)),
+                    I(c.dur(k.paint)),
+                    T(&k.changed_paths),
+                ],
+            )?,
+            Record::SyncWork { sync, op, count } => {
+                put(&mut s.sync_work, &[u(sync), T(op.name()), u(count)])?
+            }
+            Record::Finding {
+                sync,
+                kind,
+                op,
+                value,
+                per_node,
+            } => put(
+                &mut s.finding,
+                &[
+                    u(sync),
+                    T(kind.name()),
+                    op.map_or(Null, |op| T(op.name())),
+                    u(value),
+                    u(per_node),
+                ],
+            )?,
+            Record::Log { at, level, text } => {
+                put(&mut s.log, &[t, I(c.at(at)), T(level.name()), T(&text)])?
+            }
+            Record::SpecStep(step) => {
+                put(
+                    &mut s.spec_step,
+                    &[
+                        T(&step.spec),
+                        T(&step.test),
+                        T(&step.step),
+                        T(&json_strings(&step.args)),
+                        I(step.line.into()),
+                        I(step.column.into()),
+                        I(c.at(step.start)),
+                        I(c.at(step.end)),
+                        I(step.gdi_before.into()),
+                        I(step.gdi_after.into()),
+                        I(step.user_before.into()),
+                        I(step.user_after.into()),
+                        u(step.peak_working_set),
+                        T(&step.expectation),
+                        I(step.passed.into()),
+                    ],
+                )?;
+                let id = self.db.last_insert_rowid();
+                for &(op, count) in &step.work {
+                    put(&mut s.spec_step_work, &[I(id), T(op.name()), u(count)])?;
+                }
+                for &(span, total, calls) in &step.spans {
+                    put(
+                        &mut s.spec_step_span,
+                        &[I(id), T(span.name()), I(c.dur(total)), u(calls)],
+                    )?;
+                }
+                return Ok(1 + (step.work.len() + step.spans.len()) as u64);
+            }
+            Record::Effect(e) => put(
+                &mut s.effect,
+                &[
+                    t,
+                    I(e.effect_id.into()),
+                    I(e.kind.into()),
+                    T(e.event.name()),
+                    I(c.at(e.at)),
+                    u(e.bytes),
+                    if e.outcome.is_empty() {
+                        Null
+                    } else {
+                        T(e.outcome)
+                    },
+                    u(e.turn),
+                ],
+            )?,
+            Record::Span(k) => put(
+                &mut s.span,
+                &[
+                    t,
+                    T(k.span.name()),
+                    I(c.at(k.start)),
+                    I(c.at(k.end)),
+                    I(k.depth.into()),
+                    u(k.arg),
+                ],
+            )?,
+            Record::Input(k) => put(
+                &mut s.input,
+                &[
+                    u(k.id),
+                    t,
+                    I(k.msg.into()),
+                    I(k.os_time_ms.into()),
+                    I(c.at(k.received)),
+                    u(k.turn),
+                    opt(k.turn_end.map(|at| c.at(at))),
+                    u(k.sync),
+                    opt(k.sync_end.map(|at| c.at(at))),
+                    opt(k.painted.map(|at| c.at(at))),
+                ],
+            )?,
+            Record::Message {
+                tick,
+                msg,
+                hwnd,
+                start,
+                end,
+            } => put(
+                &mut s.message,
+                &[
+                    t,
+                    u(tick),
+                    I(msg.into()),
+                    u(hwnd),
+                    I(c.at(start)),
+                    I(c.at(end)),
+                ],
+            )?,
+            Record::NativeCall { sync, at, op, hwnd } => put(
+                &mut s.native_call,
+                &[t, u(sync), I(c.at(at)), T(op.name()), u(hwnd)],
+            )?,
+            Record::Command {
+                turn,
+                opcode,
+                count,
+                bytes,
+            } => put(
+                &mut s.command,
+                &[u(turn), I(opcode.into()), I(count.into()), u(bytes)],
+            )?,
+            Record::Allocation {
+                at,
+                kind,
+                address,
+                prior_address,
+                bytes,
+                prior_bytes,
+                turn,
+            } => put(
+                &mut s.allocation,
+                &[
+                    t,
+                    I(c.at(at)),
+                    T(kind.name()),
+                    u(address),
+                    u(prior_address),
+                    u(bytes),
+                    u(prior_bytes),
+                    u(turn),
+                ],
+            )?,
+        }
+        Ok(1)
+    }
+
+    fn insert_gap(
+        &mut self,
+        thread: u32,
+        family: Family,
+        lost: u64,
+        first: u64,
+        last: u64,
+    ) -> Result<(), String> {
+        let c = self.clock;
+        put(
+            &mut self.stmts.gap,
+            &[
+                I(thread.into()),
+                T(family.name()),
+                u(lost),
+                I(c.at(first)),
+                I(c.at(last)),
+            ],
+        )
+    }
+
+    /// One `samples` row and a `thread_samples` row per thread.
+    fn sample(&mut self, tally: &mut Tally) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (gdi, user) = crate::native::gui_handles();
+        let (working_set, private) = memory();
+        let gauges = &super::GAUGES;
+        put(
+            &mut self.stmts.sample,
+            &[
+                I(self.clock.now()),
+                I(gdi.into()),
+                I(user.into()),
+                u(working_set),
+                u(private),
+                u(gauges.effects_queued.load(Relaxed)),
+                u(gauges.workers_running.load(Relaxed)),
+                u(gauges.raster_backlog.load(Relaxed)),
+                u(gauges.storage_queued.load(Relaxed)),
+            ],
+        )?;
+        let sample = self.db.last_insert_rowid();
+        tally.rows += 1;
+        tally.samples += 1;
+        for entry in self.shared.threads() {
+            if let Some((user, kernel)) = entry.handle.as_ref().and_then(|h| h.cpu_ns())
+                && (self.threads_written.contains(&entry.id) || tally.threads.contains(&entry.id))
+            {
+                put(
+                    &mut self.stmts.thread_sample,
+                    &[I(sample), I(entry.id.into()), u(user), u(kernel)],
+                )?;
+                tally.rows += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce the size cap. Past seven eighths of it, detail families
+    /// stop; at the cap, recording stops.
+    fn check_size(&mut self) {
+        let pages = match self.db.query_i64("PRAGMA page_count") {
+            Ok(pages) => pages.unwrap_or(0),
+            Err(error) => return self.fail(error),
+        };
+        self.output_bytes = pages * self.page_size;
+        let max = self.config.max_bytes as i64;
+        if self.limited_at.is_none() && self.output_bytes >= max / 8 * 7 {
+            self.limited_at = Some(self.clock.now());
+            super::limit_detail();
+        }
+        if !self.halted && self.output_bytes >= max {
+            self.halted = true;
+            super::halt();
+        }
+    }
+
+    /// Drain the last chunks and finalize the capture.
+    fn finish(mut self, chunks: Vec<Chunk>, stop: Stop) {
+        let started = Instant::now();
+        let mut chunks = chunks;
+        chunks.extend(self.shared.close());
+        self.batch(chunks, true, Some(crate::work::ticks()));
+        if let Err(error) = self.finalize(stop) {
+            self.fail(error);
+        }
+        self.active += started.elapsed();
+    }
+
+    fn finalize(&mut self, stop: Stop) -> Result<(), String> {
+        let violations = if self.failed.is_none() {
+            self.db.query_rows("PRAGMA foreign_key_check", 4)?.len()
+        } else {
+            0
+        };
+        let clean = matches!(stop.ending, Ending::Normal | Ending::Reload)
+            && self.failed.is_none()
+            && violations == 0;
+        let final_state = if self.failed.is_some() {
+            "recorder_failed"
+        } else if stop.ending == Ending::Crashed {
+            "app_crashed"
+        } else if self.limited_at.is_some() {
+            "output_limit"
+        } else {
+            "complete"
+        };
+        let writer_cpu = self
+            .own
+            .handle
+            .as_ref()
+            .and_then(|handle| handle.cpu_ns())
+            .map(|(user, kernel)| (user + kernel) as i64);
+        let omitted: Vec<u64> = Family::ALL
+            .iter()
+            .map(|&family| {
+                let i = family as usize;
+                self.shared.omitted(family) + self.discarded[i] + self.unflushed[i]
+            })
+            .collect();
+        // A capture that failed mid-way may still accept these writes; if
+        // not, recorder_failed in memory is all there is.
+        self.transaction(|w| {
+            w.finalize_status(&omitted)?;
+            w.db.exec(&format!(
+                "INSERT INTO recorder_health (id, transactions, chunks, chunk_high_water, \
+                 output_bytes, rows_written, omitted_events, output_limited, writer_failed, \
+                 writer_error, writer_active_ns, writer_idle_ns, writer_cpu_ns) VALUES \
+                 (1, {}, {}, {}, {}, {}, {}, {}, {}, NULL, {}, {}, {})",
+                w.transactions + 1,
+                w.shared.chunks,
+                w.shared.high_water(),
+                w.output_bytes,
+                w.rows_written,
+                omitted.iter().sum::<u64>(),
+                u8::from(w.limited_at.is_some()),
+                u8::from(w.failed.is_some()),
+                w.active.as_nanos(),
+                w.idle.as_nanos(),
+                writer_cpu.map_or("NULL".into(), |ns| ns.to_string()),
+            ))?;
+            if let Some(error) = w.failed.clone() {
+                let mut update =
+                    w.db.prepare("UPDATE recorder_health SET writer_error = ?1 WHERE id = 1")?;
+                put(&mut update, &[T(&error)])?;
+            }
+            let drain = stop.at.elapsed().as_nanos().to_string();
+            let entries = [
+                ("clean_shutdown", if clean { "1" } else { "0" }.to_string()),
+                ("final_state", final_state.into()),
+                ("ending", stop.ending.name().into()),
+                ("rows_written", w.rows_written.to_string()),
+                ("drain_ns", drain),
+                (
+                    "output_limited",
+                    u8::from(w.limited_at.is_some()).to_string(),
+                ),
+                ("foreign_key_violations", violations.to_string()),
+                ("corrupt_chunks", w.corrupt_chunks.to_string()),
+            ];
+            for (key, value) in &entries {
+                put(&mut w.stmts.metadata, &[T(key), T(value)])?;
+            }
+            Ok(())
+        })?;
+        self.db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+
+    fn finalize_status(&mut self, omitted: &[u64]) -> Result<(), String> {
+        let effective = self.config.detail;
+        let failed = self.failed.clone();
+        let threads = self.threads_written.len() as u64;
+        for (&family, &lost) in Family::ALL.iter().zip(omitted) {
+            let rows = if family == Family::Thread {
+                threads.max(self.records[family as usize])
+            } else {
+                self.records[family as usize]
+            };
+            let (status, reason) = if family.detail() > effective {
+                (
+                    "not_recorded",
+                    format!(
+                        "the capture's detail level ({}) excludes it",
+                        effective.name()
+                    ),
+                )
+            } else if let Some(error) = &failed {
+                ("partial", format!("the recorder failed: {error}"))
+            } else if lost > 0 {
+                ("partial", format!("{lost} records were lost; see gaps"))
+            } else if family.detail() > Detail::Summary
+                && let Some(at) = self.limited_at
+            {
+                (
+                    "partial",
+                    format!("the output limit stopped this family at {at} ns"),
+                )
+            } else if self.halted {
+                ("partial", "the output limit stopped recording".into())
+            } else {
+                ("complete", "every record was written".into())
+            };
+            put(
+                &mut self.stmts.status,
+                &[T(family.name()), T(status), T(&reason), u(rows), u(lost)],
+            )?;
+        }
+        let (status, reason) = match &failed {
+            Some(error) => ("partial", format!("the recorder failed: {error}")),
+            None => ("complete", "sampled every 100 ms".into()),
+        };
+        put(
+            &mut self.stmts.status,
+            &[T("samples"), T(status), T(&reason), u(self.samples), u(0)],
+        )
+    }
+}
+
+/// A JSON array of strings, for `spec_steps.args`.
+fn json_strings(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for c in item.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+fn lower_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: The pseudo-handle names this thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
+
+/// Working set and private bytes, or zeros when Windows will not say.
+fn memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The record is writable, its size is passed with it, and the
+    // _EX layout begins with PROCESS_MEMORY_COUNTERS.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    if ok != 0 {
+        (counters.WorkingSetSize as u64, counters.PrivateUsage as u64)
+    } else {
+        (0, 0)
+    }
+}
+
+/// e.g. "10.0.26100.2605 24H2", from the registry, which unlike
+/// `GetVersionEx` does not depend on the executable's manifest.
+fn os_version() -> String {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    let key: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0"
+        .encode_utf16()
+        .collect();
+    let text = |name: &str| -> Option<String> {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut buffer = [0u16; 128];
+        let mut bytes = size_of_val(&buffer) as u32;
+        // SAFETY: Both names are NUL-terminated and the buffer's size is
+        // passed with it.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(0);
+        (status == 0).then(|| String::from_utf16_lossy(&buffer[..len]))
+    };
+    let mut ubr = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    let name: Vec<u16> = "UBR\0".encode_utf16().collect();
+    // SAFETY: As above, for a DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut ubr).cast(),
+            &mut bytes,
+        )
+    };
+    let build = text("CurrentBuildNumber").unwrap_or_else(|| "?".into());
+    let mut version = format!("10.0.{build}");
+    if status == 0 {
+        version.push_str(&format!(".{ubr}"));
+    }
+    if let Some(display) = text("DisplayVersion") {
+        version.push(' ');
+        version.push_str(&display);
+    }
+    version
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_strings_escape() {
+        assert_eq!(json_strings(&[]), "[]");
+        assert_eq!(
+            json_strings(&["a\"b".into(), "c\\d\n".into(), "\u{1}".into()]),
+            r#"["a\"b","c\\d\n","\u0001"]"#
+        );
+    }
+
+    #[test]
+    fn clock_converts_ticks_to_nanoseconds() {
+        let clock = Clock {
+            origin: 1_000,
+            frequency: 10_000_000,
+        };
+        assert_eq!(clock.at(1_000), 0);
+        assert_eq!(clock.at(1_010), 1_000);
+        assert_eq!(clock.at(990), -1_000);
+        assert_eq!(clock.dur(3), 300);
+    }
+
+    #[test]
+    fn os_version_names_a_build() {
+        assert!(os_version().starts_with("10.0."));
+    }
+}

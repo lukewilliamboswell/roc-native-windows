@@ -263,7 +263,8 @@ its `Work`. `TestHost::reference` mounts a host that syncs every batch
 with the full reference walk instead, to measure what a change cost
 before incremental sync. Assert the work with `work.at_most(&[(Op::SetWindowPos, 0)])`,
 or check which windows the batch touched with `touched(Op::Invalidate)`.
-Set `ROC_HOST_WORK_REPORT=1` to print each batch's work.
+Set `ROC_HOST_TEST_REPORT=1` to print each batch's work. This test-only
+variable was called `ROC_HOST_WORK_REPORT`.
 
 [source,rust]
 ----
@@ -307,14 +308,16 @@ effect answers and measure one pump tick.
 In a spec, `(expect-work ...)` asserts the previous step's work. See
 xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
 that hold now and would fail on the regression they guard. Check that
-by reverting the fix locally. With `ROC_HOST_WORK_REPORT=1`, each
-`expect-work` step also appends a JSON line to `work.txt` in the spec's
-artifacts directory, since the CLI keeps a passing spec's output to
-itself. The line names the step and holds every counter, the span
-times, the GDI and USER handle counts before and after the step and the
-peak working set. See xref:spec-runner.adoc#work-report[Read the work report]
-for the fields. Set `ROC_WINDOWS_FULL_SYNC=1` as well to measure the
-same steps with the full reference walk.
+by reverting the fix locally. When `ROC_HOST_OBSERVE` is set, as
+`roc windows.roc -- test --observe` does, a scenario run records each
+`expect-work` step's work in the observatory's `spec_steps` table, since
+the CLI keeps a passing spec's output to itself. A row names the step
+and holds its counters, span times, GDI and USER handle counts before
+and after the step and the peak working set. See
+xref:spec-runner.adoc#work-report[Read the work report] and
+xref:observatory.adoc#observatory[Record and read performance]. Set
+`ROC_WINDOWS_FULL_SYNC=1` as well to measure the same steps with the full
+reference walk.
 
 Sync work is bounded by the change, not the window, so a budget can
 name visits. `sync-visit` and `style-visit` count the nodes a sync
@@ -339,8 +342,8 @@ drops. The spans are:
 |`turn` |the Roc engine's mount and each event, in `App::start` and `App::deliver`
 |`apply` |`App::apply`, which reads the turn's commands and, unless the turn is coalesced, syncs
 |`sync` |`App::flush`, one native sync of one or more turns
-|`layout` |`Layout::place_root` and `measure_root` (not yet guarded, so 0 until `layout.rs` holds the span)
-|`arrange` |`Surface::place`, which lays a window out and moves its controls (not yet guarded, so 0 until `view.rs` holds the span)
+|`layout` |`Layout::place_root_in`, `place_changes_in` and `measure_root_in` in `layout.rs`
+|`arrange` |`Surface::place` in `view/layout_bridge.rs`, which lays a window out and moves its controls
 |`paint` |dispatching a `WM_PAINT`, in the message loop and the spec runner
 |`pump` |`App::poll`, one pump tick
 |===
@@ -352,9 +355,14 @@ counters, the totals are thread-local, allocate nothing and stay on in
 release builds. `QueryPerformanceCounter` reads the invariant TSC in user
 mode, so a span is two reads and a few adds: `spans_cost_little`
 measures about 30 ns a span in a release test build, against a step's
-handful of spans and the microseconds each Win32 call costs. Spec runs
-report span times in `work.txt`. They are machine-dependent, so the
-benchmark reports them and never gates on them.
+handful of spans and the microseconds each Win32 call costs.
+
+When the observatory is recording, each span also streams its start,
+duration and thread to the capture's `spans` table at the `standard`
+detail level, and each tick's phase times go to `ticks`. Scenario runs
+record each measured step's span totals in `spec_step_spans`. Span times
+are machine-dependent, so the benchmark reports them and never gates on
+them. See xref:observatory.adoc#observatory[Record and read performance].
 
 [#budget-sentry]
 === Watch a running app's budget
@@ -365,7 +373,13 @@ builds (`windows.roc dev`, whose executable carries the development
 marker). A shipped app never runs it, and spec runs leave it off
 because specs assert their own budgets. Set `ROC_HOST_BUDGET_SENTRY=0`
 to silence it, or `=1` to turn it on for any build. Off, it costs one
-branch per sync. On, it copies the counters before and after each sync.
+branch per sync. On, it reads the work and span deltas the sync already
+measures for the observatory.
+
+When the observatory is recording, it judges every sync, in any build,
+and writes each finding to the capture's `findings` table next to the
+sync's row in `syncs`. `syncs.sql` lists them. The stderr lines below
+still appear in dev builds.
 
 It uses the sync's change set from `Tree::take_changes`, the nodes
 created or changed and the parents whose children changed, and names a
@@ -433,7 +447,7 @@ Run it, and the linear-scaling tests next to it, with
 generator in `host/src/oracle/rng.rs` is SplitMix64 seeded from
 `ROC_HOST_SEED` (decimal or `0x` hex) or a fixed default, so every run
 checks the same 2,000 trees. Set `ROC_HOST_ITERS` to check more, and
-`ROC_HOST_WORK_REPORT=1` with `-- --nocapture` to print the coverage:
+`ROC_HOST_TEST_REPORT=1` with `-- --nocapture` to print the coverage:
 
 [source,powershell]
 ----
@@ -584,7 +598,7 @@ fails. Replay a failure with that seed, for example
 `ROC_HOST_ITERS` sets the number of cases. The defaults are 300 model and
 plan cases and 2,000 fuzz inputs. Before a change to `wire.rs`, `windows.rs`
 or the sync in `view.rs`, run once with `ROC_HOST_ITERS=20000`. Set
-`ROC_HOST_WORK_REPORT=1` to print the scaling points and the generators'
+`ROC_HOST_TEST_REPORT=1` to print the scaling points and the generators'
 statistics.
 
 === Verify specs against a fresh mount
@@ -653,15 +667,16 @@ remount, switch the appearance and advance a shader. Each
 `tests/specs/*.scm` file is a scenario at a small size and passes as an
 ordinary spec. The harness rewrites the spec's `bench-size` setup and
 drops its assertions. It adds an `(expect-work (sync-visit >= 0))` probe
-after every step and runs the plan with `ROC_HOST_WORK_REPORT=1`, so each
-probe appends a JSON line for that step to `work.txt`
-(xref:spec-runner.adoc#work-report[Read the work report]). Each line
-names the step it measured by line, column and command, so the harness
-matches a line to its step by that identity, not by its position, and a
-missing line cannot shift the rest onto the wrong steps. A step followed
-by `await-work` shares its probe with the wait. `mount` is the work from
-startup to the first step. The harness still reads the counter-only
-lines of an older host by position.
+after every step and runs the plan with `ROC_HOST_OBSERVE` set to
+`observatory.db` in its workspace, at the `summary` detail level. Each
+probe records a `spec_steps` row for that step
+(xref:spec-runner.adoc#work-report[Read the work report]), and the
+harness reads the rows with basic-cli's `Sqlite` module. Each row names the step it
+measured by line, column and command, so the harness matches a row to
+its step by that identity, not by its position, and a missing row cannot
+shift the rest onto the wrong steps. A step followed by `await-work`
+shares its probe with the wait. `mount` is the work from startup to the
+first step.
 
 The harness writes three reports to `build/bench/`:
 

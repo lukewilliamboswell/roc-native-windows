@@ -6,3 +6,26 @@
 See link:0.2.0.adoc[the 0.2.0 release notes] for changes in that version.
 
 == Unreleased changes
+
+=== Record performance with the observatory
+
+* Run any build, including a shipped app, with `--host-observe` or
+  `ROC_HOST_OBSERVE=1` to record its UI ticks, Roc turns, native syncs,
+  effects, input latency, threads and resource use to a SQLite capture.
+  `--host-observe-detail=summary|standard|full` chooses how much to
+  record. The host uses the SQLite that ships with Windows and bundles
+  nothing. Where it is missing, as under Wine, the app runs unrecorded.
+* `roc windows.roc -- dev --observe[=PATH]` records a dev session, and
+  `test --observe` records each spec run to `observatory.db` in its
+  artifacts directory.
+* The queries in `observatory/queries/` read a capture with the SQLite
+  shell: `health.sql`, `summary.sql`, `slow_ticks.sql`, `turns.sql` and
+  more. Each one says whether the capture is complete enough to trust.
+* Spec runs record `expect-work` steps to the capture's `spec_steps`
+  table instead of `work.txt`, and `blueprint run bench` reads them from
+  the capture. `ROC_HOST_WORK_REPORT` is gone.
+  The host's Cargo tests print their diagnostics with
+  `ROC_HOST_TEST_REPORT=1` instead.
+
+The manual's Record and read performance section describes the flags,
+tables and queries.

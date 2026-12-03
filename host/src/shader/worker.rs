@@ -131,6 +131,9 @@ const MAX_CACHED_PROGRAMS: usize = 64;
 
 fn decode_loop(shared: &Shared) {
     let mut cache: HashMap<(PathBuf, String), Arc<Pixels>> = HashMap::new();
+    // Whether this thread has decoded since it last flushed its
+    // observatory records.
+    let mut decoded = false;
     loop {
         let (id, job) = {
             let mut state = shared.state.lock().unwrap();
@@ -141,9 +144,19 @@ fn decode_loop(shared: &Shared) {
                 if let Some(item) = state.decode.pop_first() {
                     break item;
                 }
+                if decoded {
+                    // The queue is drained: hand the records over first.
+                    decoded = false;
+                    drop(state);
+                    crate::observe::flush_thread();
+                    state = shared.state.lock().unwrap();
+                    continue;
+                }
                 state = shared.decode.wait(state).unwrap();
             }
         };
+        decoded = true;
+        let span = crate::work::span_with(crate::work::Span::ShaderRender, id);
         let mut images = job.reuse;
         for (index, target) in images.iter_mut().enumerate() {
             if target.is_none() {
@@ -168,6 +181,7 @@ fn decode_loop(shared: &Shared) {
                 };
             }
         }
+        drop(span);
         let mut state = shared.state.lock().unwrap();
         if !state.stop && state.live.contains_key(&id) {
             state.decoded.insert(
@@ -469,6 +483,7 @@ fn render_loop(shared: &Shared) {
             retired.append(&mut state.retired);
             state.live.keys().copied().collect::<BTreeSet<_>>()
         };
+        let batch = crate::work::span(crate::work::Span::ShaderRender);
         let dirty = apply_batch(&mut views, &mut programs, &live, wanted, decoded, retired);
         let mut retry = Vec::new();
         let mut lost = false;
@@ -520,6 +535,8 @@ fn render_loop(shared: &Shared) {
             }
             retry = next_retry;
         }
+        drop(batch);
+        crate::observe::flush_thread();
         deadline = Instant::now() + FRAME_INTERVAL;
     }
 }

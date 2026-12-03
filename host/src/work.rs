@@ -141,6 +141,36 @@ pub(crate) fn touch(op: Op, hwnd: usize) {
     if tracing() {
         TRACE.with(|trace| trace.borrow_mut().push((op, hwnd)));
     }
+    if crate::observe::admits(crate::observe::Detail::Full) {
+        native_call(op, hwnd);
+    }
+}
+
+#[cold]
+fn native_call(op: Op, hwnd: usize) {
+    crate::observe::emit(crate::observe::Record::NativeCall {
+        sync: current_sync(),
+        at: ticks(),
+        op,
+        hwnd: hwnd as u64,
+    });
+}
+
+thread_local! {
+    static CURRENT_SYNC: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The observatory id of the native sync running on this thread, so a
+/// `native_calls` row can name it. 0 outside one.
+#[inline]
+pub(crate) fn current_sync() -> u64 {
+    CURRENT_SYNC.with(Cell::get)
+}
+
+/// Set the sync running on this thread, returning the previous one.
+#[inline]
+pub(crate) fn set_current_sync(id: u64) -> u64 {
+    CURRENT_SYNC.with(|sync| sync.replace(id))
 }
 
 #[inline(always)]
@@ -293,6 +323,13 @@ spans! {
     Arrange = "arrange",
     Paint = "paint",
     Pump = "pump",
+    Message = "message",
+    RocWork = "roc-work",
+    EffectJob = "effect-job",
+    RasterDecode = "raster-decode",
+    ShaderRender = "shader-render",
+    StorageWrite = "storage-write",
+    SaveJob = "save-job",
 }
 
 const S: usize = Span::ALL.len();
@@ -301,6 +338,8 @@ thread_local! {
     static SPAN_TICKS: [Cell<u64>; S] = const { [const { Cell::new(0) }; S] };
     static SPAN_CALLS: [Cell<u64>; S] = const { [const { Cell::new(0) }; S] };
     static SPAN_DEPTH: [Cell<u32>; S] = const { [const { Cell::new(0) }; S] };
+    /// How many distinct spans this thread is inside, for the observatory.
+    static NEST: Cell<u8> = const { Cell::new(0) };
 }
 
 /// The performance counter, in `frequency()` ticks per second.
@@ -364,22 +403,38 @@ pub(crate) fn micros(ticks: u64) -> u64 {
 
 /// Times one span until dropped. Hold it for the phase:
 /// `let _span = work::span(Span::Sync);`.
+///
+/// While the observatory records at standard detail, each outermost span
+/// also becomes a `spans` row; `arg` is the message id or effect id.
 #[must_use]
 pub(crate) struct SpanGuard {
     span: Span,
     start: u64,
+    arg: u64,
+    outer: bool,
 }
 
 #[inline(always)]
 pub(crate) fn span(span: Span) -> SpanGuard {
+    span_with(span, 0)
+}
+
+/// A span that names what it timed: a message id or an effect id.
+#[inline(always)]
+pub(crate) fn span_with(span: Span, arg: u64) -> SpanGuard {
     let outer = SPAN_DEPTH.with(|depth| {
         let cell = &depth[span as usize];
         cell.set(cell.get() + 1);
         cell.get() == 1
     });
+    if outer {
+        NEST.with(|nest| nest.set(nest.get().saturating_add(1)));
+    }
     SpanGuard {
         span,
         start: if outer { ticks() } else { 0 },
+        arg,
+        outer,
     }
 }
 
@@ -393,11 +448,42 @@ impl Drop for SpanGuard {
             cell.get() == 0
         });
         if outer {
-            let elapsed = ticks().wrapping_sub(self.start);
+            let end = ticks();
+            let elapsed = end.wrapping_sub(self.start);
             SPAN_TICKS.with(|total| total[i].set(total[i].get().wrapping_add(elapsed)));
             SPAN_CALLS.with(|calls| calls[i].set(calls[i].get().wrapping_add(1)));
         }
+        if self.outer {
+            let depth = NEST.with(|nest| {
+                let depth = nest.get().saturating_sub(1);
+                nest.set(depth);
+                depth
+            });
+            if crate::observe::admits(crate::observe::Detail::Standard) {
+                span_row(self.span, self.start, depth, self.arg);
+            }
+        }
     }
+}
+
+/// Window messages shorter than this are not `spans` rows: a running app
+/// dispatches thousands, and only slow ones explain a slow frame. The
+/// `full` level records every message in `messages` instead.
+const MESSAGE_SPAN_US: u64 = 1_000;
+
+#[cold]
+fn span_row(span: Span, start: u64, depth: u8, arg: u64) {
+    let end = ticks();
+    if span == Span::Message && micros(end.wrapping_sub(start)) < MESSAGE_SPAN_US {
+        return;
+    }
+    crate::observe::emit(crate::observe::Record::Span(crate::observe::SpanRecord {
+        span,
+        start,
+        end,
+        depth,
+        arg,
+    }));
 }
 
 /// A snapshot or a difference of every span's total ticks and entries.
@@ -440,6 +526,11 @@ impl Spans {
 
     pub(crate) fn micros(&self, span: Span) -> u64 {
         micros(self.ticks[span as usize])
+    }
+
+    /// The span's total in performance counter ticks.
+    pub(crate) fn ticks(&self, span: Span) -> u64 {
+        self.ticks[span as usize]
     }
 
     pub(crate) fn calls(&self, span: Span) -> u64 {
@@ -725,7 +816,7 @@ mod tests {
             let _span = span(Span::Apply);
         }
         let per_span_ns = micros(ticks() - begin) * 1000 / N;
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("one span costs {per_span_ns} ns");
         }
         assert!(per_span_ns < 2_000, "a span cost {per_span_ns} ns");

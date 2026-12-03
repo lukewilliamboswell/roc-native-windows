@@ -36,6 +36,9 @@ mod modal;
 mod native;
 #[cfg(windows)]
 mod native_snapshot;
+#[cfg(any(test, windows))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod observe;
 #[cfg(test)]
 mod oracle;
 #[cfg(any(test, windows))]

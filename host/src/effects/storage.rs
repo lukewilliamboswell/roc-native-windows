@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
@@ -92,6 +93,9 @@ impl Store {
         let sequence = queue.next;
         queue.failed.remove(key);
         queue.pending.insert(key.to_owned(), (sequence, value));
+        crate::observe::GAUGES
+            .storage_queued
+            .store(queue.pending.len() as u64, Ordering::Relaxed);
         wake.notify_all();
     }
 
@@ -139,6 +143,8 @@ impl Drop for Store {
 fn write_queued(local: &Local, shared: &(Mutex<Queue>, Condvar), persist: Persist) {
     let (queue, wake) = shared;
     let mut state = queue.lock().unwrap();
+    // Whether this thread has written since it last flushed its records.
+    let mut wrote = false;
     loop {
         let Some((key, (sequence, value))) = state
             .pending
@@ -146,6 +152,14 @@ fn write_queued(local: &Local, shared: &(Mutex<Queue>, Condvar), persist: Persis
             .min_by_key(|(_, (sequence, _))| *sequence)
             .map(|(key, entry)| (key.clone(), entry.clone()))
         else {
+            if wrote {
+                // The queue is drained: hand this batch's records over.
+                wrote = false;
+                drop(state);
+                crate::observe::flush_thread();
+                state = queue.lock().unwrap();
+                continue;
+            }
             if state.closing {
                 return;
             }
@@ -153,11 +167,18 @@ fn write_queued(local: &Local, shared: &(Mutex<Queue>, Condvar), persist: Persis
             continue;
         };
         drop(state);
-        let result = persist(local, &key, value.as_deref());
+        let result = {
+            let _span = crate::work::span_with(crate::work::Span::StorageWrite, sequence);
+            persist(local, &key, value.as_deref())
+        };
+        wrote = true;
         state = queue.lock().unwrap();
         // A newer update to this key stays queued and is written next.
         if state.pending.get(&key).map(|(current, _)| *current) == Some(sequence) {
             state.pending.remove(&key);
+            crate::observe::GAUGES
+                .storage_queued
+                .store(state.pending.len() as u64, Ordering::Relaxed);
             if let Err(error) = result {
                 eprintln!("could not update local storage: {error}");
                 state.failed.insert(key, value);

@@ -270,7 +270,7 @@ fn one_leaf_change_does_constant_work() {
                 works.insert((full, n), host.apply(change));
             }
         }
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             for ((full, n), work) in &works {
                 let mode = if *full { "full" } else { "incremental" };
                 eprintln!("{what}, {mode}, n={n}: {work}");

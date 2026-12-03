@@ -1,6 +1,7 @@
 //! The host boundary for platform/main.roc. The checked Roc layouts are
 //! covered by size and field-offset assertions below.
 
+use crate::observe::{self, AllocKind, LogLevel};
 use crate::roc_platform_abi::{
     self as glue, AskForHost as Ask, InitForHost as Step, RocListWith, WorkerRuntimeKept,
     roc_engine_drop, roc_engine_event, roc_engine_files, roc_engine_init, roc_engine_keys,
@@ -287,6 +288,14 @@ fn allocation_layout(size: usize, alignment: usize) -> (Layout, usize) {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_alloc(size: usize, alignment: usize) -> *mut c_void {
+    let result = allocate(size, alignment);
+    if observe::on() {
+        observe::note_alloc(AllocKind::Alloc, result as u64, 0, size as u64, 0);
+    }
+    result
+}
+
+fn allocate(size: usize, alignment: usize) -> *mut c_void {
     let (layout, header) = allocation_layout(size, alignment);
     // SAFETY: The extra header bytes keep the returned address aligned,
     // while giving us the size needed to free it through Rust's allocator.
@@ -310,8 +319,20 @@ unsafe extern "C" fn roc_dealloc(ptr: *mut c_void, _alignment: usize) {
         return;
     }
     // SAFETY: Roc passes a previously allocated address at refcount zero.
+    unsafe { release(ptr, true) }
+}
+
+/// Free a Roc allocation, noting it for the observatory when `note`.
+///
+/// # Safety
+/// `ptr` is a live, non-null Roc allocation preceded by its header.
+unsafe fn release(ptr: *mut c_void, note: bool) {
+    // SAFETY: The caller passes a live allocation with its header.
     unsafe {
         let meta = ptr.cast::<Allocation>().sub(1).read();
+        if note && observe::on() {
+            observe::note_alloc(AllocKind::Free, ptr as u64, 0, 0, meta.size as u64);
+        }
         if meta.is_handle_box() {
             effects::released_box(ptr);
         }
@@ -326,6 +347,25 @@ unsafe extern "C" fn roc_realloc(ptr: *mut c_void, size: usize, alignment: usize
         return roc_alloc(size, alignment);
     }
     // SAFETY: `ptr` is a live Roc allocation preceded by its `Allocation` header.
+    let (result, prior) = unsafe { reallocate(ptr, size, alignment) };
+    if observe::on() {
+        observe::note_alloc(
+            AllocKind::Realloc,
+            result as u64,
+            ptr as u64,
+            size as u64,
+            prior as u64,
+        );
+    }
+    result
+}
+
+/// Resize a Roc allocation, returning the new address and the old size.
+///
+/// # Safety
+/// `ptr` is a live, non-null Roc allocation preceded by its header.
+unsafe fn reallocate(ptr: *mut c_void, size: usize, alignment: usize) -> (*mut c_void, usize) {
+    // SAFETY: The caller passes a live allocation with its header.
     unsafe {
         let previous = ptr.cast::<Allocation>().sub(1).read();
         let old_align = previous.alignment();
@@ -343,12 +383,12 @@ unsafe extern "C" fn roc_realloc(ptr: *mut c_void, size: usize, alignment: usize
                 .cast::<Allocation>()
                 .sub(1)
                 .write(Allocation::new(size, alignment));
-            return result.cast();
+            return (result.cast(), previous.size);
         }
-        let next = roc_alloc(size, alignment);
+        let next = allocate(size, alignment);
         copy_nonoverlapping(ptr.cast::<u8>(), next.cast(), previous.size.min(size));
-        roc_dealloc(ptr, old_align);
-        next
+        release(ptr, false);
+        (next, previous.size)
     }
 }
 
@@ -362,14 +402,29 @@ fn message(ptr: *const u8, length: usize) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Keep `text` in the capture's `logs`, if one is recording.
+fn log(level: LogLevel, text: &str) {
+    if observe::on() {
+        observe::emit(observe::Record::Log {
+            at: crate::work::ticks(),
+            level,
+            text: text.to_owned(),
+        });
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn roc_dbg(ptr: *const u8, length: usize) {
-    eprintln!("[dbg] {}", message(ptr, length));
+    let text = message(ptr, length);
+    log(LogLevel::Dbg, &text);
+    eprintln!("[dbg] {text}");
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_expect_failed(ptr: *const u8, length: usize) {
-    eprintln!("[expect failed] {}", message(ptr, length));
+    let text = message(ptr, length);
+    log(LogLevel::Expect, &text);
+    eprintln!("[expect failed] {text}");
 }
 
 static MAIN_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
@@ -378,10 +433,18 @@ pub(crate) fn register_main_thread() {
     let _ = MAIN_THREAD.set(std::thread::current().id());
 }
 
+/// Whether the caller runs on the thread that called `main`.
+pub(crate) fn on_main_thread() -> bool {
+    MAIN_THREAD.get() == Some(&std::thread::current().id())
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn roc_crashed(ptr: *const u8, length: usize) -> ! {
     let error = format!("Roc crashed: {}", message(ptr, length));
-    if MAIN_THREAD.get() == Some(&std::thread::current().id()) {
+    log(LogLevel::Crash, &error);
+    // Finish the capture first: the error dialog below waits for the user.
+    observe::stop(observe::Ending::Crashed);
+    if on_main_thread() {
         crate::window::report_error(&error);
     } else {
         // A worker cannot unwind Roc frames through Rust.

@@ -984,7 +984,7 @@ fn tree_matches_the_reference_model() {
             }
         }
     }
-    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!(
             "model: {cases} cases, {} edits: {applied} applied, {rejected} rejected; largest tree {largest} nodes",
             applied + rejected

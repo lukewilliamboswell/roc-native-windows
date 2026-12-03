@@ -1,0 +1,769 @@
+//! The observatory: an opt-in recorder that streams what the host does to
+//! a SQLite capture. See docs/observatory.adoc.
+//!
+//! Producers on any thread build a `packet::Record` and call `emit`. When
+//! recording is off, `on()` is one relaxed atomic load and `emit` returns
+//! at once; producers check `on()` (or `admits`) before computing anything
+//! costly for a record. When on, `emit` encodes the record into the
+//! calling thread's own chunk without locking. Full chunks go to the
+//! `roc-observe` writer thread, which batches them into SQLite
+//! transactions. Producers never wait: when no chunk is free, the record
+//! is counted as lost and later written as a `gaps` row. Summary families
+//! may use a reserve of chunks that detail families may not, so detail is
+//! shed first.
+//!
+//! Recording is turned on by `--host-observe[=PATH]` on the app's command
+//! line or `ROC_HOST_OBSERVE=1|PATH`, in every build. See `config`.
+
+// Until the hooks land, much of this is unused on Windows too (lib.rs
+// already allows it elsewhere).
+#![cfg_attr(windows, allow(dead_code))]
+
+pub(crate) mod buffer;
+pub(crate) mod config;
+pub(crate) mod packet;
+#[cfg(windows)]
+pub(crate) mod sqlite;
+#[cfg(windows)]
+mod writer;
+
+// Producers name these as `observe::Tick` etc.; the hooks that use them
+// land after the recorder core.
+#[allow(unused_imports)]
+pub(crate) use packet::{
+    AllocKind, Effect, EffectEvent, Family, FindingKind, Input, LogLevel, Record, SpanRecord,
+    SpecStep, Sync, Tick, TickKind, Turn, TurnKind,
+};
+
+pub(crate) use config::Config;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// How much to record. Each `Family` names the least level it needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum Detail {
+    Summary = 0,
+    Standard = 1,
+    Full = 2,
+}
+
+impl Detail {
+    const ALL: [Detail; 3] = [Detail::Summary, Detail::Standard, Detail::Full];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Detail::Summary => "summary",
+            Detail::Standard => "standard",
+            Detail::Full => "full",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Detail> {
+        match text {
+            "summary" => Some(Detail::Summary),
+            "standard" => Some(Detail::Standard),
+            "full" => Some(Detail::Full),
+            _ => None,
+        }
+    }
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static DETAIL: AtomicU8 = AtomicU8::new(Detail::Summary as u8);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Whether a session is recording. One relaxed load.
+#[inline(always)]
+pub(crate) fn on() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Whether a session is recording at `detail` or more.
+#[inline(always)]
+pub(crate) fn admits(detail: Detail) -> bool {
+    on() && DETAIL.load(Ordering::Relaxed) >= detail as u8
+}
+
+/// A fresh id for a tick, turn, sync, input or other record that other
+/// records refer to. Ids are unique across the process and never 0.
+#[inline]
+pub(crate) fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Record one event, if a session is recording at its family's detail.
+#[inline]
+pub(crate) fn emit(record: Record) {
+    if admits(record.family().detail()) {
+        emit_slow(record);
+    }
+}
+
+#[cold]
+fn emit_slow(record: Record) {
+    buffer::emit(&record);
+}
+
+/// Hand this thread's partly filled chunk to the writer. The UI thread
+/// calls it at the end of each pump tick and worker threads at the end of
+/// each job, so records reach the capture within about one tick.
+#[inline]
+pub(crate) fn flush_thread() {
+    if on() {
+        buffer::flush_current();
+    }
+}
+
+thread_local! {
+    static CURRENT_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ALLOC_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ALLOC_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FREE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PEAK_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The turn (or worker job) running on this thread, for records such as
+/// allocations that cannot name it themselves. 0 outside one.
+#[inline]
+pub(crate) fn current_turn() -> u64 {
+    CURRENT_TURN.with(std::cell::Cell::get)
+}
+
+/// Set the turn running on this thread, returning the previous one so a
+/// nested turn can restore it.
+#[inline]
+pub(crate) fn set_current_turn(id: u64) -> u64 {
+    CURRENT_TURN.with(|turn| turn.replace(id))
+}
+
+/// Allocation totals: this thread's bytes and calls since it started, and
+/// the process's live and peak Roc heap bytes. Only counted while
+/// recording, so differences are meaningful within a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AllocTotals {
+    pub(crate) bytes: u64,
+    pub(crate) calls: u64,
+    pub(crate) frees: u64,
+    pub(crate) live: u64,
+    pub(crate) peak: u64,
+}
+
+impl AllocTotals {
+    pub(crate) fn now() -> Self {
+        AllocTotals {
+            bytes: ALLOC_BYTES.with(std::cell::Cell::get),
+            calls: ALLOC_CALLS.with(std::cell::Cell::get),
+            frees: FREE_CALLS.with(std::cell::Cell::get),
+            live: LIVE_BYTES.load(Ordering::Relaxed),
+            peak: PEAK_LIVE_BYTES.load(Ordering::Relaxed),
+        }
+    }
+
+    /// This thread's bytes and calls since `start`; live and peak as now.
+    pub(crate) fn since(start: AllocTotals) -> Self {
+        let now = Self::now();
+        AllocTotals {
+            bytes: now.bytes.wrapping_sub(start.bytes),
+            calls: now.calls.wrapping_sub(start.calls),
+            frees: now.frees.wrapping_sub(start.frees),
+            live: now.live,
+            peak: now.peak,
+        }
+    }
+}
+
+/// Note one Roc allocator call. The allocator calls this only when `on()`.
+/// `bytes` is the new size (0 for a free) and `prior_bytes` the old size
+/// (0 for an alloc). At full detail it also records an `allocations` row.
+#[inline]
+pub(crate) fn note_alloc(
+    kind: AllocKind,
+    address: u64,
+    prior_address: u64,
+    bytes: u64,
+    prior_bytes: u64,
+) {
+    match kind {
+        AllocKind::Free => FREE_CALLS.with(|c| c.set(c.get().wrapping_add(1))),
+        AllocKind::Alloc | AllocKind::Realloc => {
+            ALLOC_CALLS.with(|c| c.set(c.get().wrapping_add(1)));
+            ALLOC_BYTES.with(|c| c.set(c.get().wrapping_add(bytes)));
+        }
+    }
+    let live = if bytes >= prior_bytes {
+        LIVE_BYTES.fetch_add(bytes - prior_bytes, Ordering::Relaxed) + (bytes - prior_bytes)
+    } else {
+        let less = prior_bytes - bytes;
+        LIVE_BYTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                Some(live.saturating_sub(less))
+            })
+            .unwrap_or(0)
+            .saturating_sub(less)
+    };
+    PEAK_LIVE_BYTES.fetch_max(live, Ordering::Relaxed);
+    if admits(Detail::Full) {
+        emit_slow(Record::Allocation {
+            at: crate::work::ticks(),
+            kind,
+            address,
+            prior_address,
+            bytes,
+            prior_bytes,
+            turn: current_turn(),
+        });
+    }
+}
+
+/// Live queue depths, read by the writer for each `samples` row. Producers
+/// keep them up to date whether or not a session is recording (a relaxed
+/// store each).
+pub(crate) struct Gauges {
+    pub(crate) effects_queued: AtomicU64,
+    pub(crate) workers_running: AtomicU64,
+    pub(crate) raster_backlog: AtomicU64,
+    pub(crate) storage_queued: AtomicU64,
+}
+
+pub(crate) static GAUGES: Gauges = Gauges {
+    effects_queued: AtomicU64::new(0),
+    workers_running: AtomicU64::new(0),
+    raster_backlog: AtomicU64::new(0),
+    storage_queued: AtomicU64::new(0),
+};
+
+/// How the app is ending, for `metadata.final_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// The message loop returned.
+    Normal,
+    /// The app is restarting for a development reload.
+    Reload,
+    /// `roc_crashed`, or a host panic.
+    Crashed,
+}
+
+impl Ending {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Ending::Normal => "normal",
+            Ending::Reload => "reload",
+            Ending::Crashed => "crashed",
+        }
+    }
+}
+
+/// Name the calling thread's `threads` row. The host calls it with "ui"
+/// on the thread that runs the message loop; other threads are named
+/// after their std thread name.
+pub(crate) fn name_thread(name: &'static str) {
+    buffer::name_current(name);
+}
+
+/// The running session's capture file, if one is recording.
+pub(crate) fn capture_path() -> Option<PathBuf> {
+    session().as_ref().map(|session| session.path.clone())
+}
+
+/// The writer stops every producer: on a SQLite failure, or when the
+/// capture reaches its size cap.
+fn halt() {
+    ACTIVE.store(false, Ordering::Release);
+}
+
+/// The writer sheds detail families once the capture nears its size cap.
+fn limit_detail() {
+    DETAIL.store(Detail::Summary as u8, Ordering::Relaxed);
+}
+
+struct Session {
+    shared: Arc<buffer::Shared>,
+    path: PathBuf,
+    #[cfg(windows)]
+    writer: writer::Running,
+}
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+fn session() -> MutexGuard<'static, Option<Session>> {
+    SESSION.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Start a session with `config`, returning the capture path. The file,
+/// schema and start metadata are written before this returns, so any
+/// failure is reported here and nothing is left recording.
+#[cfg(windows)]
+pub(crate) fn start(config: Config) -> Result<PathBuf, String> {
+    let mut current = session();
+    if current.is_some() {
+        return Err("a session is already recording".into());
+    }
+    let shared = Arc::new(buffer::Shared::new(config.chunks(), buffer::RESERVE));
+    let path = config.path.clone();
+    let detail = config.detail;
+    let writer = writer::spawn(config, shared.clone())?;
+    buffer::install(shared.clone());
+    DETAIL.store(detail as u8, Ordering::Relaxed);
+    ACTIVE.store(true, Ordering::Release);
+    *current = Some(Session {
+        shared,
+        path: path.clone(),
+        writer,
+    });
+    Ok(path)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn start(config: Config) -> Result<PathBuf, String> {
+    let _ = config;
+    Err("the observatory records only on Windows".into())
+}
+
+/// Start recording if the command line or environment asks for it.
+/// Called once on the UI thread before the app mounts. A recorder that
+/// cannot start prints one line to stderr and the app runs unrecorded.
+pub(crate) fn start_from_environment() {
+    match config::from_environment().and_then(|config| config.map(start).transpose()) {
+        Ok(None) => {}
+        Ok(Some(path)) => eprintln!(
+            "roc-native-windows: observatory recording to {} ({})",
+            path.display(),
+            Detail::ALL[usize::from(DETAIL.load(Ordering::Relaxed))].name()
+        ),
+        Err(error) => eprintln!("roc-native-windows: observatory not recording: {error}"),
+    }
+}
+
+/// Finish the session: flush every thread's chunk that can be reached,
+/// drain the writer (at most about two seconds), and write
+/// `recorder_health`, `measurement_status` and the final metadata.
+/// Idempotent, and safe to call from a crash path on any thread.
+pub(crate) fn stop(ending: Ending) {
+    let Some(session) = session().take() else {
+        return;
+    };
+    ACTIVE.store(false, Ordering::Release);
+    // Other threads' unflushed chunks cannot be reached from here; the
+    // writer counts them as lost.
+    buffer::flush_current();
+    session.shared.request_stop(ending);
+    #[cfg(windows)]
+    {
+        /// How long a stop waits for the writer before the process
+        /// moves on. Committed batches are readable either way (WAL).
+        const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+        let writer = session.writer;
+        // A stop on the writer thread itself (a panic there) cannot wait.
+        if std::thread::current().id() != writer.id && writer.done.recv_timeout(DRAIN).is_ok() {
+            let _ = writer.thread.join();
+        }
+    }
+    buffer::uninstall(session.shared.generation);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::work::{Span, micros, ticks};
+
+    /// Sessions are process-wide: tests that start one, or install a
+    /// pool, hold this lock.
+    pub(crate) fn session_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[test]
+    fn observe_off_costs_little() {
+        let _session = session_lock();
+        assert!(!on());
+        const N: u64 = 1_000_000;
+        let begin = ticks();
+        for n in 0..N {
+            emit(Record::Span(SpanRecord {
+                span: Span::Apply,
+                start: std::hint::black_box(n),
+                end: n,
+                depth: 0,
+                arg: n,
+            }));
+        }
+        let per_emit_ns = micros(ticks() - begin) * 1000 / N;
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
+            eprintln!("one emit with recording off costs {per_emit_ns} ns");
+        }
+        assert!(per_emit_ns < 100, "an idle emit cost {per_emit_ns} ns");
+    }
+
+    #[test]
+    fn stopping_without_a_session_does_nothing() {
+        let _session = session_lock();
+        stop(Ending::Normal);
+        assert!(!on());
+        assert_eq!(capture_path(), None);
+    }
+
+    #[cfg(windows)]
+    mod sessions {
+        use super::super::*;
+        use super::session_lock;
+        use crate::observe::packet::tests::every_record;
+        use crate::observe::sqlite::{self, Db};
+        use std::path::Path;
+
+        fn scratch(name: &str) -> Option<PathBuf> {
+            if let Err(error) = sqlite::available() {
+                eprintln!("skipping: {error}");
+                return None;
+            }
+            let dir =
+                std::env::temp_dir().join(format!("roc-observe-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Some(dir)
+        }
+
+        fn count(db: &Db, sql: &str) -> i64 {
+            db.query_i64(sql).unwrap().unwrap()
+        }
+
+        fn meta(db: &Db, key: &str) -> String {
+            let rows = db
+                .query_rows(
+                    &format!("SELECT value FROM metadata WHERE key = '{key}'"),
+                    1,
+                )
+                .unwrap();
+            rows[0][0].clone().unwrap()
+        }
+
+        fn reopen(path: &Path) -> Db {
+            Db::open(path, sqlite::OPEN_READWRITE).unwrap()
+        }
+
+        /// `every_record`'s records with fresh ids, so rounds do not
+        /// collide, and without the buffer-only thread record.
+        fn round() -> Vec<Record> {
+            let tick = next_id();
+            let sync = next_id();
+            let turn = next_id();
+            every_record()
+                .into_iter()
+                .filter_map(|record| {
+                    Some(match record {
+                        Record::Thread { .. } => return None,
+                        Record::Tick(tick_record) => Record::Tick(Tick {
+                            id: next_id(),
+                            ..tick_record
+                        }),
+                        Record::Turn(turn_record) => Record::Turn(Turn {
+                            id: turn,
+                            tick,
+                            ..turn_record
+                        }),
+                        Record::Sync(sync_record) => Record::Sync(Sync {
+                            id: sync,
+                            tick,
+                            ..sync_record
+                        }),
+                        Record::SyncWork { op, count, .. } => Record::SyncWork { sync, op, count },
+                        Record::Command {
+                            opcode,
+                            count,
+                            bytes,
+                            ..
+                        } => Record::Command {
+                            turn,
+                            opcode,
+                            count,
+                            bytes,
+                        },
+                        Record::Input(input) => Record::Input(Input {
+                            id: next_id(),
+                            ..input
+                        }),
+                        other => other,
+                    })
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_session_records_every_thread_and_closes_cleanly() {
+            let _session = session_lock();
+            let Some(dir) = scratch("session") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            let config = Config::new(path.clone(), Detail::Full);
+            assert_eq!(start(config.clone()), Ok(path.clone()));
+            assert!(on() && admits(Detail::Full));
+            assert_eq!(capture_path(), Some(path.clone()));
+            assert!(start(config).is_err(), "a second session started");
+
+            const THREADS: usize = 4;
+            const ROUNDS: usize = 200;
+            let per_round = round();
+            let workers: Vec<_> = (0..THREADS)
+                .map(|n| {
+                    std::thread::Builder::new()
+                        .name(format!("observe-test-{n}"))
+                        .spawn(move || {
+                            for _ in 0..ROUNDS {
+                                for record in round() {
+                                    emit(record);
+                                }
+                            }
+                            // Odd threads leave their chunk for thread exit.
+                            if n % 2 == 0 {
+                                flush_thread();
+                            }
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            // Let at least one periodic sample land.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            stop(Ending::Normal);
+            assert!(!on());
+            assert_eq!(capture_path(), None);
+            stop(Ending::Normal);
+            emit(Record::Log {
+                at: 0,
+                level: LogLevel::Notice,
+                text: "late".into(),
+            });
+
+            let db = reopen(&path);
+            let mine = "thread_id IN (SELECT id FROM threads WHERE name LIKE 'observe-test-%')";
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM threads WHERE name LIKE 'observe-test-%'"
+                ),
+                THREADS as i64
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM threads WHERE name = 'roc-observe'"
+                ),
+                1
+            );
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM threads WHERE os_tid = 0"),
+                0
+            );
+            let expected = |family: Family| {
+                (per_round
+                    .iter()
+                    .filter(|record| record.family() == family)
+                    .count()
+                    * THREADS
+                    * ROUNDS) as i64
+            };
+            for (table, family) in [
+                ("ticks", Family::Tick),
+                ("turns", Family::Turn),
+                ("syncs", Family::Sync),
+                ("logs", Family::Log),
+                ("effects", Family::Effect),
+                ("spans", Family::Span),
+                ("input", Family::Input),
+                ("messages", Family::Message),
+                ("native_calls", Family::NativeCall),
+                ("allocations", Family::Allocation),
+            ] {
+                assert_eq!(
+                    count(&db, &format!("SELECT count(*) FROM {table} WHERE {mine}")),
+                    expected(family),
+                    "{table}"
+                );
+            }
+            for (table, family) in [
+                ("findings", Family::Finding),
+                ("sync_work", Family::SyncWork),
+                ("commands", Family::Command),
+                ("spec_steps WHERE spec = 'todos'", Family::SpecStep),
+            ] {
+                assert!(
+                    count(&db, &format!("SELECT count(*) FROM {table}")) >= expected(family),
+                    "{table}"
+                );
+            }
+            assert!(
+                count(&db, "SELECT count(*) FROM spec_step_work") >= expected(Family::SpecStep) * 2
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM effects WHERE outcome = 'partial-read'"
+                ),
+                expected(Family::Effect) / 2
+            );
+            assert_eq!(
+                count(&db, &format!("SELECT count(*) FROM gaps WHERE {mine}")),
+                0
+            );
+            assert!(count(&db, "SELECT count(*) FROM samples") >= 2);
+            assert!(
+                count(
+                    &db,
+                    &format!("SELECT count(*) FROM thread_samples WHERE {mine}")
+                ) > 0
+            );
+            assert!(
+                db.query_rows("PRAGMA foreign_key_check", 4)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            assert_eq!(meta(&db, "schema_version"), "1");
+            assert_eq!(meta(&db, "clean_shutdown"), "1");
+            assert_eq!(meta(&db, "final_state"), "complete");
+            assert_eq!(meta(&db, "ending"), "normal");
+            assert_eq!(meta(&db, "detail_effective"), "full");
+            assert_eq!(meta(&db, "path"), path.display().to_string());
+            // Recording is process-wide, so other tests running in parallel
+            // may emit records this session counts as lost at stop. Losses
+            // on this test's own threads are checked through `gaps` above.
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT writer_failed + output_limited FROM recorder_health"
+                ),
+                0
+            );
+            assert!(count(&db, "SELECT transactions FROM recorder_health") >= 2);
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM measurement_status WHERE status NOT IN ('complete', 'partial', 'unavailable')"
+                ),
+                0
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT rows_recorded FROM measurement_status WHERE family = 'spans'"
+                ),
+                count(&db, "SELECT count(*) FROM spans")
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT rows_recorded FROM measurement_status WHERE family = 'threads'"
+                ),
+                count(&db, "SELECT count(*) FROM threads")
+            );
+            assert!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM thread_samples WHERE thread_id =                      (SELECT id FROM threads WHERE name = 'roc-observe')"
+                ) >= 2
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_crash_at_summary_detail_says_what_is_missing() {
+            let _session = session_lock();
+            let Some(dir) = scratch("crash") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            start(Config::new(path.clone(), Detail::Summary)).unwrap();
+            assert!(admits(Detail::Summary) && !admits(Detail::Standard));
+            name_thread("crashing-ui");
+            for record in round() {
+                emit(record);
+            }
+            flush_thread();
+            stop(Ending::Crashed);
+
+            let db = reopen(&path);
+            assert_eq!(meta(&db, "clean_shutdown"), "0");
+            assert_eq!(meta(&db, "final_state"), "app_crashed");
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM threads WHERE name = 'crashing-ui'"
+                ),
+                1
+            );
+            assert_eq!(count(&db, "SELECT count(*) FROM spans"), 0);
+            let status = db
+                .query_rows(
+                    "SELECT family, status FROM measurement_status ORDER BY family",
+                    2,
+                )
+                .unwrap();
+            for row in status {
+                let (family, status) = (row[0].clone().unwrap(), row[1].clone().unwrap());
+                let expected = match family.as_str() {
+                    "gpu_timing" => "unavailable",
+                    "effects" | "spans" | "input" | "messages" | "native_calls" | "commands"
+                    | "allocations" => "not_recorded",
+                    _ => "complete",
+                };
+                assert_eq!(status, expected, "{family}");
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn the_size_cap_stops_recording() {
+            let _session = session_lock();
+            let Some(dir) = scratch("limit") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            let config = Config {
+                max_bytes: 1,
+                ..Config::new(path.clone(), Detail::Standard)
+            };
+            start(config).unwrap();
+            for record in round() {
+                emit(record);
+            }
+            flush_thread();
+            // The writer halts the session at its first size check.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while on() && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(!on());
+            stop(Ending::Normal);
+            let db = reopen(&path);
+            assert_eq!(meta(&db, "final_state"), "output_limit");
+            assert_eq!(meta(&db, "output_limited"), "1");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn an_existing_file_is_never_overwritten() {
+            let _session = session_lock();
+            let Some(dir) = scratch("exists") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            std::fs::write(&path, b"keep me").unwrap();
+            let error = start(Config::new(path.clone(), Detail::Standard)).unwrap_err();
+            assert!(error.contains("create"), "{error}");
+            assert!(!on());
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

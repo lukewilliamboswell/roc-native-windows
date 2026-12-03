@@ -609,21 +609,13 @@ fn perform(
                 pump(windows, capture, started)?;
             }
             let work = crate::work::since_mark();
-            // The CLI keeps a passing spec's output to itself, so the report
-            // goes next to the step's other artifacts.
-            if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
-                use std::io::Write;
-                let line = capture.ledger.line(&work);
-                let report = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(capture.output.join("work.txt"))
-                    .and_then(|mut file| writeln!(file, "{line}"));
-                if let Err(error) = report {
-                    eprintln!("could not write the work report: {error}");
-                }
+            let checked = crate::work::check(&work, triples);
+            // While the observatory records, each measured step is a
+            // spec_steps row. See docs/spec-runner.adoc#work-report.
+            if crate::observe::on() {
+                capture.ledger.record(&work, triples, checked.is_ok());
             }
-            crate::work::check(&work, triples)
+            checked
         }
         ("screenshot", [stem]) => {
             capture.screenshot(windows.default.ok_or("no live window to capture")?, stem)
@@ -647,13 +639,14 @@ struct Capture {
     ledger: Ledger,
 }
 
-/// What a `work.txt` line needs beyond the counters: the step being
-/// measured, and the handles and spans as that step began.
+/// What a spec_steps row needs beyond the counters: the step being
+/// measured, and the clock, handles and spans as that step began.
 struct Ledger {
     spec: String,
     test: String,
     /// Line, column, command and arguments of the step since the mark.
     step: Option<(usize, usize, String, Vec<String>)>,
+    start: u64,
     handles: (u32, u32),
     spans: crate::work::Spans,
     /// Spans the verify mode spent since the mark.
@@ -666,7 +659,8 @@ impl Ledger {
             spec: String::new(),
             test: String::new(),
             step: None,
-            // The mount's report counts from before the app started.
+            // The mount's row counts from before the app started.
+            start: crate::work::ticks(),
             handles: crate::native::gui_handles(),
             spans: crate::work::Spans::default(),
             excluded: crate::work::Spans::default(),
@@ -680,6 +674,7 @@ impl Ledger {
             step.command.to_owned(),
             step.args.iter().map(|arg| (*arg).to_owned()).collect(),
         ));
+        self.start = crate::work::ticks();
         self.handles = crate::native::gui_handles();
         self.spans = crate::work::Spans::now();
         self.excluded = crate::work::Spans::default();
@@ -689,73 +684,46 @@ impl Ledger {
         self.excluded = self.excluded.plus(&crate::work::Spans::since(start));
     }
 
-    /// One JSON object for `work.txt`. See docs/spec-runner.adoc#work-report.
-    fn line(&self, work: &crate::work::Work) -> String {
+    /// Record the measured step's work as a spec_steps row. A probe
+    /// before any other step measures the mount, as line 0.
+    fn record(&self, work: &crate::work::Work, triples: &[&str], passed: bool) {
         use crate::work::{Op, Span};
-        use std::fmt::Write;
         let spans = crate::work::Spans::since(self.spans).minus(&self.excluded);
         let (gdi, user) = crate::native::gui_handles();
-        let mut line = String::from("{\"v\": 1, \"work\": {");
-        for (index, &op) in Op::ALL.iter().enumerate() {
-            let comma = if index == 0 { "" } else { ", " };
-            let _ = write!(line, "{comma}\"{}\": {}", op.name(), work.get(op));
-        }
-        line.push_str("}, \"spans_us\": {");
-        for (index, &span) in Span::ALL.iter().enumerate() {
-            let comma = if index == 0 { "" } else { ", " };
-            let _ = write!(line, "{comma}\"{}\": {}", span.name(), spans.micros(span));
-        }
-        line.push_str("}, \"span_calls\": {");
-        for (index, &span) in Span::ALL.iter().enumerate() {
-            let comma = if index == 0 { "" } else { ", " };
-            let _ = write!(line, "{comma}\"{}\": {}", span.name(), spans.calls(span));
-        }
-        let _ = write!(
-            line,
-            "}}, \"gdi_before\": {}, \"gdi_after\": {gdi}, \"user_before\": {}, \"user_after\": {user}, \"peak_working_set\": {}, \"roc_turns\": {}, \"command_bytes\": {}, \"raster_queued\": {}, \"raster_dropped\": {}",
-            self.handles.0,
-            self.handles.1,
-            crate::native::peak_working_set(),
-            work.get(Op::RocTurn),
-            work.get(Op::CommandBytes),
-            work.get(Op::RasterQueued),
-            work.get(Op::RasterDropped),
-        );
-        let (at, column, name, args) = match &self.step {
-            Some((at, column, name, args)) => (*at, *column, name.as_str(), args.as_slice()),
-            None => (0, 0, "mount", &[][..]),
+        let (line, column, step, args) = match &self.step {
+            Some((line, column, name, args)) => (*line, *column, name.as_str(), args.clone()),
+            None => (0, 0, "mount", Vec::new()),
         };
-        let _ = write!(
-            line,
-            ", \"line\": {at}, \"column\": {column}, \"spec\": {}, \"test\": {}, \"step\": {}, \"args\": [{}]}}",
-            json_str(&self.spec),
-            json_str(&self.test),
-            json_str(name),
-            args.iter()
-                .map(|arg| json_str(arg))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        line
+        crate::observe::emit(crate::observe::Record::SpecStep(Box::new(
+            crate::observe::SpecStep {
+                spec: self.spec.clone(),
+                test: self.test.clone(),
+                step: step.to_owned(),
+                args,
+                line: line as u32,
+                column: column as u32,
+                start: self.start,
+                end: crate::work::ticks(),
+                work: Op::ALL
+                    .iter()
+                    .map(|&op| (op, work.get(op)))
+                    .filter(|&(_, count)| count != 0)
+                    .collect(),
+                spans: Span::ALL
+                    .iter()
+                    .map(|&span| (span, spans.ticks(span), spans.calls(span)))
+                    .filter(|&(_, _, calls)| calls != 0)
+                    .collect(),
+                gdi_before: self.handles.0,
+                gdi_after: gdi,
+                user_before: self.handles.1,
+                user_after: user,
+                peak_working_set: crate::native::peak_working_set(),
+                expectation: triples.join(" "),
+                passed,
+            },
+        )));
     }
-}
-
-fn json_str(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 impl Capture {

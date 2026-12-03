@@ -44,11 +44,15 @@ asset_manifest = "assets.json"
 
 AssetCatalog : Dict(Str, Str)
 
-TestOptions : { check : Bool, failure_screenshot : Bool, optimization : Optimization, skip_expects : Bool, stage_native : Bool, target : Str }
+TestOptions : { check : Bool, failure_screenshot : Bool, observe : Bool, optimization : Optimization, skip_expects : Bool, stage_native : Bool, target : Str }
+
+## `observe` is "" to leave recording alone, "1" for the default capture
+## path, or a capture path.
+DevOptions : { observe : Str, target : Str }
 
 RecordFormat : [Gif, Png]
 
-Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(Str), Test(TestOptions), Record(Str, RecordFormat, Str), Fuzz(Bool), Package(PackageOptions)]
+Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(DevOptions), Test(TestOptions), Record(Str, RecordFormat, Str), Fuzz(Bool), Package(PackageOptions)]
 
 ScaffoldFile : { path : Str, bytes : List(U8) }
 
@@ -70,7 +74,8 @@ release_scaffold = []
 main! : List(OsStr.OsStr) => Try({}, [Exit(I32)])
 main! = |raw_args| {
 	# Also accept invocation through Roc's argument separator.
-	args = if (raw_args.first() == Ok(OsStr.from_str("--"))) raw_args.drop_first(1) else raw_args
+	given = if (raw_args.first() == Ok(OsStr.from_str("--"))) raw_args.drop_first(1) else raw_args
+	args = if (given.first() == Ok(OsStr.from_str("dev"))) given.map(|arg| if (arg == OsStr.from_str("--observe")) OsStr.from_str(observe_default) else arg) else given
 	command = match Cli.parse_or_display_message(parser, args, OsStr.to_raw) {
 		Ok(found) => found
 		Err(Help(message)) | Err(Version(message)) => {
@@ -99,7 +104,7 @@ parser =
 				SubCmd.optional([
 					init_command,
 					build_command("build", "Build a Windows EXE and copy assets/.", |options| Build(options)),
-					SubCmd.finish(target_option, { name: "dev", description: "Launch a Roc dev build on Windows. Press Ctrl+R in the app to rebuild and relaunch.", mapper: |target| Dev(target) }),
+					dev_command,
 					test_command,
 					record_command,
 					fuzz_command,
@@ -139,6 +144,9 @@ description =
 	\\Set ROC_WINDOWS_PLATFORM_BUNDLE to a platform bundle URL and
 	\\ROC_WINDOWS_PLATFORM_SOURCE to the platform/main.roc it replaces to build
 	\\against a prebuilt bundle. Set ROC_WINDOWS_STRICT=1 to fail on warnings.
+	\\
+	\\Add --observe to dev or test to record the app's performance to a
+	\\SQLite capture. docs/observatory.adoc has the queries that read it.
 
 init_command : SubCmd.SubcommandParserConfig(Command)
 init_command =
@@ -164,12 +172,34 @@ build_command : Str, Str, (BuildOptions -> Command) -> SubCmd.SubcommandParserCo
 build_command = |name, summary, mapper|
 	SubCmd.finish({ target: target_option, optimization: shipping_profile_option }.Cli, { name, description: summary, mapper })
 
+## Weaver options either take a value or never do, so dev reads a bare
+## `--observe` as `--observe=1`, which ROC_HOST_OBSERVE reads as the
+## default path.
+observe_default = "--observe=1"
+
+dev_command : SubCmd.SubcommandParserConfig(Command)
+dev_command =
+	SubCmd.finish(
+		{
+			observe: Opt.maybe({
+				short: "",
+				long: "observe",
+				type: "path",
+				help: "Record the app's performance to an observatory capture: --observe for the default path under %LOCALAPPDATA%, or --observe=PATH. See docs/observatory.adoc.",
+				parser: |arg| arg.to_str().map_err(|_| InvalidUtf8),
+			}),
+			target: target_option,
+		}.Cli,
+		{ name: "dev", description: "Launch a Roc dev build on Windows. Press Ctrl+R in the app to rebuild and relaunch.", mapper: |{ observe, target }| Dev({ observe: observe ?? "", target }) },
+	)
+
 test_command : SubCmd.SubcommandParserConfig(Command)
 test_command =
 	SubCmd.finish(
 		{
 			check: Opt.flag({ short: "", long: "check", help: "Check source, expects and spec syntax without launching the app." }),
 			failure_screenshot: Opt.flag({ short: "", long: "screenshot-on-failure", help: "Capture the failed step's window under build/specs/ on Windows." }),
+			observe: Opt.flag({ short: "", long: "observe", help: "Record each spec run to observatory.db in its artifact directory under build/specs/. See docs/observatory.adoc." }),
 			optimization: profile_option(Dev, "Roc build optimization for the scenario executable. Use dev (default) for the fastest build, or size or speed."),
 			skip_expects: Opt.flag({ short: "", long: "skip-expects", help: "Skip Roc expects while still checking source and Win32 specs." }),
 			stage_native: Opt.flag({ short: "", long: "stage-native", help: "Build the scenario executable and write its plans for a separate Windows test runner. Requires --target." }),
@@ -268,7 +298,10 @@ package_command =
 		{ name: "package", description: "Build a Windows app and create an MSI installer or portable ZIP in dist/.", mapper: |options| Package(options) },
 	)
 
-parse_text = |args| Cli.parse_or_display_message(parser, args, |arg| Utf8(arg))
+parse_text = |args| {
+	given = if (args.first() == Ok("dev")) args.map(|arg| if (arg == "--observe") observe_default else arg) else args
+	Cli.parse_or_display_message(parser, given, |arg| Utf8(arg))
+}
 
 help_text =
 	match parse_text(["--help"]) {
@@ -282,7 +315,7 @@ execute! = |command|
 		Help => Stdout.line!(help_text)
 		Init(dir, source, simple) => init!(dir, source, simple)
 		Build(options) => build!(options).map_ok(|_| {})
-		Dev(target) => dev!(target)
+		Dev(options) => dev!(options)
 		Test(options) => test!(options)
 		Record(path, format, target) => record!(path, format, target)
 		Fuzz(check) => fuzz!(check)
@@ -302,22 +335,45 @@ windows_target! = || {
 ## Dev launches the app with the host's budget sentry on, which logs
 ## any sync whose native work is out of proportion to its change. Set
 ## ROC_HOST_BUDGET_SENTRY=0 to silence it. See docs/contributing.adoc.
-launch! = |{ dir, name, .. }| {
+## `observe` sets ROC_HOST_OBSERVE for the launch: "1" keeps a value the
+## environment already has, and "" leaves the environment alone. See
+## docs/observatory.adoc.
+launch! = |{ dir, name, .. }, observe| {
 	program = Path.absolute!(Path.utf8("${dir}/${name}.exe"))?
 	chosen = env!("ROC_HOST_BUDGET_SENTRY")
 	sentry = if (chosen.is_empty()) "1" else chosen
-	ran = Cmd.new(program.to_os_str()).cwd(Path.utf8(dir)).env("ROC_HOST_BUDGET_SENTRY", OsStr.from_str(sentry)).inherit_stdio().run!()?
+	base = Cmd.new(program.to_os_str()).cwd(Path.utf8(dir)).env("ROC_HOST_BUDGET_SENTRY", OsStr.from_str(sentry))
+	recording = if (observe == "1" and !env!("ROC_HOST_OBSERVE").is_empty()) "" else observe
+	cmd = if (recording.is_empty()) base else base.env("ROC_HOST_OBSERVE", OsStr.from_str(recording))
+	ran = cmd.inherit_stdio().run!()?
 	Ok(ran.status)
 }
 
-dev! : Str => Try({}, _)
-dev! = |requested| {
+## The capture path for a dev session's `launch`th launch. The host never
+## overwrites a capture, so each Ctrl+R relaunch records to its own file:
+## cap.db, then cap-2.db, cap-3.db and so on. The default path ("1") is
+## already unique per launch.
+observe_path : Str, U64 -> Str
+observe_path = |observe, launch|
+	if observe == "" or observe == "1" or launch < 2 {
+		observe
+	} else if observe.ends_with(".db") {
+		"${observe.drop_suffix(".db")}-${launch.to_str()}.db"
+	} else {
+		"${observe}-${launch.to_str()}"
+	}
+
+dev! : DevOptions => Try({}, _)
+dev! = |{ observe: requested_observe, target: requested }| {
 	own = windows_target!()
 	if (own.is_empty()) return Err(DevRequiresWindows)
 	target = if (requested.is_empty()) own else requested
+	# The app runs in its build directory, so a relative capture path is
+	# resolved against the directory dev was started in.
+	observe = if (requested_observe == "" or requested_observe == "1") requested_observe else Path.absolute!(Path.utf8(requested_observe))?.display()
 	ensure_dir!("build/dev")?
 	session = Env.create_temp_dir_in!(Path.utf8("build/dev"), ".windows-")?
-	outcome = dev_session!(target, session.display())
+	outcome = dev_session!(target, session.display(), observe)
 	match outcome {
 		Err(BuildRecovery(_)) => {}
 		_ => Path.delete_all!(session) ?? {}
@@ -325,11 +381,13 @@ dev! = |requested| {
 	outcome
 }
 
-dev_session! = |target, parent| {
+dev_session! = |target, parent, observe| {
 	var $built = dev_build!(target, parent)?
 	Stdout.line!("Press Ctrl+R in the app to rebuild and relaunch. Close the app to finish.")?
+	var $launches = 0.U64
 	while Bool.True {
-		status = launch!($built)?
+		$launches = $launches + 1
+		status = launch!($built, observe_path(observe, $launches))?
 		if (status != Exited(reload_exit)) return check_exit(status, "dev")
 		match dev_build!(target, parent) {
 			Ok(next) => {
@@ -445,7 +503,7 @@ test! = |options| {
 	program = spec_executable!(target, options.optimization)?
 	var $failed = 0.U64
 	for scenario in tests {
-		match run_scenario!(program, scenario, "", options.failure_screenshot) {
+		match run_scenario!(program, scenario, "", options.failure_screenshot, options.observe) {
 			Ok(output) => {
 				Stdout.line!("PASS ${scenario.path}")?
 				if !output.is_empty() {
@@ -482,7 +540,7 @@ record! = |path, format, requested| {
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
 	program = spec_executable!(target, Dev)?
-	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False) ? |detail| SpecProblem(path, detail)
+	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, Bool.False) ? |detail| SpecProblem(path, detail)
 	Stdout.line!("Recorded ${scenario.name} in ${output}.")
 }
 
@@ -501,8 +559,10 @@ read_scenario! = |path| {
 
 scenario_filename = |path| path.replace_each("\\", "/").split_on("/").last() ?? ""
 
-run_scenario! : Path.Path, Scenario, Str, Bool => Try(Str, Str)
-run_scenario! = |program, scenario, record_format, failure_screenshot| {
+## With `observe`, the run records to observatory.db in its artifact
+## directory; see docs/observatory.adoc.
+run_scenario! : Path.Path, Scenario, Str, Bool, Bool => Try(Str, Str)
+run_scenario! = |program, scenario, record_format, failure_screenshot, observe| {
 	ensure_dir!("build/specs") ? |issue| "Could not prepare build/specs: ${Str.inspect(issue)}"
 	name = scenario_filename(scenario.path)
 	stem = name.drop_suffix(".scm")
@@ -511,12 +571,14 @@ run_scenario! = |program, scenario, record_format, failure_screenshot| {
 	absolute = Path.absolute!(directory) ? |issue| "Could not resolve the artifact directory: ${Str.inspect(issue)}"
 	plan = absolute.join("plan.bin")
 	Path.write_bytes!(plan, spec_encode(scenario)) ? |issue| "Could not write the scenario plan: ${Str.inspect(issue)}"
-	result = Cmd.new(program.to_os_str())
+	base = Cmd.new(program.to_os_str())
 		.env("ROC_WINDOWS_SPEC", plan.to_os_str())
 		.env("ROC_WINDOWS_SPEC_OUT", absolute.to_os_str())
 		.env("ROC_WINDOWS_SPEC_FILE", OsStr.from_str(scenario.path))
 		.env("ROC_WINDOWS_SPEC_RECORD", OsStr.from_str(record_format))
 		.env("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT", OsStr.from_str(if (failure_screenshot) "1" else ""))
+	recorded = if (observe) base.env("ROC_HOST_OBSERVE", absolute.join("observatory.db").to_os_str()) else base
+	result = recorded
 		.stdin(Null)
 		.stdout(Capture)
 		.stderr(Capture)
@@ -2230,15 +2292,28 @@ expect parse_text(["build", "--target", "arm64mingw"]) == Ok(Build({ target: "ar
 expect parse_text(["build", "--profile=size"]) == Ok(Build({ target: "", optimization: Size }))
 expect parse_text(["build", "--profile=dev"]) == Ok(Build({ target: "", optimization: Dev }))
 expect parse_text(["run", "--target=x64mingw"]).is_err()
-expect parse_text(["dev"]) == Ok(Dev(""))
-expect parse_text(["dev", "--target=arm64mingw"]) == Ok(Dev("arm64mingw"))
-expect parse_text(["test"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.True, stage_native: Bool.False, target: "arm64mingw" }))
-expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.True, target: "arm64mingw" }))
-expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Speed, skip_expects: Bool.False, stage_native: Bool.True, target: "x64mingw" }))
+expect parse_text(["dev"]) == Ok(Dev({ observe: "", target: "" }))
+expect parse_text(["dev", "--target=arm64mingw"]) == Ok(Dev({ observe: "", target: "arm64mingw" }))
+expect parse_text(["dev", "--observe"]) == Ok(Dev({ observe: "1", target: "" }))
+expect parse_text(["dev", "--observe", "--target", "x64mingw"]) == Ok(Dev({ observe: "1", target: "x64mingw" }))
+expect parse_text(["dev", "--observe=build/cap.db"]) == Ok(Dev({ observe: "build/cap.db", target: "" }))
+expect {
+	match parse_text(["test", "--observe"]) {
+		Ok(Test(options)) => options.observe
+		_ => Bool.False
+	}
+}
+expect parse_text(["test", "--observe=build/cap.db"]).is_err()
+expect observe_path("C:/caps/cap.db", 1) == "C:/caps/cap.db"
+expect observe_path("C:/caps/cap.db", 3) == "C:/caps/cap-3.db"
+expect observe_path("1", 3) == "1"
+expect parse_text(["test"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.True, stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.True, target: "arm64mingw" }))
+expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Speed, skip_expects: Bool.False, stage_native: Bool.True, target: "x64mingw" }))
 expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record("tests/specs/demo.scm", Png, ""))
-expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.True, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
 expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record("tests/specs/demo.scm", Gif, "arm64mingw"))
 expect parse_text(["help"]) == Ok(Help)
 expect parse_text([]) == Ok(Help)

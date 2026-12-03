@@ -310,32 +310,38 @@ large the window grows.
 [#work-report]
 === Read the work report
 
-Set `ROC_HOST_WORK_REPORT=1` and each `expect-work` step appends one JSON
-object, on one line, to `work.txt` in the spec's artifacts directory. The
-line describes the step the `expect-work` checks:
+Run `roc windows.roc -- test --observe` and each spec run records to
+`observatory.db` in its artifacts directory under `build/specs/`. A
+scenario run records whenever `ROC_HOST_OBSERVE` is set. Each
+`expect-work` step, and the mount, adds one row to the capture's
+`spec_steps` table for the step the `expect-work` checks. See
+xref:observatory.adoc#observatory[Record and read performance] for the
+rest of the capture. From the repository root, list an example's steps
+with the query pack:
 
-[source,json]
+[source,powershell]
 ----
-{"v": 1, "work": {"set-window-pos": 0, "set-text": 6, ...}, "spans_us": {"turn": 234, "apply": 3, "sync": 181, "layout": 0, "arrange": 0, "paint": 0, "pump": 421}, "span_calls": {"turn": 6, ...}, "gdi_before": 10, "gdi_after": 10, "user_before": 21, "user_after": 21, "peak_working_set": 17211392, "roc_turns": 6, "command_bytes": 120, "raster_queued": 0, "raster_dropped": 0, "line": 11, "column": 5, "spec": "tests/specs/effects.scm", "test": "effects", "step": "tick-interval", "args": ["1000", "coalesced"]}
+sqlite3 -readonly -header -column examples/workers/build/specs/effects-1a2b/observatory.db ".read observatory/queries/spec_steps.sql"
 ----
 
 [cols="1,3",options="header"]
 |===
-|Field |Holds
+|Column |Holds
 
-|`v` |The format version, 1. A new field keeps the version; a changed one bumps it.
-|`work` |Every counter, including those at zero, by its `expect-work` name.
-|`spans_us`, `span_calls` |Microseconds in, and entries into, each timed span. See xref:contributing.adoc#time-the-host[Time the host's phases].
+|`spec`, `test` |The spec file (`ROC_WINDOWS_SPEC_FILE`, which `windows.roc test` sets) and the test's name.
+|`step`, `args`, `line`, `column` |The measured step's command, its plan arguments as a JSON array of strings, and its source position. The mount, before the first step, is step `mount` at line 0.
+|`start_ns`, `end_ns` |When the step began and when the `expect-work` checked it.
 |`gdi_before`, `gdi_after`, `user_before`, `user_after` |The process's GDI and USER handle counts from `GetGuiResources` as the step began and at the `expect-work`.
 |`peak_working_set` |The process's peak working set in bytes so far.
-|`roc_turns`, `command_bytes`, `raster_queued`, `raster_dropped` |Copies of the `roc-turn`, `command-bytes`, `raster-queued` and `raster-dropped` counters.
-|`line`, `column`, `step`, `args` |The measured step's source position, command and plan arguments. The mount, before the first step, is `"step": "mount"` at line 0.
-|`spec`, `test` |The spec file (`ROC_WINDOWS_SPEC_FILE`, which `windows.roc test` sets) and the test's name.
+|`expectation`, `passed` |The `expect-work` bounds and whether they held.
 |===
 
-Identity fields come last, so a reader can take the numbers without a
-JSON parser. The verify mode's work and time are left out, as they are
-from `expect-work`.
+`spec_step_work` holds the step's non-zero counters, one row per
+`(step_id, op)` with the `expect-work` name and count, including
+`roc-turn`, `command-bytes`, `raster-queued` and `raster-dropped`.
+`spec_step_spans` holds each timed span's `total_ns` and `calls`. See
+xref:contributing.adoc#time-the-host[Time the host's phases]. The verify
+mode's work and time are left out, as they are from `expect-work`.
 
 Set `ROC_WINDOWS_SPEC_VERIFY=fresh` to compare every step's windows with a
 fresh mount of the same tree. See

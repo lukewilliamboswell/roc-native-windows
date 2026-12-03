@@ -1379,7 +1379,7 @@ mod tests {
             assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
             total
         });
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("plan visits: {points:?}");
         }
     }

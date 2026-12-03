@@ -28,10 +28,12 @@ use windows_sys::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::clipboard;
+use crate::observe::{self, Detail, EffectEvent};
 use crate::regional::{self, Snapshot};
 use crate::spec::effects::{self as spec_effects, Simulated};
 use crate::spec::plan::valid_file_name;
 use crate::wire::{Declarations, Reader, service_answer};
+use crate::work::{self, Span};
 use crate::{Event, Result};
 
 pub(crate) use files::{register_handle_box, released_box};
@@ -45,6 +47,8 @@ const REFRESH_FAILED: u16 = 7;
 /// The upper bound on jobs admitted at once. Live apps reserve one core for
 /// the Win32 UI thread; specs can set an explicit `worker_limit` up to this cap.
 const WORKER_LIMIT: usize = 32;
+/// The effect kind of a Roc worker job.
+const WORKER_KIND: u16 = 8;
 
 fn default_worker_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
@@ -492,6 +496,7 @@ struct WorkOptions {
 
 struct Queued {
     id: u32,
+    kind: u16,
     cancelled: Arc<Stop>,
     options: WorkOptions,
     run: Job,
@@ -607,6 +612,12 @@ pub(crate) struct Effects {
     /// suppress its delivery and discard any minted handles when it returns.
     active_modal_ask: Option<(u32, bool)>,
     spec: Option<SpecState>,
+    /// The request `start` is serving, `(id, kind)`, so `spawn` knows the
+    /// kind and `answer` can tell a synchronous answer for the observatory.
+    request: Option<(u32, u16)>,
+    /// Effect kinds by id, kept only while the observatory records, for
+    /// the lifecycle rows written after `start` returns.
+    kinds: HashMap<u32, u16>,
 }
 
 impl Effects {
@@ -635,6 +646,8 @@ impl Effects {
             queued: VecDeque::new(),
             active_modal_ask: None,
             spec: None,
+            request: None,
+            kinds: HashMap::new(),
         })
     }
 
@@ -709,6 +722,10 @@ impl Effects {
     }
 
     pub(crate) fn send_simulated(&self, (id, payload): (u32, Vec<u8>)) {
+        if observe::admits(Detail::Standard) {
+            let kind = self.kinds.get(&id).copied().unwrap_or(0);
+            note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
+        }
         self.answer(id, payload);
     }
 
@@ -718,6 +735,10 @@ impl Effects {
             .as_mut()
             .and_then(|spec| spec.simulated.next_timeout())
         {
+            if observe::admits(Detail::Standard) {
+                let kind = self.kinds.get(&id).copied().unwrap_or(0);
+                note(id, kind, EffectEvent::TimedOut, 0, "timed-out");
+            }
             self.answer(id, service_answer(true, 7, 0, &[]));
             true
         } else {
@@ -760,10 +781,19 @@ impl Effects {
             if now < timer.next {
                 return true;
             }
-            let payload = match regional::unix_ms(SystemTime::now()) {
-                Ok(timestamp) => crate::wire::timer_tick(timestamp, timer.recurring),
-                Err(_) => service_answer(true, REFRESH_FAILED, 0, &[]),
+            let (payload, outcome) = match regional::unix_ms(SystemTime::now()) {
+                Ok(timestamp) => (crate::wire::timer_tick(timestamp, timer.recurring), "ok"),
+                Err(_) => (service_answer(true, REFRESH_FAILED, 0, &[]), "error"),
             };
+            // A timer runs on no worker: each firing completes it.
+            let kind = if timer.recurring { 4 } else { 3 };
+            note(
+                id,
+                kind,
+                EffectEvent::Completed,
+                payload.len() as u64,
+                outcome,
+            );
             answers.push((id, payload));
             timer.next = now + timer.interval;
             timer.recurring
@@ -775,6 +805,10 @@ impl Effects {
             {
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
+                if observe::admits(Detail::Standard) {
+                    let kind = self.kinds.get(&id).copied().unwrap_or(0);
+                    note(id, kind, EffectEvent::TimedOut, 0, "timed-out");
+                }
                 if flight.delivers {
                     answers.push((id, service_answer(true, tag, 0, &[])));
                 }
@@ -786,6 +820,7 @@ impl Effects {
         if timed_out {
             self.queued
                 .retain(|queued| !queued.cancelled.load(Ordering::Acquire));
+            self.note_queue();
         }
         files::collect_released();
         let save_errors = self.drain_save_errors();
@@ -920,6 +955,13 @@ impl Effects {
     }
 
     fn answer(&self, id: u32, payload: Vec<u8>) {
+        // `start` answered without a job: the request is complete.
+        if observe::admits(Detail::Standard)
+            && let Some((request, kind)) = self.request
+            && request == id
+        {
+            note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
+        }
         let _ = self.send.send(Event::Turn {
             node: EFFECT_NODE,
             handler: id,
@@ -933,9 +975,24 @@ impl Effects {
         options: WorkOptions,
         run: impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static,
     ) {
+        // From here the job, not `answer`, reports how the request ends.
+        let kind = match self.request.take() {
+            Some((request, kind)) if request == id => kind,
+            other => {
+                self.request = other;
+                0
+            }
+        };
         // Production and specs admit the same way: jobs past the pool size
         // wait in a bounded queue, and only a full queue refuses.
         if self.queued.len() >= MAX_QUEUED {
+            note(
+                id,
+                kind,
+                EffectEvent::Completed,
+                options.unavailable.len() as u64,
+                "refused",
+            );
             self.answer(id, options.unavailable);
             return;
         }
@@ -957,16 +1014,34 @@ impl Effects {
         );
         self.queued.push_back(Queued {
             id,
+            kind,
             cancelled,
             options,
             run: Box::new(run),
         });
+        note(id, kind, EffectEvent::Queued, 0, "");
         self.start_queued();
+    }
+
+    /// Publish the queue depth for the observatory's samples.
+    #[inline]
+    fn note_queue(&self) {
+        observe::GAUGES
+            .effects_queued
+            .store(self.queued.len() as u64, Ordering::Relaxed);
+    }
+
+    /// The kind of effect `id`, while the observatory records and `id`
+    /// was requested during the session. The UI thread uses it for the
+    /// `delivered` row of an answer turn.
+    pub(crate) fn kind_of(&self, id: u32) -> Option<u16> {
+        self.kinds.get(&id).copied()
     }
 
     fn start_queued(&mut self) {
         struct WorkerGuard {
             id: u32,
+            kind: u16,
             token: Arc<Stop>,
             admitted: Arc<AtomicUsize>,
             running: Arc<AtomicUsize>,
@@ -979,14 +1054,27 @@ impl Effects {
                 if let Some(unavailable) = self.unavailable.take()
                     && !self.token.load(Ordering::Acquire)
                 {
+                    note(
+                        self.id,
+                        self.kind,
+                        EffectEvent::Completed,
+                        unavailable.len() as u64,
+                        "unavailable",
+                    );
                     let _ = self.sender.send((
                         self.id,
                         Arc::clone(&self.token),
                         Outcome::Bytes(unavailable),
                     ));
                 }
+                // Before the job counts as finished, so `work_done` means
+                // its records have reached the writer.
+                observe::flush_thread();
                 self.token.release(&self.admitted);
-                self.running.fetch_sub(1, Ordering::Release);
+                let running = self.running.fetch_sub(1, Ordering::Release) - 1;
+                observe::GAUGES
+                    .workers_running
+                    .store(running as u64, Ordering::Relaxed);
                 // The pump may have stopped its timer while idle.
                 crate::win32::wake_pump();
             }
@@ -1001,6 +1089,7 @@ impl Effects {
         {
             let Some(Queued {
                 id,
+                kind,
                 cancelled,
                 options,
                 run,
@@ -1011,7 +1100,10 @@ impl Effects {
             if cancelled.load(Ordering::Acquire) {
                 continue;
             }
-            self.running.fetch_add(1, Ordering::Relaxed);
+            let running = self.running.fetch_add(1, Ordering::Relaxed) + 1;
+            observe::GAUGES
+                .workers_running
+                .store(running as u64, Ordering::Relaxed);
             self.admitted.fetch_add(1, Ordering::AcqRel);
             cancelled.slot.store(true, Ordering::Release);
             let running = Arc::clone(&self.running);
@@ -1026,6 +1118,7 @@ impl Effects {
                     lower_worker_thread_priority();
                     let mut guard = WorkerGuard {
                         id,
+                        kind,
                         token,
                         admitted,
                         running,
@@ -1033,8 +1126,25 @@ impl Effects {
                         unavailable: Some(fallback),
                     };
                     if !guard.token.load(Ordering::Acquire) {
+                        // Allocations on this thread belong to this job.
+                        let job = if observe::on() { observe::next_id() } else { 0 };
+                        let outer = observe::set_current_turn(job);
+                        note(id, kind, EffectEvent::Started, 0, "");
+                        let span = if kind == WORKER_KIND {
+                            Span::RocWork
+                        } else {
+                            Span::EffectJob
+                        };
+                        let timed = work::span_with(span, u64::from(id));
                         let outcome = run(&guard.token, &|payload| {
                             if !guard.token.load(Ordering::Acquire) {
+                                note(
+                                    guard.id,
+                                    guard.kind,
+                                    EffectEvent::Progress,
+                                    payload.len() as u64,
+                                    "",
+                                );
                                 let _ = guard.sender.send((
                                     guard.id,
                                     Arc::clone(&guard.token),
@@ -1043,17 +1153,40 @@ impl Effects {
                                 crate::win32::wake_pump();
                             }
                         });
+                        drop(timed);
                         guard.unavailable = None;
+                        note(
+                            id,
+                            kind,
+                            EffectEvent::Completed,
+                            outcome.bytes(),
+                            if guard.token.load(Ordering::Acquire) {
+                                "cancelled"
+                            } else {
+                                "ok"
+                            },
+                        );
                         let _ = guard
                             .sender
                             .send((guard.id, Arc::clone(&guard.token), outcome));
+                        observe::set_current_turn(outer);
                     } else {
                         guard.unavailable = None;
                     }
                 })
                 .is_err()
             {
-                self.running.fetch_sub(1, Ordering::Relaxed);
+                let running = self.running.fetch_sub(1, Ordering::Relaxed) - 1;
+                observe::GAUGES
+                    .workers_running
+                    .store(running as u64, Ordering::Relaxed);
+                note(
+                    id,
+                    kind,
+                    EffectEvent::Completed,
+                    options.unavailable.len() as u64,
+                    "unavailable",
+                );
                 cancelled.release(&self.admitted);
                 if self
                     .flights
@@ -1064,6 +1197,7 @@ impl Effects {
                 }
             }
         }
+        self.note_queue();
     }
 
     pub(crate) fn cancel(&mut self, id: u32) {
@@ -1072,10 +1206,19 @@ impl Effects {
         {
             *cancelled = true;
         }
-        if let Some(spec) = &mut self.spec {
+        let simulated = if let Some(spec) = &mut self.spec {
             spec.simulated.cancel(id);
+            true
+        } else {
+            false
+        };
+        let timer = self.timers.remove(&id);
+        if observe::admits(Detail::Standard)
+            && (simulated || timer.is_some() || self.flights.contains_key(&id))
+        {
+            let kind = self.kinds.remove(&id).unwrap_or(0);
+            note(id, kind, EffectEvent::Cancelled, 0, "");
         }
-        self.timers.remove(&id);
         if let Some(flight) = self.flights.get_mut(&id) {
             if flight.finish_on_cancel {
                 flight.delivers = false;
@@ -1095,7 +1238,50 @@ impl Effects {
         }
     }
 
+    /// Start effect `id` of `kind` (opcode 32 in `apply`).
     pub(crate) fn start(
+        &mut self,
+        id: u32,
+        kind: u16,
+        progress_ms: u32,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<()> {
+        if observe::admits(Detail::Standard) {
+            note(
+                id,
+                kind,
+                EffectEvent::Requested,
+                reader.rest().len() as u64,
+                "",
+            );
+            self.remember_kind(id, kind);
+        }
+        self.request = Some((id, kind));
+        let started = self.start_kind(id, kind, progress_ms, handles, reader);
+        self.request = None;
+        started
+    }
+
+    /// Keep `kind` for the lifecycle rows written after `start`, dropping
+    /// finished effects' kinds once the table grows.
+    #[cold]
+    fn remember_kind(&mut self, id: u32, kind: u16) {
+        /// Effects in flight stay; the newest finished ones stay too, for
+        /// the delivery of their answers.
+        const KEEP: usize = 1024;
+        if self.kinds.len() >= 4 * KEEP {
+            let (flights, timers) = (&self.flights, &self.timers);
+            self.kinds.retain(|&known, _| {
+                id.wrapping_sub(known) < KEEP as u32
+                    || flights.contains_key(&known)
+                    || timers.contains_key(&known)
+            });
+        }
+        self.kinds.insert(id, kind);
+    }
+
+    fn start_kind(
         &mut self,
         id: u32,
         kind: u16,
@@ -1200,7 +1386,7 @@ impl Effects {
                 clipboard::request(reader)?;
                 self.answer(id, service_answer(true, 24, 0, &[1]));
             }
-            8 => {
+            WORKER_KIND => {
                 let order = workers::Order::read(handles, reader)?;
                 let Some(run) = WORKER_RUN.get() else {
                     self.answer(id, service_answer(true, 11, 0, &[1]));
@@ -1898,7 +2084,12 @@ impl Effects {
         let spawned = std::thread::Builder::new()
             .name("roc-save".into())
             .spawn(move || {
-                if let Err(error) = job() {
+                let saved = {
+                    let _span = work::span(Span::SaveJob);
+                    job()
+                };
+                observe::flush_thread();
+                if let Err(error) = saved {
                     let _ = failed.send((owner, error));
                 }
                 saving.fetch_sub(1, Ordering::AcqRel);
@@ -1995,6 +2186,40 @@ pub(crate) fn resolve_raster(
         .ok_or_else(|| "expected a raster capability".into())
 }
 
+/// Record one lifecycle event of effect `id`, if the observatory records
+/// effects. On a worker thread the turn is the job's id.
+#[inline]
+fn note(id: u32, kind: u16, event: EffectEvent, bytes: u64, outcome: &'static str) {
+    if observe::admits(Detail::Standard) {
+        observe::emit(observe::Record::Effect(observe::Effect {
+            effect_id: id,
+            kind,
+            event,
+            at: work::ticks(),
+            bytes,
+            outcome,
+            turn: observe::current_turn(),
+        }));
+    }
+}
+
+impl Outcome {
+    /// The size of the answer, for the observatory: the payload or the
+    /// worker's output, and pixel bytes for a decoded image.
+    fn bytes(&self) -> u64 {
+        match self {
+            Outcome::Bytes(payload) | Outcome::Progress(payload) => payload.len() as u64,
+            Outcome::Work { output, .. } => output.len() as u64,
+            Outcome::Raster(pixels) => pixels.bgra.len() as u64,
+            Outcome::Folder { .. }
+            | Outcome::FolderEntries { .. }
+            | Outcome::FolderOpen { .. }
+            | Outcome::Entry { .. }
+            | Outcome::FolderWrite { .. } => 0,
+        }
+    }
+}
+
 fn storage_error(error: io::Error) -> String {
     format!("could not update local storage: {error}")
 }
@@ -2079,6 +2304,122 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         answers
+    }
+
+    #[test]
+    fn the_observatory_records_effect_lifecycles_and_job_spans() {
+        use crate::observe::sqlite::{self, Db};
+        let _session = crate::observe::tests::session_lock();
+        if let Err(error) = sqlite::available() {
+            eprintln!("skipping: {error}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("roc-effects-observe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.db");
+        observe::start(observe::Config::new(path.clone(), Detail::Standard)).unwrap();
+
+        // Ids no other test uses, since every thread records while the
+        // session runs.
+        const CLOCK: u32 = 7_000_001;
+        const REGIONAL: u32 = 7_000_002;
+        const TIMER: u32 = 7_000_003;
+        const INTERVAL: u32 = 7_000_004;
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        let none = &mut Reader::new(&[]);
+        effects.start(CLOCK, 42, 0, &[], none).unwrap();
+        effects.start(REGIONAL, 43, 0, &[], none).unwrap();
+        let delay = 5u32.to_le_bytes();
+        effects
+            .start(TIMER, 3, 0, &[], &mut Reader::new(&delay))
+            .unwrap();
+        let delay = 60_000u32.to_le_bytes();
+        effects
+            .start(INTERVAL, 4, 0, &[], &mut Reader::new(&delay))
+            .unwrap();
+        assert_eq!(effects.kind_of(REGIONAL), Some(43));
+        effects.cancel(INTERVAL);
+        let answered = answers(&mut effects, &receive, 3);
+        assert_eq!(
+            answered.keys().copied().collect::<Vec<_>>(),
+            vec![CLOCK, REGIONAL, TIMER]
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effects.work_done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(effects.work_done());
+        drop(effects);
+        observe::flush_thread();
+        observe::stop(observe::Ending::Normal);
+
+        let db = Db::open(&path, sqlite::OPEN_READWRITE).unwrap();
+        let rows = |sql: &str, columns| db.query_rows(sql, columns).unwrap();
+        let events = |id: u32| {
+            rows(
+                &format!(
+                    "SELECT e.event, e.kind, t.name, e.outcome, e.turn_id, e.bytes                      FROM effects AS e JOIN threads AS t ON t.id = e.thread_id                      WHERE e.effect_id = {id} ORDER BY e.ts_ns, e.id"
+                ),
+                6,
+            )
+        };
+        let field = |row: &Vec<Option<String>>, at: usize| row[at].clone().unwrap_or_default();
+        let names = |id: u32| {
+            events(id)
+                .iter()
+                .map(|row| field(row, 0))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(names(CLOCK), ["requested", "completed"]);
+        assert_eq!(
+            names(REGIONAL),
+            ["requested", "queued", "started", "completed"]
+        );
+        assert_eq!(names(TIMER), ["requested", "completed"]);
+        assert_eq!(names(INTERVAL), ["requested", "cancelled"]);
+        let regional = events(REGIONAL);
+        assert!(regional.iter().all(|row| field(row, 1) == "43"));
+        let ui = field(&regional[0], 2);
+        assert_eq!(
+            field(&regional[1], 2),
+            ui,
+            "queued on the requesting thread"
+        );
+        assert_eq!(field(&regional[2], 2), "roc-effect", "started on a worker");
+        assert_eq!(
+            field(&regional[3], 2),
+            "roc-effect",
+            "completed on a worker"
+        );
+        assert_ne!(ui, "roc-effect");
+        assert_eq!(field(&regional[3], 3), "ok");
+        assert!(field(&regional[3], 5).parse::<u64>().unwrap() > 0);
+        let job = field(&regional[2], 4);
+        assert_ne!(job, "0", "the job has its own id");
+        assert_eq!(field(&regional[3], 4), job);
+        assert_eq!(field(&events(CLOCK)[1], 3), "ok");
+        assert_eq!(field(&events(INTERVAL)[1], 1), "4");
+
+        let spans = rows(
+            &format!(
+                "SELECT t.name, s.depth, s.end_ns >= s.start_ns FROM spans AS s                  JOIN threads AS t ON t.id = s.thread_id                  WHERE s.span = 'effect-job' AND s.arg = {REGIONAL}"
+            ),
+            3,
+        );
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(
+            spans[0],
+            [
+                Some("roc-effect".into()),
+                Some("0".into()),
+                Some("1".into())
+            ]
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // effects-1: before the fix a cancelled job kept its slot until its

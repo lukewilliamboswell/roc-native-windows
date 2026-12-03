@@ -313,7 +313,7 @@ impl TestHost {
 
     fn finish(&mut self, work: Work) -> Work {
         self.trace = work::take_trace();
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("work: {work}");
         }
         work
