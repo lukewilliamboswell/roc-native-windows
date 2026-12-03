@@ -31,8 +31,9 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(100);
 /// A started writer, for `stop` to signal and join.
 pub(crate) struct Running {
     pub(crate) thread: JoinHandle<()>,
-    /// Signalled when the capture is finalized.
-    pub(crate) done: Receiver<()>,
+    /// Signalled when the capture is finalized, with its summary when the
+    /// capture could be read back.
+    pub(crate) done: Receiver<Option<String>>,
     pub(crate) id: ThreadId,
 }
 
@@ -53,8 +54,8 @@ pub(crate) fn spawn(config: Config, shared: Arc<Shared>) -> Result<Running, Stri
                 }
             };
             let _ = ready_tx.send(Ok(()));
-            writer.run();
-            let _ = done_tx.send(());
+            let summary = writer.run();
+            let _ = done_tx.send(summary);
         })
         .map_err(|error| format!("start the writer thread: {error}"))?;
     let id = thread.thread().id();
@@ -593,7 +594,7 @@ impl Writer {
         super::halt();
     }
 
-    fn run(mut self) {
+    fn run(mut self) -> Option<String> {
         let mut last_sample: Option<Instant> = None;
         loop {
             let waited = Instant::now();
@@ -601,8 +602,7 @@ impl Writer {
             let woke = Instant::now();
             self.idle += woke - waited;
             if let Some(stop) = stop {
-                self.finish(chunks, stop);
-                return;
+                return self.finish(chunks, stop);
             }
             let sample = last_sample.is_none_or(|last| woke - last >= SAMPLE_EVERY);
             if sample {
@@ -1052,7 +1052,7 @@ impl Writer {
     }
 
     /// Drain the last chunks and finalize the capture.
-    fn finish(mut self, chunks: Vec<Chunk>, stop: Stop) {
+    fn finish(mut self, chunks: Vec<Chunk>, stop: Stop) -> Option<String> {
         let started = Instant::now();
         let mut chunks = chunks;
         chunks.extend(self.shared.close());
@@ -1061,6 +1061,7 @@ impl Writer {
             self.fail(error);
         }
         self.active += started.elapsed();
+        super::summary::summarize(&self.db).ok()
     }
 
     fn finalize(&mut self, stop: Stop) -> Result<(), String> {

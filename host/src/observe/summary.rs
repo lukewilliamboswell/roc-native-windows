@@ -1,0 +1,344 @@
+//! The short report printed to stderr when a capture is saved: where it
+//! is, whether it is complete, a timing table, and the few facts most
+//! worth chasing, so a recording says something useful before anyone
+//! opens the query pack. Every figure is read back from the capture, so it
+//! agrees with what the queries report.
+
+use super::sqlite::Db;
+
+/// Summarize a finalized capture.
+pub(crate) fn summarize(db: &Db) -> Result<String, String> {
+    let q = Query(db);
+    let mut out = Report::default();
+
+    out.line("roc-native-windows: observatory capture saved");
+    out.field("file", q.meta("path")?);
+
+    let session_ns = q.int(
+        "SELECT max(x) FROM (SELECT max(ts_ns) AS x FROM samples \
+         UNION ALL SELECT max(end_ns) FROM ticks UNION ALL SELECT max(end_ns) FROM spans)",
+    )?;
+    out.field(
+        "recorded",
+        format!(
+            "{:.1} s, {} detail, {} rows, {:.1} MiB",
+            session_ns as f64 / 1e9,
+            q.meta("detail_effective")?,
+            thousands(q.int("SELECT rows_written FROM recorder_health WHERE id = 1")?),
+            q.int("SELECT output_bytes FROM recorder_health WHERE id = 1")? as f64
+                / (1024.0 * 1024.0),
+        ),
+    );
+    out.field("status", status(&q)?);
+
+    out.blank();
+    out.line(format!(
+        "  {:<8}{:>8}{:>11}{:>11}{:>11}",
+        "", "count", "p50", "p95", "max"
+    ));
+    for (label, table, filter) in [
+        ("tick", "ticks", ""),
+        ("turn", "turns", ""),
+        ("sync", "syncs", ""),
+        ("paint", "spans", "WHERE span = 'paint'"),
+    ] {
+        let count = q.int(&format!("SELECT count(*) FROM {table} {filter}"))?;
+        if count == 0 {
+            continue;
+        }
+        let rank = |p: f64| q.duration_at(table, filter, count, p);
+        out.line(format!(
+            "  {label:<8}{:>8}{:>11}{:>11}{:>11}",
+            thousands(count),
+            ms(rank(0.50)?),
+            ms(rank(0.95)?),
+            ms(rank(1.0)?)
+        ));
+    }
+
+    out.blank();
+    if let Some(row) = q.row(
+        "SELECT kind, node, handler, effect_id, end_ns - start_ns FROM turns \
+         WHERE kind <> 'mount' ORDER BY end_ns - start_ns DESC LIMIT 1",
+        5,
+    )? {
+        let effect_kind = q.int(&format!(
+            "SELECT kind FROM effects WHERE effect_id = {} AND kind <> 0 LIMIT 1",
+            num(&row[3])
+        ))?;
+        out.field(
+            "slowest turn",
+            format!(
+                "{}  {}",
+                ms(num(&row[4])),
+                describe_turn(&text(&row[0]), num(&row[1]), num(&row[2]), effect_kind)
+            ),
+        );
+    }
+    if let Some(row) = q.row(
+        "SELECT end_ns - start_ns, changed + structure + removed FROM syncs \
+         ORDER BY end_ns - start_ns DESC LIMIT 1",
+        2,
+    )? {
+        out.field(
+            "slowest sync",
+            format!(
+                "{}  {} nodes changed",
+                ms(num(&row[0])),
+                thousands(num(&row[1]))
+            ),
+        );
+    }
+    let effects = q.rows(
+        "SELECT kind, count(DISTINCT effect_id) FROM effects \
+         WHERE event = 'requested' GROUP BY kind ORDER BY 2 DESC",
+        2,
+    )?;
+    if !effects.is_empty() {
+        let total: i64 = effects.iter().map(|row| num(&row[1])).sum();
+        let mut parts: Vec<String> = effects
+            .iter()
+            .take(3)
+            .map(|row| format!("{} {}", num(&row[1]), effect_name(num(&row[0]))))
+            .collect();
+        let rest: i64 = effects.iter().skip(3).map(|row| num(&row[1])).sum();
+        if rest > 0 {
+            parts.push(format!("{rest} other"));
+        }
+        let mut line = format!("{} ({})", thousands(total), parts.join(", "));
+        for (event, label) in [("cancelled", "cancelled"), ("timed-out", "timed out")] {
+            let n = q.int(&format!(
+                "SELECT count(DISTINCT effect_id) FROM effects WHERE event = '{event}'"
+            ))?;
+            if n > 0 {
+                line.push_str(&format!(", {n} {label}"));
+            }
+        }
+        out.field("effects", line);
+    }
+    let findings = q.rows(
+        "SELECT kind, coalesce(op, ''), count(*) FROM findings GROUP BY 1, 2 ORDER BY 3 DESC",
+        3,
+    )?;
+    if !findings.is_empty() {
+        let total: i64 = findings.iter().map(|row| num(&row[2])).sum();
+        let parts: Vec<String> = findings
+            .iter()
+            .map(|row| match (text(&row[0]).as_str(), text(&row[1])) {
+                ("per-node", op) => format!("{} {op} per node", num(&row[2])),
+                ("whole-redraw", _) => format!("{} whole redraw", num(&row[2])),
+                (_, _) => format!("{} over a frame", num(&row[2])),
+            })
+            .collect();
+        out.field(
+            "sentry",
+            format!("{} findings ({})", thousands(total), parts.join(", ")),
+        );
+    }
+    if let Some(row) = q.row(
+        "SELECT max(private_bytes), max(gdi_handles), max(user_handles) FROM samples",
+        3,
+    )? && row[0].is_some()
+    {
+        let roc = q.int("SELECT max(peak_live_bytes) FROM ticks")?;
+        let mut line = format!("peak {} private", mib(num(&row[0])));
+        if roc > 0 {
+            line.push_str(&format!(", {} Roc heap", mib(roc)));
+        }
+        line.push_str(&format!("; GDI {}, USER {}", num(&row[1]), num(&row[2])));
+        out.field("memory", line);
+    }
+    let logs = q.int("SELECT count(*) FROM logs")?;
+    if logs > 0 {
+        let noun = if logs == 1 { "line" } else { "lines" };
+        out.field(
+            "logs",
+            format!("{logs} {noun} of dbg, expect or crash output"),
+        );
+    }
+
+    out.blank();
+    out.line("  Query it with observatory/queries; see docs/observatory.adoc.");
+    Ok(out.0.join("\n"))
+}
+
+/// `complete`, or what makes the capture incomplete.
+fn status(q: &Query) -> Result<String, String> {
+    let state = q.meta("final_state")?;
+    let lost = q.rows(
+        "SELECT family, sum(lost) FROM gaps GROUP BY family ORDER BY 2 DESC",
+        2,
+    )?;
+    let total: i64 = lost.iter().map(|row| num(&row[1])).sum();
+    if total == 0 {
+        return Ok(state.replace('_', " "));
+    }
+    let families: Vec<String> = lost.iter().map(|row| text(&row[0])).collect();
+    Ok(format!(
+        "{}, {} {} lost ({})",
+        state.replace('_', " "),
+        thousands(total),
+        if total == 1 { "record" } else { "records" },
+        families.join(", ")
+    ))
+}
+
+fn describe_turn(kind: &str, node: i64, handler: i64, effect_kind: i64) -> String {
+    match kind {
+        "effect-answer" => format!("answer to effect {handler} ({})", effect_name(effect_kind)),
+        "event" => format!("event on node {node}, handler {handler}"),
+        "files" => format!("files dropped on node {node}, handler {handler}"),
+        "opportunity" => "idle opportunity".into(),
+        "private" => "host bookkeeping turn".into(),
+        other => other.into(),
+    }
+}
+
+/// The effect kinds the host serves, by the number `Effects::start` sees.
+fn effect_name(kind: i64) -> String {
+    match kind {
+        1 => "HTTP",
+        3 => "timer",
+        4 => "interval",
+        8 => "Roc worker",
+        11 | 13 | 14 => "file",
+        19 => "clipboard",
+        21 => "random",
+        22 => "environment",
+        40 | 47 => "folder list",
+        41 => "image decode",
+        42 => "clock",
+        43 => "regional",
+        44 => "timestamp format",
+        45 | 46 => "folder write",
+        48 => "file path",
+        49 => "bookmark",
+        50 => "open bookmark",
+        51 => "open folder",
+        52 => "open file",
+        0 => "unknown kind",
+        other => return format!("kind {other}"),
+    }
+    .into()
+}
+
+struct Query<'a>(&'a Db);
+
+impl Query<'_> {
+    fn rows(&self, sql: &str, columns: usize) -> Result<Vec<Vec<Option<String>>>, String> {
+        self.0.query_rows(sql, columns)
+    }
+
+    fn row(&self, sql: &str, columns: usize) -> Result<Option<Vec<Option<String>>>, String> {
+        Ok(self.rows(sql, columns)?.into_iter().next())
+    }
+
+    fn int(&self, sql: &str) -> Result<i64, String> {
+        Ok(self.0.query_i64(sql)?.unwrap_or(0))
+    }
+
+    fn meta(&self, key: &str) -> Result<String, String> {
+        Ok(self
+            .row(
+                &format!("SELECT value FROM metadata WHERE key = '{key}'"),
+                1,
+            )?
+            .and_then(|row| row.into_iter().next().flatten())
+            .unwrap_or_default())
+    }
+
+    /// The nearest-rank `p` duration of `count` rows: the smallest value
+    /// with at least that share of the rows at or below it.
+    fn duration_at(&self, table: &str, filter: &str, count: i64, p: f64) -> Result<i64, String> {
+        let offset = ((p * count as f64).ceil() as i64 - 1).clamp(0, count - 1);
+        self.int(&format!(
+            "SELECT end_ns - start_ns FROM {table} {filter} \
+             ORDER BY end_ns - start_ns LIMIT 1 OFFSET {offset}"
+        ))
+    }
+}
+
+#[derive(Default)]
+struct Report(Vec<String>);
+
+impl Report {
+    fn line(&mut self, text: impl Into<String>) {
+        self.0.push(text.into());
+    }
+
+    fn field(&mut self, label: &str, value: impl Into<String>) {
+        self.0.push(format!("  {label:<14}{}", value.into()));
+    }
+
+    fn blank(&mut self) {
+        if self.0.last().is_some_and(|last| !last.is_empty()) {
+            self.0.push(String::new());
+        }
+    }
+}
+
+fn text(cell: &Option<String>) -> String {
+    cell.clone().unwrap_or_default()
+}
+
+fn num(cell: &Option<String>) -> i64 {
+    cell.as_deref()
+        .and_then(|cell| cell.parse::<f64>().ok())
+        .unwrap_or(0.0) as i64
+}
+
+fn ms(ns: i64) -> String {
+    format!("{:.2} ms", ns as f64 / 1e6)
+}
+
+fn mib(bytes: i64) -> String {
+    format!("{} MiB", thousands(bytes / (1024 * 1024)))
+}
+
+/// `12345` as `12,345`.
+fn thousands(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ROC_HOST_TEST_SUMMARY=<capture.db> cargo test summary_of -- --nocapture`
+    /// prints the summary of an existing capture.
+    #[test]
+    fn summary_of_a_named_capture() {
+        let Some(path) = std::env::var_os("ROC_HOST_TEST_SUMMARY") else {
+            return;
+        };
+        let db = Db::open(
+            std::path::Path::new(&path),
+            super::super::sqlite::OPEN_READONLY,
+        )
+        .unwrap();
+        eprintln!("{}", summarize(&db).unwrap());
+    }
+
+    #[test]
+    fn numbers_read_well() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(26018), "26,018");
+        assert_eq!(thousands(1234567), "1,234,567");
+        assert_eq!(ms(67_050_000), "67.05 ms");
+        assert_eq!(mib(1_758_000_000), "1,676 MiB");
+        assert_eq!(
+            describe_turn("effect-answer", 4294967295, 10, 8),
+            "answer to effect 10 (Roc worker)"
+        );
+        assert_eq!(effect_name(99), "kind 99");
+    }
+}

@@ -48,6 +48,40 @@ installed under Program Files can still record. The host never overwrites
 a file: it creates a new one or does not record. It prints the path it
 chose to standard error and stores it in the capture.
 
+When the app exits, the host finishes the capture and prints a short
+summary to standard error: the file, how long it recorded, whether the
+capture is complete and which records were lost, p50, p95 and maximum
+tick, turn, sync and paint times, the slowest turn and sync, the effects
+by kind, the sentry's findings, and peak memory and handles. Lines with
+nothing to report are left out.
+
+----
+roc-native-windows: observatory capture saved
+  file          C:\Users\me\AppData\Local\Cubit\observatory\20261203T110104Z-8340.db
+  recorded      29.1 s, standard detail, 26,018 rows, 1.0 MiB
+  status        complete, 1 record lost (effects)
+
+             count        p50        p95        max
+  tick       2,991    0.04 ms    0.69 ms  231.96 ms
+  turn          71   24.71 ms   44.11 ms   67.05 ms
+  sync          65    3.42 ms  130.00 ms  164.37 ms
+  paint      1,639    0.06 ms    0.72 ms    6.25 ms
+
+  slowest turn  67.05 ms  answer to effect 10 (Roc worker)
+  slowest sync  164.37 ms  1,794 nodes changed
+  effects       87 (80 Roc worker, 1 open file, 1 bookmark, 5 other), 34 cancelled
+  sentry        49 findings (32 plan-visit per node, 17 over a frame)
+  memory        peak 1,677 MiB private, 1,197 MiB Roc heap; GDI 217, USER 219
+
+  Query it with observatory/queries; see docs/observatory.adoc.
+----
+
+To print the summary of an existing capture, run
+`ROC_HOST_TEST_SUMMARY=<capture.db> cargo test --manifest-path host/Cargo.toml summary_of -- --nocapture`.
+
+The numbers come from the capture, so they match what the query pack
+reports.
+
 The host uses the SQLite that ships with Windows, `winsqlite3.dll`, so the
 platform bundles nothing for it. Where that DLL is missing, as under Wine,
 or the file cannot be created, the host prints one line to standard error

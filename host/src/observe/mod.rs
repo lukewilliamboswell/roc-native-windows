@@ -25,6 +25,8 @@ pub(crate) mod packet;
 #[cfg(windows)]
 pub(crate) mod sqlite;
 #[cfg(windows)]
+mod summary;
+#[cfg(windows)]
 mod writer;
 
 // Producers name these as `observe::Tick` etc.; the hooks that use them
@@ -358,9 +360,31 @@ pub(crate) fn stop(ending: Ending) {
         /// moves on. Committed batches are readable either way (WAL).
         const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
         let writer = session.writer;
+        let path = &session.path;
         // A stop on the writer thread itself (a panic there) cannot wait.
-        if std::thread::current().id() != writer.id && writer.done.recv_timeout(DRAIN).is_ok() {
-            let _ = writer.thread.join();
+        let summary = if std::thread::current().id() == writer.id {
+            None
+        } else {
+            match writer.done.recv_timeout(DRAIN) {
+                Ok(summary) => {
+                    let _ = writer.thread.join();
+                    Some(summary)
+                }
+                Err(_) => None,
+            }
+        };
+        // stderr, never stdout: the spec runner reads stdout's last line.
+        match summary {
+            Some(Some(summary)) => eprintln!("{summary}"),
+            Some(None) => eprintln!(
+                "roc-native-windows: observatory saved {} (it could not be summarized)",
+                path.display()
+            ),
+            None => eprintln!(
+                "roc-native-windows: observatory stopped before its writer finished; \
+                 batches written so far are in {}",
+                path.display()
+            ),
         }
     }
     buffer::uninstall(session.shared.generation);
@@ -626,6 +650,25 @@ pub(crate) mod tests {
                     .is_empty()
             );
 
+            let summary = super::super::summary::summarize(&db).unwrap();
+            assert!(
+                summary.starts_with("roc-native-windows: observatory capture saved\n"),
+                "{summary}"
+            );
+            let file = format!("  file          {}", path.display());
+            for part in [
+                file.as_str(),
+                // Other tests' spans may show as lost; see recorder_health.
+                "  status        complete",
+                "  tick    ",
+                "  turn    ",
+                "  sync    ",
+                "  slowest turn  ",
+                "  slowest sync  ",
+                "  logs          ",
+            ] {
+                assert!(summary.contains(part), "{part:?} missing from:\n{summary}");
+            }
             assert_eq!(meta(&db, "schema_version"), "1");
             assert_eq!(meta(&db, "clean_shutdown"), "1");
             assert_eq!(meta(&db, "final_state"), "complete");
