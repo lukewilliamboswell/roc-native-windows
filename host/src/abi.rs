@@ -7,7 +7,7 @@ use crate::roc_platform_abi::{
     roc_engine_version,
 };
 use crate::{Event, Result, effects};
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr::{copy_nonoverlapping, null_mut};
@@ -101,9 +101,15 @@ impl RocListWith<u8, false> {
 
 pub(crate) fn box_handle(token: u64) -> RocBox {
     // SAFETY: Box(U64) has a one-word refcount followed by its aligned
-    // U64 payload. Register the allocation address before giving it to Roc.
+    // U64 payload. Mark the allocation header and register the address
+    // before giving it to Roc so `roc_dealloc` only locks the handle table
+    // when freeing an actual handle box.
     unsafe {
         let base = roc_alloc(WORD + size_of::<u64>(), align_of::<u64>());
+        let header = base.cast::<Allocation>().sub(1);
+        let mut meta = header.read();
+        meta.alignment |= HANDLE_BOX_FLAG;
+        header.write(meta);
         base.cast::<usize>().write(1);
         let payload = base.cast::<u8>().add(WORD).cast::<u64>();
         payload.write(token);
@@ -240,10 +246,30 @@ impl Drop for Engine {
     }
 }
 
+const HANDLE_BOX_FLAG: usize = 1usize << (usize::BITS - 1);
+
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct Allocation {
     size: usize,
     alignment: usize,
+}
+
+impl Allocation {
+    fn new(size: usize, alignment: usize) -> Self {
+        Self {
+            size,
+            alignment: alignment & !HANDLE_BOX_FLAG,
+        }
+    }
+
+    fn alignment(self) -> usize {
+        self.alignment & !HANDLE_BOX_FLAG
+    }
+
+    fn is_handle_box(self) -> bool {
+        self.alignment & HANDLE_BOX_FLAG != 0
+    }
 }
 
 fn allocation_layout(size: usize, alignment: usize) -> (Layout, usize) {
@@ -273,7 +299,7 @@ extern "C" fn roc_alloc(size: usize, alignment: usize) -> *mut c_void {
         result
             .cast::<Allocation>()
             .sub(1)
-            .write(Allocation { size, alignment });
+            .write(Allocation::new(size, alignment));
         result.cast()
     }
 }
@@ -283,28 +309,47 @@ unsafe extern "C" fn roc_dealloc(ptr: *mut c_void, _alignment: usize) {
     if ptr.is_null() {
         return;
     }
-    effects::released_box(ptr);
     // SAFETY: Roc passes a previously allocated address at refcount zero.
     unsafe {
-        let Allocation { size, alignment } = ptr.cast::<Allocation>().sub(1).read();
-        let (layout, header) = allocation_layout(size, alignment);
+        let meta = ptr.cast::<Allocation>().sub(1).read();
+        if meta.is_handle_box() {
+            effects::released_box(ptr);
+        }
+        let (layout, header) = allocation_layout(meta.size, meta.alignment());
         dealloc(ptr.cast::<u8>().sub(header), layout);
     }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn roc_realloc(ptr: *mut c_void, size: usize, alignment: usize) -> *mut c_void {
-    let next = roc_alloc(size, alignment);
-    if !ptr.is_null() {
-        // SAFETY: The old and new allocations are distinct, live, and the
-        // copy is bounded by both lengths. The old allocation is consumed.
-        unsafe {
-            let previous = &*ptr.cast::<Allocation>().sub(1);
-            copy_nonoverlapping(ptr.cast::<u8>(), next.cast(), previous.size.min(size));
-            roc_dealloc(ptr, previous.alignment);
-        }
+    if ptr.is_null() {
+        return roc_alloc(size, alignment);
     }
-    next
+    // SAFETY: `ptr` is a live Roc allocation preceded by its `Allocation` header.
+    unsafe {
+        let previous = ptr.cast::<Allocation>().sub(1).read();
+        let old_align = previous.alignment();
+        let (old_layout, old_header) = allocation_layout(previous.size, old_align);
+        let (new_layout, new_header) = allocation_layout(size, alignment);
+        if !previous.is_handle_box() && old_layout.align() == new_layout.align() {
+            debug_assert_eq!(old_header, new_header);
+            let old_base = ptr.cast::<u8>().sub(old_header);
+            let new_base = realloc(old_base, old_layout, new_layout.size());
+            if new_base.is_null() {
+                handle_alloc_error(new_layout);
+            }
+            let result = new_base.add(new_header);
+            result
+                .cast::<Allocation>()
+                .sub(1)
+                .write(Allocation::new(size, alignment));
+            return result.cast();
+        }
+        let next = roc_alloc(size, alignment);
+        copy_nonoverlapping(ptr.cast::<u8>(), next.cast(), previous.size.min(size));
+        roc_dealloc(ptr, old_align);
+        next
+    }
 }
 
 fn message(ptr: *const u8, length: usize) -> String {
@@ -387,10 +432,36 @@ mod tests {
                     &(1u8..=10).collect::<Vec<_>>()[..]
                 );
 
-                roc_dealloc(shrunk.cast(), alignment);
+                // Changing alignment above 16 forces the fallback copy path.
+                let realigned = roc_realloc(shrunk.cast(), 48, 64).cast::<u8>();
+                assert_eq!((realigned as usize) % 64, 0);
+                assert_eq!(
+                    slice::from_raw_parts(realigned, 10),
+                    &(1u8..=10).collect::<Vec<_>>()[..]
+                );
+
+                roc_dealloc(realigned.cast(), 64);
                 // Null deallocation must be a safe no-op.
                 roc_dealloc(null_mut(), alignment);
             }
+        }
+    }
+
+    #[test]
+    fn handle_box_flag_marks_only_box_handle_allocations() {
+        let plain = roc_alloc(WORD + size_of::<u64>(), align_of::<u64>());
+        // SAFETY: `plain` is a live Roc allocation with an `Allocation` header.
+        unsafe {
+            assert!(!plain.cast::<Allocation>().sub(1).read().is_handle_box());
+            roc_dealloc(plain, align_of::<u64>());
+        }
+
+        let payload = box_handle(0x101_9999);
+        // SAFETY: `box_handle` returns a pointer one word past the allocation base.
+        unsafe {
+            let base = payload.cast::<u8>().sub(WORD).cast::<c_void>();
+            assert!(base.cast::<Allocation>().sub(1).read().is_handle_box());
+            roc_dealloc(base, align_of::<u64>());
         }
     }
 

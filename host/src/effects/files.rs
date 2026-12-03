@@ -277,6 +277,7 @@ static HANDLES: std::sync::LazyLock<Mutex<Handles>> = std::sync::LazyLock::new(|
 });
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static LIVE_BOXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RELEASED_BOXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(super) fn next_token() -> u64 {
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -300,12 +301,17 @@ pub(crate) fn released_box(base: *mut c_void) {
         LIVE_BOXES.fetch_sub(1, Ordering::AcqRel);
         if handles.files.contains_key(&token) {
             handles.released.push(token);
+            RELEASED_BOXES.fetch_add(1, Ordering::Release);
         }
     }
 }
 
 pub(super) fn collect_released() {
+    if RELEASED_BOXES.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut handles = HANDLES.lock().unwrap();
+    RELEASED_BOXES.store(0, Ordering::Release);
     for token in std::mem::take(&mut handles.released) {
         handles.files.remove(&token);
     }

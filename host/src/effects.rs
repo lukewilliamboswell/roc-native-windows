@@ -18,9 +18,12 @@ use std::io;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
@@ -39,8 +42,27 @@ const MAX_TIMEOUT: u32 = 600_000;
 // The pinned environment adapter maps any non-environment result to Refused.
 // Timeout is the supported empty wire result for an unsuccessful refresh.
 const REFRESH_FAILED: u16 = 7;
-/// The most jobs admitted at once, unless a spec sets its own pool size.
+/// The upper bound on jobs admitted at once. Live apps reserve one core for
+/// the Win32 UI thread; specs can set an explicit `worker_limit` up to this cap.
 const WORKER_LIMIT: usize = 32;
+
+fn default_worker_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        cores.saturating_sub(1).clamp(1, WORKER_LIMIT)
+    })
+}
+
+fn lower_worker_thread_priority() {
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this
+    // background worker thread, and lowering priority cannot fail unsafely.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
 /// The most effect threads alive at once. A cancelled job gives back its
 /// admission slot at once, but a native call that ignores its stop flag
 /// keeps its thread until it returns; this bounds those threads.
@@ -973,7 +995,7 @@ impl Effects {
         let limit = self
             .spec
             .as_ref()
-            .map_or(WORKER_LIMIT, |spec| spec.options.worker_limit);
+            .map_or_else(default_worker_limit, |spec| spec.options.worker_limit);
         while self.admitted.load(Ordering::Acquire) < limit
             && self.running.load(Ordering::Acquire) < MAX_THREADS
         {
@@ -1001,6 +1023,7 @@ impl Effects {
                 .name("roc-effect".into())
                 .stack_size(8 << 20)
                 .spawn(move || {
+                    lower_worker_thread_priority();
                     let mut guard = WorkerGuard {
                         id,
                         token,
