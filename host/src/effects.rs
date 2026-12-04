@@ -15,6 +15,7 @@ pub(crate) mod preempt;
 pub(crate) mod scheduler;
 mod storage;
 mod system;
+mod worker_coordinator;
 mod workers;
 
 use std::cell::Cell;
@@ -63,6 +64,8 @@ const ENVIRONMENT_TIMEOUT_MS: u32 = 15_000;
 const WORKER_LIMIT: usize = 32;
 /// The effect kind of a Roc worker job.
 const WORKER_KIND: u16 = 8;
+/// Minimum interval between `Worker.capacity` subscription pushes (at most 4/sec, §3.3).
+const CAPACITY_RATE_LIMIT: Duration = Duration::from_millis(250);
 
 fn default_worker_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
@@ -81,17 +84,10 @@ fn lower_worker_thread_priority() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }
-/// The most effect jobs running at once. A cancelled job gives back its
-/// admission slot at once, but a native call that ignores its stop flag
+/// The most non-worker effect jobs running at once. A cancelled job gives back
+/// its admission slot at once, but a native call that ignores its stop flag
 /// keeps its thread until it returns; this bounds those threads.
 const MAX_THREADS: usize = 128;
-/// Live Roc worker threads, admitted or orphaned, as a multiple of the
-/// worker limit. A superseded Roc job cannot be interrupted: it keeps its
-/// thread and its whole Roc heap until the call returns, so without a bound
-/// rapid superseding stacks up heaps. Twice the limit lets a full pool of
-/// fresh jobs run beside one generation of orphans; past it, worker jobs
-/// wait in the queue until an orphan returns.
-const WORKER_LIVE_FACTOR: usize = 2;
 const MAX_QUEUED: usize = 1024;
 type Completion = (u32, Arc<Stop>, Outcome);
 /// A Save As copy that failed: its owner window and the error to show.
@@ -154,7 +150,6 @@ impl Stop {
     }
 }
 
-type WorkerRun = fn(workers::Order, &AtomicBool) -> Outcome;
 type NativeSave = fn(HWND, u64, u64, u64, &str) -> Result<Option<files::SaveJob>>;
 type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
 type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
@@ -179,7 +174,7 @@ struct FileOperations {
 
 thread_local! {
     static FILES: Cell<Option<FileOperations>> = const { Cell::new(None) };
-    static WORKER_RUN: Cell<Option<WorkerRun>> = const { Cell::new(None) };
+    static WORKER_RUN: Cell<Option<worker_coordinator::WorkerBodyFn>> = const { Cell::new(None) };
     static COPY_TEXT: Cell<Option<CopyText>> = const { Cell::new(None) };
 }
 
@@ -245,7 +240,7 @@ extern "C" fn roc_windows_register_files() -> u8 {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_workers() -> u8 {
-    WORKER_RUN.set(Some(workers::Order::run));
+    WORKER_RUN.set(Some(workers::make_request_body));
     0
 }
 
@@ -640,56 +635,11 @@ struct Queued {
     cancelled: Arc<Stop>,
     options: WorkOptions,
     run: Job,
-    /// Set for a Roc worker job.
-    worker: Option<WorkerTask>,
 }
 
-/// A Roc worker job's task and wait, for its `worker_jobs` row.
-struct WorkerTask {
-    /// The task's name: what identifies the worker function.
-    task: String,
-    /// When it was queued, in `work::ticks()`.
-    queued: u64,
-    wait: observe::WaitReason,
-}
-
-/// A running Roc worker job: its heap ledger and what it reports when
-/// its call returns.
-struct JobHeap {
-    task: WorkerTask,
-    /// `None` when every ledger was taken; the job then runs uncounted.
-    account: Option<heap::Account>,
-    started: u64,
-}
-
-impl JobHeap {
-    /// Write the job's `worker_jobs` row and close its ledger.
-    fn report(self, id: u32, cancelled: bool) {
-        if observe::on() {
-            let (peak, retained) = self
-                .account
-                .as_ref()
-                .map_or((0, 0), |account| (account.peak(), account.live()));
-            observe::emit(observe::Record::WorkerJob(Box::new(observe::WorkerJob {
-                effect_id: id,
-                task: self.task.task,
-                queued: self.task.queued,
-                started: self.started,
-                ended: work::ticks(),
-                wait: self.task.wait,
-                declared: 0,
-                reserved: 0,
-                peak,
-                retained,
-                outcome: if cancelled {
-                    observe::WorkerOutcome::Cancelled
-                } else {
-                    observe::WorkerOutcome::Ok
-                },
-                ..observe::WorkerJob::default()
-            })));
-        }
-    }
+struct CapacitySub {
+    last_sent: scheduler::Capacity,
+    last_sent_at: Instant,
 }
 
 enum Outcome {
@@ -784,12 +734,14 @@ pub(crate) struct Effects {
     flights: HashMap<u32, Flight>,
     /// Jobs running on effect threads, cancelled or not.
     running: Arc<AtomicUsize>,
-    /// Jobs holding an admission slot: started and neither finished nor
-    /// cancelled.
+    /// Non-worker effect jobs holding an admission slot: started and neither
+    /// finished nor cancelled.
     admitted: Arc<AtomicUsize>,
-    /// Live Roc worker threads (kind 8), admitted or cancelled but still
-    /// inside the Roc call.
-    workers_live: Arc<AtomicUsize>,
+    /// Dedicated Roc worker coordinator (lazy; spawns zero worker threads until
+    /// a worker job actually runs).
+    workers: Option<worker_coordinator::WorkerCoordinator>,
+    /// Active `Worker.capacity` subscriptions (kind 23, rate-limited <= 4/sec).
+    capacity_subs: HashMap<u32, CapacitySub>,
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
     local: Option<storage::Store>,
@@ -831,7 +783,8 @@ impl Effects {
             flights: HashMap::new(),
             running: Arc::default(),
             admitted: Arc::default(),
-            workers_live: Arc::default(),
+            workers: None,
+            capacity_subs: HashMap::new(),
             timers: HashMap::new(),
             session: HashMap::new(),
             local,
@@ -871,13 +824,39 @@ impl Effects {
             self.storage(3, &key, Some(value))?;
         }
         self.spec = Some(SpecState::new(options));
+        self.workers = None;
         Ok(())
     }
 
-    /// Nothing for the pump to poll: no live thread, queued job, flight or
-    /// wall-clock timer.
+    fn workers_mut(&mut self) -> &mut worker_coordinator::WorkerCoordinator {
+        let declared = self.declarations.worker_budget_mib;
+        let (worker_limit, spec_mode) = match &self.spec {
+            Some(spec) => (spec.options.worker_limit, true),
+            None => (default_worker_limit(), false),
+        };
+        self.workers.get_or_insert_with(|| {
+            worker_coordinator::WorkerCoordinator::new(declared, worker_limit, spec_mode)
+        })
+    }
+
+    fn has_unsent_capacity_update(&self) -> bool {
+        if self.capacity_subs.is_empty() {
+            return false;
+        }
+        let Some(workers) = &self.workers else {
+            return false;
+        };
+        let cap = workers.capacity();
+        self.capacity_subs.values().any(|sub| sub.last_sent != cap)
+    }
+
+    /// Nothing for the pump to poll: no live thread, queued job, flight,
+    /// wall-clock timer, or pending capacity push.
     pub(crate) fn idle(&self) -> bool {
-        self.work_done() && self.flights.is_empty() && self.timers.is_empty()
+        self.work_done()
+            && self.flights.is_empty()
+            && self.timers.is_empty()
+            && !self.has_unsent_capacity_update()
     }
 
     pub(crate) fn work_done(&self) -> bool {
@@ -885,6 +864,10 @@ impl Effects {
             && self.running.load(Ordering::Acquire) == 0
             && self.saving.load(Ordering::Acquire) == 0
             && self.local.as_ref().is_none_or(storage::Store::idle)
+            && self
+                .workers
+                .as_ref()
+                .is_none_or(worker_coordinator::WorkerCoordinator::work_done)
     }
 
     pub(crate) fn pending(&self) -> usize {
@@ -901,6 +884,10 @@ impl Effects {
                 .values()
                 .filter(|flight| flight.delivers)
                 .count()
+            + self
+                .workers
+                .as_ref()
+                .map_or(0, worker_coordinator::WorkerCoordinator::pending_delivering)
     }
 
     pub(crate) fn interval_count(&self, ms: u32) -> usize {
@@ -1123,6 +1110,45 @@ impl Effects {
                 }
             }
         }
+        let worker_completions = self
+            .workers
+            .as_mut()
+            .map_or_else(Vec::new, worker_coordinator::WorkerCoordinator::poll);
+        for done in worker_completions {
+            match done.outcome {
+                Outcome::Bytes(payload) | Outcome::Progress(payload) => {
+                    answers.push((done.effect_id, payload));
+                }
+                Outcome::Work { output, files } => {
+                    let prefix = (files.len() as u32).to_le_bytes().to_vec();
+                    self.file_answer(
+                        done.effect_id,
+                        10,
+                        prefix,
+                        files,
+                        &output,
+                        service_answer(true, 11, 0, &[2]),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if !self.capacity_subs.is_empty() {
+            let cap = self.workers_mut().capacity();
+            let encoded = cap.encode();
+            for (&sub_id, sub) in &mut self.capacity_subs {
+                if cap != sub.last_sent
+                    && now.saturating_duration_since(sub.last_sent_at) >= CAPACITY_RATE_LIMIT
+                {
+                    answers.push((
+                        sub_id,
+                        service_answer(false, scheduler::CAPACITY_ANSWER_TAG, 0, &encoded),
+                    ));
+                    sub.last_sent = cap;
+                    sub.last_sent_at = now;
+                }
+            }
+        }
         for (id, payload) in answers {
             self.answer(id, payload);
         }
@@ -1173,26 +1199,10 @@ impl Effects {
         options: WorkOptions,
         run: impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static,
     ) {
-        self.enqueue(id, options, None, Box::new(run));
+        self.enqueue(id, options, Box::new(run));
     }
 
-    /// Queue Roc worker job `id` of `task`.
-    fn spawn_worker(
-        &mut self,
-        id: u32,
-        options: WorkOptions,
-        task: String,
-        run: impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static,
-    ) {
-        let worker = WorkerTask {
-            task,
-            queued: work::ticks(),
-            wait: observe::WaitReason::None,
-        };
-        self.enqueue(id, options, Some(worker), Box::new(run));
-    }
-
-    fn enqueue(&mut self, id: u32, mut options: WorkOptions, worker: Option<WorkerTask>, run: Job) {
+    fn enqueue(&mut self, id: u32, mut options: WorkOptions, run: Job) {
         // From here the job, not `answer`, reports how the request ends.
         let kind = match self.request.take() {
             Some((request, kind)) if request == id => kind,
@@ -1236,7 +1246,6 @@ impl Effects {
             cancelled,
             options,
             run,
-            worker,
         });
         note(id, kind, EffectEvent::Queued, 0, "");
         self.start_queued();
@@ -1245,9 +1254,14 @@ impl Effects {
     /// Publish the queue depth for the observatory's samples.
     #[inline]
     fn note_queue(&self) {
-        observe::GAUGES
-            .effects_queued
-            .store(self.queued.len() as u64, Ordering::Relaxed);
+        let worker_queued = self
+            .workers
+            .as_ref()
+            .map_or(0, worker_coordinator::WorkerCoordinator::queued_count);
+        observe::GAUGES.effects_queued.store(
+            (self.queued.len() + worker_queued) as u64,
+            Ordering::Relaxed,
+        );
     }
 
     /// The kind of effect `id`, while the observatory records and `id`
@@ -1258,25 +1272,18 @@ impl Effects {
     }
 
     fn start_queued(&mut self) {
-        struct WorkerGuard {
+        struct EffectGuard {
             id: u32,
             kind: u16,
             token: Arc<Stop>,
             admitted: Arc<AtomicUsize>,
             running: Arc<AtomicUsize>,
-            /// Set for a Roc worker job, to give back its live count.
-            worker: Option<Arc<AtomicUsize>>,
             sender: mpsc::Sender<Completion>,
             unavailable: Option<Vec<u8>>,
-            /// A Roc worker job's heap, reported when its call returns.
-            heap: Option<JobHeap>,
         }
 
-        impl Drop for WorkerGuard {
+        impl Drop for EffectGuard {
             fn drop(&mut self) {
-                if let Some(job) = self.heap.take() {
-                    job.report(self.id, self.token.load(Ordering::Acquire));
-                }
                 if let Some(unavailable) = self.unavailable.take()
                     && !self.token.load(Ordering::Acquire)
                 {
@@ -1297,13 +1304,7 @@ impl Effects {
                 // its records have reached the writer.
                 observe::flush_thread();
                 self.token.release(&self.admitted);
-                if let Some(worker) = &self.worker {
-                    worker.fetch_sub(1, Ordering::AcqRel);
-                }
-                let running = self.running.fetch_sub(1, Ordering::Release) - 1;
-                observe::GAUGES
-                    .workers_running
-                    .store(running as u64, Ordering::Relaxed);
+                self.running.fetch_sub(1, Ordering::Release);
                 // The pump may have stopped its timer while idle.
                 crate::win32::wake_pump();
             }
@@ -1313,42 +1314,23 @@ impl Effects {
             .spec
             .as_ref()
             .map_or_else(default_worker_limit, |spec| spec.options.worker_limit);
-        let worker_cap = limit.saturating_mul(WORKER_LIVE_FACTOR).min(MAX_THREADS);
         while self.admitted.load(Ordering::Acquire) < limit
             && self.running.load(Ordering::Acquire) < MAX_THREADS
         {
-            // With the Roc worker bound reached, worker jobs keep their
-            // place in the queue and other effects may pass them.
-            let workers_full = self.workers_live.load(Ordering::Acquire) >= worker_cap;
-            let Some(at) = self.queued.iter().position(|queued| {
-                !workers_full
-                    || queued.kind != WORKER_KIND
-                    || queued.cancelled.load(Ordering::Acquire)
-            }) else {
-                break;
-            };
             let Some(Queued {
                 id,
                 kind,
                 cancelled,
                 options,
                 run,
-                worker: task,
-            }) = self.queued.remove(at)
+            }) = self.queued.pop_front()
             else {
                 break;
             };
             if cancelled.load(Ordering::Acquire) {
                 continue;
             }
-            let worker = (kind == WORKER_KIND).then(|| {
-                self.workers_live.fetch_add(1, Ordering::AcqRel);
-                Arc::clone(&self.workers_live)
-            });
-            let running = self.running.fetch_add(1, Ordering::Relaxed) + 1;
-            observe::GAUGES
-                .workers_running
-                .store(running as u64, Ordering::Relaxed);
+            self.running.fetch_add(1, Ordering::Relaxed);
             self.admitted.fetch_add(1, Ordering::AcqRel);
             cancelled.slot.store(true, Ordering::Release);
             let running = Arc::clone(&self.running);
@@ -1356,44 +1338,26 @@ impl Effects {
             let token = Arc::clone(&cancelled);
             let sender = self.complete.clone();
             let fallback = options.unavailable.clone();
-            let job = task.map(|task| JobHeap {
-                task,
-                account: heap::Account::open(),
-                started: 0,
-            });
             if self
                 .pool
                 .run(move || {
-                    let mut guard = WorkerGuard {
+                    let mut guard = EffectGuard {
                         id,
                         kind,
                         token,
                         admitted,
                         running,
-                        worker,
                         sender,
                         unavailable: Some(fallback),
-                        heap: job,
                     };
                     if !guard.token.load(Ordering::Acquire) {
                         // Allocations on this thread belong to this job.
                         let job = if observe::on() { observe::next_id() } else { 0 };
                         let outer = observe::set_current_turn(job);
                         note(id, kind, EffectEvent::Started, 0, "");
-                        // The Roc call may outlive the app; hand the
-                        // started row to the writer before it begins.
+                        // Hand the started row to the writer before it begins.
                         observe::flush_thread();
-                        let span = if kind == WORKER_KIND {
-                            Span::RocWork
-                        } else {
-                            Span::EffectJob
-                        };
-                        let timed = work::span_with(span, u64::from(id));
-                        // The job's Roc allocations are charged to its ledger.
-                        let charging = guard.heap.as_mut().and_then(|job| {
-                            job.started = work::ticks();
-                            job.account.as_ref().map(heap::Account::enter)
-                        });
+                        let timed = work::span_with(Span::EffectJob, u64::from(id));
                         let outcome = run(&guard.token, &|payload| {
                             if !guard.token.load(Ordering::Acquire) {
                                 note(
@@ -1411,7 +1375,6 @@ impl Effects {
                                 crate::win32::wake_pump();
                             }
                         });
-                        drop(charging);
                         drop(timed);
                         guard.unavailable = None;
                         note(
@@ -1431,18 +1394,11 @@ impl Effects {
                         observe::set_current_turn(outer);
                     } else {
                         guard.unavailable = None;
-                        guard.heap = None;
                     }
                 })
                 .is_err()
             {
-                if kind == WORKER_KIND {
-                    self.workers_live.fetch_sub(1, Ordering::AcqRel);
-                }
-                let running = self.running.fetch_sub(1, Ordering::Relaxed) - 1;
-                observe::GAUGES
-                    .workers_running
-                    .store(running as u64, Ordering::Relaxed);
+                self.running.fetch_sub(1, Ordering::Relaxed);
                 note(
                     id,
                     kind,
@@ -1458,12 +1414,6 @@ impl Effects {
                 {
                     self.answer(id, options.unavailable);
                 }
-            }
-        }
-        // A worker job still queued waited for a slot or a thread.
-        for queued in &mut self.queued {
-            if let Some(task) = &mut queued.worker {
-                task.wait = observe::WaitReason::Cpu;
             }
         }
         self.note_queue();
@@ -1482,11 +1432,23 @@ impl Effects {
             false
         };
         let timer = self.timers.remove(&id);
+        let cap_sub = self.capacity_subs.remove(&id).is_some();
+        let worker_cancelled = self
+            .workers
+            .as_mut()
+            .is_some_and(|workers| workers.cancel(id));
         if observe::admits(Detail::Standard)
-            && (simulated || timer.is_some() || self.flights.contains_key(&id))
+            && (simulated
+                || timer.is_some()
+                || cap_sub
+                || worker_cancelled
+                || self.flights.contains_key(&id))
         {
             let kind = self.kinds.remove(&id).unwrap_or(0);
             note(id, kind, EffectEvent::Cancelled, 0, "");
+        }
+        if worker_cancelled {
+            self.note_queue();
         }
         if let Some(flight) = self.flights.get_mut(&id) {
             if flight.finish_on_cancel {
@@ -1496,9 +1458,7 @@ impl Effects {
                     .get_or_insert_with(|| (Instant::now() + millis(MAX_TIMEOUT), Vec::new()));
             } else {
                 // The slot frees now, even if the job's native call has not
-                // returned yet, so a queued job can start in its place. A
-                // Roc worker still counts against `workers_live` until its
-                // call returns.
+                // returned yet, so a queued job can start in its place.
                 let flight = self.flights.remove(&id).unwrap();
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
@@ -1542,11 +1502,18 @@ impl Effects {
         /// the delivery of their answers.
         const KEEP: usize = 1024;
         if self.kinds.len() >= 4 * KEEP {
-            let (flights, timers) = (&self.flights, &self.timers);
+            let (flights, timers, cap_subs, workers) = (
+                &self.flights,
+                &self.timers,
+                &self.capacity_subs,
+                &self.workers,
+            );
             self.kinds.retain(|&known, _| {
                 id.wrapping_sub(known) < KEEP as u32
                     || flights.contains_key(&known)
                     || timers.contains_key(&known)
+                    || cap_subs.contains_key(&known)
+                    || workers.as_ref().is_some_and(|w| w.has_live(known))
             });
         }
         self.kinds.insert(id, kind);
@@ -1651,6 +1618,32 @@ impl Effects {
                 self.answer(id, payload);
             }
             22 => self.environment(id),
+            scheduler::CAPACITY_SERVICE_KIND => {
+                if !handles.is_empty() {
+                    return Err("worker capacity subscription takes no handles".into());
+                }
+                if !reader.done() {
+                    return Err("worker capacity subscription takes no payload".into());
+                }
+                let cap = self.workers_mut().capacity();
+                let now = Instant::now();
+                self.capacity_subs.insert(
+                    id,
+                    CapacitySub {
+                        last_sent: cap,
+                        last_sent_at: now,
+                    },
+                );
+                // Subscription stays live until cancelled; do not log it as a
+                // completed synchronous request.
+                if self.request == Some((id, scheduler::CAPACITY_SERVICE_KIND)) {
+                    self.request = None;
+                }
+                self.answer(
+                    id,
+                    service_answer(false, scheduler::CAPACITY_ANSWER_TAG, 0, &cap.encode()),
+                );
+            }
             19 => {
                 // A raw request carries no native Copy gesture. Consume the
                 // whole frame and deny it before the simulator or clipboard.
@@ -1658,23 +1651,30 @@ impl Effects {
                 self.answer(id, service_answer(true, 24, 0, &[1]));
             }
             WORKER_KIND => {
-                let order = workers::Order::read(handles, reader)?;
-                let Some(run) = WORKER_RUN.get() else {
+                let request = workers::JobRequest::read(handles, reader)?;
+                let Some(body_fn) = WORKER_RUN.get() else {
                     self.answer(id, service_answer(true, 11, 0, &[1]));
                     return Ok(());
                 };
-                let task = order.task().to_owned();
-                self.spawn_worker(
+                if self.request == Some((id, WORKER_KIND)) {
+                    self.request = None;
+                }
+                if !self.workers_mut().submit(
                     id,
-                    WorkOptions {
-                        timeout: order.timeout,
-                        timed_out: service_answer(true, 7, 0, &[]),
-                        finish_on_cancel: order.finish_on_cancel,
-                        unavailable: service_answer(true, 11, 0, &[6]),
-                    },
-                    task,
-                    move |stop, _| run(order, stop),
-                );
+                    request,
+                    worker_coordinator::BodyMaker::Fn(body_fn),
+                ) {
+                    let refused = service_answer(true, scheduler::REFUSED_ANSWER_TAG, 0, &[]);
+                    note(
+                        id,
+                        WORKER_KIND,
+                        EffectEvent::Completed,
+                        refused.len() as u64,
+                        "refused",
+                    );
+                    self.answer(id, refused);
+                }
+                self.note_queue();
             }
             40 | 47 => {
                 let error_tag = if kind == 40 {
@@ -2367,6 +2367,52 @@ impl Effects {
     pub(crate) fn queue_save_failure_for_test(&self, owner: HWND, message: String) {
         let _ = self.saved.0.send((owner as usize, message));
     }
+
+    #[cfg(test)]
+    fn worker_pool_initialized_for_test(&self) -> bool {
+        self.workers
+            .as_ref()
+            .is_some_and(worker_coordinator::WorkerCoordinator::pool_initialized)
+    }
+
+    #[cfg(test)]
+    fn worker_capacity(&mut self) -> scheduler::Capacity {
+        self.workers_mut().capacity()
+    }
+
+    #[cfg(test)]
+    fn submit_test_worker(
+        &mut self,
+        id: u32,
+        request: workers::JobRequest,
+        maker: worker_coordinator::BodyMaker,
+    ) -> bool {
+        if observe::admits(Detail::Standard) {
+            note(id, WORKER_KIND, EffectEvent::Requested, 0, "");
+            self.remember_kind(id, WORKER_KIND);
+        }
+        let ok = self.workers_mut().submit(id, request, maker);
+        self.note_queue();
+        ok
+    }
+
+    #[cfg(test)]
+    fn spawn_blocking_effect_for_test(
+        &mut self,
+        id: u32,
+        work: impl FnOnce() -> Outcome + Send + 'static,
+    ) {
+        self.spawn(
+            id,
+            WorkOptions {
+                timeout: 0,
+                timed_out: Vec::new(),
+                finish_on_cancel: false,
+                unavailable: vec![11, 6],
+            },
+            move |_, _| work(),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2396,6 +2442,7 @@ pub(crate) fn discard_test_file_handles(tokens: Vec<u64>) {
 
 impl Drop for Effects {
     fn drop(&mut self) {
+        self.workers.take();
         for flight in self.flights.values() {
             flight.cancelled.cancel();
         }
@@ -2596,26 +2643,39 @@ mod tests {
             .unwrap();
         assert_eq!(effects.kind_of(REGIONAL), Some(43));
         effects.cancel(INTERVAL);
-        // A worker job whose scratch heap is freed before it returns and
-        // whose kept allocation is freed later, on this thread.
-        struct Held(crate::abi::RocList);
-        // SAFETY: The list moves to the test thread once the job is done
-        // with it, and only that thread touches it afterwards.
-        unsafe impl Send for Held {}
-        let (keep, kept) = mpsc::channel();
-        effects.request = Some((WORKER, WORKER_KIND));
-        effects.spawn_worker(
+        // A worker job whose scratch arena allocation is freed before it
+        // returns and whose remaining arena allocation is released wholesale
+        // when the job finishes.
+        struct TestBody<F: FnMut() + Send>(F);
+        impl<F: FnMut() + Send> preempt::JobBody for TestBody<F> {
+            fn execute(&mut self) {
+                (self.0)();
+            }
+        }
+        effects.submit_test_worker(
             WORKER,
-            work_options(),
-            "example.org/heap/test".into(),
-            move |_, _| {
-                let scratch = crate::abi::RocList::owned_bytes(&vec![7u8; 1 << 20]);
-                // SAFETY: The job holds the only reference to its list.
-                unsafe { scratch.release_bytes() };
-                keep.send(Held(crate::abi::RocList::owned_bytes(&[1; 4096])))
-                    .unwrap();
-                Outcome::Bytes(vec![1])
+            workers::JobRequest {
+                task: "example.org/heap/test".into(),
+                input: Vec::new(),
+                files: Vec::new(),
+                prep: None,
+                timeout: 0,
+                finish_on_cancel: false,
+                memory_expect_mib: 0,
+                memory_limit_mib: 0,
+                arrival_seq: 1,
             },
+            worker_coordinator::BodyMaker::Closure(Arc::new(|_req, slot| {
+                Box::new(TestBody(move || {
+                    let scratch = crate::abi::RocList::owned_bytes(&vec![7u8; 1 << 20]);
+                    // SAFETY: The job holds the only reference to its list.
+                    unsafe { scratch.release_bytes() };
+                    // Leave one 4096-byte block live in the arena so wholesale
+                    // release records `retained_bytes` and `arena_released`.
+                    let _kept = crate::abi::RocList::owned_bytes(&[1; 4096]);
+                    *slot.lock().unwrap() = Some(Ok((vec![1], Vec::new())));
+                }))
+            })),
         );
         let answered = answers(&mut effects, &receive, 4);
         assert_eq!(
@@ -2697,14 +2757,11 @@ mod tests {
         );
         assert!(
             (4096..8192).contains(&number(3)),
-            "the kept list is retained: {}",
+            "the kept list is retained until wholesale arena release: {}",
             number(3)
         );
         assert_eq!(field(&job[0], 4), "ok");
         assert_eq!(number(5), 1);
-        let Held(list) = kept.recv().unwrap();
-        // SAFETY: The finished job gave this thread its only reference.
-        unsafe { list.release_bytes() };
 
         let spans = rows(
             &format!(
@@ -3243,87 +3300,82 @@ mod tests {
         assert!(effects.idle());
     }
 
-    // A superseded Roc job keeps its thread and heap until the call
-    // returns. Before the bound, each cancel freed a slot for a new job, so
-    // superseding stacked up live Roc heaps without limit.
+    // With preemptive cancellation on the dedicated fiber pool, superseding a
+    // running Roc worker job stops it promptly without leaving orphaned threads
+    // or blocking non-worker effects on `pool.rs`.
     #[test]
-    fn superseded_roc_jobs_bound_live_workers_until_orphans_return() {
+    fn superseded_roc_jobs_preempt_promptly_and_do_not_block_effects() {
+        struct SpinBody<F: FnMut() + Send>(F);
+        impl<F: FnMut() + Send> preempt::JobBody for SpinBody<F> {
+            fn execute(&mut self) {
+                (self.0)();
+            }
+        }
+
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
-        effects.spec = Some(SpecState::new(spec_options(2)));
-        let cap = 2 * WORKER_LIVE_FACTOR;
-        let gate: Gate = Arc::default();
-        let live = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(AtomicUsize::new(0));
-        let job = |id: u32| {
-            let (gate, live, peak, started) = (
-                Arc::clone(&gate),
-                Arc::clone(&live),
-                Arc::clone(&peak),
-                Arc::clone(&started),
-            );
-            move |_: &Stop, _: &dyn Fn(Vec<u8>)| {
-                started.fetch_add(1, Ordering::AcqRel);
-                let now = live.fetch_add(1, Ordering::AcqRel) + 1;
-                peak.fetch_max(now, Ordering::AcqRel);
-                // Like a Roc call, the job ignores its stop flag.
-                wait_open(&gate);
-                live.fetch_sub(1, Ordering::AcqRel);
-                Outcome::Bytes(vec![id as u8])
-            }
-        };
-        let spawn_worker = |effects: &mut Effects, id: u32| {
-            effects.request = Some((id, WORKER_KIND));
-            effects.spawn(id, work_options(), job(id));
-        };
+        let entered = Arc::new(AtomicUsize::new(0));
 
-        // Each new request supersedes the one before it.
-        const LAST: u32 = 30;
+        const LAST: u32 = 12;
         for id in 1..=LAST {
             if id > 1 {
                 effects.cancel(id - 1);
             }
-            spawn_worker(&mut effects, id);
-            // Supersede each admitted job only once its Roc call is running.
-            let wanted = (id as usize).min(cap);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while started.load(Ordering::Acquire) < wanted && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
+            let entered_t = Arc::clone(&entered);
+            let is_last = id == LAST;
+            effects.submit_test_worker(
+                id,
+                workers::JobRequest {
+                    task: "supersede/spin".into(),
+                    input: vec![id as u8],
+                    files: Vec::new(),
+                    prep: None,
+                    timeout: 0,
+                    finish_on_cancel: false,
+                    memory_expect_mib: 1,
+                    memory_limit_mib: 0,
+                    arrival_seq: u64::from(id),
+                },
+                worker_coordinator::BodyMaker::Closure(Arc::new(move |req, slot| {
+                    let entered_i = Arc::clone(&entered_t);
+                    Box::new(SpinBody(move || {
+                        entered_i.fetch_add(1, Ordering::AcqRel);
+                        if !is_last {
+                            preempt::enter_roc();
+                            let mut spin = 0u64;
+                            loop {
+                                spin = std::hint::black_box(spin.wrapping_add(1));
+                            }
+                        }
+                        *slot.lock().unwrap() = Some(Ok((req.input.clone(), Vec::new())));
+                    }))
+                })),
+            );
+            if !is_last {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while entered.load(Ordering::Acquire) < id as usize && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
-        effects.poll();
-        assert_eq!(started.load(Ordering::Acquire), cap);
-        assert_eq!(effects.workers_live.load(Ordering::Acquire), cap);
-        assert_eq!(
-            effects
-                .queued
-                .iter()
-                .map(|queued| queued.id)
-                .collect::<Vec<_>>(),
-            vec![LAST],
-            "the live job waits; superseded queued jobs left the queue"
-        );
 
-        // Other effects are not held behind the worker bound.
+        // Non-worker effects stay completely independent on `pool.rs`.
         effects.spawn(100, work_options(), |_, _| Outcome::Bytes(vec![100]));
-        let other = answers(&mut effects, &receive, 1);
-        assert_eq!(other.get(&100), Some(&vec![100]));
 
-        // When the orphans return, the queued job starts and answers.
-        open(&gate);
-        let last = answers(&mut effects, &receive, 1);
-        assert_eq!(last.get(&LAST), Some(&vec![LAST as u8]));
-        assert_eq!(started.load(Ordering::Acquire), cap + 1);
-        assert!(peak.load(Ordering::Acquire) <= cap);
+        let got = answers(&mut effects, &receive, 2);
+        assert_eq!(got.get(&100), Some(&vec![100]));
+        assert!(
+            got.contains_key(&LAST),
+            "expected final worker job {LAST} to answer"
+        );
+        assert_eq!(got.len(), 2, "superseded jobs must not deliver answers");
+
         let deadline = Instant::now() + Duration::from_secs(5);
         while !effects.idle() && Instant::now() < deadline {
             effects.poll();
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(effects.idle());
-        assert_eq!(effects.workers_live.load(Ordering::Acquire), 0);
     }
 
     // workers-2: an observatory capture of a large app showed 90
@@ -3340,7 +3392,7 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         for id in 1..=JOBS {
             let seen = Arc::clone(&seen);
-            effects.request = Some((id, WORKER_KIND));
+            effects.request = Some((id, 43));
             effects.spawn(id, work_options(), move |_, _| {
                 seen.lock().unwrap().insert(std::thread::current().id());
                 std::thread::sleep(Duration::from_micros(200));

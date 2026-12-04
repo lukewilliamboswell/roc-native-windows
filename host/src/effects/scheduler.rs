@@ -19,10 +19,9 @@
 //!   priority with aging, and upkeep interruptions that do not count against a
 //!   job's slice.
 
-#![allow(dead_code)]
-
 use crate::observe::{WaitReason, WorkerBudget};
 use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -135,15 +134,13 @@ pub(crate) enum Priority {
 /// Lifecycle state of a worker job (§5.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JobState {
+    #[cfg(test)]
     Queued,
     Running,
     /// Admitted and runnable, yielded at a slice boundary or awaiting its thread.
     Paused,
     /// Admitted and waiting at the memory gate for more bytes.
     Parked,
-    Finished,
-    Abandoned,
-    Dropped,
 }
 
 /// Why an admitted job is being stopped.
@@ -256,6 +253,7 @@ impl EvictVictim {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn owner_thread(self) -> usize {
         match self {
             Self::Claim { owner_thread, .. } | Self::Preempt { owner_thread, .. } => owner_thread,
@@ -304,6 +302,7 @@ pub(crate) struct ReleaseActions {
 pub(crate) struct WokenJob {
     pub(crate) id: u32,
     pub(crate) owner_thread: usize,
+    pub(crate) granted: u64,
     pub(crate) new_charged: u64,
     pub(crate) starts_running: bool,
 }
@@ -712,6 +711,7 @@ impl Scheduler {
         self.low_memory
     }
 
+    #[cfg(test)]
     pub(crate) fn limits(&self) -> Limits {
         self.limits
     }
@@ -747,6 +747,7 @@ impl Scheduler {
     }
 
     /// Current state of job `id`, if still known (queued or admitted).
+    #[cfg(test)]
     pub(crate) fn job_state(&self, id: u32) -> Option<JobState> {
         if let Some(job) = self.admitted.iter().find(|job| job.id == id) {
             return Some(job.state);
@@ -757,6 +758,7 @@ impl Scheduler {
         None
     }
 
+    #[cfg(test)]
     pub(crate) fn job_owner_thread(&self, id: u32) -> Option<usize> {
         self.admitted
             .iter()
@@ -764,6 +766,7 @@ impl Scheduler {
             .map(|job| job.owner_thread)
     }
 
+    #[cfg(test)]
     pub(crate) fn job_charged(&self, id: u32) -> Option<u64> {
         self.admitted
             .iter()
@@ -771,6 +774,7 @@ impl Scheduler {
             .map(|job| job.charged)
     }
 
+    #[cfg(test)]
     pub(crate) fn job_hold(&self, id: u32) -> Option<u64> {
         self.admitted
             .iter()
@@ -778,6 +782,7 @@ impl Scheduler {
             .map(Admitted::hold)
     }
 
+    #[cfg(test)]
     pub(crate) fn job_restarts(&self, id: u32) -> Option<u32> {
         if let Some(job) = self.admitted.iter().find(|job| job.id == id) {
             return Some(job.restarts);
@@ -788,10 +793,27 @@ impl Scheduler {
             .map(|job| job.restarts)
     }
 
+    /// Return `(memory_limit, charged, others_holds)` for admitted job `id` so a
+    /// gate caller can choose a credit quantum that does not falsely overshoot
+    /// the job's limit or remaining pool budget headroom.
+    pub(crate) fn job_gate_headroom(&self, id: u32) -> Option<(Option<u64>, u64, u64)> {
+        let index = self.admitted.iter().position(|job| job.id == id)?;
+        let job = &self.admitted[index];
+        let others_holds: u64 = self
+            .admitted
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != index)
+            .map(|(_, other)| other.hold())
+            .fold(0u64, u64::saturating_add);
+        Some((job.memory_limit.bytes(), job.charged, others_holds))
+    }
+
     pub(crate) fn queued_count(&self) -> usize {
         self.queue.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn queued_bytes(&self) -> u64 {
         self.queued_bytes
     }
@@ -824,7 +846,8 @@ impl Scheduler {
                 JobState::Running => running += 1,
                 JobState::Paused => waiting_cpu += 1,
                 JobState::Parked => waiting_memory += 1,
-                _ => {}
+                #[cfg(test)]
+                JobState::Queued => {}
             }
         }
         for job in &self.queue {
@@ -1232,6 +1255,7 @@ impl Scheduler {
     }
 
     /// Earliest job deadline across queued and admitted jobs.
+    #[cfg(test)]
     pub(crate) fn next_job_deadline(&self) -> Option<Instant> {
         self.queue
             .iter()
@@ -1281,6 +1305,7 @@ impl Scheduler {
     }
 
     /// Earliest instant at which any contended thread will need a slice switch.
+    #[cfg(test)]
     pub(crate) fn next_slice_deadline(&self, now: Instant) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         for thread in 0..self.limits.worker_threads {
@@ -1324,6 +1349,7 @@ impl Scheduler {
 
     /// Pause `thread`'s running job temporarily for upkeep (e.g., deleting a
     /// dead fiber). Upkeep time does NOT count against the job's slice (§5.5).
+    #[cfg(test)]
     pub(crate) fn begin_upkeep(&mut self, thread: usize, now: Instant) {
         if let Some(running) = self
             .admitted
@@ -1336,6 +1362,7 @@ impl Scheduler {
     }
 
     /// Resume the SAME job after upkeep finishes, keeping its remaining slice.
+    #[cfg(test)]
     pub(crate) fn end_upkeep(&mut self, thread: usize, now: Instant) -> Option<u32> {
         let running = self
             .admitted
@@ -1347,6 +1374,7 @@ impl Scheduler {
 
     /// End the current slice on `thread`, moving its `Running` job to `Paused`
     /// and selecting the next runnable job on `thread` by priority + aging.
+    #[cfg(test)]
     pub(crate) fn yield_slice(&mut self, thread: usize, now: Instant) -> Option<u32> {
         if let Some(running) = self
             .admitted
@@ -1498,7 +1526,7 @@ impl Scheduler {
         {
             match self.gate(prot_id, g, now) {
                 GateDecision::Grant { new_charged, .. } => {
-                    let woken = self.activate_woken(prot_id, new_charged, now, &mut actions);
+                    let woken = self.activate_woken(prot_id, g, new_charged, now, &mut actions);
                     actions.woken.push(woken);
                 }
                 GateDecision::OutOfMemory => actions.out_of_memory.push(prot_id),
@@ -1563,7 +1591,7 @@ impl Scheduler {
                 job.state = JobState::Paused;
                 job.paused_since = Some(now);
                 self.refresh_shrink_flag();
-                let woken = self.activate_woken(pid, new_charged, now, &mut actions);
+                let woken = self.activate_woken(pid, g, new_charged, now, &mut actions);
                 actions.woken.push(woken);
             }
         }
@@ -1590,6 +1618,7 @@ impl Scheduler {
     fn activate_woken(
         &mut self,
         id: u32,
+        granted: u64,
         new_charged: u64,
         now: Instant,
         actions: &mut ReleaseActions,
@@ -1636,6 +1665,7 @@ impl Scheduler {
         WokenJob {
             id,
             owner_thread,
+            granted,
             new_charged,
             starts_running,
         }
@@ -1909,10 +1939,12 @@ impl Scheduler {
 }
 
 /// Thread-safe lockable wrapper around [`Scheduler`].
+#[cfg(test)]
 pub(crate) struct SharedScheduler {
     inner: Mutex<Scheduler>,
 }
 
+#[cfg(test)]
 impl SharedScheduler {
     pub(crate) fn new(budget: u64, limits: Limits) -> Self {
         Self {

@@ -344,6 +344,7 @@ impl EngineThread {
             .name("roc-engine".into())
             .spawn(move || {
                 crate::observe::name_thread("engine");
+                crate::abi::register_thread_role(crate::abi::ThreadRole::Engine);
                 while let Ok(req) = req_rx.recv() {
                     let outer_turn = if req.observe_turn_id != 0 {
                         crate::observe::set_current_turn(req.observe_turn_id)

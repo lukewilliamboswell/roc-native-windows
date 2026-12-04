@@ -7,6 +7,35 @@ See link:0.2.0.adoc[the 0.2.0 release notes] for changes in that version.
 
 == Unreleased changes
 
+=== Preemptive workers, memory limits, and asynchronous UI turns
+
+* Roc worker jobs now run on dedicated Windows fiber worker threads with
+  per-job arenas, separate from the native effect pool. Cancelling,
+  superseding, or timing out a worker job stops it promptly—even inside
+  a non-allocating loop—and releases its arena and in-progress files
+  without leaving orphaned threads behind.
+* `Worker.TaskProps` and `Worker.PreparedTaskProps` add optional
+  `memory_expect : [Auto, Mib(U32)]` (advisory reservation; `Auto` learns
+  from each task's last eight completed runs) and
+  `memory_limit : [Unlimited, Mib(U32)]` (hard per-job memory cap).
+* `Program.with_worker_budget` sets the pool's memory budget
+  (`[Auto, Mib(U32)]`), overridden by `ROC_HOST_WORKER_BUDGET_MIB` and
+  automatically reduced under Windows low-memory notifications.
+  `Worker.capacity` subscribes to live pool snapshots (`budget`,
+  `reserved`, `committed`, `running`, `waiting_cpu`, `waiting_memory`,
+  and `low_memory`, pushed immediately and at most four times a second).
+  Under memory pressure the scheduler evicts younger jobs (preserving
+  their requests to re-run from the start) so the oldest live job makes
+  progress, and refuses excess queued requests with `Refused`.
+* A `crash` inside a worker job now answers `Lost(AppCrash)` and exceeding
+  `memory_limit` or system memory answers `Lost(OutOfMemory)` instead of
+  terminating the application.
+* Live apps run Roc UI turns asynchronously on a dedicated `roc-engine`
+  thread so painting, window movement, resizing, and non-client chrome
+  stay responsive during long turns while client input is held and
+  replayed in order and native-dirty controls are protected from stale
+  writes.
+
 === Window backdrops
 
 * `Ui.AppearanceProps` takes `backdrop : Backdrop` (default `Solid`).

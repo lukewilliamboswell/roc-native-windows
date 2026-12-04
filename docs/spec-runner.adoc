@@ -232,6 +232,18 @@ real-time bound. Use `(setup (live-effects http))` to exercise the real
 HTTP adapter or `(setup (live-effects time))` for real timers. Use a
 loopback HTTP fixture for an integration test that can run independently.
 
+In spec mode, worker scheduling and UI turns stay deterministic:
+
+* Worker memory budgets default to a fixed 4 GiB when `Program.with_worker_budget`
+  is `Auto` (unless overridden by `ROC_HOST_WORKER_BUDGET_MIB`).
+* Asynchronous clock-based preemption is disabled in spec runs; yields and
+  cancellations are honoured at host-call tails instead, so a pure
+  non-allocating worker job in a spec runs to completion without asynchronous
+  interruption.
+* UI turns run synchronously on the inline turn executor rather than on the
+  live `roc-engine` thread, keeping `(expect-work ...)` step attribution and
+  native sync ordering repeatable across runs.
+
 Clipboard requests in a scenario use a private test clipboard.
 `(expect-clipboard N "value")` checks the successful write count and last
 text. `(clipboard-busy)` makes the next plain-text copy return

@@ -136,9 +136,9 @@ Each level records the tables of the levels below it.
 |===
 |Level |Adds
 
-|`summary` |`ticks`, `turns`, `syncs`, `sync_work`, `findings`, `logs`, `spec_steps`, and the sampler's `samples` and `thread_samples`.
-|`standard` |`effects`, `spans` and `input`. Window messages that take over 1 ms are recorded as `message` spans.
-|`full` |`messages`, `native_calls`, `commands` and `allocations`: every message the host's message loop dispatches, every counted Win32 call and view command opcode, and a sample of Roc allocator calls.
+|`summary` |`ticks`, `turns`, `syncs`, `sync_work`, `findings`, `logs`, `spec_steps`, `worker_jobs`, `preempt_ticker`, and the sampler's `samples` and `thread_samples`.
+|`standard` |`effects`, `spans`, `input`, `worker_budget`, and `arena_released`. Window messages that take over 1 ms are recorded as `message` spans.
+|`full` |`messages`, `native_calls`, `commands`, `allocations`, and `worker_slices`: every message the host's message loop dispatches, every counted Win32 call and view command opcode, a sample of Roc allocator calls, and every worker execution slice with its end reason and interrupted IP.
 |===
 
 Every capture also has `metadata`, `threads`, `gaps`,
@@ -231,14 +231,18 @@ refer to. `host/src/observe/schema.sql` defines every column.
 |Table |Holds
 
 |`metadata` |Key and value pairs: the host and wire versions, the app, the build kind, the OS build, the detail level, the limits, the clock frequency, `final_state` and `clean_shutdown`.
-|`threads` |Each thread that recorded: `ui`, `roc-effect`, `roc-image-prepare`, `roc-windows-shader-assets`, `roc-windows-d3d11`, `roc-storage`, `roc-save` and `roc-observe`, and `exited_ns`, when a sample found it exited. An exited thread is sampled no more.
+|`threads` |Each thread that recorded: `ui`, `engine`, `roc-worker-N`, `roc-effect`, `roc-image-prepare`, `roc-windows-shader-assets`, `roc-windows-d3d11`, `roc-storage`, `roc-save` and `roc-observe`, and `exited_ns`, when a sample found it exited. An exited thread is sampled no more.
 |`ticks` |One row per unit of UI-thread work: a pump tick (`poll`), or a delivery (`deliver`), paint (`paint`) or other sync, such as a resize (`other`), outside one. The time in its turns, applies, syncs, layout, arrange and paint, its command bytes, effects, image jobs and Roc allocation.
 |`turns` |One row per Roc turn: its kind, the node and handler of the event, the effect it answered, payload and command bytes, time and allocation.
 |`syncs`, `sync_work` |One row per native sync, with the nodes it changed and up to eight of their tag paths, and its work counters by `expect-work` name.
 |`findings` |The budget sentry's judgement of each sync after the mount, made whenever recording, whether or not the sentry logs. See xref:contributing.adoc#budget-sentry[Watch a running app's budget].
 |`effects` |Each effect's lifecycle: requested, queued, started, progress, completed, delivered, cancelled or timed out. A completed `ok` means the effect produced an answer, which may itself be an error the app handles. Other outcomes are `refused`, `unavailable`, `cancelled`, and `error` for timers. A timed-out job records `completed` `cancelled` when its thread returns.
 |`spans` |Timed phases on any thread: `effect-job` for effect jobs, `roc-work` for Roc worker jobs, `raster-decode`, `shader-render`, `storage-write` and `save-job`. `arg` is the effect id for jobs and the message id for `message` spans.
-|`worker_jobs` |One row per Roc worker job when its call returns: its task, when it was queued, started and ended, why it waited (`none`, `cpu` or `memory`), the heap it declared and was admitted with, the most Roc heap it held at once (`peak_bytes`) and what its allocations still held when it returned (`retained_bytes`, such as an answer not yet released). Heap bytes include each allocation's 16-byte header.
+|`worker_jobs` |One row per Roc worker job attempt when it finishes, is evicted, or is abandoned: its task, when it was queued, started and ended, why it waited (`none`, `cpu` or `memory`), `outcome` (`ok`, `failed`, `cancelled`, `timeout`, `evicted`, `lost-crash`, or `lost-memory`), declared and reserved bytes, `peak_bytes` (peak usable arena bytes plus host bytes held for the job, replacing the old 16-byte-header heap ledger footprint), `retained_bytes` (live usable arena bytes still held when the arena was released), slice/restart/delivery counters, cancel timestamps, arena/host/stack peaks, and whether the owner thread or a claimant released it.
+|`worker_slices` |Full detail: one row per worker execution slice with `start_ns`, `end_ns`, `end_reason` (`finished`, `slice`, `parked`, `cancelled`, `timeout`, `evicted`, `upkeep`, `crashed`, or `out-of-memory`), and interrupted instruction pointer `ip` (0 when ended synchronously).
+|`preempt_ticker` |Summary detail: preemption ticker counter snapshots (`attempts`, `deliveries`, refusal counts by cause, `retries`, `upkeep`, and `apc_failures`).
+|`worker_budget` |Standard detail: worker pool memory budget, `reserved`, `committed`, `running`, `waiting_cpu`, `waiting_memory`, and `low_memory` snapshots as pool capacity changes.
+|`arena_released` |Standard detail: wholesale worker arena releases (`job_id`, `usable_bytes`, `blocks`), matching the subtraction from global `LIVE_BYTES` on normal finishes, evictions, and abandons alike.
 |`input` |Each key and mouse message: when it arrived, the turn and sync it caused and when it was painted. The turn is the next event turn after the message, so latency is approximate when inputs queue up. An input whose turn never syncs is written after 1 s with no paint time.
 |`samples`, `thread_samples` |GDI and USER handles, working set, private bytes, queue depths and each running thread's CPU time, every 100 ms. Each sample also splits private bytes: the live and peak Roc heap (`roc_live_bytes`, `roc_peak_bytes`), the recorder's own buffers (`recorder_bytes`, of which `recorder_backlog_bytes` waits to be written), and `threads_live`, the recorded threads still running. `resources.sql` shows the split over time.
 |`logs` |`dbg` output, failed `expect` messages, crash messages and recorder notices.

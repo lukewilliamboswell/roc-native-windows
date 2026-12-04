@@ -1,9 +1,8 @@
 use super::arena::{self, ArenaBuilder, PAGE_SIZE};
 use super::files::{self, Entry};
-use super::preempt::{
-    self, BudgetGate, GateHook, JobBody, JobFinishStats, JobHandle, JobOutcome, StopCause,
-    WorkerPool,
-};
+use super::preempt::{self, JobBody, StopCause};
+#[cfg(test)]
+use super::preempt::{BudgetGate, JobOutcome, WorkerPool};
 use super::{MAX_TIMEOUT, Result};
 use crate::abi::{
     RocBox, RocList, roc_engine_ask, roc_engine_forget, roc_engine_prepare, roc_engine_work,
@@ -14,8 +13,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+#[cfg(test)]
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL,
@@ -25,7 +27,6 @@ const MAX_HANDLES: usize = 64;
 const CONTRACT: u8 = 1;
 const RESOURCE_LIMIT: u8 = 2;
 const OUT_OF_MEMORY: u8 = 3;
-const APP_CRASH: u8 = 4;
 const UNAVAILABLE: u8 = 6;
 
 /// Maximum declared `memory_expect` or `memory_limit` in MiB (1 TiB, §3.1).
@@ -79,7 +80,6 @@ fn reserve_bytes_for_handles(count: usize) -> usize {
 
 /// Immutable request half of a worker job record (§4.1). Kept intact across
 /// evictions so the scheduler can re-queue and re-run the job from the start.
-#[allow(dead_code)]
 pub(crate) struct JobRequest {
     pub(crate) task: String,
     pub(crate) input: Vec<u8>,
@@ -92,13 +92,9 @@ pub(crate) struct JobRequest {
     /// `0` means `Unlimited` (§3.1).
     pub(crate) memory_limit_mib: u32,
     /// Monotonic arrival sequence number; preserved across evictions (§5.3).
+    #[allow(dead_code)]
     pub(crate) arrival_seq: u64,
-    /// Number of times this request has been restarted after eviction (§4.1).
-    pub(crate) restart_count: u32,
 }
-
-/// Compatibility alias for `effects.rs` until Wave 3 replaces `effects.rs` worker dispatch.
-pub(super) type Order = JobRequest;
 
 impl JobRequest {
     pub(super) fn read(handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
@@ -175,17 +171,11 @@ impl JobRequest {
             memory_expect_mib,
             memory_limit_mib,
             arrival_seq: NEXT_ARRIVAL_SEQ.fetch_add(1, Ordering::Relaxed),
-            restart_count: 0,
         })
     }
 
-    /// The task's name, which identifies the worker function.
-    pub(super) fn task(&self) -> &str {
-        &self.task
-    }
-
     /// Declared memory expectation in bytes (`None` for `Auto`).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn memory_expect_bytes(&self) -> Option<usize> {
         (self.memory_expect_mib != 0).then_some((self.memory_expect_mib as usize) << 20)
     }
@@ -196,63 +186,8 @@ impl JobRequest {
     }
 
     /// Host bytes owned by the immutable request part (§4.6).
-    #[allow(dead_code)]
     pub(crate) fn request_host_bytes(&self) -> usize {
         self.input.len().saturating_add(self.task.len())
-    }
-
-    /// Execute this request on the dedicated fiber worker pool, forwarding
-    /// cancellation from `stop` promptly via preemption.
-    pub(super) fn run(self, stop: &AtomicBool) -> super::Outcome {
-        let request = Arc::new(self);
-        let limit = request.memory_limit_bytes();
-        let gate: Arc<dyn GateHook> = Arc::new(BudgetGate::new(limit));
-        let (handle, result_slot) =
-            submit_request_on_pool(request, WorkerPool::default_pool(), gate);
-
-        let stats = loop {
-            if stop.load(Ordering::Acquire) {
-                let _ = handle.cancel();
-                break handle.wait();
-            }
-            if let Some(stats) = handle.wait_timeout(Duration::from_millis(2)) {
-                break stats;
-            }
-        };
-
-        match stats.outcome {
-            Some(JobOutcome::Ok) => {
-                let outcome = result_slot
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                match outcome {
-                    Some(Ok((output, files))) => super::Outcome::Work { output, files },
-                    Some(Err(reason)) => {
-                        super::Outcome::Bytes(crate::wire::service_answer(true, 11, 0, &[reason]))
-                    }
-                    None => super::Outcome::Bytes(crate::wire::service_answer(
-                        true,
-                        11,
-                        0,
-                        &[UNAVAILABLE],
-                    )),
-                }
-            }
-            Some(JobOutcome::LostCrash) => {
-                super::Outcome::Bytes(crate::wire::service_answer(true, 11, 0, &[APP_CRASH]))
-            }
-            Some(JobOutcome::LostMemory) => {
-                super::Outcome::Bytes(crate::wire::service_answer(true, 11, 0, &[OUT_OF_MEMORY]))
-            }
-            Some(JobOutcome::Failed)
-            | Some(JobOutcome::Cancelled)
-            | Some(JobOutcome::Timeout)
-            | Some(JobOutcome::Evicted)
-            | None => {
-                super::Outcome::Bytes(crate::wire::service_answer(true, 11, 0, &[UNAVAILABLE]))
-            }
-        }
     }
 }
 
@@ -285,35 +220,17 @@ impl JobRun {
     }
 }
 
-/// Submit an immutable [`JobRequest`] to `pool` with its own [`JobRun`] and
-/// per-job [`Arena`], returning the preemption handle and result slot.
-pub(crate) fn submit_request_on_pool(
+/// Build the heap-stored [`JobBody`] for one attempt of `request`, wired
+/// through `roc_windows_register_workers` so apps without `Win.Features.workers!`
+/// do not link worker Roc FFI entry points.
+pub(crate) fn make_request_body(
     request: Arc<JobRequest>,
-    pool: &WorkerPool,
-    gate: Arc<dyn GateHook>,
-) -> (JobHandle, Arc<Mutex<Option<JobCallResult>>>) {
-    let limit = request.memory_limit_bytes();
-    let result_slot: Arc<Mutex<Option<JobCallResult>>> = Arc::new(Mutex::new(None));
-    let body = RequestBody {
+    result_slot: Arc<Mutex<Option<JobCallResult>>>,
+) -> Box<dyn JobBody> {
+    Box::new(RequestBody {
         request,
-        result_slot: Arc::clone(&result_slot),
-    };
-    let handle = pool.submit(JobRun::new(), body, limit, gate);
-    (handle, result_slot)
-}
-
-/// Helper for Wave 3 / callers that want both [`JobFinishStats`] and the decoded output.
-#[allow(dead_code)]
-pub(crate) fn wait_request_result(
-    handle: &JobHandle,
-    result_slot: &Mutex<Option<JobCallResult>>,
-) -> (JobFinishStats, Option<JobCallResult>) {
-    let stats = handle.wait();
-    let result = result_slot
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    (stats, result)
+        result_slot,
+    })
 }
 
 struct RequestBody {

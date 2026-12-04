@@ -349,6 +349,9 @@ pub(crate) fn note_alloc(
 /// without synthesising per-block free rows, and emit one `arena_released`
 /// record.
 pub(crate) fn note_arena_released(job_id: u64, usable_bytes: u64, blocks: u64) {
+    if !on() {
+        return;
+    }
     if usable_bytes != 0 {
         LIVE_BYTES.fetch_sub(usable_bytes, Ordering::Relaxed);
     }

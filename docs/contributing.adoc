@@ -332,6 +332,14 @@ Native tests that need an app use `window::turn_tests`. They build an
 `App` whose script answers each turn in place of Roc, so they can queue
 effect answers and measure one pump tick.
 
+Live apps execute Roc UI turns off the window thread via `window/turn_executor.rs`
+(`EngineThread`), while specs and unit tests use `TurnExecutor::Inline`.
+Roc worker jobs run separately from `effects/pool.rs` through
+`effects/worker_coordinator.rs`, combining the per-job arena allocator
+(`effects/arena.rs`), the memory/admission/eviction/slice scheduler
+(`effects/scheduler.rs`), and the dedicated Windows fiber worker pool and
+preemption ticker (`effects/preempt.rs`).
+
 In a spec, `(expect-work ...)` asserts the previous step's work. See
 xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
 that hold now and would fail on the regression they guard. Check that

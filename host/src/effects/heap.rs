@@ -12,7 +12,9 @@
 //! its ledger, so the peak needs no second locked instruction.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The ledger of allocations made outside any job. Never counted.
 pub(crate) const UNATTRIBUTED: u16 = 0;
@@ -32,6 +34,7 @@ struct Ledger {
     /// The most `live` has been while the job ran.
     peak: AtomicU64,
     /// Held by an `Account`: its job has not returned.
+    #[cfg(test)]
     open: AtomicBool,
 }
 
@@ -40,6 +43,7 @@ impl Ledger {
         Self {
             live: AtomicU64::new(0),
             peak: AtomicU64::new(0),
+            #[cfg(test)]
             open: AtomicBool::new(false),
         }
     }
@@ -48,6 +52,7 @@ impl Ledger {
 static TABLE: [Ledger; LEDGERS] = [const { Ledger::new() }; LEDGERS];
 /// Where the next search for a free ledger begins, so a ledger just
 /// closed is the last to be reused and its counts stay readable longest.
+#[cfg(test)]
 static CURSOR: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
@@ -86,6 +91,7 @@ pub(crate) fn credit(ledger: u16, bytes: usize) {
 }
 
 /// Bytes `ledger` holds now.
+#[cfg(test)]
 pub(crate) fn live(ledger: u16) -> u64 {
     if ledger == UNATTRIBUTED {
         return 0;
@@ -95,6 +101,7 @@ pub(crate) fn live(ledger: u16) -> u64 {
 
 /// Closed, with nothing live. No allocation names such a ledger, so
 /// nothing can charge or credit it until its next job does.
+#[cfg(test)]
 fn reusable(entry: &Ledger) -> bool {
     !entry.open.load(Ordering::Acquire) && entry.live.load(Ordering::Acquire) == 0
 }
@@ -102,8 +109,10 @@ fn reusable(entry: &Ledger) -> bool {
 /// A job's ledger, from admission until the job returns. Dropping it
 /// closes the ledger; the ledger is reused once the allocations it still
 /// counts are freed.
+#[cfg(test)]
 pub(crate) struct Account(u16);
 
+#[cfg(test)]
 impl Account {
     /// Take a free ledger: closed, with nothing live. `None` when every
     /// ledger is held by a running job or by a finished job's live
@@ -148,6 +157,7 @@ impl Account {
     }
 }
 
+#[cfg(test)]
 impl Drop for Account {
     fn drop(&mut self) {
         TABLE[usize::from(self.0)]
@@ -157,8 +167,10 @@ impl Drop for Account {
 }
 
 /// Restores the thread's previous ledger.
+#[cfg(test)]
 pub(crate) struct Charging(u16);
 
+#[cfg(test)]
 impl Drop for Charging {
     fn drop(&mut self) {
         CURRENT.with(|current| current.set(self.0));

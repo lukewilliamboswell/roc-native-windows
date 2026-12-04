@@ -5,13 +5,11 @@
 //!
 //! See `wip/worker-design.md` sections 4.1–4.9.
 
-// Wave 3 wires `scheduler.rs` and `observe` into the preemption pool, ticker
-// snapshot, and claim hooks; allow unused items on non-test targets until then.
-#![allow(dead_code)]
-
-use super::arena::{self, Arena, ArenaError, ArenaReleaseStats, CreditProvider, PAGE_SIZE, Region};
+#[cfg(test)]
+use super::arena::{self, PAGE_SIZE};
+use super::arena::{Arena, ArenaError, ArenaReleaseStats, CreditProvider, Region};
 use crate::abi::{ThreadRole, register_thread_role};
-use crate::observe::{self, AllocKind};
+use crate::observe;
 use crate::work;
 use std::any::Any;
 use std::cell::Cell;
@@ -28,9 +26,11 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+#[cfg(target_arch = "x86_64")]
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+    GetModuleHandleExW, GetModuleHandleW,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, ConvertFiberToThread,
@@ -58,7 +58,9 @@ pub(crate) const TICKER_RETRY_MS: u64 = 1;
 
 const FIBER_FLAG_FLOAT_SWITCH: u32 = 1;
 const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+#[cfg(target_arch = "x86_64")]
 const QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC: u32 = 0x0000_0001;
+#[cfg(target_arch = "x86_64")]
 const QUEUE_USER_APC_CALLBACK_DATA_CONTEXT: u32 = 0x0001_0000;
 
 const STATE_FREE: u8 = 0;
@@ -157,6 +159,7 @@ pub(crate) trait GateHook: Send + Sync {
 
 /// Standalone gate enforcing an optional per-job byte limit and granting in
 /// [`arena::CREDIT_QUANTUM`] chunks.
+#[cfg(test)]
 pub(crate) struct BudgetGate {
     limit: Option<usize>,
     charged: AtomicUsize,
@@ -164,6 +167,7 @@ pub(crate) struct BudgetGate {
     park_after: Option<usize>,
 }
 
+#[cfg(test)]
 impl BudgetGate {
     pub(crate) fn new(limit: Option<usize>) -> Self {
         Self {
@@ -184,7 +188,6 @@ impl BudgetGate {
     }
 
     /// Test helper: park once charged bytes would exceed `threshold`.
-    #[cfg(test)]
     pub(crate) fn park_above(limit: Option<usize>, threshold: usize) -> Self {
         Self {
             limit,
@@ -199,6 +202,7 @@ impl BudgetGate {
     }
 }
 
+#[cfg(test)]
 impl GateHook for BudgetGate {
     fn request(&self, _job_id: u64, bytes: usize) -> GateDecision {
         let mut cur = self.charged.load(Ordering::Acquire);
@@ -257,6 +261,9 @@ pub(crate) struct JobFinishStats {
     pub(crate) outcome: Option<JobOutcome>,
     pub(crate) run_ns: u64,
     pub(crate) host_ns: u64,
+    pub(crate) max_host_call_ns: u64,
+    pub(crate) max_host_gap_ns: u64,
+    pub(crate) host_stops: u64,
     pub(crate) slices: u64,
     pub(crate) arena_peak_usable: usize,
     pub(crate) arena_peak_committed: usize,
@@ -335,6 +342,67 @@ static TICKER_COUNTERS: TickerCounters = TickerCounters::new();
 
 pub(crate) fn ticker_snapshot() -> TickerSnapshot {
     TICKER_COUNTERS.snapshot()
+}
+
+/// Emit a `preempt_ticker` observatory snapshot when recording is active and
+/// any counter has changed since the previous emitted snapshot (§4.8).
+pub(crate) fn emit_ticker_snapshot() {
+    if !observe::on() {
+        return;
+    }
+    static LAST_EMITTED: Mutex<TickerSnapshot> = Mutex::new(TickerSnapshot {
+        attempts: 0,
+        deliveries: 0,
+        tail_deliveries: 0,
+        refused_depth: 0,
+        refused_fiber: 0,
+        refused_outside_image: 0,
+        refused_want_clear: 0,
+        retries: 0,
+        upkeep_interruptions: 0,
+        apc_failures: 0,
+    });
+    let snap = ticker_snapshot();
+    let changed = {
+        let mut last = LAST_EMITTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last == snap {
+            false
+        } else {
+            *last = snap;
+            true
+        }
+    };
+    if changed {
+        observe::emit(observe::Record::PreemptTicker(observe::PreemptTicker {
+            at: work::ticks(),
+            attempts: snap.attempts,
+            deliveries: snap.deliveries,
+            refused_depth: snap.refused_depth,
+            refused_fiber: snap.refused_fiber,
+            refused_outside: snap.refused_outside_image,
+            refused_want: snap.refused_want_clear,
+            retries: snap.retries,
+            upkeep: snap.upkeep_interruptions,
+            apc_failures: snap.apc_failures,
+        }));
+    }
+}
+
+#[inline]
+fn ticks_to_ns(ticks: u64) -> u64 {
+    let freq = work::frequency().max(1);
+    (u128::from(ticks) * 1_000_000_000 / u128::from(freq)) as u64
+}
+
+#[inline]
+fn slice_reason_for_stop(cause: StopCause) -> observe::SliceEndReason {
+    match cause {
+        StopCause::Cancelled => observe::SliceEndReason::Cancelled,
+        StopCause::TimedOut => observe::SliceEndReason::Timeout,
+        StopCause::Evicted => observe::SliceEndReason::Evicted,
+        StopCause::AppCrash => observe::SliceEndReason::Crashed,
+        StopCause::OutOfMemory => observe::SliceEndReason::OutOfMemory,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +507,7 @@ unsafe fn parse_pe_sections(base: usize, out: &mut ImageSections) {
 
 /// Lock-free, async-signal-safe check whether `ip` lies in an executable
 /// section of this image (`.text`, `.roctext`, etc.; §4.3).
+#[cfg(any(target_arch = "x86_64", test))]
 #[inline]
 pub(crate) fn ip_in_image(ip: usize) -> bool {
     let count = CODE_RANGE_COUNT.load(Ordering::Acquire);
@@ -479,6 +548,7 @@ pub(crate) fn scan_roc_static_data_for_arena_ptrs() {
 // Dynamic Win32 APIs + x64 CONTEXT / XState support
 // ---------------------------------------------------------------------------
 
+#[cfg(target_arch = "x86_64")]
 type QueueUserApc2Fn = unsafe extern "system" fn(
     pfn_apc: unsafe extern "system" fn(usize),
     h_thread: HANDLE,
@@ -486,6 +556,7 @@ type QueueUserApc2Fn = unsafe extern "system" fn(
     flags: u32,
 ) -> i32;
 
+#[cfg(target_arch = "x86_64")]
 type InitializeContext2Fn = unsafe extern "system" fn(
     buffer: *mut c_void,
     context_flags: u32,
@@ -494,6 +565,7 @@ type InitializeContext2Fn = unsafe extern "system" fn(
     xstate_compaction_mask: u64,
 ) -> i32;
 
+#[cfg(target_arch = "x86_64")]
 type InitializeContextFn = unsafe extern "system" fn(
     buffer: *mut c_void,
     context_flags: u32,
@@ -501,24 +573,31 @@ type InitializeContextFn = unsafe extern "system" fn(
     context_length: *mut u32,
 ) -> i32;
 
+#[cfg(target_arch = "x86_64")]
 type CopyContextFn = unsafe extern "system" fn(
     destination: *mut c_void,
     context_flags: u32,
     source: *mut c_void,
 ) -> i32;
 
+#[cfg(target_arch = "x86_64")]
 type GetEnabledXStateFeaturesFn = unsafe extern "system" fn() -> u64;
 
+#[cfg(target_arch = "x86_64")]
 type SetXStateFeaturesMaskFn =
     unsafe extern "system" fn(context: *mut c_void, feature_mask: u64) -> i32;
 
+#[cfg(target_arch = "x86_64")]
 type GetThreadContextFn =
     unsafe extern "system" fn(h_thread: HANDLE, lp_context: *mut c_void) -> i32;
+#[cfg(target_arch = "x86_64")]
 type SetThreadContextFn =
     unsafe extern "system" fn(h_thread: HANDLE, lp_context: *const c_void) -> i32;
+#[cfg(target_arch = "x86_64")]
 type RtlRestoreContextFn =
     unsafe extern "system" fn(context_record: *const c_void, exception_record: *mut c_void) -> !;
 
+#[cfg(target_arch = "x86_64")]
 struct Win32PreemptApis {
     queue_user_apc2: Option<QueueUserApc2Fn>,
     initialize_context2: Option<InitializeContext2Fn>,
@@ -531,8 +610,10 @@ struct Win32PreemptApis {
     rtl_restore_context: Option<RtlRestoreContextFn>,
 }
 
+#[cfg(target_arch = "x86_64")]
 static WIN32_APIS: OnceLock<Win32PreemptApis> = OnceLock::new();
 
+#[cfg(target_arch = "x86_64")]
 fn load_proc(module: *mut c_void, name: &[u8]) -> Option<*const c_void> {
     if module.is_null() {
         return None;
@@ -543,6 +624,7 @@ fn load_proc(module: *mut c_void, name: &[u8]) -> Option<*const c_void> {
     Some(f as *const c_void)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn win32_apis() -> &'static Win32PreemptApis {
     WIN32_APIS.get_or_init(|| {
         const KERNEL32: [u16; 13] = [
@@ -692,6 +774,7 @@ const _: () = {
     assert!(offset_of!(X64Context, rip) == 0xF8);
 };
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Aligned64([u8; 64]);
@@ -868,12 +951,6 @@ fn current_fiber() -> *mut c_void {
         core::arch::asm!("mov {}, gs:[0x20]", out(reg) fiber, options(nostack, pure, readonly));
     }
     fiber
-}
-
-#[inline]
-#[cfg(not(target_arch = "x86_64"))]
-fn current_fiber() -> *mut c_void {
-    null_mut()
 }
 
 /// Read another (suspended) thread's current fiber from its TEB (`teb + 0x20` on x64).
@@ -1758,6 +1835,12 @@ pub(crate) trait JobBody: Send {
     fn execute(&mut self);
 }
 
+impl JobBody for Box<dyn JobBody> {
+    fn execute(&mut self) {
+        (**self).execute();
+    }
+}
+
 /// Per-attempt possessions owned by the scheduler (discarded wholesale on
 /// abandon or evict, potentially by a non-owner claimant thread outside the lock!).
 struct RunPart {
@@ -1772,6 +1855,11 @@ struct RunPart {
     host_bytes: usize,
     host_peak: usize,
     host_ns: u64,
+    max_host_call_ns: u64,
+    max_host_gap_ns: u64,
+    last_host_exit_ticks: u64,
+    host_stops: u64,
+    tail_deliveries: u64,
     crash_message: Option<String>,
     pending_fate: Option<StopCause>,
     /// Set by scheduler when resuming a parked job with newly granted credit.
@@ -1800,11 +1888,14 @@ impl RunPart {
         let host_peak = self.host_peak;
         let crash_message = self.crash_message.take();
         // 2. Release arena wholesale and subtract remaining live usable bytes
-        //    from observatory `LIVE_BYTES` (§4.5, §4.8).
+        //    from observatory `LIVE_BYTES` on normal finish as well as abandon (§4.5, §4.8).
         let arena_stats = self.arena.release_all();
-        if observe::on() && arena_stats.usable_live > 0 {
-            // Wave 3 observatory hook (§4.8): replaces with `Record::ArenaReleased`.
-            observe::note_alloc(AllocKind::Free, 0, 0, 0, arena_stats.usable_live as u64);
+        if arena_stats.usable_live > 0 || arena_stats.block_count > 0 {
+            observe::note_arena_released(
+                self.job_id,
+                arena_stats.usable_live as u64,
+                arena_stats.block_count as u64,
+            );
         }
         (arena_stats, host_peak, crash_message)
     }
@@ -2212,6 +2303,10 @@ pub(crate) fn enter_roc() {
         // SAFETY: `ptr` is the active job's `RunPart`.
         let yield_now = unsafe { (*ptr).spec_yield_every_tail };
         if yield_now {
+            // SAFETY: `ptr` is exclusively accessed by this fiber while running.
+            unsafe {
+                (*ptr).tail_deliveries = (*ptr).tail_deliveries.saturating_add(1);
+            }
             TICKER_COUNTERS
                 .tail_deliveries
                 .fetch_add(1, Ordering::Relaxed);
@@ -2230,6 +2325,13 @@ fn enter_roc_for_slot(slot: usize) {
             return;
         }
         ctrl.depth.store(1, Ordering::SeqCst);
+        let ptr = ACTIVE_JOB.get();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is exclusively accessed by this fiber while running.
+            unsafe {
+                (*ptr).tail_deliveries = (*ptr).tail_deliveries.saturating_add(1);
+            }
+        }
         TICKER_COUNTERS
             .tail_deliveries
             .fetch_add(1, Ordering::Relaxed);
@@ -2250,16 +2352,37 @@ pub(crate) fn host_call<R>(f: impl FnOnce() -> R) -> R {
     }
     let ctrl = &CONTROL_BLOCKS[slot];
     let prev = ctrl.depth.fetch_add(1, Ordering::SeqCst);
-    let started = if prev == 0 { Some(work::ticks()) } else { None };
-    let result = f();
-    // Every owned local of `f` has now been dropped!
-    if let Some(t0) = started {
-        let elapsed = work::ticks().saturating_sub(t0);
+    let started = if prev == 0 {
+        let now = work::ticks();
         let ptr = ACTIVE_JOB.get();
         if !ptr.is_null() {
             // SAFETY: `ptr` is the active job's `RunPart`.
             let run = unsafe { &mut *ptr };
-            run.host_ns = run.host_ns.saturating_add(elapsed);
+            if run.last_host_exit_ticks != 0 {
+                let gap_ns = ticks_to_ns(now.saturating_sub(run.last_host_exit_ticks));
+                if gap_ns > run.max_host_gap_ns {
+                    run.max_host_gap_ns = gap_ns;
+                }
+            }
+        }
+        Some(now)
+    } else {
+        None
+    };
+    let result = f();
+    // Every owned local of `f` has now been dropped!
+    if let Some(t0) = started {
+        let t1 = work::ticks();
+        let elapsed_ns = ticks_to_ns(t1.saturating_sub(t0));
+        let ptr = ACTIVE_JOB.get();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is the active job's `RunPart`.
+            let run = unsafe { &mut *ptr };
+            run.host_ns = run.host_ns.saturating_add(elapsed_ns);
+            if elapsed_ns > run.max_host_call_ns {
+                run.max_host_call_ns = elapsed_ns;
+            }
+            run.last_host_exit_ticks = t1;
             // Flush inline decommits or excess free pages at the outermost tail (§4.5).
             let mut decommitted = run.arena.take_pending_decommitted();
             if run.arena.should_purge() {
@@ -2272,6 +2395,7 @@ pub(crate) fn host_call<R>(f: impl FnOnce() -> R) -> R {
                 abandon_active_job(cause);
             }
             if run.stop_flag.load(Ordering::Acquire) {
+                run.host_stops = run.host_stops.saturating_add(1);
                 ctrl.want.store(true, Ordering::SeqCst);
             }
         }
@@ -2313,10 +2437,12 @@ impl Default for WorkerPoolConfig {
     }
 }
 
-/// Handle returned by [`WorkerPool::submit`] to track or stop a job.
+/// Handle returned by [`WorkerPool::submit_with_callback`] to track or stop a job.
 pub(crate) struct JobHandle {
     job_id: u64,
+    #[cfg(test)]
     pool: Arc<PoolShared>,
+    #[cfg(test)]
     done: Arc<(Mutex<Option<JobFinishStats>>, Condvar)>,
 }
 
@@ -2325,14 +2451,17 @@ impl JobHandle {
         self.job_id
     }
 
+    #[cfg(test)]
     pub(crate) fn stop(&self, cause: StopCause) -> bool {
         stop_job_shared(&self.pool, self.job_id, cause)
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel(&self) -> bool {
         self.stop(StopCause::Cancelled)
     }
 
+    #[cfg(test)]
     pub(crate) fn wait(&self) -> JobFinishStats {
         let mut g = self.done.0.lock().unwrap_or_else(PoisonError::into_inner);
         while g.is_none() {
@@ -2341,6 +2470,7 @@ impl JobHandle {
         g.clone().unwrap()
     }
 
+    #[cfg(test)]
     pub(crate) fn wait_timeout(&self, timeout: Duration) -> Option<JobFinishStats> {
         let deadline = Instant::now() + timeout;
         let mut g = self.done.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2357,17 +2487,23 @@ impl JobHandle {
     }
 }
 
+type CompleteCallback = Box<dyn FnOnce(JobFinishStats) + Send>;
+
 struct JobSlot {
+    effect_id: u32,
     phase: JobPhase,
     owner_slot: Option<usize>,
     fiber: usize,
     fiber_dead: bool,
     claimed: bool,
     stop_cause: Option<StopCause>,
+    pending_park_grant: Option<usize>,
     run: Option<Box<RunPart>>,
     stop_flag: Arc<AtomicBool>,
     stats: JobFinishStats,
     done: Arc<(Mutex<Option<JobFinishStats>>, Condvar)>,
+    on_complete: Option<CompleteCallback>,
+    remove_on_complete: bool,
 }
 
 struct WorkerSlotState {
@@ -2403,6 +2539,8 @@ struct PoolInner {
     queued: VecDeque<u64>,
     jobs: HashMap<u64, JobSlot>,
     workers: HashMap<usize, WorkerSlotState>,
+    /// Control-block slot indexed by scheduler worker thread index (`0..worker_count`).
+    worker_slots: Vec<usize>,
     closed: bool,
 }
 
@@ -2421,16 +2559,10 @@ impl PoolShared {
 /// Dedicated Windows fiber worker pool (separate from `effects/pool.rs`, §4.2).
 pub(crate) struct WorkerPool {
     shared: Arc<PoolShared>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
-static DEFAULT_WORKER_POOL: OnceLock<WorkerPool> = OnceLock::new();
-
 impl WorkerPool {
-    pub(crate) fn default_pool() -> &'static Self {
-        DEFAULT_WORKER_POOL.get_or_init(|| Self::new(WorkerPoolConfig::default()))
-    }
-
     pub(crate) fn new(config: WorkerPoolConfig) -> Self {
         let _ = active_tier();
         if !config.spec_mode {
@@ -2449,6 +2581,7 @@ impl WorkerPool {
                 queued: VecDeque::new(),
                 jobs: HashMap::new(),
                 workers: HashMap::new(),
+                worker_slots: vec![NO_SLOT; worker_count],
                 closed: false,
             }),
         });
@@ -2460,7 +2593,7 @@ impl WorkerPool {
             let ready_t = Arc::clone(&ready);
             let handle = std::thread::Builder::new()
                 .name(format!("roc-worker-{idx}"))
-                .spawn(move || worker_thread_main(shared_t, ready_t))
+                .spawn(move || worker_thread_main(idx, shared_t, ready_t))
                 .expect("spawn dedicated worker fiber thread");
             threads.push(handle);
         }
@@ -2472,16 +2605,70 @@ impl WorkerPool {
         }
         drop(started);
 
-        Self { shared, threads }
+        Self {
+            shared,
+            threads: Mutex::new(threads),
+        }
     }
 
     /// Submit a job whose state `S` and body `B` live in `RunPart` (Rule R1).
+    #[cfg(test)]
     pub(crate) fn submit<S, B>(
         &self,
         state: S,
         body: B,
         memory_limit: Option<usize>,
         gate: Arc<dyn GateHook>,
+    ) -> JobHandle
+    where
+        S: Send + 'static,
+        B: JobBody + 'static,
+    {
+        self.submit_internal(0, None, state, body, memory_limit, gate, None, false)
+    }
+
+    /// Submit a scheduled worker job with its `effect_id`, optional target worker
+    /// thread index (`0..worker_count`), and a completion callback invoked outside
+    /// all pool locks once the run part has released its memory.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_with_callback<S, B, F>(
+        &self,
+        effect_id: u32,
+        target_worker: Option<usize>,
+        state: S,
+        body: B,
+        memory_limit: Option<usize>,
+        gate: Arc<dyn GateHook>,
+        on_complete: F,
+    ) -> JobHandle
+    where
+        S: Send + 'static,
+        B: JobBody + 'static,
+        F: FnOnce(JobFinishStats) + Send + 'static,
+    {
+        self.submit_internal(
+            effect_id,
+            target_worker,
+            state,
+            body,
+            memory_limit,
+            gate,
+            Some(Box::new(on_complete)),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_internal<S, B>(
+        &self,
+        effect_id: u32,
+        target_worker: Option<usize>,
+        state: S,
+        body: B,
+        memory_limit: Option<usize>,
+        gate: Arc<dyn GateHook>,
+        on_complete: Option<CompleteCallback>,
+        remove_on_complete: bool,
     ) -> JobHandle
     where
         S: Send + 'static,
@@ -2506,6 +2693,11 @@ impl WorkerPool {
             host_bytes: 0,
             host_peak: 0,
             host_ns: 0,
+            max_host_call_ns: 0,
+            max_host_gap_ns: 0,
+            last_host_exit_ticks: 0,
+            host_stops: 0,
+            tail_deliveries: 0,
             crash_message: None,
             pending_fate: None,
             park_grant: 0,
@@ -2516,32 +2708,43 @@ impl WorkerPool {
             owned_values: Cell::new(0),
         });
 
+        let pinned_slot = target_worker
+            .and_then(|idx| inner.worker_slots.get(idx).copied())
+            .filter(|&slot| slot != NO_SLOT && inner.workers.contains_key(&slot));
+
         inner.jobs.insert(
             job_id,
             JobSlot {
+                effect_id,
                 phase: JobPhase::Queued,
-                owner_slot: None,
+                owner_slot: pinned_slot,
                 fiber: 0,
                 fiber_dead: false,
                 claimed: false,
                 stop_cause: None,
+                pending_park_grant: None,
                 run: Some(run),
                 stop_flag,
                 stats: JobFinishStats::default(),
                 done: Arc::clone(&done),
+                on_complete,
+                remove_on_complete,
             },
         );
-        inner.queued.push_back(job_id);
 
-        // Wake an idle worker thread (or signal ticker if a worker is busy and
-        // we want to wake an idle slot).
-        let mut woke_slot = None;
-        for (&slot, ws) in &inner.workers {
-            if ws.running_job.is_none() {
-                woke_slot = Some(slot);
-                break;
+        let woke_slot = if let Some(slot) = pinned_slot {
+            if let Some(ws) = inner.workers.get_mut(&slot) {
+                ws.runnable.push_back(job_id);
             }
-        }
+            Some(slot)
+        } else {
+            inner.queued.push_back(job_id);
+            inner
+                .workers
+                .iter()
+                .find(|(_, ws)| ws.running_job.is_none())
+                .map(|(&slot, _)| slot)
+        };
         let all_slots: Vec<usize> = inner.workers.keys().copied().collect();
         drop(inner);
 
@@ -2558,8 +2761,74 @@ impl WorkerPool {
 
         JobHandle {
             job_id,
+            #[cfg(test)]
             pool: Arc::clone(&self.shared),
+            #[cfg(test)]
             done,
+        }
+    }
+
+    /// Request preemption on scheduler worker thread `worker_idx` (`0..worker_count`)
+    /// so it yields to its scheduler fiber at the next safe point (§4.3, §5.5).
+    pub(crate) fn preempt_thread(&self, worker_idx: usize) {
+        let slot = {
+            let inner = self.shared.lock();
+            inner
+                .worker_slots
+                .get(worker_idx)
+                .copied()
+                .filter(|&slot| slot != NO_SLOT)
+        };
+        if let Some(slot) = slot {
+            let ctrl = &CONTROL_BLOCKS[slot];
+            ctrl.want.store(true, Ordering::SeqCst);
+            if ctrl.sleeping.load(Ordering::Acquire) {
+                wake_slot(slot);
+            } else if !self.shared.config.spec_mode {
+                signal_ticker();
+            }
+        }
+    }
+
+    /// Stop all live jobs and join all worker threads cleanly (idempotent).
+    pub(crate) fn shutdown(&self) {
+        let handles: Vec<std::thread::JoinHandle<()>> = {
+            let mut guard = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let slots: Vec<usize> = {
+            let mut inner = self.shared.lock();
+            inner.closed = true;
+            let live_ids: Vec<u64> = inner
+                .jobs
+                .iter()
+                .filter(|(_, j)| {
+                    matches!(
+                        j.phase,
+                        JobPhase::Queued | JobPhase::Running | JobPhase::Paused | JobPhase::Parked
+                    )
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            let slots: Vec<usize> = inner.workers.keys().copied().collect();
+            drop(inner);
+            for id in live_ids {
+                let _ = stop_job_shared(&self.shared, id, StopCause::Cancelled);
+            }
+            slots
+        };
+        for slot in slots {
+            CONTROL_BLOCKS[slot].want.store(true, Ordering::SeqCst);
+            wake_slot(slot);
+        }
+        if !self.shared.config.spec_mode {
+            signal_ticker();
+        }
+        for handle in handles {
+            let _ = handle.join();
         }
     }
 
@@ -2571,6 +2840,7 @@ impl WorkerPool {
 
     /// Claim a `Parked` or `Paused` job, purge its arena's free pages OUTSIDE
     /// the lock, and return the bytes decommitted (§4.5, §4.7).
+    #[cfg(test)]
     pub(crate) fn purge_job(&self, job_id: u64) -> Option<usize> {
         let mut run = {
             let mut inner = self.shared.lock();
@@ -2586,23 +2856,59 @@ impl WorkerPool {
         if freed > 0 {
             run.gate.note_decommit(job_id, freed);
         }
-        let mut inner = self.shared.lock();
-        if let Some(job) = inner.jobs.get_mut(&job_id) {
-            job.run = Some(run);
-            job.claimed = false;
+        let wake_owner = {
+            let mut inner = self.shared.lock();
+            let mut wake_owner = None;
+            let mut owner_slot_to_requeue = None;
+            if let Some(job) = inner.jobs.get_mut(&job_id) {
+                job.run = Some(run);
+                job.claimed = false;
+                if job.phase == JobPhase::Paused {
+                    owner_slot_to_requeue = job.owner_slot;
+                }
+            }
+            if let Some(owner) = owner_slot_to_requeue {
+                if let Some(ws) = inner.workers.get_mut(&owner)
+                    && !ws.runnable.contains(&job_id)
+                {
+                    ws.runnable.push_back(job_id);
+                }
+                wake_owner = Some(owner);
+            }
+            wake_owner
+        };
+        if let Some(owner) = wake_owner {
+            wake_slot(owner);
         }
         Some(freed)
     }
 
     /// Resume a `Parked` job with `granted_bytes` of credit, requesting upkeep
     /// on its owner thread so it switches back in promptly (§4.7, §5.3).
+    /// Also safely handles early grants that arrive while the job is still
+    /// transitioning from `GateHook::request` to `YieldReason::Park`.
     pub(crate) fn wake_parked_job(&self, job_id: u64, granted_bytes: usize) -> bool {
         let (owner_slot, need_ticker) = {
             let mut inner = self.shared.lock();
             let Some(job) = inner.jobs.get_mut(&job_id) else {
                 return false;
             };
-            if job.phase != JobPhase::Parked || job.claimed || job.fiber_dead {
+            if job.claimed || job.fiber_dead {
+                return false;
+            }
+            if job.phase == JobPhase::Running {
+                // Grant arrived before the job finished switching into `Parked`
+                // (e.g., synchronous claim of a non-running victim inside `GateHook`
+                // or fast async eviction on another thread). Stash it so `YieldReason::Park`
+                // consumes it immediately without sleeping!
+                job.pending_park_grant = Some(
+                    job.pending_park_grant
+                        .unwrap_or(0)
+                        .saturating_add(granted_bytes),
+                );
+                return true;
+            }
+            if job.phase != JobPhase::Parked {
                 return false;
             }
             if let Some(run) = job.run.as_mut() {
@@ -2631,11 +2937,13 @@ impl WorkerPool {
     }
 
     /// Inspect a job's current phase.
+    #[cfg(test)]
     pub(crate) fn job_phase(&self, job_id: u64) -> Option<JobPhase> {
         self.shared.lock().jobs.get(&job_id).map(|j| j.phase)
     }
 
     /// Total live fibers currently owned across all worker threads.
+    #[cfg(test)]
     pub(crate) fn live_fiber_count(&self) -> usize {
         self.shared
             .lock()
@@ -2646,6 +2954,7 @@ impl WorkerPool {
     }
 
     /// Total idle recycled fibers held across all worker threads.
+    #[cfg(test)]
     pub(crate) fn recycled_fiber_count(&self) -> usize {
         self.shared
             .lock()
@@ -2656,6 +2965,7 @@ impl WorkerPool {
     }
 
     /// Total fibers deleted because committed stack exceeded `FIBER_RECYCLE_LIMIT_BYTES`.
+    #[cfg(test)]
     pub(crate) fn stack_recycled_deletes(&self) -> u64 {
         self.shared
             .lock()
@@ -2703,38 +3013,7 @@ impl WorkerPool {
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        let slots: Vec<usize> = {
-            let mut inner = self.shared.lock();
-            inner.closed = true;
-            // Stop any still-live jobs so threads can exit cleanly.
-            let live_ids: Vec<u64> = inner
-                .jobs
-                .iter()
-                .filter(|(_, j)| {
-                    matches!(
-                        j.phase,
-                        JobPhase::Queued | JobPhase::Running | JobPhase::Paused | JobPhase::Parked
-                    )
-                })
-                .map(|(&id, _)| id)
-                .collect();
-            let slots: Vec<usize> = inner.workers.keys().copied().collect();
-            drop(inner);
-            for id in live_ids {
-                let _ = stop_job_shared(&self.shared, id, StopCause::Cancelled);
-            }
-            slots
-        };
-        for slot in slots {
-            CONTROL_BLOCKS[slot].want.store(true, Ordering::SeqCst);
-            wake_slot(slot);
-        }
-        if !self.shared.config.spec_mode {
-            signal_ticker();
-        }
-        for handle in self.threads.drain(..) {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -2768,9 +3047,15 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                 } else {
                     JobPhase::Abandoned
                 };
+                let owner_slot = job.owner_slot;
                 let run = job.run.take();
                 let done = Arc::clone(&job.done);
                 inner.queued.retain(|&id| id != job_id);
+                if let Some(slot) = owner_slot
+                    && let Some(ws) = inner.workers.get_mut(&slot)
+                {
+                    ws.runnable.retain(|&id| id != job_id);
+                }
                 if let Some(run) = run {
                     Action::ClaimedRelease {
                         owner_slot: None,
@@ -2865,9 +3150,9 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
             // OUTSIDE THE LOCK: drop host resources + Arena::release_all() (§4.7 steps 1-5)!
             let (arena_stats, host_peak, crash_message) = run.release_memory();
 
-            let final_stats = {
+            let (final_stats, on_complete) = {
                 let mut inner = shared.lock();
-                if let Some(job) = inner.jobs.get_mut(&job_id) {
+                let (stats, cb, remove) = if let Some(job) = inner.jobs.get_mut(&job_id) {
                     job.phase = if cause == StopCause::Evicted {
                         JobPhase::Evicted
                     } else {
@@ -2882,29 +3167,45 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                     job.stats.released_blocks = arena_stats.block_count;
                     job.stats.released_by_claimant = owner_slot.is_some();
                     job.stats.crash_message = crash_message;
-                    job.stats.clone()
+                    (
+                        job.stats.clone(),
+                        job.on_complete.take(),
+                        job.remove_on_complete,
+                    )
                 } else {
-                    JobFinishStats {
-                        outcome: Some(JobOutcome::from(cause)),
-                        arena_peak_usable: arena_stats.peak_usable,
-                        arena_peak_committed: arena_stats.peak_committed,
-                        host_peak,
-                        released_usable: arena_stats.usable_live,
-                        released_blocks: arena_stats.block_count,
-                        released_by_claimant: owner_slot.is_some(),
-                        crash_message,
-                        ..Default::default()
-                    }
+                    (
+                        JobFinishStats {
+                            outcome: Some(JobOutcome::from(cause)),
+                            arena_peak_usable: arena_stats.peak_usable,
+                            arena_peak_committed: arena_stats.peak_committed,
+                            host_peak,
+                            released_usable: arena_stats.usable_live,
+                            released_blocks: arena_stats.block_count,
+                            released_by_claimant: owner_slot.is_some(),
+                            crash_message,
+                            ..Default::default()
+                        },
+                        None,
+                        false,
+                    )
+                };
+                if remove {
+                    inner.jobs.remove(&job_id);
                 }
+                (stats, cb)
             };
 
             // Notify completion waiter immediately (without waiting for owner thread!).
             {
                 let mut g = done.0.lock().unwrap_or_else(PoisonError::into_inner);
                 if g.is_none() {
-                    *g = Some(final_stats);
+                    *g = Some(final_stats.clone());
                     done.1.notify_all();
                 }
+            }
+
+            if let Some(cb) = on_complete {
+                cb(final_stats);
             }
 
             // Wake or interrupt owner thread for Step 7 (`DeleteFiber` upkeep).
@@ -2950,7 +3251,11 @@ unsafe extern "system" fn job_fiber_entry(_param: *mut c_void) {
     }
 }
 
-fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar)>) {
+fn worker_thread_main(
+    worker_idx: usize,
+    shared: Arc<PoolShared>,
+    ready: Arc<(Mutex<usize>, Condvar)>,
+) {
     register_thread_role(ThreadRole::Worker);
     // SAFETY: Lower worker thread priority below UI thread.
     unsafe {
@@ -2975,6 +3280,9 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
     {
         let mut inner = shared.lock();
         inner.workers.insert(slot, WorkerSlotState::new());
+        if let Some(entry) = inner.worker_slots.get_mut(worker_idx) {
+            *entry = slot;
+        }
     }
     {
         let mut count = ready.0.lock().unwrap();
@@ -3016,12 +3324,16 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
             if let Some(ws) = inner.workers.get_mut(&slot) {
                 while let Some(id) = ws.runnable.pop_front() {
                     if let Some(job) = inner.jobs.get(&id)
-                        && job.phase == JobPhase::Paused
                         && !job.claimed
                         && !job.fiber_dead
                     {
-                        next_id = Some((id, false));
-                        break;
+                        if job.phase == JobPhase::Paused {
+                            next_id = Some((id, false));
+                            break;
+                        } else if job.phase == JobPhase::Queued {
+                            next_id = Some((id, true));
+                            break;
+                        }
                     }
                 }
             }
@@ -3037,7 +3349,7 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
                 }
             }
             if let Some((id, is_fresh)) = next_id {
-                let (fiber, run_ptr, stop_requested) = {
+                let (effect_id, fiber, run_ptr, stop_requested) = {
                     let job = inner.jobs.get_mut(&id).unwrap();
                     job.phase = JobPhase::Running;
                     job.owner_slot = Some(slot);
@@ -3047,12 +3359,12 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
                         .as_mut()
                         .map(|r| (&mut **r) as *mut RunPart)
                         .unwrap_or(null_mut());
-                    (fiber, run_ptr, job.stop_cause)
+                    (job.effect_id, fiber, run_ptr, job.stop_cause)
                 };
                 if let Some(ws) = inner.workers.get_mut(&slot) {
                     ws.running_job = Some(id);
                 }
-                Some((id, is_fresh, fiber, run_ptr, stop_requested))
+                Some((id, effect_id, is_fresh, fiber, run_ptr, stop_requested))
             } else {
                 // Check exit condition (§4.2): only exit when closed AND owning no live job fibers.
                 let owns_active_jobs = inner.jobs.values().any(|j| {
@@ -3073,7 +3385,7 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
             }
         };
 
-        let Some((job_id, is_fresh, mut fiber_raw, run_ptr, pre_stop)) = picked else {
+        let Some((job_id, effect_id, is_fresh, mut fiber_raw, run_ptr, pre_stop)) = picked else {
             // Park idle scheduler fiber on `wake` event (§4.3).
             ctrl.want.store(false, Ordering::SeqCst);
             ctrl.sleeping.store(true, Ordering::SeqCst);
@@ -3195,7 +3507,8 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
             let slice_t0 = work::ticks();
             // SAFETY: Switching to this worker thread's job fiber.
             unsafe { SwitchToFiber(fiber_raw as *mut c_void) };
-            let slice_elapsed = work::ticks().saturating_sub(slice_t0);
+            let slice_t1 = work::ticks();
+            let slice_elapsed_ns = ticks_to_ns(slice_t1.saturating_sub(slice_t0));
 
             // Scheduler fiber has regained control!
             // Clear `job_fiber`, `in_flight`, and `want` (§4.3).
@@ -3204,17 +3517,38 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
             ctrl.in_flight.store(false, Ordering::SeqCst);
             ctrl.want.store(false, Ordering::SeqCst);
             let from_clock = ctrl.last_switch_from_clock.swap(false, Ordering::AcqRel);
+            let sampled_ip = if from_clock {
+                ctrl.sampled_ip.swap(0, Ordering::Relaxed) as u64
+            } else {
+                0
+            };
             ACTIVE_JOB.set(null_mut());
 
             // Close slice span & restore observatory turn (§4.8).
             drop(span_guard);
             observe::set_current_turn(outer_turn);
 
-            // Read yield reason & stack sample from `RunPart`.
+            // Read yield reason & metrics from `RunPart`.
             // SAFETY: `run_ptr` is exclusively ours again while on scheduler fiber.
-            let (yield_reason, stack_sample, host_ns) = unsafe {
+            let (
+                yield_reason,
+                stack_sample,
+                host_ns,
+                max_host_call_ns,
+                max_host_gap_ns,
+                host_stops,
+                tail_deliveries,
+            ) = unsafe {
                 let r = &*run_ptr;
-                (r.yield_reason, r.last_stack_bytes, r.host_ns)
+                (
+                    r.yield_reason,
+                    r.last_stack_bytes,
+                    r.host_ns,
+                    r.max_host_call_ns,
+                    r.max_host_gap_ns,
+                    r.host_stops,
+                    r.tail_deliveries,
+                )
             };
 
             // Update slice stats under lock and inspect stop / upkeep reasons.
@@ -3231,8 +3565,12 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
                     .is_some_and(|ws| !ws.runnable.is_empty())
                     || !inner.queued.is_empty();
                 let stop = if let Some(job) = inner.jobs.get_mut(&job_id) {
-                    job.stats.run_ns = job.stats.run_ns.saturating_add(slice_elapsed);
+                    job.stats.run_ns = job.stats.run_ns.saturating_add(slice_elapsed_ns);
                     job.stats.host_ns = host_ns;
+                    job.stats.max_host_call_ns = max_host_call_ns;
+                    job.stats.max_host_gap_ns = max_host_gap_ns;
+                    job.stats.host_stops = host_stops;
+                    job.stats.tail_deliveries = tail_deliveries;
                     job.stats.stack_peak = job.stats.stack_peak.max(stack_sample);
                     if from_clock {
                         job.stats.clock_deliveries += 1;
@@ -3263,6 +3601,36 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
                 if let Some(job) = inner.jobs.get_mut(&job_id) {
                     job.stats.upkeep_interruptions += 1;
                 }
+            }
+
+            if observe::admits(observe::Detail::Full) {
+                let end_reason =
+                    match yield_reason {
+                        YieldReason::Completed => stop_cause
+                            .map_or(observe::SliceEndReason::Finished, slice_reason_for_stop),
+                        YieldReason::Abandon(cause) => slice_reason_for_stop(cause),
+                        YieldReason::Park { .. } => stop_cause
+                            .map_or(observe::SliceEndReason::Parked, slice_reason_for_stop),
+                        YieldReason::Preempt => {
+                            if let Some(cause) = stop_cause {
+                                slice_reason_for_stop(cause)
+                            } else if did_upkeep
+                                && (!has_other_runnable || slice_budget_start.elapsed() < slice_dur)
+                            {
+                                observe::SliceEndReason::Upkeep
+                            } else {
+                                observe::SliceEndReason::Slice
+                            }
+                        }
+                    };
+                observe::emit(observe::Record::WorkerSlice(observe::WorkerSlice {
+                    job_id,
+                    effect_id,
+                    start: slice_t0,
+                    end: slice_t1,
+                    end_reason,
+                    ip: sampled_ip,
+                }));
             }
 
             match yield_reason {
@@ -3310,14 +3678,32 @@ fn worker_thread_main(shared: Arc<PoolShared>, ready: Arc<(Mutex<usize>, Condvar
                         );
                         break;
                     }
-                    // Transition to Parked and leave this loop so another job can run on this thread!
-                    let mut inner = shared.lock();
-                    if let Some(job) = inner.jobs.get_mut(&job_id) {
-                        job.stats.slices += 1;
-                        job.phase = JobPhase::Parked;
-                    }
-                    if let Some(ws) = inner.workers.get_mut(&slot) {
-                        ws.running_job = None;
+                    // If an early grant arrived while we were switching to `Parked`
+                    // (e.g. synchronous claim of a victim or fast async eviction),
+                    // consume it immediately and resume the job fiber!
+                    let early_grant = {
+                        let mut inner = shared.lock();
+                        let grant = inner
+                            .jobs
+                            .get_mut(&job_id)
+                            .and_then(|job| job.pending_park_grant.take());
+                        if grant.is_none() {
+                            if let Some(job) = inner.jobs.get_mut(&job_id) {
+                                job.stats.slices += 1;
+                                job.phase = JobPhase::Parked;
+                            }
+                            if let Some(ws) = inner.workers.get_mut(&slot) {
+                                ws.running_job = None;
+                            }
+                        }
+                        grant
+                    };
+                    if let Some(granted) = early_grant {
+                        // SAFETY: `run_ptr` is exclusively ours while on scheduler fiber.
+                        unsafe {
+                            (*run_ptr).park_grant = granted;
+                        }
+                        continue;
                     }
                     break;
                 }
@@ -3429,7 +3815,7 @@ fn finalize_owner_completion(
         }
     }
 
-    let final_stats = {
+    let (final_stats, on_complete) = {
         let mut inner = shared.lock();
         if let Some(ws) = inner.workers.get_mut(&slot) {
             if deleted_for_stack {
@@ -3438,7 +3824,7 @@ fn finalize_owner_completion(
             }
             ws.recycled_fibers = recycled_fibers.len();
         }
-        if let Some(job) = inner.jobs.get_mut(&job_id) {
+        let (stats, cb, remove) = if let Some(job) = inner.jobs.get_mut(&job_id) {
             job.phase = JobPhase::Finished;
             job.stats.outcome = Some(outcome);
             job.stats.arena_peak_usable = arena_stats.peak_usable;
@@ -3448,17 +3834,32 @@ fn finalize_owner_completion(
             job.stats.released_blocks = arena_stats.block_count;
             job.stats.released_by_claimant = false;
             job.stats.crash_message = crash_message;
-            job.stats.clone()
+            (
+                job.stats.clone(),
+                job.on_complete.take(),
+                job.remove_on_complete,
+            )
         } else {
-            JobFinishStats::default()
+            (JobFinishStats::default(), None, false)
+        };
+        if remove {
+            inner.jobs.remove(&job_id);
         }
+        (stats, cb)
     };
 
-    let mut g = done.0.lock().unwrap_or_else(PoisonError::into_inner);
-    if g.is_none() {
-        *g = Some(final_stats);
-        done.1.notify_all();
+    {
+        let mut g = done.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.is_none() {
+            *g = Some(final_stats.clone());
+            done.1.notify_all();
+        }
     }
+
+    if let Some(cb) = on_complete {
+        cb(final_stats);
+    }
+    observe::flush_thread();
 }
 
 fn finalize_owner_stop(
@@ -3495,14 +3896,14 @@ fn finalize_owner_stop(
         unsafe { DeleteFiber(fiber_raw as *mut c_void) };
     }
 
-    let final_stats = {
+    let (final_stats, on_complete) = {
         let mut inner = shared.lock();
         if let Some(ws) = inner.workers.get_mut(&slot)
             && fiber_raw != 0
         {
             ws.live_fibers = ws.live_fibers.saturating_sub(1);
         }
-        if let Some(job) = inner.jobs.get_mut(&job_id) {
+        let (stats, cb, remove) = if let Some(job) = inner.jobs.get_mut(&job_id) {
             job.phase = if cause == StopCause::Evicted {
                 JobPhase::Evicted
             } else {
@@ -3516,17 +3917,32 @@ fn finalize_owner_stop(
             job.stats.released_blocks = arena_stats.block_count;
             job.stats.released_by_claimant = false;
             job.stats.crash_message = crash_message;
-            job.stats.clone()
+            (
+                job.stats.clone(),
+                job.on_complete.take(),
+                job.remove_on_complete,
+            )
         } else {
-            JobFinishStats::default()
+            (JobFinishStats::default(), None, false)
+        };
+        if remove {
+            inner.jobs.remove(&job_id);
         }
+        (stats, cb)
     };
 
-    let mut g = done.0.lock().unwrap_or_else(PoisonError::into_inner);
-    if g.is_none() {
-        *g = Some(final_stats);
-        done.1.notify_all();
+    {
+        let mut g = done.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.is_none() {
+            *g = Some(final_stats.clone());
+            done.1.notify_all();
+        }
     }
+
+    if let Some(cb) = on_complete {
+        cb(final_stats);
+    }
+    observe::flush_thread();
 }
 
 #[cfg(test)]

@@ -717,7 +717,6 @@ extern "C" fn roc_expect_failed(ptr: *const u8, length: usize) {
 }
 
 /// Role assigned once per host thread (§4.8).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThreadRole {
     Window,
