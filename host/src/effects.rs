@@ -11,6 +11,7 @@ mod http_policy;
 mod images;
 mod pickers;
 mod pool;
+pub(crate) mod preempt;
 pub(crate) mod scheduler;
 mod storage;
 mod system;

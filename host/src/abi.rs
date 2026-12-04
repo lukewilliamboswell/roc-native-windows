@@ -1,7 +1,7 @@
 //! The host boundary for platform/main.roc. The checked Roc layouts are
 //! covered by size and field-offset assertions below.
 
-use crate::effects::{self, heap};
+use crate::effects::{self, heap, preempt};
 use crate::observe::{self, AllocKind, LogLevel};
 use crate::roc_platform_abi::{
     self as glue, AskForHost as Ask, InitForHost as Step, RocListWith, WorkerRuntimeKept,
@@ -10,6 +10,7 @@ use crate::roc_platform_abi::{
 };
 use crate::{Event, Result};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr::{copy_nonoverlapping, null_mut};
@@ -49,6 +50,7 @@ impl RocListWith<u8, false> {
 
     /// A list of `len` bytes written in place by `fill`, or empty when
     /// `fill` fails. Saves the copy `owned_bytes` makes of a host buffer.
+    #[allow(dead_code)]
     pub(crate) fn owned_filled(len: usize, fill: impl FnOnce(&mut [u8]) -> bool) -> Self {
         if len == 0 {
             return Self::EMPTY;
@@ -73,6 +75,118 @@ impl RocListWith<u8, false> {
         }
     }
 
+    /// Rule R4 fallible byte list allocation (`try_take` on a worker arena:
+    /// never parks and never aborts).
+    pub(crate) fn try_owned_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() {
+            return Some(Self::EMPTY);
+        }
+        let alloc_size = WORD.checked_add(bytes.len())?;
+        let base = try_roc_alloc(alloc_size, WORD)?;
+        // SAFETY: Allocated space covers the refcount plus the entire list.
+        unsafe {
+            base.cast::<usize>().write(1);
+            let elements = base.cast::<u8>().add(WORD);
+            copy_nonoverlapping(bytes.as_ptr(), elements, bytes.len());
+            Some(Self {
+                elements,
+                length: bytes.len(),
+                capacity_or_alloc_ptr: bytes.len() << 1,
+            })
+        }
+    }
+
+    /// Rule R4 fallible in-place filled byte list (`try_take` on a worker arena).
+    /// Returns `None` if allocation fails (OOM), `Some(Self::EMPTY)` if `len == 0`
+    /// or `fill` returns `false`, or `Some(list)` on success.
+    pub(crate) fn try_owned_filled(
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Option<Self> {
+        if len == 0 {
+            return Some(Self::EMPTY);
+        }
+        let alloc_size = WORD.checked_add(len)?;
+        let base = try_roc_alloc(alloc_size, WORD)?;
+        // SAFETY: Allocated space covers the refcount plus the entire list.
+        // Bytes are zeroed before `fill` sees them; a failed fill frees the
+        // buffer cleanly before returning `Some(Self::EMPTY)`.
+        unsafe {
+            let elements = base.cast::<u8>().add(WORD);
+            elements.write_bytes(0, len);
+            if !fill(slice::from_raw_parts_mut(elements, len)) {
+                roc_dealloc(base, WORD);
+                return Some(Self::EMPTY);
+            }
+            base.cast::<usize>().write(1);
+            Some(Self {
+                elements,
+                length: len,
+                capacity_or_alloc_ptr: len << 1,
+            })
+        }
+    }
+
+    /// Rule R4 fallible worker payload list: writes `len(name):u32 || name || input`
+    /// straight into one Roc list allocation, eliminating the intermediate `Vec` copy (§4.4).
+    pub(crate) fn try_owned_worker_payload(name: &str, input: &[u8]) -> Option<Self> {
+        let name_len = u32::try_from(name.len()).ok()?;
+        let total_len = 4usize.checked_add(name.len())?.checked_add(input.len())?;
+        let alloc_size = WORD.checked_add(total_len)?;
+        let base = try_roc_alloc(alloc_size, WORD)?;
+        // SAFETY: Allocated space covers the refcount plus `4 + name.len() + input.len()`.
+        unsafe {
+            base.cast::<usize>().write(1);
+            let elements = base.cast::<u8>().add(WORD);
+            let len_bytes = name_len.to_le_bytes();
+            copy_nonoverlapping(len_bytes.as_ptr(), elements, 4);
+            if !name.is_empty() {
+                copy_nonoverlapping(name.as_ptr(), elements.add(4), name.len());
+            }
+            if !input.is_empty() {
+                copy_nonoverlapping(input.as_ptr(), elements.add(4 + name.len()), input.len());
+            }
+            Some(Self {
+                elements,
+                length: total_len,
+                capacity_or_alloc_ptr: total_len << 1,
+            })
+        }
+    }
+
+    /// Rule R4 fallible worker-side list of handle boxes (`try_take` on a worker arena).
+    pub(crate) fn try_owned_worker_handles(handles: &[u64]) -> Option<Self> {
+        if handles.is_empty() {
+            return Some(Self::EMPTY);
+        }
+        let alloc_size = handles.len().checked_add(2)?.checked_mul(WORD)?;
+        let base = try_roc_alloc(alloc_size, WORD)?.cast::<usize>();
+        // SAFETY: Box(U64) lists store the element count and initial refcount
+        // before the aligned array of owned box pointers.
+        unsafe {
+            base.write(handles.len());
+            base.add(1).write(1);
+            let elements = base.add(2).cast::<RocBox>();
+            for (index, token) in handles.iter().copied().enumerate() {
+                let Some(boxed) = try_box_worker_handle(token) else {
+                    // Clean up already-allocated handle boxes and the outer array.
+                    for prev in 0..index {
+                        let box_base = elements.add(prev).read().cast::<u8>().sub(WORD);
+                        roc_dealloc(box_base.cast(), align_of::<u64>());
+                    }
+                    roc_dealloc(base.cast(), WORD);
+                    return None;
+                };
+                elements.add(index).write(boxed);
+            }
+            Some(Self {
+                elements: elements.cast(),
+                length: handles.len(),
+                capacity_or_alloc_ptr: handles.len() << 1,
+            })
+        }
+    }
+
     /// A UI-side list of handle boxes, each tracked in the global handle
     /// table so freeing it releases its file.
     pub(crate) fn owned_handles(handles: &[u64]) -> Self {
@@ -80,6 +194,7 @@ impl RocListWith<u8, false> {
     }
 
     /// A worker-side list of handle boxes. See `box_worker_handle`.
+    #[allow(dead_code)]
     pub(crate) fn owned_worker_handles(handles: &[u64]) -> Self {
         Self::boxed_handles(handles, box_worker_handle)
     }
@@ -171,8 +286,21 @@ pub(crate) fn box_handle(token: u64) -> RocBox {
 /// table owns the handle until its job ends, so freeing the box has nothing
 /// to release, and neither minting nor freeing it may take the global handle
 /// table's lock that the UI thread and every other worker contend on.
+#[allow(dead_code)]
 pub(crate) fn box_worker_handle(token: u64) -> RocBox {
     new_handle_box(token).1
+}
+
+/// Rule R4 fallible worker handle box (`try_take` on a worker arena).
+pub(crate) fn try_box_worker_handle(token: u64) -> Option<RocBox> {
+    let base = try_roc_alloc(WORD + size_of::<u64>(), align_of::<u64>())?;
+    // SAFETY: Box(U64) has a one-word refcount followed by its aligned U64 payload.
+    unsafe {
+        base.cast::<usize>().write(1);
+        let payload = base.cast::<u8>().add(WORD).cast::<u64>();
+        payload.write(token);
+        Some(payload.cast())
+    }
 }
 
 const _: () = {
@@ -339,21 +467,66 @@ impl Allocation {
     }
 }
 
-fn allocation_layout(size: usize, alignment: usize) -> (Layout, usize) {
+fn try_allocation_layout(size: usize, alignment: usize) -> Option<(Layout, usize)> {
+    if !alignment.is_power_of_two() {
+        return None;
+    }
     let alignment = alignment.max(16);
-    let header = (size_of::<Allocation>() + alignment - 1) & !(alignment - 1);
-    let size = size
-        .max(1)
-        .checked_add(header)
-        .expect("Roc allocation too large");
-    (
-        Layout::from_size_align(size, alignment).expect("invalid Roc alignment or size"),
-        header,
-    )
+    let header = size_of::<Allocation>().checked_add(alignment - 1)? & !(alignment - 1);
+    let total = size.max(1).checked_add(header)?;
+    let layout = Layout::from_size_align(total, alignment).ok()?;
+    Some((layout, header))
+}
+
+fn allocation_layout(size: usize, alignment: usize) -> (Layout, usize) {
+    try_allocation_layout(size, alignment).expect("invalid Roc alignment or size")
+}
+
+/// Rule R4 fallible allocation for host functions: draws from pre-reserved credit
+/// (`try_take`) when on a worker arena, never parks and never aborts.
+fn try_roc_alloc(size: usize, alignment: usize) -> Option<*mut c_void> {
+    if preempt::has_active_arena() {
+        let (ptr, usable) = preempt::arena_try_alloc(size, alignment)?;
+        if observe::on() {
+            observe::note_alloc(AllocKind::Alloc, ptr as u64, 0, usable as u64, 0);
+        }
+        return Some(ptr.cast());
+    }
+    let (layout, header) = try_allocation_layout(size, alignment)?;
+    let ledger = heap::current();
+    let _align_u32 = u32::try_from(alignment).ok()?;
+    // SAFETY: Layout is valid and non-zero.
+    unsafe {
+        let base = alloc(layout);
+        if base.is_null() {
+            return None;
+        }
+        heap::charge(ledger, layout.size());
+        let result = base.add(header);
+        result
+            .cast::<Allocation>()
+            .sub(1)
+            .write(Allocation::new(size, alignment, ledger));
+        if observe::on() {
+            observe::note_alloc(AllocKind::Alloc, result as u64, 0, size as u64, 0);
+        }
+        Some(result.cast())
+    }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_alloc(size: usize, alignment: usize) -> *mut c_void {
+    if preempt::has_active_arena() {
+        return preempt::host_call(|| match preempt::arena_alloc(size, alignment) {
+            Ok((ptr, usable)) => {
+                if observe::on() {
+                    observe::note_alloc(AllocKind::Alloc, ptr as u64, 0, usable as u64, 0);
+                }
+                ptr.cast()
+            }
+            Err(_) => preempt::abandon_active_job(preempt::StopCause::OutOfMemory),
+        });
+    }
     let result = allocate(size, alignment);
     if observe::on() {
         observe::note_alloc(AllocKind::Alloc, result as u64, 0, size as u64, 0);
@@ -388,6 +561,16 @@ unsafe extern "C" fn roc_dealloc(ptr: *mut c_void, _alignment: usize) {
     if ptr.is_null() {
         return;
     }
+    if preempt::region_contains(ptr.cast()) {
+        preempt::host_call(|| {
+            // SAFETY: `ptr` lies inside the worker arena region and belongs to the active job.
+            let usable = unsafe { preempt::arena_dealloc(ptr.cast()) };
+            if observe::on() {
+                observe::note_alloc(AllocKind::Free, ptr as u64, 0, 0, usable as u64);
+            }
+        });
+        return;
+    }
     // SAFETY: Roc passes a previously allocated address at refcount zero.
     unsafe { release(ptr, true) }
 }
@@ -416,6 +599,26 @@ unsafe fn release(ptr: *mut c_void, note: bool) {
 unsafe extern "C" fn roc_realloc(ptr: *mut c_void, size: usize, alignment: usize) -> *mut c_void {
     if ptr.is_null() {
         return roc_alloc(size, alignment);
+    }
+    if preempt::region_contains(ptr.cast()) {
+        return preempt::host_call(|| {
+            // SAFETY: `ptr` lies inside the worker arena region and belongs to the active job.
+            match unsafe { preempt::arena_realloc(ptr.cast(), size, alignment) } {
+                Ok((new_ptr, old_usable, new_usable)) => {
+                    if observe::on() {
+                        observe::note_alloc(
+                            AllocKind::Realloc,
+                            new_ptr as u64,
+                            ptr as u64,
+                            new_usable as u64,
+                            old_usable as u64,
+                        );
+                    }
+                    new_ptr.cast()
+                }
+                Err(_) => preempt::abandon_active_job(preempt::StopCause::OutOfMemory),
+            }
+        });
     }
     // SAFETY: `ptr` is a live Roc allocation preceded by its `Allocation` header.
     let (result, prior) = unsafe { reallocate(ptr, size, alignment) };
@@ -497,31 +700,71 @@ fn log(level: LogLevel, text: &str) {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_dbg(ptr: *const u8, length: usize) {
-    let text = message(ptr, length);
-    log(LogLevel::Dbg, &text);
-    eprintln!("[dbg] {text}");
+    preempt::host_call(|| {
+        let text = message(ptr, length);
+        log(LogLevel::Dbg, &text);
+        eprintln!("[dbg] {text}");
+    });
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_expect_failed(ptr: *const u8, length: usize) {
-    let text = message(ptr, length);
-    log(LogLevel::Expect, &text);
-    eprintln!("[expect failed] {text}");
+    preempt::host_call(|| {
+        let text = message(ptr, length);
+        log(LogLevel::Expect, &text);
+        eprintln!("[expect failed] {text}");
+    });
+}
+
+/// Role assigned once per host thread (§4.8).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadRole {
+    Window,
+    Engine,
+    Worker,
+}
+
+thread_local! {
+    static THREAD_ROLE: Cell<Option<ThreadRole>> = const { Cell::new(None) };
 }
 
 static MAIN_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
 
+pub(crate) fn register_thread_role(role: ThreadRole) {
+    THREAD_ROLE.set(Some(role));
+    if role == ThreadRole::Window {
+        let _ = MAIN_THREAD.set(std::thread::current().id());
+    }
+}
+
+pub(crate) fn thread_role() -> Option<ThreadRole> {
+    THREAD_ROLE.get()
+}
+
 pub(crate) fn register_main_thread() {
-    let _ = MAIN_THREAD.set(std::thread::current().id());
+    register_thread_role(ThreadRole::Window);
 }
 
 /// Whether the caller runs on the thread that called `main`.
 pub(crate) fn on_main_thread() -> bool {
-    MAIN_THREAD.get() == Some(&std::thread::current().id())
+    thread_role() == Some(ThreadRole::Window)
+        || MAIN_THREAD.get() == Some(&std::thread::current().id())
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_crashed(ptr: *const u8, length: usize) -> ! {
+    if thread_role() == Some(ThreadRole::Worker) && preempt::has_active_job() {
+        // Record the crash message in the job's `Run` part, log it (without
+        // stopping observatory capture or exiting the process!), drop all
+        // Rust locals, and abandon the job fiber (§4.4, §4.8).
+        {
+            let error = format!("Roc crashed: {}", message(ptr, length));
+            log(LogLevel::Crash, &error);
+            preempt::record_active_job_crash(error);
+        }
+        preempt::abandon_active_job(preempt::StopCause::AppCrash);
+    }
     let error = format!("Roc crashed: {}", message(ptr, length));
     log(LogLevel::Crash, &error);
     // Finish the capture first: the error dialog below waits for the user.
@@ -667,5 +910,132 @@ mod tests {
         assert_eq!(list.bytes(), b"roc-native-windows");
         // SAFETY: We hold the sole reference to this host-allocated list.
         unsafe { list.release_bytes() };
+    }
+
+    #[test]
+    fn try_owned_worker_payload_and_fallible_helpers_round_trip() {
+        let payload = RocList::try_owned_worker_payload("demo/task", b"abc123")
+            .expect("allocate worker payload");
+        let mut expected = Vec::new();
+        expected.extend((9u32).to_le_bytes());
+        expected.extend(b"demo/task");
+        expected.extend(b"abc123");
+        assert_eq!(payload.bytes(), expected.as_slice());
+        // SAFETY: We hold the sole reference to this host-allocated list.
+        unsafe { payload.release_bytes() };
+
+        let filled = RocList::try_owned_filled(5, |buf| {
+            buf.copy_from_slice(b"hello");
+            true
+        })
+        .expect("filled");
+        assert_eq!(filled.bytes(), b"hello");
+        // SAFETY: Sole reference.
+        unsafe { filled.release_bytes() };
+
+        let failed_fill = RocList::try_owned_filled(5, |_| false).expect("failed fill");
+        assert!(failed_fill.bytes().is_empty());
+
+        let handles = RocList::try_owned_worker_handles(&[11, 22]).expect("handles");
+        assert_eq!(handles.length, 2);
+        // SAFETY: List holds two owned Box(U64) pointers; free boxes and list array.
+        unsafe {
+            let elems = handles.elements.cast::<RocBox>();
+            assert_eq!(elems.read().cast::<u64>().read(), 11);
+            assert_eq!(elems.add(1).read().cast::<u64>().read(), 22);
+            roc_dealloc(
+                elems.read().cast::<u8>().sub(WORD).cast(),
+                align_of::<u64>(),
+            );
+            roc_dealloc(
+                elems.add(1).read().cast::<u8>().sub(WORD).cast(),
+                align_of::<u64>(),
+            );
+            roc_dealloc(elems.cast::<usize>().sub(2).cast(), WORD);
+        }
+
+        // Overflow size returns None rather than panicking/aborting.
+        assert!(RocList::try_owned_filled(usize::MAX, |_| true).is_none());
+    }
+
+    #[test]
+    fn worker_arena_roc_alloc_realloc_dealloc_and_overflow_isolation() {
+        use crate::effects::arena::Region;
+        use crate::effects::preempt::{
+            BudgetGate, JobBody, JobOutcome, WorkerPool, WorkerPoolConfig,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct FnBody<F: FnMut() + Send>(F);
+        impl<F: FnMut() + Send> JobBody for FnBody<F> {
+            fn execute(&mut self) {
+                (self.0)();
+            }
+        }
+
+        let region = Region::with_size(64 << 20, false).expect("abi test region");
+        let pool = WorkerPool::new(WorkerPoolConfig {
+            worker_count: 1,
+            region: Some(Arc::clone(&region)),
+            spec_mode: true,
+            spec_yield_every_tail: false,
+            forced_tier: None,
+            slice_ms: 10,
+        });
+
+        // 1. Round-trip small -> medium -> large -> small through `roc_alloc`/`roc_realloc`/`roc_dealloc`.
+        let h1 = pool.submit(
+            (),
+            FnBody(|| {
+                assert_eq!(thread_role(), Some(ThreadRole::Worker));
+                preempt::enter_roc();
+                // SAFETY: Calling exported `roc_alloc` / `roc_realloc` / `roc_dealloc` on worker arena.
+                unsafe {
+                    let p = roc_alloc(64, 8).cast::<u8>();
+                    assert!(preempt::region_contains(p));
+                    for i in 0..64 {
+                        p.add(i).write(i as u8);
+                    }
+                    // Grow small -> medium (64 KiB)
+                    let m = roc_realloc(p.cast(), 64 << 10, 8).cast::<u8>();
+                    assert!(preempt::region_contains(m));
+                    for i in 0..64 {
+                        assert_eq!(m.add(i).read(), i as u8);
+                    }
+                    // Grow medium -> large (2 MiB)
+                    let l = roc_realloc(m.cast(), 2 << 20, 64).cast::<u8>();
+                    assert!(preempt::region_contains(l));
+                    assert_eq!((l as usize) % 64, 0);
+                    for i in 0..64 {
+                        assert_eq!(l.add(i).read(), i as u8);
+                    }
+                    // Shrink large -> small (32 bytes)
+                    let s = roc_realloc(l.cast(), 32, 8).cast::<u8>();
+                    assert!(preempt::region_contains(s));
+                    for i in 0..32 {
+                        assert_eq!(s.add(i).read(), i as u8);
+                    }
+                    roc_dealloc(s.cast(), 8);
+                }
+            }),
+            None,
+            Arc::new(BudgetGate::new(None)),
+        );
+        let s1 = h1.wait_timeout(Duration::from_secs(2)).expect("h1");
+        assert_eq!(s1.outcome, Some(JobOutcome::Ok));
+
+        // 2. Invalid alignment or huge overflow size abandons with `LostMemory`, never aborts!
+        let h2 = pool.submit(
+            (),
+            FnBody(|| {
+                preempt::enter_roc();
+                let _ = roc_alloc(usize::MAX, 8);
+            }),
+            None,
+            Arc::new(BudgetGate::new(None)),
+        );
+        let s2 = h2.wait_timeout(Duration::from_secs(2)).expect("h2");
+        assert_eq!(s2.outcome, Some(JobOutcome::LostMemory));
     }
 }
