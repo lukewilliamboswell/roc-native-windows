@@ -853,7 +853,13 @@ impl View {
         Ok(())
     }
 
-    fn update(&mut self, window: HWND, font: HFONT, desired: Props) -> Result<()> {
+    fn update(
+        &mut self,
+        window: HWND,
+        font: HFONT,
+        desired: Props,
+        native_dirty: bool,
+    ) -> Result<()> {
         // Compare the controlled edit value with what's on screen before
         // writing. Writing the same string can reset the selection and IME.
         if self.civil_edit.is_none()
@@ -861,8 +867,8 @@ impl View {
             && self.props.caption != desired.caption
         {
             if self.kind == Control::TextArea {
-                if composing(self.handle) {
-                    if !desired.editable {
+                if native_dirty || composing(self.handle) {
+                    if !desired.editable || native_dirty {
                         self.force_pending = true;
                     }
                 } else if !desired.editable || !edit_is_active(self.handle) {
@@ -872,7 +878,7 @@ impl View {
             } else if self.kind.is_button_class() {
                 set_text(self.handle, &escape_mnemonic(&desired.caption));
             } else if matches!(self.kind, Control::Edit | Control::SearchBox) {
-                if composing(self.handle) {
+                if native_dirty || composing(self.handle) {
                     self.force_pending = true;
                 } else {
                     self.force_pending = false;
@@ -942,7 +948,10 @@ impl View {
                     search.set_enabled(desired.enabled);
                 }
             }
-            if self.kind.is_checkbox() && self.props.check_state != desired.check_state {
+            if !native_dirty
+                && self.kind.is_checkbox()
+                && self.props.check_state != desired.check_state
+            {
                 native::send_repaint(self.handle, BM_SETCHECK, desired.check_state as usize, 0);
             }
             if self.kind == Control::Button && self.props.window_default != desired.window_default {
@@ -983,7 +992,8 @@ impl View {
             search.set_enabled(desired.enabled);
             search.set_has_text(!window_text(self.handle).is_empty());
         }
-        if let (Some(editor), Some(value)) = (&mut self.civil_edit, desired.civil) {
+        if !native_dirty && let (Some(editor), Some(value)) = (&mut self.civil_edit, desired.civil)
+        {
             editor.set_value(self.handle, value);
             theme::set_field_invalid(self.handle, editor.invalid());
         }
@@ -1949,7 +1959,19 @@ impl Surface {
         cancelled
     }
 
+    #[cfg(test)]
     pub(crate) fn reference(&mut self, tree: &Tree, op: u8, key: Key) -> Result<()> {
+        self.reference_guarded(tree, op, key, false, false)
+    }
+
+    pub(crate) fn reference_guarded(
+        &mut self,
+        tree: &Tree,
+        op: u8,
+        key: Key,
+        focus_changed: bool,
+        native_dirty: bool,
+    ) -> Result<()> {
         let active = self.active();
         let Some(view) = self.views.get_mut(&key) else {
             return Ok(());
@@ -1957,7 +1979,7 @@ impl Surface {
         let handle = view.handle;
         let is_edit = view.kind.is_edit();
         match op {
-            1 | 3 | 5 if active => {
+            1 | 3 | 5 if active && !focus_changed => {
                 if let Some(target) = self
                     .tab_order()
                     .into_iter()
@@ -1966,18 +1988,18 @@ impl Surface {
                     // SAFETY: The target has a live Tab stop on this active surface.
                     unsafe {
                         SetFocus(target);
-                        if op == 3 && is_edit {
+                        if op == 3 && is_edit && !native_dirty {
                             SendMessageW(target, EM_SETSEL, 0, -1);
                         }
                     }
                     self.reveal_focus(tree, true)?;
                 }
             }
-            2 if active => {
+            2 if active && !focus_changed => {
                 // SAFETY: The parent is on the current UI thread.
                 unsafe { SetFocus(self.window) };
             }
-            4 if is_edit => {
+            4 if is_edit && !native_dirty => {
                 if let Some(editor) = &mut view.civil_edit {
                     editor.apply_value(handle);
                 } else {

@@ -24,6 +24,11 @@ thread_local! {
     static COMMAND_TURN: Cell<u64> = const { Cell::new(0) };
     /// Input messages waiting for their turn, sync and paint.
     static INPUTS: RefCell<VecDeque<observe::Input>> = const { RefCell::new(VecDeque::new()) };
+    /// Allocation deltas merged back from the UI engine thread so ticks
+    /// capture turns that executed off the window thread.
+    static REMOTE_ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
+    static REMOTE_ALLOC_CALLS: Cell<u64> = const { Cell::new(0) };
+    static REMOTE_ALLOC_FREES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The tick running on this thread, 0 outside one.
@@ -47,6 +52,7 @@ struct TickStart {
     work: Work,
     spans: Spans,
     alloc: AllocTotals,
+    remote_alloc: (u64, u64, u64),
     started: u32,
     completed: u32,
 }
@@ -73,6 +79,11 @@ fn open_tick(kind: TickKind) -> TickStart {
         work: Work::now(),
         spans: Spans::now(),
         alloc: AllocTotals::now(),
+        remote_alloc: (
+            REMOTE_ALLOC_BYTES.with(Cell::get),
+            REMOTE_ALLOC_CALLS.with(Cell::get),
+            REMOTE_ALLOC_FREES.with(Cell::get),
+        ),
         started: EFFECTS_STARTED.with(Cell::get),
         completed: EFFECTS_COMPLETED.with(Cell::get),
     }
@@ -93,6 +104,15 @@ fn close_tick(start: TickStart) {
     let work = Work::since(start.work);
     let spans = Spans::since(start.spans);
     let alloc = AllocTotals::since(start.alloc);
+    let remote_bytes = REMOTE_ALLOC_BYTES
+        .with(Cell::get)
+        .wrapping_sub(start.remote_alloc.0);
+    let remote_calls = REMOTE_ALLOC_CALLS
+        .with(Cell::get)
+        .wrapping_sub(start.remote_alloc.1);
+    let remote_frees = REMOTE_ALLOC_FREES
+        .with(Cell::get)
+        .wrapping_sub(start.remote_alloc.2);
     observe::emit(Record::Tick(observe::Tick {
         id: start.id,
         kind: Some(start.kind),
@@ -111,9 +131,9 @@ fn close_tick(start: TickStart) {
             .with(Cell::get)
             .wrapping_sub(start.completed),
         rasters_queued: work.get(Op::RasterQueued) as u32,
-        alloc_bytes: alloc.bytes,
-        alloc_calls: alloc.calls,
-        free_calls: alloc.frees,
+        alloc_bytes: alloc.bytes.wrapping_add(remote_bytes),
+        alloc_calls: alloc.calls.wrapping_add(remote_calls),
+        free_calls: alloc.frees.wrapping_add(remote_frees),
         live_bytes: alloc.live,
         peak_live_bytes: alloc.peak,
     }));
@@ -153,11 +173,19 @@ pub(super) struct TurnScope {
 /// nothing records.
 #[inline]
 pub(super) fn turn(event: Option<&Event>, coalesced: bool) -> Option<TurnScope> {
-    observe::on().then(|| open_turn(event, coalesced))
+    observe::on().then(|| open_turn(event, coalesced, true))
+}
+
+/// Open a turn that will execute on the dedicated engine thread. Unlike
+/// `turn`, this leaves the window thread's `current_turn` untouched so UI
+/// thread work while `InFlight` is not attributed to the Roc turn.
+#[inline]
+pub(super) fn turn_remote(event: Option<&Event>, coalesced: bool) -> Option<TurnScope> {
+    observe::on().then(|| open_turn(event, coalesced, false))
 }
 
 #[cold]
-fn open_turn(event: Option<&Event>, coalesced: bool) -> TurnScope {
+fn open_turn(event: Option<&Event>, coalesced: bool, local: bool) -> TurnScope {
     let (kind, node, handler, payload): (TurnKind, u32, u32, &[u8]) = match event {
         None => (TurnKind::Mount, 0, 0, &[]),
         Some(Event::Turn {
@@ -206,11 +234,21 @@ fn open_turn(event: Option<&Event>, coalesced: bool) -> TurnScope {
         ends: answer && (payload.first() != Some(&32) || payload.get(1) == Some(&1)),
         alloc: AllocTotals::now(),
         coalesced,
-        outer_turn: observe::set_current_turn(id),
+        outer_turn: if local {
+            observe::set_current_turn(id)
+        } else {
+            0
+        },
     }
 }
 
 impl TurnScope {
+    /// The observatory turn id, passed to the engine thread so remote
+    /// allocations are attributed to this turn.
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The id of the effect this turn answers, if it answers one.
     pub(super) fn effect_id(&self) -> Option<u32> {
         (self.kind == TurnKind::EffectAnswer).then_some(self.effect_id)
@@ -221,12 +259,26 @@ impl TurnScope {
         self.effect_kind = kind.unwrap_or(0);
     }
 
-    /// The turn returned `command_bytes` of view commands.
+    /// The turn returned `command_bytes` of view commands on the UI thread.
     #[cold]
     pub(super) fn finish(self, command_bytes: usize) {
         let end = ticks();
         observe::set_current_turn(self.outer_turn);
         let alloc = AllocTotals::since(self.alloc);
+        self.emit_finished(command_bytes, end, alloc);
+    }
+
+    /// The turn returned `command_bytes` of view commands on the engine thread.
+    #[cold]
+    pub(super) fn finish_remote(self, command_bytes: usize, end: u64, alloc: AllocTotals) {
+        REMOTE_ALLOC_BYTES.with(|cell| cell.set(cell.get().wrapping_add(alloc.bytes)));
+        REMOTE_ALLOC_CALLS.with(|cell| cell.set(cell.get().wrapping_add(alloc.calls)));
+        REMOTE_ALLOC_FREES.with(|cell| cell.set(cell.get().wrapping_add(alloc.frees)));
+        self.emit_finished(command_bytes, end, alloc);
+    }
+
+    #[cold]
+    fn emit_finished(self, command_bytes: usize, end: u64, alloc: AllocTotals) {
         observe::emit(Record::Turn(observe::Turn {
             id: self.id,
             tick: self.tick,

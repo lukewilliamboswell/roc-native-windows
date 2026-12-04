@@ -901,18 +901,36 @@ mod native {
         /// Sync every window with the whole tree: the reference for
         /// `sync_changed`, and what a fresh mount does.
         pub(crate) fn sync(&mut self, tree: &Tree) -> Result<()> {
-            self.sync_with(tree, None)
+            let empty = BTreeMap::new();
+            self.sync_with(tree, None, &empty)
         }
 
         /// Sync the windows `changes` touch, each with only what changed in
         /// it. A window whose declaration's subtree did not change since its
         /// last sync, and whose appearance and rasters did not either, is
         /// not visited at all (reconcile-9).
+        #[cfg(test)]
         pub(crate) fn sync_changed(&mut self, tree: &Tree, changes: &Changes) -> Result<()> {
-            self.sync_with(tree, Some(changes))
+            let empty = BTreeMap::new();
+            self.sync_with(tree, Some(changes), &empty)
         }
 
-        fn sync_with(&mut self, tree: &Tree, changes: Option<&Changes>) -> Result<()> {
+        /// Sync while skipping controlled writes to any control in `native_dirty`.
+        pub(crate) fn sync_guarded(
+            &mut self,
+            tree: &Tree,
+            changes: Option<&Changes>,
+            native_dirty: &BTreeMap<Key, u64>,
+        ) -> Result<()> {
+            self.sync_with(tree, changes, native_dirty)
+        }
+
+        fn sync_with(
+            &mut self,
+            tree: &Tree,
+            changes: Option<&Changes>,
+            native_dirty: &BTreeMap<Key, u64>,
+        ) -> Result<()> {
             if self.exited {
                 return Ok(());
             }
@@ -1037,11 +1055,24 @@ mod native {
                 let appearance = inherited_appearance.unwrap_or_else(|| chrome.appearance.clone());
                 let scopes = self.plans.scopes().unwrap();
                 let views_changed = match changes {
-                    Some(changes) => window
-                        .surface
-                        .sync_changed(tree, chrome, scopes, id, appearance, changes)?,
+                    Some(changes) => window.surface.sync_changed_guarded(
+                        tree,
+                        chrome,
+                        scopes,
+                        id,
+                        appearance,
+                        changes,
+                        native_dirty,
+                    )?,
                     None => {
-                        window.surface.sync(tree, chrome, scopes, id, appearance)?;
+                        window.surface.sync_guarded(
+                            tree,
+                            chrome,
+                            scopes,
+                            id,
+                            appearance,
+                            native_dirty,
+                        )?;
                         true
                     }
                 };

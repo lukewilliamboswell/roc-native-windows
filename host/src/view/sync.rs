@@ -385,13 +385,14 @@ impl Surface {
     /// first sync, when its content root changes, in the spec verify
     /// mode's fresh twins, in the differential tests, and for every batch
     /// under `ROC_WINDOWS_FULL_SYNC=1`.
-    pub(crate) fn sync(
+    pub(crate) fn sync_guarded(
         &mut self,
         tree: &Tree,
         wrapper: WindowDeclaration<'_>,
         scopes: &BTreeMap<Key, Key>,
         owner: Key,
         appearance: Appearance,
+        native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<()> {
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
         let focus = self.snapshot_focus();
@@ -410,7 +411,7 @@ impl Surface {
         self.prune(owns);
         self.prints.clear();
         let held = native::RedrawHold::begin();
-        self.sync_node(tree, self.content, None)?;
+        self.sync_node(tree, self.content, None, native_dirty)?;
         self.restyle(tree)?;
         self.check_default_button()?;
         self.raster_changes.clear();
@@ -444,7 +445,8 @@ impl Surface {
     ///
     /// `sync` is the reference: both give the same native state. Returns
     /// whether the window's set of views may have changed.
-    pub(crate) fn sync_changed(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_changed_guarded(
         &mut self,
         tree: &Tree,
         wrapper: WindowDeclaration<'_>,
@@ -452,9 +454,10 @@ impl Surface {
         owner: Key,
         appearance: Appearance,
         changes: &Changes,
+        native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<bool> {
         if !self.mounted || wrapper.content != self.content {
-            self.sync(tree, wrapper, scopes, owner, appearance)?;
+            self.sync_guarded(tree, wrapper, scopes, owner, appearance, native_dirty)?;
             return Ok(true);
         }
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
@@ -568,7 +571,8 @@ impl Surface {
         // suspended until it is placed, and repaints once.
         let held = native::RedrawHold::begin();
         for &(target, tab_owner) in &targets {
-            let (_, collection) = self.sync_view(tree, target, tab_owner, deltas.get(&target))?;
+            let (_, collection) =
+                self.sync_view(tree, target, tab_owner, deltas.get(&target), native_dirty)?;
             let Some(view) = self.views.get(&target) else {
                 if self.remember_print(tree, target) {
                     moved.push(target);
@@ -974,18 +978,24 @@ impl Surface {
     }
     /// The full walk: sync `key` and everything below it that the content
     /// shows, recording each node's layout fingerprint.
-    fn sync_node(&mut self, tree: &Tree, key: Key, tab_owner: Option<Key>) -> Result<()> {
-        let (below, _) = self.sync_view(tree, key, tab_owner, None)?;
+    fn sync_node(
+        &mut self,
+        tree: &Tree,
+        key: Key,
+        tab_owner: Option<Key>,
+        native_dirty: &BTreeMap<Key, u64>,
+    ) -> Result<()> {
+        let (below, _) = self.sync_view(tree, key, tab_owner, None, native_dirty)?;
         if matches!(tree.node(key).kind, Kind::Element(_)) {
             self.remember_print(tree, key);
         }
         match below {
             Below::Children => {
                 for &child in &tree.node(key).children {
-                    self.sync_node(tree, child, tab_owner)?;
+                    self.sync_node(tree, child, tab_owner, native_dirty)?;
                 }
             }
-            Below::Page(panel) => self.sync_node(tree, panel, Some(key))?,
+            Below::Page(panel) => self.sync_node(tree, panel, Some(key), native_dirty)?,
             Below::Nothing => {}
         }
         Ok(())
@@ -1018,6 +1028,7 @@ impl Surface {
         key: Key,
         tab_owner: Option<Key>,
         delta: Option<&Delta>,
+        native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<(Below, bool)> {
         work::count(Op::SyncVisit);
         let node = tree.node(key);
@@ -1134,6 +1145,7 @@ impl Surface {
                     let icon_font = self.fonts.icon(icon_size).unwrap_or(null_mut());
                     view.set_text_font(icon_font);
                 }
+                let is_dirty = !created && native_dirty.contains_key(&key);
                 view.update(
                     parent,
                     self.font,
@@ -1167,6 +1179,7 @@ impl Surface {
                         tabular: node.attr("text-numerals") == Some("tabular"),
                         icon_size,
                     },
+                    is_dirty,
                 )?;
                 if view.props.window_default {
                     self.default_buttons.insert(key);
@@ -1206,7 +1219,9 @@ impl Surface {
                     }
                 }
                 if let Some(expander) = &mut view.expander {
-                    expander.expanded = node.attr("expanded").is_some_and(enabled_flag);
+                    if !is_dirty {
+                        expander.expanded = node.attr("expanded").is_some_and(enabled_flag);
+                    }
                     let subtitle = node.attr("subtitle").unwrap_or("");
                     if expander.subtitle != subtitle {
                         expander.subtitle.clear();
@@ -1244,7 +1259,7 @@ impl Surface {
                     surface_input::attach(view.handle, keys)?;
                     view.input_attached = true;
                 }
-                if kind == Control::Slider {
+                if kind == Control::Slider && !is_dirty {
                     view.slider.sync(view.handle, node)?;
                 }
                 if let (Some(shader), Some(inputs)) = (&mut view.shader, shader_inputs) {
@@ -1279,6 +1294,10 @@ impl Surface {
                 } else {
                     Below::Nothing
                 };
+                if is_dirty && kind != Control::Toolbar {
+                    view.collection_synced = None;
+                    return Ok((below, false));
+                }
                 let stamp = (
                     node.subtree_revision(),
                     self.font as usize,

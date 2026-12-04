@@ -470,6 +470,15 @@ pub(crate) fn span(span: Span) -> SpanGuard {
     span_with(span, 0)
 }
 
+/// Merge span ticks and call count measured on another thread (such as the
+/// dedicated UI engine thread) into this thread's totals.
+#[inline(always)]
+pub(crate) fn add_span(span: Span, elapsed_ticks: u64, calls: u64) {
+    let i = span as usize;
+    SPAN_TICKS.with(|total| total[i].set(total[i].get().wrapping_add(elapsed_ticks)));
+    SPAN_CALLS.with(|count| count[i].set(count[i].get().wrapping_add(calls)));
+}
+
 /// A span that names what it timed: a message id or an effect id.
 #[inline(always)]
 pub(crate) fn span_with(span: Span, arg: u64) -> SpanGuard {

@@ -756,6 +756,11 @@ impl Projection {
         std::mem::take(&mut self.state.lock().unwrap().actions)
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_action_for_test(&self, action: Action) {
+        self.state.lock().unwrap().actions.push_back(action);
+    }
+
     pub(crate) fn announce(&mut self) {
         let current = self.state.lock().unwrap().snapshot.clone();
         if let (Some(current), Some(last)) = (&current, &self.reported)

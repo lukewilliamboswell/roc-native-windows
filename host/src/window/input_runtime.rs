@@ -1,3 +1,4 @@
+use super::turn_executor::PumpState;
 use super::{APP, App};
 use crate::surface_input::{
     self, CAPTURE, Packet, PacketPayload, Phase, Queue, Target, ZoneSample, native,
@@ -127,51 +128,52 @@ impl App {
             && self.tree.node(sample.key).attr("pointer-zone") == Some(sample.zone.as_str())
     }
 
+    pub(super) fn next_surface_input_event(&mut self) -> Option<Event> {
+        while !self.exited()
+            && let Some(packet) = self.input.queue.pop()
+        {
+            if !self.input_open(packet.target.key) && packet.phase != Phase::Cancel {
+                continue;
+            }
+            if self.input_target(packet.target.key, packet.phase) != Some(packet.target) {
+                continue;
+            }
+            let payload = match packet.payload {
+                PacketPayload::Key(bytes) => bytes,
+                PacketPayload::Pointer {
+                    location,
+                    buttons,
+                    modifiers,
+                } => {
+                    let located = match location {
+                        Some(ref sample) if self.fresh_sample(sample) => {
+                            Some((sample.zone.as_str(), sample.x, sample.y))
+                        }
+                        Some(_) if packet.phase == Phase::Move => continue,
+                        _ => None,
+                    };
+                    surface_input::pointer_payload(packet.phase, located, buttons, modifiers)
+                }
+            };
+            return Some(Event::Turn {
+                node: packet.target.node,
+                handler: packet.target.listener.handler,
+                payload,
+            });
+        }
+        None
+    }
+
     pub(super) fn drain_input(&mut self) -> Result<()> {
         self.input.queue.frame();
-        let outer = self.coalescing;
-        self.coalescing = true;
-        let result = (|| -> Result<()> {
-            while !self.exited()
-                && let Some(packet) = self.input.queue.pop()
-            {
-                if !self.input_open(packet.target.key) && packet.phase != Phase::Cancel {
-                    continue;
-                }
-                if self.input_target(packet.target.key, packet.phase) != Some(packet.target) {
-                    continue;
-                }
-                let payload = match packet.payload {
-                    PacketPayload::Key(bytes) => bytes,
-                    PacketPayload::Pointer {
-                        location,
-                        buttons,
-                        modifiers,
-                    } => {
-                        let located = match location {
-                            Some(ref sample) if self.fresh_sample(sample) => {
-                                Some((sample.zone.as_str(), sample.x, sample.y))
-                            }
-                            Some(_) if packet.phase == Phase::Move => continue,
-                            _ => None,
-                        };
-                        surface_input::pointer_payload(packet.phase, located, buttons, modifiers)
-                    }
-                };
-                self.deliver(Event::Turn {
-                    node: packet.target.node,
-                    handler: packet.target.listener.handler,
-                    payload,
-                })?;
-                self.drain_private()?;
-            }
-            Ok(())
-        })();
-        self.coalescing = outer;
-        if !outer && self.unsynced && !self.exited() {
-            self.flush(Vec::new())?;
+        if self.exited() || self.pump_state != PumpState::Idle {
+            return Ok(());
         }
-        result
+        if !self.input.queue.is_empty() {
+            self.open_batch();
+            self.step_pump()?;
+        }
+        Ok(())
     }
 
     fn release_drag(&mut self) -> Option<Drag> {
