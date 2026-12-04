@@ -250,6 +250,8 @@ FileInternal := [].{
 	}
 
 	## File operation errors, taken as values by the app or worker task.
+	## `Unavailable`: Windows could not supply the result. `Refused`: the
+	## request was not admitted or the host could not run it.
 	FileError : [Unreadable, TooLarge, InvalidUtf8, Unavailable, Refused, OutsideFile]
 
 	## Caps the bytes a read accepts, independent of the host ceiling.
@@ -497,6 +499,7 @@ file_answer = |expected, decode| |outcome| match outcome {
 	Answered({ tag: 13, payload: [1], handles: [] }) => Err(Unreadable)
 	Answered({ tag: 13, payload: [2], handles: [] }) => Err(TooLarge)
 	Answered({ tag: 13, payload: [3], handles: [] }) => Err(Unavailable)
+	Answered({ tag: 13, payload: [4], handles: [] }) => Err(Refused)
 	Answered({ tag, payload, handles: [] }) if tag == expected => decode(payload)
 	_ => bad_answer("wrong outcome for a file read")
 }
@@ -580,4 +583,13 @@ expect {
 		FileInternal.decode_snapshot_list(list, []).is_err(),
 		FileInternal.decode_snapshot_list(list.append(0), [blob]).is_err(),
 	] == List.repeat(True, 6)
+}
+
+## File task failures decode to their own result, a host refusal included.
+expect {
+	read = file_answer(16, |bytes| Ok(bytes))
+	[1, 2, 3, 4].map(|code| read(Answered({ tag: 13, payload: [code], handles: [] })))
+		== [Err(Unreadable), Err(TooLarge), Err(Unavailable), Err(Refused)]
+		and read(Refused) == Err(Refused)
+		and read(Answered({ tag: 16, payload: [7], handles: [] })) == Ok([7])
 }

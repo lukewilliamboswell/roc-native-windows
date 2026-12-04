@@ -97,6 +97,9 @@ a contract error instead of passing as an ordinary failure.
   Folder writes report that case as `Refused` instead of `Unavailable`.
 * The Files example tells a slow folder listing apart from an
   unreadable one.
+* File reads, hashes, and object URLs report `Refused` when the host
+  could not run them (a full work queue or a lost task) instead of
+  `Unavailable`.
 * `Clipboard.text` returns `Refused` only for the engine's own refusal.
   It used to report any unrecognized answer as `Refused`.
 

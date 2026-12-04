@@ -1962,7 +1962,7 @@ impl Effects {
             11 | 13 | 14 => {
                 let task = files::FileTask::read(kind, handles, reader)?;
                 let Some(operations) = FILES.get() else {
-                    self.answer(id, service_answer(true, 13, 0, &[3]));
+                    self.answer(id, files::task_error(files::FILE_UNAVAILABLE));
                     return Ok(());
                 };
                 self.spawn(
@@ -1971,7 +1971,7 @@ impl Effects {
                         timeout: 0,
                         timed_out: Vec::new(),
                         finish_on_cancel: false,
-                        unavailable: service_answer(true, 13, 0, &[3]),
+                        unavailable: files::task_error(files::FILE_REFUSED),
                     },
                     move |stop, _| Outcome::Bytes((operations.run)(task, stop)),
                 );
@@ -3416,6 +3416,60 @@ offset 100 60",
         });
         let refused = answers(&mut effects, &receive, 1);
         assert_eq!(refused.get(&3), Some(&service_answer(true, 46, 0, &[2])));
+    }
+
+    // A file task the host could not run once answered 13 [3], which the
+    // app read as Unavailable, the same as a failed native read.
+    #[test]
+    fn file_task_the_host_could_not_run_answers_refused() {
+        roc_windows_register_files();
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.spec = Some(SpecState::new(spec_options(1)));
+        let gate: Gate = Arc::default();
+        effects.spawn(1, work_options(), stalled(&gate, 1));
+        for id in 2..=(1 + MAX_QUEUED as u32) {
+            effects.spawn(id, work_options(), stalled(&gate, 1));
+        }
+        assert_eq!(effects.queued.len(), MAX_QUEUED);
+
+        // The queue is full: a file read is refused with its own code.
+        let path = std::env::temp_dir().join(format!(
+            "roc-effects-refused-read-{}-{}",
+            std::process::id(),
+            files::next_token()
+        ));
+        std::fs::write(&path, b"hello").unwrap();
+        let (_, handles) = files::selection(vec![path.clone()]).unwrap();
+        let mut request = vec![1];
+        request.extend_from_slice(&0u64.to_le_bytes());
+        request.extend_from_slice(&5u64.to_le_bytes());
+        request.extend_from_slice(&16u64.to_le_bytes());
+        let read = 1_000_000;
+        effects
+            .start(read, 11, 0, &handles, &mut Reader::new(&request))
+            .unwrap();
+        let mut refused = None;
+        for event in receive.try_iter() {
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+                && handler == read
+            {
+                refused = Some(payload);
+            }
+        }
+        for id in 1..=(1 + MAX_QUEUED as u32) {
+            effects.cancel(id);
+        }
+        open(&gate);
+        files::discard_entries(handles);
+        let _ = std::fs::remove_file(path);
+        assert_eq!(refused, Some(files::task_error(files::FILE_REFUSED)));
+        assert_eq!(
+            files::task_error(files::FILE_REFUSED),
+            service_answer(true, 13, 0, &[4])
+        );
     }
 
     #[test]

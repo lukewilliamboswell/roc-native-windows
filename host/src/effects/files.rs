@@ -513,6 +513,19 @@ pub(super) struct FileTask {
     operation: Operation,
 }
 
+// Codes in a file task's error answer (13).
+pub(super) const FILE_UNREADABLE: u8 = 1;
+pub(super) const FILE_TOO_LARGE: u8 = 2;
+/// Windows could not supply the result, or the files feature is absent.
+pub(super) const FILE_UNAVAILABLE: u8 = 3;
+/// The host could not run the task: its work queue was full or the task
+/// ended without an answer.
+pub(super) const FILE_REFUSED: u8 = 4;
+
+pub(super) fn task_error(code: u8) -> Vec<u8> {
+    service_answer(true, 13, 0, &[code])
+}
+
 impl FileTask {
     pub(super) fn read(kind: u16, handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
         if handles.len() != 1 {
@@ -539,25 +552,25 @@ impl FileTask {
     pub(super) fn run(self, stop: &AtomicBool) -> Vec<u8> {
         if let Operation::Url = self.operation {
             // A file URL would give the pathname rather than the opened object.
-            return service_answer(true, 13, 0, &[3]);
+            return task_error(FILE_UNAVAILABLE);
         }
         let limit = match self.operation {
             Operation::Read(_, limit) => limit,
             _ => MAX_FILE_BYTES,
         };
         if self.len > limit.min(MAX_FILE_BYTES) {
-            return service_answer(true, 13, 0, &[2]);
+            return task_error(FILE_TOO_LARGE);
         }
         if stop.load(Ordering::Relaxed) {
-            return service_answer(true, 13, 0, &[3]);
+            return task_error(FILE_UNAVAILABLE);
         }
         let Ok(data) = self.entry.read_range(self.start, self.len) else {
-            return service_answer(true, 13, 0, &[1]);
+            return task_error(FILE_UNREADABLE);
         };
         match self.operation {
             Operation::Read(tag, _) => service_answer(true, u16::from(tag), 0, &data),
             Operation::Digest => crate::win32::crypto::sha256(&data).map_or_else(
-                || service_answer(true, 13, 0, &[3]),
+                || task_error(FILE_UNAVAILABLE),
                 |digest| service_answer(true, 18, 0, &digest),
             ),
             Operation::Url => unreachable!(),
@@ -774,7 +787,7 @@ mod tests {
         };
         assert_eq!(
             url.run(&AtomicBool::new(false)),
-            service_answer(true, 13, 0, &[3])
+            task_error(FILE_UNAVAILABLE)
         );
         write_range(entry, 1, 3, || open_fixture_export(&exported)).unwrap();
         assert_eq!(std::fs::read(exported).unwrap(), b"irs");

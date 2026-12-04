@@ -313,6 +313,9 @@ name changes. Windows may still allow another program to edit that file
 in place.
 On Windows, `Engine.object_url` returns `Err(Unavailable)` for these
 capabilities. Use a file read or image decode to display the contents.
+A file read or hash returns `Unreadable`, `TooLarge`, or `Unavailable`
+when Windows cannot supply the bytes, and `Refused` when the request was
+not admitted or the host could not run it.
 
 Save As asks the user to confirm an overwrite before it writes to an
 existing file. It holds the chosen directory and the confirmed file.
