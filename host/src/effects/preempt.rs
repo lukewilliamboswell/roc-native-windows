@@ -43,8 +43,11 @@ use windows_sys::Win32::System::Threading::{
 #[cfg(target_arch = "x86_64")]
 use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
 
-/// Maximum number of dedicated worker threads (§4.3).
+/// Maximum number of dedicated worker threads per pool (§4.3).
 pub(crate) const MAX_WORKER_THREADS: usize = 32;
+/// Static control-block table capacity across all concurrent pools (e.g. during
+/// pool recreation or parallel host tests) so threads never exhaust slots.
+const CONTROL_SLOT_CAPACITY: usize = 128;
 /// Initial stack commit for each worker job fiber (64 KiB, §4.2).
 pub(crate) const FIBER_COMMIT_BYTES: usize = 64 << 10;
 /// Virtual stack reservation for each worker job fiber (8 MiB, §4.2).
@@ -1051,8 +1054,8 @@ impl ThreadControl {
     }
 }
 
-static CONTROL_BLOCKS: [ThreadControl; MAX_WORKER_THREADS] =
-    [const { ThreadControl::new() }; MAX_WORKER_THREADS];
+static CONTROL_BLOCKS: [ThreadControl; CONTROL_SLOT_CAPACITY] =
+    [const { ThreadControl::new() }; CONTROL_SLOT_CAPACITY];
 
 fn duplicate_current_thread_handle() -> HANDLE {
     let mut out: HANDLE = null_mut();
@@ -1097,57 +1100,64 @@ fn acquire_control_slot(
     forced_tier: Option<PreemptTier>,
 ) -> Option<usize> {
     init_image_sections();
-    for (idx, ctrl) in CONTROL_BLOCKS.iter().enumerate() {
-        if ctrl
-            .state
-            .compare_exchange(
-                STATE_FREE,
-                STATE_EXITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            // SAFETY: Auto-reset unnamed event for waking idle scheduler fiber.
-            let wake = unsafe { CreateEventW(null(), 0, 0, null()) };
-            let thread_handle = duplicate_current_thread_handle();
-            if wake.is_null() || thread_handle.is_null() {
-                if !wake.is_null() {
-                    // SAFETY: Newly created handle not yet published.
-                    unsafe { CloseHandle(wake) };
+    for attempt in 0..200 {
+        for (idx, ctrl) in CONTROL_BLOCKS.iter().enumerate() {
+            if ctrl
+                .state
+                .compare_exchange(
+                    STATE_FREE,
+                    STATE_EXITING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                // SAFETY: Auto-reset unnamed event for waking idle scheduler fiber.
+                let wake = unsafe { CreateEventW(null(), 0, 0, null()) };
+                let thread_handle = duplicate_current_thread_handle();
+                if wake.is_null() || thread_handle.is_null() {
+                    if !wake.is_null() {
+                        // SAFETY: Newly created handle not yet published.
+                        unsafe { CloseHandle(wake) };
+                    }
+                    if !thread_handle.is_null() {
+                        // SAFETY: Newly duplicated handle not yet published.
+                        unsafe { CloseHandle(thread_handle) };
+                    }
+                    ctrl.state.store(STATE_FREE, Ordering::Release);
+                    return None;
                 }
-                if !thread_handle.is_null() {
-                    // SAFETY: Newly duplicated handle not yet published.
-                    unsafe { CloseHandle(thread_handle) };
-                }
-                ctrl.state.store(STATE_FREE, Ordering::Release);
-                return None;
+                let tier_code = match forced_tier {
+                    None => 0,
+                    Some(PreemptTier::Tier1ApcContext) => 1,
+                    Some(PreemptTier::Tier3SuspendRedirect) => 3,
+                    Some(PreemptTier::SpecCooperative) => 255,
+                };
+                ctrl.depth.store(1, Ordering::Relaxed);
+                ctrl.job_fiber.store(null_mut(), Ordering::Relaxed);
+                ctrl.scheduler_fiber
+                    .store(scheduler_fiber, Ordering::Relaxed);
+                ctrl.want.store(false, Ordering::Relaxed);
+                ctrl.in_flight.store(false, Ordering::Relaxed);
+                ctrl.save.store(null_mut(), Ordering::Relaxed);
+                ctrl.wake.store(wake, Ordering::Relaxed);
+                ctrl.thread_handle.store(thread_handle, Ordering::Relaxed);
+                ctrl.teb.store(current_teb(), Ordering::Relaxed);
+                ctrl.sampled_ip.store(0, Ordering::Relaxed);
+                ctrl.sampled_time.store(0, Ordering::Relaxed);
+                ctrl.last_switch_from_clock.store(false, Ordering::Relaxed);
+                ctrl.tier_override.store(tier_code, Ordering::Relaxed);
+                ctrl.spec_mode.store(spec_mode, Ordering::Relaxed);
+                ctrl.sleeping.store(false, Ordering::Relaxed);
+                // Publish slot as LIVE last.
+                ctrl.state.store(STATE_LIVE, Ordering::Release);
+                return Some(idx);
             }
-            let tier_code = match forced_tier {
-                None => 0,
-                Some(PreemptTier::Tier1ApcContext) => 1,
-                Some(PreemptTier::Tier3SuspendRedirect) => 3,
-                Some(PreemptTier::SpecCooperative) => 255,
-            };
-            ctrl.depth.store(1, Ordering::Relaxed);
-            ctrl.job_fiber.store(null_mut(), Ordering::Relaxed);
-            ctrl.scheduler_fiber
-                .store(scheduler_fiber, Ordering::Relaxed);
-            ctrl.want.store(false, Ordering::Relaxed);
-            ctrl.in_flight.store(false, Ordering::Relaxed);
-            ctrl.save.store(null_mut(), Ordering::Relaxed);
-            ctrl.wake.store(wake, Ordering::Relaxed);
-            ctrl.thread_handle.store(thread_handle, Ordering::Relaxed);
-            ctrl.teb.store(current_teb(), Ordering::Relaxed);
-            ctrl.sampled_ip.store(0, Ordering::Relaxed);
-            ctrl.sampled_time.store(0, Ordering::Relaxed);
-            ctrl.last_switch_from_clock.store(false, Ordering::Relaxed);
-            ctrl.tier_override.store(tier_code, Ordering::Relaxed);
-            ctrl.spec_mode.store(spec_mode, Ordering::Relaxed);
-            ctrl.sleeping.store(false, Ordering::Relaxed);
-            // Publish slot as LIVE last.
-            ctrl.state.store(STATE_LIVE, Ordering::Release);
-            return Some(idx);
+        }
+        if attempt < 10 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     None
@@ -1243,7 +1253,7 @@ unsafe extern "system" fn tier1_apc_routine(data_ptr: usize) {
     // `QUEUE_USER_APC_CALLBACK_DATA_CONTEXT` is set.
     let data = unsafe { &*(data_ptr as *const ApcCallbackData) };
     let slot = data.parameter;
-    if slot >= MAX_WORKER_THREADS {
+    if slot >= CONTROL_SLOT_CAPACITY {
         return;
     }
     let ctrl = &CONTROL_BLOCKS[slot];
@@ -1314,7 +1324,7 @@ unsafe extern "system" fn tier1_apc_routine(data_ptr: usize) {
 #[unsafe(no_mangle)]
 extern "C" fn roc_preempt_tier3_trampoline() -> ! {
     let slot = current_slot();
-    debug_assert!(slot < MAX_WORKER_THREADS);
+    debug_assert!(slot < CONTROL_SLOT_CAPACITY);
     let ctrl = &CONTROL_BLOCKS[slot];
     ctrl.depth.store(1, Ordering::SeqCst);
 
@@ -2247,7 +2257,7 @@ pub(crate) fn abandon_active_job(cause: StopCause) -> ! {
     assert_no_owned_values();
     let slot = current_slot();
     debug_assert!(
-        slot < MAX_WORKER_THREADS,
+        slot < CONTROL_SLOT_CAPACITY,
         "abandon_active_job outside worker fiber"
     );
     let ctrl = &CONTROL_BLOCKS[slot];
@@ -2260,7 +2270,7 @@ pub(crate) fn abandon_active_job(cause: StopCause) -> ! {
 fn yield_to_scheduler(reason: YieldReason) {
     assert_no_owned_values();
     let slot = current_slot();
-    debug_assert!(slot < MAX_WORKER_THREADS);
+    debug_assert!(slot < CONTROL_SLOT_CAPACITY);
     let ctrl = &CONTROL_BLOCKS[slot];
     debug_assert!(
         ctrl.depth.load(Ordering::Acquire) >= 1,
@@ -2586,7 +2596,7 @@ impl WorkerPool {
             }),
         });
 
-        let ready = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let ready = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
         let mut threads = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
             let shared_t = Arc::clone(&shared);
@@ -2598,12 +2608,15 @@ impl WorkerPool {
             threads.push(handle);
         }
 
-        // Wait until all worker threads have registered their control block slots.
-        let mut started = ready.0.lock().unwrap();
-        while *started < worker_count {
-            started = ready.1.wait(started).unwrap();
+        // Wait until all worker threads have registered their control block slots
+        // (or reported startup failure, so `WorkerPool::new` never deadlocks).
+        let mut counts = ready.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while counts.0 + counts.1 < worker_count {
+            counts = ready.1.wait(counts).unwrap_or_else(PoisonError::into_inner);
         }
-        drop(started);
+        let failed = counts.1;
+        drop(counts);
+        assert_eq!(failed, 0, "worker fiber thread failed during startup");
 
         Self {
             shared,
@@ -3254,8 +3267,26 @@ unsafe extern "system" fn job_fiber_entry(_param: *mut c_void) {
 fn worker_thread_main(
     worker_idx: usize,
     shared: Arc<PoolShared>,
-    ready: Arc<(Mutex<usize>, Condvar)>,
+    ready: Arc<(Mutex<(usize, usize)>, Condvar)>,
 ) {
+    struct StartupGuard {
+        ready: Arc<(Mutex<(usize, usize)>, Condvar)>,
+        started: bool,
+    }
+    impl Drop for StartupGuard {
+        fn drop(&mut self) {
+            if !self.started {
+                let mut counts = self.ready.0.lock().unwrap_or_else(PoisonError::into_inner);
+                counts.1 += 1;
+                self.ready.1.notify_all();
+            }
+        }
+    }
+    let mut startup_guard = StartupGuard {
+        ready: Arc::clone(&ready),
+        started: false,
+    };
+
     register_thread_role(ThreadRole::Worker);
     // SAFETY: Lower worker thread priority below UI thread.
     unsafe {
@@ -3274,7 +3305,7 @@ fn worker_thread_main(
         shared.config.spec_mode,
         shared.config.forced_tier,
     )
-    .expect("exhausted MAX_WORKER_THREADS control slots");
+    .expect("exhausted CONTROL_SLOT_CAPACITY control slots");
 
     CURRENT_SLOT.set(slot);
     {
@@ -3285,10 +3316,12 @@ fn worker_thread_main(
         }
     }
     {
-        let mut count = ready.0.lock().unwrap();
-        *count += 1;
-        ready.1.notify_one();
+        let mut counts = ready.0.lock().unwrap_or_else(PoisonError::into_inner);
+        counts.0 += 1;
+        startup_guard.started = true;
+        ready.1.notify_all();
     }
+    drop(startup_guard);
 
     let mut recycled_fibers: Vec<*mut c_void> = Vec::new();
     let ctrl = &CONTROL_BLOCKS[slot];

@@ -584,11 +584,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// Guard for `session_lock()` that stops any active observatory session on
+    /// drop, so a panic in one test never leaves a session running for others.
+    pub(crate) struct SessionLockGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    impl Drop for SessionLockGuard {
+        fn drop(&mut self) {
+            if on() {
+                stop(Ending::Normal);
+            }
+        }
+    }
+
     /// Sessions are process-wide: tests that start one, or install a
     /// pool, hold this lock.
-    pub(crate) fn session_lock() -> MutexGuard<'static, ()> {
+    pub(crate) fn session_lock() -> SessionLockGuard {
         static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+        SessionLockGuard(LOCK.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     #[test]
@@ -1074,12 +1086,29 @@ pub(crate) mod tests {
             };
             let path = dir.join("capture.db");
             start(Config::new(path.clone(), Detail::Standard)).unwrap();
-            let before = roc_heap().0;
-            note_alloc(AllocKind::Alloc, 0x1000, 0, 4096, 0);
-            note_alloc(AllocKind::Alloc, 0x2000, 0, 8192, 0);
-            assert_eq!(roc_heap().0, before + 12288);
-            note_arena_released(77, 12288, 2);
-            assert_eq!(roc_heap().0, before);
+            // Use large sizes so unrelated parallel tests' small `roc_alloc`/
+            // `roc_dealloc` calls cannot drown the signal in process-wide `LIVE_BYTES`.
+            const A: u64 = 16 << 20;
+            const B: u64 = 32 << 20;
+            const TOTAL: u64 = A + B;
+            let before = LIVE_BYTES.load(Ordering::Relaxed) as i64;
+            note_alloc(AllocKind::Alloc, 0x1000, 0, A, 0);
+            note_alloc(AllocKind::Alloc, 0x2000, 0, B, 0);
+            let after_alloc = LIVE_BYTES.load(Ordering::Relaxed) as i64;
+            assert!(
+                after_alloc - before >= (TOTAL - (4 << 20)) as i64,
+                "expected LIVE_BYTES to grow by ~{TOTAL}, got {} -> {}",
+                before,
+                after_alloc
+            );
+            note_arena_released(77, TOTAL, 2);
+            let after_release = LIVE_BYTES.load(Ordering::Relaxed) as i64;
+            assert!(
+                after_alloc - after_release >= (TOTAL - (4 << 20)) as i64,
+                "expected note_arena_released to subtract ~{TOTAL}, got {} -> {}",
+                after_alloc,
+                after_release
+            );
             flush_thread();
             stop(Ending::Normal);
             let db = reopen(&path);
@@ -1092,7 +1121,7 @@ pub(crate) mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(
                 rows[0],
-                vec![Some("77".into()), Some("12288".into()), Some("2".into())]
+                vec![Some("77".into()), Some(TOTAL.to_string()), Some("2".into()),]
             );
             drop(db);
         }

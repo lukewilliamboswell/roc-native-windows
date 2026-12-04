@@ -1613,7 +1613,7 @@ mod tests {
                 // Allocate via roc_alloc so observe::note_alloc increments LIVE_BYTES!
                 // SAFETY: Called from an active worker fiber with an arena.
                 unsafe {
-                    let _a = crate::roc_platform_abi::roc_alloc(16 * 1024, 16);
+                    let _a = crate::roc_platform_abi::roc_alloc(2 << 20, 16);
                     let _b = crate::roc_platform_abi::roc_alloc(32 * 1024, 16);
                 }
                 *slot.lock().unwrap() = Some(Ok((vec![1], Vec::new())));
@@ -1627,7 +1627,7 @@ mod tests {
                 preempt::enter_roc();
                 // SAFETY: Calling exported `roc_alloc` and `roc_crashed` on a worker fiber.
                 unsafe {
-                    let _a = crate::roc_platform_abi::roc_alloc(64 * 1024, 16);
+                    let _a = crate::roc_platform_abi::roc_alloc(2 << 20, 16);
                     let msg = b"crash for live bytes";
                     crate::roc_platform_abi::roc_crashed(msg.as_ptr(), msg.len());
                 }
@@ -1656,11 +1656,12 @@ mod tests {
         }
         assert!(coord.work_done());
 
-        // Global observatory LIVE_BYTES MUST return to exact pre-job baseline!
-        assert_eq!(
-            observe::roc_heap().0,
-            baseline,
-            "LIVE_BYTES drifted after normal finish + crash abandon!"
+        // Global observatory LIVE_BYTES must NOT retain the 4 MiB+ allocated by
+        // the two finished/crashed arenas (allowing small concurrent test noise).
+        let after = observe::roc_heap().0;
+        assert!(
+            after <= baseline + (1 << 20),
+            "LIVE_BYTES drifted after normal finish + crash abandon: baseline={baseline}, after={after}"
         );
 
         drop(coord);
@@ -1669,12 +1670,12 @@ mod tests {
 
         let db = sqlite::Db::open(&path, sqlite::OPEN_READWRITE).unwrap();
         let arena_rows = db
-            .query_i64("SELECT count(*) FROM arena_released WHERE usable_bytes > 0")
+            .query_i64("SELECT count(*) FROM arena_released WHERE usable_bytes >= 2097152")
             .unwrap()
             .unwrap();
         assert!(
             arena_rows >= 2,
-            "expected arena_released rows for both normal finish and crash, got {arena_rows}"
+            "expected arena_released rows >= 2 MiB for both normal finish and crash, got {arena_rows}"
         );
         let job_rows = db
             .query_rows(
