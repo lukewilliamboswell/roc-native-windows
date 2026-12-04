@@ -12,7 +12,6 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETREDRAW};
 
 pub(crate) enum TreeIntent {
     Select(String),
@@ -369,16 +368,19 @@ impl TreeProjection {
         impl Drop for RedrawGuard {
             fn drop(&mut self) {
                 if self.1 {
-                    // SAFETY: Re-enable painting on the live TreeView on this thread.
-                    unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+                    crate::native::set_redraw(self.0, true);
                     crate::native::invalidate(self.0, false);
                 }
             }
         }
-        let _redraw = RedrawGuard(hwnd, bulk_redraw);
-        if bulk_redraw {
-            // SAFETY: Suppress per-item repaints during bulk structural edits.
-            unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+        // Inside a sync, `hold_redraw` keeps a visible tree suspended until
+        // arrange finishes and skips a hidden new tree so `WM_SETREDRAW(true)`
+        // never shows it before arrange places it.
+        let held = bulk_redraw && crate::native::hold_redraw(hwnd);
+        let local_redraw = bulk_redraw && !held && crate::native::shown(hwnd);
+        let _redraw = RedrawGuard(hwnd, local_redraw);
+        if local_redraw {
+            crate::native::set_redraw(hwnd, false);
         }
 
         for key in &self.model.order {

@@ -434,10 +434,18 @@ impl Choices {
                 }
             }
         }
-        let _redraw = RedrawGuard(hwnd, bulk);
+        // Suppress per-item repaints during bulk inserts/deletes. Inside a
+        // sync, `hold_redraw` keeps a visible control suspended until arrange
+        // finishes and leaves a newly created hidden control hidden (so
+        // `WM_SETREDRAW(true)` never prematurely sets `WS_VISIBLE` before
+        // arrange places it).
+        let held = bulk && crate::native::hold_redraw(hwnd);
+        let local_redraw = bulk && !held && crate::native::shown(hwnd);
+        let _redraw = RedrawGuard(hwnd, local_redraw);
         if bulk {
-            // Suppress per-item repaints during bulk inserts/deletes.
-            crate::native::set_redraw(hwnd, false);
+            if local_redraw {
+                crate::native::set_redraw(hwnd, false);
+            }
             let inserts: usize = edits
                 .iter()
                 .filter(|edit| matches!(edit, Edit::Insert(_)))
@@ -853,8 +861,15 @@ impl Choices {
                 // from WM_PAINT, after the sync.
                 if kind == Control::Tabs {
                     crate::native::hold_redraw(hwnd);
+                    send(hwnd, set_selected, selected, 0);
+                } else if kind == Control::ComboBox {
+                    // `ComboBox` calls `UpdateWindow` inside `CB_SETCURSEL`.
+                    crate::native::defer_paints_during(hwnd, || {
+                        send(hwnd, set_selected, selected, 0);
+                    });
+                } else {
+                    send(hwnd, set_selected, selected, 0);
                 }
-                send(hwnd, set_selected, selected, 0);
             }
         }
     }

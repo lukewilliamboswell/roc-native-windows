@@ -373,6 +373,10 @@ thread_local! {
     /// ends, each with its rectangle in its parent when held, or `None`
     /// for one held hidden to be shown when it resumes.
     static HELD: RefCell<Vec<(HWND, Option<RECT>)>> = const { RefCell::new(Vec::new()) };
+    /// Windows whose paint messages are deferred for the current `RedrawHold`
+    /// without suspending `WM_SETREDRAW` (such as a `ComboBox` that calls
+    /// `UpdateWindow` inside `WM_SIZE`).
+    static DEFERRED_IN_HOLD: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static HOLDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -404,6 +408,12 @@ impl Drop for RedrawHold {
         if outer {
             for (hwnd, was) in HELD.with(|held| std::mem::take(&mut *held.borrow_mut())) {
                 resume(hwnd, was);
+            }
+            for hwnd in DEFERRED_IN_HOLD.with(|list| std::mem::take(&mut *list.borrow_mut())) {
+                let flags = end_deferral(hwnd);
+                if flags != 0 && on_screen(hwnd) && !COVERED.with(std::cell::Cell::get) {
+                    redraw(hwnd, RDW_INVALIDATE | flags);
+                }
             }
         }
     }
@@ -583,6 +593,82 @@ fn end_deferral(held: HWND) -> u32 {
         }
     }
     own
+}
+
+/// Defer synchronous paint messages on `hwnd` until the outermost `RedrawHold`
+/// ends, without toggling `WM_SETREDRAW` or `WS_VISIBLE`. Used for controls
+/// such as `ComboBox` that call `UpdateWindow` synchronously inside `WM_SIZE`.
+pub(crate) fn defer_paint_in_hold(hwnd: HWND) {
+    if hwnd.is_null() || HOLDS.with(std::cell::Cell::get) == 0 || held(hwnd) {
+        return;
+    }
+    let fresh = DEFERRED_IN_HOLD.with(|list| {
+        let mut list = list.borrow_mut();
+        if list.contains(&hwnd) {
+            false
+        } else {
+            list.push(hwnd);
+            true
+        }
+    });
+    if fresh {
+        defer_paints(hwnd);
+    }
+}
+
+/// Defer synchronous `WM_PAINT`, `WM_ERASEBKGND`, and `WM_NCPAINT` sent to
+/// `hwnd` while `f` runs (for example `SB_SETTEXTW` / `SB_SETPARTS` on a
+/// status bar, which call `UpdateWindow` synchronously). Unhandled `WM_PAINT`
+/// leaves the update region dirty for the message loop after the sync; any
+/// deferred erase or frame is re-invalidated when `f` returns.
+pub(crate) fn defer_paints_during<R>(hwnd: HWND, f: impl FnOnce() -> R) -> R {
+    use windows_sys::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
+    if hwnd.is_null() || !on_screen(hwnd) {
+        return f();
+    }
+    let installed = DEFERRED.with(|deferred| {
+        let mut deferred = deferred.borrow_mut();
+        if deferred.iter().any(|at| at.hwnd == hwnd) {
+            false
+        } else {
+            deferred.push(Deferred {
+                hwnd,
+                held: hwnd,
+                erase: false,
+                frame: false,
+            });
+            true
+        }
+    });
+    if !installed {
+        return f();
+    }
+    struct Guard(HWND);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let entry = DEFERRED.with(|deferred| {
+                let mut deferred = deferred.borrow_mut();
+                deferred
+                    .iter()
+                    .position(|at| at.hwnd == self.0)
+                    .map(|index| deferred.swap_remove(index))
+            });
+            if let Some(at) = entry {
+                // SAFETY: The subclass was installed on this thread and the window is still live
+                // (WM_NCDESTROY would have removed the entry from `DEFERRED`).
+                unsafe { RemoveWindowSubclass(at.hwnd, Some(deferring), DEFER_PAINTS) };
+                let flags =
+                    (if at.erase { RDW_ERASE } else { 0 }) | if at.frame { RDW_FRAME } else { 0 };
+                if flags != 0 && on_screen(at.hwnd) && !COVERED.with(std::cell::Cell::get) {
+                    redraw(at.hwnd, RDW_INVALIDATE | flags);
+                }
+            }
+        }
+    }
+    // SAFETY: Static callback installed on a live window owned by this thread.
+    unsafe { SetWindowSubclass(hwnd, Some(deferring), DEFER_PAINTS, 0) };
+    let _guard = Guard(hwnd);
+    f()
 }
 
 /// Hold `hwnd`, which arrange is about to show, until the outermost

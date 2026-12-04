@@ -462,6 +462,9 @@ impl Surface {
                 if view.combo_position == Some(placement) {
                     batch.order_after(view.handle, after);
                 } else {
+                    // `ComboBox` calls `UpdateWindow` synchronously inside
+                    // `WM_SIZE` when shown or resized; defer until `WM_PAINT`.
+                    native::defer_paint_in_hold(view.handle);
                     batch.position(
                         view.handle,
                         after,

@@ -381,6 +381,9 @@ spans! {
     Hide = "hide",
     Prune = "prune",
     ColumnWidth = "column-width",
+    SyncView = "sync-view",
+    Style = "style",
+    Ground = "ground",
 }
 
 const S: usize = Span::ALL.len();

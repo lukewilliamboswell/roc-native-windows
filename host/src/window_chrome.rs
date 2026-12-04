@@ -204,45 +204,64 @@ pub(crate) mod native {
                     .iter()
                     .map(|(_, width)| scale(dpi, *width as i32)),
             );
-            if self.edges != edges {
-                // SAFETY: Each native right edge remains readable for the synchronous call.
-                if unsafe {
-                    SendMessageW(
-                        self.handle,
-                        SB_SETPARTS,
-                        edges.len(),
-                        edges.as_ptr() as isize,
-                    )
-                } == 0
-                {
-                    return Err("could not lay out the native status bar panes".into());
-                }
-                self.displayed.truncate(edges.len());
-                self.edges = edges;
-            }
-            let texts = std::iter::once(self.primary.as_str())
-                .chain(self.trailing.iter().map(|(text, _)| text.as_str()));
-            for (index, text) in texts.take(self.edges.len()).enumerate() {
-                if self
-                    .displayed
-                    .get(index)
-                    .is_some_and(|previous| previous == text)
-                {
-                    continue;
-                }
-                let native = wide(text);
-                // SAFETY: The status bar copies the terminated UTF-16 text synchronously.
-                if unsafe {
-                    SendMessageW(self.handle, SB_SETTEXTW, index, native.as_ptr() as isize)
-                } == 0
-                {
-                    return Err(format!("could not set text for status pane {index}"));
-                }
-                if let Some(previous) = self.displayed.get_mut(index) {
-                    *previous = text.into();
-                } else {
-                    self.displayed.push(text.into());
-                }
+            let parts_changed = self.edges != edges;
+            let text_changed = parts_changed
+                || std::iter::once(self.primary.as_str())
+                    .chain(self.trailing.iter().map(|(text, _)| text.as_str()))
+                    .take(edges.len())
+                    .enumerate()
+                    .any(|(index, text)| {
+                        self.displayed
+                            .get(index)
+                            .is_none_or(|previous| previous != text)
+                    });
+            if text_changed {
+                // `msctls_statusbar32` calls `UpdateWindow` synchronously inside
+                // `SB_SETTEXTW`, causing `paint-in-sync` on every status tick.
+                // Defer the paint so the status bar renders once after the sync.
+                crate::native::defer_paints_during(self.handle, || -> Result<()> {
+                    if parts_changed {
+                        // SAFETY: Each native right edge remains readable for the synchronous call.
+                        if unsafe {
+                            SendMessageW(
+                                self.handle,
+                                SB_SETPARTS,
+                                edges.len(),
+                                edges.as_ptr() as isize,
+                            )
+                        } == 0
+                        {
+                            return Err("could not lay out the native status bar panes".into());
+                        }
+                        self.displayed.truncate(edges.len());
+                        self.edges = edges;
+                    }
+                    let texts = std::iter::once(self.primary.as_str())
+                        .chain(self.trailing.iter().map(|(text, _)| text.as_str()));
+                    for (index, text) in texts.take(self.edges.len()).enumerate() {
+                        if self
+                            .displayed
+                            .get(index)
+                            .is_some_and(|previous| previous == text)
+                        {
+                            continue;
+                        }
+                        let native = wide(text);
+                        // SAFETY: The status bar copies the terminated UTF-16 text synchronously.
+                        if unsafe {
+                            SendMessageW(self.handle, SB_SETTEXTW, index, native.as_ptr() as isize)
+                        } == 0
+                        {
+                            return Err(format!("could not set text for status pane {index}"));
+                        }
+                        if let Some(previous) = self.displayed.get_mut(index) {
+                            *previous = text.into();
+                        } else {
+                            self.displayed.push(text.into());
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             position(
                 self.handle,

@@ -617,12 +617,20 @@ fn queue_input(msg: u32, os_time_ms: u32) {
     });
 }
 
+/// Wheel scrolls are handled natively (`ScrollWindowEx`) and never trigger a
+/// Roc turn, so they finish on the next `WM_PAINT` instead of waiting for an
+/// unrelated click or key turn up to `INPUT_TIMEOUT_US` later.
+fn is_wheel(message: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
+    matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+}
+
 fn input_turn(turn: u64, end: u64) {
     INPUTS.with(|inputs| {
         for input in inputs
             .borrow_mut()
             .iter_mut()
-            .filter(|input| input.turn == 0)
+            .filter(|input| input.turn == 0 && !is_wheel(input.msg))
         {
             input.turn = turn;
             input.turn_end = Some(end);
@@ -656,7 +664,7 @@ pub(super) fn painted(end: u64) {
 fn finish_painted(end: u64) {
     INPUTS.with(|inputs| {
         inputs.borrow_mut().retain_mut(|input| {
-            if input.sync == 0 {
+            if input.sync == 0 && !is_wheel(input.msg) {
                 return true;
             }
             input.painted = Some(end);

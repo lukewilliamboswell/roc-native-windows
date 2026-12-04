@@ -93,6 +93,16 @@ impl Surface {
             if let Some(styled) = styled.as_deref_mut() {
                 styled.insert(key);
             }
+            let kind = self.views[&key].kind;
+            if kind == Control::Tabs {
+                if let Some(page) = layout_bridge::tab_panel(tree, node) {
+                    self.style_node(tree, page, background, styled.as_deref_mut())?;
+                }
+                return Ok(());
+            }
+            if kind.owns_subtree() {
+                return Ok(());
+            }
         }
         for &child in &node.children {
             self.style_node(tree, child, background, styled.as_deref_mut())?;
@@ -411,14 +421,23 @@ impl Surface {
         self.prune(owns);
         self.prints.clear();
         let held = native::RedrawHold::begin();
-        self.sync_node(tree, self.content, None, native_dirty)?;
-        self.restyle(tree)?;
+        {
+            let _span = work::span(work::Span::SyncView);
+            self.sync_node(tree, self.content, None, native_dirty)?;
+        }
+        {
+            let _span = work::span(work::Span::Style);
+            self.restyle(tree)?;
+        }
         self.check_default_button()?;
         self.raster_changes.clear();
         self.mounted = true;
         self.arrange(tree)?;
         drop(held);
-        self.sync_ground()?;
+        {
+            let _span = work::span(work::Span::Ground);
+            self.sync_ground()?;
+        }
         drop(suspended);
         if let Some(focus) = focus {
             let reveal = focus.was_in_view;
@@ -480,15 +499,25 @@ impl Surface {
             .collect();
         let mut suspended = self.suspend_redraw(&doomed);
         if !changes.removed.is_empty() {
-            if changes.removed.len() * 4 < self.views.len() {
-                self.prune_removed(&changes.removed);
+            if !doomed.is_empty() {
+                if doomed.len() * 4 < self.views.len() {
+                    self.prune_removed(&doomed);
+                } else {
+                    self.prune(owns);
+                }
+            }
+            if !self.raster_inputs.is_empty() {
+                for &key in &changes.removed {
+                    self.raster_inputs.remove(&key);
+                }
+            }
+            if changes.removed.len() * 4 < self.prints.len() {
                 for &key in &changes.removed {
                     self.prints.remove(&key);
                     self.layout_memo.remove(key);
                     self.text_cache.remove(key);
                 }
             } else {
-                self.prune(owns);
                 self.prints.retain(|&key, _| tree.contains(key));
                 self.layout_memo.retain(|key| tree.contains(key));
                 self.text_cache.retain(|key| tree.contains(key));
@@ -570,43 +599,49 @@ impl Surface {
         // A collection that suspends its painting for a bulk edit stays
         // suspended until it is placed, and repaints once.
         let held = native::RedrawHold::begin();
-        for &(target, tab_owner) in &targets {
-            let (_, collection) =
-                self.sync_view(tree, target, tab_owner, deltas.get(&target), native_dirty)?;
-            let Some(view) = self.views.get(&target) else {
-                if self.remember_print(tree, target) {
+        {
+            let _span = work::span(work::Span::SyncView);
+            for &(target, tab_owner) in &targets {
+                let (_, collection) =
+                    self.sync_view(tree, target, tab_owner, deltas.get(&target), native_dirty)?;
+                let Some(view) = self.views.get(&target) else {
+                    if self.remember_print(tree, target) {
+                        moved.push(target);
+                    }
+                    continue;
+                };
+                default_button |= view.props.window_default;
+                if view.kind == Control::Image {
+                    pictures.insert(target);
+                }
+                // A collection is measured from its native control (row and
+                // header heights, tab pages, toolbar rows) and places its radio
+                // buttons, so one that read its rows again lays out again.
+                if self.remember_print(tree, target) || collection {
                     moved.push(target);
                 }
-                continue;
-            };
-            default_button |= view.props.window_default;
-            if view.kind == Control::Image {
-                pictures.insert(target);
-            }
-            // A collection is measured from its native control (row and
-            // header heights, tab pages, toolbar rows) and places its radio
-            // buttons, so one that read its rows again lays out again.
-            if self.remember_print(tree, target) || collection {
-                moved.push(target);
             }
         }
         // A packaged font resolved during the sync can reuse a handle.
         let relayout =
             font_relayout || status == StatusChange::Presence || native::font_epoch() != epoch;
 
-        if restyle {
-            self.restyle(tree)?;
-        } else {
-            if status == StatusChange::Presence {
-                self.style_status();
-            }
-            // A panel whose background changed restyles its subtree, so
-            // the targets inside it, such as a remounted panel's children,
-            // need no second visit.
-            let mut styled = HashSet::new();
-            for &(target, _) in &targets {
-                if !styled.contains(&target) {
-                    self.style_one(tree, target, &mut styled)?;
+        {
+            let _span = work::span(work::Span::Style);
+            if restyle {
+                self.restyle(tree)?;
+            } else {
+                if status == StatusChange::Presence {
+                    self.style_status();
+                }
+                // A panel whose background changed restyles its subtree, so
+                // the targets inside it, such as a remounted panel's children,
+                // need no second visit.
+                let mut styled = HashSet::new();
+                for &(target, _) in &targets {
+                    if !styled.contains(&target) {
+                        self.style_one(tree, target, &mut styled)?;
+                    }
                 }
             }
         }
@@ -634,7 +669,10 @@ impl Surface {
             self.arrange_status()?;
         }
         drop(held);
-        self.sync_ground()?;
+        {
+            let _span = work::span(work::Span::Ground);
+            self.sync_ground()?;
+        }
         drop(suspended);
         for key in pictures {
             self.refresh_picture(tree, key)?;
