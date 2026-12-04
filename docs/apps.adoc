@@ -228,9 +228,12 @@ Pass `{ zone: Utc, date: LongDate }` to choose both options explicitly.
 The returned date and time are presentation strings. Keep the original
 timestamps for storage and comparison. The formatting call returns
 `OutsideRange` for an unsupported calendar date, `TooLarge` for an
-oversized batch, and `Unavailable` or `Refused` if it cannot provide a
-result. Regional settings and monotonic requests report `Unavailable`
-or `Refused`.
+oversized batch, `Unavailable` when Windows cannot format the batch,
+`TimedOut` when Windows takes longer than 15 seconds, and `Refused`
+when the request was not admitted or the host could not run it.
+Regional settings report `Unavailable`, `TimedOut`, or `Refused` the
+same way. Monotonic requests answer on the UI thread and report only
+`Unavailable` or `Refused`.
 
 `System.secure_random(count)` draws up to 65,536 bytes from Windows CNG.
 Zero returns an empty list. Handle `TooLarge`, `Unavailable`, and

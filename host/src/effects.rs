@@ -567,9 +567,19 @@ pub(crate) fn accept_drops(window: HWND, accept: bool) {
 
 struct WorkOptions {
     timeout: u32,
-    timeout_tag: u16,
+    /// The answer delivered when `timeout` expires; unused without one.
+    timed_out: Vec<u8>,
     finish_on_cancel: bool,
     unavailable: Vec<u8>,
+}
+
+fn system_options(timeout: u32, failure: fn(u8) -> Vec<u8>) -> WorkOptions {
+    WorkOptions {
+        timeout,
+        timed_out: failure(system::TIMED_OUT),
+        finish_on_cancel: false,
+        unavailable: failure(system::REFUSED),
+    }
 }
 
 struct Queued {
@@ -667,7 +677,7 @@ struct Timer {
 
 struct Flight {
     cancelled: Arc<Stop>,
-    deadline: Option<(Instant, u16)>,
+    deadline: Option<(Instant, Vec<u8>)>,
     finish_on_cancel: bool,
     delivers: bool,
 }
@@ -930,8 +940,8 @@ impl Effects {
         });
         let mut timed_out = false;
         self.flights.retain(|&id, flight| {
-            if let Some((deadline, tag)) = flight.deadline
-                && now >= deadline
+            if let Some((deadline, answer)) = &mut flight.deadline
+                && now >= *deadline
             {
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
@@ -940,7 +950,7 @@ impl Effects {
                     note(id, kind, EffectEvent::TimedOut, 0, "timed-out");
                 }
                 if flight.delivers {
-                    answers.push((id, service_answer(true, tag, 0, &[])));
+                    answers.push((id, std::mem::take(answer)));
                 }
                 timed_out = true;
                 return false;
@@ -1124,7 +1134,7 @@ impl Effects {
         self.enqueue(id, options, Some(worker), Box::new(run));
     }
 
-    fn enqueue(&mut self, id: u32, options: WorkOptions, worker: Option<WorkerTask>, run: Job) {
+    fn enqueue(&mut self, id: u32, mut options: WorkOptions, worker: Option<WorkerTask>, run: Job) {
         // From here the job, not `answer`, reports how the request ends.
         let kind = match self.request.take() {
             Some((request, kind)) if request == id => kind,
@@ -1150,7 +1160,7 @@ impl Effects {
         let deadline = (options.timeout != 0).then(|| {
             (
                 Instant::now() + millis(options.timeout.min(MAX_TIMEOUT)),
-                options.timeout_tag,
+                std::mem::take(&mut options.timed_out),
             )
         });
         self.flights.insert(
@@ -1425,7 +1435,7 @@ impl Effects {
                 flight.delivers = false;
                 flight
                     .deadline
-                    .get_or_insert_with(|| (Instant::now() + millis(MAX_TIMEOUT), 7));
+                    .get_or_insert_with(|| (Instant::now() + millis(MAX_TIMEOUT), Vec::new()));
             } else {
                 // The slot frees now, even if the job's native call has not
                 // returned yet, so a queued job can start in its place. A
@@ -1522,7 +1532,7 @@ impl Effects {
                         id,
                         WorkOptions {
                             timeout: request.timeout,
-                            timeout_tag: 7,
+                            timed_out: service_answer(true, 7, 0, &[]),
                             finish_on_cancel: false,
                             unavailable: http::failure("HTTP worker unavailable"),
                         },
@@ -1600,7 +1610,7 @@ impl Effects {
                     id,
                     WorkOptions {
                         timeout: order.timeout,
-                        timeout_tag: 7,
+                        timed_out: service_answer(true, 7, 0, &[]),
                         finish_on_cancel: order.finish_on_cancel,
                         unavailable: service_answer(true, 11, 0, &[6]),
                     },
@@ -1616,7 +1626,7 @@ impl Effects {
                         id,
                         WorkOptions {
                             timeout: folders::TIMEOUT_MS,
-                            timeout_tag: 41,
+                            timed_out: service_answer(true, 41, 0, &[]),
                             finish_on_cancel: false,
                             unavailable: service_answer(true, 41, 0, &[]),
                         },
@@ -1646,7 +1656,7 @@ impl Effects {
                         id,
                         WorkOptions {
                             timeout: folders::TIMEOUT_MS,
-                            timeout_tag: error_tag,
+                            timed_out: service_answer(true, error_tag, 0, &[]),
                             finish_on_cancel: false,
                             unavailable,
                         },
@@ -1664,7 +1674,7 @@ impl Effects {
                         id,
                         WorkOptions {
                             timeout: folders::TIMEOUT_MS,
-                            timeout_tag: 52,
+                            timed_out: service_answer(true, 52, 0, &[]),
                             finish_on_cancel: false,
                             unavailable: service_answer(true, 52, 0, &[]),
                         },
@@ -1696,7 +1706,7 @@ impl Effects {
                     id,
                     WorkOptions {
                         timeout: 0,
-                        timeout_tag: 0,
+                        timed_out: Vec::new(),
                         finish_on_cancel: false,
                         unavailable: folder_write::error(
                             err_tag,
@@ -1716,7 +1726,7 @@ impl Effects {
                     id,
                     WorkOptions {
                         timeout: images::TIMEOUT_MS,
-                        timeout_tag: 7,
+                        timed_out: service_answer(true, 7, 0, &[]),
                         finish_on_cancel: false,
                         unavailable: images::error(5),
                     },
@@ -1753,7 +1763,7 @@ impl Effects {
                         ),
                     );
                 } else {
-                    self.system_request(id, system::TIMEOUT_MS, system::regional_settings);
+                    self.system_request(id, system::regional_failure, system::regional_settings);
                 }
             }
             44 => {
@@ -1776,10 +1786,12 @@ impl Effects {
                             };
                             self.answer(id, answer);
                         } else {
-                            self.system_request(id, system::TIMEOUT_MS, move || request.format());
+                            self.system_request(id, system::formatted_failure, move || {
+                                request.format()
+                            });
                         }
                     }
-                    None => self.answer(id, system::formatted_answer(3, &[])),
+                    None => self.answer(id, system::formatted_failure(system::TOO_LARGE)),
                 }
             }
             48 => {
@@ -1844,7 +1856,7 @@ impl Effects {
                     id,
                     WorkOptions {
                         timeout: bookmarks::OPEN_TIMEOUT_MS,
-                        timeout_tag: 58,
+                        timed_out: service_answer(true, 58, 0, &[]),
                         finish_on_cancel: false,
                         unavailable: bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
                     },
@@ -1885,7 +1897,7 @@ impl Effects {
                     id,
                     WorkOptions {
                         timeout: bookmarks::OPEN_TIMEOUT_MS,
-                        timeout_tag: 60,
+                        timed_out: service_answer(true, 60, 0, &[]),
                         finish_on_cancel: false,
                         unavailable: bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE),
                     },
@@ -1921,7 +1933,7 @@ impl Effects {
                     id,
                     WorkOptions {
                         timeout: bookmarks::OPEN_TIMEOUT_MS,
-                        timeout_tag: 62,
+                        timed_out: service_answer(true, 62, 0, &[]),
                         finish_on_cancel: false,
                         unavailable: bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE),
                     },
@@ -1947,7 +1959,7 @@ impl Effects {
                     id,
                     WorkOptions {
                         timeout: 0,
-                        timeout_tag: 0,
+                        timed_out: Vec::new(),
                         finish_on_cancel: false,
                         unavailable: service_answer(true, 13, 0, &[3]),
                     },
@@ -2023,7 +2035,7 @@ impl Effects {
                 id,
                 WorkOptions {
                     timeout: ENVIRONMENT_TIMEOUT_MS,
-                    timeout_tag: ENVIRONMENT_TIMED_OUT,
+                    timed_out: service_answer(true, ENVIRONMENT_TIMED_OUT, 0, &[]),
                     finish_on_cancel: false,
                     unavailable: service_answer(true, ENVIRONMENT_REFUSED, 0, &[]),
                 },
@@ -2032,22 +2044,18 @@ impl Effects {
         }
     }
 
+    /// Run a system service on the pool. `failure` frames the service's own
+    /// answer for a result code, so a timeout or a request the host could not
+    /// run reaches the app as that service's `TimedOut` or `Refused`.
     fn system_request(
         &mut self,
         id: u32,
-        timeout: u32,
+        failure: fn(u8) -> Vec<u8>,
         work: impl FnOnce() -> Vec<u8> + Send + 'static,
     ) {
         self.spawn(
             id,
-            WorkOptions {
-                timeout,
-                // System readers report any answer outside their own tag as
-                // Unavailable, so the empty generic tag 7 stands for both.
-                timeout_tag: 7,
-                finish_on_cancel: false,
-                unavailable: service_answer(true, 7, 0, &[]),
-            },
+            system_options(system::TIMEOUT_MS, failure),
             move |_, _| Outcome::Bytes(work()),
         );
     }
@@ -2467,7 +2475,7 @@ mod tests {
     fn work_options() -> WorkOptions {
         WorkOptions {
             timeout: 0,
-            timeout_tag: 7,
+            timed_out: service_answer(true, 7, 0, &[]),
             finish_on_cancel: false,
             unavailable: vec![11, 6],
         }
@@ -3293,6 +3301,35 @@ offset 100 60",
         let second = answers(&mut effects, &receive, 1);
         let snapshot = second.get(&2).unwrap();
         assert_eq!(snapshot[..4], [32, 1, ENVIRONMENT_SNAPSHOT as u8, 0]);
+    }
+
+    // System services once timed out or were refused with the empty generic
+    // tag 7, which their readers' catch-all reported as Unavailable.
+    #[test]
+    fn system_services_answer_timeouts_and_refusals_in_their_own_tags() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        let gate: Gate = Arc::default();
+        effects.spawn(
+            1,
+            system_options(1, system::regional_failure),
+            stalled(&gate, 1),
+        );
+        effects.spawn(
+            2,
+            system_options(1, system::formatted_failure),
+            stalled(&gate, 2),
+        );
+        let timed_out = answers(&mut effects, &receive, 2);
+        open(&gate);
+        assert_eq!(timed_out.get(&1), Some(&service_answer(true, 45, 0, &[5])));
+        assert_eq!(timed_out.get(&2), Some(&service_answer(true, 46, 0, &[5])));
+
+        effects.spawn(3, system_options(0, system::formatted_failure), |_, _| {
+            panic!("simulated system service panic")
+        });
+        let refused = answers(&mut effects, &receive, 1);
+        assert_eq!(refused.get(&3), Some(&service_answer(true, 46, 0, &[2])));
     }
 
     #[test]
