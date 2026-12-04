@@ -108,7 +108,11 @@ pub(crate) mod native {
                     crate::native::send_repaint(hwnd, PBM_SETMARQUEE, 1, 0);
                 }
                 if let NativeProgress::Position(pos) = next {
-                    crate::native::send_repaint(hwnd, PBM_SETPOS, pos as usize, 0);
+                    // ComCtl32 v6 `msctls_progress32` can trigger a synchronous
+                    // `WM_PAINT` inside `PBM_SETPOS`; defer it until after sync.
+                    crate::native::defer_paints_during(hwnd, || {
+                        crate::native::send_repaint(hwnd, PBM_SETPOS, pos as usize, 0);
+                    });
                 }
             }
             self.mode = next;

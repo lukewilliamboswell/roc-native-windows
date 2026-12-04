@@ -341,7 +341,10 @@ impl Control {
                 w!("COMBOBOX"),
                 WS_TABSTOP
                     | WS_VSCROLL
-                    | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+                    | (CBS_DROPDOWNLIST
+                        | CBS_NOINTEGRALHEIGHT
+                        | CBS_OWNERDRAWFIXED
+                        | CBS_HASSTRINGS) as u32,
             ),
             Self::ListBox => (
                 WS_EX_CLIENTEDGE,
@@ -1670,11 +1673,31 @@ impl Surface {
         Some((search.frame, search.clear))
     }
 
-    /// Show the palette's ground: ask DWM for a system material or keep a
-    /// shader backdrop baking, and key every control over it.
+    /// Apply the window ground and layer newly created controls while they are
+    /// still hidden (before `place` shows them). Setting `WS_EX_LAYERED` and
+    /// `SetLayeredWindowAttributes` on hidden `(0, 0)` HWNDs avoids synchronous
+    /// DWM conversion stalls (~1 ms per visible child) and prevents visible
+    /// controls such as `ComboBox` from painting synchronously inside
+    /// `SetLayeredWindowAttributes`.
+    pub(super) fn prepare_ground(&mut self, may_have_new_hwnds: bool) {
+        let ground = self.palette.ground();
+        let ground_changed = theme::ground::apply(self.window, ground);
+        let key = ground.map(|(_, key)| key);
+        let layered = key.is_some() || !self.cards.is_empty();
+        if (layered || self.ground_layered)
+            && (may_have_new_hwnds || ground_changed || layered != self.ground_layered)
+        {
+            theme::ground::layer_children(self.window, key);
+            self.ground_layered = layered;
+        }
+    }
+
+    /// Finish ground synchronization after `place` has arranged card sizes:
+    /// drive the window shader backdrop bake, sync shader cards, and refresh
+    /// card-keyed layering only when shader cards are present or just cleared.
     pub(super) fn sync_ground(&mut self) -> Result<()> {
         let ground = self.palette.ground();
-        theme::ground::apply(self.window, ground);
+        let ground_changed = theme::ground::apply(self.window, ground);
         if ground.is_some_and(|(material, _)| material == Material::Shader) {
             if self.bake.is_none() {
                 self.bake = Some(shader::backdrop()?);
@@ -1683,6 +1706,7 @@ impl Surface {
         } else if self.bake.take().is_some() {
             theme::ground::set_image(self.window, None);
         }
+        let had_cards = !self.cards.is_empty();
         let views = &self.views;
         self.cards.sync(
             |key| views.contains_key(&key),
@@ -1690,9 +1714,12 @@ impl Surface {
             self.palette.dark(),
             self.dpi,
         )?;
+        let has_cards = !self.cards.is_empty();
         let key = ground.map(|(_, key)| key);
-        let layered = key.is_some() || !self.cards.is_empty();
-        if layered || self.ground_layered {
+        let layered = key.is_some() || has_cards;
+        if (layered || self.ground_layered)
+            && (had_cards || has_cards || ground_changed || layered != self.ground_layered)
+        {
             theme::ground::layer_children(self.window, key);
             self.ground_layered = layered;
         }

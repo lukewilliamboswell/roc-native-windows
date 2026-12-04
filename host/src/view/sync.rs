@@ -432,6 +432,10 @@ impl Surface {
         self.check_default_button()?;
         self.raster_changes.clear();
         self.mounted = true;
+        {
+            let _span = work::span(work::Span::Ground);
+            self.prepare_ground(true);
+        }
         self.arrange(tree)?;
         drop(held);
         {
@@ -596,12 +600,14 @@ impl Surface {
         let epoch = native::font_epoch();
         let mut moved = Vec::new();
         let mut default_button = false;
+        let mut may_have_new_hwnds = status == StatusChange::Presence;
         // A collection that suspends its painting for a bulk edit stays
         // suspended until it is placed, and repaints once.
         let held = native::RedrawHold::begin();
         {
             let _span = work::span(work::Span::SyncView);
             for &(target, tab_owner) in &targets {
+                let existed = self.views.contains_key(&target);
                 let (_, collection) =
                     self.sync_view(tree, target, tab_owner, deltas.get(&target), native_dirty)?;
                 let Some(view) = self.views.get(&target) else {
@@ -610,6 +616,19 @@ impl Surface {
                     }
                     continue;
                 };
+                if !existed
+                    || matches!(
+                        view.kind,
+                        Control::RadioGroup
+                            | Control::InfoBar
+                            | Control::Expander
+                            | Control::SearchBox
+                            | Control::DatePicker
+                            | Control::TimePicker
+                    )
+                {
+                    may_have_new_hwnds = true;
+                }
                 default_button |= view.props.window_default;
                 if view.kind == Control::Image {
                     pictures.insert(target);
@@ -647,6 +666,10 @@ impl Surface {
         }
         if default_button {
             self.check_default_button()?;
+        }
+        {
+            let _span = work::span(work::Span::Ground);
+            self.prepare_ground(may_have_new_hwnds);
         }
 
         if relayout || !moved.is_empty() {

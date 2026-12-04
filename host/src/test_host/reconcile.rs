@@ -1177,10 +1177,11 @@ fn status_bar_update_defers_painting_out_of_sync() {
     work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 0)]);
 }
 
-// Mounting a new ComboBox with >8 options must not send WM_SETREDRAW(true)
-// (which would set WS_VISIBLE before arrange) or paint inside the sync.
+// Mounting a new ComboBox with >8 options suppresses per-item redraw during
+// insertion (one off/on pair, resumed after arrange) and never paints inside
+// the sync.
 #[test]
-fn mounting_large_combo_box_does_not_paint_or_toggle_redraw_inside_sync() {
+fn mounting_large_combo_box_does_not_paint_inside_sync() {
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(10, CONTENT, 0, "ui-vstack");
     });
@@ -1196,5 +1197,5 @@ fn mounting_large_combo_box_does_not_paint_or_toggle_redraw_inside_sync() {
                 .attr(opt, "label", Some(&format!("Carrier {i}")));
         }
     });
-    work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 0)]);
+    work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 2)]);
 }

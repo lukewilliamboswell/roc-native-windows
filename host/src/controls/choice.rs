@@ -435,11 +435,12 @@ impl Choices {
             }
         }
         // Suppress per-item repaints during bulk inserts/deletes. Inside a
-        // sync, `hold_redraw` keeps a visible control suspended until arrange
-        // finishes and leaves a newly created hidden control hidden (so
-        // `WM_SETREDRAW(true)` never prematurely sets `WS_VISIBLE` before
-        // arrange places it).
-        let held = bulk && crate::native::hold_redraw(hwnd);
+        // sync, a visible control is held by `hold_redraw`, and a newly created
+        // hidden control uses `hold_redraw_hidden` (so `WM_SETREDRAW(0)` avoids
+        // per-item recalculation during hundreds of inserts, while
+        // `WM_SETREDRAW(1)` waits until after `arrange` shows it).
+        let held =
+            bulk && (crate::native::hold_redraw_hidden(hwnd) || crate::native::hold_redraw(hwnd));
         let local_redraw = bulk && !held && crate::native::shown(hwnd);
         let _redraw = RedrawGuard(hwnd, local_redraw);
         if bulk {

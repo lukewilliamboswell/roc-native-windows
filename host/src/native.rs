@@ -377,6 +377,10 @@ thread_local! {
     /// without suspending `WM_SETREDRAW` (such as a `ComboBox` that calls
     /// `UpdateWindow` inside `WM_SIZE`).
     static DEFERRED_IN_HOLD: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    /// Newly created hidden windows whose redraw was disabled (`WM_SETREDRAW(0)`)
+    /// for bulk item insertion; re-enabled inside `defer_paints_during` once
+    /// `arrange` has shown them.
+    static HIDDEN_REDRAW_IN_HOLD: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static HOLDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -413,6 +417,15 @@ impl Drop for RedrawHold {
                 let flags = end_deferral(hwnd);
                 if flags != 0 && on_screen(hwnd) && !COVERED.with(std::cell::Cell::get) {
                     redraw(hwnd, RDW_INVALIDATE | flags);
+                }
+            }
+            for hwnd in HIDDEN_REDRAW_IN_HOLD.with(|list| std::mem::take(&mut *list.borrow_mut())) {
+                // SAFETY: Destroyed windows read as not a window and are skipped.
+                if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) } != 0
+                    && style_visible(hwnd)
+                {
+                    defer_paints_during(hwnd, || set_redraw(hwnd, true));
+                    invalidate(hwnd, false);
                 }
             }
         }
@@ -457,6 +470,29 @@ pub(crate) fn hold_redraw(hwnd: HWND) -> bool {
     set_redraw(hwnd, false);
     defer_paints(hwnd);
     HELD.with(|held| held.borrow_mut().push((hwnd, Some(was))));
+    true
+}
+
+/// Suppress per-item redraw/recalculation on a hidden control (such as a newly
+/// created `ComboBox` receiving hundreds of `CB_INSERTSTRING` items) during an
+/// active `RedrawHold`, and re-enable `WM_SETREDRAW(true)` cleanly inside
+/// `defer_paints_during` once `arrange` has shown it.
+pub(crate) fn hold_redraw_hidden(hwnd: HWND) -> bool {
+    if HOLDS.with(std::cell::Cell::get) == 0 || style_visible(hwnd) || held(hwnd) {
+        return false;
+    }
+    let fresh = HIDDEN_REDRAW_IN_HOLD.with(|list| {
+        let mut list = list.borrow_mut();
+        if list.contains(&hwnd) {
+            false
+        } else {
+            list.push(hwnd);
+            true
+        }
+    });
+    if fresh {
+        set_redraw(hwnd, false);
+    }
     true
 }
 
