@@ -65,8 +65,15 @@ try {
         $serverErrors = Join-Path $scratch.FullName 'serve-errors.log'
         $code = Invoke-Compiler 600 $repo @('build', 'scripts/serve.roc', "--output=$serverBinary")
         if ($code -ne 0) { throw 'Could not build the release preview server.' }
-        # Port 0 lets the server bind any free loopback port and print it.
-        $server = Start-Process -FilePath $serverBinary -ArgumentList '--port', '0', '.' -WorkingDirectory $release `
+        # A staged preview bakes its loopback URL (http://127.0.0.1:8000 for
+        # `release.roc --local`) into the launcher and its SHA-256 into the tool
+        # bundle, so the preview server must bind that exact port.
+        $launchers = @(Get-ChildItem -LiteralPath $release -File -Filter 'windows-*.roc')
+        if ($launchers.Count -ne 1) { throw "Expected one standalone launcher in $release." }
+        $stamped = Select-String -LiteralPath $launchers[0].FullName -Pattern 'release_launcher = "http://127\.0\.0\.1:(\d+)/' | Select-Object -First 1
+        if (!$stamped) { throw "Expected a 127.0.0.1 release_launcher URL in $($launchers[0].FullName)." }
+        $port = $stamped.Matches[0].Groups[1].Value
+        $server = Start-Process -FilePath $serverBinary -ArgumentList '--port', $port, '.' -WorkingDirectory $release `
             -WindowStyle Hidden -RedirectStandardOutput $serverLog -RedirectStandardError $serverErrors -PassThru
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         $served = $null
