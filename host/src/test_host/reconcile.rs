@@ -150,6 +150,7 @@ fn hue_change_invalidates_only_accent_controls() {
             .text(203, 202, 0, "Save");
     });
     host.resync();
+    host.show();
     let work = host.apply(|c| {
         c.attr(WINDOW, "appearance", Some(LIGHT_HUE));
     });
@@ -270,7 +271,7 @@ fn one_leaf_change_does_constant_work() {
                 works.insert((full, n), host.apply(change));
             }
         }
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             for ((full, n), work) in &works {
                 let mode = if *full { "full" } else { "incremental" };
                 eprintln!("{what}, {mode}, n={n}: {work}");
@@ -566,10 +567,10 @@ fn inserting_controls_keeps_the_fresh_mount_z_order() {
 
 // A scroll blits the client pixels and moves the children instead of
 // repainting them, so what it shows must equal a full repaint at the
-// new position. Screen pixels need a visible, unobscured window on an
-// interactive desktop, so it is ignored unless asked for.
+// new position. Screen pixels need a visible, foreground, unobscured
+// window on an interactive desktop, so it is ignored unless asked for.
 #[test]
-#[ignore = "needs a visible, unobscured window on an interactive desktop"]
+#[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
 fn scrolled_pixels_match_a_full_repaint() {
     let mut host = TestHost::mount(LIGHT, |c| {
         column(c, 60);
@@ -577,7 +578,7 @@ fn scrolled_pixels_match_a_full_repaint() {
             .attr(400, "text", Some("Ready"));
     });
     host.resync();
-    host.show();
+    host.show_in_front();
     host.repaint();
     for step in 0..6 {
         assert_eq!(host.scroll_line().get(Op::ScrollWindow), 1);
@@ -809,8 +810,8 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
         }
     };
 
-    let assets = std::env::temp_dir().join(format!("roc-app-font-{}", std::process::id()));
-    std::fs::create_dir_all(&assets).unwrap();
+    let scratch = Scratch::new("app-font");
+    let assets = scratch.path().to_owned();
     std::fs::write(assets.join("sans.ttf"), SANS).unwrap();
     std::fs::write(assets.join("mono.ttf"), MONO).unwrap();
 
@@ -924,7 +925,7 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
 
     drop(host);
     drop(reference);
-    let _ = std::fs::remove_dir_all(assets);
+    scratch.remove();
 }
 
 #[test]
@@ -1125,4 +1126,76 @@ fn borderless_drop_target_has_zero_inset_and_matches_fresh_mount() {
         incremental.surface().placements(),
         fresh_borderless.surface().placements()
     );
+}
+
+// Restyling a panel that holds a collection (such as a list view with
+// hundreds of row/cell DOM nodes) must not walk into the collection's
+// data children, which have no native HWNDs in `self.views`.
+#[test]
+fn panel_restyle_skips_collection_subtree_nodes() {
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(10, CONTENT, 0, "ui-panel")
+            .attr(10, "surface", Some("transparent"))
+            .element(11, 10, 0, "ui-list-view")
+            .attr(11, "label", Some("Rows"))
+            .element(12, 11, 0, "ui-list-column")
+            .attr(12, "list-key", Some("name"))
+            .attr(12, "heading", Some("Name"));
+        for row in 0..50u32 {
+            let row_id = 100 + row * 3;
+            c.element(row_id, 11, 0, "ui-list-row")
+                .attr(row_id, "list-key", Some(&format!("r{row}")))
+                .element(row_id + 1, row_id, 0, "ui-list-cell")
+                .attr(row_id + 1, "list-key", Some("name"))
+                .text(row_id + 2, row_id + 1, 0, &format!("Row {row}"));
+        }
+    });
+    host.resync();
+    let work = host.apply(|c| {
+        c.attr(10, "surface", Some("elevated"));
+    });
+    work.at_most(&[(Op::StyleVisit, 4)]);
+}
+
+// Updating the status bar must not trigger a synchronous WM_PAINT inside the
+// sync (`msctls_statusbar32` calls `UpdateWindow` inside `SB_SETTEXTW`).
+#[test]
+fn status_bar_update_defers_painting_out_of_sync() {
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(10, WINDOW, 0, "ui-status-bar")
+            .attr(10, "text", Some("Idle"))
+            .element(11, 10, 0, "ui-status-part")
+            .attr(11, "text", Some("0 items"))
+            .attr(11, "width", Some("120"));
+    });
+    host.show();
+    host.repaint();
+    let work = host.apply(|c| {
+        c.attr(10, "text", Some("Scanning 5/31..."))
+            .attr(11, "text", Some("5 items"));
+    });
+    work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 0)]);
+}
+
+// Mounting a new ComboBox with >8 options suppresses per-item redraw during
+// insertion (one off/on pair, resumed after arrange) and never paints inside
+// the sync.
+#[test]
+fn mounting_large_combo_box_does_not_paint_inside_sync() {
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(10, CONTENT, 0, "ui-vstack");
+    });
+    host.show();
+    host.repaint();
+    let work = host.apply(|c| {
+        c.element(20, 10, 0, "ui-combo-box")
+            .attr(20, "label", Some("Carrier"));
+        for i in 0..20u32 {
+            let opt = 100 + i;
+            c.element(opt, 20, 0, "ui-choice")
+                .attr(opt, "key", Some(&format!("c{i}")))
+                .attr(opt, "label", Some(&format!("Carrier {i}")));
+        }
+    });
+    work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 2)]);
 }

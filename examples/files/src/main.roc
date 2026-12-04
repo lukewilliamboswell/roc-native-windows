@@ -651,8 +651,8 @@ group_nodes = |queue| {
 			if (types.contains(extension)) types else types.append(extension)
 		},
 	)
-	roots = extensions.map(|extension| Win.Ui.TreeNode.{ key: group_key(extension), label: group_title(queue, extension), parent: Root })
-	leaves = entries.map(|item| Win.Ui.TreeNode.{ key: item.key, label: item.file.name(), parent: ChildOf(group_key(file_type(item.file))) })
+	roots = extensions.map(|extension| Win.Ui.TreeNode.{ key: group_key(extension), label: group_title(queue, extension), parent: Root, icon: IconGlyph(Folder) })
+	leaves = entries.map(|item| Win.Ui.TreeNode.{ key: item.key, label: item.file.name(), parent: ChildOf(group_key(file_type(item.file))), icon: IconGlyph(File) })
 	roots.concat(leaves)
 }
 
@@ -728,7 +728,7 @@ receive_folder = |choice| match choice {
 	FolderRefused(_) => [clear_folder, cells.pick_status.set("Could not open the selected folder.")]
 }
 
-folder_listed : U64, FolderRequest, Try(Win.Files.FolderListing, Win.Files.FolderFailure) -> List(Engine.Write(_))
+folder_listed : U64, FolderRequest, Try(Win.Files.FolderListing, Win.Files.FolderListError) -> List(Engine.Write(_))
 folder_listed = |base, request, answer| match (request.selected, answer) {
 	(ReadFolder(folder), Ok({ files, completeness })) => {
 		name = folder.name()
@@ -739,7 +739,9 @@ folder_listed = |base, request, answer| match (request.selected, answer) {
 		}
 		[cells.pick_status.set(status)].concat(set_queue(base, files, Clear))
 	}
-	(ReadFolder(_), Err(_)) => [cells.pick_status.set("Could not read the selected folder.")]
+	(ReadFolder(_), Err(Unavailable)) => [cells.pick_status.set("Could not read the selected folder.")]
+	(ReadFolder(_), Err(TimedOut)) => [cells.pick_status.set("Reading the selected folder took too long.")]
+	(ReadFolder(_), Err(Refused)) => [cells.pick_status.set("The folder could not be read right now. Try again.")]
 	(NoFolder, _) => []
 }
 

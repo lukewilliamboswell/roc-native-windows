@@ -179,41 +179,36 @@ FileInternal := [].{
 
 	## A file a task's job is writing (`Files.build!`): private to the job,
 	## which appends to it and then finishes it into an immutable [File].
+	## A builder holds at most 64 MiB, whatever else the job writes.
 	Builder :: { handle : Box(U64), name : Str, mime : Str, effects : JobEffects }.{
 
-		## Append a copy of `bytes`. `TooLarge` when the bytes this job has
-		## appended to its builders would exceed the host's output budget.
-		append! : Builder, List(U8) => Try({}, [TooLarge])
-		append! = |b, bytes| match (b.effects.append!)(Box.unbox(b.handle), bytes) {
-			0 => Ok({})
-			1 => Err(TooLarge)
-			status => builder_refused(b, "append!", status)
-		}
+		## Append a copy of `bytes`. `TooLarge` when that would take the
+		## builder past its bound; nothing was appended.
+		append! : Builder, List(U8) => Try({}, [TooLarge(BuildLimit)])
+		append! = |b, bytes| append_answer(|{}| "Builder.append! on \"${b.name}\"", (b.effects.append!)(Box.unbox(b.handle), bytes))
 
-		## Append a file the job holds, or a range of one, by reference without
-		## copying its bytes.
-		append_file! : Builder, File => {}
+		## Append a copy of a file the job holds, or of a range of one.
+		## `TooLarge` when that would take the builder past its bound,
+		## checked before reading; `Unreadable` when the file changed or went
+		## away, as `File.read!` answers it. Either way nothing was appended.
+		append_file! : Builder, File => Try({}, [TooLarge(BuildLimit), Unreadable])
 		append_file! = |b, f| {
-			{ start, len, blob, .. } = f
-			token = blob.token()
-			match (b.effects.append_file!)(Box.unbox(b.handle), token, start, len) {
-				0 => {}
-				status => builder_refused(b, "append_file!", status)
-			}
+			what = |{}| "Builder.append_file! on \"${b.name}\""
+			token = job_token(f, what)
+			append_file_answer(what, (b.effects.append_file!)(Box.unbox(b.handle), token, f.start, f.len))
 		}
 
 		## Finish the builder into an immutable file holding everything
-		## appended, in order. Finishing twice is a contract error.
-		finish! : Builder => File
+		## appended, in order. `Unwritable` when the file could not be
+		## written out (a full disk, say); the builder then stays open, so
+		## finishing it again may succeed. A finished builder takes nothing
+		## more: appending to it, or finishing it again, is a contract error.
+		finish! : Builder => Try(File, [Unwritable(WriteProblem)])
 		finish! = |b| {
-			handle = (b.effects.mint!)()
-			token = Box.unbox(handle)
-			match (b.effects.finish!)(Box.unbox(b.handle), token) {
-				0 => {}
-				status => builder_refused(b, "finish!", status)
-			}
+			token = Box.unbox(b.handle)
+			finish_answer(|{}| "Builder.finish! on \"${b.name}\"", (b.effects.finish!)(token))?
 			size = (b.effects.size!)(token)
-			{ blob: EngineHost.handle_from_box(handle), name: b.name, mime: b.mime, size, start: 0, len: size, reach: InJob(b.effects) }
+			Ok({ blob: EngineHost.handle_from_box(b.handle), name: b.name, mime: b.mime, size, start: 0, len: size, reach: InJob(b.effects) })
 		}
 	}
 
@@ -221,8 +216,30 @@ FileInternal := [].{
 	## type (`Auto` or explicit), and what it starts with (`Empty` or `From(file)`).
 	BuildProps := { name : Str, mime : [Auto, Mime(Str)] ?? Auto, start_from : [Empty, From(File)] ?? Empty }
 
+	## How far a builder would go: its bound in bytes (`limit`), the bytes
+	## it holds (`size`, 0 for one being opened) and the bytes the refused
+	## call would have added (`adding`).
+	BuildLimit : { limit : U64, size : U64, adding : U64 }
+
+	## Why a finished builder could not be written out: the disk is full,
+	## access to the temporary folder was denied, or another Windows error
+	## (its code, 0 when there is none).
+	WriteProblem : [DiskFull, AccessDenied, Other(U32)]
+
+	## Every reason a builder operation answers instead of doing it. Each
+	## operation answers some of these, and says which.
+	##
+	## - `TooLarge`: the builder would pass its bound (`Files.build!` from a
+	##   larger file, `append!`, `append_file!`);
+	## - `Unreadable`: the file being copied changed or went away
+	##   (`Files.build!`, `append_file!`);
+	## - `TooManyHandles`: the job holds as many handles as it may, its
+	##   input files included (`Files.build!`);
+	## - `Unwritable`: the finished file could not be written (`finish!`).
+	BuildError : [TooLarge(BuildLimit), Unreadable, TooManyHandles({ limit : U64 }), Unwritable(WriteProblem)]
+
 	## Open a builder with the job's hosted effects.
-	open_builder! : JobEffects, BuildProps => Builder
+	open_builder! : JobEffects, BuildProps => Try(Builder, [TooLarge(BuildLimit), Unreadable, TooManyHandles({ limit : U64 })])
 	open_builder! = |effects, props| {
 		{ name: called, mime: wanted, start_from } = props
 		type = match (wanted, start_from) {
@@ -230,23 +247,20 @@ FileInternal := [].{
 			(Auto, From(source)) => source.mime
 			(Auto, Empty) => ""
 		}
+		what = |{}| "Files.build! of \"${called}\""
 		handle = (effects.mint!)()
 		token = Box.unbox(handle)
-		status = match start_from {
+		answer = match start_from {
 			Empty => (effects.open!)(token, called.to_utf8(), type.to_utf8(), 0, 0, 0)
-			From(source) => {
-				{ start, len, blob, .. } = source
-				from = blob.token()
-				(effects.open!)(token, called.to_utf8(), type.to_utf8(), from, start, len)
-			}
+			From(source) => (effects.open!)(token, called.to_utf8(), type.to_utf8(), job_token(source, what), source.start, source.len)
 		}
-		if status != 0 {
-			crash "internal: the host could not open a builder (status ${status.to_str()})"
-		}
-		{ handle, name: called, mime: type, effects }
+		open_answer(what, answer)?
+		Ok({ handle, name: called, mime: type, effects })
 	}
 
 	## File operation errors, taken as values by the app or worker task.
+	## `Unavailable`: Windows could not supply the result. `Refused`: the
+	## request was not admitted or the host could not run it.
 	FileError : [Unreadable, TooLarge, InvalidUtf8, Unavailable, Refused, OutsideFile]
 
 	## Caps the bytes a read accepts, independent of the host ceiling.
@@ -273,10 +287,10 @@ FileInternal := [].{
 		read! : U64, U64, U64 => List(U8),
 		size! : U64 => U64,
 		mint! : () => Box(U64),
-		open! : U64, List(U8), List(U8), U64, U64, U64 => U8,
-		append! : U64, List(U8) => U8,
-		append_file! : U64, U64, U64, U64 => U8,
-		finish! : U64, U64 => U8,
+		open! : U64, List(U8), List(U8), U64, U64, U64 => List(U8),
+		append! : U64, List(U8) => List(U8),
+		append_file! : U64, U64, U64, U64 => List(U8),
+		finish! : U64 => List(U8),
 	}
 
 	## The attachment scope preserves the receiving instance's authority and metadata.
@@ -494,6 +508,7 @@ file_answer = |expected, decode| |outcome| match outcome {
 	Answered({ tag: 13, payload: [1], handles: [] }) => Err(Unreadable)
 	Answered({ tag: 13, payload: [2], handles: [] }) => Err(TooLarge)
 	Answered({ tag: 13, payload: [3], handles: [] }) => Err(Unavailable)
+	Answered({ tag: 13, payload: [4], handles: [] }) => Err(Refused)
 	Answered({ tag, payload, handles: [] }) if tag == expected => decode(payload)
 	_ => bad_answer("wrong outcome for a file read")
 }
@@ -507,12 +522,86 @@ read_within! = |file, start, len| match file.reach {
 	OnHost => crash "contract: File.read! on \"${file.name}\" outside a worker job"
 }
 
-builder_refused : FileInternal.Builder, Str, U8 -> a
-builder_refused = |b, what, status| {
-	if status == 3 {
-		crash "contract: Builder.${what} on \"${b.name}\", a builder that outlived the call that opened it; a builder never leaves its job, so keep the file it finishes instead"
+## What a builder effect answered: done, a refusal the job handles, a
+## contract violation (its code), or bytes the host never sends.
+BuilderAnswer : [Done, Refused(FileInternal.BuildError), Violated(U8), Garbled(List(U8))]
+
+## Decode a builder effect's answer (`Hosted.roc` documents the layout).
+builder_answer : List(U8) -> BuilderAnswer
+builder_answer = |answer| {
+	limit = |at| ServiceWire.get_u64(answer, at) ?? 0
+	match answer {
+		[] => Done
+		[1, ..] if answer.len() == 25 => Refused(TooLarge({ limit: limit(1), size: limit(9), adding: limit(17) }))
+		[2] => Refused(Unreadable)
+		[3, ..] if answer.len() == 9 => Refused(TooManyHandles({ limit: limit(1) }))
+		[4, problem, ..] if answer.len() == 6 => {
+			code = ServiceWire.get_u32(answer, 2) ?? 0
+			match problem {
+				1 => Refused(Unwritable(DiskFull))
+				2 => Refused(Unwritable(AccessDenied))
+				3 => Refused(Unwritable(Other(code)))
+				_ => Garbled(answer)
+			}
+		}
+		[code] if code >= 16 => Violated(code)
+		_ => Garbled(answer)
 	}
-	crash "contract: Builder.${what} on \"${b.name}\" after it was finished"
+}
+
+## What `open!` answered `Files.build!`: the refusals it passes on. Each of
+## these takes the name of its call, for a crash.
+open_answer : ({} -> Str), List(U8) -> Try({}, [TooLarge(FileInternal.BuildLimit), Unreadable, TooManyHandles({ limit : U64 })])
+open_answer = |what, answer| match builder_answer(answer) {
+	Done => Ok({})
+	Refused(TooLarge(limit)) => Err(TooLarge(limit))
+	Refused(Unreadable) => Err(Unreadable)
+	Refused(TooManyHandles(limit)) => Err(TooManyHandles(limit))
+	other => builder_fault(what, other)
+}
+
+## What `append!` answered: the refusals it passes on.
+append_answer : ({} -> Str), List(U8) -> Try({}, [TooLarge(FileInternal.BuildLimit)])
+append_answer = |what, answer| match builder_answer(answer) {
+	Done => Ok({})
+	Refused(TooLarge(limit)) => Err(TooLarge(limit))
+	other => builder_fault(what, other)
+}
+
+## What `append_file!` answered: the refusals it passes on.
+append_file_answer : ({} -> Str), List(U8) -> Try({}, [TooLarge(FileInternal.BuildLimit), Unreadable])
+append_file_answer = |what, answer| match builder_answer(answer) {
+	Done => Ok({})
+	Refused(TooLarge(limit)) => Err(TooLarge(limit))
+	Refused(Unreadable) => Err(Unreadable)
+	other => builder_fault(what, other)
+}
+
+## What `finish!` answered: the refusals it passes on.
+finish_answer : ({} -> Str), List(U8) -> Try({}, [Unwritable(FileInternal.WriteProblem)])
+finish_answer = |what, answer| match builder_answer(answer) {
+	Done => Ok({})
+	Refused(Unwritable(problem)) => Err(Unwritable(problem))
+	other => builder_fault(what, other)
+}
+
+## The token of a file a job holds, for a builder effect that copies it.
+job_token : FileInternal.File, ({} -> Str) -> U64
+job_token = |file, what| match file.reach {
+	InJob(_) => file.blob.token()
+	OnHost => crash "contract: ${what({})} copies \"${file.name}\", a file outside a worker job"
+}
+
+## Crash for a builder answer the call `describe` names does not return.
+builder_fault : ({} -> Str), BuilderAnswer -> a
+builder_fault = |describe, answer| {
+	what = describe({})
+	match answer {
+		Violated(17) => crash "contract: ${what} after it was finished"
+		Violated(18) => crash "contract: ${what}, a builder from an earlier job; a builder never leaves the job that opened it, so keep the file it finishes instead"
+		Violated(19) => crash "contract: ${what} copies a file from an earlier job; a job's files are released when it ends"
+		other => crash "internal: ${what}: the host answered ${Str.inspect(other)}"
+	}
 }
 
 ## A file's spans cover it in order, the last one shorter; a range's spans are
@@ -548,10 +637,10 @@ expect {
 		read!: |_, _, len| List.repeat(7, len),
 		size!: |_| 0,
 		mint!: || Box.box(0),
-		open!: |_, _, _, _, _, _| 0,
-		append!: |_, _| 0,
-		append_file!: |_, _, _, _| 0,
-		finish!: |_, _| 0,
+		open!: |_, _, _, _, _, _| [],
+		append!: |_, _| [],
+		append_file!: |_, _, _, _| [],
+		finish!: |_| [],
 	}
 	parts = { name: "a.txt", mime: "text/plain", size: 9, start: 2, len: 5 }
 	in_job = FileInternal.placed_file(FileInternal.job_files([Box.box(16842755.U64)], effects).first() ?? crash "one file", parts) ?? crash "in range"
@@ -574,4 +663,45 @@ expect {
 		FileInternal.decode_snapshot_list(list, []).is_err(),
 		FileInternal.decode_snapshot_list(list.append(0), [blob]).is_err(),
 	] == List.repeat(True, 6)
+}
+
+## File task failures decode to their own result, a host refusal included.
+expect {
+	read = file_answer(16, |bytes| Ok(bytes))
+	[1, 2, 3, 4].map(|code| read(Answered({ tag: 13, payload: [code], handles: [] })))
+		== [Err(Unreadable), Err(TooLarge), Err(Unavailable), Err(Refused)]
+		and read(Refused) == Err(Refused)
+		and read(Answered({ tag: 16, payload: [7], handles: [] })) == Ok([7])
+}
+
+## Builder answers decode to what a job handles, payloads included, and
+## each operation passes on exactly the refusals it documents.
+expect {
+	too_large = ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([1], 67108864), 10), 7)
+	over = TooLarge({ limit: 67108864, size: 10, adding: 7 })
+	handles = ServiceWire.put_u64([3], 64)
+	disk_full = ServiceWire.put_u32([4, 1], 112)
+	[
+		builder_answer([]) == Done,
+		builder_answer(too_large) == Refused(over),
+		builder_answer([2]) == Refused(Unreadable),
+		builder_answer(handles) == Refused(TooManyHandles({ limit: 64 })),
+		builder_answer(disk_full) == Refused(Unwritable(DiskFull)),
+		builder_answer(ServiceWire.put_u32([4, 2], 5)) == Refused(Unwritable(AccessDenied)),
+		builder_answer(ServiceWire.put_u32([4, 3], 21)) == Refused(Unwritable(Other(21))),
+		builder_answer([17]) == Violated(17),
+		builder_answer([1, 0]) == Garbled([1, 0]),
+		builder_answer([4, 9, 0, 0, 0, 0]) == Garbled([4, 9, 0, 0, 0, 0]),
+		open_answer(|{}| "open", []) == Ok({}),
+		open_answer(|{}| "open", too_large) == Err(over),
+		open_answer(|{}| "open", [2]) == Err(Unreadable),
+		open_answer(|{}| "open", handles) == Err(TooManyHandles({ limit: 64 })),
+		append_answer(|{}| "append", []) == Ok({}),
+		append_answer(|{}| "append", too_large) == Err(over),
+		append_file_answer(|{}| "append_file", []) == Ok({}),
+		append_file_answer(|{}| "append_file", too_large) == Err(over),
+		append_file_answer(|{}| "append_file", [2]) == Err(Unreadable),
+		finish_answer(|{}| "finish", []) == Ok({}),
+		finish_answer(|{}| "finish", disk_full) == Err(Unwritable(DiskFull)),
+	] == List.repeat(True, 21)
 }

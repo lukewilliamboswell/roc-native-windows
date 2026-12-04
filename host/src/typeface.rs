@@ -551,8 +551,8 @@ mod tests {
 
     #[test]
     fn verifies_private_file_identity_across_logical_fonts_and_caption_fallback() {
-        let assets = std::env::temp_dir().join(format!("roc-fonts-{}", std::process::id()));
-        std::fs::create_dir_all(&assets).unwrap();
+        let scratch = crate::test_host::Scratch::new("fonts");
+        let assets = scratch.path().to_owned();
         for (name, bytes) in [
             ("sans.ttf", SANS),
             ("mono.ttf", MONO),
@@ -620,7 +620,7 @@ mod tests {
         drop(larger);
         drop(loaded);
         assert!(private_face.upgrade().is_none());
-        std::fs::remove_dir_all(assets).unwrap();
+        scratch.remove();
     }
 
     // paint-4 / reconcile-8: every Text with a packaged font reopened the
@@ -629,8 +629,8 @@ mod tests {
     // Now one font per (asset, face, metrics), shared by all of them.
     #[test]
     fn texts_sharing_a_packaged_font_open_and_verify_it_once() {
-        let assets = std::env::temp_dir().join(format!("roc-font-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&assets).unwrap();
+        let scratch = crate::test_host::Scratch::new("font-cache");
+        let assets = scratch.path().to_owned();
         std::fs::write(assets.join("sans.ttf"), SANS).unwrap();
         let window = unsafe { GetDesktopWindow() };
         let mut loaded = Registrations::default();
@@ -659,6 +659,6 @@ mod tests {
         assert_eq!(again.get(crate::work::Op::CreateFont), 1);
         drop(scaled);
         drop(loaded);
-        std::fs::remove_dir_all(assets).unwrap();
+        scratch.remove();
     }
 }

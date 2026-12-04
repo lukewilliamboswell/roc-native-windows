@@ -21,6 +21,6 @@ Effects := [].{
 		open!: |token, name, mime, from, start, len| Hosted.open!(token, name, mime, from, start, len),
 		append!: |token, bytes| Hosted.append!(token, bytes),
 		append_file!: |token, file, start, len| Hosted.append_file!(token, file, start, len),
-		finish!: |token, file| Hosted.finish!(token, file),
+		finish!: |token| Hosted.finish!(token),
 	}
 }

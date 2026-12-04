@@ -4,8 +4,18 @@ import ServiceWire
 
 ## Native Windows clocks, regional presentation, and secure entropy.
 System := [].{
+
+	## `Unavailable`: Windows could not supply the value. `Refused`: the request
+	## was not admitted or the host could not run it.
 	Failure : [Unavailable, Refused]
-	FormatFailure : [Unavailable, Refused, TooLarge, OutsideRange]
+
+	## Regional settings run off the UI thread; `TimedOut` means Windows took
+	## longer than 15 seconds to answer.
+	RegionalFailure : [Unavailable, Refused, TimedOut]
+
+	## Formatting runs off the UI thread; `TimedOut` means Windows took longer
+	## than 15 seconds to answer.
+	FormatFailure : [Unavailable, Refused, TimedOut, TooLarge, OutsideRange]
 	RandomFailure : [Unavailable, Refused, TooLarge]
 
 	## An elapsed-time mark valid within the current app process.
@@ -36,7 +46,7 @@ System := [].{
 	)
 
 	## Read Windows' current user format locale and time zone name.
-	regional_settings : {} -> Engine.Ask(RegionalSettings, Failure)
+	regional_settings : {} -> Engine.Ask(RegionalSettings, RegionalFailure)
 	regional_settings = |_| EngineHost.service_ask(
 		{
 			kind: regional_kind,
@@ -103,23 +113,20 @@ one_shot_policy = { dispose: Cancel, supersede: Cancel, keep_current: Allow, del
 read_monotonic : EngineHost.ServiceOutcome -> Try(System.Mark, System.Failure)
 read_monotonic = |outcome| match outcome {
 	Answered({ tag: 44, payload: [0, .. as rest], handles: [] }) if rest.len() == 8 =>
-		match ServiceWire.get_u64(rest, 0) {
-			Ok(ticks) => Ok(System.Mark.(ticks))
-			Err(_) => Err(Unavailable)
-		}
+		Ok(System.Mark.(ServiceWire.get_u64(rest, 0) ?? crash "contract: malformed monotonic result"))
+	Answered({ tag: 44, payload: [1], handles: [] }) => Err(Unavailable)
 	Answered({ tag: 44, payload: [2], handles: [] }) | Refused => Err(Refused)
-	_ => Err(Unavailable)
+	_ => crash "contract: monotonic clock received an unrelated result"
 }
 
-read_regional : EngineHost.ServiceOutcome -> Try(System.RegionalSettings, System.Failure)
+read_regional : EngineHost.ServiceOutcome -> Try(System.RegionalSettings, System.RegionalFailure)
 read_regional = |outcome| match outcome {
 	Answered({ tag: 45, payload: [0, .. as rest], handles: [] }) =>
-		match decode_regional(rest) {
-			Ok(settings) => Ok(settings)
-			Err(_) => Err(Unavailable)
-		}
+		Ok(decode_regional(rest) ?? crash "contract: malformed regional settings result")
+	Answered({ tag: 45, payload: [1], handles: [] }) => Err(Unavailable)
 	Answered({ tag: 45, payload: [2], handles: [] }) | Refused => Err(Refused)
-	_ => Err(Unavailable)
+	Answered({ tag: 45, payload: [5], handles: [] }) => Err(TimedOut)
+	_ => crash "contract: regional settings received an unrelated result"
 }
 
 decode_regional : List(U8) -> Try(System.RegionalSettings, Str)
@@ -136,13 +143,12 @@ read_formatted_times : EngineHost.ServiceOutcome -> Try(List(System.FormattedTim
 read_formatted_times = |outcome| match outcome {
 	LocalRefused([3]) | Answered({ tag: 46, payload: [3], handles: [] }) => Err(TooLarge)
 	Answered({ tag: 46, payload: [0, .. as rest], handles: [] }) =>
-		match decode_formatted_times(rest) {
-			Ok(parts) => Ok(parts)
-			Err(_) => Err(Unavailable)
-		}
+		Ok(decode_formatted_times(rest) ?? crash "contract: malformed formatted timestamps result")
+	Answered({ tag: 46, payload: [1], handles: [] }) => Err(Unavailable)
 	Answered({ tag: 46, payload: [2], handles: [] }) | Refused => Err(Refused)
 	Answered({ tag: 46, payload: [4], handles: [] }) => Err(OutsideRange)
-	_ => Err(Unavailable)
+	Answered({ tag: 46, payload: [5], handles: [] }) => Err(TimedOut)
+	_ => crash "contract: timestamp formatting received an unrelated result"
 }
 
 decode_formatted_times : List(U8) -> Try(List(System.FormattedTime), Str)
@@ -167,7 +173,8 @@ read_random = |outcome| match outcome {
 	Answered({ tag: 28, payload, handles: [] }) => Ok(payload)
 	LocalRefused([2]) | Answered({ tag: 30, payload: [2], handles: [] }) => Err(TooLarge)
 	Refused | Answered({ tag: 30, payload: [5], handles: [] }) => Err(Refused)
-	_ => Err(Unavailable)
+	Answered({ tag: 30, payload: [1], handles: [] }) | Answered({ tag: 30, payload: [6], handles: [] }) => Err(Unavailable)
+	_ => crash "contract: secure random received an unrelated result"
 }
 
 expect System.Mark.elapsed_ms_since(System.Mark.(12), System.Mark.(3)) == Ok(9)
@@ -176,3 +183,14 @@ expect System.Mark.elapsed_ms_since(System.Mark.(3), System.Mark.(12)) == Err(Ou
 expect read_monotonic(Answered({ tag: 44, payload: ServiceWire.put_u64([0], 98765), handles: [] })) == Ok(System.Mark.(98765))
 expect read_regional(Answered({ tag: 45, payload: ServiceWire.put_str(ServiceWire.put_str([0], "en-AU"), "AUS Eastern Standard Time"), handles: [] })) == Ok({ format_locale: "en-AU", zone: WindowsZone("AUS Eastern Standard Time") })
 expect read_formatted_times(Answered({ tag: 46, payload: ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u32([0], 1), "1/12/2026"), "9:30 AM"), handles: [] })) == Ok([{ date: "1/12/2026", time: "9:30 AM" }])
+
+## Failures decode to the case the host reported, including timeouts.
+expect {
+	answer = |tag, code| Answered({ tag, payload: [code], handles: [] })
+	regional = [1, 2, 5].map(|code| read_regional(answer(45, code)))
+	formatted = [1, 2, 3, 4, 5].map(|code| read_formatted_times(answer(46, code)))
+	regional == [Err(Unavailable), Err(Refused), Err(TimedOut)]
+		and formatted == [Err(Unavailable), Err(Refused), Err(TooLarge), Err(OutsideRange), Err(TimedOut)]
+		and read_monotonic(answer(44, 1)) == Err(Unavailable)
+		and [1, 2, 5, 6].map(|code| read_random(answer(30, code))) == [Err(Unavailable), Err(TooLarge), Err(Refused), Err(Unavailable)]
+}

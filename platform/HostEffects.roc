@@ -23,12 +23,14 @@ HostEffects := [].{
 		ask(1, payload, { disposal: Keep, delivery: OneShotWithProgress }, ServiceWire.http_answer)
 	}
 
-	## Sample the wall clock once after the requested delay.
-	timer : U32 -> Engine.Ask(I64, [Refused])
+	## Sample the wall clock once after the requested delay. `Unavailable`
+	## means Windows reported a wall clock outside signed Unix milliseconds.
+	timer : U32 -> Engine.Ask(I64, [Refused, Unavailable])
 	timer = |delay| clock(3, delay, OneShot)
 
-	## Sample the wall clock each time the live interval fires.
-	interval : U32 -> Engine.Ask(I64, [Refused])
+	## Sample the wall clock each time the live interval fires. A tick whose
+	## wall clock cannot be read delivers `Unavailable`; the interval keeps running.
+	interval : U32 -> Engine.Ask(I64, [Refused, Unavailable])
 	interval = |delay| clock(4, delay, Subscription)
 
 	## Read one local or session storage value, preserving empty strings.
@@ -71,7 +73,7 @@ ask = |kind, payload, { disposal, delivery }, read| EngineHost.service_ask(
 text_command : U16, Str -> Engine.Command
 text_command = |kind, value| EngineHost.service_command({ kind, payload: ServiceWire.put_str([], value), handles: [] })
 
-clock : U16, U32, [OneShot, Subscription, OneShotWithProgress] -> Engine.Ask(I64, [Refused])
+clock : U16, U32, [OneShot, Subscription, OneShotWithProgress] -> Engine.Ask(I64, [Refused, Unavailable])
 clock = |kind, delay, delivery| {
 	if delivery == Subscription and delay == 0 {
 		crash "contract: Interval(0) has no period"
@@ -83,12 +85,13 @@ clock = |kind, delay, delivery| {
 	ask(kind, ServiceWire.put_u32([], delay), { disposal: Cancel, delivery }, read_clock)
 }
 
-read_clock : EngineHost.ServiceOutcome -> Try(I64, [Refused])
+read_clock : EngineHost.ServiceOutcome -> Try(I64, [Refused, Unavailable])
 read_clock = |result| match result {
 	Answered({ tag: 5, payload: [a, b, c, d, e, f, g, h], handles: [] }) => {
 		time = [a, b, c, d, e, f, g, h].fold_with_index(0.U64, |value, byte, index| value + byte.to_u64().shl_wrap((index * 8).to_u8_wrap()))
 		Ok(time.to_i64_wrap())
 	}
+	Answered({ tag: 84, payload: [], handles: [] }) => Err(Unavailable)
 	Refused => Err(Refused)
 	_ => crash "contract: invalid clock service result"
 }
@@ -121,6 +124,9 @@ read_text = |bytes| Str.from_utf8(bytes) ?? crash "contract: the service result 
 
 ## Current time carries all eight little-endian bytes, including negative times.
 expect read_clock(Answered({ tag: 5, payload: List.repeat(255, 8), handles: [] })) == Ok(-1)
+
+## A firing whose wall clock could not be read is a result, not a contract error.
+expect read_clock(Answered({ tag: 84, payload: [], handles: [] })) == Err(Unavailable)
 
 ## A present empty string and a missing key have distinct results.
 expect {

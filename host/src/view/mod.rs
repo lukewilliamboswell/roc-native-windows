@@ -1,3 +1,4 @@
+mod backdrops;
 mod focus;
 mod layout_bridge;
 mod spec;
@@ -12,6 +13,7 @@ pub(crate) use layout_bridge::{far_origin, forget_far, position};
 
 use crate::Result;
 use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
+use crate::backdrop::{Backdrop, Material};
 use crate::civil::calendar::native::Origin as CalendarOrigin;
 use crate::civil::edit::{CivilEdit, Commit as CivilCommit};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
@@ -41,7 +43,7 @@ use crate::layout::{
 };
 use crate::native;
 use crate::raster::Pixels;
-use crate::shader::{self, Inputs as ShaderInputs, ShaderView};
+use crate::shader::{self, BackdropBake, Inputs as ShaderInputs, ShaderView};
 use crate::style::{
     Appearance, AppearanceFont, ButtonEmphasis, InfoBarSeverity,
     native::{FontRole, Fonts, Paint, Palette, PanelBorder, PanelSurface, StyledWindow},
@@ -339,7 +341,10 @@ impl Control {
                 w!("COMBOBOX"),
                 WS_TABSTOP
                     | WS_VSCROLL
-                    | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+                    | (CBS_DROPDOWNLIST
+                        | CBS_NOINTEGRALHEIGHT
+                        | CBS_OWNERDRAWFIXED
+                        | CBS_HASSTRINGS) as u32,
             ),
             Self::ListBox => (
                 WS_EX_CLIENTEDGE,
@@ -736,34 +741,33 @@ impl View {
         self.combo_position = None;
     }
 
-    /// Hide the control and the windows that go with it.
-    fn hide(&self) {
+    /// Hide the control and the windows that go with it: collect the
+    /// control's own windows for one `native::hide`, which erases nothing
+    /// inside the sync. An info bar, expander or search box hides its own
+    /// extra windows.
+    fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
         if let Some(bar) = &self.info_bar {
-            bar.hide();
+            bar.hidden_parts(hidden);
         }
         if let Some(expander) = &self.expander {
-            expander.hide();
+            expander.hidden_parts(hidden);
         }
         if let Some(search) = &self.search_box {
-            search.hide();
+            search.hidden_parts(hidden);
         }
         let civil = self.civil_edit.as_ref();
-        let parts = [
-            self.handle,
-            self.label,
-            civil
-                .and_then(|editor| editor.chooser)
-                .unwrap_or(null_mut()),
-            civil.map_or(null_mut(), |editor| editor.note),
-        ];
-        for hwnd in parts {
-            // SAFETY: The windows belong to this view on this thread.
-            unsafe {
-                if !hwnd.is_null() && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-            }
-        }
+        hidden.extend(
+            [
+                self.handle,
+                self.label,
+                civil
+                    .and_then(|editor| editor.chooser)
+                    .unwrap_or(null_mut()),
+                civil.map_or(null_mut(), |editor| editor.note),
+            ]
+            .into_iter()
+            .filter(|hwnd| !hwnd.is_null()),
+        );
     }
 
     fn label_title(&self) -> Cow<'_, str> {
@@ -852,7 +856,13 @@ impl View {
         Ok(())
     }
 
-    fn update(&mut self, window: HWND, font: HFONT, desired: Props) -> Result<()> {
+    fn update(
+        &mut self,
+        window: HWND,
+        font: HFONT,
+        desired: Props,
+        native_dirty: bool,
+    ) -> Result<()> {
         // Compare the controlled edit value with what's on screen before
         // writing. Writing the same string can reset the selection and IME.
         if self.civil_edit.is_none()
@@ -860,8 +870,8 @@ impl View {
             && self.props.caption != desired.caption
         {
             if self.kind == Control::TextArea {
-                if composing(self.handle) {
-                    if !desired.editable {
+                if native_dirty || composing(self.handle) {
+                    if !desired.editable || native_dirty {
                         self.force_pending = true;
                     }
                 } else if !desired.editable || !edit_is_active(self.handle) {
@@ -871,7 +881,7 @@ impl View {
             } else if self.kind.is_button_class() {
                 set_text(self.handle, &escape_mnemonic(&desired.caption));
             } else if matches!(self.kind, Control::Edit | Control::SearchBox) {
-                if composing(self.handle) {
+                if native_dirty || composing(self.handle) {
                     self.force_pending = true;
                 } else {
                     self.force_pending = false;
@@ -941,7 +951,10 @@ impl View {
                     search.set_enabled(desired.enabled);
                 }
             }
-            if self.kind.is_checkbox() && self.props.check_state != desired.check_state {
+            if !native_dirty
+                && self.kind.is_checkbox()
+                && self.props.check_state != desired.check_state
+            {
                 native::send_repaint(self.handle, BM_SETCHECK, desired.check_state as usize, 0);
             }
             if self.kind == Control::Button && self.props.window_default != desired.window_default {
@@ -982,7 +995,8 @@ impl View {
             search.set_enabled(desired.enabled);
             search.set_has_text(!window_text(self.handle).is_empty());
         }
-        if let (Some(editor), Some(value)) = (&mut self.civil_edit, desired.civil) {
+        if !native_dirty && let (Some(editor), Some(value)) = (&mut self.civil_edit, desired.civil)
+        {
             editor.set_value(self.handle, value);
             theme::set_field_invalid(self.handle, editor.invalid());
         }
@@ -1098,9 +1112,17 @@ pub(crate) struct Surface {
     font_registry: FontRegistry,
     appearance: Appearance,
     palette: Palette,
+    /// The window's declared backdrop; the palette decides whether it shows.
+    backdrop: Backdrop,
+    /// The shader backdrop's bakes while one shows.
+    bake: Option<Box<dyn BackdropBake>>,
+    /// Cards with their own shader backdrop.
+    cards: backdrops::CardBackdrops,
     brushes: Brushes,
     /// The dark state last applied to the window frame.
     framed: Option<bool>,
+    /// Whether the controls are keyed over a backdrop.
+    ground_layered: bool,
     repaint: bool,
     dpi: u32,
     preferences: DisplayPreferences,
@@ -1181,8 +1203,12 @@ impl Surface {
             font_registry,
             palette,
             appearance,
+            backdrop: Backdrop::default(),
+            bake: None,
+            cards: backdrops::CardBackdrops::default(),
             brushes: Brushes::default(),
             framed: None,
+            ground_layered: false,
             repaint: false,
             dpi,
             preferences,
@@ -1352,7 +1378,15 @@ impl Surface {
             return Ok(());
         };
         self.prints.remove(&key);
-        self.relayout_node(tree, key)
+        self.relayout_node(tree, key)?;
+        // The relayout's moves leave erasing and painting to WM_PAINT,
+        // which Windows makes only once the queue is empty. A captured drag
+        // keeps mouse input queued, so the old bar and the panes' uncovered
+        // strips stayed on screen until the pointer paused. A split change
+        // is one user step, never part of a sync, so finish its frame now:
+        // erase and paint only what the moves left pending.
+        native::paint_pending(self.window);
+        Ok(())
     }
 
     /// Route a mouse wheel event at screen coordinates `point` to the innermost
@@ -1639,7 +1673,85 @@ impl Surface {
         Some((search.frame, search.clear))
     }
 
+    /// Apply the window ground and layer newly created controls while they are
+    /// still hidden (before `place` shows them). Setting `WS_EX_LAYERED` and
+    /// `SetLayeredWindowAttributes` on hidden `(0, 0)` HWNDs avoids synchronous
+    /// DWM conversion stalls (~1 ms per visible child) and prevents visible
+    /// controls such as `ComboBox` from painting synchronously inside
+    /// `SetLayeredWindowAttributes`.
+    pub(super) fn prepare_ground(&mut self, may_have_new_hwnds: bool) {
+        let ground = self.palette.ground();
+        let ground_changed = theme::ground::apply(self.window, ground);
+        let key = ground.map(|(_, key)| key);
+        let layered = key.is_some() || !self.cards.is_empty();
+        if (layered || self.ground_layered)
+            && (may_have_new_hwnds || ground_changed || layered != self.ground_layered)
+        {
+            theme::ground::layer_children(self.window, key);
+            self.ground_layered = layered;
+        }
+    }
+
+    /// Finish ground synchronization after `place` has arranged card sizes:
+    /// drive the window shader backdrop bake, sync shader cards, and refresh
+    /// card-keyed layering only when shader cards are present or just cleared.
+    pub(super) fn sync_ground(&mut self) -> Result<()> {
+        let ground = self.palette.ground();
+        let ground_changed = theme::ground::apply(self.window, ground);
+        if ground.is_some_and(|(material, _)| material == Material::Shader) {
+            if self.bake.is_none() {
+                self.bake = Some(shader::backdrop()?);
+            }
+            self.feed_bake();
+        } else if self.bake.take().is_some() {
+            theme::ground::set_image(self.window, None);
+        }
+        let had_cards = !self.cards.is_empty();
+        let views = &self.views;
+        self.cards.sync(
+            |key| views.contains_key(&key),
+            &self.assets,
+            self.palette.dark(),
+            self.dpi,
+        )?;
+        let has_cards = !self.cards.is_empty();
+        let key = ground.map(|(_, key)| key);
+        let layered = key.is_some() || has_cards;
+        if (layered || self.ground_layered)
+            && (had_cards || has_cards || ground_changed || layered != self.ground_layered)
+        {
+            theme::ground::layer_children(self.window, key);
+            self.ground_layered = layered;
+        }
+        Ok(())
+    }
+
+    /// Give the shader backdrop its current inputs and the client size; it
+    /// bakes again only when they changed.
+    fn feed_bake(&mut self) {
+        let Some(bake) = &mut self.bake else {
+            return;
+        };
+        bake.set_inputs(ShaderInputs::backdrop(
+            &self.assets,
+            &self.backdrop.shader,
+            &self.backdrop.parameters,
+            self.palette.dark(),
+            self.dpi as f32 / 96.0,
+        ));
+        let mut client = RECT::default();
+        // SAFETY: The window is live on this thread.
+        unsafe { GetClientRect(self.window, &mut client) };
+        bake.set_size(client.right, client.bottom);
+    }
+
     pub(crate) fn poll_shaders(&mut self) {
+        if let Some(bake) = &mut self.bake
+            && let Some(baked) = bake.poll()
+        {
+            theme::ground::set_image(self.window, baked.as_deref());
+        }
+        self.cards.poll();
         if self.poll_views.is_empty() {
             return;
         }
@@ -1874,7 +1986,19 @@ impl Surface {
         cancelled
     }
 
+    #[cfg(test)]
     pub(crate) fn reference(&mut self, tree: &Tree, op: u8, key: Key) -> Result<()> {
+        self.reference_guarded(tree, op, key, false, false)
+    }
+
+    pub(crate) fn reference_guarded(
+        &mut self,
+        tree: &Tree,
+        op: u8,
+        key: Key,
+        focus_changed: bool,
+        native_dirty: bool,
+    ) -> Result<()> {
         let active = self.active();
         let Some(view) = self.views.get_mut(&key) else {
             return Ok(());
@@ -1882,7 +2006,7 @@ impl Surface {
         let handle = view.handle;
         let is_edit = view.kind.is_edit();
         match op {
-            1 | 3 | 5 if active => {
+            1 | 3 | 5 if active && !focus_changed => {
                 if let Some(target) = self
                     .tab_order()
                     .into_iter()
@@ -1891,18 +2015,18 @@ impl Surface {
                     // SAFETY: The target has a live Tab stop on this active surface.
                     unsafe {
                         SetFocus(target);
-                        if op == 3 && is_edit {
+                        if op == 3 && is_edit && !native_dirty {
                             SendMessageW(target, EM_SETSEL, 0, -1);
                         }
                     }
                     self.reveal_focus(tree, true)?;
                 }
             }
-            2 if active => {
+            2 if active && !focus_changed => {
                 // SAFETY: The parent is on the current UI thread.
                 unsafe { SetFocus(self.window) };
             }
-            4 if is_edit => {
+            4 if is_edit && !native_dirty => {
                 if let Some(editor) = &mut view.civil_edit {
                     editor.apply_value(handle);
                 } else {
@@ -1979,6 +2103,16 @@ impl Surface {
                 view.choices
                     .sync_tab_metrics(view.handle, &self.assets, dpi, icon_16);
             }
+            if view.kind == Control::TreeView {
+                view.tree.refresh_icons(
+                    view.handle,
+                    crate::controls::tree_view::IconContext {
+                        assets: &self.assets,
+                        dpi,
+                        icon_font: icon_16,
+                    },
+                );
+            }
         }
         if let Some(status) = &self.status {
             status.font(font);
@@ -2037,6 +2171,7 @@ impl Surface {
             }
         }
         self.restyle(tree)?;
+        self.sync_ground()?;
         self.dpi_changed(tree)
     }
 
@@ -2050,6 +2185,7 @@ impl Surface {
     }
 
     pub(crate) fn clear_children(&mut self) {
+        self.cards = backdrops::CardBackdrops::default();
         self.ole_drop = None;
         self.tooltips.clear();
         self.views.clear();
@@ -2067,6 +2203,8 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         self.clear_children();
+        self.bake = None;
+        theme::ground::forget(self.window);
     }
 }
 

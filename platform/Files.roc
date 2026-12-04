@@ -12,18 +12,28 @@ Files := [].{
 
 	FolderFailure : [Unavailable]
 
-	FolderOpenError : [NotFound, InvalidName, Unavailable, Refused]
+	## Why a folder listing produced no page: Windows could not read the folder
+	## (`Unavailable`), the listing took longer than 10 seconds (`TimedOut`), or
+	## the request was not admitted or the host could not run it (`Refused`).
+	FolderListError : [Unavailable, TimedOut, Refused]
+
+	## Errors returned when opening a subdirectory or file relative to a folder.
+	## `TimedOut` means the open took longer than 10 seconds.
+	FolderOpenError : [NotFound, InvalidName, Unavailable, TimedOut, Refused]
 
 	## An immediate child of a folder: either an ordinary file or a subdirectory.
 	FolderChild : [ChildFile(Engine.File), ChildFolder(Folder)]
 
 	## Errors returned when opening a folder or file directly by filesystem path.
-	PathOpenError : [NotFound, NotADirectory, NotAFile, InvalidPath, AccessDenied, Unavailable, Refused]
+	## `TimedOut` means the open took longer than 10 seconds.
+	PathOpenError : [NotFound, NotADirectory, NotAFile, InvalidPath, AccessDenied, Unavailable, TimedOut, Refused]
 
 	## Errors returned when reopening a folder from a persisted capability bookmark.
-	BookmarkError : [NotFound, Unavailable, Refused]
+	## `TimedOut` means reopening took longer than 10 seconds.
+	BookmarkError : [NotFound, Unavailable, TimedOut, Refused]
 
-	## Errors returned by scoped folder write operations.
+	## Errors returned by scoped folder write operations. `Refused` means the
+	## request was not admitted or the host could not run it.
 	FolderWriteError : [NotFound, AlreadyExists, InvalidPath, AccessDenied, TooLarge, Unreadable, Unavailable, Refused]
 
 	## Conflict policy when writing, copying, or renaming into a target path.
@@ -55,7 +65,7 @@ Files := [].{
 
 		## Request immediate ordinary files, in UTF-16 filename order, up to the
 		## limit (1 through 256), optionally resuming after a previous filename.
-		files : Folder, FolderFilesProps -> Engine.Ask(FolderListing, FolderFailure)
+		files : Folder, FolderFilesProps -> Engine.Ask(FolderListing, FolderListError)
 		files = |folder, props| EngineHost.service_ask(
 			{
 				kind: folder_files_kind,
@@ -70,7 +80,7 @@ Files := [].{
 		## Request immediate ordinary files and subdirectories, in UTF-16 name
 		## order, up to the limit (1 through 256), optionally resuming after a
 		## previous entry name.
-		children : Folder, FolderChildrenProps -> Engine.Ask(FolderChildren, FolderFailure)
+		children : Folder, FolderChildrenProps -> Engine.Ask(FolderChildren, FolderListError)
 		children = |folder, props| EngineHost.service_ask(
 			{
 				kind: folder_children_kind,
@@ -412,14 +422,34 @@ Files := [].{
 
 	## How a builder starts: the new file's `name`, its media `mime` type
 	## (`Auto`: the type of the file it starts from, or none), and what it
-	## starts with: nothing (`Empty`), or the bytes of a file the job holds
-	## (`From(file)`), by reference, without copying them.
+	## starts with: nothing (`Empty`), or a copy of a file the job holds
+	## (`From(file)`).
 	BuildProps : FileInternal.BuildProps
+
+	## How far a builder would go: its `limit` in bytes, the bytes it holds
+	## (`size`) and the bytes a refused call would have added (`adding`).
+	BuildLimit : FileInternal.BuildLimit
+
+	## Why a finished builder could not be written out.
+	WriteProblem : FileInternal.WriteProblem
+
+	## Every reason a builder operation answers instead of doing it:
+	## `TooLarge`, `Unreadable`, `TooManyHandles` and `Unwritable`. Each
+	## operation answers some of them, so `?` gathers exactly the ones a
+	## job's code can meet; this names them all, for a task's error type.
+	BuildError : FileInternal.BuildError
 
 	## In a task's job: a new builder for a file the job writes. Append to
 	## it with `append!` and `append_file!`, then `finish!` it into an
-	## immutable file the job can return in its answer.
-	build! : BuildProps => Engine.Builder
+	## immutable file the job can return in its answer. A builder holds at
+	## most 64 MiB, whatever else the job writes. Answers:
+	##
+	## - `TooLarge`: `From(file)` is more than a builder holds (`size` is
+	##   0), checked before anything is read;
+	## - `Unreadable`: `From(file)` changed or went away;
+	## - `TooManyHandles`: the job holds as many handles as it may, the
+	##   files it was given included.
+	build! : BuildProps => Try(Engine.Builder, [TooLarge(BuildLimit), Unreadable, TooManyHandles({ limit : U64 })])
 	build! = |props| FileInternal.open_builder!(Effects.job, props)
 }
 
@@ -516,11 +546,31 @@ decode_completeness = |flags|
 		Partial({ limit_reached: flags != 2, skipped_entries: flags != 1 })
 	}
 
-decode_open_error : U8 -> Files.FolderOpenError
+## Accept a decoded answer, or stop on one outside the service's contract. A
+## decoder answers `Err(problem)` only for such an answer; every failure the
+## host can report is an inner `Err` the app handles.
+checked : Str, Try(Try(value, error), Str) -> Try(value, error)
+checked = |service, decoded| match decoded {
+	Ok(result) => result
+	Err(problem) => crash "contract: ${service} received ${problem}"
+}
+
+decode_open_error : U8 -> Try(Files.FolderOpenError, Str)
 decode_open_error = |code| match code {
-	1 => NotFound
-	2 => InvalidName
-	_ => Unavailable
+	1 => Ok(NotFound)
+	2 => Ok(InvalidName)
+	3 => Ok(Unavailable)
+	4 => Ok(TimedOut)
+	5 => Ok(Refused)
+	_ => Err("unknown folder open error code ${code.to_str()}")
+}
+
+decode_list_error : U8 -> Try(Files.FolderListError, Str)
+decode_list_error = |code| match code {
+	1 => Ok(Unavailable)
+	2 => Ok(TimedOut)
+	3 => Ok(Refused)
+	_ => Err("unknown folder listing error code ${code.to_str()}")
 }
 
 conflict_byte : Files.ConflictPolicy -> U8
@@ -529,24 +579,25 @@ conflict_byte = |policy| match policy {
 	Overwrite => 1
 }
 
-decode_write_error : U8 -> Files.FolderWriteError
+decode_write_error : U8 -> Try(Files.FolderWriteError, Str)
 decode_write_error = |code| match code {
-	1 => NotFound
-	2 => AlreadyExists
-	3 => InvalidPath
-	4 => AccessDenied
-	5 => TooLarge
-	6 => Unreadable
-	7 => Unavailable
-	_ => Unavailable
+	1 => Ok(NotFound)
+	2 => Ok(AlreadyExists)
+	3 => Ok(InvalidPath)
+	4 => Ok(AccessDenied)
+	5 => Ok(TooLarge)
+	6 => Ok(Unreadable)
+	7 => Ok(Unavailable)
+	8 => Ok(Refused)
+	_ => Err("unknown folder write error code ${code.to_str()}")
 }
 
-read_write_error : U16, EngineHost.ServiceOutcome -> Files.FolderWriteError
-read_write_error = |err_tag, outcome| match outcome {
-	Refused => Refused
-	LocalRefused([5]) => TooLarge
-	Answered({ tag, payload: [code], handles: [] }) if tag == err_tag => decode_write_error(code)
-	_ => Unavailable
+decode_write_failure : U16, EngineHost.ServiceOutcome -> Try(Try(value, Files.FolderWriteError), Str)
+decode_write_failure = |err_tag, outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	LocalRefused([5]) => Ok(Err(TooLarge))
+	Answered({ tag, payload: [code], handles: [] }) if tag == err_tag => Ok(Err(decode_write_error(code)?))
+	_ => Err("an unrelated result")
 }
 
 encode_pick_files : Files.PickFilesProps -> List(U8)
@@ -573,218 +624,250 @@ encode_pick_files = |props| {
 }
 
 read_pick_files : EngineHost.ServiceOutcome -> Try(Files.PickFilesResult, [Unavailable, Refused])
-read_pick_files = |outcome| match outcome {
-	Refused => Err(Refused)
-	Answered({ tag: 75, payload, handles }) =>
-		match FileInternal.decode_received(payload, handles) {
-			Ok(received) => Ok(PickedFiles(received))
-			Err(_) => Err(Unavailable)
-		}
-	Answered({ tag: 76, payload: [], handles: [] }) => Ok(Canceled)
-	Answered({ tag: 77, payload: [], handles: [] }) => Err(Unavailable)
-	_ => Err(Unavailable)
+read_pick_files = |outcome| checked("the file picker", decode_pick_files(outcome))
+
+decode_pick_files : EngineHost.ServiceOutcome -> Try(Try(Files.PickFilesResult, [Unavailable, Refused]), Str)
+decode_pick_files = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	Answered({ tag: 75, payload, handles }) => Ok(Ok(PickedFiles(FileInternal.decode_received(payload, handles)?)))
+	Answered({ tag: 76, payload: [], handles: [] }) => Ok(Ok(Canceled))
+	Answered({ tag: 77, payload: [], handles: [] }) => Ok(Err(Unavailable))
+	_ => Err("an unrelated result")
 }
 
 read_pick_folder : EngineHost.ServiceOutcome -> Try(Files.PickFolderResult, [Unavailable, Refused])
-read_pick_folder = |outcome| match outcome {
-	Refused => Err(Refused)
+read_pick_folder = |outcome| checked("the folder picker", decode_pick_folder(outcome))
+
+decode_pick_folder : EngineHost.ServiceOutcome -> Try(Try(Files.PickFolderResult, [Unavailable, Refused]), Str)
+decode_pick_folder = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
 	Answered({ tag: 78, payload, handles: [handle] }) =>
-		match FileInternal.decode_single_snapshot(payload, handle) {
-			Ok(file) => Ok(PickedFolder(Files.Folder.{ file }))
-			Err(_) => Err(Unavailable)
-		}
-	Answered({ tag: 79, payload: [], handles: [] }) => Ok(Canceled)
-	Answered({ tag: 80, payload: [], handles: [] }) => Err(Unavailable)
-	_ => Err(Unavailable)
+		Ok(Ok(PickedFolder(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, handle)? })))
+	Answered({ tag: 79, payload: [], handles: [] }) => Ok(Ok(Canceled))
+	Answered({ tag: 80, payload: [], handles: [] }) => Ok(Err(Unavailable))
+	_ => Err("an unrelated result")
 }
 
-read_folder_files : EngineHost.ServiceOutcome -> Try(Files.FolderListing, Files.FolderFailure)
-read_folder_files = |outcome| match outcome {
+read_folder_files : EngineHost.ServiceOutcome -> Try(Files.FolderListing, Files.FolderListError)
+read_folder_files = |outcome| checked("a folder listing", decode_folder_files(outcome))
+
+decode_folder_files : EngineHost.ServiceOutcome -> Try(Try(Files.FolderListing, Files.FolderListError), Str)
+decode_folder_files = |outcome| match outcome {
 	Answered({ tag: 40, payload: [flags, .. as rest], handles }) if flags <= 3 =>
-		match FileInternal.decode_snapshot_list(rest, handles) {
-			Ok(files) => Ok({ files, completeness: decode_completeness(flags) })
-			Err(_) => Err(Unavailable)
-		}
-	_ => Err(Unavailable)
+		Ok(Ok({ files: FileInternal.decode_snapshot_list(rest, handles)?, completeness: decode_completeness(flags) }))
+	Answered({ tag: 41, payload: [code], handles: [] }) => Ok(Err(decode_list_error(code)?))
+	Refused => Ok(Err(Refused))
+	_ => Err("an unrelated result")
 }
 
-read_folder_children : EngineHost.ServiceOutcome -> Try(Files.FolderChildren, Files.FolderFailure)
-read_folder_children = |outcome| match outcome {
-	Answered({ tag: 51, payload: [flags, .. as rest], handles }) if flags <= 3 =>
-		match ServiceWire.get_u32(rest, 0) {
-			Ok(count) => {
-				n = count.to_u64()
-				if n != handles.len() or rest.len() < 4 or n > rest.len() - 4 {
-					return Err(Unavailable)
+read_folder_children : EngineHost.ServiceOutcome -> Try(Files.FolderChildren, Files.FolderListError)
+read_folder_children = |outcome| checked("a folder children listing", decode_folder_children(outcome))
+
+decode_folder_children : EngineHost.ServiceOutcome -> Try(Try(Files.FolderChildren, Files.FolderListError), Str)
+decode_folder_children = |outcome| match outcome {
+	Answered({ tag: 51, payload: [flags, .. as rest], handles }) if flags <= 3 => {
+		n = ServiceWire.get_u32(rest, 0)?.to_u64()
+		if n != handles.len() or n > rest.len() - 4 {
+			return Err("a children count that does not match its handles")
+		}
+		kinds = rest.sublist({ start: 4, len: n })
+		snapshot_bytes = rest.sublist({ start: 0, len: 4 }).concat(rest.drop_first(4 + n))
+		files = FileInternal.decode_snapshot_list(snapshot_bytes, handles)?
+		var $children = List.with_capacity(files.len())
+		var $index = 0.U64
+		for file in files {
+			match kinds.get($index) {
+				Ok(0) => {
+					$children = $children.append(ChildFile(file))
 				}
-				kinds = rest.sublist({ start: 4, len: n })
-				snapshot_bytes = rest.sublist({ start: 0, len: 4 }).concat(rest.drop_first(4 + n))
-				match FileInternal.decode_snapshot_list(snapshot_bytes, handles) {
-					Ok(files) => {
-						var $children = List.with_capacity(files.len())
-						var $index = 0.U64
-						for file in files {
-							match kinds.get($index) {
-								Ok(0) => {
-									$children = $children.append(ChildFile(file))
-								}
-								Ok(1) => {
-									$children = $children.append(ChildFolder(Files.Folder.{ file }))
-								}
-								_ => {
-									return Err(Unavailable)
-								}
-							}
-							$index = $index + 1
-						}
-						Ok({ children: $children, completeness: decode_completeness(flags) })
-					}
-					Err(_) => Err(Unavailable)
+				Ok(1) => {
+					$children = $children.append(ChildFolder(Files.Folder.{ file }))
+				}
+				_ => {
+					return Err("an unknown child kind")
 				}
 			}
-			Err(_) => Err(Unavailable)
+			$index = $index + 1
 		}
-	_ => Err(Unavailable)
+		Ok(Ok({ children: $children, completeness: decode_completeness(flags) }))
+	}
+	Answered({ tag: 52, payload: [code], handles: [] }) => Ok(Err(decode_list_error(code)?))
+	Refused => Ok(Err(Refused))
+	_ => Err("an unrelated result")
 }
 
 read_folder_subdirectory : EngineHost.ServiceOutcome -> Try(Files.Folder, Files.FolderOpenError)
-read_folder_subdirectory = |outcome| match outcome {
-	Refused => Err(Refused)
-	Answered({ tag: 47, payload, handles: [blob] }) =>
-		match FileInternal.decode_single_snapshot(payload, blob) {
-			Ok(file) => Ok(Files.Folder.{ file })
-			Err(_) => Err(Unavailable)
-		}
-	Answered({ tag: 48, payload: [code], handles: [] }) => Err(decode_open_error(code))
-	_ => Err(Unavailable)
+read_folder_subdirectory = |outcome| checked("a subdirectory open", decode_folder_subdirectory(outcome))
+
+decode_folder_subdirectory : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.FolderOpenError), Str)
+decode_folder_subdirectory = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	Answered({ tag: 47, payload, handles: [blob] }) => Ok(Ok(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, blob)? }))
+	Answered({ tag: 48, payload: [code], handles: [] }) => Ok(Err(decode_open_error(code)?))
+	_ => Err("an unrelated result")
 }
 
 read_folder_file : EngineHost.ServiceOutcome -> Try(Engine.File, Files.FolderOpenError)
-read_folder_file = |outcome| match outcome {
-	Refused => Err(Refused)
-	Answered({ tag: 49, payload, handles: [blob] }) =>
-		match FileInternal.decode_single_snapshot(payload, blob) {
-			Ok(file) => Ok(file)
-			Err(_) => Err(Unavailable)
-		}
-	Answered({ tag: 50, payload: [code], handles: [] }) => Err(decode_open_error(code))
-	_ => Err(Unavailable)
+read_folder_file = |outcome| checked("a folder file open", decode_folder_file(outcome))
+
+decode_folder_file : EngineHost.ServiceOutcome -> Try(Try(Engine.File, Files.FolderOpenError), Str)
+decode_folder_file = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	Answered({ tag: 49, payload, handles: [blob] }) => Ok(Ok(FileInternal.decode_single_snapshot(payload, blob)?))
+	Answered({ tag: 50, payload: [code], handles: [] }) => Ok(Err(decode_open_error(code)?))
+	_ => Err("an unrelated result")
 }
 
 read_entry_path : EngineHost.ServiceOutcome -> Try(Str, [Unavailable, Refused])
-read_entry_path = |outcome| match outcome {
-	Refused => Err(Refused)
+read_entry_path = |outcome| checked("a path request", decode_entry_path(outcome))
+
+decode_entry_path : EngineHost.ServiceOutcome -> Try(Try(Str, [Unavailable, Refused]), Str)
+decode_entry_path = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
 	Answered({ tag: 53, payload, handles: [] }) =>
 		match Str.from_utf8(payload) {
-			Ok(path) if !path.is_empty() => Ok(path)
-			_ => Err(Unavailable)
+			Ok(path) if !path.is_empty() => Ok(Ok(path))
+			_ => Err("a path that is empty or not UTF-8")
 		}
-	Answered({ tag: 54, payload: [], handles: [] }) => Err(Unavailable)
-	_ => Err(Unavailable)
+	Answered({ tag: 54, payload: [], handles: [] }) => Ok(Err(Unavailable))
+	_ => Err("an unrelated result")
 }
 
 read_folder_bookmark : EngineHost.ServiceOutcome -> Try(Files.Bookmark, [Unavailable, Refused])
-read_folder_bookmark = |outcome| match outcome {
-	Refused => Err(Refused)
+read_folder_bookmark = |outcome| checked("a bookmark request", decode_folder_bookmark(outcome))
+
+decode_folder_bookmark : EngineHost.ServiceOutcome -> Try(Try(Files.Bookmark, [Unavailable, Refused]), Str)
+decode_folder_bookmark = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
 	Answered({ tag: 55, payload, handles: [] }) =>
 		match Str.from_utf8(payload) {
-			Ok(token) => Files.Bookmark.from_str(token).map_err(|_| Unavailable)
-			Err(_) => Err(Unavailable)
+			Ok(token) => Ok(Ok(Files.Bookmark.from_str(token).map_err(|_| "an empty bookmark")?))
+			Err(_) => Err("a bookmark that is not UTF-8")
 		}
-	Answered({ tag: 56, payload: [], handles: [] }) => Err(Unavailable)
-	_ => Err(Unavailable)
+	Answered({ tag: 56, payload: [], handles: [] }) => Ok(Err(Unavailable))
+	_ => Err("an unrelated result")
 }
 
 read_open_bookmark : EngineHost.ServiceOutcome -> Try(Files.Folder, Files.BookmarkError)
-read_open_bookmark = |outcome| match outcome {
-	Refused => Err(Refused)
-	Answered({ tag: 57, payload, handles: [blob] }) =>
-		match FileInternal.decode_single_snapshot(payload, blob) {
-			Ok(file) => Ok(Files.Folder.{ file })
-			Err(_) => Err(Unavailable)
-		}
-	Answered({ tag: 58, payload: [1], handles: [] }) => Err(NotFound)
-	Answered({ tag: 58, payload: [2], handles: [] }) => Err(Unavailable)
-	_ => Err(Unavailable)
+read_open_bookmark = |outcome| checked("a bookmark open", decode_open_bookmark(outcome))
+
+decode_open_bookmark : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.BookmarkError), Str)
+decode_open_bookmark = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	Answered({ tag: 57, payload, handles: [blob] }) => Ok(Ok(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, blob)? }))
+	Answered({ tag: 58, payload: [1], handles: [] }) => Ok(Err(NotFound))
+	Answered({ tag: 58, payload: [2], handles: [] }) => Ok(Err(Unavailable))
+	Answered({ tag: 58, payload: [3], handles: [] }) => Ok(Err(TimedOut))
+	Answered({ tag: 58, payload: [4], handles: [] }) => Ok(Err(Refused))
+	_ => Err("an unrelated result")
+}
+
+decode_path_error : U8, Files.PathOpenError -> Try(Files.PathOpenError, Str)
+decode_path_error = |code, wrong_kind| match code {
+	1 => Ok(NotFound)
+	2 => Ok(wrong_kind)
+	3 => Ok(InvalidPath)
+	4 => Ok(AccessDenied)
+	5 => Ok(Unavailable)
+	6 => Ok(TimedOut)
+	7 => Ok(Refused)
+	_ => Err("unknown path open error code ${code.to_str()}")
 }
 
 read_open_folder_at : EngineHost.ServiceOutcome -> Try(Files.Folder, Files.PathOpenError)
-read_open_folder_at = |outcome| match outcome {
-	Refused => Err(Refused)
-	Answered({ tag: 59, payload, handles: [blob] }) =>
-		match FileInternal.decode_single_snapshot(payload, blob) {
-			Ok(file) => Ok(Files.Folder.{ file })
-			Err(_) => Err(Unavailable)
-		}
-	Answered({ tag: 60, payload: [1], handles: [] }) => Err(NotFound)
-	Answered({ tag: 60, payload: [2], handles: [] }) => Err(NotADirectory)
-	Answered({ tag: 60, payload: [3], handles: [] }) => Err(InvalidPath)
-	Answered({ tag: 60, payload: [4], handles: [] }) => Err(AccessDenied)
-	Answered({ tag: 60, payload: [5], handles: [] }) => Err(Unavailable)
-	_ => Err(Unavailable)
+read_open_folder_at = |outcome| checked("a folder path open", decode_open_folder_at(outcome))
+
+decode_open_folder_at : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.PathOpenError), Str)
+decode_open_folder_at = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	Answered({ tag: 59, payload, handles: [blob] }) => Ok(Ok(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, blob)? }))
+	Answered({ tag: 60, payload: [code], handles: [] }) => Ok(Err(decode_path_error(code, NotADirectory)?))
+	_ => Err("an unrelated result")
 }
 
 read_open_file_at : EngineHost.ServiceOutcome -> Try(Engine.File, Files.PathOpenError)
-read_open_file_at = |outcome| match outcome {
-	Refused => Err(Refused)
-	Answered({ tag: 61, payload, handles: [blob] }) =>
-		match FileInternal.decode_single_snapshot(payload, blob) {
-			Ok(file) => Ok(file)
-			Err(_) => Err(Unavailable)
-		}
-	Answered({ tag: 62, payload: [1], handles: [] }) => Err(NotFound)
-	Answered({ tag: 62, payload: [2], handles: [] }) => Err(NotAFile)
-	Answered({ tag: 62, payload: [3], handles: [] }) => Err(InvalidPath)
-	Answered({ tag: 62, payload: [4], handles: [] }) => Err(AccessDenied)
-	Answered({ tag: 62, payload: [5], handles: [] }) => Err(Unavailable)
-	_ => Err(Unavailable)
+read_open_file_at = |outcome| checked("a file path open", decode_open_file_at(outcome))
+
+decode_open_file_at : EngineHost.ServiceOutcome -> Try(Try(Engine.File, Files.PathOpenError), Str)
+decode_open_file_at = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	Answered({ tag: 61, payload, handles: [blob] }) => Ok(Ok(FileInternal.decode_single_snapshot(payload, blob)?))
+	Answered({ tag: 62, payload: [code], handles: [] }) => Ok(Err(decode_path_error(code, NotAFile)?))
+	_ => Err("an unrelated result")
 }
 
 read_created_dir : EngineHost.ServiceOutcome -> Try(Files.Folder, Files.FolderWriteError)
-read_created_dir = |outcome| match outcome {
-	Answered({ tag: 63, payload, handles: [blob] }) =>
-		match FileInternal.decode_single_snapshot(payload, blob) {
-			Ok(file) if file.size() == 0 and file.mime() == "" => Ok(Files.Folder.{ file })
-			_ => Err(Unavailable)
+read_created_dir = |outcome| checked("a directory creation", decode_created_dir(outcome))
+
+decode_created_dir : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.FolderWriteError), Str)
+decode_created_dir = |outcome| match outcome {
+	Answered({ tag: 63, payload, handles: [blob] }) => {
+		file = FileInternal.decode_single_snapshot(payload, blob)?
+		if file.size() == 0 and file.mime() == "" {
+			Ok(Ok(Files.Folder.{ file }))
+		} else {
+			Err("a created directory with a size or media type")
 		}
-	other => Err(read_write_error(64, other))
+	}
+	other => decode_write_failure(64, other)
 }
 
 read_written_file : U16, U16 -> (EngineHost.ServiceOutcome -> Try(Engine.File, Files.FolderWriteError))
-read_written_file = |ok_tag, err_tag| |outcome| match outcome {
-	Answered({ tag, payload, handles: [blob] }) if tag == ok_tag =>
-		match FileInternal.decode_single_snapshot(payload, blob) {
-			Ok(file) => Ok(file)
-			Err(_) => Err(Unavailable)
-		}
-	other => Err(read_write_error(err_tag, other))
+read_written_file = |ok_tag, err_tag| |outcome| checked("a folder write", decode_written_file(ok_tag, err_tag, outcome))
+
+decode_written_file : U16, U16, EngineHost.ServiceOutcome -> Try(Try(Engine.File, Files.FolderWriteError), Str)
+decode_written_file = |ok_tag, err_tag, outcome| match outcome {
+	Answered({ tag, payload, handles: [blob] }) if tag == ok_tag => Ok(Ok(FileInternal.decode_single_snapshot(payload, blob)?))
+	other => decode_write_failure(err_tag, other)
 }
 
 read_deleted_file : EngineHost.ServiceOutcome -> Try({}, Files.FolderWriteError)
-read_deleted_file = |outcome| match outcome {
-	Answered({ tag: 73, payload: [], handles: [] }) => Ok({})
-	other => Err(read_write_error(74, other))
+read_deleted_file = |outcome| checked("a file deletion", decode_deleted_file(outcome))
+
+decode_deleted_file : EngineHost.ServiceOutcome -> Try(Try({}, Files.FolderWriteError), Str)
+decode_deleted_file = |outcome| match outcome {
+	Answered({ tag: 73, payload: [], handles: [] }) => Ok(Ok({}))
+	other => decode_write_failure(74, other)
 }
 
-## Folder file listing decodes snapshots, flags, and rejects malformed answers.
+## Show a decoded answer in an expect: its result, or `contract` for an answer
+## outside the service's contract, which the reader turns into a crash.
+decoded_text : Try(Try(value, error), Str), (Try(value, error) -> Str) -> Str
+decoded_text = |decoded, show| match decoded {
+	Ok(result) => show(result)
+	Err(_) => "contract"
+}
+
+## Folder file listing decodes snapshots, flags, failure codes, and rejects malformed answers.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
 	one = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 5), "a.txt"), "text/plain")
 	ok_payload = [1].concat(ServiceWire.put_u32([], 1)).concat(one)
-	good = match read_folder_files(Answered({ tag: 40, payload: ok_payload, handles: [blob] })) {
-		Ok({ files: [file], completeness }) => "${file.name()}:${file.size().to_str()}:${Str.inspect(completeness)}"
-		other => Str.inspect(other)
-	}
-	bad_flags = read_folder_files(Answered({ tag: 40, payload: [4].concat(ServiceWire.put_u32([], 0)), handles: [] }))
-	err_tag = read_folder_files(Answered({ tag: 41, payload: [], handles: [] }))
+	show = |outcome| decoded_text(
+		decode_folder_files(outcome),
+		|result| match result {
+			Ok({ files: [file], completeness }) => "${file.name()}:${file.size().to_str()}:${Str.inspect(completeness)}"
+			other => Str.inspect(other.map_ok(|listing| listing.files.len()))
+		},
+	)
 	actual =
-		\\good: ${good}
-		\\bad_flags: ${Str.inspect(bad_flags)}
-		\\err_tag: ${Str.inspect(err_tag)}
+		\\good: ${show(Answered({ tag: 40, payload: ok_payload, handles: [blob] }))}
+		\\bad_flags: ${show(Answered({ tag: 40, payload: [4].concat(ServiceWire.put_u32([], 0)), handles: [] }))}
+		\\unavailable: ${show(Answered({ tag: 41, payload: [1], handles: [] }))}
+		\\timed_out: ${show(Answered({ tag: 41, payload: [2], handles: [] }))}
+		\\host_refused: ${show(Answered({ tag: 41, payload: [3], handles: [] }))}
+		\\refused: ${show(Refused)}
+		\\empty_error: ${show(Answered({ tag: 41, payload: [], handles: [] }))}
+		\\unknown_code: ${show(Answered({ tag: 41, payload: [9], handles: [] }))}
 	expected =
 		\\good: a.txt:5:Partial({ limit_reached: True, skipped_entries: False })
-		\\bad_flags: Err(Unavailable)
-		\\err_tag: Err(Unavailable)
+		\\bad_flags: contract
+		\\unavailable: Err(Unavailable)
+		\\timed_out: Err(TimedOut)
+		\\host_refused: Err(Refused)
+		\\refused: Err(Refused)
+		\\empty_error: contract
+		\\unknown_code: contract
 	actual == expected
 }
 
@@ -799,78 +882,66 @@ expect {
 	{ from_start, after_clamped } == { from_start: expected_start, after_clamped: expected_after }
 }
 
-## Folder children decoding separates files and subfolders and rejects bad kind tags or lengths.
+## Folder children decoding separates files and subfolders, decodes failure codes, and rejects bad kind tags or lengths.
 expect {
 	blob_a = EngineHost.handle_from_box(Box.box(0x1010003.U64))
 	blob_b = EngineHost.handle_from_box(Box.box(0x1010004.U64))
 	snap_file = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 12), "a.txt"), "text/plain")
 	snap_dir = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 0), "sub"), "")
 	ok_payload = [2].concat(ServiceWire.put_u32([], 2)).concat([0, 1]).concat(snap_file).concat(snap_dir)
-	good = match read_folder_children(Answered({ tag: 51, payload: ok_payload, handles: [blob_a, blob_b] })) {
-		Ok({ children: [ChildFile(f), ChildFolder(d)], completeness }) =>
-			"${f.name()}:${f.size().to_str()},${d.name()}:${Str.inspect(completeness)}"
-		other => Str.inspect(other)
-	}
+	show = |outcome| decoded_text(
+		decode_folder_children(outcome),
+		|result| match result {
+			Ok({ children: [ChildFile(f), ChildFolder(d)], completeness }) =>
+				"${f.name()}:${f.size().to_str()},${d.name()}:${Str.inspect(completeness)}"
+			other => Str.inspect(other.map_ok(|listing| listing.children.len()))
+		},
+	)
 	bad_kind_payload = [0].concat(ServiceWire.put_u32([], 1)).concat([2]).concat(snap_file)
-	bad_kind = read_folder_children(Answered({ tag: 51, payload: bad_kind_payload, handles: [blob_a] }))
 	short_payload = [0].concat(ServiceWire.put_u32([], 1))
-	short = read_folder_children(Answered({ tag: 51, payload: short_payload, handles: [blob_a] }))
-	mismatch = read_folder_children(Answered({ tag: 51, payload: ok_payload, handles: [blob_a] }))
-	err_tag = read_folder_children(Answered({ tag: 52, payload: [], handles: [] }))
 	actual =
-		\\good: ${good}
-		\\bad_kind: ${Str.inspect(bad_kind)}
-		\\short: ${Str.inspect(short)}
-		\\mismatch: ${Str.inspect(mismatch)}
-		\\err_tag: ${Str.inspect(err_tag)}
+		\\good: ${show(Answered({ tag: 51, payload: ok_payload, handles: [blob_a, blob_b] }))}
+		\\bad_kind: ${show(Answered({ tag: 51, payload: bad_kind_payload, handles: [blob_a] }))}
+		\\short: ${show(Answered({ tag: 51, payload: short_payload, handles: [blob_a] }))}
+		\\mismatch: ${show(Answered({ tag: 51, payload: ok_payload, handles: [blob_a] }))}
+		\\unavailable: ${show(Answered({ tag: 52, payload: [1], handles: [] }))}
+		\\timed_out: ${show(Answered({ tag: 52, payload: [2], handles: [] }))}
+		\\host_refused: ${show(Answered({ tag: 52, payload: [3], handles: [] }))}
+		\\empty_error: ${show(Answered({ tag: 52, payload: [], handles: [] }))}
 	expected =
 		\\good: a.txt:12,sub:Partial({ limit_reached: False, skipped_entries: True })
-		\\bad_kind: Err(Unavailable)
-		\\short: Err(Unavailable)
-		\\mismatch: Err(Unavailable)
-		\\err_tag: Err(Unavailable)
+		\\bad_kind: contract
+		\\short: contract
+		\\mismatch: contract
+		\\unavailable: Err(Unavailable)
+		\\timed_out: Err(TimedOut)
+		\\host_refused: Err(Refused)
+		\\empty_error: contract
 	actual == expected
 }
 
-## Folder subdirectory and file openers decode snapshots, error codes, and malformed replies.
+## Folder subdirectory and file openers decode snapshots, every error code, and reject malformed replies.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010005.U64))
 	dir_snap = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 0), "nested"), "")
 	file_snap = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 9), "data.csv"), "text/csv")
-	sub_ok = match read_folder_subdirectory(Answered({ tag: 47, payload: dir_snap, handles: [blob] })) {
-		Ok(folder) => folder.name()
-		Err(err) => Str.inspect(err)
-	}
-	file_ok = match read_folder_file(Answered({ tag: 49, payload: file_snap, handles: [blob] })) {
-		Ok(f) => "${f.name()}:${f.mime()}:${f.size().to_str()}"
-		Err(err) => Str.inspect(err)
-	}
-	sub_errors = [
-		read_folder_subdirectory(Answered({ tag: 48, payload: [1], handles: [] })),
-		read_folder_subdirectory(Answered({ tag: 48, payload: [2], handles: [] })),
-		read_folder_subdirectory(Answered({ tag: 48, payload: [3], handles: [] })),
-		read_folder_subdirectory(Answered({ tag: 48, payload: [], handles: [] })),
-		read_folder_subdirectory(Refused),
-		read_folder_subdirectory(Answered({ tag: 47, payload: dir_snap.append(0), handles: [blob] })),
-	]
-	file_errors = [
-		read_folder_file(Answered({ tag: 50, payload: [1], handles: [] })),
-		read_folder_file(Answered({ tag: 50, payload: [2], handles: [] })),
-		read_folder_file(Answered({ tag: 50, payload: [3], handles: [] })),
-		read_folder_file(Answered({ tag: 50, payload: [], handles: [] })),
-		read_folder_file(Refused),
-		read_folder_file(Answered({ tag: 49, payload: file_snap, handles: [] })),
-	]
+	sub = |outcome| decoded_text(decode_folder_subdirectory(outcome), |result| Str.inspect(result.map_ok(|folder| folder.name())))
+	file = |outcome| decoded_text(decode_folder_file(outcome), |result| Str.inspect(result.map_ok(|f| "${f.name()}:${f.mime()}:${f.size().to_str()}")))
+	codes = [1, 2, 3, 4, 5]
 	actual =
-		\\sub_ok: ${sub_ok}
-		\\file_ok: ${file_ok}
-		\\sub_errors: ${Str.inspect(sub_errors)}
-		\\file_errors: ${Str.inspect(file_errors)}
+		\\sub_ok: ${sub(Answered({ tag: 47, payload: dir_snap, handles: [blob] }))}
+		\\file_ok: ${file(Answered({ tag: 49, payload: file_snap, handles: [blob] }))}
+		\\sub_errors: ${Str.inspect(codes.map(|code| sub(Answered({ tag: 48, payload: [code], handles: [] }))))}
+		\\file_errors: ${Str.inspect(codes.map(|code| file(Answered({ tag: 50, payload: [code], handles: [] }))))}
+		\\refused: ${sub(Refused)}, ${file(Refused)}
+		\\malformed: ${sub(Answered({ tag: 48, payload: [], handles: [] }))}, ${sub(Answered({ tag: 47, payload: dir_snap.append(0), handles: [blob] }))}, ${file(Answered({ tag: 49, payload: file_snap, handles: [] }))}, ${file(Answered({ tag: 50, payload: [6], handles: [] }))}
 	expected =
-		\\sub_ok: nested
-		\\file_ok: data.csv:text/csv:9
-		\\sub_errors: [Err(NotFound), Err(InvalidName), Err(Unavailable), Err(Unavailable), Err(Refused), Err(Unavailable)]
-		\\file_errors: [Err(NotFound), Err(InvalidName), Err(Unavailable), Err(Unavailable), Err(Refused), Err(Unavailable)]
+		\\sub_ok: Ok("nested")
+		\\file_ok: Ok("data.csv:text/csv:9")
+		\\sub_errors: ["Err(NotFound)", "Err(InvalidName)", "Err(Unavailable)", "Err(TimedOut)", "Err(Refused)"]
+		\\file_errors: ["Err(NotFound)", "Err(InvalidName)", "Err(Unavailable)", "Err(TimedOut)", "Err(Refused)"]
+		\\refused: Err(Refused), Err(Refused)
+		\\malformed: contract, contract, contract, contract
 	actual == expected
 }
 
@@ -883,150 +954,181 @@ expect {
 	] == [True, True]
 }
 
-## Entry path decoder accepts non-empty UTF-8 paths and rejects empty, invalid UTF-8, error, and refused outcomes.
+## Entry path decoder accepts non-empty UTF-8 paths, decodes failures, and rejects empty or invalid UTF-8 paths.
 expect {
-	[
-		read_entry_path(Answered({ tag: 53, payload: "C:\\work\\pricing".to_utf8(), handles: [] })) == Ok("C:\\work\\pricing"),
-		read_entry_path(Answered({ tag: 53, payload: [], handles: [] })) == Err(Unavailable),
-		read_entry_path(Answered({ tag: 53, payload: [0xff], handles: [] })) == Err(Unavailable),
-		read_entry_path(Answered({ tag: 54, payload: [], handles: [] })) == Err(Unavailable),
-		read_entry_path(Refused) == Err(Refused),
-	] == List.repeat(True, 5)
+	show = |outcome| decoded_text(decode_entry_path(outcome), Str.inspect)
+	actual = [
+		show(Answered({ tag: 53, payload: "C:\\work\\pricing".to_utf8(), handles: [] })),
+		show(Answered({ tag: 54, payload: [], handles: [] })),
+		show(Refused),
+		show(Answered({ tag: 53, payload: [], handles: [] })),
+		show(Answered({ tag: 53, payload: [0xff], handles: [] })),
+		show(Answered({ tag: 54, payload: [1], handles: [] })),
+	]
+	actual == ["Ok(\"C:\\\\work\\\\pricing\")", "Err(Unavailable)", "Err(Refused)", "contract", "contract", "contract"]
 }
 
-## Folder bookmark decoder wraps valid tokens in Bookmark and rejects empty, invalid UTF-8, error, and refused outcomes.
+## Folder bookmark decoder wraps valid tokens in Bookmark, decodes failures, and rejects empty or invalid UTF-8 tokens.
 expect {
-	expected = Files.Bookmark.from_str("bm-abcdef0123456789abcdef0123456789")
-	[
-		read_folder_bookmark(Answered({ tag: 55, payload: "bm-abcdef0123456789abcdef0123456789".to_utf8(), handles: [] })) == expected.map_err(|_| Unavailable),
-		read_folder_bookmark(Answered({ tag: 55, payload: [], handles: [] })) == Err(Unavailable),
-		read_folder_bookmark(Answered({ tag: 55, payload: [0xff], handles: [] })) == Err(Unavailable),
-		read_folder_bookmark(Answered({ tag: 56, payload: [], handles: [] })) == Err(Unavailable),
-		read_folder_bookmark(Refused) == Err(Refused),
-	] == List.repeat(True, 5)
+	show = |outcome| decoded_text(decode_folder_bookmark(outcome), |result| Str.inspect(result.map_ok(|bookmark| bookmark.to_str())))
+	actual = [
+		show(Answered({ tag: 55, payload: "bm-abcdef0123456789abcdef0123456789".to_utf8(), handles: [] })),
+		show(Answered({ tag: 56, payload: [], handles: [] })),
+		show(Refused),
+		show(Answered({ tag: 55, payload: [], handles: [] })),
+		show(Answered({ tag: 55, payload: [0xff], handles: [] })),
+	]
+	actual == ["Ok(\"bm-abcdef0123456789abcdef0123456789\")", "Err(Unavailable)", "Err(Refused)", "contract", "contract"]
 }
 
-## Open bookmark decoder decodes folder snapshots and classifies missing, unavailable, malformed, and refused outcomes.
+## Open bookmark decoder decodes folder snapshots, every failure code, and rejects malformed answers.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
 	snapshot = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 0), "pricing"), "")
-	ok_name = match read_open_bookmark(Answered({ tag: 57, payload: snapshot, handles: [blob] })) {
-		Ok(folder) => folder.name() == "pricing"
-		Err(_) => False
-	}
-	[
-		ok_name,
-		read_open_bookmark(Answered({ tag: 57, payload: snapshot, handles: [] })).is_err(),
-		read_open_bookmark(Answered({ tag: 57, payload: snapshot.append(0), handles: [blob] })).is_err(),
-		read_open_bookmark(Answered({ tag: 58, payload: [1], handles: [] })) == Err(NotFound),
-		read_open_bookmark(Answered({ tag: 58, payload: [2], handles: [] })) == Err(Unavailable),
-		read_open_bookmark(Answered({ tag: 58, payload: [99], handles: [] })) == Err(Unavailable),
-		read_open_bookmark(Refused) == Err(Refused),
-	] == List.repeat(True, 7)
+	show = |outcome| decoded_text(decode_open_bookmark(outcome), |result| Str.inspect(result.map_ok(|folder| folder.name())))
+	actual = [
+		show(Answered({ tag: 57, payload: snapshot, handles: [blob] })),
+		show(Answered({ tag: 58, payload: [1], handles: [] })),
+		show(Answered({ tag: 58, payload: [2], handles: [] })),
+		show(Answered({ tag: 58, payload: [3], handles: [] })),
+		show(Answered({ tag: 58, payload: [4], handles: [] })),
+		show(Refused),
+		show(Answered({ tag: 57, payload: snapshot, handles: [] })),
+		show(Answered({ tag: 57, payload: snapshot.append(0), handles: [blob] })),
+		show(Answered({ tag: 58, payload: [99], handles: [] })),
+		show(Answered({ tag: 58, payload: [], handles: [] })),
+	]
+	actual == ["Ok(\"pricing\")", "Err(NotFound)", "Err(Unavailable)", "Err(TimedOut)", "Err(Refused)", "Err(Refused)", "contract", "contract", "contract", "contract"]
 }
 
-## Open folder at path decoder decodes folder snapshots and classifies all path error codes and malformed outcomes.
+## Open folder at path decoder decodes folder snapshots, every path error code, and rejects malformed answers.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
 	snapshot = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 0), "master"), "")
-	ok_name = match read_open_folder_at(Answered({ tag: 59, payload: snapshot, handles: [blob] })) {
-		Ok(folder) => folder.name() == "master"
-		Err(_) => False
-	}
-	[
-		ok_name,
-		read_open_folder_at(Answered({ tag: 59, payload: [], handles: [blob] })).is_err(),
-		read_open_folder_at(Answered({ tag: 60, payload: [1], handles: [] })) == Err(NotFound),
-		read_open_folder_at(Answered({ tag: 60, payload: [2], handles: [] })) == Err(NotADirectory),
-		read_open_folder_at(Answered({ tag: 60, payload: [3], handles: [] })) == Err(InvalidPath),
-		read_open_folder_at(Answered({ tag: 60, payload: [4], handles: [] })) == Err(AccessDenied),
-		read_open_folder_at(Answered({ tag: 60, payload: [5], handles: [] })) == Err(Unavailable),
-		read_open_folder_at(Answered({ tag: 60, payload: [], handles: [] })) == Err(Unavailable),
-		read_open_folder_at(Refused) == Err(Refused),
-	] == List.repeat(True, 9)
+	show = |outcome| decoded_text(decode_open_folder_at(outcome), |result| Str.inspect(result.map_ok(|folder| folder.name())))
+	actual = [
+		show(Answered({ tag: 59, payload: snapshot, handles: [blob] })),
+		show(Refused),
+	].concat([1, 2, 3, 4, 5, 6, 7].map(|code| show(Answered({ tag: 60, payload: [code], handles: [] }))))
+		.concat([
+			show(Answered({ tag: 59, payload: [], handles: [blob] })),
+			show(Answered({ tag: 60, payload: [], handles: [] })),
+			show(Answered({ tag: 60, payload: [8], handles: [] })),
+		])
+	expected = [
+		"Ok(\"master\")",
+		"Err(Refused)",
+		"Err(NotFound)",
+		"Err(NotADirectory)",
+		"Err(InvalidPath)",
+		"Err(AccessDenied)",
+		"Err(Unavailable)",
+		"Err(TimedOut)",
+		"Err(Refused)",
+		"contract",
+		"contract",
+		"contract",
+	]
+	actual == expected
 }
 
-## Open file at path decoder decodes file snapshots and classifies all path error codes and malformed outcomes.
+## Open file at path decoder decodes file snapshots, every path error code, and rejects malformed answers.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
 	snapshot = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 42), "master.txt"), "text/plain")
-	ok_file = match read_open_file_at(Answered({ tag: 61, payload: snapshot, handles: [blob] })) {
-		Ok(file) => file.name() == "master.txt" and file.size() == 42
-		Err(_) => False
-	}
-	[
-		ok_file,
-		read_open_file_at(Answered({ tag: 61, payload: snapshot, handles: [] })).is_err(),
-		read_open_file_at(Answered({ tag: 62, payload: [1], handles: [] })) == Err(NotFound),
-		read_open_file_at(Answered({ tag: 62, payload: [2], handles: [] })) == Err(NotAFile),
-		read_open_file_at(Answered({ tag: 62, payload: [3], handles: [] })) == Err(InvalidPath),
-		read_open_file_at(Answered({ tag: 62, payload: [4], handles: [] })) == Err(AccessDenied),
-		read_open_file_at(Answered({ tag: 62, payload: [5], handles: [] })) == Err(Unavailable),
-		read_open_file_at(Answered({ tag: 62, payload: [99], handles: [] })) == Err(Unavailable),
-		read_open_file_at(Refused) == Err(Refused),
-	] == List.repeat(True, 9)
+	show = |outcome| decoded_text(decode_open_file_at(outcome), |result| Str.inspect(result.map_ok(|file| "${file.name()}:${file.size().to_str()}")))
+	actual = [
+		show(Answered({ tag: 61, payload: snapshot, handles: [blob] })),
+		show(Refused),
+	].concat([1, 2, 3, 4, 5, 6, 7].map(|code| show(Answered({ tag: 62, payload: [code], handles: [] }))))
+		.concat([
+			show(Answered({ tag: 61, payload: snapshot, handles: [] })),
+			show(Answered({ tag: 62, payload: [99], handles: [] })),
+		])
+	expected = [
+		"Ok(\"master.txt:42\")",
+		"Err(Refused)",
+		"Err(NotFound)",
+		"Err(NotAFile)",
+		"Err(InvalidPath)",
+		"Err(AccessDenied)",
+		"Err(Unavailable)",
+		"Err(TimedOut)",
+		"Err(Refused)",
+		"contract",
+		"contract",
+	]
+	actual == expected
 }
 
 ## Conflict policies encode to the wire overwrite flag byte.
 expect (conflict_byte(FailIfExists), conflict_byte(Overwrite)) == (0, 1)
 
-## Folder write error codes decode every documented variant and fall back to Unavailable.
+## Folder write error codes decode every documented variant and reject unknown codes.
 expect {
 	codes : List(U8)
-	codes = [1, 2, 3, 4, 5, 6, 7, 0, 99]
+	codes = [1, 2, 3, 4, 5, 6, 7, 8]
 	actual = codes.map(decode_write_error)
-	expected : List(Files.FolderWriteError)
-	expected = [NotFound, AlreadyExists, InvalidPath, AccessDenied, TooLarge, Unreadable, Unavailable, Unavailable, Unavailable]
-	actual == expected
+	expected : List(Try(Files.FolderWriteError, Str))
+	expected = [Ok(NotFound), Ok(AlreadyExists), Ok(InvalidPath), Ok(AccessDenied), Ok(TooLarge), Ok(Unreadable), Ok(Unavailable), Ok(Refused)]
+	actual == expected and decode_write_error(0).is_err() and decode_write_error(99).is_err()
 }
 
-## Created directory decoder accepts a zero-sized directory snapshot and rejects malformed or error outcomes.
+## Created directory decoder accepts a zero-sized directory snapshot, decodes failures, and rejects malformed answers.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
 	bad_kind = EngineHost.handle_from_box(Box.box(0x1020001.U64))
 	dir_snap = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 0), "originals"), "")
 	nonzero_snap = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 4), "originals"), "")
 	mime_snap = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 0), "originals"), "text/plain")
+	show = |outcome| decoded_text(decode_created_dir(outcome), |result| Str.inspect(result.map_ok(|dir| dir.name())))
 	actual =
-		\\ok: ${Str.inspect(read_created_dir(Answered({ tag: 63, payload: dir_snap, handles: [blob] })).map_ok(|dir| dir.name()))}
-		\\nonzero: ${Str.inspect(read_created_dir(Answered({ tag: 63, payload: nonzero_snap, handles: [blob] })).map_ok(|dir| dir.name()))}
-		\\mime: ${Str.inspect(read_created_dir(Answered({ tag: 63, payload: mime_snap, handles: [blob] })).map_ok(|dir| dir.name()))}
-		\\trailing: ${Str.inspect(read_created_dir(Answered({ tag: 63, payload: dir_snap.append(0), handles: [blob] })).map_ok(|dir| dir.name()))}
-		\\bad_kind: ${Str.inspect(read_created_dir(Answered({ tag: 63, payload: dir_snap, handles: [bad_kind] })).map_ok(|dir| dir.name()))}
-		\\no_handle: ${Str.inspect(read_created_dir(Answered({ tag: 63, payload: dir_snap, handles: [] })).map_ok(|dir| dir.name()))}
-		\\invalid_path: ${Str.inspect(read_created_dir(Answered({ tag: 64, payload: [3], handles: [] })).map_ok(|dir| dir.name()))}
-		\\wrong_err_tag: ${Str.inspect(read_created_dir(Answered({ tag: 66, payload: [3], handles: [] })).map_ok(|dir| dir.name()))}
-		\\refused: ${Str.inspect(read_created_dir(Refused).map_ok(|dir| dir.name()))}
+		\\ok: ${show(Answered({ tag: 63, payload: dir_snap, handles: [blob] }))}
+		\\invalid_path: ${show(Answered({ tag: 64, payload: [3], handles: [] }))}
+		\\host_refused: ${show(Answered({ tag: 64, payload: [8], handles: [] }))}
+		\\refused: ${show(Refused)}
+		\\nonzero: ${show(Answered({ tag: 63, payload: nonzero_snap, handles: [blob] }))}
+		\\mime: ${show(Answered({ tag: 63, payload: mime_snap, handles: [blob] }))}
+		\\trailing: ${show(Answered({ tag: 63, payload: dir_snap.append(0), handles: [blob] }))}
+		\\bad_kind: ${show(Answered({ tag: 63, payload: dir_snap, handles: [bad_kind] }))}
+		\\no_handle: ${show(Answered({ tag: 63, payload: dir_snap, handles: [] }))}
+		\\wrong_err_tag: ${show(Answered({ tag: 66, payload: [3], handles: [] }))}
 	expected =
 		\\ok: Ok("originals")
-		\\nonzero: Err(Unavailable)
-		\\mime: Err(Unavailable)
-		\\trailing: Err(Unavailable)
-		\\bad_kind: Err(Unavailable)
-		\\no_handle: Err(Unavailable)
 		\\invalid_path: Err(InvalidPath)
-		\\wrong_err_tag: Err(Unavailable)
+		\\host_refused: Err(Refused)
 		\\refused: Err(Refused)
+		\\nonzero: contract
+		\\mime: contract
+		\\trailing: contract
+		\\bad_kind: contract
+		\\no_handle: contract
+		\\wrong_err_tag: contract
 	actual == expected
 }
 
-## Written file decoders handle snapshots, local size refusals, wire error codes, and malformed replies across all write kinds.
+## Written file decoders handle snapshots, local size refusals, wire error codes, and reject malformed replies across all write kinds.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
 	snap = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 12), "report.csv"), "text/csv")
-	summary = |result| result.map_ok(|f| "${f.name()}:${f.mime()}:${f.size().to_str()}")
+	show = |ok_tag, err_tag, outcome| decoded_text(
+		decode_written_file(ok_tag, err_tag, outcome),
+		|result| Str.inspect(result.map_ok(|f| "${f.name()}:${f.mime()}:${f.size().to_str()}")),
+	)
 	actual =
-		\\write_bytes: ${Str.inspect(summary(read_written_file(65, 66)(Answered({ tag: 65, payload: snap, handles: [blob] }))))}
-		\\write_file: ${Str.inspect(summary(read_written_file(67, 68)(Answered({ tag: 67, payload: snap, handles: [blob] }))))}
-		\\copy_file: ${Str.inspect(summary(read_written_file(69, 70)(Answered({ tag: 69, payload: snap, handles: [blob] }))))}
-		\\rename_file: ${Str.inspect(summary(read_written_file(71, 72)(Answered({ tag: 71, payload: snap, handles: [blob] }))))}
-		\\local_too_large: ${Str.inspect(summary(read_written_file(65, 66)(LocalRefused([5]))))}
-		\\exists: ${Str.inspect(summary(read_written_file(69, 70)(Answered({ tag: 70, payload: [2], handles: [] }))))}
-		\\unreadable: ${Str.inspect(summary(read_written_file(67, 68)(Answered({ tag: 68, payload: [6], handles: [] }))))}
-		\\wrong_tag: ${Str.inspect(summary(read_written_file(65, 66)(Answered({ tag: 67, payload: snap, handles: [blob] }))))}
-		\\extra_handle: ${Str.inspect(summary(read_written_file(65, 66)(Answered({ tag: 65, payload: snap, handles: [blob, blob] }))))}
-		\\truncated: ${Str.inspect(summary(read_written_file(65, 66)(Answered({ tag: 65, payload: [1, 2, 3], handles: [blob] }))))}
-		\\refused: ${Str.inspect(summary(read_written_file(71, 72)(Refused)))}
+		\\write_bytes: ${show(65, 66, Answered({ tag: 65, payload: snap, handles: [blob] }))}
+		\\write_file: ${show(67, 68, Answered({ tag: 67, payload: snap, handles: [blob] }))}
+		\\copy_file: ${show(69, 70, Answered({ tag: 69, payload: snap, handles: [blob] }))}
+		\\rename_file: ${show(71, 72, Answered({ tag: 71, payload: snap, handles: [blob] }))}
+		\\local_too_large: ${show(65, 66, LocalRefused([5]))}
+		\\exists: ${show(69, 70, Answered({ tag: 70, payload: [2], handles: [] }))}
+		\\unreadable: ${show(67, 68, Answered({ tag: 68, payload: [6], handles: [] }))}
+		\\host_refused: ${show(65, 66, Answered({ tag: 66, payload: [8], handles: [] }))}
+		\\refused: ${show(71, 72, Refused)}
+		\\wrong_tag: ${show(65, 66, Answered({ tag: 67, payload: snap, handles: [blob] }))}
+		\\extra_handle: ${show(65, 66, Answered({ tag: 65, payload: snap, handles: [blob, blob] }))}
+		\\truncated: ${show(65, 66, Answered({ tag: 65, payload: [1, 2, 3], handles: [blob] }))}
+		\\unknown_code: ${show(65, 66, Answered({ tag: 66, payload: [9], handles: [] }))}
 	expected =
 		\\write_bytes: Ok("report.csv:text/csv:12")
 		\\write_file: Ok("report.csv:text/csv:12")
@@ -1035,32 +1137,35 @@ expect {
 		\\local_too_large: Err(TooLarge)
 		\\exists: Err(AlreadyExists)
 		\\unreadable: Err(Unreadable)
-		\\wrong_tag: Err(Unavailable)
-		\\extra_handle: Err(Unavailable)
-		\\truncated: Err(Unavailable)
+		\\host_refused: Err(Refused)
 		\\refused: Err(Refused)
+		\\wrong_tag: contract
+		\\extra_handle: contract
+		\\truncated: contract
+		\\unknown_code: contract
 	actual == expected
 }
 
-## Delete file decoder accepts an empty tag 73 answer and rejects unexpected payloads, handles, or errors.
+## Delete file decoder accepts an empty tag 73 answer, decodes failures, and rejects unexpected payloads, handles, or tags.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
+	show = |outcome| decoded_text(decode_deleted_file(outcome), Str.inspect)
 	actual =
-		\\ok: ${Str.inspect(read_deleted_file(Answered({ tag: 73, payload: [], handles: [] })))}
-		\\not_found: ${Str.inspect(read_deleted_file(Answered({ tag: 74, payload: [1], handles: [] })))}
-		\\denied: ${Str.inspect(read_deleted_file(Answered({ tag: 74, payload: [4], handles: [] })))}
-		\\extra_byte: ${Str.inspect(read_deleted_file(Answered({ tag: 73, payload: [0], handles: [] })))}
-		\\extra_handle: ${Str.inspect(read_deleted_file(Answered({ tag: 73, payload: [], handles: [blob] })))}
-		\\wrong_tag: ${Str.inspect(read_deleted_file(Answered({ tag: 71, payload: [], handles: [] })))}
-		\\refused: ${Str.inspect(read_deleted_file(Refused))}
+		\\ok: ${show(Answered({ tag: 73, payload: [], handles: [] }))}
+		\\not_found: ${show(Answered({ tag: 74, payload: [1], handles: [] }))}
+		\\denied: ${show(Answered({ tag: 74, payload: [4], handles: [] }))}
+		\\refused: ${show(Refused)}
+		\\extra_byte: ${show(Answered({ tag: 73, payload: [0], handles: [] }))}
+		\\extra_handle: ${show(Answered({ tag: 73, payload: [], handles: [blob] }))}
+		\\wrong_tag: ${show(Answered({ tag: 71, payload: [], handles: [] }))}
 	expected =
 		\\ok: Ok({})
 		\\not_found: Err(NotFound)
 		\\denied: Err(AccessDenied)
-		\\extra_byte: Err(Unavailable)
-		\\extra_handle: Err(Unavailable)
-		\\wrong_tag: Err(Unavailable)
 		\\refused: Err(Refused)
+		\\extra_byte: contract
+		\\extra_handle: contract
+		\\wrong_tag: contract
 	actual == expected
 }
 
@@ -1082,17 +1187,18 @@ expect {
 ## Default file picker request uses single-file selection and no filters.
 expect encode_pick_files({}) == [0, 0, 0, 0, 0]
 
-## Programmatic file picker decodes picked files, cancellation, refusal, and malformed payloads.
+## Programmatic file picker decodes picked files, cancellation, refusal, and rejects malformed payloads.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
 	one = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 9), "data.csv"), "text/csv")
 	picked_payload = ServiceWire.put_u32(ServiceWire.put_u32([], 1), 2).concat(one)
-	describe = |outcome| match read_pick_files(outcome) {
-		Ok(PickedFiles({ files: [file], refused })) => "picked:${file.name()}:${file.size().to_str()}:${refused.to_str()}"
-		Ok(PickedFiles(_)) => "picked:other"
-		Ok(Canceled) => "canceled"
-		Err(Unavailable) => "unavailable"
-		Err(Refused) => "refused"
+	describe = |outcome| match decode_pick_files(outcome) {
+		Ok(Ok(PickedFiles({ files: [file], refused }))) => "picked:${file.name()}:${file.size().to_str()}:${refused.to_str()}"
+		Ok(Ok(PickedFiles(_))) => "picked:other"
+		Ok(Ok(Canceled)) => "canceled"
+		Ok(Err(Unavailable)) => "unavailable"
+		Ok(Err(Refused)) => "refused"
+		Err(_) => "contract"
 	}
 	actual =
 		\\picked: ${describe(Answered({ tag: 75, payload: picked_payload, handles: [blob] }))}
@@ -1106,8 +1212,8 @@ expect {
 		\\canceled: canceled
 		\\unavailable: unavailable
 		\\refused: refused
-		\\bad-handles: unavailable
-		\\bad-cancel: unavailable
+		\\bad-handles: contract
+		\\bad-cancel: contract
 	actual == expected
 }
 
@@ -1146,15 +1252,16 @@ expect {
 	Bool.True
 }
 
-## Programmatic folder picker decodes a chosen folder, cancellation, refusal, and malformed payloads.
+## Programmatic folder picker decodes a chosen folder, cancellation, refusal, and rejects malformed payloads.
 expect {
 	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
 	folder_payload = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 0), "Master"), "")
-	describe = |outcome| match read_pick_folder(outcome) {
-		Ok(PickedFolder(folder)) => "folder:${folder.name()}"
-		Ok(Canceled) => "canceled"
-		Err(Unavailable) => "unavailable"
-		Err(Refused) => "refused"
+	describe = |outcome| match decode_pick_folder(outcome) {
+		Ok(Ok(PickedFolder(folder))) => "folder:${folder.name()}"
+		Ok(Ok(Canceled)) => "canceled"
+		Ok(Err(Unavailable)) => "unavailable"
+		Ok(Err(Refused)) => "refused"
+		Err(_) => "contract"
 	}
 	actual =
 		\\picked: ${describe(Answered({ tag: 78, payload: folder_payload, handles: [blob] }))}
@@ -1168,7 +1275,7 @@ expect {
 		\\canceled: canceled
 		\\unavailable: unavailable
 		\\refused: refused
-		\\missing-handle: unavailable
-		\\trailing-byte: unavailable
+		\\missing-handle: contract
+		\\trailing-byte: contract
 	actual == expected
 }

@@ -7,7 +7,7 @@ import pf.Win
 import pf.Worker
 
 main : Engine.Program(_)
-main = Engine.program_store({}, |_| store, |_| view()).with_workers([reconcile.registration()])
+main = Engine.program_store({}, |_| store, |_| view()).with_workers([reconcile.registration(), export_counts.registration()])
 
 native = Win.Features.use([Win.Features.direct3d!, Win.Features.workers!, Win.Features.grid!])
 
@@ -16,6 +16,34 @@ reconcile = Worker.task({
 	name: "roc-native-windows.example/workers/reconcile",
 	run!: |counts| Ok(Stock.reconcile(counts)),
 })
+
+## Write the submitted counts to a CSV file in the job. Each builder
+## operation answers only the refusals it can meet, and `?` gathers them
+## into `Win.Files.BuildError`.
+export_counts : Worker.Task(List(Stock.Count), Engine.File, Win.Files.BuildError)
+export_counts = Worker.task({
+	name: "roc-native-windows.example/workers/export",
+	run!: |counts| {
+		csv = Win.Files.build!({ name: "stock-counts.csv", mime: Mime("text/csv") })?
+		csv.append!("expected,counted\r\n".to_utf8())?
+		for count in counts {
+			csv.append!("${count.expected.to_str()},${count.counted.to_str()}\r\n".to_utf8())?
+		}
+		csv.finish!()
+	},
+})
+
+## What the page says about an export that did not produce a file.
+export_failed : Worker.Error(Win.Files.BuildError) -> Str
+export_failed = |error| match error {
+	Failed(TooLarge({ limit, size, adding })) => "The export would pass ${limit.to_str()} bytes: it holds ${size.to_str()} and needs ${adding.to_str()} more."
+	Failed(Unreadable) => "A file the export copies changed or went away."
+	Failed(TooManyHandles({ limit })) => "The export job already holds ${limit.to_str()} files."
+	Failed(Unwritable(DiskFull)) => "The disk is full."
+	Failed(Unwritable(AccessDenied)) => "The temporary folder refused the export."
+	Failed(Unwritable(Other(code))) => "The export could not be written (Windows error ${code.to_str()})."
+	other => "Export failed: ${Str.inspect(other)}"
+}
 
 inventory =
 	match Engine.Table.from_list([
@@ -45,6 +73,7 @@ store = Engine.store(
 		mismatches: Engine.cell(Bool.False),
 		second_page: Engine.cell(Bool.False),
 		job: Engine.cell(initial_job),
+		export: Engine.cell(initial_job),
 		variance: Engine.cell(NoSnapshot),
 		status: Engine.cell("Edit a count, then reconcile a snapshot."),
 	}.Engine.Cells,
@@ -206,6 +235,21 @@ view = || {
 										on_press: Engine.handle(|_| [cells.job.update(|run| { ..run, running: Bool.False }), cells.status.set("Reconciliation cancelled.")]),
 									},
 								),
+								Win.Ui.button(
+									"Export CSV",
+									{
+										on_press: Engine.handle_by(
+											cells.counts.signal(),
+											|table, _| {
+												snapshot = table.fold([], |counts, _, item| counts.append(Stock.count(item)))
+												[
+													cells.export.update(|before| { serial: before.serial + 1, running: Bool.True, counts: snapshot }),
+													cells.status.set("Exporting submitted counts…"),
+												]
+											},
+										),
+									},
+								),
 							],
 						),
 						Win.Ui.status_text(cells.status.signal(), { text: design.summary }),
@@ -226,6 +270,19 @@ view = || {
 								cells.variance.set(Measured({ total: submitted.counts.len(), different: submitted.counts.len() - totals.matched })),
 							]
 							Err(error) => [finish, cells.status.set("Worker failed: ${Str.inspect(error)}")]
+						}
+					},
+				),
+			),
+			Engine.watch_latest(
+				cells.export.signal(),
+				|run| if (run.running) [export_counts.ask(run.counts)] else [],
+				Engine.react(
+					|_, result| {
+						finish = cells.export.update(|run| { ..run, running: Bool.False })
+						match result {
+							Ok(file) => [finish, cells.status.set("Exported ${file.name()}: ${file.size().to_str()} bytes.")]
+							Err(error) => [finish, cells.status.set(export_failed(error))]
 						}
 					},
 				),

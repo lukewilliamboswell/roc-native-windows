@@ -5,6 +5,7 @@
 //! cycles into `view` or `window`.
 
 pub(crate) mod com;
+pub(crate) mod console;
 pub(crate) mod crypto;
 pub(crate) mod gdi;
 pub(crate) mod locale;
@@ -34,6 +35,8 @@ pub(crate) const WAKE_PUMP: u32 = WM_APP + 7;
 pub(crate) const APPLY_PENDING_EDIT: u32 = WM_APP + 3;
 /// Posted by a `Ui.split_pane` splitter bar when the user drags or nudges it.
 pub(crate) const SPLIT_PANE_CHANGED: u32 = WM_APP + 9;
+/// Posted to the pump window by the UI engine thread when a turn completes.
+pub(crate) const TURN_COMPLETE: u32 = WM_APP + 11;
 
 static PUMP_WINDOW: AtomicUsize = AtomicUsize::new(0);
 
@@ -117,6 +120,7 @@ pub(crate) fn child(parent: HWND, font: HFONT, ex: u32, class: PCWSTR, style: u3
                 std::io::Error::last_os_error()
             ));
         }
+        native::count_paints(hwnd);
         native::set_font(hwnd, font, false);
         Ok(hwnd)
     }

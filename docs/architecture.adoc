@@ -97,6 +97,17 @@ request handle, so its thread stops instead of waiting out the timeout.
 A raster update keeps the current picture until the replacement is
 ready, and a shader keeps its last frame while a new texture renders.
 
+When the observatory is recording, a `roc-observe` thread writes the
+capture. The UI thread and each worker thread fill their own buffers of
+detail records without a lock and hand them over at the end of each
+pump tick or job. Summary records go to a separate shared buffer that
+detail cannot fill. The writer runs below normal priority and commits a
+SQLite transaction per batch, summary records first, and a
+`roc-observe-sampler` thread samples the process every 100 ms. No thread
+ever waits for the writer: a record that finds no room is dropped and
+counted. See
+xref:observatory.adoc#observatory-cost[What recording costs].
+
 The image queue never refuses work, so no number of images can fail an
 app. Each image has at most one pending source and one pending resize.
 A newer input for an image replaces its older one before the worker

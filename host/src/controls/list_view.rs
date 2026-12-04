@@ -665,7 +665,7 @@ pub(crate) use super::collection::increasing;
 
 #[cfg(windows)]
 mod native {
-    use super::super::collection::{Delta, child_of, common_ends};
+    use super::super::collection::{self, Class, Delta, Items, child_of, common_ends};
     use super::{
         Change, Column, ColumnAlign, Key, Kind, Report, Result, Row, RowDensity, TableStyles, Tree,
         check_size, compute_column_widths, plan_update, read_row, tags,
@@ -678,9 +678,7 @@ mod native {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{GetDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SelectObject};
     use windows_sys::Win32::UI::Controls::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, SendMessageW, WM_SETREDRAW,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SendMessageW};
 
     pub(crate) const HEADER_DIP: i32 = 32;
 
@@ -731,6 +729,8 @@ mod native {
         /// Client width last used for flex column distribution.
         last_client_width: Option<i32>,
         measured: Measured,
+        /// Text widths by string, so repeated cell values are measured once.
+        text_widths: TextWidths,
         /// Each mounted row's index by its element.
         rows_at: HashMap<Key, usize>,
         /// Each mounted row's index by its key, for O(1) duplicate and selection lookups.
@@ -747,6 +747,9 @@ mod native {
         density_applied: Option<(RowDensity, u32)>,
         /// Owned 1px-wide image list controlling `LVS_REPORT` row height.
         row_height_imagelist: Option<HIMAGELIST>,
+        /// The height of a row as the list view lays them out, read once a
+        /// row exists and again after a font, DPI or density change.
+        row_height: Option<i32>,
         /// Per-row, per-column cell styles shared with custom draw.
         styles: TableStyles,
         /// HWND where `styles` is currently registered.
@@ -811,26 +814,135 @@ mod native {
         }
     }
 
+    /// The most strings one generation of `TextWidths` holds. Two
+    /// generations are kept, so at most twice this many are remembered.
+    const TEXT_WIDTHS_LIMIT: usize = 4096;
+
+    /// Widths in two generations. When the recent one fills it becomes the
+    /// older one, and a width found in the older one moves back to the
+    /// recent one, so values still in use survive while a long stream of
+    /// unique values is forgotten. Clearing everything instead made a list
+    /// with more than the limit's distinct values measure even repeated
+    /// values again after every clear.
+    #[derive(Default)]
+    struct Generations {
+        recent: HashMap<String, i32>,
+        older: HashMap<String, i32>,
+    }
+
+    impl Generations {
+        fn get(&mut self, text: &str) -> Option<i32> {
+            if let Some(&width) = self.recent.get(text) {
+                return Some(width);
+            }
+            let width = self.older.remove(text)?;
+            self.insert(text, width);
+            Some(width)
+        }
+
+        fn insert(&mut self, text: &str, width: i32) {
+            if self.recent.len() >= TEXT_WIDTHS_LIMIT {
+                self.older = std::mem::take(&mut self.recent);
+            }
+            self.recent.insert(text.to_owned(), width);
+        }
+
+        fn clear(&mut self) {
+            self.recent.clear();
+            self.older.clear();
+        }
+
+        #[cfg(test)]
+        fn len(&self) -> usize {
+            self.recent.len() + self.older.len()
+        }
+    }
+
+    /// A width used now and then survives a stream of unique values far
+    /// longer than one generation, and the cache never holds more than two
+    /// generations.
+    #[test]
+    fn widths_in_use_survive_a_stream_of_unique_values() {
+        let mut widths = Generations::default();
+        widths.insert("Pending", 7);
+        for n in 0..TEXT_WIDTHS_LIMIT * 5 {
+            widths.insert(&format!("unique {n}"), 1);
+            if n % (TEXT_WIDTHS_LIMIT / 2) == 0 {
+                assert_eq!(widths.get("Pending"), Some(7), "after {n} unique values");
+            }
+            assert!(widths.len() <= TEXT_WIDTHS_LIMIT * 2);
+        }
+        assert_eq!(widths.get("Pending"), Some(7));
+        assert_eq!(widths.get("unique 0"), None);
+        widths.clear();
+        assert_eq!(widths.len(), 0);
+    }
+
+    /// Measured text widths by string for one font and DPI, so a value
+    /// repeated across cells (a status, a date) is measured once. Widths
+    /// are the bare text; a pill's padding is added on top.
+    #[derive(Default)]
+    struct TextWidths {
+        font: Option<(usize, u32)>,
+        plain: Generations,
+        tabular: Generations,
+    }
+
+    impl TextWidths {
+        /// Forget every width unless they were measured with `font` at `dpi`.
+        fn use_font(&mut self, font: HFONT, dpi: u32) {
+            let key = Some((font as usize, dpi));
+            if self.font != key {
+                self.font = key;
+                self.plain.clear();
+                self.tabular.clear();
+            }
+        }
+
+        fn get(&mut self, text: &str, tabular: bool) -> Option<i32> {
+            if tabular {
+                self.tabular.get(text)
+            } else {
+                self.plain.get(text)
+            }
+        }
+
+        fn remember(&mut self, text: &str, tabular: bool, width: i32) {
+            let widths = if tabular {
+                &mut self.tabular
+            } else {
+                &mut self.plain
+            };
+            widths.insert(text, width);
+        }
+    }
+
     /// The list's DC with its font selected, acquired on the first
     /// measurement and released on drop.
-    struct Measure {
+    struct Measure<'a> {
         hwnd: HWND,
         font: HFONT,
         dc: HDC,
         original: HGDIOBJ,
+        known: &'a mut TextWidths,
     }
 
-    impl Measure {
-        fn new(hwnd: HWND, font: HFONT) -> Self {
+    impl<'a> Measure<'a> {
+        fn new(hwnd: HWND, font: HFONT, dpi: u32, known: &'a mut TextWidths) -> Self {
+            known.use_font(font, dpi);
             Self {
                 hwnd,
                 font,
                 dc: null_mut(),
                 original: null_mut(),
+                known,
             }
         }
 
         fn width(&mut self, text: &str, tabular: bool) -> Result<i32> {
+            if let Some(width) = self.known.get(text, tabular) {
+                return Ok(width);
+            }
             if self.dc.is_null() {
                 // SAFETY: This window lives on the calling thread. The font
                 // outlives the measurement and drop restores the original.
@@ -842,11 +954,13 @@ mod native {
                     self.original = SelectObject(self.dc, self.font);
                 }
             }
-            Ok(if tabular {
+            let width = if tabular {
                 crate::style::native::tabular_text_width(self.dc, text)
             } else {
                 text_width(self.dc, text)
-            })
+            };
+            self.known.remember(text, tabular, width);
+            Ok(width)
         }
 
         fn cell_width(&mut self, text: &str, pill: bool, tabular: bool, dpi: u32) -> Result<i32> {
@@ -874,7 +988,7 @@ mod native {
         }
     }
 
-    impl Drop for Measure {
+    impl Drop for Measure<'_> {
         fn drop(&mut self) {
             if !self.dc.is_null() {
                 // SAFETY: The DC was acquired from this window on this thread.
@@ -907,6 +1021,7 @@ mod native {
             if self.density_applied == Some((density, dpi)) {
                 return false;
             }
+            self.row_height = None;
             let row_px = scale(dpi, density.row_dip()).max(1);
             // SAFETY: Create a private 1px-wide image list whose height controls LVS_REPORT row height.
             let next = unsafe { ImageList_Create(1, row_px, ILC_COLOR32, 1, 0) };
@@ -1007,7 +1122,35 @@ mod native {
                 dirty.insert(top);
             }
             let old = &self.items.rows;
-            let (start, removed, keys) = if restructured {
+            let mounts = &self.items.column_mounts;
+            let columns_moved = || {
+                delta
+                    .moved
+                    .iter()
+                    .chain(delta.removed.iter())
+                    .any(|key| mounts.contains(key))
+            };
+            let items = Items {
+                owner: root,
+                old: |index: usize| old[index].mount,
+                len: old.len(),
+                at: |key| self.rows_at.get(&key).copied(),
+                head: mounts.last().copied(),
+                classify: |key| {
+                    Ok(match tree.node(key).kind {
+                        Kind::Element(_) => Class::Item,
+                        _ => Class::Skip,
+                    })
+                },
+            };
+            let spliced = if restructured && !columns_moved() {
+                collection::splice(tree, &items, delta)?
+            } else {
+                None
+            };
+            let (start, removed, keys) = if let Some(splice) = spliced {
+                (splice.start, splice.removed, splice.keys)
+            } else if restructured {
                 let children = &tree.node(root).children;
                 crate::work::add(Op::CollectionScan, children.len() as u64);
                 let elements: Vec<Key> = children
@@ -1039,6 +1182,14 @@ mod native {
             let columns = &self.items.columns;
             let mut rows = Vec::with_capacity(keys.len());
             for key in keys {
+                // A row that kept its element and its cells is still what
+                // it was.
+                if let Some(&index) = self.rows_at.get(&key)
+                    && !dirty.contains(&key)
+                {
+                    rows.push(old[index].clone());
+                    continue;
+                }
                 if !matches!(&tree.node(key).kind, Kind::Element(tag) if tag == row_tag) {
                     return Ok(None);
                 }
@@ -1264,14 +1415,17 @@ mod native {
             // Keep the measured widths in step with each native change, so
             // only written cells are measured again.
             let incremental = self.measured.font == Some((font as usize, dpi));
-            let mut measure = Measure::new(hwnd, font);
+            let mut measure = Measure::new(hwnd, font, dpi, &mut self.text_widths);
             let desired = &self.items;
             let has_clear = plan.iter().any(|change| matches!(change, Change::Clear));
             let structural_edits = plan
                 .iter()
                 .filter(|change| matches!(change, Change::Delete(_) | Change::Insert(_)))
                 .count();
-            let bulk_redraw = structural_edits > 8 || (has_clear && desired.rows.len() > 8);
+            // Any change of more than a few rows or cells repaints once at
+            // the end rather than once per native message: each
+            // LVM_SETITEMTEXTW invalidates its row as much as an insert does.
+            let bulk_redraw = plan.len() > 8 || (has_clear && desired.rows.len() > 8);
             let bulk_measure = incremental && structural_edits > 8 && !has_clear;
             if bulk_measure {
                 let old_mid_widths: Vec<Vec<i32>> = self
@@ -1311,16 +1465,20 @@ mod native {
             impl Drop for RedrawGuard {
                 fn drop(&mut self) {
                     if self.1 {
-                        // SAFETY: Re-enable painting on the live ListView on this thread.
-                        unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+                        crate::native::set_redraw(self.0, true);
                         crate::native::invalidate(self.0, false);
                     }
                 }
             }
-            let _redraw = RedrawGuard(hwnd, bulk_redraw);
+            // Suppress per-row repaints during the bulk change. Inside a
+            // sync the list stays held until arrange has placed it, so it
+            // repaints once, after its move; outside one it resumes here.
+            let held = bulk_redraw && crate::native::hold_redraw(hwnd);
+            let _redraw = RedrawGuard(hwnd, bulk_redraw && !held);
             if bulk_redraw {
-                // SAFETY: Suppress per-row repaints during bulk inserts/deletes.
-                unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+                if !held {
+                    crate::native::set_redraw(hwnd, false);
+                }
                 if desired.rows.len() > old_len {
                     // SAFETY: Pre-allocate ListView storage for the target row count.
                     unsafe {
@@ -1513,8 +1671,12 @@ mod native {
         /// Measure every heading and cell again, as after a font or DPI change.
         pub(crate) fn measure(&mut self, hwnd: HWND, font: HFONT, dpi: u32) -> Result<()> {
             self.sync_density(hwnd, dpi, self.density);
+            self.row_height = None;
             let columns = &self.items.columns;
-            let mut measure = Measure::new(hwnd, font);
+            // A font or DPI change can hand back a recycled font handle, so
+            // a full measurement never trusts widths from before it.
+            self.text_widths = TextWidths::default();
+            let mut measure = Measure::new(hwnd, font, dpi, &mut self.text_widths);
             let mut measured = Measured {
                 font: Some((font as usize, dpi)),
                 headings: columns
@@ -1554,10 +1716,7 @@ mod native {
             if !self.has_flex_columns() {
                 return Ok(());
             }
-            let mut client = RECT::default();
-            // SAFETY: The list view is live on this thread and `client` is writable.
-            unsafe { GetClientRect(hwnd, &mut client) };
-            let client_width = client.right - client.left;
+            let client_width = self.fitted_client_width(hwnd, dpi);
             if client_width <= 0 {
                 return Ok(());
             }
@@ -1571,15 +1730,72 @@ mod native {
 
         fn apply_widths(&mut self, hwnd: HWND, dpi: u32) -> Result<()> {
             let client_width = if self.has_flex_columns() {
-                let mut client = RECT::default();
-                // SAFETY: The list view is live on this thread and `client` is writable.
-                unsafe { GetClientRect(hwnd, &mut client) };
-                let width = client.right - client.left;
+                let width = self.fitted_client_width(hwnd, dpi);
                 (width > 0).then_some(width)
             } else {
                 None
             };
             self.apply_widths_for(hwnd, dpi, client_width)
+        }
+
+        /// The client width the list view has once its vertical scroll bar
+        /// matches its rows: its width less its borders, and less a scroll
+        /// bar when its rows overflow the height below its header.
+        ///
+        /// Its own client rectangle can be stale. A list view hidden or
+        /// with its painting held does not fit its scroll bars to a new
+        /// size or row count until it shows or resumes, so one held through
+        /// the arrange that places it would have its columns fitted to the
+        /// width of the scroll bars it had before, and keep them once its
+        /// scroll bars change. A horizontal scroll bar is not counted:
+        /// flexible columns fill the width, so it shows only when fixed
+        /// columns alone are wider than the list.
+        fn fitted_client_width(&mut self, hwnd: HWND, dpi: u32) -> i32 {
+            use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GWL_STYLE, GetWindowLongPtrW, SM_CXVSCROLL, SM_CYHSCROLL, WS_HSCROLL, WS_VSCROLL,
+            };
+            let metric = |index| {
+                // SAFETY: Plain DPI system metric query.
+                let value = unsafe { GetSystemMetricsForDpi(index, dpi.max(96)) };
+                if value > 0 {
+                    value
+                } else {
+                    scale(dpi, 17).max(1)
+                }
+            };
+            let mut client = RECT::default();
+            // SAFETY: The list view is live on this thread and `client` is
+            // writable.
+            let style = unsafe {
+                GetClientRect(hwnd, &mut client);
+                GetWindowLongPtrW(hwnd, GWL_STYLE) as u32
+            };
+            let vertical = metric(SM_CXVSCROLL);
+            let horizontal = metric(SM_CYHSCROLL);
+            // The scroll bars the list has now are part of its client
+            // rectangle's shortfall; the rest is its borders.
+            let shown = |bar, size| if style & bar != 0 { size } else { 0 };
+            let width = client.right - client.left + shown(WS_VSCROLL, vertical);
+            let height = client.bottom - client.top + shown(WS_HSCROLL, horizontal);
+            let rows = self.items.rows.len();
+            if rows == 0 {
+                return width;
+            }
+            let row_height = match self.row_height {
+                Some(height) => height,
+                None => {
+                    let read = item_height(hwnd);
+                    self.row_height = read;
+                    read.unwrap_or_else(|| scale(dpi, self.density.row_dip()))
+                }
+            };
+            let body = height - header_height(hwnd);
+            if (rows as i64) * i64::from(row_height.max(1)) > i64::from(body) {
+                width - vertical
+            } else {
+                width
+            }
         }
 
         fn apply_widths_for(
@@ -1608,14 +1824,36 @@ mod native {
                 })
                 .collect();
             let widths = compute_column_widths(&specs, &auto_widths, client_width, dpi);
-            for (index, &width) in widths.iter().enumerate() {
-                if self.widths.get(index) != Some(&width) {
-                    native_ok(
-                        send(hwnd, LVM_SETCOLUMNWIDTH, index, width as isize),
-                        "set a report column width",
-                    )?;
-                }
+            let changed = widths
+                .iter()
+                .enumerate()
+                .filter(|&(index, width)| self.widths.get(index) != Some(width))
+                .count();
+            // A shown list view scrolls and synchronously repaints the
+            // rows right of a column inside each LVM_SETCOLUMNWIDTH, a full
+            // paint of its visible rows per column. Hold its painting,
+            // until the sync or place around this ends if one is open, so
+            // the new widths paint once, from WM_PAINT. With no hold open,
+            // suspend it here when more than one column paints.
+            let held = changed > 0 && crate::native::hold_redraw(hwnd);
+            let suspended = !held && changed > 1 && crate::native::shown(hwnd);
+            if suspended {
+                crate::native::set_redraw(hwnd, false);
             }
+            let result = widths.iter().enumerate().try_for_each(|(index, &width)| {
+                if self.widths.get(index) == Some(&width) {
+                    return Ok(());
+                }
+                native_ok(
+                    send(hwnd, LVM_SETCOLUMNWIDTH, index, width as isize),
+                    "set a report column width",
+                )
+            });
+            if suspended {
+                crate::native::set_redraw(hwnd, true);
+                crate::native::invalidate(hwnd, false);
+            }
+            result?;
             self.widths = widths;
             self.last_client_width = client_width;
             Ok(())
@@ -1819,6 +2057,27 @@ mod native {
         if shift != 0 {
             send(hwnd, LVM_SCROLL, 0, shift as isize);
         }
+    }
+
+    /// The height of a list view's shown header, read from the header
+    /// window itself, which is not a list view message.
+    fn header_height(hwnd: HWND) -> i32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GWL_STYLE, GetWindowLongPtrW, WS_VISIBLE,
+        };
+        let mut rect = RECT::default();
+        // SAFETY: The list view is live on this thread; its header, if any,
+        // is its child, and the rectangle is writable.
+        unsafe {
+            let header = FindWindowExW(hwnd, null_mut(), WC_HEADERW, std::ptr::null());
+            if header.is_null()
+                || GetWindowLongPtrW(header, GWL_STYLE) as u32 & WS_VISIBLE == 0
+                || GetWindowRect(header, &mut rect) == 0
+            {
+                return 0;
+            }
+        }
+        rect.bottom - rect.top
     }
 
     fn item_height(hwnd: HWND) -> Option<i32> {

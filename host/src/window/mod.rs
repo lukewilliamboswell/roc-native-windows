@@ -13,8 +13,8 @@ use crate::taskbar::native::Taskbar;
 use crate::view::composing;
 use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
 use crate::win32::{
-    APPLY_PENDING_EDIT, SPLIT_PANE_CHANGED, WAKE_PUMP, clear_pump_window, last_error,
-    set_pump_window, wide,
+    APPLY_PENDING_EDIT, SPLIT_PANE_CHANGED, TURN_COMPLETE, WAKE_PUMP, clear_pump_window,
+    last_error, set_pump_window, wide,
 };
 use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, Tree, enabled_flag};
 use crate::{Event, Result};
@@ -31,23 +31,29 @@ use windows_sys::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES,
     ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_STATE,
     LVIS_SELECTED, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NM_CLICK, NM_CUSTOMDRAW,
-    NM_DBLCLK, NM_RETURN, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMTREEVIEWW,
-    NMTTDISPINFOW, TCN_SELCHANGE, TTN_GETDISPINFOW, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
-    TVN_SELCHANGEDW, WM_MOUSEHOVER, WM_MOUSELEAVE,
+    NM_DBLCLK, NM_KILLFOCUS, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE,
+    NMLISTVIEW, NMTREEVIEWW, NMTTDISPINFOW, TCN_SELCHANGE, TTN_GETDISPINFOW, TVN_ITEMEXPANDEDW,
+    TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW, WM_MOUSEHOVER, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F2, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    GetActiveWindow, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState,
+    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
 mod input_runtime;
+mod recording;
 mod spec_run;
+mod turn_executor;
 use input_runtime::InputState;
 pub(crate) use input_runtime::queue_surface_mouse;
+use turn_executor::{
+    BatchState, DirtyGuard, HeldInputQueue, InFlightMeta, PostTurn, PumpState, QueuedEvent,
+    TurnCompletion, TurnExecutor, is_client_input,
+};
 
 const PUMP: usize = 1;
 const REPORT_EVENTS: u32 = WM_APP + 1;
@@ -56,7 +62,10 @@ const CLOSE_EVENTS: u32 = WM_APP + 6;
 /// Posted to the pump to run a modal shell dialog outside `APP.borrow_mut()`.
 const DIALOG_EVENTS: u32 = WM_APP + 8;
 /// Posted to the pump to track a native popup menu outside `APP.borrow_mut()`.
-const MENU_EVENTS: u32 = WM_APP + 9;
+/// Every `WM_APP` id the host posts must be distinct: `window_proc` serves
+/// the pump and the top-level windows, so a shared id runs the wrong
+/// handler (`host_messages_are_distinct`).
+const MENU_EVENTS: u32 = WM_APP + 10;
 /// The pump's tick while there is work to poll.
 const PUMP_MS: u32 = 15;
 /// Idle ticks before the pump stops its timer. Any message, turn or
@@ -79,7 +88,7 @@ thread_local! {
 }
 
 struct App {
-    engine: Engine,
+    executor: TurnExecutor,
     tree: Tree,
     calendars: BTreeMap<Key, Calendar>,
     surface: SurfaceRegistry,
@@ -89,28 +98,36 @@ struct App {
     dialog_active: bool,
     pending_menu: Option<PendingMenu>,
     menu_active: bool,
+    modal_depth: u32,
     input: InputState,
+    held_input: HeldInputQueue,
     quit_posted: bool,
     effects: Effects,
     rasters: RasterBridge,
     incoming: Receiver<Event>,
     private: VecDeque<Event>,
+    pending_events: VecDeque<QueuedEvent>,
     opportunity: Option<u64>,
+    pump_state: PumpState,
+    in_flight: Option<InFlightMeta>,
+    batch: BatchState,
+    dirty: DirtyGuard,
+    pending_post_turns: Vec<PostTurn>,
+    pending_edits: Vec<(Key, usize)>,
     report_selection: BTreeSet<Key>,
     report_actions: VecDeque<(Key, &'static str, String)>,
     grid_intents: VecDeque<GridIntent>,
     focus_departures: BTreeSet<Key>,
     driven: bool,
     display_settings: DisplaySettings,
-    /// While set, turns that change no tree structure defer their native
-    /// sync to one flush at the end of the pump tick.
-    coalescing: bool,
     /// A deferred turn changed the tree since the last native sync.
     unsynced: bool,
     pump_armed: bool,
     idle_ticks: u8,
     /// Names disproportionate syncs in a running app; see `sentry_enabled`.
     sentry: Option<Sentry>,
+    /// Measures each sync for the sentry and the observatory.
+    probes: recording::SyncProbes,
     /// Test turns replace the Roc engine.
     #[cfg(test)]
     script: Option<Script>,
@@ -128,7 +145,7 @@ impl App {
         let declarations = Declarations::decode(&Engine::declarations()?)?;
         let effects = Effects::new(send, declarations.clone())?;
         let mut app = Self {
-            engine: Engine::default(),
+            executor: TurnExecutor::default(),
             tree: Tree::new(),
             calendars: BTreeMap::new(),
             surface: SurfaceRegistry::new(window, title, driven, display_settings.read()),
@@ -138,24 +155,33 @@ impl App {
             dialog_active: false,
             pending_menu: None,
             menu_active: false,
+            modal_depth: 0,
             input: InputState::default(),
+            held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects,
             rasters: RasterBridge::default(),
             incoming,
             private: VecDeque::new(),
+            pending_events: VecDeque::new(),
             opportunity: None,
+            pump_state: PumpState::Idle,
+            in_flight: None,
+            batch: BatchState::default(),
+            dirty: DirtyGuard::default(),
+            pending_post_turns: Vec::new(),
+            pending_edits: Vec::new(),
             report_selection: BTreeSet::new(),
             report_actions: VecDeque::new(),
             grid_intents: VecDeque::new(),
             focus_departures: BTreeSet::new(),
             driven,
             display_settings,
-            coalescing: false,
             unsynced: false,
             pump_armed: true,
             idle_ticks: 0,
             sentry: sentry_enabled(driven).then(Sentry::default),
+            probes: recording::SyncProbes::default(),
             #[cfg(test)]
             script: None,
         };
@@ -163,70 +189,376 @@ impl App {
         if let Some(options) = options {
             app.effects.configure_spec(options)?;
         }
-        let facts = app.effects.snapshot(true)?;
+        let facts = app
+            .effects
+            .snapshot(true)
+            .map_err(|fact| fact.to_string())?;
         let boot =
             declarations.boot(&facts, |session, key| app.effects.boot_value(session, key))?;
+        let _tick = recording::tick(crate::observe::TickKind::Deliver);
+        let turn = recording::turn(None, false);
+        // Mount stays on the window thread: hosted registration functions set
+        // window-thread state (§4.10).
         let output = {
             let _span = crate::work::span(crate::work::Span::Turn);
             crate::work::count(crate::work::Op::RocTurn);
-            app.engine.mount(&boot)
+            app.executor.mount(&boot)?
         };
+        if let Some(turn) = turn {
+            turn.finish(output.len());
+        }
         app.apply(&output)?;
+        if !driven {
+            app.executor.promote_to_engine_thread(app.pump.0)?;
+        }
         app.drain_private()?;
         Ok(app)
     }
 
-    fn deliver(&mut self, event: Event) -> Result<()> {
-        crate::work::count(crate::work::Op::RocTurn);
-        #[cfg(test)]
-        if let Some(script) = &mut self.script {
-            let output = {
-                let _span = crate::work::span(crate::work::Span::Turn);
-                script(&event)
-            };
-            return self.apply(&output);
+    fn in_modal(&self) -> bool {
+        self.modal_depth > 0 || self.dialog_active || self.menu_active
+    }
+
+    pub(super) fn open_batch(&mut self) {
+        self.batch.open();
+    }
+
+    fn collect_incoming(&mut self) {
+        while let Ok(event) = self.incoming.try_recv() {
+            self.pending_events.push_back(QueuedEvent::plain(event));
         }
-        let output = {
-            let _span = crate::work::span(crate::work::Span::Turn);
-            self.engine.event(event)?
-        };
-        self.apply(&output)
+    }
+
+    fn has_queued_events(&self) -> bool {
+        !self.private.is_empty()
+            || self.opportunity.is_some()
+            || !self.pending_events.is_empty()
+            || self.input_pending()
+    }
+
+    fn pop_next_queued_event(&mut self) -> Option<QueuedEvent> {
+        // Private turns always precede incoming events, preserving `drain_private`.
+        if let Some(event) = self.private.pop_front() {
+            return Some(QueuedEvent::plain(event));
+        }
+        if let Some(generation) = self.opportunity.take() {
+            let mut payload = vec![255];
+            payload.extend_from_slice(&generation.to_le_bytes());
+            return Some(QueuedEvent::plain(effect_event(payload)));
+        }
+        self.collect_incoming();
+        if let Some(queued) = self.pending_events.pop_front() {
+            return Some(queued);
+        }
+        self.next_surface_input_event().map(QueuedEvent::plain)
+    }
+
+    fn enqueue_event(&mut self, queued: QueuedEvent) {
+        self.pending_events.push_back(queued);
+        self.wake();
+    }
+
+    fn enqueue_and_step(&mut self, queued: QueuedEvent) -> Result<()> {
+        self.enqueue_event(queued);
+        self.step_pump()
+    }
+
+    fn deliver(&mut self, event: Event) -> Result<()> {
+        self.enqueue_and_step(QueuedEvent::plain(event))
     }
 
     /// Deliver the private turns, such as raster bindings. Like queued
     /// answers, those that change no structure share one native sync, so
     /// binding R images costs one sync instead of R (effects-4).
     fn drain_private(&mut self) -> Result<()> {
-        let outer = std::mem::replace(&mut self.coalescing, true);
-        let result = self.deliver_private(outer);
-        self.coalescing = outer;
-        result
+        if self.exited() || self.pump_state != PumpState::Idle || self.private.is_empty() {
+            return Ok(());
+        }
+        self.open_batch();
+        self.step_pump()
     }
 
-    fn deliver_private(&mut self, outer: bool) -> Result<()> {
+    /// Advance the asynchronous turn pump from `Idle` (§4.10).
+    ///
+    /// - Under `TurnExecutor::Inline` (spec runs and deterministic tests), this
+    ///   executes and applies every queued turn synchronously inside the loop.
+    /// - Under `TurnExecutor::EngineThread` (live apps), this starts at most one
+    ///   turn (`Idle -> InFlight`) and returns immediately so the window thread
+    ///   keeps pumping; `on_turn_complete` continues the batch on `TURN_COMPLETE`.
+    pub(super) fn step_pump(&mut self) -> Result<()> {
         loop {
-            while !self.exited()
-                && let Some(event) = self.private.pop_front()
-            {
-                self.deliver(event)?;
-            }
-            // The flush can bind more images, which queues more turns.
-            if outer || !self.unsynced {
+            if self.pump_state != PumpState::Idle {
                 return Ok(());
             }
-            self.flush(Vec::new())?;
+            if self.exited() {
+                self.close_batch_and_flush(false)?;
+                return Ok(());
+            }
+            if self.executor.is_async() && self.batch.expired() {
+                self.close_batch_and_flush(true)?;
+            }
+            if !self.private.is_empty() && !self.batch.is_open() {
+                self.batch.open();
+            }
+            let Some(next) = self.pop_next_queued_event() else {
+                self.close_batch_and_flush(true)?;
+                self.finish_idle_housekeeping()?;
+                if self.pump_state == PumpState::Idle && self.has_queued_events() && !self.exited()
+                {
+                    continue;
+                }
+                return Ok(());
+            };
+            let Some(completion) = self.start_turn(next)? else {
+                return Ok(());
+            };
+            self.finish_turn(completion)?;
         }
     }
 
+    fn start_turn(&mut self, queued: QueuedEvent) -> Result<Option<TurnCompletion>> {
+        debug_assert_eq!(self.pump_state, PumpState::Idle);
+        let coalesced = self.batch.is_open();
+        let is_remote = self.executor.is_async();
+        let mut turn_scope = if is_remote {
+            recording::turn_remote(Some(&queued.event), coalesced)
+        } else {
+            recording::turn(Some(&queued.event), coalesced)
+        };
+        if let Some(turn) = &mut turn_scope
+            && let Some(id) = turn.effect_id()
+        {
+            turn.set_effect_kind(self.effects.kind_of(id));
+        }
+        let observe_turn_id = turn_scope.as_ref().map_or(0, recording::TurnScope::id);
+        let turn_start_focus = self.dirty.focus_counter();
+        self.pump_state = PumpState::InFlight;
+        self.in_flight = Some(InFlightMeta {
+            turn_scope,
+            dirty_clear: queued.dirty_clear,
+            post_turn: queued.post_turn,
+            turn_start_focus,
+            is_remote,
+        });
+
+        #[cfg(test)]
+        if !is_remote && let Some(script) = &mut self.script {
+            let output = {
+                let _span = crate::work::span(crate::work::Span::Turn);
+                script(&queued.event)
+            };
+            return Ok(Some(TurnCompletion {
+                output: Ok(output),
+                metrics: turn_executor::TurnMetrics {
+                    roc_turns: 1,
+                    turn_ticks: 0,
+                    turn_calls: 0,
+                    alloc: crate::observe::AllocTotals::default(),
+                    end_ticks: crate::work::ticks(),
+                },
+            }));
+        }
+
+        match self.executor.begin_turn(queued.event, observe_turn_id) {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                self.in_flight.take();
+                self.pump_state = PumpState::Idle;
+                Err(err)
+            }
+        }
+    }
+
+    fn finish_turn(&mut self, completion: TurnCompletion) -> Result<()> {
+        let _tick = recording::tick(crate::observe::TickKind::Deliver);
+        debug_assert_eq!(self.pump_state, PumpState::InFlight);
+        self.pump_state = PumpState::Applying;
+        let meta = self
+            .in_flight
+            .take()
+            .ok_or("completed turn missing in-flight metadata")?;
+
+        crate::work::add(crate::work::Op::RocTurn, completion.metrics.roc_turns);
+        if completion.metrics.turn_calls > 0 || completion.metrics.turn_ticks > 0 {
+            crate::work::add_span(
+                crate::work::Span::Turn,
+                completion.metrics.turn_ticks,
+                completion.metrics.turn_calls,
+            );
+        }
+
+        let command_bytes = completion.output.as_ref().map_or(0, Vec::len);
+        if let Some(turn_scope) = meta.turn_scope {
+            if meta.is_remote {
+                turn_scope.finish_remote(
+                    command_bytes,
+                    completion.metrics.end_ticks,
+                    completion.metrics.alloc,
+                );
+            } else {
+                turn_scope.finish(command_bytes);
+            }
+        }
+
+        let result = (|| -> Result<()> {
+            let bytes = completion.output?;
+            if let Some((key, seq)) = meta.dirty_clear {
+                self.dirty.clear_if_matching(key, seq);
+            }
+            if !matches!(meta.post_turn, PostTurn::None) {
+                self.pending_post_turns.push(meta.post_turn);
+            }
+            self.apply_with_focus(&bytes, meta.turn_start_focus)?;
+            self.dirty.clear_inflight_untracked();
+            if !self.batch.is_open() && !self.pending_post_turns.is_empty() {
+                self.run_post_turns()?;
+            }
+            Ok(())
+        })();
+
+        self.pump_state = PumpState::Idle;
+        result
+    }
+
+    fn on_turn_complete(&mut self) -> Result<()> {
+        if self.pump_state != PumpState::InFlight {
+            return Ok(());
+        }
+        let Some(completion) = self.executor.try_take_completion() else {
+            return Ok(());
+        };
+        self.finish_turn(completion)?;
+        self.collect_incoming();
+        self.step_pump()
+    }
+
+    fn close_batch_and_flush(&mut self, allow_flush: bool) -> Result<()> {
+        self.batch.close();
+        if allow_flush && !self.exited() {
+            if self.unsynced {
+                self.flush_with_focus(Vec::new(), self.dirty.focus_counter())?;
+            } else if !self.pending_post_turns.is_empty() {
+                self.run_post_turns()?;
+            }
+        } else {
+            self.unsynced = false;
+            self.pending_post_turns.clear();
+        }
+        Ok(())
+    }
+
+    fn run_post_turns(&mut self) -> Result<()> {
+        let actions = std::mem::take(&mut self.pending_post_turns);
+        for action in actions {
+            if self.exited() {
+                break;
+            }
+            match action {
+                PostTurn::None => {}
+                PostTurn::RestoreControlled(key) => {
+                    if !self.dirty.is_dirty(key)
+                        && self.select_key(key)
+                        && let Some(surface) = self.surface.current_mut()
+                    {
+                        surface.restore_controlled_value(key)?;
+                    }
+                }
+                PostTurn::RestoreTree { key, branch } => {
+                    if !self.dirty.is_dirty(key)
+                        && self.select_key(key)
+                        && let Some(surface) = self.surface.current_mut()
+                    {
+                        surface.restore_tree_value(key, branch.as_deref())?;
+                    }
+                }
+                PostTurn::RestoreReport(key) => {
+                    if !self.dirty.is_dirty(key)
+                        && self.select_key(key)
+                        && let Some((hwnd, report)) =
+                            self.surface.current().and_then(|s| s.report(key))
+                    {
+                        report.restore(hwnd)?;
+                    }
+                }
+                PostTurn::RestoreCivil { key, handle } => {
+                    let handle = handle as HWND;
+                    if !self.dirty.is_dirty(key)
+                        && self.select_key(key)
+                        && let Some(surface) = self.surface.current_mut()
+                        && surface.spec_handle(key) == Some(handle)
+                    {
+                        // The Roc handler may decline the proposed typed value.
+                        surface.civil_cancel(handle);
+                        surface.relayout_node(&self.tree, key)?;
+                        surface.reveal_focus(&self.tree, true)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_idle_housekeeping(&mut self) -> Result<()> {
+        if self.pump_state != PumpState::Idle || self.exited() {
+            return Ok(());
+        }
+        let edits = std::mem::take(&mut self.pending_edits);
+        for (surface_id, raw_handle) in edits {
+            if self.pump_state != PumpState::Idle || self.exited() {
+                self.pending_edits.push((surface_id, raw_handle));
+                continue;
+            }
+            let handle = raw_handle as HWND;
+            let blocked = self.window_blocked(surface_id);
+            if let Some(surface) = self.surface.at_mut(surface_id) {
+                surface.settle_edit(handle);
+            }
+            // SAFETY: Querying this UI thread's focus handle.
+            if !blocked
+                && unsafe { GetFocus() } != handle
+                && !composing(handle)
+                && self.select_surface(surface_id).is_ok()
+            {
+                self.commit_civil(handle)?;
+            }
+        }
+        if self.pump_state != PumpState::Idle || self.exited() {
+            return Ok(());
+        }
+        if !self.close_requests.is_empty() {
+            self.drain_closes()?;
+        }
+        if self.pump_state != PumpState::Idle || self.exited() {
+            return Ok(());
+        }
+        if !self.driven && !self.dialogs.is_empty() && !self.dialog_active {
+            // SAFETY: The pump HWND is live for the lifetime of `App`.
+            unsafe { PostMessageW(self.pump.0, DIALOG_EVENTS, 0, 0) };
+        }
+        if !self.driven && self.pending_menu.is_some() && !self.menu_active && !self.dialog_active {
+            // SAFETY: The pump HWND is live for the lifetime of `App`.
+            unsafe { PostMessageW(self.pump.0, MENU_EVENTS, 0, 0) };
+        }
+        Ok(())
+    }
+
     fn poll(&mut self) -> Result<()> {
+        let _tick = recording::tick(crate::observe::TickKind::Poll);
         let _span = crate::work::span(crate::work::Span::Pump);
         crate::work::count(crate::work::Op::PumpTick);
         crate::accessibility::disconnect_retired();
         if self.exited() {
             return Ok(());
         }
+        // Always accept newly arrived worker completions into the event queue,
+        // even while a turn is InFlight (§4.10).
+        self.collect_incoming();
+        if self.pump_state != PumpState::Idle {
+            self.surface.poll();
+            return Ok(());
+        }
         self.drain_input()?;
-        if self.exited() {
+        if self.exited() || self.pump_state != PumpState::Idle {
             return Ok(());
         }
         if self.display_settings.changed() {
@@ -238,13 +570,16 @@ impl App {
         }
         self.surface.poll();
         self.automation_actions()?;
+        if self.exited() || self.pump_state != PumpState::Idle {
+            return Ok(());
+        }
         for dialog in self.effects.poll() {
             if self.driven {
                 if let crate::effects::ModalDialog::SaveError { message, .. } = dialog {
                     eprintln!("spec save failed: {message}");
                 }
             } else {
-                self.queue_dialog(dialog);
+                self.queue_dialog(dialog)?;
             }
         }
         let (images, resized) = self.rasters.poll()?;
@@ -265,32 +600,23 @@ impl App {
                 self.rasters.resize(key, resize)?;
             }
         }
+        self.collect_incoming();
         // Every answer, progress report and timer tick waiting here is its
         // own turn, delivered in order. Turns that change no structure share
-        // one native sync at the end, so N completions cost one sync.
-        self.coalescing = true;
-        let delivered = self.deliver_queued();
-        self.coalescing = false;
-        delivered?;
-        if self.unsynced {
-            self.flush(Vec::new())?;
+        // one native sync at the end of the coalescing batch, so N completions
+        // cost one sync.
+        if self.has_queued_events() {
+            self.open_batch();
+            self.step_pump()?;
         }
-        self.settle_pump();
-        Ok(())
-    }
-
-    fn deliver_queued(&mut self) -> Result<()> {
-        if let Some(generation) = self.opportunity.take() {
-            let mut payload = vec![255];
-            payload.extend_from_slice(&generation.to_le_bytes());
-            self.deliver(effect_event(payload))?;
-            self.drain_private()?;
-        }
-        while !self.exited()
-            && let Ok(event) = self.incoming.try_recv()
-        {
-            self.deliver(event)?;
-            self.drain_private()?;
+        if self.pump_state == PumpState::Idle {
+            if self.unsynced {
+                self.flush(Vec::new())?;
+            }
+            self.finish_idle_housekeeping()?;
+            if self.pump_state == PumpState::Idle {
+                self.settle_pump();
+            }
         }
         Ok(())
     }
@@ -305,13 +631,18 @@ impl App {
     }
 
     /// Work that only a later pump tick can finish: effect threads and
-    /// timers, image and shader workers, queued private turns.
+    /// timers, image and shader workers, queued private/pending turns, held input.
     fn busy(&self) -> bool {
-        !self.effects.idle()
+        self.pump_state != PumpState::Idle
+            || !self.pending_events.is_empty()
+            || !self.private.is_empty()
+            || !self.held_input.is_empty()
+            || !self.close_requests.is_empty()
+            || !self.pending_edits.is_empty()
+            || !self.effects.idle()
             || !self.rasters.ready()
             || !crate::shader::ready()
             || self.opportunity.is_some()
-            || !self.private.is_empty()
             || self.input_pending()
             || self.unsynced
     }
@@ -332,6 +663,12 @@ impl App {
     }
 
     fn apply(&mut self, bytes: &[u8]) -> Result<()> {
+        let focus = self.dirty.focus_counter();
+        self.apply_with_focus(bytes, focus)
+    }
+
+    fn apply_with_focus(&mut self, bytes: &[u8], turn_start_focus: u64) -> Result<()> {
+        let mut commands = recording::commands();
         if bytes.is_empty() {
             return Ok(());
         }
@@ -352,7 +689,11 @@ impl App {
             let opcode = reader.u8()?;
             if self.tree.command(opcode, &mut reader)? {
                 listeners |= opcode == LISTEN;
-                crate::wire::record_command(&start[..start.len() - reader.rest().len()]);
+                let command = &start[..start.len() - reader.rest().len()];
+                crate::wire::record_command(command);
+                if let Some(commands) = &mut commands {
+                    commands.add(opcode, command.len());
+                }
                 continue;
             }
             match opcode {
@@ -394,6 +735,7 @@ impl App {
                     }
                 }
                 32 => {
+                    recording::effect_requested();
                     let id = reader.u32()?;
                     let kind = reader.u16()?;
                     let progress_ms = reader.u32()?;
@@ -414,7 +756,7 @@ impl App {
                             .effects
                             .prepare_picker(id, kind, owner, &handles, &mut body)?
                         {
-                            self.queue_dialog(dialog);
+                            self.queue_dialog(dialog)?;
                         }
                     } else {
                         self.effects
@@ -448,7 +790,7 @@ impl App {
                                 .effects
                                 .prepare_save(owner, handles[0], start, length, name)?
                             {
-                                self.queue_dialog(dialog);
+                                self.queue_dialog(dialog)?;
                             }
                         }
                         102 => self.surface.set_legacy_title(body.str()?),
@@ -479,28 +821,40 @@ impl App {
                 }
                 _ => return Err(format!("unsupported command {opcode}")),
             }
+            if let Some(commands) = &mut commands {
+                commands.add(opcode, start.len() - reader.rest().len());
+            }
+        }
+        if let Some(commands) = commands {
+            commands.finish();
         }
         self.wake();
         let structural = self.tree.structure_changed_since(structure) || listeners;
-        if self.coalescing && !structural && references.is_empty() {
+        if self.batch.is_open() && !structural && references.is_empty() {
             self.unsynced = true;
             return Ok(());
         }
-        self.flush(references)
+        self.flush_with_focus(references, turn_start_focus)
     }
 
     /// Bring native windows, calendars, input and rasters up to date with
     /// the tree, then run the references the last turn asked for.
     fn flush(&mut self, references: Vec<(u8, u32)>) -> Result<()> {
+        let focus = self.dirty.focus_counter();
+        self.flush_with_focus(references, focus)
+    }
+
+    fn flush_with_focus(
+        &mut self,
+        references: Vec<(u8, u32)>,
+        turn_start_focus: u64,
+    ) -> Result<()> {
+        let _tick = recording::tick(crate::observe::TickKind::Other);
         let _span = crate::work::span(crate::work::Span::Sync);
-        let watch = self.sentry.is_some().then(|| {
-            (
-                crate::work::Work::now(),
-                crate::work::Spans::now(),
-                crate::work::ticks(),
-                self.surface.all().len(),
-            )
-        });
+        // One probe measures the sync for the budget sentry and the
+        // observatory alike.
+        let probe = (self.sentry.is_some() || crate::observe::on())
+            .then(|| self.probes.begin(self.surface.all().len()));
         self.unsynced = false;
         crate::work::count(crate::work::Op::SurfaceSync);
         self.reconcile_calendars()?;
@@ -512,24 +866,29 @@ impl App {
         // The changes of every turn since the last flush, so coalesced
         // turns sync once with their union.
         let changes = self.tree.take_changes();
-        if full_sync() {
-            self.surface.sync(&self.tree)?;
-        } else {
-            self.surface.sync_changed(&self.tree, &changes)?;
-        }
+        let sync_changes = (!full_sync()).then_some(&changes);
+        self.surface
+            .sync_guarded(&self.tree, sync_changes, self.dirty.dirty_map())?;
         self.reconcile_input();
         self.private.extend(bindings);
+        let focus_changed = self.dirty.focus_changed_since(turn_start_focus);
         for (op, id) in references {
             if let Some(key) = self.tree.reference(id)
                 && let Some(owner) = self.surface.for_key(key)
                 && !self.window_blocked(owner)
                 && let Some(surface) = self.surface.at_mut(owner)
             {
-                surface.reference(&self.tree, op, key)?;
+                let key_dirty = self.dirty.is_dirty(key);
+                surface.reference_guarded(&self.tree, op, key, focus_changed, key_dirty)?;
             }
         }
-        if let Some((work, spans, began, windows)) = watch {
-            self.watch_sync(work, spans, began, windows, &changes);
+        self.run_post_turns()?;
+        if let Some(start) = probe {
+            let windows = self.surface.all().len();
+            let probe = self.probes.finish(start, &self.tree, &changes, windows);
+            let findings = probe.findings();
+            recording::record_sync(&probe, &findings, &self.tree, &changes);
+            self.watch_sync(&probe, &findings);
         }
         self.finish_exit();
         Ok(())
@@ -537,57 +896,19 @@ impl App {
 
     /// Log a sync whose work is out of proportion to its change. See
     /// docs/contributing.adoc#budget-sentry.
-    fn watch_sync(
-        &mut self,
-        start: crate::work::Work,
-        spans: crate::work::Spans,
-        began: u64,
-        windows: usize,
-        changes: &crate::wire::Changes,
-    ) {
-        use crate::work::{Op, Span, Spans, Work, micros, sentry, ticks};
-        let elapsed = ticks().wrapping_sub(began);
-        let work = Work::since(start);
-        // Spans close as they end, so the turns before this sync are in
-        // the spans before it, and its layout, arrange and paint since.
-        let inside = Spans::since(spans);
-        let opened = windows != self.surface.all().len();
+    fn watch_sync(&mut self, probe: &recording::Probe, findings: &[crate::work::sentry::Finding]) {
+        use crate::work::{Span, micros, sentry, ticks};
         let Some(watch) = &mut self.sentry else {
             return;
         };
-        let turns = Work::since(watch.work);
-        let before = spans.minus(&watch.spans);
-        watch.work = Work::now();
-        watch.spans = Spans::now();
-        // A window's appearance changing restyles and redraws it whole.
-        let mut restyle = opened;
-        for &key in &changes.changed {
-            if let Some(appearance) = self.tree.node(key).attr("appearance") {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                appearance.hash(&mut hasher);
-                let hash = hasher.finish();
-                restyle |= watch.appearance.insert(key, hash) != Some(hash);
-            }
-        }
         watch.syncs += 1;
-        // The mount builds every window and is expected to be big.
-        if watch.syncs == 1 {
-            return;
-        }
-        let changed: BTreeSet<Key> = changes
-            .changed
-            .iter()
-            .chain(&changes.structure)
-            .copied()
-            .collect();
-        let findings = sentry::judge(&work, changed.len(), elapsed, restyle);
         if findings.is_empty() {
             return;
         }
         let Some(held) = watch.limit.allow(micros(ticks())) else {
             return;
         };
+        let changed = &probe.changed;
         let shown: Vec<String> = changed
             .iter()
             .take(6)
@@ -595,19 +916,16 @@ impl App {
             .collect();
         let more = changed.len() - shown.len();
         let plural = |n: u64| if n == 1 { "" } else { "s" };
-        let (turn_count, nodes, us) = (
-            turns.get(Op::RocTurn),
-            changed.len() as u64,
-            micros(elapsed),
-        );
+        let (turn_count, nodes, us) = (probe.turns, changed.len() as u64, micros(probe.elapsed()));
+        let work = probe.work;
         let mut line = format!(
             "roc-native-windows: budget: a sync after {turn_count} turn{} ({} command bytes) changed {nodes} node{} and took {}.{} ms: {}; changed: {}",
             plural(turn_count),
-            turns.get(Op::CommandBytes),
+            probe.command_bytes,
             plural(nodes),
             us / 1000,
             us % 1000 / 100,
-            sentry::describe(&findings, changed.len()),
+            sentry::describe(findings, changed.len()),
             if shown.is_empty() {
                 "nothing".to_owned()
             } else {
@@ -620,11 +938,11 @@ impl App {
         let ms = |us: u64| format!("{}.{} ms", us / 1000, us % 1000 / 100);
         line.push_str(&format!(
             "; timing: turns {}, sync {} (layout {}, arrange {}, paint {}); work: {work}",
-            ms(before.micros(Span::Turn)),
+            ms(probe.before.micros(Span::Turn)),
             ms(us),
-            ms(inside.micros(Span::Layout)),
-            ms(inside.micros(Span::Arrange)),
-            ms(inside.micros(Span::Paint)),
+            ms(probe.inside.micros(Span::Layout)),
+            ms(probe.inside.micros(Span::Arrange)),
+            ms(probe.inside.micros(Span::Paint)),
         ));
         if held > 0 {
             line.push_str(&format!("; {held} more such syncs were not logged"));
@@ -683,7 +1001,12 @@ impl App {
     }
 
     fn drain_closes(&mut self) -> Result<()> {
-        while let Some((id, address)) = self.close_requests.pop_front() {
+        if self.pump_state != PumpState::Idle {
+            return Ok(());
+        }
+        while self.pump_state == PumpState::Idle
+            && let Some((id, address)) = self.close_requests.pop_front()
+        {
             if self.exited() {
                 self.close_requests.clear();
                 break;
@@ -725,6 +1048,14 @@ impl App {
     fn finish_exit(&mut self) {
         if self.exited() {
             self.clear_input();
+            self.held_input.clear();
+            self.pending_events.clear();
+            self.private.clear();
+            self.pending_post_turns.clear();
+            self.pending_edits.clear();
+            self.dirty.clear();
+            self.batch.close();
+            self.unsynced = false;
             self.close_requests.clear();
             self.dialogs.clear();
             self.pending_menu = None;
@@ -783,7 +1114,12 @@ impl App {
     }
 
     fn work_done(&self) -> bool {
-        self.effects.work_done() && self.rasters.ready() && crate::shader::ready()
+        self.pump_state == PumpState::Idle
+            && self.pending_events.is_empty()
+            && self.private.is_empty()
+            && self.effects.work_done()
+            && self.rasters.ready()
+            && crate::shader::ready()
     }
 
     fn command(&mut self, control: HWND, notification: u16) -> Result<()> {
@@ -800,6 +1136,7 @@ impl App {
                 .grid(key)
                 .is_some_and(|(_, grid)| grid.editing(control))
         {
+            self.dirty.bump_focus();
             self.focus_departures.insert(key);
             return self.queue_grid();
         }
@@ -808,7 +1145,22 @@ impl App {
         };
         let view_kind = surface.kind(key);
         use crate::view::Control;
-        let (event_name, value) = match (view_kind, u32::from(notification)) {
+        let code = u32::from(notification);
+        let focus_notif = match view_kind {
+            Control::Edit
+            | Control::TextArea
+            | Control::SearchBox
+            | Control::DatePicker
+            | Control::TimePicker => matches!(code, EN_SETFOCUS | EN_KILLFOCUS),
+            kind if kind.is_button_class() => matches!(code, BN_SETFOCUS | BN_KILLFOCUS),
+            Control::ComboBox => matches!(code, CBN_SETFOCUS | CBN_KILLFOCUS),
+            Control::ListBox => matches!(code, LBN_SETFOCUS | LBN_KILLFOCUS),
+            _ => false,
+        };
+        if focus_notif {
+            self.dirty.bump_focus();
+        }
+        let (event_name, value) = match (view_kind, code) {
             (Control::Edit | Control::TextArea, EN_CHANGE) => ("input", surface.input(key)),
             (Control::SearchBox, EN_CHANGE) => {
                 let value = surface.input(key);
@@ -898,7 +1250,7 @@ impl App {
                         handler: listener.handler,
                         multiple,
                         filters,
-                    });
+                    })?;
                 }
                 return Ok(());
             }
@@ -912,7 +1264,7 @@ impl App {
                         owner,
                         node,
                         handler: listener.handler,
-                    });
+                    })?;
                 }
                 return Ok(());
             }
@@ -921,15 +1273,25 @@ impl App {
         self.control_event(key, event_name, value)
     }
 
-    fn queue_dialog(&mut self, dialog: crate::effects::ModalDialog) {
+    /// Queue a real modal shell dialog. A driven (spec or scenario) app never
+    /// shows one: the step that reached it fails instead of blocking the run
+    /// on a picker nobody will answer.
+    fn queue_dialog(&mut self, dialog: crate::effects::ModalDialog) -> Result<()> {
         if self.exited() {
-            return;
+            return Ok(());
+        }
+        if self.driven {
+            return Err(format!(
+                "a spec step (such as press-enter) reached a native {};                  answer pickers with (files …) or (folder …) instead",
+                dialog.describe()
+            ));
         }
         self.dialogs.push_back(dialog);
-        if !self.dialog_active {
+        if !self.dialog_active && self.pump_state == PumpState::Idle {
             // SAFETY: The pump HWND is live for the lifetime of `App`.
             unsafe { PostMessageW(self.pump.0, DIALOG_EVENTS, 0, 0) };
         }
+        Ok(())
     }
 
     fn queue_menu(&mut self, menu: PendingMenu) {
@@ -942,8 +1304,10 @@ impl App {
             return;
         }
         self.pending_menu = Some(menu);
-        // SAFETY: The pump HWND is live for the lifetime of `App`.
-        unsafe { PostMessageW(self.pump.0, MENU_EVENTS, 0, 0) };
+        if self.pump_state == PumpState::Idle {
+            // SAFETY: The pump HWND is live for the lifetime of `App`.
+            unsafe { PostMessageW(self.pump.0, MENU_EVENTS, 0, 0) };
+        }
     }
 
     fn open_menu_button(&mut self, key: Key) {
@@ -1114,19 +1478,50 @@ impl App {
         };
         match commit {
             CivilCommit::Clean => return Ok(false),
-            CivilCommit::Edited => {}
-            CivilCommit::Changed(value) => self.control_event(key, "change", value.to_string())?,
-        }
-        if self.select_key(key)
-            && let Some(surface) = self.surface.current_mut()
-            && surface.spec_handle(key) == Some(handle)
-        {
-            if matches!(commit, CivilCommit::Changed(_)) {
-                // The Roc handler may decline the proposed typed value.
-                surface.civil_cancel(handle);
+            CivilCommit::Edited => {
+                if self.select_key(key)
+                    && let Some(surface) = self.surface.current_mut()
+                    && surface.spec_handle(key) == Some(handle)
+                {
+                    surface.relayout_node(&self.tree, key)?;
+                    surface.reveal_focus(&self.tree, true)?;
+                }
             }
-            surface.relayout_node(&self.tree, key)?;
-            surface.reveal_focus(&self.tree, true)?;
+            CivilCommit::Changed(value) => {
+                let mut dirty_mark = None;
+                if self.pump_state != PumpState::Idle {
+                    dirty_mark = Some((key, self.dirty.mark_dirty(key)));
+                }
+                if let Some((node, listener)) = self.tree.event(key, "change") {
+                    let payload = match listener.kind {
+                        1 => value.to_string().into_bytes(),
+                        5 => vec![u8::from(value.to_string() == "true")],
+                        10 => vec![modifiers(), 0],
+                        kind => return Err(format!("unsupported change listener kind {kind}")),
+                    };
+                    self.enqueue_and_step(QueuedEvent::with_post(
+                        Event::Turn {
+                            node,
+                            handler: listener.handler,
+                            payload,
+                        },
+                        dirty_mark,
+                        PostTurn::RestoreCivil {
+                            key,
+                            handle: handle as usize,
+                        },
+                    ))?;
+                } else if let Some((key, seq)) = dirty_mark {
+                    self.dirty.defer_clear_after_inflight(key, seq);
+                } else if self.select_key(key)
+                    && let Some(surface) = self.surface.current_mut()
+                    && surface.spec_handle(key) == Some(handle)
+                {
+                    surface.civil_cancel(handle);
+                    surface.relayout_node(&self.tree, key)?;
+                    surface.reveal_focus(&self.tree, true)?;
+                }
+            }
         }
         Ok(true)
     }
@@ -1170,8 +1565,29 @@ impl App {
             TreeIntent::Select(_) => None,
         };
         let (event, payload) = intent.event();
-        self.deliver_control_event(key, event, payload)?;
-        if self.select_key(key)
+        let mut dirty_mark = None;
+        if self.pump_state != PumpState::Idle {
+            dirty_mark = Some((key, self.dirty.mark_dirty(key)));
+        }
+        if let Some((node, listener)) = self.tree.event(key, event) {
+            let payload = match listener.kind {
+                1 => payload.into_bytes(),
+                5 => vec![u8::from(payload == "true")],
+                10 => vec![modifiers(), 0],
+                kind => return Err(format!("unsupported {event} listener kind {kind}")),
+            };
+            self.enqueue_and_step(QueuedEvent::with_post(
+                Event::Turn {
+                    node,
+                    handler: listener.handler,
+                    payload,
+                },
+                dirty_mark,
+                PostTurn::RestoreTree { key, branch },
+            ))?;
+        } else if let Some((key, seq)) = dirty_mark {
+            self.dirty.defer_clear_after_inflight(key, seq);
+        } else if self.select_key(key)
             && let Some(surface) = self.surface.current_mut()
         {
             surface.restore_tree_value(key, branch.as_deref())?;
@@ -1224,8 +1640,29 @@ impl App {
         event_name: &str,
         value: String,
     ) -> Result<()> {
-        self.deliver_control_event(key, event_name, value)?;
-        if self.select_key(key)
+        let mut dirty_mark = None;
+        if self.pump_state != PumpState::Idle {
+            dirty_mark = Some((key, self.dirty.mark_dirty(key)));
+        }
+        if let Some((node, listener)) = self.tree.event(key, event_name) {
+            let payload = match listener.kind {
+                1 => value.into_bytes(),
+                5 => vec![u8::from(value == "true")],
+                10 => vec![modifiers(), 0],
+                kind => return Err(format!("unsupported {event_name} listener kind {kind}")),
+            };
+            self.enqueue_and_step(QueuedEvent::with_post(
+                Event::Turn {
+                    node,
+                    handler: listener.handler,
+                    payload,
+                },
+                dirty_mark,
+                PostTurn::RestoreControlled(key),
+            ))?;
+        } else if let Some((key, seq)) = dirty_mark {
+            self.dirty.defer_clear_after_inflight(key, seq);
+        } else if self.select_key(key)
             && let Some(surface) = self.surface.current_mut()
         {
             surface.restore_controlled_value(key)?;
@@ -1276,6 +1713,10 @@ impl App {
                 if details.uChanged & LVIF_STATE != 0
                     && (details.uNewState ^ details.uOldState) & LVIS_SELECTED != 0
                 {
+                    if self.pump_state != PumpState::Idle {
+                        let seq = self.dirty.mark_dirty(key);
+                        self.dirty.defer_clear_after_inflight(key, seq);
+                    }
                     self.report_selection.insert(key);
                 }
             }
@@ -1329,8 +1770,26 @@ impl App {
         };
         if report.selection_changed(hwnd) {
             let value = report.selection(hwnd).unwrap_or("").to_owned();
-            self.report_event(key, "change", value)?;
-            if self.select_key(key)
+            let mut dirty_mark = None;
+            if self.pump_state != PumpState::Idle {
+                dirty_mark = Some((key, self.dirty.mark_dirty(key)));
+            }
+            if let Some((node, listener)) = self.tree.event(key, "change") {
+                if listener.kind != 1 {
+                    return Err("report event change requires a text listener".into());
+                }
+                self.enqueue_and_step(QueuedEvent::with_post(
+                    Event::Turn {
+                        node,
+                        handler: listener.handler,
+                        payload: value.into_bytes(),
+                    },
+                    dirty_mark,
+                    PostTurn::RestoreReport(key),
+                ))?;
+            } else if let Some((key, seq)) = dirty_mark {
+                self.dirty.defer_clear_after_inflight(key, seq);
+            } else if self.select_key(key)
                 && let Some((hwnd, report)) = self.surface.current().and_then(|s| s.report(key))
             {
                 report.restore(hwnd)?;
@@ -1380,6 +1839,10 @@ impl App {
     }
 
     fn automation_actions(&mut self) -> Result<()> {
+        // Automation actions are never drained while a turn is InFlight or Applying (§4.10).
+        if self.pump_state != PumpState::Idle {
+            return Ok(());
+        }
         let actions: Vec<_> = self
             .surface
             .surfaces_mut()
@@ -1554,15 +2017,12 @@ fn read_reference(op: u8, reader: &mut Reader<'_>) -> Result<()> {
 /// `ROC_WINDOWS_FULL_SYNC=1` syncs every batch with the full reference
 /// walk instead of only what changed, to tell an incremental sync bug from
 /// an app bug, or to measure what incremental sync saves.
-/// What the budget sentry remembers between syncs.
+/// What the budget sentry remembers between syncs. It reads each sync
+/// from the shared probe (`recording::SyncProbes`).
 #[derive(Default)]
 struct Sentry {
     limit: crate::work::sentry::RateLimit,
-    /// The appearance of each window node as of the last sync, by hash.
-    appearance: BTreeMap<Key, u64>,
-    /// Counters and spans at the end of the last sync.
-    work: crate::work::Work,
-    spans: crate::work::Spans,
+    /// Syncs watched so far.
     syncs: u64,
     /// The last line logged, for tests.
     last: Option<String>,
@@ -1571,6 +2031,19 @@ struct Sentry {
 /// The budget sentry watches real apps, never specs, which assert their
 /// own budgets. It is on in dev builds (`windows.roc dev`) and off in
 /// a shipped app. `ROC_HOST_BUDGET_SENTRY=0` turns it off and `=1` on.
+/// Whether this run prints to stderr for a developer to read: a dev
+/// build (the sentry, `dbg`), a recording (its path and summary), or a
+/// sentry forced on.
+fn speaks_on_stderr(mode: ExecutionMode) -> bool {
+    mode == ExecutionMode::Development
+        || std::env::var_os("ROC_HOST_OBSERVE").is_some_and(|value| !value.is_empty())
+        || std::env::var("ROC_HOST_BUDGET_SENTRY").as_deref() == Ok("1")
+        || std::env::args_os().any(|arg| {
+            arg.to_str()
+                .is_some_and(|arg| arg.starts_with("--host-observe"))
+        })
+}
+
 fn sentry_enabled(driven: bool) -> bool {
     if driven {
         return false;
@@ -1653,7 +2126,7 @@ fn app_name() -> String {
 
 pub(crate) fn report_error(error: &str) {
     eprintln!("roc-native-windows: {error}");
-    if execution_mode() == Ok(ExecutionMode::Scenario) {
+    if execution_mode() == Ok(ExecutionMode::Scenario) || !error_dialogs_allowed() {
         return;
     }
     let text = wide(error);
@@ -1666,6 +2139,65 @@ pub(crate) fn report_error(error: &str) {
             MB_ICONERROR | MB_OK,
         )
     };
+}
+
+/// Whether a fatal error may stop for a message box. An unattended run
+/// (CI, a redirected stdin or stdout, or `ROC_WINDOWS_NO_DIALOGS=1`) prints
+/// to stderr only, so nothing waits on a click that will never come. A
+/// double-clicked app has no standard handles at all, and keeps its box.
+fn error_dialogs_allowed() -> bool {
+    use windows_sys::Win32::System::Console::{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    !unattended(
+        set("CI"),
+        std::env::var_os("ROC_WINDOWS_NO_DIALOGS").is_some_and(|value| value == "1"),
+        redirected(STD_INPUT_HANDLE) || redirected(STD_OUTPUT_HANDLE),
+    )
+}
+
+fn unattended(ci: bool, no_dialogs: bool, redirected: bool) -> bool {
+    ci || no_dialogs || redirected
+}
+
+/// Whether a standard handle was handed a pipe or file by the launcher.
+/// A missing handle (a GUI app started from Explorer) or a console is not.
+fn redirected(which: windows_sys::Win32::System::Console::STD_HANDLE) -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+    use windows_sys::Win32::System::Console::GetStdHandle;
+    // SAFETY: GetStdHandle takes no pointers; GetFileType accepts any handle
+    // value and reports FILE_TYPE_UNKNOWN for one it cannot classify.
+    unsafe {
+        let handle = GetStdHandle(which);
+        !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && matches!(GetFileType(handle), FILE_TYPE_DISK | FILE_TYPE_PIPE)
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetErrorMode(mode: u32) -> u32;
+    fn WerSetFlags(flags: u32) -> i32;
+}
+
+/// Keep a scenario run unattended even when it crashes: no critical-error
+/// or GP-fault box, and no Windows Error Reporting UI, so a failing test
+/// ends with an exit status instead of a dialog nobody will dismiss.
+fn suppress_crash_ui() {
+    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+    const WER_FAULT_REPORTING_NO_UI: u32 = 0x0020;
+    const FLAGS: u32 = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
+    // SAFETY: Both calls take plain flags and only change this process's
+    // error-reporting behavior. SetErrorMode returns the prior mode, which
+    // the second call keeps alongside the new flags.
+    unsafe {
+        let previous = SetErrorMode(FLAGS);
+        SetErrorMode(previous | FLAGS);
+        // Best effort: without it the process still exits, after the WER UI.
+        let _ = WerSetFlags(WER_FAULT_REPORTING_NO_UI);
+    }
 }
 
 pub(crate) fn create_window(title: &str) -> Result<OwnedWindow> {
@@ -1775,6 +2307,15 @@ pub(crate) fn register_test_class() {
 
 fn run() -> Result<i32> {
     let mode = execution_mode()?;
+    if mode == ExecutionMode::Scenario {
+        suppress_crash_ui();
+    }
+    if mode != ExecutionMode::Scenario && speaks_on_stderr(mode) {
+        crate::win32::console::reach_parent_console();
+    }
+    crate::observe::name_thread("ui");
+    crate::observe::start_from_environment();
+    install_panic_hook();
     let _accessibility = crate::accessibility::enter_apartment()?;
     let _ole = crate::win32::com::Apartment::ole().ok();
     register_class()?;
@@ -1788,10 +2329,71 @@ fn run() -> Result<i32> {
         mount(window, None).and_then(|()| run_message_loop(mode))
     };
     clear_app();
-    if let Some(error) = FAILURE.with(|failure| failure.borrow_mut().take()) {
-        return Err(error);
-    }
+    let result = match FAILURE.with(|failure| failure.borrow_mut().take()) {
+        Some(error) => Err(error),
+        None => result,
+    };
+    stop_recording(mode, &result);
     result
+}
+
+/// Finish the observatory's capture as `run` ends. A failed spec is a
+/// finished run; any other error ends the app like a crash.
+fn stop_recording(mode: ExecutionMode, result: &Result<i32>) {
+    use crate::observe::{Ending, LogLevel, Record};
+    let ending = match result {
+        Ok(RELOAD_EXIT) if mode == ExecutionMode::Development => Ending::Reload,
+        Ok(_) => Ending::Normal,
+        Err(error) => {
+            let scenario = mode == ExecutionMode::Scenario;
+            if crate::observe::on() {
+                crate::observe::emit(Record::Log {
+                    at: crate::work::ticks(),
+                    level: if scenario {
+                        LogLevel::Notice
+                    } else {
+                        LogLevel::Crash
+                    },
+                    text: error.clone(),
+                });
+            }
+            if scenario {
+                Ending::Normal
+            } else {
+                Ending::Crashed
+            }
+        }
+    };
+    crate::observe::stop(ending);
+}
+
+/// Record a host panic and finish the capture before the process ends.
+/// Release builds abort on a panic, after this hook runs. A panic that
+/// unwinds on a worker thread leaves the app running, so it only logs.
+fn install_panic_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if crate::observe::on() {
+                crate::observe::emit(crate::observe::Record::Log {
+                    at: crate::work::ticks(),
+                    level: crate::observe::LogLevel::Crash,
+                    text: format!("host panic: {info}"),
+                });
+            }
+            previous(info);
+            if cfg!(panic = "abort") || crate::abi::on_main_thread() {
+                crate::observe::stop(crate::observe::Ending::Crashed);
+            }
+        }));
+    });
+}
+
+enum ReplayStep {
+    None,
+    Dispatched,
+    Exit(i32),
 }
 
 fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
@@ -1800,45 +2402,171 @@ fn run_message_loop(mode: ExecutionMode) -> Result<i32> {
     unsafe {
         loop {
             crate::accessibility::disconnect_retired();
+            match replay_next_held_input(mode)? {
+                ReplayStep::Exit(status) => return Ok(status),
+                ReplayStep::Dispatched => continue,
+                ReplayStep::None => {}
+            }
             match GetMessageW(&mut message, null_mut(), 0, 0) {
                 -1 => return Err(last_error("read the Windows message queue")),
                 0 if message.wParam == 0 => return Ok(0),
                 0 => return Err("Windows event loop terminated with an error".into()),
                 _ => {}
             }
-            if mode == ExecutionMode::Development && reload_requested(&message) {
-                return Ok(RELOAD_EXIT);
-            }
-            // Timers (the pump's own, and caret blinks), paints, and passive
-            // cursor/hit-test traffic leave no work for the pump; pointer
-            // handlers and turns rearm it directly when work is queued.
-            if !matches!(
-                message.message,
-                WM_TIMER
-                    | WM_SYSTIMER
-                    | WM_PAINT
-                    | WM_MOUSEMOVE
-                    | WM_NCHITTEST
-                    | WM_SETCURSOR
-                    | WM_NCMOUSEMOVE
-                    | WM_MOUSEHOVER
-                    | WM_MOUSELEAVE
-            ) {
-                wake_app();
-            }
-            let (owner, native, handled) = route_key(&message)?;
-            if handled {
+            if hold_if_client_input(&message) {
                 continue;
             }
-            if owner.is_null() || native || IsDialogMessageW(owner, &message) == 0 {
-                let _paint = (message.message == WM_PAINT).then(|| {
-                    crate::work::touch(crate::work::Op::Paint, message.hwnd as usize);
-                    crate::work::span(crate::work::Span::Paint)
-                });
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
+            if let Some(status) = dispatch_loop_message(mode, &message)? {
+                return Ok(status);
             }
         }
+    }
+}
+
+/// While a live turn is `InFlight` (or older held input is still waiting to
+/// replay), capture client input untranslated and undispatched with the thread's
+/// keyboard state snapshot so Win32 never spins on left-behind input (§4.10).
+fn hold_if_client_input(message: &MSG) -> bool {
+    if !is_client_input(message.message) {
+        return false;
+    }
+    APP.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return false;
+        };
+        let Some(app) = state.as_mut() else {
+            return false;
+        };
+        if app.driven {
+            return false;
+        }
+        if app.pump_state == PumpState::Idle && app.held_input.is_empty() {
+            return false;
+        }
+        let mut key_state = [0u8; 256];
+        // SAFETY: `key_state` is a writable 256-byte buffer on this UI thread.
+        unsafe { GetKeyboardState(key_state.as_mut_ptr()) };
+        app.held_input.push(*message, key_state);
+        true
+    })
+}
+
+/// Pop and replay one held client input message when the pump is `Idle` and
+/// outside any modal loop (§4.10).
+///
+/// # Safety
+/// Must be called on the UI thread with `APP` not borrowed.
+unsafe fn replay_next_held_input(mode: ExecutionMode) -> Result<ReplayStep> {
+    let next = APP.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return None;
+        };
+        let app = state.as_mut()?;
+        if app.driven || app.pump_state != PumpState::Idle || app.in_modal() {
+            return None;
+        }
+        app.held_input.pop_front()
+    });
+    let Some(held) = next else {
+        return Ok(ReplayStep::None);
+    };
+    let mut live_key_state = [0u8; 256];
+    // SAFETY: Save and restore this UI thread's keyboard state around replaying
+    // the held message with the keyboard state captured when it was removed.
+    unsafe {
+        let saved = GetKeyboardState(live_key_state.as_mut_ptr()) != 0;
+        SetKeyboardState(held.key_state.as_ptr());
+        let result = dispatch_loop_message(mode, &held.msg);
+        if saved {
+            SetKeyboardState(live_key_state.as_ptr());
+        }
+        match result? {
+            Some(status) => Ok(ReplayStep::Exit(status)),
+            None => Ok(ReplayStep::Dispatched),
+        }
+    }
+}
+
+/// Route, translate, and dispatch one message from the UI message loop.
+///
+/// # Safety
+/// Call on the UI thread with a message from its queue (or a held replay copy).
+unsafe fn dispatch_loop_message(mode: ExecutionMode, message: &MSG) -> Result<Option<i32>> {
+    if mode == ExecutionMode::Development && reload_requested(message) {
+        return Ok(Some(RELOAD_EXIT));
+    }
+    // Timers (the pump's own, and caret blinks), paints, and passive
+    // cursor/hit-test traffic leave no work for the pump; pointer
+    // handlers and turns rearm it directly when work is queued.
+    if !matches!(
+        message.message,
+        WM_TIMER
+            | WM_SYSTIMER
+            | WM_PAINT
+            | WM_MOUSEMOVE
+            | WM_NCHITTEST
+            | WM_SETCURSOR
+            | WM_NCMOUSEMOVE
+            | WM_MOUSEHOVER
+            | WM_MOUSELEAVE
+    ) {
+        wake_app();
+    }
+    let (owner, native, handled) = route_key(message)?;
+    if handled {
+        return Ok(None);
+    }
+    // SAFETY: `message` belongs to this UI thread's message queue.
+    unsafe {
+        if owner.is_null() || native || IsDialogMessageW(owner, message) == 0 {
+            recording::input_received(message.message, message.time);
+            dispatch(message);
+        }
+    }
+    Ok(None)
+}
+
+/// Translate and dispatch one message from the loop, timed as a `message`
+/// span; a paint is also its own tick and the end of input latency.
+///
+/// # Safety
+/// Call on the UI thread with a message from its own queue.
+unsafe fn dispatch(message: &MSG) {
+    let paint = message.message == WM_PAINT;
+    let _tick = paint.then(|| recording::tick(crate::observe::TickKind::Paint));
+    let full = crate::observe::admits(crate::observe::Detail::Full);
+    let start = if full { crate::work::ticks() } else { 0 };
+    let before = if full { recording::last_tick() } else { 0 };
+    {
+        let _message = crate::work::span_with(crate::work::Span::Message, message.message.into());
+        let _paint = paint.then(|| {
+            (
+                crate::work::paint(message.hwnd as usize),
+                crate::work::span(crate::work::Span::Paint),
+            )
+        });
+        // SAFETY: The caller passes a message from this thread's queue.
+        unsafe {
+            TranslateMessage(message);
+            DispatchMessageW(message);
+        }
+    }
+    if full {
+        // A message that opened a tick (a delivery, a paint) belongs to it.
+        let tick = match recording::current_tick() {
+            0 => Some(recording::last_tick()).filter(|&tick| tick != before),
+            tick => Some(tick),
+        };
+        crate::observe::emit(crate::observe::Record::Message {
+            tick: tick.unwrap_or(0),
+            msg: message.message,
+            hwnd: message.hwnd as u64,
+            start,
+            end: crate::work::ticks(),
+        });
+    }
+    if paint {
+        recording::painted(crate::work::ticks());
     }
 }
 
@@ -2092,6 +2820,7 @@ pub(crate) unsafe extern "system" fn window_proc(
     if Taskbar::queue_if_button_created(hwnd, message) {
         return 0;
     }
+    let _paint = (message == WM_PAINT).then(|| crate::work::paint(hwnd as usize));
     // SAFETY: The OS calls this on its window's UI thread with documented
     // WPARAM/LPARAM payloads. Nested callbacks skip app state if busy.
     unsafe {
@@ -2183,6 +2912,10 @@ pub(crate) unsafe extern "system" fn window_proc(
                 }
             }
         }
+        if message == TURN_COMPLETE {
+            handle_turn_complete(hwnd);
+            return 0;
+        }
         if message == DIALOG_EVENTS {
             run_queued_dialogs(hwnd);
             return 0;
@@ -2216,6 +2949,12 @@ pub(crate) unsafe extern "system" fn window_proc(
             | APPLY_TREE_INTENT
             | SPLIT_PANE_CHANGED
             | WM_ACTIVATE
+            | WM_SETFOCUS
+            | WM_KILLFOCUS
+            | WM_ENTERMENULOOP
+            | WM_EXITMENULOOP
+            | WM_ENTERSIZEMOVE
+            | WM_EXITSIZEMOVE
             | WM_CANCELMODE => {
                 let paths = (message == WM_DROPFILES)
                     .then(|| crate::effects::take_drop(wparam as HDROP))
@@ -2333,15 +3072,23 @@ pub(crate) unsafe extern "system" fn window_proc(
                         }
                         APPLY_PENDING_EDIT => {
                             let handle = lparam as HWND;
-                            if let Some(surface) = app.surface.at_mut(id) {
-                                surface.settle_edit(handle);
-                            }
-                            if !blocked && GetFocus() != handle && !composing(handle) {
-                                app.commit_civil(handle)?;
+                            if app.pump_state != PumpState::Idle {
+                                app.pending_edits.push((id, handle as usize));
+                            } else {
+                                if let Some(surface) = app.surface.at_mut(id) {
+                                    surface.settle_edit(handle);
+                                }
+                                if !blocked && GetFocus() != handle && !composing(handle) {
+                                    app.commit_civil(handle)?;
+                                }
                             }
                         }
                         WM_NOTIFY if lparam != 0 && !app.driven => {
                             let header = &*(lparam as *const NMHDR);
+                            if matches!(header.code, NM_SETFOCUS | NM_KILLFOCUS) {
+                                app.dirty.bump_focus();
+                                return Ok(false);
+                            }
                             match header.code {
                                 TVN_SELCHANGEDW | TVN_ITEMEXPANDINGW | TVN_ITEMEXPANDEDW => {
                                     if let Some(surface) = app.surface.at_mut(id)
@@ -2429,8 +3176,23 @@ pub(crate) unsafe extern "system" fn window_proc(
                             let (point, files) = paths.unwrap_or_default();
                             app.dropped(point, files)?;
                         }
-                        WM_ACTIVATE if (wparam & 0xffff) as u32 == WA_INACTIVE => {
-                            app.cancel_surface_drag(id);
+                        WM_ACTIVATE => {
+                            app.dirty.bump_focus();
+                            if (wparam & 0xffff) as u32 == WA_INACTIVE {
+                                app.cancel_surface_drag(id);
+                            }
+                            return Ok(false);
+                        }
+                        WM_SETFOCUS | WM_KILLFOCUS => {
+                            app.dirty.bump_focus();
+                            return Ok(false);
+                        }
+                        WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
+                            app.modal_depth = app.modal_depth.saturating_add(1);
+                            return Ok(false);
+                        }
+                        WM_EXITMENULOOP | WM_EXITSIZEMOVE => {
+                            app.modal_depth = app.modal_depth.saturating_sub(1);
                             return Ok(false);
                         }
                         WM_CANCELMODE => {
@@ -2475,6 +3237,34 @@ pub(crate) unsafe extern "system" fn window_proc(
     }
 }
 
+fn handle_turn_complete(hwnd: HWND) {
+    let outcome = APP.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            // Re-post when APP is mutably borrowed (e.g. inside a synchronous
+            // Win32 send or nested callback) so the completion is never lost.
+            // SAFETY: `hwnd` is the pump window receiving `TURN_COMPLETE`.
+            unsafe { PostMessageW(hwnd, TURN_COMPLETE, 0, 0) };
+            return Ok(());
+        };
+        let Some(app) = state.as_mut() else {
+            return Ok(());
+        };
+        if app.pump.0 != hwnd {
+            return Ok(());
+        }
+        if app.pump_state == PumpState::Applying {
+            // Never nest `apply` inside an active apply (e.g. modal loop).
+            // SAFETY: `hwnd` is the pump window receiving `TURN_COMPLETE`.
+            unsafe { PostMessageW(hwnd, TURN_COMPLETE, 0, 0) };
+            return Ok(());
+        }
+        app.on_turn_complete()
+    });
+    if let Err(error) = outcome {
+        fail_thread(error);
+    }
+}
+
 fn run_queued_dialogs(hwnd: HWND) {
     enum NextDialog {
         Run(crate::effects::ModalDialog),
@@ -2494,7 +3284,7 @@ fn run_queued_dialogs(hwnd: HWND) {
             if app.pump.0 != hwnd {
                 return NextDialog::Done;
             }
-            if !entered && app.dialog_active {
+            if !entered && (app.dialog_active || app.pump_state != PumpState::Idle) {
                 return NextDialog::Done;
             }
             if app.exited() {
@@ -2578,7 +3368,11 @@ fn run_pending_menu(hwnd: HWND) {
             return None;
         };
         let app = state.as_mut()?;
-        if app.pump.0 != hwnd || app.menu_active || app.exited() {
+        if app.pump.0 != hwnd
+            || app.menu_active
+            || app.pump_state != PumpState::Idle
+            || app.exited()
+        {
             return None;
         }
         let pending = app.pending_menu.take()?;
@@ -2708,6 +3502,30 @@ mod turn_tests {
 
     const ROWS: u32 = 20;
 
+    /// `window_proc` serves the pump and every top-level window, so two
+    /// posted messages sharing an id would run each other's handler: a
+    /// split pane once shared `MENU_EVENTS`'s id and never re-laid out.
+    #[test]
+    fn host_messages_are_distinct() {
+        let ids = [
+            ("REPORT_EVENTS", REPORT_EVENTS),
+            ("GRID_EVENTS", GRID_EVENTS),
+            ("APPLY_PENDING_EDIT", crate::win32::APPLY_PENDING_EDIT),
+            ("APPLY_TREE_INTENT", APPLY_TREE_INTENT),
+            ("CLOSE_EVENTS", CLOSE_EVENTS),
+            ("WAKE_PUMP", crate::win32::WAKE_PUMP),
+            ("DIALOG_EVENTS", DIALOG_EVENTS),
+            ("SPLIT_PANE_CHANGED", crate::win32::SPLIT_PANE_CHANGED),
+            ("MENU_EVENTS", MENU_EVENTS),
+            ("TURN_COMPLETE", TURN_COMPLETE),
+        ];
+        for (i, (name, id)) in ids.iter().enumerate() {
+            for (other, other_id) in &ids[i + 1..] {
+                assert_ne!(id, other_id, "{name} and {other} share a message id");
+            }
+        }
+    }
+
     fn element(out: &mut Vec<u8>, id: u32, parent: u32, tag: &str) {
         out.push(8);
         for word in [id, parent, 0] {
@@ -2737,7 +3555,7 @@ mod turn_tests {
         let pump = create_pump().unwrap();
         let (send, incoming) = channel();
         let mut app = App {
-            engine: Engine::default(),
+            executor: TurnExecutor::default(),
             tree: Tree::new(),
             calendars: BTreeMap::new(),
             surface: SurfaceRegistry::new(
@@ -2755,24 +3573,33 @@ mod turn_tests {
             dialog_active: false,
             pending_menu: None,
             menu_active: false,
+            modal_depth: 0,
             input: InputState::default(),
+            held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
             rasters: RasterBridge::default(),
             incoming,
             private: VecDeque::new(),
+            pending_events: VecDeque::new(),
             opportunity: None,
+            pump_state: PumpState::Idle,
+            in_flight: None,
+            batch: BatchState::default(),
+            dirty: DirtyGuard::default(),
+            pending_post_turns: Vec::new(),
+            pending_edits: Vec::new(),
             report_selection: BTreeSet::new(),
             report_actions: VecDeque::new(),
             grid_intents: VecDeque::new(),
             focus_departures: BTreeSet::new(),
             driven: true,
             display_settings: DisplaySettings::new(),
-            coalescing: false,
             unsynced: false,
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
+            probes: recording::SyncProbes::default(),
             script: Some(Box::new(|event| {
                 let mut out = vec![0];
                 if let Event::Turn {
@@ -2823,7 +3650,7 @@ mod turn_tests {
         let (mut app, send) = scripted_app();
         completions(&send);
         let ((), work) = measure(|| app.poll().unwrap());
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("work: {work}");
         }
         work.at_most(&[(Op::SurfaceSync, 1), (Op::Arrange, 1)]);
@@ -3082,6 +3909,16 @@ mod turn_tests {
     /// them at once, as a Roc `update_all` does.
     fn gallery_app(n: u32) -> (App, Sender<Event>) {
         let (mut app, send) = scripted_app();
+        // Shown, so an updated image's invalidation reaches Windows: one
+        // in a window never shown would paint nothing and is skipped.
+        let window = app.surface.handle(crate::wire::ROOT).unwrap();
+        // SAFETY: The test window is live on this thread.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                window,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            )
+        };
         let bindings = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let mut round = 0u8;
         app.script = Some(Box::new(move |event| {
@@ -3190,7 +4027,7 @@ mod turn_tests {
         // The scripted column, the images, the bind turns' one sync and the
         // images' one publish.
         assert!(syncs.iter().all(|&(_, syncs)| syncs == 4), "{syncs:?}");
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("mount: bridge visits {visits:?}, surface syncs {syncs:?}");
         }
     }
@@ -3332,6 +4169,8 @@ mod turn_tests {
             syncs: 1,
             ..Sentry::default()
         });
+        // Those rows stand in for the mount, which the sentry never judges.
+        app.probes.syncs = 1;
 
         // One text changes: proportionate.
         completions_for(&send, &[3]);
@@ -3362,6 +4201,211 @@ mod turn_tests {
         assert!(line.contains("per changed node"), "{line}");
         assert!(line.contains("changed: ui-vstack [0, 0, 0]"), "{line}");
         assert!(line.contains("; timing: turns "), "{line}");
+    }
+
+    /// A recorded session: the capture's turns, syncs and their work match
+    /// the script and the `Work` the host counted, the sentry's judgement
+    /// lands in `findings` though the sentry is off, and `full` detail
+    /// names each sync's native calls and each turn's commands.
+    #[test]
+    fn a_recorded_session_matches_the_script_and_its_work() {
+        use crate::observe::sqlite::{self, Db};
+        use crate::observe::{Config, Detail, Ending};
+        use crate::wire_builder::Commands;
+        let _session = crate::observe::tests::session_lock();
+        if let Err(error) = sqlite::available() {
+            eprintln!("skipping: {error}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("roc-turns-recorded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.db");
+        crate::observe::start(Config::new(path.clone(), Detail::Full)).unwrap();
+        // Other tests may run app code while this one records; its rows
+        // are the ones on this thread.
+        crate::observe::name_thread("turn-test-recorded");
+
+        let (mut app, send) = scripted_app();
+        assert!(app.sentry.is_none());
+        completions(&send);
+        let ((), coalesced) = measure(|| app.poll().unwrap());
+
+        const EXTRA: u32 = 400;
+        let mut rows = Commands::new();
+        for i in 0..EXTRA {
+            rows.element(1000 + i, 3, 0, "ui-text")
+                .text(5000 + i, 1000 + i, 0, "Row");
+        }
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(rows.bytes());
+        app.apply(&bytes).unwrap();
+        app.script = Some(Box::new(|event| {
+            let mut out = vec![0];
+            if let Event::Turn { handler: 99, .. } = event {
+                let mut batch = Commands::new();
+                batch.move_before(1000 + EXTRA - 1, 100);
+                out.extend_from_slice(batch.bytes());
+            }
+            out
+        }));
+        completions_for(&send, &[99]);
+        let ((), moved) = measure(|| app.poll().unwrap());
+        drop(app);
+        crate::observe::stop(Ending::Normal);
+
+        let db = Db::open(&path, sqlite::OPEN_READWRITE).unwrap();
+        let count = |sql: &str| db.query_i64(sql).unwrap().unwrap_or(0);
+        let mine = "thread_id = (SELECT id FROM threads WHERE name = 'turn-test-recorded')";
+        assert_eq!(
+            count("SELECT count(*) FROM threads WHERE name = 'turn-test-recorded'"),
+            1
+        );
+
+        // Twenty answers in one poll: twenty turns, one tick, one sync.
+        let poll = format!("SELECT id FROM ticks WHERE {mine} AND kind = 'poll' ORDER BY start_ns");
+        let first_poll = count(&format!("{poll} LIMIT 1"));
+        assert_eq!(count(&format!("SELECT count(*) FROM ({poll})")), 2);
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM turns WHERE {mine} AND tick_id = {first_poll} \
+                 AND kind = 'effect-answer' AND coalesced = 1 AND effect_id = handler"
+            )),
+            i64::from(ROWS)
+        );
+        assert_eq!(
+            count(&format!("SELECT turns FROM ticks WHERE id = {first_poll}")),
+            coalesced.get(Op::RocTurn) as i64
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT command_bytes FROM ticks WHERE id = {first_poll}"
+            )),
+            coalesced.get(Op::CommandBytes) as i64
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT sum(command_bytes) FROM turns WHERE tick_id = {first_poll}"
+            )),
+            coalesced.get(Op::CommandBytes) as i64
+        );
+        let sync = count(&format!(
+            "SELECT id FROM syncs WHERE {mine} AND tick_id = {first_poll}"
+        ));
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM syncs WHERE tick_id = {first_poll}"
+            )),
+            1
+        );
+        assert_eq!(
+            count(&format!("SELECT turns FROM syncs WHERE id = {sync}")),
+            i64::from(ROWS)
+        );
+        assert_eq!(
+            count(&format!("SELECT changed FROM syncs WHERE id = {sync}")),
+            i64::from(ROWS)
+        );
+        // The sync's counters are the poll's, less the poll's own.
+        let synced = db
+            .query_rows(
+                &format!("SELECT op, count FROM sync_work WHERE sync_id = {sync}"),
+                2,
+            )
+            .unwrap();
+        assert!(!synced.is_empty());
+        for row in synced {
+            let op = Op::parse(row[0].as_deref().unwrap()).unwrap();
+            let n: u64 = row[1].as_deref().unwrap().parse().unwrap();
+            assert!(n > 0 && n <= coalesced.get(op), "{op:?} = {n}");
+        }
+        for op in [Op::SurfaceSync, Op::SetText] {
+            assert_eq!(
+                count(&format!(
+                    "SELECT count FROM sync_work WHERE sync_id = {sync} AND op = '{}'",
+                    op.name()
+                )),
+                coalesced.get(op) as i64,
+                "{op:?}"
+            );
+        }
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM findings WHERE sync_id = {sync} AND kind != 'slow'"
+            )),
+            0
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM effects WHERE {mine} AND event = 'delivered'"
+            )),
+            i64::from(ROWS) + 1
+        );
+
+        // Moving one row to the front of 420 is judged though the sentry
+        // is off.
+        let second_poll = count(&format!("{poll} LIMIT 1 OFFSET 1"));
+        let moved_sync = count(&format!(
+            "SELECT id FROM syncs WHERE {mine} AND tick_id = {second_poll}"
+        ));
+        assert_eq!(
+            count(&format!(
+                "SELECT count FROM sync_work WHERE sync_id = {moved_sync} AND op = 'set-window-pos'"
+            )),
+            moved.get(Op::SetWindowPos) as i64
+        );
+        assert!(
+            count(&format!(
+                "SELECT count(*) FROM findings WHERE sync_id = {moved_sync} \
+                 AND kind = 'per-node' AND op = 'set-window-pos'"
+            )) == 1
+        );
+        let paths = db
+            .query_rows(
+                &format!("SELECT changed_paths FROM syncs WHERE id = {moved_sync}"),
+                1,
+            )
+            .unwrap();
+        assert!(
+            paths[0][0]
+                .as_deref()
+                .unwrap()
+                .contains("ui-vstack [0, 0, 0]"),
+            "{paths:?}"
+        );
+        // The mount's sync is never judged, and the 400-row sync's work is
+        // in proportion, however slow an unoptimised build is.
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM findings WHERE sync_id IN \
+                 (SELECT id FROM syncs WHERE {mine}) AND sync_id != {moved_sync} \
+                 AND kind != 'slow'"
+            )),
+            0
+        );
+
+        // Full detail: native calls name their sync, turns their commands.
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM native_calls WHERE {mine} AND sync_id = {moved_sync} \
+                 AND op = 'set-window-pos'"
+            )),
+            moved.get(Op::SetWindowPos) as i64
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT sum(count) FROM commands WHERE turn_id IN \
+                 (SELECT id FROM turns WHERE tick_id = {first_poll}) AND opcode = 12"
+            )),
+            i64::from(ROWS)
+        );
+        assert!(
+            db.query_rows("PRAGMA foreign_key_check", 4)
+                .unwrap()
+                .is_empty()
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn completions_for(send: &Sender<Event>, handlers: &[u32]) {
@@ -3479,6 +4523,61 @@ mod turn_tests {
     }
 
     #[test]
+    fn fatal_errors_skip_the_message_box_in_unattended_runs() {
+        assert!(!unattended(false, false, false));
+        assert!(unattended(true, false, false));
+        assert!(unattended(false, true, false));
+        assert!(unattended(false, false, true));
+    }
+
+    #[test]
+    fn driven_press_enter_on_picker_buttons_fails_instead_of_showing_a_picker() {
+        use crate::spec::plan::Step;
+        use crate::wire_builder::Commands;
+
+        crate::effects::register_files_for_tests();
+        let (mut app, _send) = scripted_app();
+        assert!(app.driven);
+        let pump = app.pump.0;
+        while take_posted_dialog_event(pump) {}
+
+        // A window default makes Enter resolve to the focused picker button,
+        // the path that used to queue a real IFileOpenDialog.
+        let mut cmds = Commands::new();
+        cmds.element(501, 3, 0, "ui-file-button")
+            .listen(501, 11, "change")
+            .text(502, 501, 0, "Import")
+            .element(503, 3, 0, "ui-folder-button")
+            .listen(503, 12, "change")
+            .text(504, 503, 0, "Choose Folder")
+            .element(505, 3, 0, "ui-button")
+            .attr(505, "window-default", Some("true"))
+            .listen(505, 13, "click")
+            .text(506, 505, 0, "Save");
+        let mut batch = vec![0];
+        batch.extend_from_slice(cmds.bytes());
+        app.apply(&batch).unwrap();
+
+        for (role, name, what) in [
+            ("file-button", "Import", "file picker"),
+            ("folder-button", "Choose Folder", "folder picker"),
+        ] {
+            let error = app
+                .spec_step(&Step {
+                    line: 1,
+                    column: 1,
+                    command: "press-enter",
+                    args: vec!["1", role, name],
+                })
+                .expect_err("press-enter on a picker button must fail in a driven app");
+            assert!(error.contains(what), "{error}");
+            assert!(error.contains("(files …) or (folder …)"), "{error}");
+            assert!(app.dialogs.is_empty());
+            assert!(!take_posted_dialog_event(pump));
+        }
+    }
+
+    #[test]
     fn selected_surface_never_stays_on_modal_blocked_owner() {
         use crate::wire_builder::Commands;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -3488,7 +4587,7 @@ mod turn_tests {
         let pump = create_pump().unwrap();
         let (send, incoming) = channel();
         let mut app = App {
-            engine: Engine::default(),
+            executor: TurnExecutor::default(),
             tree: Tree::new(),
             calendars: BTreeMap::new(),
             surface: SurfaceRegistry::new(
@@ -3506,24 +4605,33 @@ mod turn_tests {
             dialog_active: false,
             pending_menu: None,
             menu_active: false,
+            modal_depth: 0,
             input: InputState::default(),
+            held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects: Effects::new(send, Declarations::default()).unwrap(),
             rasters: RasterBridge::default(),
             incoming,
             private: VecDeque::new(),
+            pending_events: VecDeque::new(),
             opportunity: None,
+            pump_state: PumpState::Idle,
+            in_flight: None,
+            batch: BatchState::default(),
+            dirty: DirtyGuard::default(),
+            pending_post_turns: Vec::new(),
+            pending_edits: Vec::new(),
             report_selection: BTreeSet::new(),
             report_actions: VecDeque::new(),
             grid_intents: VecDeque::new(),
             focus_departures: BTreeSet::new(),
             driven: true,
             display_settings: DisplaySettings::new(),
-            coalescing: false,
             unsynced: false,
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
+            probes: recording::SyncProbes::default(),
             script: Some(Box::new(|_| vec![0])),
         };
 
@@ -3674,6 +4782,8 @@ mod turn_tests {
             unsafe {
                 while PeekMessageW(&mut msg, self.0, DIALOG_EVENTS, DIALOG_EVENTS, PM_REMOVE) != 0 {
                 }
+                while PeekMessageW(&mut msg, self.0, TURN_COMPLETE, TURN_COMPLETE, PM_REMOVE) != 0 {
+                }
                 while PeekMessageW(&mut msg, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) != 0 {}
             }
         }
@@ -3688,13 +4798,17 @@ mod turn_tests {
     #[test]
     fn queued_modal_dialogs_clear_on_exit_and_never_run_after_exit() {
         let (mut app, _send) = scripted_app();
+        // Only an interactive app queues real dialogs; none of them runs here,
+        // and the unit-test modal guard would panic if one did.
+        app.driven = false;
         let pump = app.pump.0;
         app.queue_dialog(crate::effects::ModalDialog::OpenAsk {
             owner: null_mut(),
             id: 7,
             multiple: false,
             filters: Vec::new(),
-        });
+        })
+        .unwrap();
         assert_eq!(app.dialogs.len(), 1);
 
         // Exiting clears any queued modal dialogs and blocks queuing new ones.
@@ -3709,7 +4823,8 @@ mod turn_tests {
             id: 8,
             multiple: false,
             filters: Vec::new(),
-        });
+        })
+        .unwrap();
         assert!(app.dialogs.is_empty());
 
         // Even if a stale dialog were present when DIALOG_EVENTS runs after exit,
@@ -4351,5 +5466,708 @@ mod turn_tests {
             menu::validate_choice(&app.tree, pending.source_key, &pending.items, 1),
             Some(app.tree.key(541).unwrap())
         );
+    }
+
+    fn async_app<F>(runner: F) -> (App, Sender<Event>)
+    where
+        F: FnMut(Event) -> Result<Vec<u8>> + Send + 'static,
+    {
+        let (mut app, send) = scripted_app();
+        app.driven = false;
+        app.script = None;
+        let engine_thread = turn_executor::EngineThread::from_runner(app.pump.0, runner).unwrap();
+        app.executor = TurnExecutor::EngineThread(engine_thread);
+        (app, send)
+    }
+
+    fn take_turn_complete(pump: HWND) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: Peeks `TURN_COMPLETE` from this test thread's own message queue.
+        unsafe { PeekMessageW(&mut msg, pump, TURN_COMPLETE, TURN_COMPLETE, PM_REMOVE) != 0 }
+    }
+
+    fn wait_turn_complete(pump: HWND) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if take_turn_complete(pump) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("timed out waiting for TURN_COMPLETE on pump HWND");
+    }
+
+    #[test]
+    fn async_engine_thread_pump_transitions_and_merges_metrics() {
+        use std::sync::{Arc, Mutex};
+        use std::thread::ThreadId;
+
+        let ui_thread = std::thread::current().id();
+        let seen_thread: Arc<Mutex<Option<ThreadId>>> = Arc::new(Mutex::new(None));
+        let (gate_tx, gate_rx) = channel::<()>();
+        let (started_tx, started_rx) = channel::<()>();
+
+        let seen = Arc::clone(&seen_thread);
+        let (app, send) = async_app(move |event| {
+            *seen.lock().unwrap() = Some(std::thread::current().id());
+            let _ = started_tx.send(());
+            let _ = gate_rx.recv();
+            let mut out = vec![0];
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                let value = std::str::from_utf8(&payload).unwrap();
+                text(&mut out, 12, 200 + handler, None, value);
+            }
+            Ok(out)
+        });
+        let pump = app.pump.0;
+        let _guard = AppGuard::install(app);
+        // Bind `gate_tx` after `_guard` so unwinding on panic closes the gate
+        // before `AppGuard::drop` joins the engine thread.
+        let gate_tx = gate_tx;
+
+        send.send(Event::Turn {
+            node: EFFECT_NODE,
+            handler: 0,
+            payload: b"Async 0".to_vec(),
+        })
+        .unwrap();
+        send.send(Event::Turn {
+            node: EFFECT_NODE,
+            handler: 1,
+            payload: b"Async 1".to_vec(),
+        })
+        .unwrap();
+
+        let spans_before = crate::work::Spans::now();
+        let work_before = crate::work::Work::now();
+
+        APP.with(|state| {
+            let mut state = state.borrow_mut();
+            let app = state.as_mut().unwrap();
+            app.poll().unwrap();
+            // Turn 0 is InFlight on the engine thread; Turn 1 stays queued.
+            assert_eq!(app.pump_state, PumpState::InFlight);
+            assert!(app.batch.is_open());
+            assert_eq!(app.pending_events.len(), 1);
+            // A second poll while InFlight must NOT start Turn 1 early.
+            app.poll().unwrap();
+            assert_eq!(app.pump_state, PumpState::InFlight);
+            assert_eq!(app.pending_events.len(), 1);
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("engine thread should start Turn 0");
+        assert_ne!(
+            *seen_thread.lock().unwrap(),
+            Some(ui_thread),
+            "turn must run off the UI thread"
+        );
+
+        // Release Turn 0; wait for TURN_COMPLETE and dispatch it via window_proc.
+        gate_tx.send(()).unwrap();
+        wait_turn_complete(pump);
+        // SAFETY: Dispatching `TURN_COMPLETE` to our test pump HWND on the UI thread.
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+
+        // Turn 0 applied (deferred sync inside open batch) and Turn 1 started immediately!
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(app.pump_state, PumpState::InFlight);
+            assert!(app.unsynced);
+            assert!(app.batch.is_open());
+            assert!(app.pending_events.is_empty());
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("engine thread should start Turn 1");
+        gate_tx.send(()).unwrap();
+        wait_turn_complete(pump);
+        // SAFETY: Dispatching `TURN_COMPLETE` to our test pump HWND on the UI thread.
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+
+        let work = crate::work::Work::since(work_before);
+        let spans = crate::work::Spans::since(spans_before);
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(app.pump_state, PumpState::Idle);
+            assert!(!app.unsynced);
+            assert!(!app.batch.is_open());
+            assert_eq!(texts(app)[0], "Async 0");
+            assert_eq!(texts(app)[1], "Async 1");
+        });
+        assert_eq!(work.get(Op::RocTurn), 2);
+        assert_eq!(work.get(Op::SurfaceSync), 1);
+        assert_eq!(spans.calls(crate::work::Span::Turn), 2);
+        assert!(spans.ticks(crate::work::Span::Turn) > 0);
+    }
+
+    #[test]
+    fn async_batch_coalesces_turns_flushes_structural_and_enforces_50ms_timeout() {
+        // 1. Structural turn in the middle of an async batch flushes immediately.
+        let (app, send) = async_app(|event| {
+            let mut out = vec![0];
+            if let Event::Turn { handler, .. } = event {
+                match handler {
+                    0 => text(&mut out, 12, 200, None, "First"),
+                    1 => element(&mut out, 600, 3, "ui-text"),
+                    2 => text(&mut out, 12, 201, None, "Third"),
+                    _ => {}
+                }
+            }
+            Ok(out)
+        });
+        let pump = app.pump.0;
+        let _guard = AppGuard::install(app);
+
+        for handler in 0..3 {
+            send.send(Event::Turn {
+                node: EFFECT_NODE,
+                handler,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        }
+        let work_start = crate::work::Work::now();
+        APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
+
+        // Turn 0 (non-structural): deferred -> 0 syncs so far.
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+        assert_eq!(crate::work::Work::since(work_start).get(Op::SurfaceSync), 0);
+
+        // Turn 1 (structural): flushes immediately -> 1 sync so far.
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+        assert_eq!(crate::work::Work::since(work_start).get(Op::SurfaceSync), 1);
+
+        // Turn 2 (non-structural, last in queue): closes batch and flushes -> 2 syncs total.
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+        assert_eq!(crate::work::Work::since(work_start).get(Op::SurfaceSync), 2);
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(app.pump_state, PumpState::Idle);
+            assert!(!app.unsynced);
+            assert_eq!(texts(app)[0], "First");
+            assert_eq!(texts(app)[1], "Third");
+        });
+        drop(_guard);
+
+        // 2. A batch running >= 50 ms flushes `unsynced` even while more events are queued.
+        let (app, send) = async_app(|event| {
+            let mut out = vec![0];
+            if let Event::Turn { handler, .. } = event {
+                if handler == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                text(
+                    &mut out,
+                    12,
+                    200 + handler,
+                    None,
+                    &format!("Slow {handler}"),
+                );
+            }
+            Ok(out)
+        });
+        let pump = app.pump.0;
+        let _guard = AppGuard::install(app);
+
+        for handler in 0..2 {
+            send.send(Event::Turn {
+                node: EFFECT_NODE,
+                handler,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        }
+        let work_start = crate::work::Work::now();
+        APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
+
+        // Turn 0 ran > 50 ms: batch expires and flushes BEFORE Turn 1 starts!
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+        assert_eq!(
+            crate::work::Work::since(work_start).get(Op::SurfaceSync),
+            1,
+            "50 ms batch timeout must flush unsynced state before starting Turn 1"
+        );
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(texts(app)[0], "Slow 0");
+            assert_eq!(app.pump_state, PumpState::InFlight);
+        });
+
+        // Turn 1 finishes and flushes its own update.
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(app.pump_state, PumpState::Idle);
+            assert!(!app.unsynced);
+            assert_eq!(texts(app)[1], "Slow 1");
+        });
+    }
+
+    #[test]
+    fn held_input_queues_during_inflight_defers_across_modal_and_stops_on_new_turn() {
+        use crate::wire_builder::Commands;
+        use std::sync::{Arc, Mutex};
+
+        let (gate_tx, gate_rx) = channel::<()>();
+        let received: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&received);
+        let (mut app, send) = async_app(move |event| {
+            let _ = gate_rx.recv();
+            if let Event::Turn { handler, .. } = event {
+                rec.lock().unwrap().push(handler);
+            }
+            Ok(vec![0])
+        });
+
+        let mut cmds = Commands::new();
+        cmds.element(430, 3, 0, "ui-button")
+            .attr(430, "window-default", Some("true"))
+            .listen_with(430, 77, "click", 10, 0)
+            .text(431, 430, 0, "Go");
+        let mut batch = vec![0];
+        batch.extend_from_slice(cmds.bytes());
+        app.apply(&batch).unwrap();
+
+        let root = crate::wire::ROOT;
+        let root_hwnd = app.surface.handle(root).unwrap();
+        let btn_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(app.tree.key(430).unwrap())
+            .unwrap();
+        let pump = app.pump.0;
+        let _guard = AppGuard::install(app);
+        // Bind `gate_tx` after `_guard` so unwinding on panic closes the gate
+        // before `AppGuard::drop` joins the engine thread.
+        let gate_tx = gate_tx;
+
+        // Start Turn 1 (blocked on gate_rx).
+        send.send(Event::Turn {
+            node: EFFECT_NODE,
+            handler: 1,
+            payload: Vec::new(),
+        })
+        .unwrap();
+        APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
+
+        // While InFlight: non-client and paint messages pass through; client input is held.
+        let paint_msg = MSG {
+            hwnd: root_hwnd,
+            message: WM_PAINT,
+            wParam: 0,
+            lParam: 0,
+            time: 0,
+            pt: POINT::default(),
+        };
+        let nc_msg = MSG {
+            hwnd: root_hwnd,
+            message: WM_NCLBUTTONDOWN,
+            wParam: 0,
+            lParam: 0,
+            time: 0,
+            pt: POINT::default(),
+        };
+        assert!(!hold_if_client_input(&paint_msg));
+        assert!(!hold_if_client_input(&nc_msg));
+
+        // Two WM_MOUSEMOVE on root_hwnd coalesce to one; Enter key starts a turn on replay;
+        // a trailing WM_MOUSEMOVE on btn_hwnd stays queued behind it.
+        let mv1 = MSG {
+            hwnd: root_hwnd,
+            message: WM_MOUSEMOVE,
+            wParam: 0,
+            lParam: 11,
+            time: 1,
+            pt: POINT::default(),
+        };
+        let enter = MSG {
+            hwnd: root_hwnd,
+            message: WM_KEYDOWN,
+            wParam: usize::from(VK_RETURN),
+            lParam: 0,
+            time: 2,
+            pt: POINT::default(),
+        };
+        let mv2 = MSG {
+            hwnd: root_hwnd,
+            message: WM_MOUSEMOVE,
+            wParam: 0,
+            lParam: 22,
+            time: 3,
+            pt: POINT::default(),
+        };
+        let mv_btn = MSG {
+            hwnd: btn_hwnd,
+            message: WM_MOUSEMOVE,
+            wParam: 0,
+            lParam: 33,
+            time: 4,
+            pt: POINT::default(),
+        };
+        assert!(hold_if_client_input(&mv1));
+        assert!(hold_if_client_input(&enter));
+        assert!(hold_if_client_input(&mv2));
+        assert!(hold_if_client_input(&mv_btn));
+
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(
+                app.held_input.len(),
+                3,
+                "mv1 and mv2 on root_hwnd must coalesce"
+            );
+        });
+
+        // Enter a modal loop while InFlight; finish Turn 1 inside the modal loop.
+        // SAFETY: Dispatching modal loop entry to our test HWND.
+        unsafe { window_proc(root_hwnd, WM_ENTERMENULOOP, 0, 0) };
+        gate_tx.send(()).unwrap();
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(app.pump_state, PumpState::Idle);
+            assert!(app.in_modal());
+        });
+
+        // Held input MUST NOT replay while inside a modal loop.
+        // SAFETY: Called on UI thread with `APP` unborrowed.
+        assert!(matches!(
+            unsafe { replay_next_held_input(ExecutionMode::Development) }.unwrap(),
+            ReplayStep::None
+        ));
+        APP.with(|state| assert_eq!(state.borrow().as_ref().unwrap().held_input.len(), 3));
+
+        // Exit modal loop -> replay resumes!
+        unsafe { window_proc(root_hwnd, WM_EXITMENULOOP, 0, 0) };
+        // First held item is `enter` (mv1 was replaced by mv2 at the back).
+        // Replaying `enter` fires default button click -> starts Turn 2 (`PumpState::InFlight`)!
+        assert!(matches!(
+            unsafe { replay_next_held_input(ExecutionMode::Development) }.unwrap(),
+            ReplayStep::Dispatched
+        ));
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(app.pump_state, PumpState::InFlight);
+            assert_eq!(app.held_input.len(), 2, "remaining held input stays queued");
+        });
+
+        // Replay MUST stop immediately because Turn 2 is InFlight!
+        assert!(matches!(
+            unsafe { replay_next_held_input(ExecutionMode::Development) }.unwrap(),
+            ReplayStep::None
+        ));
+
+        // Finish Turn 2 -> replay drains the remaining 2 held mouse moves.
+        gate_tx.send(()).unwrap();
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+        assert!(matches!(
+            unsafe { replay_next_held_input(ExecutionMode::Development) }.unwrap(),
+            ReplayStep::Dispatched
+        ));
+        assert!(matches!(
+            unsafe { replay_next_held_input(ExecutionMode::Development) }.unwrap(),
+            ReplayStep::Dispatched
+        ));
+        assert!(matches!(
+            unsafe { replay_next_held_input(ExecutionMode::Development) }.unwrap(),
+            ReplayStep::None
+        ));
+        assert_eq!(*received.lock().unwrap(), vec![1, 77]);
+    }
+
+    #[test]
+    fn native_dirty_guard_skips_stale_writes_and_focus_counter_skips_stale_focus() {
+        use crate::win32::{set_text, window_text};
+        use crate::wire_builder::{Commands, HoleSpec, HoleValue, TemplateNode, TemplateSpec};
+
+        let (gate_tx, gate_rx) = channel::<()>();
+        let (mut app, send) = async_app(move |event| {
+            let _ = gate_rx.recv();
+            let mut cmds = Commands::new();
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                match handler {
+                    // Turn 1 (stale relative to user's in-flight edit & focus change):
+                    // tries to write stale text "stale-1" to edit 440 AND move focus to 441.
+                    1 => {
+                        cmds.attr(440, "value", Some("stale-1"));
+                        // Opcode 18: focus reference id=99 (bound to edit 441).
+                        let mut out = vec![0];
+                        out.extend_from_slice(cmds.bytes());
+                        out.push(18);
+                        out.push(1);
+                        out.extend(99u32.to_le_bytes());
+                        return Ok(out);
+                    }
+                    // Turn 2 (reporting the user's edit): uppercases the payload.
+                    20 => {
+                        let typed = std::str::from_utf8(&payload).unwrap().to_uppercase();
+                        cmds.attr(440, "value", Some(&typed));
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = vec![0];
+            out.extend_from_slice(cmds.bytes());
+            Ok(out)
+        });
+
+        let other_template = TemplateSpec {
+            root: TemplateNode::Element {
+                tag: "ui-text-field".into(),
+                attrs: vec![("value".into(), "other".into())],
+                children: Vec::new(),
+            },
+            holes: vec![(HoleSpec::Ref, Vec::new())],
+        }
+        .encode();
+
+        let mut mount = Commands::new();
+        mount
+            .element(440, 3, 0, "ui-text-field")
+            .attr(440, "value", Some("init"))
+            .listen_with(440, 20, "input", 1, 0)
+            .template(1, &other_template)
+            .instantiate(441, 3, 0, 1, &[HoleValue::Ref(99)]);
+        let mut batch = vec![0];
+        batch.extend_from_slice(mount.bytes());
+        app.apply(&batch).unwrap();
+
+        let root = crate::wire::ROOT;
+        let root_hwnd = app.surface.handle(root).unwrap();
+        let edit_key = app.tree.key(440).unwrap();
+        let other_key = app.tree.key(441).unwrap();
+        let edit_hwnd = app.surface.at(root).unwrap().spec_handle(edit_key).unwrap();
+        let other_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(other_key)
+            .unwrap();
+        let pump = app.pump.0;
+
+        // Show & focus edit_hwnd so programmatic focus move would be active if unguarded.
+        // SAFETY: Test window and child HWNDs live on this thread.
+        unsafe {
+            ShowWindow(root_hwnd, SW_SHOW);
+            SetFocus(edit_hwnd);
+        }
+
+        let _guard = AppGuard::install(app);
+        let gate_tx = gate_tx;
+
+        // Kick off Turn 1 (blocks on gate_rx).
+        send.send(Event::Turn {
+            node: EFFECT_NODE,
+            handler: 1,
+            payload: Vec::new(),
+        })
+        .unwrap();
+        APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
+
+        // While Turn 1 is InFlight:
+        // 1) `set_text` sends synchronous `WM_COMMAND(EN_CHANGE)` through `window_proc`,
+        //    which marks edit 440 native-dirty and queues its reporting event without
+        //    starting a second turn.
+        // 2) Sent focus notification bumps focus_counter.
+        set_text(edit_hwnd, "hello");
+        APP.with(|state| {
+            let mut state = state.borrow_mut();
+            let app = state.as_mut().unwrap();
+            assert!(app.dirty.is_dirty(edit_key));
+            assert_eq!(app.pump_state, PumpState::InFlight);
+            assert_eq!(app.pending_events.len(), 1);
+            app.command(edit_hwnd, EN_SETFOCUS as u16).unwrap();
+        });
+
+        // Release Turn 1 and apply it via TURN_COMPLETE.
+        gate_tx.send(()).unwrap();
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+
+        // Turn 1's stale write "stale-1" MUST be skipped (edit still holds "hello"),
+        // programmatic focus move to other_hwnd MUST be skipped, and Turn 2 is now InFlight!
+        assert_eq!(window_text(edit_hwnd), "hello");
+        assert_ne!(unsafe { GetFocus() }, other_hwnd);
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert!(app.dirty.is_dirty(edit_key));
+            assert_eq!(app.pump_state, PumpState::InFlight);
+        });
+
+        // Release Turn 2 (which saw "hello" and returns "HELLO").
+        gate_tx.send(()).unwrap();
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+
+        // Dirty mark is cleared after the reporting turn applies, and "HELLO" lands!
+        APP.with(|state| {
+            let state = state.borrow();
+            let app = state.as_ref().unwrap();
+            assert_eq!(app.pump_state, PumpState::Idle);
+            assert!(!app.dirty.is_dirty(edit_key));
+        });
+        assert_eq!(window_text(edit_hwnd), "HELLO");
+    }
+
+    #[test]
+    fn automation_actions_are_deferred_while_inflight_and_drained_at_idle() {
+        use crate::accessibility::grid::{Action, Operation};
+        use crate::wire_builder::Commands;
+        use std::sync::{Arc, Mutex};
+
+        crate::controls::grid::enable_for_tests();
+        let (gate_tx, gate_rx) = channel::<()>();
+        let received: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&received);
+        let (mut app, send) = async_app(move |event| {
+            let _ = gate_rx.recv();
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                rec.lock()
+                    .unwrap()
+                    .push((handler, String::from_utf8_lossy(&payload).into_owned()));
+            }
+            Ok(vec![0])
+        });
+
+        let mut mount = Commands::new();
+        mount
+            .element(450, 3, 0, "ui-data-grid")
+            .attr(450, "label", Some("Sheet"))
+            .element(451, 450, 0, "ui-list-column")
+            .attr(451, "list-key", Some("name"))
+            .text(454, 451, 0, "Name")
+            .element(452, 450, 0, "ui-grid-row")
+            .attr(452, "list-key", Some("r1"))
+            .element(453, 452, 0, "ui-grid-cell")
+            .attr(453, "list-key", Some("name"))
+            .text(455, 453, 0, "old")
+            .listen_with(453, 55, "grid-commit", 1, 0);
+        let mut batch = vec![0];
+        batch.extend_from_slice(mount.bytes());
+        app.apply(&batch).unwrap();
+
+        let root = crate::wire::ROOT;
+        let root_hwnd = app.surface.handle(root).unwrap();
+        // SAFETY: Show test window without activating so grid automation interaction is enabled.
+        unsafe { ShowWindow(root_hwnd, SW_SHOWNOACTIVATE) };
+        let grid_key = app.tree.key(450).unwrap();
+        let cell_key = app.tree.key(453).unwrap();
+        let pump = app.pump.0;
+        let _guard = AppGuard::install(app);
+        // Bind `gate_tx` after `_guard` so unwinding on panic closes the gate
+        // before `AppGuard::drop` joins the engine thread.
+        let gate_tx = gate_tx;
+
+        // Start Turn 1 (blocked on gate_rx).
+        send.send(Event::Turn {
+            node: EFFECT_NODE,
+            handler: 1,
+            payload: Vec::new(),
+        })
+        .unwrap();
+        APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
+
+        // Queue a UI Automation SetValue action while Turn 1 is InFlight.
+        APP.with(|state| {
+            let mut state = state.borrow_mut();
+            let app = state.as_mut().unwrap();
+            let (_, grid) = app.surface.at(root).unwrap().grid(grid_key).unwrap();
+            grid.queue_automation_for_test(Action {
+                cell: cell_key,
+                operation: Operation::SetValue("from-uia".into()),
+            });
+            // Polling while InFlight MUST NOT drain automation actions!
+            app.poll().unwrap();
+            assert_eq!(app.pump_state, PumpState::InFlight);
+            assert!(app.pending_events.is_empty());
+        });
+
+        // Finish Turn 1 -> pump returns to Idle.
+        gate_tx.send(()).unwrap();
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+
+        // Now at Idle, poll() drains the queued UIA action and starts its turn!
+        APP.with(|state| {
+            let mut state = state.borrow_mut();
+            let app = state.as_mut().unwrap();
+            assert_eq!(app.pump_state, PumpState::Idle);
+            app.poll().unwrap();
+            assert_eq!(app.pump_state, PumpState::InFlight);
+        });
+
+        gate_tx.send(()).unwrap();
+        wait_turn_complete(pump);
+        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![(1, String::new()), (55, "from-uia".into())]
+        );
+    }
+
+    #[test]
+    fn reentrant_turn_complete_reposts_when_borrowed_or_applying() {
+        let (app, _send) = async_app(|_| Ok(vec![0]));
+        let pump = app.pump.0;
+        while take_turn_complete(pump) {}
+        let _guard = AppGuard::install(app);
+
+        // 1. Re-entrant TURN_COMPLETE while APP is mutably borrowed must re-post itself.
+        APP.with(|state| {
+            let _borrowed = state.borrow_mut();
+            // SAFETY: Calling `window_proc` directly on this UI thread with `TURN_COMPLETE`.
+            let res = unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+            assert_eq!(res, 0);
+        });
+        assert!(
+            take_turn_complete(pump),
+            "TURN_COMPLETE must re-post when APP is borrowed"
+        );
+
+        // 2. Re-entrant TURN_COMPLETE while pump_state == Applying must re-post itself.
+        APP.with(|state| {
+            state.borrow_mut().as_mut().unwrap().pump_state = PumpState::Applying;
+        });
+        // SAFETY: Calling `window_proc` directly on this UI thread with `TURN_COMPLETE`.
+        let res = unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
+        assert_eq!(res, 0);
+        assert!(
+            take_turn_complete(pump),
+            "TURN_COMPLETE must re-post when pump_state is Applying"
+        );
+        APP.with(|state| {
+            state.borrow_mut().as_mut().unwrap().pump_state = PumpState::Idle;
+        });
     }
 }

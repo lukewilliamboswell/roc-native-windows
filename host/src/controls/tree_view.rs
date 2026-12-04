@@ -1,15 +1,17 @@
 //! Project controlled tree state into the Win32 common control.
 
-use super::collection::{Delta, common_ends};
+use super::collection::{self, Class, Delta, Items, Splice, common_ends};
+use super::command_icon::{CommandIconSpec, Images, parse_command_icon};
 use crate::Result;
 use crate::controls::tree_model::{MAX_NODES, TreeItem, TreeModel};
 use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
 use crate::work::Op;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::Path;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETREDRAW};
 
 pub(crate) enum TreeIntent {
     Select(String),
@@ -40,7 +42,36 @@ pub(crate) struct TreeProjection {
     at: HashMap<Key, usize>,
     /// Whether the model is the tree's as of the last sync.
     current: bool,
+    /// The image list behind node icons, while any node has one.
+    icons: Option<TreeIcons>,
+    /// The DPI and icon font the icons were drawn for.
+    icon_stamp: (u32, usize),
+    /// How many nodes name an icon.
+    with_icon: usize,
 }
+
+/// What a tree needs to draw node icons.
+#[derive(Clone, Copy)]
+pub(crate) struct IconContext<'a> {
+    pub(crate) assets: &'a Path,
+    pub(crate) dpi: u32,
+    pub(crate) icon_font: Option<HFONT>,
+}
+
+/// A tree's image list. Slot 0 is blank, so a node without an icon draws
+/// nothing yet keeps its label aligned with its siblings'. Each distinct
+/// icon takes one more slot: an `.ico` asset its image, and a glyph a
+/// blank slot the Fluent painter fills from the tree's glyph map.
+struct TreeIcons {
+    list: Images,
+    slots: HashMap<String, i32>,
+    glyphs: BTreeMap<i32, char>,
+    /// Whether `glyphs` changed since the painter last saw it.
+    glyphs_changed: bool,
+}
+
+/// Distinct icons a tree's image list holds before it starts over.
+const MAX_ICON_SLOTS: usize = 256;
 
 /// What a change below a tree view did to its items.
 enum TreeChange {
@@ -59,7 +90,9 @@ impl TreeProjection {
         tree: &Tree,
         owner: Key,
         delta: Option<&Delta>,
+        icons: IconContext,
     ) -> Result<()> {
+        self.refresh_icons(hwnd, icons);
         let current = std::mem::take(&mut self.current);
         let change = match delta.filter(|_| current) {
             Some(delta) => self.read_changes(tree, owner, delta)?,
@@ -74,11 +107,109 @@ impl TreeProjection {
         };
         let selected = tree.node(owner).attr("selected").unwrap_or("");
         match change {
-            TreeChange::Values(values) => self.update_values(hwnd, values, selected)?,
-            TreeChange::Items(flat, items) => self.restructure(hwnd, flat, items, selected)?,
+            TreeChange::Values(values) => self.update_values(hwnd, values, selected, icons)?,
+            TreeChange::Items(flat, items) => {
+                self.restructure(hwnd, flat, items, selected, icons)?;
+            }
         }
+        self.settle_icons(hwnd, icons);
         self.current = true;
         Ok(())
+    }
+
+    /// Redraw every node icon for a new DPI or icon font, keeping each
+    /// node's native item.
+    pub(crate) fn refresh_icons(&mut self, hwnd: HWND, context: IconContext) {
+        let stamp = (
+            context.dpi,
+            context.icon_font.map_or(0, |font| font as usize),
+        );
+        if std::mem::replace(&mut self.icon_stamp, stamp) == stamp {
+            return;
+        }
+        let Some(old) = self.icons.take() else {
+            return;
+        };
+        for key in &self.model.order {
+            let icon = &self.model.nodes[key].item.icon;
+            if !icon.is_empty() {
+                let image = Self::image(&mut self.icons, hwnd, context, icon);
+                set_image(hwnd, self.handles[key], image);
+            }
+        }
+        match &mut self.icons {
+            // The painter takes the new list's glyph slots, even if none.
+            Some(icons) => icons.glyphs_changed = true,
+            None => {
+                send(hwnd, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, 0);
+                crate::theme::set_tree_glyphs(hwnd, BTreeMap::new(), None);
+            }
+        }
+        drop(old);
+        self.settle_icons(hwnd, context);
+    }
+
+    /// The image list slot that shows `icon`, adding it on first use.
+    fn image(icons: &mut Option<TreeIcons>, hwnd: HWND, context: IconContext, icon: &str) -> i32 {
+        if icon.is_empty() {
+            return 0;
+        }
+        if icons.is_none() {
+            let Some(list) = Images::new(context.dpi, 4) else {
+                return 0;
+            };
+            if list.add_blank() != Some(0) {
+                return 0;
+            }
+            // The tree draws from this list until it is replaced or detached.
+            send(hwnd, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, list.handle());
+            *icons = Some(TreeIcons {
+                list,
+                slots: HashMap::new(),
+                glyphs: BTreeMap::new(),
+                glyphs_changed: false,
+            });
+        }
+        let icons = icons.as_mut().expect("an image list");
+        if let Some(&slot) = icons.slots.get(icon) {
+            return slot;
+        }
+        let slot = match parse_command_icon(icon) {
+            CommandIconSpec::None => None,
+            CommandIconSpec::Asset(path) => icons.list.add(context.assets, path, context.dpi),
+            CommandIconSpec::Glyph(glyph) => context
+                .icon_font
+                .and_then(|_| icons.list.add_blank())
+                .inspect(|&slot| {
+                    icons.glyphs.insert(slot, glyph);
+                    icons.glyphs_changed = true;
+                }),
+        }
+        .unwrap_or(0);
+        icons.slots.insert(icon.into(), slot);
+        slot
+    }
+
+    /// Detach the image list once no node has an icon, start it over when
+    /// it has collected too many, and hand new glyphs to the painter.
+    fn settle_icons(&mut self, hwnd: HWND, context: IconContext) {
+        let Some(icons) = &mut self.icons else {
+            return;
+        };
+        if self.with_icon == 0 {
+            send(hwnd, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, 0);
+            self.icons = None;
+            crate::theme::set_tree_glyphs(hwnd, BTreeMap::new(), None);
+            return;
+        }
+        if icons.slots.len() > MAX_ICON_SLOTS {
+            self.icon_stamp = (0, 0);
+            self.refresh_icons(hwnd, context);
+            return;
+        }
+        if std::mem::take(&mut icons.glyphs_changed) {
+            crate::theme::set_tree_glyphs(hwnd, icons.glyphs.clone(), context.icon_font);
+        }
     }
 
     /// Read the nodes a change touched: items whose attributes changed and,
@@ -109,19 +240,54 @@ impl TreeProjection {
             }
             return Ok(TreeChange::Items(self.flat.clone(), items));
         }
-        let flat = flatten(tree, owner)?;
         let old = &self.flat;
-        let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
-        let mut items = Vec::with_capacity(flat.len());
-        for index in 0..prefix {
+        let items = Items {
+            owner,
+            old: |index| old[index],
+            len: old.len(),
+            at: |key| self.at.get(&key).copied(),
+            head: None,
+            classify: |key| classify(tree, key),
+        };
+        let Splice {
+            start,
+            removed,
+            keys,
+        } = match collection::splice(tree, &items, delta)? {
+            Some(splice) => splice,
+            None => {
+                let flat = flatten(tree, owner)?;
+                let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
+                Splice {
+                    start: prefix,
+                    removed: old.len() - prefix - suffix,
+                    keys: flat[prefix..flat.len() - suffix].to_vec(),
+                }
+            }
+        };
+        let len = old.len() - removed + keys.len();
+        if len > MAX_NODES {
+            return Err(format!("a tree can have at most {MAX_NODES} nodes"));
+        }
+        let mut flat = Vec::with_capacity(len);
+        let mut items = Vec::with_capacity(len);
+        for index in 0..start {
             items.push(self.item_at(tree, &dirty, index)?);
         }
-        for &key in &flat[prefix..flat.len() - suffix] {
-            items.push(read_item(tree, key)?);
+        // A node that kept its element and its attributes is still what
+        // it was.
+        for &key in &keys {
+            items.push(match self.at.get(&key) {
+                Some(&index) => self.item_at(tree, &dirty, index)?,
+                None => read_item(tree, key)?,
+            });
         }
-        for index in old.len() - suffix..old.len() {
+        for index in start + removed..old.len() {
             items.push(self.item_at(tree, &dirty, index)?);
         }
+        flat.extend_from_slice(&old[..start]);
+        flat.extend(keys);
+        flat.extend_from_slice(&old[start + removed..]);
         Ok(TreeChange::Items(flat, items))
     }
 
@@ -141,30 +307,38 @@ impl TreeProjection {
         hwnd: HWND,
         values: Vec<(usize, TreeItem)>,
         selected: &str,
+        icons: IconContext,
     ) -> Result<()> {
-        let mut changed = Vec::new();
-        for (index, item) in values {
-            item.check()?;
-            self.items[index] = item.clone();
-            let key = item.key.clone();
-            let old = self.model.update(item);
-            let node = &self.model.nodes[&key].item;
-            if old.label != node.label {
-                let mut title = wide(&node.label);
-                let mut native = text_item(self.handles[&key], &mut title);
-                // The tree copies this temporary UTF-16 string synchronously.
-                if send(hwnd, TVM_SETITEMW, 0, &mut native as *mut _ as LPARAM) == 0 {
-                    return Err("could not rename a native tree item".into());
+        crate::native::defer_paints_during(hwnd, || {
+            let mut changed = Vec::new();
+            for (index, item) in values {
+                item.check()?;
+                self.items[index] = item.clone();
+                let key = item.key.clone();
+                let old = self.model.update(item);
+                let node = &self.model.nodes[&key].item;
+                self.with_icon = self.with_icon + usize::from(!node.icon.is_empty())
+                    - usize::from(!old.icon.is_empty());
+                let image = (old.icon != node.icon)
+                    .then(|| Self::image(&mut self.icons, hwnd, icons, &node.icon));
+                if old.label != node.label || image.is_some() {
+                    let mut title = wide(&node.label);
+                    let mut native = text_item(self.handles[&key], &mut title);
+                    with_image(&mut native, image);
+                    // The tree copies this temporary UTF-16 string synchronously.
+                    if send(hwnd, TVM_SETITEMW, 0, &mut native as *mut _ as LPARAM) == 0 {
+                        return Err("could not update a native tree item".into());
+                    }
+                }
+                if old.expanded != node.expanded && self.model.is_branch(&key) {
+                    changed.push(key);
                 }
             }
-            if old.expanded != node.expanded && self.model.is_branch(&key) {
-                changed.push(key);
-            }
-        }
-        self.selected = selected.into();
-        // Ancestors before descendants, as the full restore walks them.
-        changed.sort_by_cached_key(|key| self.model.depth(key));
-        self.restore_branches(hwnd, &changed)
+            self.selected = selected.into();
+            // Ancestors before descendants, as the full restore walks them.
+            changed.sort_by_cached_key(|key| self.model.depth(key));
+            self.restore_branches(hwnd, &changed)
+        })
     }
 
     fn restructure(
@@ -173,8 +347,10 @@ impl TreeProjection {
         flat: Vec<Key>,
         items: Vec<TreeItem>,
         selected: &str,
+        icons: IconContext,
     ) -> Result<()> {
         let model = TreeModel::read(items.clone())?;
+        self.with_icon = items.iter().filter(|item| !item.icon.is_empty()).count();
         self.at = flat
             .iter()
             .enumerate()
@@ -194,96 +370,115 @@ impl TreeProjection {
         impl Drop for RedrawGuard {
             fn drop(&mut self) {
                 if self.1 {
-                    // SAFETY: Re-enable painting on the live TreeView on this thread.
-                    unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+                    crate::native::set_redraw(self.0, true);
                     crate::native::invalidate(self.0, false);
                 }
             }
         }
-        let _redraw = RedrawGuard(hwnd, bulk_redraw);
-        if bulk_redraw {
-            // SAFETY: Suppress per-item repaints during bulk structural edits.
-            unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+        // Inside a sync, `hold_redraw` keeps a visible tree suspended until
+        // arrange finishes and skips a hidden new tree so `WM_SETREDRAW(true)`
+        // never shows it before arrange places it.
+        let held = bulk_redraw && crate::native::hold_redraw(hwnd);
+        let local_redraw = bulk_redraw && !held && crate::native::shown(hwnd);
+        let _redraw = RedrawGuard(hwnd, local_redraw);
+        if local_redraw {
+            crate::native::set_redraw(hwnd, false);
         }
 
-        for key in &self.model.order {
-            let parent = self.model.nodes[key].item.parent.as_deref();
-            if !retained.contains(key.as_str())
-                && parent.is_none_or(|parent| retained.contains(parent))
-            {
-                // The item is a live subtree root in the owning native control.
-                if send(hwnd, TVM_DELETEITEM, 0, self.handles[key]) == 0 {
-                    return Err("could not remove a native tree item".into());
-                }
-            }
-        }
-        self.handles
-            .retain(|key, _| retained.contains(key.as_str()));
-        self.keys.retain(|_, key| retained.contains(key.as_str()));
-
-        for key in &model.order {
-            let node = &model.nodes[key].item;
-            if let Some(&item) = self.handles.get(key) {
-                if self.model.nodes[key].item.label != node.label {
-                    let mut title = wide(&node.label);
-                    let mut native = text_item(item, &mut title);
-                    // The tree copies this temporary UTF-16 string synchronously.
-                    if send(hwnd, TVM_SETITEMW, 0, &mut native as *mut _ as LPARAM) == 0 {
-                        return Err("could not rename a native tree item".into());
+        let changed = crate::native::defer_paints_during(hwnd, || -> Result<BTreeSet<String>> {
+            for key in &self.model.order {
+                let parent = self.model.nodes[key].item.parent.as_deref();
+                if !retained.contains(key.as_str())
+                    && parent.is_none_or(|parent| retained.contains(parent))
+                {
+                    // The item is a live subtree root in the owning native control.
+                    if send(hwnd, TVM_DELETEITEM, 0, self.handles[key]) == 0 {
+                        return Err("could not remove a native tree item".into());
                     }
                 }
-                continue;
             }
-            let parent = node
-                .parent
-                .as_ref()
-                .map_or(TVI_ROOT, |parent| self.handles[parent]);
-            let after = model
-                .predecessor(key)
-                .map_or(TVI_FIRST, |sibling| self.handles[sibling]);
-            let mut title = wide(&node.label);
-            let mut native = TVINSERTSTRUCTW {
-                hParent: parent,
-                hInsertAfter: after,
-                Anonymous: TVINSERTSTRUCTW_0 {
-                    item: text_item(0, &mut title),
-                },
-            };
-            // The parent and predecessor are live, and text is copied synchronously.
-            let item = send(hwnd, TVM_INSERTITEMW, 0, &mut native as *mut _ as LPARAM);
-            if item == 0 {
-                return Err("could not insert a native tree item".into());
-            }
-            self.handles.insert(key.clone(), item);
-            self.keys.insert(item, key.clone());
-        }
+            self.handles
+                .retain(|key, _| retained.contains(key.as_str()));
+            self.keys.retain(|_, key| retained.contains(key.as_str()));
 
-        // Only branches that are new, newly branches, or whose expansion
-        // changed can differ from the native tree. A rejected native
-        // expansion is restored by `restore`, after its event.
-        let changed: BTreeSet<String> = model
-            .order
-            .iter()
-            .filter(|key| {
-                model.is_branch(key)
-                    && (!retained.contains(key.as_str())
-                        || !self.model.is_branch(key)
-                        || self.model.nodes[*key].item.expanded != model.nodes[*key].item.expanded)
-            })
-            .cloned()
-            .collect();
+            for key in &model.order {
+                let node = &model.nodes[key].item;
+                if let Some(&item) = self.handles.get(key) {
+                    let old = &self.model.nodes[key].item;
+                    let image = (old.icon != node.icon)
+                        .then(|| Self::image(&mut self.icons, hwnd, icons, &node.icon));
+                    if old.label != node.label || image.is_some() {
+                        let mut title = wide(&node.label);
+                        let mut native = text_item(item, &mut title);
+                        with_image(&mut native, image);
+                        // The tree copies this temporary UTF-16 string synchronously.
+                        if send(hwnd, TVM_SETITEMW, 0, &mut native as *mut _ as LPARAM) == 0 {
+                            return Err("could not update a native tree item".into());
+                        }
+                    }
+                    continue;
+                }
+                let parent = node
+                    .parent
+                    .as_ref()
+                    .map_or(TVI_ROOT, |parent| self.handles[parent]);
+                let after = model
+                    .predecessor(key)
+                    .map_or(TVI_FIRST, |sibling| self.handles[sibling]);
+                let mut title = wide(&node.label);
+                let mut item = text_item(0, &mut title);
+                // Every item names its slot, so one inserted before the image
+                // list existed draws the blank slot rather than the first icon.
+                with_image(
+                    &mut item,
+                    Some(Self::image(&mut self.icons, hwnd, icons, &node.icon)),
+                );
+                let mut native = TVINSERTSTRUCTW {
+                    hParent: parent,
+                    hInsertAfter: after,
+                    Anonymous: TVINSERTSTRUCTW_0 { item },
+                };
+                // The parent and predecessor are live, and text is copied synchronously.
+                let item = send(hwnd, TVM_INSERTITEMW, 0, &mut native as *mut _ as LPARAM);
+                if item == 0 {
+                    return Err("could not insert a native tree item".into());
+                }
+                self.handles.insert(key.clone(), item);
+                self.keys.insert(item, key.clone());
+            }
+
+            // Only branches that are new, newly branches, or whose expansion
+            // changed can differ from the native tree. A rejected native
+            // expansion is restored by `restore`, after its event.
+            Ok(model
+                .order
+                .iter()
+                .filter(|key| {
+                    model.is_branch(key)
+                        && (!retained.contains(key.as_str())
+                            || !self.model.is_branch(key)
+                            || self.model.nodes[*key].item.expanded
+                                != model.nodes[*key].item.expanded)
+                })
+                .cloned()
+                .collect())
+        })?;
+        drop(retained);
         self.model = model;
         self.selected = selected.into();
-        self.restore_where(hwnd, |key| changed.contains(key))?;
-        if let Some(key) = first.filter(|key| self.visible(key)) {
-            // This key names a live visible item in this tree.
-            send(
-                hwnd,
-                TVM_SELECTITEM,
-                TVGN_FIRSTVISIBLE as usize,
-                self.handles[&key],
-            );
-        }
+        crate::native::defer_paints_during(hwnd, || -> Result<()> {
+            self.restore_where(hwnd, |key| changed.contains(key))?;
+            if let Some(key) = first.filter(|key| self.visible(key)) {
+                // This key names a live visible item in this tree.
+                send(
+                    hwnd,
+                    TVM_SELECTITEM,
+                    TVGN_FIRSTVISIBLE as usize,
+                    self.handles[&key],
+                );
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -458,21 +653,30 @@ fn flatten(tree: &Tree, owner: Key) -> Result<Vec<Key>> {
     let mut pending: Vec<_> = tree.node(owner).children.iter().rev().copied().collect();
     while let Some(key) = pending.pop() {
         crate::work::count(Op::CollectionScan);
-        let node = tree.node(key);
-        match &node.kind {
-            Kind::Element(tag) if tag == "ui-tree-node" => {
+        match classify(tree, key)? {
+            Class::Item => {
                 if keys.len() == MAX_NODES {
                     return Err(format!("a tree can have at most {MAX_NODES} nodes"));
                 }
                 keys.push(key);
             }
-            Kind::Element(tag) if !tag.is_empty() => {
-                return Err(format!("unexpected {tag:?} under a tree view"));
-            }
-            _ => pending.extend(node.children.iter().rev().copied()),
+            Class::Container => pending.extend(tree.node(key).children.iter().rev().copied()),
+            Class::Skip => {}
         }
     }
     Ok(keys)
+}
+
+/// What a node under a tree view is: a tree node, or a container that
+/// may hold tree nodes.
+fn classify(tree: &Tree, key: Key) -> Result<Class> {
+    match &tree.node(key).kind {
+        Kind::Element(tag) if tag == "ui-tree-node" => Ok(Class::Item),
+        Kind::Element(tag) if !tag.is_empty() => {
+            Err(format!("unexpected {tag:?} under a tree view"))
+        }
+        _ => Ok(Class::Container),
+    }
 }
 
 /// Read one tree node element's item.
@@ -493,6 +697,7 @@ fn read_item(tree: &Tree, key: Key) -> Result<TreeItem> {
         label: node.attr("label").unwrap_or("").into(),
         parent,
         expanded: node.attr("expanded") == Some("true"),
+        icon: node.attr("command-icon").unwrap_or("").into(),
     })
 }
 
@@ -514,6 +719,25 @@ fn text_item(handle: HTREEITEM, utf16: &mut [u16]) -> TVITEMW {
         pszText: utf16.as_mut_ptr(),
         ..TVITEMW::default()
     }
+}
+
+/// Also set the item's image, for both its normal and selected states.
+fn with_image(item: &mut TVITEMW, image: Option<i32>) {
+    if let Some(image) = image {
+        item.mask |= TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+        item.iImage = image;
+        item.iSelectedImage = image;
+    }
+}
+
+fn set_image(hwnd: HWND, handle: HTREEITEM, image: i32) {
+    let mut native = TVITEMW {
+        hItem: handle,
+        ..TVITEMW::default()
+    };
+    with_image(&mut native, Some(image));
+    // The item belongs to the live tree, and the call copies the struct.
+    send(hwnd, TVM_SETITEMW, 0, &mut native as *mut _ as LPARAM);
 }
 
 fn get_item(hwnd: HWND, relation: u32) -> HTREEITEM {
@@ -556,12 +780,14 @@ mod tests {
                     label: "Parent".into(),
                     parent: None,
                     expanded: true,
+                    icon: String::new(),
                 },
                 TreeItem {
                     key: "leaf".into(),
                     label: "Ã‰tÃ©".into(),
                     parent: Some("parent".into()),
                     expanded: false,
+                    icon: String::new(),
                 },
             ])
             .unwrap(),

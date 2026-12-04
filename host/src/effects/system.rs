@@ -8,6 +8,17 @@ use crate::wire::{Reader, put_str, service_answer};
 const MAX_FORMATTED: usize = 64;
 pub(super) const TIMEOUT_MS: u32 = 15_000;
 
+// Result codes in the first byte of a regional (45) or timestamp (46) answer.
+const OK: u8 = 0;
+const UNAVAILABLE: u8 = 1;
+/// The host could not run the request: its work queue was full or the
+/// service ended without an answer.
+pub(super) const REFUSED: u8 = 2;
+pub(super) const TOO_LARGE: u8 = 3;
+const OUTSIDE_RANGE: u8 = 4;
+/// The service outlived `TIMEOUT_MS`.
+pub(super) const TIMED_OUT: u8 = 5;
+
 pub(super) fn crypto_count(handles: &[u64], reader: &mut Reader<'_>) -> Result<Option<u64>> {
     match reader.u8()? {
         1 => {
@@ -48,13 +59,17 @@ pub(super) fn regional_settings() -> Vec<u8> {
         crate::win32::locale::locale_setting(windows_sys::Win32::Globalization::LOCALE_SNAME)
     });
     match (locale, TimeZone::read()) {
-        (Ok(locale), Some(zone)) => regional_answer(0, &locale, zone.name().as_deref()),
-        _ => regional_answer(1, "", None),
+        (Ok(locale), Some(zone)) => regional_answer(OK, &locale, zone.name().as_deref()),
+        _ => regional_failure(UNAVAILABLE),
     }
 }
 
+pub(super) fn regional_failure(code: u8) -> Vec<u8> {
+    regional_answer(code, "", None)
+}
+
 pub(super) fn regional_answer(code: u8, locale: &str, zone: Option<&str>) -> Vec<u8> {
-    if code == 0 {
+    if code == OK {
         let mut body = vec![0];
         put_str(&mut body, locale);
         put_str(&mut body, zone.unwrap_or_default());
@@ -104,15 +119,19 @@ impl FormatRequest {
 
     pub(super) fn format(self) -> Vec<u8> {
         match regional::format_timestamps(&self.instants, self.long, self.local) {
-            Ok(parts) => formatted_answer(0, &parts),
-            Err(FormatError::Unavailable) => formatted_answer(1, &[]),
-            Err(FormatError::OutsideRange) => formatted_answer(4, &[]),
+            Ok(parts) => formatted_answer(OK, &parts),
+            Err(FormatError::Unavailable) => formatted_failure(UNAVAILABLE),
+            Err(FormatError::OutsideRange) => formatted_failure(OUTSIDE_RANGE),
         }
     }
 }
 
+pub(super) fn formatted_failure(code: u8) -> Vec<u8> {
+    formatted_answer(code, &[])
+}
+
 pub(super) fn formatted_answer(code: u8, parts: &[(String, String)]) -> Vec<u8> {
-    if code == 0 {
+    if code == OK {
         let mut body = vec![0];
         body.extend_from_slice(&(parts.len() as u32).to_le_bytes());
         for (date, time) in parts {

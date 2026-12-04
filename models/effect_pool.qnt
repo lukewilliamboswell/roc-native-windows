@@ -1,13 +1,19 @@
 // -*- mode: Bluespec; -*-
 
 /**
- * Formal state-machine specification of the Windows host effect worker pool,
- * `Stop` handle abort protocol, effect flight/timer lifecycle, and raster
- * bridge job queue in:
+ * Formal state-machine specification of the Windows host shared effect pool
+ * (non-worker effects: HTTP, file ops, etc.), `Stop` handle abort protocol,
+ * effect flight/timer lifecycle, and raster bridge job queue in:
  * - `host/src/effects.rs` (`Effects`, `Stop`, `Flight`, `Queued`, `Timer`)
- * - `host/src/effects/workers.rs` (`Order`, `finish_on_cancel`)
  * - `host/src/effects/http.rs` (`Guarded`, streaming progress, abort handle)
  * - `host/src/raster_bridge.rs` (`Bridge`, `Worker`, `Mailbox`)
+ * - `host/src/effects/pool.rs` (`Pool`: reused threads; `activeThreads`
+ *   counts jobs on them, not OS threads, and an idle pool thread holds no
+ *   slot)
+ *
+ * Roc worker jobs (effect kind 8) run on their own dedicated worker threads
+ * and no longer share `pool.rs` or its admission count (`WORKER_LIVE_FACTOR`
+ * is removed); see `models/worker_preempt.qnt`.
  *
  * Scope & Fidelity Notes:
  * - Bounded small domains (`WORKER_LIMIT = 2`, `MAX_THREADS = 3`,
@@ -557,17 +563,17 @@ module effect_pool {
     },
   }
 
-  /// `Effects::start_queued` (`host/src/effects.rs:904-966`):
-  /// Pops the front queued job when `admittedSlots < WORKER_LIMIT` and
+  /// `Effects::start_queued` (`host/src/effects.rs`):
+  /// Pops the head queued effect when `admittedSlots < WORKER_LIMIT` and
   /// `activeThreads < MAX_THREADS`.
-  /// - `spawnOk == true`: spawns OS worker thread, increments `activeThreads`
+  /// - `spawnOk == true`: spawns OS effect thread, increments `activeThreads`
   ///   and `admittedSlots`, marks `Stop.slotHeld = true`.
   /// - `spawnOk == false`: OS thread spawn failure — rolls back both counters
   ///   immediately, removes flight, and delivers `unavailable` if `delivers`.
   action startQueuedEffect(spawnOk: bool): bool = all {
-    queuedEffects.length() > 0,
     admittedSlots < WORKER_LIMIT,
     activeThreads < MAX_THREADS,
+    queuedEffects.length() > 0,
     val id = queuedEffects.head()
     val rest = queuedEffects.tail()
     val s = stops.get(id)

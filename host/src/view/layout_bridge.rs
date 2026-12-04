@@ -137,6 +137,14 @@ impl Surface {
             ..SCROLLINFO::default()
         };
         native::set_scroll_info(self.window, SB_VERT, &info, true);
+        self.scroll_children(delta)
+    }
+
+    /// Move every child window by `delta` with one `ScrollWindowEx`, as a
+    /// change of the scroll position does, and put back what does not
+    /// scroll with the content: far controls, the status bar, and the
+    /// places remembered for combo boxes and grids.
+    fn scroll_children(&mut self, delta: i32) -> Result<()> {
         let mut client = RECT::default();
         // SAFETY: The client rectangle and app HWND are live.
         unsafe { GetClientRect(self.window, &mut client) };
@@ -214,7 +222,9 @@ impl Surface {
     /// change, or a change made outside a sync needs.
     pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
         self.layout_memo.clear();
-        self.place(tree).map(drop)
+        self.place(tree)?;
+        self.feed_bake();
+        Ok(())
     }
 
     /// Lay the window out, reusing the measurements and placements of
@@ -223,6 +233,9 @@ impl Surface {
     pub(super) fn place(&mut self, tree: &Tree) -> Result<Vec<Key>> {
         let _span = work::span(work::Span::Arrange);
         work::count(Op::Arrange);
+        // Controls held during the place paint once it ends, unless a
+        // sync around it holds them longer.
+        let _hold = native::RedrawHold::begin();
         // SAFETY: The window owns the device context until ReleaseDC below.
         let dc = unsafe { GetDC(self.window) };
         if dc.is_null() {
@@ -318,11 +331,15 @@ impl Surface {
         };
         let placed = place();
         let memo = layout.into_memo();
-        // A scroll position the content no longer reaches moved every
-        // control, and a scrollbar that came or went laid the window out at
-        // two widths, so every placement is a change.
+        // A scrollbar that came or went laid the window out at two widths,
+        // so every placement is a change. A scroll position the content no
+        // longer reaches moves the controls on screen. One scroll of the
+        // children moves them all, after which only the changed placements
+        // move one by one; without it, each control whose content place did
+        // not change moves instead. Take whichever moves fewer.
         let placed = placed.map(|(changes, resized)| {
-            if self.scroll_position == arranged_at && !resized {
+            let scrolled = self.scroll_position != arranged_at;
+            if !resized && (!scrolled || changes.len() * 2 <= self.views.len()) {
                 return (changes, fresh);
             }
             let mut after = None;
@@ -351,6 +368,9 @@ impl Surface {
         }
         // `everything` when the changes list every placement.
         let (changes, everything) = placed?;
+        if !everything && self.scroll_position != arranged_at {
+            self.scroll_children(arranged_at - self.scroll_position)?;
+        }
         let gone = self.layout_memo.take_gone();
         let mut arranged = Vec::with_capacity(changes.len());
         let mut arranged_lists = Vec::new();
@@ -407,8 +427,7 @@ impl Surface {
                 after = view.label;
             }
             if !view.label.is_null() && label_height == 0 {
-                // SAFETY: The label belongs to this thread and is optional.
-                unsafe { ShowWindow(view.label, SW_HIDE) };
+                native::hide(&[view.label]);
             }
             let control_y = y + label_height;
             let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
@@ -443,6 +462,9 @@ impl Surface {
                 if view.combo_position == Some(placement) {
                     batch.order_after(view.handle, after);
                 } else {
+                    // `ComboBox` calls `UpdateWindow` synchronously inside
+                    // `WM_SIZE` when shown or resized; defer until `WM_PAINT`.
+                    native::defer_paint_in_hold(view.handle);
                     batch.position(
                         view.handle,
                         after,
@@ -547,6 +569,18 @@ impl Surface {
                     batch.order_after(editor, after);
                     after = editor;
                 }
+                // A list view resized while painting scrolls and repaints
+                // its rows inside the move, and one shown by the move fits
+                // its scroll bars and paints its frame inside it; held, it
+                // paints once after. Its columns are fitted to the client
+                // width it will have, not the one it shows while held.
+                if visible && (view.list_view.is_some() || view.grid.is_some()) {
+                    if !native::shown(view.handle) {
+                        native::hold_redraw_to_show(view.handle);
+                    } else if size_in_parent(view.handle) != (edit_width, control_height) {
+                        native::hold_redraw(view.handle);
+                    }
+                }
                 batch.position_visible(
                     view.handle,
                     after,
@@ -619,7 +653,10 @@ impl Surface {
                 // `grid.arrange` queries the grid's committed window rect to
                 // position its status bar directly below it.
                 batch.flush();
-                grid.report_mut().layout_columns(view.handle, self.dpi)?;
+                {
+                    let _span = work::span(work::Span::ColumnWidth);
+                    grid.report_mut().layout_columns(view.handle, self.dpi)?;
+                }
                 view.grid_placed = Some((item.width, item.detail_height));
                 let status = grid.arrange(view.handle, parent, self.font, item.detail_height)?;
                 if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
@@ -644,6 +681,7 @@ impl Surface {
             };
         }
         batch.flush();
+        let mut hidden = Vec::new();
         for (key, x, body_y, width, body_h) in arranged_expanders {
             let Some(view) = self.views.get(&key) else {
                 continue;
@@ -652,7 +690,7 @@ impl Surface {
                 continue;
             };
             if body_h <= 0 {
-                expander.hide();
+                expander.hidden_parts(&mut hidden);
                 continue;
             }
             let child = tree
@@ -672,6 +710,7 @@ impl Surface {
             if let Some(view) = self.views.get_mut(&key)
                 && let Some(report) = &mut view.list_view
             {
+                let _span = work::span(work::Span::ColumnWidth);
                 report.layout_columns(view.handle, self.dpi)?;
             }
         }
@@ -681,27 +720,37 @@ impl Surface {
             let placed: HashSet<Key> = arranged.iter().copied().collect();
             for (key, view) in &self.views {
                 if !placed.contains(key) {
-                    view.hide();
+                    view.hidden_parts(&mut hidden);
                 }
             }
         } else {
             for key in gone {
-                self.hide_subtree(tree, key);
+                self.hidden_subtree(tree, key, &mut hidden);
             }
+        }
+        native::hide(&hidden);
+        if !arranged.is_empty() {
+            let moved: Vec<HWND> = arranged
+                .iter()
+                .filter_map(|key| self.views.get(key))
+                .map(|view| view.handle)
+                .collect();
+            theme::ground::moved(self.window, &moved);
+            self.cards.placed(&arranged);
         }
         Ok(arranged)
     }
 
-    /// Hide the controls of `key` and everything below it.
-    pub(super) fn hide_subtree(&self, tree: &Tree, key: Key) {
+    /// Collect the windows of `key` and everything below it to hide.
+    fn hidden_subtree(&self, tree: &Tree, key: Key, hidden: &mut Vec<HWND>) {
         if !tree.contains(key) {
             return;
         }
         if let Some(view) = self.views.get(&key) {
-            view.hide();
+            view.hidden_parts(hidden);
         }
         for &child in &tree.node(key).children {
-            self.hide_subtree(tree, child);
+            self.hidden_subtree(tree, child, hidden);
         }
     }
 }
@@ -1146,6 +1195,9 @@ impl WindowPosBatch {
         } else {
             SWP_HIDEWINDOW
         };
+        if !visible {
+            native::release_redraw(hwnd);
+        }
         let after_moved = !after.is_null() && self.reordered.contains(&(after as usize));
         let z_ok = !after_moved && ordered(hwnd, after);
         // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
@@ -1156,7 +1208,7 @@ impl WindowPosBatch {
                 _ => y,
             };
             if z_ok
-                && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible
+                && native::shown(hwnd) == visible
                 && (
                     bounds.left,
                     bounds.top,
@@ -1167,7 +1219,10 @@ impl WindowPosBatch {
                 return;
             }
         }
-        let mut flags = SWP_NOACTIVATE | visibility;
+        // Moves leave erasing and painting to WM_PAINT: without
+        // SWP_DEFERERASE each one sends WM_SYNCPAINT, which erases the
+        // uncovered parent and paints frames inside the sync.
+        let mut flags = SWP_NOACTIVATE | SWP_DEFERERASE | visibility;
         if z_ok {
             flags |= SWP_NOZORDER;
         } else {
@@ -1196,7 +1251,7 @@ impl WindowPosBatch {
                 y: 0,
                 width: 0,
                 height: 0,
-                flags: SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                flags: SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_DEFERERASE,
             });
         }
     }
@@ -1233,6 +1288,9 @@ pub(super) fn position_visible(
     } else {
         SWP_HIDEWINDOW
     };
+    if !visible {
+        native::release_redraw(hwnd);
+    }
     // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
     unsafe {
         // A control that keeps its place, order and visibility is left
@@ -1244,7 +1302,7 @@ pub(super) fn position_visible(
             _ => y,
         };
         if ordered(hwnd, after)
-            && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible
+            && native::shown(hwnd) == visible
             && (
                 bounds.left,
                 bounds.top,
@@ -1262,7 +1320,7 @@ pub(super) fn position_visible(
         y,
         width,
         height,
-        SWP_NOACTIVATE | visibility,
+        SWP_NOACTIVATE | SWP_DEFERERASE | visibility,
     );
     track_far(hwnd, x, y);
 }
@@ -1349,6 +1407,14 @@ unsafe fn client_rect_in_parent(hwnd: HWND) -> RECT {
     bounds
 }
 
+/// The width and height of a live child window.
+fn size_in_parent(hwnd: HWND) -> (i32, i32) {
+    let mut bounds = RECT::default();
+    // SAFETY: A live window on this thread.
+    unsafe { GetWindowRect(hwnd, &mut bounds) };
+    (bounds.right - bounds.left, bounds.bottom - bounds.top)
+}
+
 /// Follow a scroll of `window`'s children by `delta`: every far child moved
 /// with it. Move each one whose wanted top is now within reach there, and
 /// park again each one the scroll carried near the page. Returns the
@@ -1385,7 +1451,7 @@ pub(super) fn settle_far(window: HWND, delta: i32, page: i32) -> Vec<HWND> {
             y: far.y,
             width: 0,
             height: 0,
-            flags: SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            flags: SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE,
         });
         tracked.push((hwnd, far.x, far.y));
         moved.push(hwnd);

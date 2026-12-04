@@ -63,7 +63,8 @@ WorkerRuntime := [].{
 	## in its type but the one the host boundary requires boxed. The state
 	## never crosses a boundary; the worker's host keeps one `Box(Kept)` as
 	## the page's host keeps one opaque instance handle, and every answer is what preparing
-	## afresh would give. Compiler workaround
+	## afresh would give.
+	## TODO(roc-lang/roc#12953): compiler workaround
 	## (https://github.com/roc-lang/roc/issues/12953): the host boundary
 	## rejects `Box(Kept)` while `ask!` is a bare function, so `ask!` is boxed
 	## on its own (`work_prepare!` boxes it, `work_ask!` unboxes it) until
@@ -174,7 +175,24 @@ WorkerRuntime := [].{
 	service_kind : U16
 	service_kind = 8
 
-	## Encoded task input and its file handles, timeout and lifetime rules.
+	## Service kind used to subscribe to worker pool capacity snapshots
+	## (`Worker.capacity`). Takes no request payload or handles.
+	capacity_kind : U16
+	capacity_kind = 23
+
+	## Result tag for a worker request refused by the host's queued-request
+	## backstop (distinct from the engine's pre-admission `Refused` outcome;
+	## `outcome` maps both to `Refused`).
+	refused_answer : U16
+	refused_answer = 12
+
+	## Result tag for a `Worker.capacity` snapshot: 37 little-endian bytes
+	## (`budget:u64`, `reserved:u64`, `committed:u64`, `running:u32`,
+	## `waiting_cpu:u32`, `waiting_memory:u32`, `low_memory:u8`).
+	capacity_answer : U16
+	capacity_answer = 85
+
+	## Encoded task input and its file handles, timeout, lifetime and memory rules.
 	RequestProps : {
 		task : Str,
 		input : List(U8),
@@ -183,6 +201,8 @@ WorkerRuntime := [].{
 		on_dispose : [Stop, Keep],
 		on_cancel : [Stop, Finish],
 		prepared : [Unprepared, Prepared({ name : Str, input_len : U64, input_files : U64 })],
+		memory_expect_mib : U32,
+		memory_limit_mib : U32,
 		refusal : [None, TooDeep, NanKeys],
 	}
 
@@ -219,18 +239,25 @@ WorkerRuntime := [].{
 	## Strictly interpret a worker answer from the generic effect channel.
 	outcome : Engine.Result -> Outcome
 	outcome = |raw| match EngineHost.service_outcome(raw) {
-		Ok(Refused) => Refused
-		Ok(LocalRefused([1])) => TooDeep
-		Ok(LocalRefused([2])) => NanKeys
-		Ok(LocalRefused([3])) => Lost(ResourceLimit)
-		Ok(Answered({ tag: 7, payload: [], handles: [] })) => Timeout
-		Ok(Answered({ tag: 11, payload: [kind], handles: [] })) => Lost(work_fault(kind))
-		Ok(Answered({ tag: 10, payload, handles })) => {
-			complete = FileInternal.decode_worker_answer(payload, handles) ?? crash "contract: malformed worker answer"
-			Reply(complete)
-		}
-		_ => crash "contract: Worker.result was given a result that is not from a worker request"
+		Ok(service) => outcome_of(service)
+		Err(_) => crash "contract: Worker.result was given a result that is not from a worker request"
 	}
+}
+
+outcome_of : EngineHost.ServiceOutcome -> WorkerRuntime.Outcome
+outcome_of = |service| match service {
+	Refused => Refused
+	LocalRefused([1]) => TooDeep
+	LocalRefused([2]) => NanKeys
+	LocalRefused([3]) => Lost(ResourceLimit)
+	Answered({ tag: 7, payload: [], handles: [] }) => Timeout
+	Answered({ tag: 12, payload: [], handles: [] }) => Refused
+	Answered({ tag: 11, payload: [kind], handles: [] }) => Lost(work_fault(kind))
+	Answered({ tag: 10, payload, handles }) => {
+		complete = FileInternal.decode_worker_answer(payload, handles) ?? crash "contract: malformed worker answer"
+		Reply(complete)
+	}
+	_ => crash "contract: Worker.result was given a result that is not from a worker request"
 }
 
 ## A plain task cannot be called as a preparation.
@@ -239,7 +266,7 @@ not_prepared = |_, _| crash "internal: a task that is not a preparation was prep
 
 request_payload : WorkerRuntime.RequestProps -> List(U8)
 request_payload = |props| {
-	{ task, input, files, timeout_ms, on_cancel, prepared, .. } = props
+	{ task, input, files, timeout_ms, on_cancel, prepared, memory_expect_mib, memory_limit_mib, .. } = props
 	var $bytes = put_u32(put_u32(put_str([], task), input.len().to_u32_wrap()).concat(input), files.len().to_u32_wrap())
 	for file in files {
 		{ start, len, .. } = FileInternal.file_ref(file)
@@ -251,7 +278,7 @@ request_payload = |props| {
 		Finish => 2
 	}
 	next = put_u32($bytes, timeout_ms.min(600000)).append(cancel)
-	match prepared {
+	with_prep = match prepared {
 		Unprepared => next.append(0)
 		Prepared({ name, input_len, input_files }) => {
 			if input_len > input.len() or input_files > files.len() {
@@ -260,6 +287,7 @@ request_payload = |props| {
 			put_u32(put_u32(put_str(next.append(1), name), input_len.to_u32_wrap()), input_files.to_u32_wrap())
 		}
 	}
+	put_u32(put_u32(with_prep, memory_expect_mib), memory_limit_mib)
 }
 
 put_u32 : List(U8), U32 -> List(U8)
@@ -328,4 +356,32 @@ expect {
 		"Err(\"contract: with_workers registers more than 64 worker tasks (task \\\"p64\\\" is over the bound)\")",
 	]
 	actual == expected
+}
+
+## Worker request payloads append little-endian memory_expect and memory_limit
+## in MiB after the preparation block.
+expect {
+	payload = request_payload({
+		task: "a",
+		input: [9],
+		files: [],
+		timeout_ms: 0,
+		on_dispose: Stop,
+		on_cancel: Stop,
+		prepared: Unprepared,
+		memory_expect_mib: 64,
+		memory_limit_mib: 256,
+		refusal: None,
+	})
+	tail = payload.drop_first(payload.len() - 8)
+	tail == [64, 0, 0, 0, 0, 1, 0, 0]
+}
+
+## The dedicated worker refusal answer tag (12) decodes to Refused.
+expect {
+	outcome_of(Answered({ tag: WorkerRuntime.refused_answer, payload: [], handles: [] })) == Refused
+		and outcome_of(Refused) == Refused
+		and outcome_of(Answered({ tag: 7, payload: [], handles: [] })) == Timeout
+		and outcome_of(Answered({ tag: 11, payload: [3], handles: [] })) == Lost(OutOfMemory)
+		and outcome_of(Answered({ tag: 11, payload: [4], handles: [] })) == Lost(AppCrash)
 }

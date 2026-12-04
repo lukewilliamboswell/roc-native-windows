@@ -1,0 +1,329 @@
+= Record and read performance
+
+[#observatory]
+== What the observatory records
+
+The observatory records what the host does while an app runs, so you can
+see why a frame was slow. It writes a SQLite file, a capture. A capture
+holds when each UI tick, Roc turn, native sync and paint ran, on which
+thread and for how long. It also holds what the app asked for: the turns
+each handler caused, the view command bytes they returned, the effects
+they started and the memory they allocated. A pack of SQL queries reads
+the capture.
+
+Recording is off unless you turn it on. It works in every build,
+including a shipped app, so a user can record a problem and send you the
+file.
+
+[#observatory-start]
+== Turn on recording
+
+Pass a flag on the app's command line. The host reads the `--host-`
+flags itself and never passes them to the app.
+
+[source,powershell]
+----
+.\todos.exe --host-observe
+.\todos.exe --host-observe=C:\captures\todos.db --host-observe-detail=full
+----
+
+[cols="1,3",options="header"]
+|===
+|Flag |Effect
+
+|`--host-observe` |Record to the default path.
+|`--host-observe=PATH` |Record to `PATH`.
+|`--host-observe-detail=LEVEL` |`summary`, `standard` (the default) or `full`. See xref:observatory.adoc#observatory-detail[Choose a detail level].
+|`--host-observe-buffer-mib=N` |The most memory for records waiting to be written: 16 MiB by default, or 256 MiB at `full` detail. The buffer grows only as a burst fills it. See xref:observatory.adoc#observatory-cost[What recording costs].
+|`--host-observe-max-mib=N` |The largest capture, 2048 MiB by default. Past it, only summary records are kept.
+|`--host-observe-alloc-sample=N` |At `full` detail, record about one Roc allocator call in N as an `allocations` row, 64 by default. `1` records every call. See xref:observatory.adoc#observatory-allocations[Read allocations].
+|===
+
+Without a flag, the host reads two environment variables.
+`ROC_HOST_OBSERVE=1` records to the default path and `ROC_HOST_OBSERVE=PATH`
+records to `PATH`. `ROC_HOST_OBSERVE_DETAIL` sets the detail level.
+
+The default path is
+`%LOCALAPPDATA%\<app>\observatory\<UTC time>-<process id>.db`, so an app
+installed under Program Files can still record. The host never overwrites
+a file: it creates a new one or does not record. It prints the path it
+chose to standard error and stores it in the capture.
+
+When the app exits, the host finishes the capture and prints a short
+summary to standard error: the file, how long it recorded, whether the
+capture is complete and which records were lost, p50, p95 and maximum
+tick, turn, sync and paint times, the slowest turn and sync, the effects
+by kind, the sentry's findings, and peak memory and handles. Lines with
+nothing to report are left out. When summary records were lost, a
+`summary lost` line follows the status, for example
+`ticks 447, turns 23; the timing table below is incomplete`, because the
+table's counts and percentiles then miss those ticks and turns. When a
+detail table lost most of its records, a `detail lost` line names it
+with the share lost, and an `advice` line says what to record instead:
+a sparser allocation sample with `--host-observe-alloc-sample`, or a
+lower detail level.
+
+If the writer is still behind when the app exits, the host prints
+`observatory still writing about N MiB of records` and waits up to a
+minute for it, so the capture can say what it lost. After a crash it
+waits at most 2 seconds.
+
+----
+roc-native-windows: observatory capture saved
+  file          C:\Users\me\AppData\Local\Cubit\observatory\20261203T110104Z-8340.db
+  recorded      29.1 s, standard detail, 26,018 rows, 1.0 MiB
+  status        complete, 1 record lost (effects)
+
+             count        p50        p95        max
+  tick       2,991    0.04 ms    0.69 ms  231.96 ms
+  turn          71   24.71 ms   44.11 ms   67.05 ms
+  sync          65    3.42 ms  130.00 ms  164.37 ms
+  paint      1,639    0.06 ms    0.72 ms    6.25 ms
+
+  slowest turn  67.05 ms  answer to effect 10 (Roc worker)
+  slowest sync  164.37 ms  1,794 nodes changed
+  effects       87 (80 Roc worker, 1 open file, 1 bookmark, 5 other), 34 cancelled
+  workers       80 jobs; 12 deferred for a thread, longest wait 3.1 s; `classify` peaked 410 MiB
+  sentry        49 findings (32 plan-visit per node, 17 over a frame)
+  memory        peak 1,677 MiB private, 1,197 MiB Roc heap; GDI 217, USER 219
+
+  Query it with observatory/queries; see docs/observatory.adoc.
+----
+
+To print the summary of an existing capture, run
+`ROC_HOST_TEST_SUMMARY=<capture.db> cargo test --manifest-path host/Cargo.toml summary_of -- --nocapture`.
+
+The numbers come from the capture, so they match what the query pack
+reports.
+
+Apps are Windows GUI programs and start without a console. When one
+records, runs as a dev build or has the budget sentry forced on, and its
+standard error is the launching terminal's console, the host attaches to
+that console so these lines appear there. A pipe or file the launcher
+chose is left alone, and Ctrl+C in the terminal does not end the app.
+
+The host uses the SQLite that ships with Windows, `winsqlite3.dll`, so the
+platform bundles nothing for it. Where that DLL is missing, as under Wine,
+or the file cannot be created, the host prints one line to standard error
+and the app runs unrecorded. Recording never changes what the app does.
+
+The CLI sets the variable for you.
+
+[source,powershell]
+----
+roc windows.roc -- dev --observe
+roc windows.roc -- dev --observe=build/todos.db
+roc windows.roc -- test --observe
+----
+
+`dev --observe` records each launch to the default path. With
+`--observe=PATH`, the first launch records to `PATH` and each Ctrl+R
+relaunch to its own file next to it: `todos-2.db`, `todos-3.db` and so on.
+A bare `--observe` keeps a `ROC_HOST_OBSERVE` path you already set.
+`test --observe` records each spec run to `observatory.db` in that spec's
+artifacts directory under `build/specs/`, and the CLI prints the
+directory.
+
+Install the SQLite shell, `sqlite3.exe`, to read a capture, for example
+with `winget install SQLite.SQLite`. The app does not need it.
+
+[#observatory-detail]
+== Choose a detail level
+
+Each level records the tables of the levels below it.
+
+[cols="1,3",options="header"]
+|===
+|Level |Adds
+
+|`summary` |`ticks`, `turns`, `syncs`, `sync_work`, `findings`, `logs`, `spec_steps`, `worker_jobs`, `preempt_ticker`, and the sampler's `samples` and `thread_samples`.
+|`standard` |`effects`, `spans`, `input`, `worker_budget`, and `arena_released`. Window messages that take over 1 ms are recorded as `message` spans.
+|`full` |`messages`, `native_calls`, `commands`, `allocations`, and `worker_slices`: every message the host's message loop dispatches, every counted Win32 call and view command opcode, a sample of Roc allocator calls, and every worker execution slice with its end reason and interrupted IP.
+|===
+
+Every capture also has `metadata`, `threads`, `gaps`,
+`measurement_status`, `recorder_health` and `alloc_totals`. Use `standard` to find a slow
+handler or effect. Use `full` for a short session when you need to know
+which native calls or allocations a sync or turn made, because it writes
+far more rows.
+
+[#observatory-cost]
+== What recording costs
+
+Off, each recording point in the host costs one atomic load. On, a
+thread copies each detail record into its own buffer without taking a
+lock, and each summary record or `effects` row into a separate 8 MiB
+summary buffer that all threads share. The `roc-observe` writer thread,
+at below-normal priority, batches both into SQLite transactions of at
+most 4 MiB of detail, writing the summary records first in each. A
+separate `roc-observe-sampler` thread samples the process every 100 ms
+and queues each sample for the writer, so a writer that falls behind
+delays samples but never leaves a hole in them.
+
+The app never waits for the recorder. When a buffer is full, the host
+drops the record and counts it, and the capture says how many it lost.
+Detail records can never use the summary buffer, so a flood of spans or
+allocations from any number of threads cannot cost a tick, turn, sync or
+effect event, and every worker job's effect can still be matched to its
+thread's time and allocation.
+A lost detail record leaves its table `partial`, with counts and totals
+too low. A lost summary record means the writer stalled for over a
+minute, and the timing table, `summary.sql` and `slow_ticks.sql` then
+miss those ticks and turns. `health.sql` reports the losses and the
+writer's own CPU time.
+
+The buffer is allocated in 64 KiB chunks as records need it and reused
+once written, so it costs memory only while the writer is behind. The
+writer keeps up with about 300,000 rows a second. When more than 4 MiB
+is waiting it runs at normal priority until it has caught up, so busy
+app threads cannot starve it. A busy app makes millions of Roc
+allocator calls a second, far more than any writer keeps up with, so
+`full` detail records a sample of them (see
+xref:observatory.adoc#observatory-allocations[Read allocations]) and its
+buffer defaults to 256 MiB rather than 16 MiB. In a benchmark of 8
+million calls a second from 8 threads, the default sample of 1 in 64
+wrote every sampled row with nothing lost and the writer idle most of
+the time, where recording every call lost 87% of them and took a minute
+to drain at exit. The memory the buffers hold
+is in each sample's `recorder_bytes`, so it can be told apart from the
+app's.
+
+The index that matches an allocation to its free
+(`allocations_by_address`) is built when the capture is finalized,
+because keeping it up to date per insert halved the writer's rate. It
+takes about 2 seconds for 3.6 million allocations. A capture that ended
+in a crash skips it, and `metadata.deferred_indexes` says which.
+
+[#observatory-allocations]
+== Read allocations
+
+Every Roc allocator call is counted, at every detail level, in
+`alloc_totals`: one row per thread per turn or worker job (a job's
+`turn_id` is its job id), with the calls, the bytes allocated and
+released, and the allocations by size class. `turns` and `ticks` carry
+each turn's and tick's totals, and every sample has the live and peak
+Roc heap.
+
+At `full` detail the `allocations` table adds rows for individual
+calls, for a sample of blocks chosen by a hash of their address: one in
+`metadata.alloc_sample_rate`, set by `--host-observe-alloc-sample`, plus
+every block of `alloc_sample_always_bytes` (64 KiB) or more. A sampled
+block's alloc, reallocs and free are all recorded, so a block whose
+alloc has no later free survived, and the estimates are unbiased. Each
+row's `weight` is how many blocks its new block stands for and
+`prior_weight` the same for the block it ends; 0 means that side was not
+sampled. Scale by them: `SUM(weight * bytes)` estimates bytes allocated,
+and `SUM(weight * bytes - prior_weight * prior_bytes)` the live heap.
+`allocations.sql` does this; in the benchmark above its live-heap
+estimate was within 3% of the truth. Use `--host-observe-alloc-sample=1`
+for a short session where every call matters.
+
+[#observatory-tables]
+== What a capture holds
+
+Every time is in nanoseconds since the session began, from
+`QueryPerformanceCounter`. Ids come from one counter, so a tick, a turn
+and a sync never share one. An id column is 0 when there is nothing to
+refer to. `host/src/observe/schema.sql` defines every column.
+
+[cols="1,3",options="header"]
+|===
+|Table |Holds
+
+|`metadata` |Key and value pairs: the host and wire versions, the app, the build kind, the OS build, the detail level, the limits, the clock frequency, `final_state` and `clean_shutdown`.
+|`threads` |Each thread that recorded: `ui`, `engine`, `roc-worker-N`, `roc-effect`, `roc-image-prepare`, `roc-windows-shader-assets`, `roc-windows-d3d11`, `roc-storage`, `roc-save` and `roc-observe`, and `exited_ns`, when a sample found it exited. An exited thread is sampled no more.
+|`ticks` |One row per unit of UI-thread work: a pump tick (`poll`), or a delivery (`deliver`), paint (`paint`) or other sync, such as a resize (`other`), outside one. The time in its turns, applies, syncs, layout, arrange and paint, its command bytes, effects, image jobs and Roc allocation.
+|`turns` |One row per Roc turn: its kind, the node and handler of the event, the effect it answered, payload and command bytes, time and allocation.
+|`syncs`, `sync_work` |One row per native sync, with the nodes it changed and up to eight of their tag paths, and its work counters by `expect-work` name.
+|`findings` |The budget sentry's judgement of each sync after the mount, made whenever recording, whether or not the sentry logs. See xref:contributing.adoc#budget-sentry[Watch a running app's budget].
+|`effects` |Each effect's lifecycle: requested, queued, started, progress, completed, delivered, cancelled or timed out. A completed `ok` means the effect produced an answer, which may itself be an error the app handles. Other outcomes are `refused`, `unavailable`, `cancelled`, and `error` for timers. A timed-out job records `completed` `cancelled` when its thread returns.
+|`spans` |Timed phases on any thread: `effect-job` for effect jobs, `roc-work` for Roc worker jobs, `raster-decode`, `shader-render`, `storage-write` and `save-job`. `arg` is the effect id for jobs and the message id for `message` spans.
+|`worker_jobs` |One row per Roc worker job attempt when it finishes, is evicted, or is abandoned: its task, when it was queued, started and ended, why it waited (`none`, `cpu` or `memory`), `outcome` (`ok`, `failed`, `cancelled`, `timeout`, `evicted`, `lost-crash`, or `lost-memory`), declared and reserved bytes, `peak_bytes` (peak usable arena bytes plus host bytes held for the job, replacing the old 16-byte-header heap ledger footprint), `retained_bytes` (live usable arena bytes still held when the arena was released), slice/restart/delivery counters, cancel timestamps, arena/host/stack peaks, and whether the owner thread or a claimant released it.
+|`worker_slices` |Full detail: one row per worker execution slice with `start_ns`, `end_ns`, `end_reason` (`finished`, `slice`, `parked`, `cancelled`, `timeout`, `evicted`, `upkeep`, `crashed`, or `out-of-memory`), and interrupted instruction pointer `ip` (0 when ended synchronously).
+|`preempt_ticker` |Summary detail: preemption ticker counter snapshots (`attempts`, `deliveries`, refusal counts by cause, `retries`, `upkeep`, and `apc_failures`).
+|`worker_budget` |Standard detail: worker pool memory budget, `reserved`, `committed`, `running`, `waiting_cpu`, `waiting_memory`, and `low_memory` snapshots as pool capacity changes.
+|`arena_released` |Standard detail: wholesale worker arena releases (`job_id`, `usable_bytes`, `blocks`), matching the subtraction from global `LIVE_BYTES` on normal finishes, evictions, and abandons alike.
+|`input` |Each key and mouse message: when it arrived, the turn and sync it caused and when it was painted. The turn is the next event turn after the message, so latency is approximate when inputs queue up. An input whose turn never syncs is written after 1 s with no paint time.
+|`samples`, `thread_samples` |GDI and USER handles, working set, private bytes, queue depths and each running thread's CPU time, every 100 ms. Each sample also splits private bytes: the live and peak Roc heap (`roc_live_bytes`, `roc_peak_bytes`), the recorder's own buffers (`recorder_bytes`, of which `recorder_backlog_bytes` waits to be written), and `threads_live`, the recorded threads still running. `resources.sql` shows the split over time.
+|`logs` |`dbg` output, failed `expect` messages, crash messages and recorder notices.
+|`alloc_totals` |Every Roc allocator call, totalled per thread and turn or worker job, with size classes. See xref:observatory.adoc#observatory-allocations[Read allocations].
+|`messages`, `native_calls`, `commands`, `allocations` |The `full` level's rows. `allocations` holds a weighted sample of allocator calls.
+|`spec_steps`, `spec_step_work`, `spec_step_spans` |Scenario runs only: each measured spec step's work, span times and handle counts. See xref:spec-runner.adoc#work-report[Read the work report].
+|`gaps`, `measurement_status`, `recorder_health` |What was lost, how complete each table is and what recording cost.
+|===
+
+[#observatory-complete]
+== Check that a capture is complete
+
+A capture says how far to trust it. `metadata.final_state` is
+`complete`, `output_limit`, `app_crashed` or `recorder_failed`, and
+`clean_shutdown` is 1 only after a normal exit whose capture passed a
+foreign key check. A capture is readable even after a crash or a killed
+process. It holds every batch the writer committed.
+
+`measurement_status` has one row per table family. Its `status` is
+`complete`, `partial`, `not_recorded` (the detail level left it out) or
+`unavailable` (the host cannot measure it, such as GPU time), with a
+reason and the number of records lost. A missing row means nothing
+happened only when its family is `complete`. Every loss is also a row in
+`gaps`, and `recorder_health` holds the writer's totals.
+
+[#observatory-queries]
+== Read a capture with the query pack
+
+The queries in `observatory/queries/` are the supported way to read a
+capture. Run one with the SQLite shell. PowerShell has no `<`, so use
+`.read` there.
+
+[source,powershell]
+----
+sqlite3 -readonly -header -column build/todos.db ".read observatory/queries/health.sql"
+sqlite3 -readonly -header -column build/todos.db ".read observatory/queries/turns.sql"
+----
+
+Every result has `evidence_status` and `evidence_reason` columns.
+`complete` means the tables it read lost nothing. `partial: N omitted`
+means N records were lost, so counts and totals are low. `not known`
+means a table was not recorded or never finalized, and the reason says
+which. A query returns one row of evidence even when it has no data.
+Times are milliseconds with two decimals. Percentiles are nearest rank.
+
+[cols="1,3",options="header"]
+|===
+|Query |Answers
+
+|`health.sql` |Is the capture complete? How it ended, each family's status, the losses and the writer's cost. Read it first.
+|`summary.sql` |p50, p95, p99 and the maximum of tick, turn, sync and paint time; turns and command bytes per second.
+|`slow_ticks.sql` |The 20 slowest ticks, the phase that dominated each (turn, apply, sync, layout, arrange, paint or other host work) and the slowest turn in it.
+|`turns.sql` |The app's handlers by `(kind, node, handler)`: count, total, p95 and maximum time, command bytes and allocation. Start here when the app itself is slow.
+|`syncs.sql` |Native work per changed node, the top counters, the slowest syncs and the sentry's findings.
+|`effects.sql` |By effect kind: queue wait, run time and delivery latency, outcomes, cancels and timeouts.
+|`workers.sql` |CPU time per thread, job spans off the UI thread and queue depths over time.
+|`input_latency.sql` |Input to paint, p50 and p95 by message, and the slowest inputs with the turns they caused.
+|`allocations.sql` |Allocation per handler, per turn and worker job, by size class, and the live Roc heap over time; at `full`, estimated realloc copies and the blocks each owner left allocated.
+|`native.sql` |Win32 calls by counter, per sync and per window, and window message time, at `full`.
+|`resources.sql` |GDI and USER handle and memory trends, for leaks, and how private bytes split between the Roc heap, the recorder and the rest.
+|`spec_steps.sql` |Each measured spec step's work and span times.
+|`compare.sql` |Two captures side by side.
+|===
+
+Run `compare.sql` with the second capture attached as `other`:
+
+[source,powershell]
+----
+sqlite3 -readonly -header -column -cmd "ATTACH 'build/after.db' AS other" build/before.db ".read observatory/queries/compare.sql"
+----
+
+A turn names its handler by the node and handler ids in the app's view,
+not by name. To find a hot handler, note its node, then look for that
+node's changed paths in `syncs.sql` or reproduce the turn in a spec.
+
+[#observatory-privacy]
+== Privacy
+
+A capture holds no event payloads, typed text, file contents, file names,
+URLs or HTTP bodies. It does hold the text of the app's own `dbg` calls
+and failed `expect` messages, and the paths of the executable and the
+capture. It reveals the app's structure and timing: the shape of its
+view, the handlers that ran and the effects it used. Check what an app
+prints with `dbg` before you share a capture from it.

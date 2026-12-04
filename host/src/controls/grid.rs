@@ -276,6 +276,8 @@ pub(crate) trait MountedGrid {
     ) -> Result<()>;
     fn mount_automation(&mut self, hwnd: HWND, name: &str) -> Result<()>;
     fn take_automation(&mut self) -> VecDeque<Action>;
+    #[cfg(test)]
+    fn queue_automation_for_test(&self, action: Action);
     fn automation_action(&mut self, key: Key, hwnd: HWND, action: Action)
     -> Result<Option<Intent>>;
     fn publish_automation(&mut self, hwnd: HWND);
@@ -622,6 +624,13 @@ impl MountedGrid for Grid {
                 automation.announce();
                 automation.drain()
             })
+    }
+
+    #[cfg(test)]
+    fn queue_automation_for_test(&self, action: Action) {
+        if let Some(automation) = &self.automation {
+            automation.queue_action_for_test(action);
+        }
     }
 
     fn automation_action(

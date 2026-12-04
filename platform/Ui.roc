@@ -40,7 +40,8 @@ Ui := [].{
 	Tokens := { window : Rgb, surface : Rgb, text : Rgb }
 
 	## The scheme picks light or dark colors. The accent applies to panels
-	## and text that opt into accent styling. Contrast themes override all.
+	## and text that opt into accent styling. The backdrop fills the window
+	## behind its content. Contrast themes override all.
 	AppearanceProps := {
 		scheme : [FollowSystem, Light, Dark] ?? FollowSystem,
 		accent : [SystemAccent, CustomAccent(Rgb)] ?? SystemAccent,
@@ -49,7 +50,21 @@ Ui := [].{
 		font : TextFont ?? SystemFont,
 		border : [SystemBorder, AccentBorder, CustomBorder(Rgb), NoBorder] ?? SystemBorder,
 		corners : [SystemCorners, Rounded, SmallRounded, Square] ?? SystemCorners,
+		backdrop : Backdrop ?? Solid,
 	}
+
+	## What shows behind a window's content: the palette's window color,
+	## a Windows 11 system material, or a packaged pixel shader baked once
+	## per size, scheme or parameter change. Text, transparent panels and
+	## the window ground show it; cards, fields and controls stay opaque.
+	## Windows 10, contrast themes and a missing Direct3D device fall back
+	## to the solid window color.
+	Backdrop : [Solid, Mica, MicaAlt, Acrylic, ShaderBackdrop(ShaderBackdropProps)]
+
+	## A precompiled ps_5_0 shader (`Win.asset(...)`) and its `b0` scalars.
+	## The host also fills `width`, `height`, `aspect`, `scale` and `dark`
+	## when the shader declares them and the parameters leave them out.
+	ShaderBackdropProps := { shader : Str, parameters : List(ShaderParameter) ?? [] }
 
 	WindowTitle := [AppTitle, Title(Str)]
 
@@ -76,6 +91,7 @@ Ui := [].{
 		}
 		attrs = [
 			Engine.attr_s("appearance", props.appearance.map(appearance_word)),
+			Engine.attr_s("backdrop", props.appearance.map(|appearance| backdrop_word(appearance.backdrop))),
 			Engine.attr_s("taskbar-progress", props.taskbar_progress.map(progress_word)),
 			Engine.attr_s("window-title", props.title.map(window_title)),
 			Engine.attr(
@@ -353,8 +369,10 @@ Ui := [].{
 		[primary, secondary],
 	)
 
-	## Surface fill of a panel: inset layer, elevated card, accent tint or parent ground.
-	PanelSurface : [Inset, Elevated, AccentTint, Transparent]
+	## Surface fill of a panel: inset layer, elevated card, accent tint,
+	## parent ground, or an elevated card that shows its own packaged shader
+	## (a hero card), baked once per card size, scheme or parameter change.
+	PanelSurface : [Inset, Elevated, AccentTint, Transparent, ShaderSurface(ShaderBackdropProps)]
 
 	## Border style of a panel: none, a decorative hairline or a high-contrast outline.
 	PanelBorder : [NoBorder, Subtle, Outline]
@@ -386,7 +404,13 @@ Ui := [].{
 			Engine.attr("height", size_spec_word(props.height)),
 			Engine.attr("min-height", props.min_height.to_str()),
 			Engine.attr("padding", padding_word(props.padding)),
-		],
+		]
+			.concat(
+				match props.surface {
+					ShaderSurface(shader) => [Engine.attr("backdrop", backdrop_word(ShaderBackdrop(shader)))]
+					_ => []
+				},
+			),
 		[content],
 	)
 
@@ -1031,44 +1055,31 @@ Ui := [].{
 			),
 		)
 
-	## A keyed tree item. The list order defines the order of siblings.
-	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)] }
+	## A keyed tree item with an optional icon before its label. The list
+	## order defines the order of siblings.
+	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon ?? NoIcon }
 
 	Expansion : [Expanded, Collapsed]
 	TreeExpansion : { key : Str, expansion : Expansion }
 
-	## A tree node's key, its parent, and whether it is expanded. Keys are
-	## unique and nonempty, and a parent names another node of the tree.
+	## A tree node's key, its parent, whether it is expanded, and an optional
+	## icon. Keys are unique and nonempty, and a parent names another node of
+	## the tree.
 	TreeNodeProps(ctx) := {
 		key : Signal(ctx, Str),
 		parent : Signal(ctx, [Root, ChildOf(Str)]),
 		expanded : Signal(ctx, Bool) ?? Engine.const(Bool.False),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
 	}
 
 	## One node of a tree view, shown with `label`. Nodes are flat children
 	## of the tree: each names its parent, and siblings keep the order in
-	## which the tree's children list them. A label or expansion change
-	## updates only this node.
+	## which the tree's children list them. An icon is a Segoe Fluent glyph
+	## or an `.ico` asset drawn before the label; it is decorative, so the
+	## node's accessible name stays its label. A label, icon or expansion
+	## change updates only this node.
 	tree_node : Signal(ctx, Str), TreeNodeProps(ctx) -> Elem(ctx)
-	tree_node = |label, props|
-		Engine.element(
-			"ui-tree-node",
-			[
-				Engine.attr_s("key", props.key),
-				Engine.attr_s("label", label),
-				Engine.attr_s(
-					"parent",
-					props.parent.map(
-						|parent| match parent {
-							Root => ""
-							ChildOf(key) => "1${key}"
-						},
-					),
-				),
-				Engine.attr_s("expanded", props.expanded.map(bool_word)),
-			],
-			[],
-		)
+	tree_node = |label, props| tree_node_element(label, props.key, props.parent, props.expanded, props.icon.map(command_icon_path))
 
 	## Tree nodes that follow a list and an expanded set, matched by key
 	## across changes. Prefer `rows_by` with `tree_node` when the nodes live
@@ -1077,20 +1088,19 @@ Ui := [].{
 	tree_nodes = |nodes, expanded| {
 		rows = { nodes, expanded }.Signal.map(
 			|{ nodes: items, expanded: open }|
-				items.map(|item| { key: item.key, label: item.label, parent: item.parent, expanded: open.contains(item.key) }),
+				items.map(|item| { key: item.key, label: item.label, parent: item.parent, icon: command_icon_path(item.icon), expanded: open.contains(item.key) }),
 		)
 		Engine.each(
 			rows,
 			|item| item.key,
 			|row| {
 				node = row.item()
-				Ui.tree_node(
+				tree_node_element(
 					node.map(|item| item.label),
-					{
-						key: node.map(|item| item.key),
-						parent: node.map(|item| item.parent),
-						expanded: node.map(|item| item.expanded),
-					},
+					node.map(|item| item.key),
+					node.map(|item| item.parent),
+					node.map(|item| item.expanded),
+					node.map(|item| item.icon),
 				)
 			},
 		)
@@ -1543,7 +1553,11 @@ Ui := [].{
 		is_eq = |left, right| left.data == right.data
 	}
 
-	RasterError : [InvalidDimensions, InvalidBytes, TooLarge, UnsupportedFormat, Unreadable, DecodeFailed, Unavailable]
+	## `raster` reports the first three cases. `decode_image` reports the rest:
+	## `Unavailable` when no decoder is available, `TimedOut` when decoding took
+	## longer than 15 seconds, and `Refused` when the request was not admitted or
+	## the host could not run it.
+	RasterError : [InvalidDimensions, InvalidBytes, TooLarge, UnsupportedFormat, Unreadable, DecodeFailed, Unavailable, TimedOut, Refused]
 
 	RasterProps : { width : U32, height : U32, rgba : List(U8) }
 
@@ -1839,15 +1853,29 @@ bind_raster_command = |binding, source| match source {
 read_decoded_image : EngineHost.ServiceOutcome -> Try(Ui.Raster, Ui.RasterError)
 read_decoded_image = |outcome| match outcome {
 	Answered({ tag: 42, payload, handles: [handle] }) =>
-		match FileInternal.decode_single_snapshot(payload, handle) {
-			Ok(file) => Ok(Ui.Raster.{ data: Decoded(file) })
-			Err(_) => Err(Unavailable)
-		}
+		Ok(Ui.Raster.{ data: Decoded(FileInternal.decode_single_snapshot(payload, handle) ?? crash "contract: malformed decoded image result") })
 	Answered({ tag: 43, payload: [1], handles: [] }) => Err(Unreadable)
 	Answered({ tag: 43, payload: [2], handles: [] }) => Err(UnsupportedFormat)
 	Answered({ tag: 43, payload: [3], handles: [] }) => Err(TooLarge)
 	Answered({ tag: 43, payload: [4], handles: [] }) => Err(DecodeFailed)
-	_ => Err(Unavailable)
+	Answered({ tag: 43, payload: [5], handles: [] }) => Err(Unavailable)
+	Answered({ tag: 43, payload: [6], handles: [] }) => Err(TimedOut)
+	Answered({ tag: 43, payload: [7], handles: [] }) | Refused => Err(Refused)
+	_ => crash "contract: image decoding received an unrelated result"
+}
+
+## Decode failures, including a timeout and a host refusal, keep their cause.
+expect {
+	failures = [1, 2, 3, 4, 5, 6, 7].map(|code| read_decoded_image(Answered({ tag: 43, payload: [code], handles: [] })).is_ok())
+	reasons = [5, 6, 7].map(
+		|code| match read_decoded_image(Answered({ tag: 43, payload: [code], handles: [] })) {
+			Err(Unavailable) => 5
+			Err(TimedOut) => 6
+			Err(Refused) => 7
+			_ => 0
+		},
+	)
+	failures == List.repeat(Bool.False, 7) and reasons == [5, 6, 7]
 }
 
 stack : Engine.Tag, Ui.StackProps, List(Elem(ctx)) -> Elem(ctx)
@@ -1942,6 +1970,7 @@ panel_surface_word = |surface| match surface {
 	Elevated => "elevated"
 	AccentTint => "accent-tint"
 	Transparent => "transparent"
+	ShaderSurface(_) => "shader"
 }
 
 panel_border_word : Ui.PanelBorder -> Str
@@ -1968,11 +1997,13 @@ shader_width_attrs = |width| match width {
 
 ## Panel surfaces, borders, stack alignment and shader widths encode their wire tokens.
 expect {
-	surfaces = [Inset, Elevated, AccentTint, Transparent].map(panel_surface_word)
+	all_surfaces : List(Ui.PanelSurface)
+	all_surfaces = [Inset, Elevated, AccentTint, Transparent, ShaderSurface({ shader: "hero.cso" })]
+	surfaces = all_surfaces.map(panel_surface_word)
 	borders = [NoBorder, Subtle, Outline].map(panel_border_word)
 	aligns = [Start, Center, End, Stretch].map(stack_align_word)
 	widths = [shader_width_word(300), shader_width_word(Fixed(264)), shader_width_word(Fill)]
-	surfaces == ["inset", "elevated", "accent-tint", "transparent"]
+	surfaces == ["inset", "elevated", "accent-tint", "transparent", "shader"]
 		and borders == ["none", "subtle", "outline"]
 		and aligns == ["start", "center", "end", "stretch"]
 		and widths == ["300", "264", "fill"]
@@ -2093,12 +2124,35 @@ choice_control = |tag, label, choices, selected, on_select, enabled, rows, heigh
 	)
 
 ## A nested tree literal as flat nodes, each branch before its children.
+## A tree node element; `icon` is the command icon's wire value.
+tree_node_element : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, [Root, ChildOf(Str)]), Signal(ctx, Bool), Signal(ctx, Str) -> Elem(ctx)
+tree_node_element = |label, key, parent, expanded, icon|
+	Engine.element(
+		"ui-tree-node",
+		[
+			Engine.attr_s("key", key),
+			Engine.attr_s("label", label),
+			Engine.attr_s(
+				"parent",
+				parent.map(
+					|value| match value {
+						Root => ""
+						ChildOf(owner) => "1${owner}"
+					},
+				),
+			),
+			Engine.attr_s("expanded", expanded.map(bool_word)),
+			Engine.attr_s("command-icon", icon),
+		],
+		[],
+	)
+
 flatten_tree : List(Ui.TreeLiteral), [Root, ChildOf(Str)] -> List(Ui.TreeNode)
 flatten_tree = |items, parent|
 	items.join_map(
 		|item| match item {
-			Leaf(key, label) => [Ui.TreeNode.{ key, label, parent }]
-			Branch(key, label, children) => [Ui.TreeNode.{ key, label, parent }].concat(flatten_tree(children, ChildOf(key)))
+			Leaf(key, label) => [Ui.TreeNode.{ key, label, parent, icon: NoIcon }]
+			Branch(key, label, children) => [Ui.TreeNode.{ key, label, parent, icon: NoIcon }].concat(flatten_tree(children, ChildOf(key)))
 		},
 	)
 
@@ -2112,6 +2166,45 @@ sort_word = |sort| match sort {
 
 expect sort_word(Descending("size")) == "-size"
 expect flatten_tree([Branch("docs", "Docs", [Leaf("a", "A"), Branch("b", "B", [Leaf("c", "C")])]), Leaf("d", "D")], Root).map(|node| (node.key, node.parent)) == [("docs", Root), ("a", ChildOf("docs")), ("b", ChildOf("docs")), ("c", ChildOf("b")), ("d", Root)]
+
+## Literal tree nodes have no icon.
+expect flatten_tree([Branch("docs", "Docs", [Leaf("a", "A")])], Root).map(|node| command_icon_path(node.icon)) == ["", ""]
+
+## Tree nodes accept a defaulted or explicit glyph or asset icon.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_select = local.set_value(|_, _| {})
+			on_expand = local.set_value(|_, _| {})
+			plain = Ui.tree_node(Engine.const("Notes"), { key: Engine.const("notes"), parent: Engine.const(Root) })
+			glyph = Ui.tree_node(
+				Engine.const("Documents"),
+				{
+					key: Engine.const("docs"),
+					parent: Engine.const(Root),
+					expanded: Engine.const(Bool.True),
+					icon: Engine.const(IconGlyph(Folder)),
+				},
+			)
+			asset = Ui.tree_node(
+				Engine.const("CV.docx"),
+				{ key: Engine.const("cv"), parent: Engine.const(ChildOf("docs")), icon: Engine.const(IconAsset("doc.ico")) },
+			)
+			listed = Ui.tree_nodes(
+				Engine.const([Ui.TreeNode.{ key: "a", label: "A", parent: Root, icon: IconGlyph(File) }]),
+				Engine.const(Set.empty()),
+			)
+			Ui.vstack(
+				{},
+				[plain, glyph, asset, listed].map(
+					|nodes| Ui.tree_view({ label: Engine.const("Files"), selected: Engine.const(NoSelection), on_select, on_expand }, nodes),
+				),
+			)
+		},
+	)
+	Bool.True
+}
 
 column_width_word : Ui.ColumnWidth -> Str
 column_width_word = |width| match width {
@@ -2379,6 +2472,24 @@ appearance_word = |appearance| {
 	}
 }
 
+## Encode a backdrop as `solid`, `mica`, `mica-alt`, `acrylic`, or
+## `shader`, the asset path and the shader parameter lines, each on its
+## own line. The appearance word leaves it out, so a parameter change
+## bakes again without restyling the window.
+backdrop_word : Ui.Backdrop -> Str
+backdrop_word = |backdrop| match backdrop {
+	Solid => "solid"
+	Mica => "mica"
+	MicaAlt => "mica-alt"
+	Acrylic => "acrylic"
+	ShaderBackdrop(props) =>
+		if props.parameters.is_empty() {
+			"shader\n${props.shader}"
+		} else {
+			"shader\n${props.shader}\n${shader_parameters(props.parameters)}"
+		}
+}
+
 button_emphasis_word : Ui.ButtonEmphasis -> Str
 button_emphasis_word = IconInternal.button_emphasis_wire
 
@@ -2402,6 +2513,17 @@ rgb_word = |rgb| "${rgb.red.to_str()},${rgb.green.to_str()},${rgb.blue.to_str()}
 
 ## Default appearance encodes to four system fields without a font segment.
 expect appearance_word({}) == "system;system;system;system"
+
+## Backdrops encode separately from the appearance word, with shader parameters on their own lines.
+expect {
+	materials = [Solid, Mica, MicaAlt, Acrylic].map(backdrop_word)
+	bare = backdrop_word(ShaderBackdrop({ shader: "glow.cso" }))
+	tuned = backdrop_word(ShaderBackdrop({ shader: "glow.cso", parameters: [{ name: "hue", value: 0.5 }, { name: "strength", value: 2 }] }))
+	materials == ["solid", "mica", "mica-alt", "acrylic"]
+		and bare == "shader\nglow.cso"
+		and tuned == "shader\nglow.cso\nhue=0.5\nstrength=2"
+		and appearance_word({ backdrop: Mica }) == "system;system;system;system"
+}
 
 ## Custom dark scheme, accent, and accent caption encode to four fields.
 expect appearance_word({ scheme: Dark, accent: CustomAccent({ red: 1, green: 2, blue: 3 }), caption: AccentCaption }) == "dark;1,2,3;system;accent"

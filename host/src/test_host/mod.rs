@@ -2,7 +2,10 @@
 //! each batch does. Budget tests here assert how much native work a change
 //! may cause, while isolating thread-local tracing and ComCtl v6 state.
 
+mod backdrop;
+mod bulk;
 mod collections;
+mod columns;
 mod reconcile;
 
 use crate::display_preferences::DisplayPreferences;
@@ -162,15 +165,46 @@ impl TestHost {
         self.finish(work)
     }
 
-    /// Show the window in front and let it paint.
+    /// Show the window without activating it and let it paint. Tests that
+    /// don't read screen pixels use this, so a test run never takes the
+    /// foreground from whatever the user is doing. Focus and activation
+    /// are per thread, so `SetFocus` and `GetFocus` still work on it.
     pub(crate) fn show(&self) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
         // SAFETY: The test window is live on this thread.
+        unsafe { ShowWindow(self.window(), SW_SHOWNOACTIVATE) };
+        self.pump();
+    }
+
+    /// Show the window in front and let it paint, for the ignored tests
+    /// that read the screen's pixels with `screen`. A test process isn't
+    /// the foreground process the user started, so Windows refuses its
+    /// `SetForegroundWindow`; sharing the foreground thread's input state
+    /// for the call lets these opt-in tests take the foreground they need.
+    pub(crate) fn show_in_front(&self) {
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+            SetForegroundWindow, ShowWindow,
+        };
+        let window = self.window();
+        // SAFETY: The test window is live on this thread; the input states
+        // are detached again before returning.
         unsafe {
-            ShowWindow(self.window(), SW_SHOWNORMAL);
-            SetForegroundWindow(self.window());
+            ShowWindow(window, SW_SHOWNORMAL);
+            let current = GetCurrentThreadId();
+            let foreground = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+            let attached = foreground != 0
+                && foreground != current
+                && AttachThreadInput(current, foreground, 1) != 0;
+            BringWindowToTop(window);
+            let raised = SetForegroundWindow(window);
+            if attached {
+                AttachThreadInput(current, foreground, 0);
+            }
+            if raised == 0 {
+                unavailable("Windows refused to bring the test window to the foreground".into());
+            }
         }
         self.pump();
     }
@@ -196,19 +230,23 @@ impl TestHost {
         }
     }
 
-    /// Repaint the whole window and every child from scratch.
+    /// Repaint the whole window and every child from scratch, frames,
+    /// such as a list's scroll bars, included.
     pub(crate) fn repaint(&self) {
         use windows_sys::Win32::Graphics::Gdi::{
-            RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+            RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
         };
         crate::native::redraw(
             self.window(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
         );
         self.pump();
     }
 
-    /// The client area's pixels as the screen shows them.
+    /// The client area's pixels as the screen shows them. The window must
+    /// be in front (`show_in_front`) and unobscured on an interactive
+    /// desktop; otherwise this panics rather than compare pixels that
+    /// aren't the window's, such as a locked desktop's zeros.
     pub(crate) fn screen(&self) -> (i32, i32, Vec<u32>) {
         use windows_sys::Win32::Foundation::{POINT, RECT};
         use windows_sys::Win32::Graphics::Gdi::{
@@ -226,7 +264,14 @@ impl TestHost {
             GetClientRect(self.window(), &mut client);
             ClientToScreen(self.window(), &mut origin);
             let (width, height) = (client.right.max(1), client.bottom.max(1));
+            self.require_on_screen(origin, width, height);
             let screen = GetDC(std::ptr::null_mut());
+            if screen.is_null() {
+                unavailable(format!(
+                    "GetDC(NULL) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
             let memory = CreateCompatibleDC(screen);
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -249,10 +294,12 @@ impl TestHost {
                 std::ptr::null_mut(),
                 0,
             );
+            assert!(!bitmap.is_null(), "{}", std::io::Error::last_os_error());
             let previous = SelectObject(memory, bitmap);
-            BitBlt(
+            let copied = BitBlt(
                 memory, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY,
             );
+            let copy_error = std::io::Error::last_os_error();
             GdiFlush();
             let pixels =
                 std::slice::from_raw_parts(bits.cast::<u32>(), (width * height) as usize).to_vec();
@@ -260,7 +307,120 @@ impl TestHost {
             crate::native::delete_object(bitmap);
             DeleteDC(memory);
             ReleaseDC(std::ptr::null_mut(), screen);
+            if copied == 0 {
+                unavailable(format!("BitBlt from the screen failed: {copy_error}"));
+            }
+            // Every test window shows controls on a background, so a capture
+            // of one colour is a blank or disconnected desktop.
+            if pixels.iter().all(|&pixel| pixel == pixels[0]) {
+                unavailable(format!(
+                    "the {width}x{height} capture is uniformly {:#010x}",
+                    pixels[0]
+                ));
+            }
+            let mut pixels = pixels;
+            self.mask_rounded_corners(origin, width, &mut pixels);
             (width, height, pixels)
+        }
+    }
+
+    /// Blank, to 0, the client pixels DWM draws at the window's rounded
+    /// corners (`rounded_corner_pixels`). A window DWM does not round,
+    /// before Windows 11 or asking for square corners, keeps every pixel.
+    fn mask_rounded_corners(
+        &self,
+        origin: windows_sys::Win32::Foundation::POINT,
+        width: i32,
+        pixels: &mut [u32],
+    ) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+            DWMWCP_ROUNDSMALL, DwmGetWindowAttribute,
+        };
+        use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+        let window = self.window();
+        let mut preference = 0i32;
+        let mut frame = RECT::default();
+        // SAFETY: DWM writes at most the sizes given into live locals.
+        let (rounded, framed, dpi) = unsafe {
+            (
+                DwmGetWindowAttribute(
+                    window,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    (&raw mut preference).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                ) >= 0,
+                DwmGetWindowAttribute(
+                    window,
+                    DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                    (&raw mut frame).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                ) >= 0,
+                GetDpiForWindow(window).max(96),
+            )
+        };
+        if !rounded || !framed || preference == DWMWCP_DONOTROUND {
+            return;
+        }
+        let dip = if preference == DWMWCP_ROUNDSMALL {
+            4
+        } else {
+            8
+        };
+        let radius = crate::layout::scale(dpi, dip);
+        let height = pixels.len() as i32 / width;
+        let frame = (frame.left, frame.top, frame.right, frame.bottom);
+        for (x, y) in rounded_corner_pixels(frame, radius) {
+            let (x, y) = (x - origin.x, y - origin.y);
+            if (0..width).contains(&x) && (0..height).contains(&y) {
+                pixels[(y * width + x) as usize] = 0;
+            }
+        }
+    }
+    /// Panic unless the window is the foreground window and its client
+    /// area's corners and centre show it or one of its children, so a
+    /// capture reads the window's own pixels.
+    fn require_on_screen(&self, origin: windows_sys::Win32::Foundation::POINT, w: i32, h: i32) {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, IsChild, WindowFromPoint,
+        };
+        let window = self.window();
+        // SAFETY: These only query window state.
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground != window {
+            unavailable(format!(
+                "the foreground window is {foreground:?} ({}), not the test window {window:?}",
+                class_name(foreground)
+            ));
+        }
+        for (x, y) in [
+            (0, 0),
+            (w - 1, 0),
+            (0, h - 1),
+            (w - 1, h - 1),
+            (w / 2, h / 2),
+        ] {
+            let point = POINT {
+                x: origin.x + x,
+                y: origin.y + y,
+            };
+            // SAFETY: These only query window state.
+            let hit = unsafe { WindowFromPoint(point) };
+            if hit != window && unsafe { IsChild(window, hit) } == 0 {
+                unavailable(format!(
+                    "client point ({x}, {y}) shows window {hit:?} ({}), not the test window {window:?}",
+                    class_name(hit)
+                ));
+            }
+        }
+
+        fn class_name(hwnd: HWND) -> String {
+            let mut class = [0u16; 128];
+            // SAFETY: The buffer's length is passed; a stale handle yields 0.
+            let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+            String::from_utf16_lossy(&class[..len.max(0) as usize])
         }
     }
 
@@ -313,7 +473,7 @@ impl TestHost {
 
     fn finish(&mut self, work: Work) -> Work {
         self.trace = work::take_trace();
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("work: {work}");
         }
         work
@@ -362,6 +522,47 @@ impl TestHost {
             .filter(|(traced, _)| *traced == op)
             .map(|&(_, hwnd)| hwnd)
             .collect()
+    }
+}
+
+/// Fail a pixel test whose capture can't be the window's own pixels.
+fn unavailable(reason: String) -> ! {
+    panic!("desktop unavailable or window obscured: {reason}")
+}
+
+/// A fresh directory under %TEMP% for a test's files, removed on drop,
+/// so a failing test leaves nothing behind either.
+pub(crate) struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    pub(crate) fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "roc-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// Remove the directory now, failing if any file in it is still open.
+    pub(crate) fn remove(mut self) {
+        let path = std::mem::take(&mut self.0);
+        std::fs::remove_dir_all(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -438,4 +639,77 @@ pub(crate) fn common_controls_v6() {
     let mut cookie = 0;
     // SAFETY: The context lives for the process; the thread never deactivates it.
     assert_ne!(unsafe { ActivateActCtx(context, &mut cookie) }, 0);
+}
+
+/// The screen pixels at the corners of a window with visible bounds
+/// `frame` (left, top, right, bottom) that DWM rounds with `radius`.
+///
+/// Windows 11 clips a window to corners of 8 px at 96 DPI (4 px for small
+/// ones, scaled with the DPI), strokes its 1 px border along the arc and
+/// blends the arc with whatever is behind the window. The client area
+/// meets the window's bottom corners, so those pixels are partly the
+/// desktop's: a terminal printing the tests' output behind the window
+/// changed 4 to 18 of them between the two captures a pixel test
+/// compares, in the 7x7 bottom-left of a client (0..6, 474..480 of a
+/// 607x481 one) or bottom-right. Of each corner's quarter square these
+/// are the pixels whose centre lies outside the arc's inner edge, one
+/// border width plus one blended pixel inside it: none of them is the
+/// window's own paint, and every other pixel is.
+fn rounded_corner_pixels(frame: (i32, i32, i32, i32), radius: i32) -> Vec<(i32, i32)> {
+    let (left, top, right, bottom) = frame;
+    let inner = f64::from(radius) - 2.0;
+    let mut pixels = Vec::new();
+    for (at_left, at_top) in [(true, true), (false, true), (true, false), (false, false)] {
+        let x0 = if at_left { left } else { right - radius };
+        let y0 = if at_top { top } else { bottom - radius };
+        let cx = f64::from(if at_left {
+            left + radius
+        } else {
+            right - radius
+        });
+        let cy = f64::from(if at_top {
+            top + radius
+        } else {
+            bottom - radius
+        });
+        for y in y0..y0 + radius {
+            for x in x0..x0 + radius {
+                let (dx, dy) = (f64::from(x) + 0.5 - cx, f64::from(y) + 0.5 - cy);
+                if dx.hypot(dy) > inner {
+                    pixels.push((x, y));
+                }
+            }
+        }
+    }
+    pixels
+}
+
+#[cfg(test)]
+mod rounded_corners {
+    use super::rounded_corner_pixels;
+
+    // The window the corner flakes were seen in: visible bounds (111, 104)
+    // to (737, 617) at 96 DPI, its client at (112, 135), 624x481. A capture
+    // showed DWM's arc and the desktop behind it in the client's bottom
+    // seven rows and seven columns at the left, through (6, 480) and
+    // (0, 474), with the client's own background from (7, 480) and
+    // (0, 473) on.
+    #[test]
+    fn the_mask_covers_the_arc_and_nothing_inside_it() {
+        let pixels = rounded_corner_pixels((111, 104, 737, 617), 8);
+        let client = |x: i32, y: i32| pixels.contains(&(112 + x, 135 + y));
+        for i in 0..7 {
+            assert!(client(i, 480), "bottom row, x {i}");
+            assert!(client(0, 480 - i), "left column, y {}", 480 - i);
+        }
+        assert!(!client(7, 480) && !client(0, 473));
+        assert!(!client(3, 476), "inside the arc is the window's");
+        // Only the four corners' quarter squares, 36 of each one's 64.
+        assert!(
+            pixels
+                .iter()
+                .all(|&(x, y)| !(119..729).contains(&x) && !(112..609).contains(&y))
+        );
+        assert_eq!(pixels.len(), 4 * 36);
+    }
 }

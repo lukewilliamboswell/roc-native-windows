@@ -676,10 +676,39 @@ fn check(tree: &Tree, case: Case) -> Result<Coverage, String> {
         }
         cache.sweep();
     }
+    labels_fit(tree, case, &placements)?;
     Ok(Coverage {
         contained: invariants(&frames)?,
         collapsed: collapses(tree, case, &frames)?,
     })
+}
+
+/// Every control's label gets the height its text wraps to at the
+/// control's width, where the window positions the label, so none clips.
+fn labels_fit(tree: &Tree, case: Case, placements: &[Placement]) -> Result<(), String> {
+    for placement in placements {
+        let Some(Shape::Leaf {
+            label: Some(label),
+            font,
+            ..
+        }) = tree.shapes.get(&placement.key)
+        else {
+            continue;
+        };
+        let needed = Fake::default().wrap_height(
+            TextId::new(placement.key, Slot::Label),
+            *font,
+            label,
+            placement.width,
+        ) + scale(case.dpi, 3);
+        if placement.label_height < needed {
+            return Err(format!(
+                "{placement:?} gives its label {} pixels, but {label:?} needs {needed} at width {}",
+                placement.label_height, placement.width
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -694,10 +723,11 @@ struct Coverage {
 /// every container's children sit inside its content box, which fits in
 /// the container's maximum width.
 ///
-/// Containment holds only when every container is wider than its padding.
-/// The original algorithm never clamps padding, so a stack or panel given
-/// less than its padding grows past its maximum and its children overflow
-/// the ancestors too. Such cases check spacing only, and return false.
+/// Containment holds only when every container gets at least its floor:
+/// its padding, and for a grid its gaps and a pixel per track. Padding
+/// and gaps are fixed, as in XAML and CSS, so a container given less
+/// grows past its maximum and its children overflow the ancestors too.
+/// Such cases check spacing only, and return false.
 fn invariants(frames: &[Frame]) -> Result<bool, String> {
     for frame in frames {
         for pair in frame.children.windows(2) {
@@ -722,10 +752,7 @@ fn invariants(frames: &[Frame]) -> Result<bool, String> {
             }
         }
     }
-    if frames
-        .iter()
-        .any(|frame| frame.max_width <= frame.padding.horizontal())
-    {
+    if frames.iter().any(|frame| frame.max_width < frame.floor) {
         return Ok(false);
     }
     for frame in frames {
@@ -838,7 +865,7 @@ fn optimised_layout_matches_the_reference_model() {
             );
         }
     }
-    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!(
             "layout property: seed {seed:#x}, {iterations} trees, {nodes} nodes, {rows} rows, depth up to {deepest}, containment checked on {contained} trees, {collapsed} rows stacked below their breakpoint"
         );
@@ -1278,7 +1305,7 @@ fn resumed_memo_matches_a_fresh_layout() {
             }
         }
     }
-    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!(
             "resumed memo: {visits} layout visits after a change, {fresh_visits} for fresh layouts, {skipped} placements kept, {} layouts placed only their changed leaves",
             SETTLED.with(std::cell::Cell::get)
@@ -1475,6 +1502,287 @@ fn column_align_positions_and_stretches_children() {
         let b = placements.iter().find(|p| p.key == 1).unwrap();
         assert_eq!((b.x, b.width), (expected_x, expected_w), "{align:?}");
     }
+}
+
+// A row's container child that fills whatever width it gets, such as a
+// column of texts beside an icon or a row around a stretched field, used
+// to reserve the row's whole width, so the row always stacked as a
+// column, even with `stack_below` 0 and plenty of room. It now shares the
+// leftover width like a flex control, and the row stacks only when that
+// leftover would be narrower than a flex control's minimum.
+#[test]
+fn a_row_keeps_a_filling_container_beside_its_siblings() {
+    let stack = |key, parent, row| Spec {
+        key,
+        parent,
+        shape: Shape::Stack {
+            row,
+            padding: Edges::uniform(0),
+            spacing: 8,
+            stack_below: 0,
+            align: Align::Start,
+            justify: Justify::Start,
+        },
+    };
+    let leaf = |key, parent, natural, caption: &str, flex| Spec {
+        key,
+        parent: Some(parent),
+        shape: Shape::Leaf {
+            natural,
+            caption: caption.into(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex,
+            font: Font(1),
+        },
+    };
+    let text = Natural::Text { ellipsize: false };
+    let titles = vec![
+        stack(0, None, true),
+        leaf(1, 0, text, "Name", false),
+        stack(2, Some(0), false),
+        leaf(3, 2, text, "Title", false),
+        leaf(4, 2, text, "Subtitle", false),
+    ];
+    let field = vec![
+        stack(0, None, true),
+        leaf(1, 0, text, "Name", false),
+        stack(2, Some(0), true),
+        leaf(3, 2, Natural::Field, "", true),
+        leaf(4, 2, Natural::Button { icon: 0 }, "Browse", false),
+    ];
+    // "Name" is 24 pixels wide in the fixed-pitch font, then 8 of spacing.
+    for (specs, last_right) in [(titles, 600), (field, 600)] {
+        let tree = Tree::build(&specs);
+        let case = Case {
+            width: 600,
+            dpi: 96,
+        };
+        let (_, placements, frames, _) = optimised(&tree, case);
+        let mode = |key| frames.iter().find(|f| f.key == key).unwrap().mode;
+        assert_eq!(mode(0), Mode::Row, "{placements:?}");
+        let at = |key| placements.iter().find(|p| p.key == key).unwrap();
+        assert_eq!((at(1).x, at(1).y), (0, 0));
+        assert_eq!((at(3).x, at(3).y), (32, 0), "{placements:?}");
+        assert_eq!(at(4).x + at(4).width, last_right, "{placements:?}");
+        check(&tree, case).unwrap();
+        // Too narrow for "Name" beside a 44-pixel share, it still stacks.
+        let narrow = Case { width: 60, dpi: 96 };
+        let (_, _, frames, _) = optimised(&tree, narrow);
+        let mode = |key| frames.iter().find(|f| f.key == key).unwrap().mode;
+        assert_eq!(mode(0), Mode::Column);
+        check(&tree, narrow).unwrap();
+    }
+}
+
+// A column whose flex child grows into the available height was first
+// measured without one, and that measurement claimed its height held at
+// any available height. Measured again inside a split pane's row, the
+// stale height came back, so the row was sized for 48 pixels while the
+// column placed itself at 142 and spilled out of it.
+#[test]
+fn a_measurement_without_an_available_height_does_not_answer_for_one() {
+    let stack = |key, parent, row, padding, spacing, align, justify| Spec {
+        key,
+        parent,
+        shape: Shape::Stack {
+            row,
+            padding,
+            spacing,
+            stack_below: 0,
+            align,
+            justify,
+        },
+    };
+    let specs = vec![
+        stack(
+            0,
+            None,
+            false,
+            Edges::uniform(6),
+            1,
+            Align::End,
+            Justify::Center,
+        ),
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::SplitPane {
+                vertical: true,
+                primary_dip: 161,
+                min_primary: 62,
+                min_secondary: 95,
+                height: SizeSpec::Natural,
+            },
+        },
+        stack(
+            2,
+            Some(1),
+            true,
+            Edges::uniform(1),
+            6,
+            Align::End,
+            Justify::End,
+        ),
+        stack(
+            3,
+            Some(1),
+            true,
+            Edges {
+                top: 11,
+                right: 9,
+                bottom: 11,
+                left: 2,
+            },
+            9,
+            Align::Center,
+            Justify::Start,
+        ),
+        stack(
+            4,
+            Some(3),
+            true,
+            Edges::uniform(1),
+            10,
+            Align::Center,
+            Justify::Center,
+        ),
+        stack(
+            5,
+            Some(4),
+            false,
+            Edges::uniform(12),
+            6,
+            Align::Center,
+            Justify::SpaceBetween,
+        ),
+        Spec {
+            key: 6,
+            parent: Some(5),
+            shape: Shape::Flex { weight: 3 },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    let case = Case {
+        width: 1419,
+        dpi: 192,
+    };
+    check(&tree, case).unwrap();
+    let (_, _, frames, _) = optimised(&tree, case);
+    let frame = |key| frames.iter().find(|f| f.key == key).unwrap();
+    let (row, column) = (frame(4), frame(5));
+    assert_eq!(
+        row.size.3,
+        column.size.3 + row.padding.vertical(),
+        "{row:?} {column:?}"
+    );
+}
+
+// A flex wrapper stretched across a column took exactly the column's
+// width, even when its child was wider: here a column whose padding alone
+// is wider than the 3 pixels it gets. Measuring ignores stretching and so
+// reported the overflow, while placing hid it, so `measure_root` and
+// `place_root` disagreed, and a wrap measuring the column laid out its
+// lines for the wrong width. Stretching now widens but never narrows.
+#[test]
+fn a_stretched_flex_keeps_its_overflowing_childs_width() {
+    let stack = |key, parent, padding, align, justify| Spec {
+        key,
+        parent,
+        shape: Shape::Stack {
+            row: false,
+            padding,
+            spacing: 2,
+            stack_below: 0,
+            align,
+            justify,
+        },
+    };
+    let padding = Edges {
+        top: 15,
+        right: 1,
+        bottom: 14,
+        left: 13,
+    };
+    let specs = vec![
+        stack(0, None, padding, Align::Stretch, Justify::Start),
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::Flex { weight: 2 },
+        },
+        stack(
+            2,
+            Some(1),
+            Edges::uniform(12),
+            Align::Center,
+            Justify::SpaceBetween,
+        ),
+    ];
+    let tree = Tree::build(&specs);
+    let case = Case {
+        width: 28,
+        dpi: 168,
+    };
+    check(&tree, case).unwrap();
+    // The inner column's padding is 21 + 21 pixels at 168 DPI, and the
+    // outer column's 23 + 2.
+    let (size, _, _, _) = optimised(&tree, case);
+    assert_eq!(size.0, 42 + 25);
+    let measured = Layout::new(&tree, &mut Fake::default(), case.dpi).measure_root(0, case.width);
+    assert_eq!(measured, size);
+}
+
+// A control narrower than its column used to wrap its label at the
+// column's width, but the window positions the label at the control's
+// width, so a long label got too few lines and was clipped.
+#[test]
+fn a_label_wraps_at_its_controls_width() {
+    let label = "Choose the folder where exported reports are saved";
+    let specs = vec![
+        Spec {
+            key: 0,
+            parent: None,
+            shape: Shape::Stack {
+                row: false,
+                padding: Edges::uniform(10),
+                spacing: 8,
+                stack_below: 0,
+                align: Align::Start,
+                justify: Justify::Start,
+            },
+        },
+        Spec {
+            key: 1,
+            parent: Some(0),
+            shape: Shape::Leaf {
+                natural: Natural::Button { icon: 0 },
+                caption: "Go".into(),
+                label: Some(label.into()),
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    let case = Case {
+        width: 400,
+        dpi: 96,
+    };
+    let (_, placements, _, _) = optimised(&tree, case);
+    let button = placements.iter().find(|p| p.key == 1).unwrap();
+    // The button keeps its natural width, far narrower than the column.
+    assert_eq!(button.width, 80);
+    let mut fake = Fake::default();
+    let id = TextId::new(1, Slot::Label);
+    let lines = |fake: &mut Fake, width| fake.wrap_height(id, Font(1), label, width) / 14;
+    assert_eq!((lines(&mut fake, 380), lines(&mut fake, 80)), (1, 5));
+    assert_eq!(button.label_height, 5 * 14 + 3, "{button:?}");
+    labels_fit(&tree, case, &placements).unwrap();
+    check(&tree, case).unwrap();
 }
 
 #[test]
@@ -2031,6 +2339,99 @@ fn wrap_flows_items_across_lines_and_matches_reference() {
     assert_eq!(size, (196, 68));
 }
 
+// Padding and gaps are fixed, as in XAML and CSS: a wrap or grid given
+// less width than its padding, or a grid less than its gaps and a pixel
+// per track, overflows its slot by the difference, and the overflow is
+// part of the content size the window scrolls by. Wraps and grids kept no
+// frames, so the containment check could not tell such a container from
+// a broken one and failed on whatever ancestor the overflow reached.
+#[test]
+fn a_wrap_or_grid_narrower_than_its_padding_and_gaps_overflows() {
+    let row = Spec {
+        key: 0,
+        parent: None,
+        shape: Shape::Stack {
+            row: true,
+            padding: Edges::uniform(1),
+            spacing: 5,
+            stack_below: 0,
+            align: Align::Center,
+            justify: Justify::End,
+        },
+    };
+    let wrap = Spec {
+        key: 1,
+        parent: Some(0),
+        shape: Shape::Wrap {
+            padding: Edges {
+                top: 8,
+                right: 5,
+                bottom: 7,
+                left: 1,
+            },
+            spacing_x: 1,
+            spacing_y: 7,
+        },
+    };
+    // At 120 DPI the row's padding is 1 + 1 pixels and the wrap's 1 + 6,
+    // one more than the 6 pixels the row has inside.
+    let tree = Tree::build(&[row.clone(), wrap]);
+    let case = Case { width: 8, dpi: 120 };
+    assert!(!check(&tree, case).unwrap().contained);
+    assert_eq!(optimised(&tree, case).0.0, 9);
+
+    let column = Spec {
+        key: 0,
+        parent: None,
+        shape: Shape::Stack {
+            row: false,
+            padding: Edges::uniform(0),
+            spacing: 0,
+            stack_below: 0,
+            align: Align::Start,
+            justify: Justify::Start,
+        },
+    };
+    let grid = Spec {
+        key: 1,
+        parent: Some(0),
+        shape: Shape::Grid {
+            columns: GridColumns::Fixed(4),
+            column_gap: 16,
+            row_gap: 0,
+            padding: Edges::uniform(0),
+        },
+    };
+    let cell = |key| Spec {
+        key,
+        parent: Some(1),
+        shape: Shape::Leaf {
+            natural: Natural::Fixed {
+                width: None,
+                height: 20,
+            },
+            caption: String::new(),
+            label: None,
+            detail: Detail::None,
+            civil: None,
+            flex: true,
+            font: Font(1),
+        },
+    };
+    let tree = Tree::build(&[column, grid, cell(2), cell(3), cell(4), cell(5)]);
+    // Three 16-pixel gaps and four 1-pixel tracks need 52 pixels.
+    let narrow = Case { width: 40, dpi: 96 };
+    assert!(!check(&tree, narrow).unwrap().contained);
+    let (size, placements, _, _) = optimised(&tree, narrow);
+    assert_eq!(size.0, 52);
+    let right = placements.iter().map(|p| p.x + p.width).max().unwrap();
+    assert_eq!(right, 52, "{placements:?}");
+    // With room for the gaps, the grid fits and its cells stay inside it.
+    let wide = Case { width: 61, dpi: 96 };
+    assert!(check(&tree, wide).unwrap().contained);
+    assert_eq!(optimised(&tree, wide).0.0, 61);
+}
+
 #[test]
 fn grid_auto_fill_and_fixed_columns_equalize_tracks_and_row_heights() {
     let card = |key, parent, h| Spec {
@@ -2281,4 +2682,142 @@ fn split_pane_and_scroll_view_match_reference_with_viewport_height() {
         (right.x, right.y, right.width, right.height),
         (246, 0, 560, 500)
     );
+}
+
+// A column given a height shared it among its flexible children by
+// weight alone, so a child whose content could not shrink to its share
+// (a 45-pixel button given 40) overflowed the column while a sibling
+// (an empty flex) still had room to give. Inside a fill-height panel in
+// a stretched row, the panel came out taller than the height it was
+// given; stretched to that height, it handed its column more room, which
+// overflowed again by less, so the panel ended 3 pixels taller than the
+// row that held it. A child that overflows its share now keeps its own
+// height and the others share the rest, so the column fits exactly.
+#[test]
+fn a_column_shares_its_height_around_a_child_that_cannot_shrink() {
+    let stack = |key, parent, row, padding: Edges, spacing, stack_below, align, justify| Spec {
+        key,
+        parent,
+        shape: Shape::Stack {
+            row,
+            padding,
+            spacing,
+            stack_below,
+            align,
+            justify,
+        },
+    };
+    let edges = |t, r, b, l| Edges {
+        top: t,
+        right: r,
+        bottom: b,
+        left: l,
+    };
+    let specs = vec![
+        stack(
+            0,
+            None,
+            false,
+            Edges::uniform(3),
+            12,
+            0,
+            Align::Center,
+            Justify::Start,
+        ),
+        Spec {
+            key: 2,
+            parent: Some(0),
+            shape: Shape::SplitPane {
+                vertical: false,
+                primary_dip: 215,
+                min_primary: 96,
+                min_secondary: 90,
+                height: SizeSpec::Fixed(129),
+            },
+        },
+        stack(
+            3,
+            Some(2),
+            true,
+            Edges::uniform(0),
+            12,
+            0,
+            Align::Stretch,
+            Justify::Start,
+        ),
+        Spec {
+            key: 6,
+            parent: Some(3),
+            shape: Shape::Panel {
+                padding: Edges::uniform(5),
+                width: SizeSpec::Fill,
+                min_width: 0,
+                max_width: 0,
+                height: SizeSpec::Fill,
+                min_height: 41,
+            },
+        },
+        stack(
+            7,
+            Some(6),
+            true,
+            edges(9, 8, 3, 5),
+            4,
+            721,
+            Align::Stretch,
+            Justify::Center,
+        ),
+        Spec {
+            key: 8,
+            parent: Some(7),
+            shape: Shape::Tabs { label: None },
+        },
+        stack(
+            9,
+            Some(8),
+            false,
+            Edges::uniform(0),
+            0,
+            0,
+            Align::Start,
+            Justify::Start,
+        ),
+        Spec {
+            key: 11,
+            parent: Some(7),
+            shape: Shape::Flex { weight: 3 },
+        },
+        Spec {
+            key: 12,
+            parent: Some(7),
+            shape: Shape::Flex { weight: 2 },
+        },
+        Spec {
+            key: 13,
+            parent: Some(12),
+            shape: Shape::Leaf {
+                natural: Natural::Button { icon: 24 },
+                caption: "Choose a ok a wrapped palette".into(),
+                label: None,
+                detail: Detail::None,
+                civil: None,
+                flex: false,
+                font: Font(1),
+            },
+        },
+    ];
+    let tree = Tree::build(&specs);
+    let case = Case {
+        width: 1218,
+        dpi: 144,
+    };
+    check(&tree, case).unwrap();
+    let (_, placements, frames, _) = optimised(&tree, case);
+    let frame = |key| frames.iter().find(|f| f.key == key).unwrap();
+    let panel = placements.iter().find(|p| p.key == 6).unwrap();
+    // The split pane is 129 DIPs tall, 194 pixels at 144 DPI, and the
+    // row, the panel and its column (inside 8 + 8 of padding) fill it.
+    assert_eq!(frame(3).size.3, 194);
+    assert_eq!(panel.height, 194, "{placements:?}");
+    assert_eq!(frame(7).size.3, 194 - 16);
 }

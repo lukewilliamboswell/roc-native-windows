@@ -1,6 +1,6 @@
 //! Native projection of stable choice keys onto control-local indexes.
 
-use super::collection::{Delta, common_ends};
+use super::collection::{self, Class, Delta, Items, Splice, common_ends};
 use super::command_icon::{CommandIconSpec, Images, parse_command_icon};
 use crate::Result;
 use crate::view::Control;
@@ -13,8 +13,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_IMAGE, TCIF_TEXT, TCITEMW,
-    TCM_DELETEALLITEMS, TCM_DELETEITEM, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL,
-    TCM_SETIMAGELIST, TCM_SETITEMW, TCM_SETPADDING, TCN_SELCHANGE,
+    TCM_DELETEALLITEMS, TCM_DELETEITEM, TCM_GETCURSEL, TCM_GETITEMW, TCM_INSERTITEMW,
+    TCM_SETCURSEL, TCM_SETIMAGELIST, TCM_SETITEMW, TCM_SETPADDING, TCN_SELCHANGE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -48,6 +48,11 @@ pub(crate) struct Choices {
     tab_icon_state: Option<(Vec<String>, u32, usize)>,
     tab_icon_indices: Vec<i32>,
     tab_padding: Option<(i32, i32)>,
+    /// Each tab's native item text as last applied (see `tab_item_text`).
+    tab_texts: Vec<String>,
+    /// Plain tab names (and badges as descriptions) for assistive
+    /// technology, since the native item text carries badge filler.
+    tab_names: Option<crate::accessibility::ItemNames>,
     /// The option elements in wire order, each element's index, and each
     /// option key's index, so a change reads only the options it touched.
     flat: Vec<Key>,
@@ -210,7 +215,7 @@ impl Choices {
             }
             Control::Tabs => {
                 required_tab_selection(&self.items, selected)?;
-                self.sync_tabs(hwnd, &edits, assets, dpi, icon_font)?;
+                self.sync_tabs(hwnd, &edits, assets, dpi, font, icon_font)?;
             }
             _ if changed => {
                 self.sync_options(hwnd, kind, &edits)?;
@@ -268,17 +273,43 @@ impl Choices {
             rewritten: Vec::new(),
         };
         if !delta.structure.is_empty() {
-            let flat = flatten(tree, owner, kind)?;
-            let old = &self.flat;
-            let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
-            update.start = prefix;
-            update.removed = old.len() - prefix - suffix;
-            update.flat = flat[prefix..flat.len() - suffix].to_vec();
-            update.items = update
-                .flat
+            let items = Items {
+                owner,
+                old: |index| self.flat[index],
+                len: self.flat.len(),
+                at: |key| self.at.get(&key).copied(),
+                head: None,
+                classify: |key| classify(tree, key, kind),
+            };
+            let Splice {
+                start,
+                removed,
+                keys,
+            } = match collection::splice(tree, &items, delta)? {
+                Some(splice) => splice,
+                None => {
+                    let flat = flatten(tree, owner, kind)?;
+                    let old = &self.flat;
+                    let (prefix, suffix) = common_ends(old.len(), |at| old[at], &flat);
+                    Splice {
+                        start: prefix,
+                        removed: old.len() - prefix - suffix,
+                        keys: flat[prefix..flat.len() - suffix].to_vec(),
+                    }
+                }
+            };
+            update.start = start;
+            update.removed = removed;
+            // An option that kept its element and its attributes is
+            // still what it was.
+            update.items = keys
                 .iter()
-                .map(|&key| read_choice(tree, key))
+                .map(|&key| match self.at.get(&key) {
+                    Some(&index) if !dirty.contains(&index) => Ok(self.items[index].clone()),
+                    _ => read_choice(tree, key),
+                })
                 .collect::<Result<_>>()?;
+            update.flat = keys;
         }
         for index in dirty {
             if let Some(at) = update.moved(index) {
@@ -398,16 +429,24 @@ impl Choices {
         impl Drop for RedrawGuard {
             fn drop(&mut self) {
                 if self.1 {
-                    // SAFETY: Re-enable painting on the live choice control on this thread.
-                    unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+                    crate::native::set_redraw(self.0, true);
                     crate::native::invalidate(self.0, false);
                 }
             }
         }
-        let _redraw = RedrawGuard(hwnd, bulk);
+        // Suppress per-item repaints during bulk inserts/deletes. Inside a
+        // sync, a visible control is held by `hold_redraw`, and a newly created
+        // hidden control uses `hold_redraw_hidden` (so `WM_SETREDRAW(0)` avoids
+        // per-item recalculation during hundreds of inserts, while
+        // `WM_SETREDRAW(1)` waits until after `arrange` shows it).
+        let held =
+            bulk && (crate::native::hold_redraw_hidden(hwnd) || crate::native::hold_redraw(hwnd));
+        let local_redraw = bulk && !held && crate::native::shown(hwnd);
+        let _redraw = RedrawGuard(hwnd, local_redraw);
         if bulk {
-            // SAFETY: Suppress per-item repaints during bulk inserts/deletes.
-            unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+            if local_redraw {
+                crate::native::set_redraw(hwnd, false);
+            }
             let inserts: usize = edits
                 .iter()
                 .filter(|edit| matches!(edit, Edit::Insert(_)))
@@ -521,27 +560,61 @@ impl Choices {
     }
 
     fn sync_tab_padding(&mut self, hwnd: HWND, dpi: u32) {
-        let max_badge = self
-            .items
-            .iter()
-            .map(|item| item.badge.chars().count())
-            .max()
-            .unwrap_or(0);
-        let badge_extra = if max_badge > 0 {
-            crate::layout::scale(dpi, 12 + (max_badge as i32 * 4).min(48))
-        } else {
-            0
-        };
-        let cx = crate::layout::scale(dpi, 14) + badge_extra;
+        let cx = crate::layout::scale(dpi, 14);
         let cy = crate::layout::scale(dpi, 8);
         if self.tab_padding != Some((cx, cy)) {
             self.tab_padding = Some((cx, cy));
             let packed = ((cy as u32 & 0xffff) << 16) | (cx as u32 & 0xffff);
             send(hwnd, TCM_SETPADDING, 0, packed as LPARAM);
+            // The strip applies new padding only when it next measures its
+            // items, which re-setting an item's text does (neither the
+            // padding message nor `WM_SETFONT` with the same font does).
+            if let Some(text) = self.tab_texts.first() {
+                let mut title = wide(text);
+                Self::set_tab_text(hwnd, 0, &mut title);
+            }
         }
     }
 
-    /// Re-scale tab icons and padding after a DPI change.
+    /// Each tab's native item text: its label, plus filler that makes room
+    /// for its badge in the font the strip measures and paints with.
+    fn tab_texts(&self, hwnd: HWND, dpi: u32, fallback: HFONT) -> Vec<String> {
+        let current = send(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        let font = if current.is_null() { fallback } else { current };
+        let badges: Vec<&str> = self.items.iter().map(|item| item.badge.as_str()).collect();
+        let fillers = crate::theme::tab_badge_fillers(hwnd, font, dpi, &badges);
+        self.items
+            .iter()
+            .zip(fillers)
+            .map(|(item, filler)| crate::theme::tab_item_text(&item.label, filler))
+            .collect()
+    }
+
+    fn set_tab_text(hwnd: HWND, index: usize, title: &mut [u16]) -> bool {
+        let native = TCITEMW {
+            mask: TCIF_TEXT,
+            pszText: title.as_mut_ptr(),
+            ..TCITEMW::default()
+        };
+        // The strip copies the item text synchronously.
+        send(hwnd, TCM_SETITEMW, index, &native as *const _ as LPARAM) != 0
+    }
+
+    /// Re-set the text of every tab whose wanted native text differs from
+    /// what the strip holds, which also re-measures the strip.
+    fn refresh_tab_texts(&mut self, hwnd: HWND, wanted: Vec<String>) -> Result<()> {
+        for (index, text) in wanted.iter().enumerate() {
+            if self.tab_texts.get(index) != Some(text)
+                && !Self::set_tab_text(hwnd, index, &mut wide(text))
+            {
+                return Err("could not update a native tab".into());
+            }
+        }
+        self.tab_texts = wanted;
+        Ok(())
+    }
+
+    /// Re-scale tab icons, padding and badge room after a DPI or font change.
     pub(crate) fn sync_tab_metrics(
         &mut self,
         hwnd: HWND,
@@ -561,6 +634,9 @@ impl Choices {
             }
         }
         self.sync_tab_padding(hwnd, dpi);
+        let wanted = self.tab_texts(hwnd, dpi, std::ptr::null_mut());
+        // A failed retitle leaves the strip as it was until the next sync.
+        let _ = self.refresh_tab_texts(hwnd, wanted);
     }
 
     fn sync_tabs(
@@ -569,29 +645,36 @@ impl Choices {
         edits: &[Edit],
         assets: &Path,
         dpi: u32,
+        font: HFONT,
         icon_font: Option<HFONT>,
     ) -> Result<()> {
         let icons_changed = self.sync_tab_icons(hwnd, assets, dpi, icon_font);
         let mut touched = HashSet::new();
         let has_icons = self.tab_icons.is_some();
+        let wanted = self.tab_texts(hwnd, dpi, font);
+        // Installing the same subclass again only refreshes it.
+        // SAFETY: The strip is live on this UI thread.
+        unsafe { SetWindowSubclass(hwnd, Some(plain_tab_text), 0x7478, 0) };
         for &edit in edits {
             let (message, index) = match edit {
                 Edit::Clear => {
                     if send(hwnd, TCM_DELETEALLITEMS, 0, 0) == 0 {
                         return Err("could not clear the native tabs".into());
                     }
+                    self.tab_texts.clear();
                     continue;
                 }
                 Edit::Delete(index) => {
                     if send(hwnd, TCM_DELETEITEM, index, 0) == 0 {
                         return Err("could not remove a native tab".into());
                     }
+                    self.tab_texts.remove(index);
                     continue;
                 }
                 Edit::Insert(index) => (TCM_INSERTITEMW, index),
                 Edit::Relabel(index) => (TCM_SETITEMW, index),
             };
-            let mut title = wide(&self.items[index].label);
+            let mut title = wide(&wanted[index]);
             let native = TCITEMW {
                 mask: TCIF_TEXT | if has_icons { TCIF_IMAGE } else { 0 },
                 pszText: title.as_mut_ptr(),
@@ -604,6 +687,11 @@ impl Choices {
                 || (message == TCM_SETITEMW && result == 0)
             {
                 return Err("could not update a native tab".into());
+            }
+            if message == TCM_INSERTITEMW {
+                self.tab_texts.insert(index, wanted[index].clone());
+            } else {
+                self.tab_texts[index].clone_from(&wanted[index]);
             }
             touched.insert(index);
         }
@@ -621,6 +709,14 @@ impl Choices {
             }
         }
         self.sync_tab_padding(hwnd, dpi);
+        // A badge or font change alters the filler of tabs no edit touched.
+        self.refresh_tab_texts(hwnd, wanted)?;
+        let names = self
+            .items
+            .iter()
+            .map(|item| (item.label.clone(), item.badge.clone()))
+            .collect();
+        crate::accessibility::ItemNames::annotate(hwnd, names, &mut self.tab_names);
         let badges: Vec<String> = self.items.iter().map(|item| item.badge.clone()).collect();
         crate::theme::set_tab_badges(hwnd, badges);
         Ok(())
@@ -760,7 +856,21 @@ impl Choices {
             let (get_selected, set_selected) = selection_messages(kind);
             let selected = self.selected.unwrap_or(usize::MAX);
             if send(hwnd, get_selected, 0, 0) as usize != selected {
-                send(hwnd, set_selected, selected, 0);
+                // A tab control repaints itself inside TCM_SETCURSEL, a
+                // paint inside the sync. Held by the sync, it is left
+                // invalid (see `native::defer_paints`) and paints once,
+                // from WM_PAINT, after the sync.
+                if kind == Control::Tabs {
+                    crate::native::hold_redraw(hwnd);
+                    send(hwnd, set_selected, selected, 0);
+                } else if kind == Control::ComboBox {
+                    // `ComboBox` calls `UpdateWindow` inside `CB_SETCURSEL`.
+                    crate::native::defer_paints_during(hwnd, || {
+                        send(hwnd, set_selected, selected, 0);
+                    });
+                } else {
+                    send(hwnd, set_selected, selected, 0);
+                }
             }
         }
     }
@@ -974,16 +1084,25 @@ fn flatten(tree: &Tree, owner: Key, kind: Control) -> Result<Vec<Key>> {
     let mut pending: Vec<_> = tree.node(owner).children.iter().rev().copied().collect();
     while let Some(child) = pending.pop() {
         crate::work::count(Op::CollectionScan);
-        let node = tree.node(child);
-        match &node.kind {
-            Kind::Element(tag) if tag == "ui-choice" => keys.push(child),
-            Kind::Element(tag) if kind == Control::Tabs && tag == "ui-tab-panel" => {}
-            Kind::Element(tag) if tag.is_empty() => pending.extend(node.children.iter().rev()),
-            Kind::Element(tag) => return Err(format!("unexpected {tag:?} under a choice control")),
-            _ => pending.extend(node.children.iter().rev()),
+        match classify(tree, child, kind)? {
+            Class::Item => keys.push(child),
+            Class::Container => pending.extend(tree.node(child).children.iter().rev()),
+            Class::Skip => {}
         }
     }
     Ok(keys)
+}
+
+/// What a node under a choice control is: an option, a container that
+/// may hold options, or a tab strip's page.
+fn classify(tree: &Tree, key: Key, kind: Control) -> Result<Class> {
+    match &tree.node(key).kind {
+        Kind::Element(tag) if tag == "ui-choice" => Ok(Class::Item),
+        Kind::Element(tag) if kind == Control::Tabs && tag == "ui-tab-panel" => Ok(Class::Skip),
+        Kind::Element(tag) if tag.is_empty() => Ok(Class::Container),
+        Kind::Element(tag) => Err(format!("unexpected {tag:?} under a choice control")),
+        _ => Ok(Class::Container),
+    }
 }
 
 /// Read one option element.
@@ -1001,6 +1120,43 @@ fn read_choice(tree: &Tree, key: Key) -> Result<Choice> {
         badge: node.attr("badge").unwrap_or("").into(),
         icon: node.attr("command-icon").unwrap_or("").into(),
     })
+}
+
+/// Hand every reader of a tab's text (UI Automation and MSAA proxies,
+/// snapshots) the label alone. The strip measures its items internally
+/// from the full text, badge filler included, without asking for it.
+unsafe extern "system" fn plain_tab_text(
+    tab: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: Comctl32 dispatches this callback for the installed strip only;
+    // a reader's TCITEMW and its text buffer stay valid for the call.
+    unsafe {
+        if message == WM_NCDESTROY {
+            RemoveWindowSubclass(tab, Some(plain_tab_text), id);
+            return DefSubclassProc(tab, message, wparam, lparam);
+        }
+        let result = DefSubclassProc(tab, message, wparam, lparam);
+        if message == TCM_GETITEMW && result != 0 && lparam != 0 {
+            let item = &*(lparam as *const TCITEMW);
+            if item.mask & TCIF_TEXT != 0 && !item.pszText.is_null() && item.cchTextMax > 0 {
+                let text = std::slice::from_raw_parts_mut(item.pszText, item.cchTextMax as usize);
+                let len = text
+                    .iter()
+                    .position(|&unit| unit == 0)
+                    .unwrap_or(text.len());
+                let label = crate::theme::tab_item_label(&text[..len]).len();
+                if label < len {
+                    text[label] = 0;
+                }
+            }
+        }
+        result
+    }
 }
 
 unsafe extern "system" fn forward_radio_command(

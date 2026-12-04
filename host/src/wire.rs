@@ -123,14 +123,27 @@ pub(crate) fn service_answer(ends: bool, tag: u16, handles: usize, body: &[u8]) 
     payload
 }
 
+/// A timer or interval firing that sampled the wall clock.
+const CLOCK_TICK: u16 = 5;
+/// A timer or interval firing whose wall clock was outside signed Unix
+/// milliseconds. An interval keeps running after one.
+const CLOCK_UNAVAILABLE: u16 = 84;
+
 pub(crate) fn timer_tick(now: i64, recurring: bool) -> Vec<u8> {
-    service_answer(!recurring, 5, 0, &now.to_le_bytes())
+    service_answer(!recurring, CLOCK_TICK, 0, &now.to_le_bytes())
+}
+
+pub(crate) fn clock_unavailable(recurring: bool) -> Vec<u8> {
+    service_answer(!recurring, CLOCK_UNAVAILABLE, 0, &[])
 }
 
 pub(crate) fn put_str(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
     bytes.extend_from_slice(text.as_bytes());
 }
+
+/// Maximum declared worker memory budget in MiB (1 TiB).
+pub(crate) const MAX_WORKER_BUDGET_MIB: u32 = 1_048_576;
 
 #[derive(Clone, Default)]
 pub(crate) struct Declarations {
@@ -139,6 +152,9 @@ pub(crate) struct Declarations {
     pub(crate) zone_days: u16,
     pub(crate) session_keys: Vec<String>,
     pub(crate) startup: Vec<u8>,
+    /// Declared worker memory budget in MiB, or 0 for `Auto` (section 15).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) worker_budget_mib: u32,
 }
 
 impl Declarations {
@@ -167,6 +183,25 @@ impl Declarations {
             if !body.done() {
                 return Err(format!("unread data in declaration {tag}"));
             }
+        }
+        if !reader.done() {
+            let tag = reader.u8()?;
+            if tag != 15 {
+                return Err(format!("expected declaration 15, got {tag}"));
+            }
+            let len = reader.u32()? as usize;
+            let section = reader.raw(len)?;
+            let mut body = Reader::new(section);
+            let mib = body.u32()?;
+            if !body.done() {
+                return Err("unread data in declaration 15".into());
+            }
+            if mib > MAX_WORKER_BUDGET_MIB {
+                return Err(format!(
+                    "worker budget {mib} MiB exceeds {MAX_WORKER_BUDGET_MIB} MiB (1 TiB)"
+                ));
+            }
+            out.worker_budget_mib = mib;
         }
         if !reader.done() {
             return Err("unread data after declarations".into());
@@ -359,7 +394,7 @@ impl Children {
         self.iter().next()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn last(&self) -> Option<&Key> {
         self.iter().next_back()
     }
@@ -398,6 +433,13 @@ impl Children {
     fn next_after(&self, at: u32) -> Option<Key> {
         let next = self.slots[at as usize].next;
         (next != NIL).then(|| self.slots[next as usize].key)
+    }
+
+    /// The child before the one in slot `at`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn prev_before(&self, at: u32) -> Option<Key> {
+        let prev = self.slots[at as usize].prev;
+        (prev != NIL).then(|| self.slots[prev as usize].key)
     }
 
     /// Link `key` in before the child in slot `before`, or last, and
@@ -667,6 +709,10 @@ pub(crate) struct Changes {
     pub(crate) changed: BTreeSet<Key>,
     /// Nodes whose list of children changed.
     pub(crate) structure: BTreeSet<Key>,
+    /// Nodes moved among their siblings. Nothing else changes place: a
+    /// move keeps its parent, and every other child list change creates
+    /// or removes nodes.
+    pub(crate) moved: BTreeSet<Key>,
     /// Nodes removed since the last `Tree::take_changes`.
     pub(crate) removed: Vec<Key>,
 }
@@ -829,6 +875,20 @@ impl Tree {
 
     pub(crate) fn contains(&self, key: Key) -> bool {
         self.nodes.contains_key(&key)
+    }
+
+    /// The sibling after `key`, O(1).
+    #[cfg(windows)]
+    pub(crate) fn next_sibling(&self, key: Key) -> Option<Key> {
+        let node = self.nodes.get(&key)?;
+        self.node(node.parent?).children.next_after(node.slot)
+    }
+
+    /// The sibling before `key`, O(1).
+    #[cfg(windows)]
+    pub(crate) fn prev_sibling(&self, key: Key) -> Option<Key> {
+        let node = self.nodes.get(&key)?;
+        self.node(node.parent?).children.prev_before(node.slot)
     }
 
     pub(crate) fn reference(&self, id: u32) -> Option<Key> {
@@ -1110,6 +1170,7 @@ impl Tree {
             }
             self.changes.changed.remove(&key);
             self.changes.structure.remove(&key);
+            self.changes.moved.remove(&key);
             if record {
                 self.changes.removed.push(key);
             }
@@ -1286,6 +1347,7 @@ impl Tree {
                         self.detach(key)?;
                         self.adopt(key, parent, before)?;
                         self.restructure(parent);
+                        self.changes.moved.insert(key);
                     }
                 }
             }
@@ -1616,7 +1678,12 @@ impl Tree {
             }
         }
 
-        let recorded = self.changes.changed.iter().chain(&self.changes.structure);
+        let recorded = self
+            .changes
+            .changed
+            .iter()
+            .chain(&self.changes.structure)
+            .chain(&self.changes.moved);
         if let Some(key) = recorded
             .into_iter()
             .find(|key| !self.nodes.contains_key(key))
@@ -1902,7 +1969,50 @@ mod tests {
             ints(&mut keys, &[body.len() as u32]);
             keys.extend(body);
         }
-        assert_eq!(Declarations::decode(&keys).unwrap().zone_days, 3);
+        let decoded = Declarations::decode(&keys).unwrap();
+        assert_eq!(decoded.zone_days, 3);
+        assert_eq!(decoded.worker_budget_mib, 0);
+
+        let with_section_15 = |body: &[u8]| {
+            let mut bytes = keys.clone();
+            bytes.push(15);
+            ints(&mut bytes, &[body.len() as u32]);
+            bytes.extend_from_slice(body);
+            bytes
+        };
+        assert_eq!(
+            Declarations::decode(&with_section_15(&0_u32.to_le_bytes()))
+                .unwrap()
+                .worker_budget_mib,
+            0
+        );
+        assert_eq!(
+            Declarations::decode(&with_section_15(&512_u32.to_le_bytes()))
+                .unwrap()
+                .worker_budget_mib,
+            512
+        );
+        assert_eq!(
+            Declarations::decode(&with_section_15(&MAX_WORKER_BUDGET_MIB.to_le_bytes()))
+                .unwrap()
+                .worker_budget_mib,
+            MAX_WORKER_BUDGET_MIB
+        );
+        assert!(
+            Declarations::decode(&with_section_15(&(MAX_WORKER_BUDGET_MIB + 1).to_le_bytes()))
+                .is_err()
+        );
+        assert!(Declarations::decode(&with_section_15(&[1, 2])).is_err());
+        assert!(Declarations::decode(&with_section_15(&[0, 0, 0, 0, 0])).is_err());
+    }
+
+    // A firing that could not read the wall clock once reused the empty
+    // Timeout tag, which the Roc clock reader rejects as a contract error.
+    #[test]
+    fn clock_failures_have_their_own_answer_and_keep_intervals_running() {
+        assert_eq!(clock_unavailable(false), service_answer(true, 84, 0, &[]));
+        assert_eq!(clock_unavailable(true), service_answer(false, 84, 0, &[]));
+        assert_eq!(timer_tick(-1, true), service_answer(false, 5, 0, &[255; 8]));
     }
 
     #[test]

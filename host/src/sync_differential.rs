@@ -783,7 +783,7 @@ fn incremental_sync_matches_the_full_reference_sync() {
         case += 1;
     }
     let (compared, errors, dropped) = STATS.with(std::cell::Cell::get);
-    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!(
             "sync differential: seed {seed:#x}, {case} cases, {applied} batches generated, {compared} compared, {edits_total} edits ({dropped} dropped), {errors} cases ended in an app error"
         );

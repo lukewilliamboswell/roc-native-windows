@@ -241,6 +241,113 @@ impl Drop for NativeName {
     }
 }
 
+/// Names and descriptions annotated on the MSAA children of a native
+/// control (tab items are children `1..=count`), for controls whose native
+/// item text is not what a person should hear.
+pub(crate) struct ItemNames {
+    hwnd: HWND,
+    service: IAccPropServices,
+    items: Vec<(String, String)>,
+}
+
+const ITEM_PROPERTIES: [windows::core::GUID; 4] = [
+    PROPID_ACC_NAME,
+    Name_Property_GUID,
+    PROPID_ACC_DESCRIPTION,
+    FullDescription_Property_GUID,
+];
+
+impl ItemNames {
+    /// Annotate each child with its `(name, description)`, touching only
+    /// children that changed and clearing children that went away.
+    pub(crate) fn annotate(
+        hwnd: RawHwnd,
+        items: Vec<(String, String)>,
+        current: &mut Option<Self>,
+    ) {
+        if current.is_none() {
+            if items.is_empty() {
+                return;
+            }
+            // SAFETY: This is a live UI-thread HWND and COM is initialized there.
+            let Ok(service) =
+                (unsafe { CoCreateInstance(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER) })
+            else {
+                return;
+            };
+            *current = Some(Self {
+                hwnd: HWND(hwnd),
+                service,
+                items: Vec::new(),
+            });
+        }
+        let Some(names) = current else { return };
+        for (index, (name, description)) in items.iter().enumerate() {
+            let previous = names.items.get(index);
+            let child = index as u32 + 1;
+            if previous.map(|(name, _)| name) != Some(name) {
+                names.set(child, [PROPID_ACC_NAME, Name_Property_GUID], name);
+            }
+            if previous.map(|(_, description)| description) != Some(description) {
+                names.set(
+                    child,
+                    [PROPID_ACC_DESCRIPTION, FullDescription_Property_GUID],
+                    description,
+                );
+            }
+        }
+        for index in items.len()..names.items.len() {
+            names.clear(index as u32 + 1);
+        }
+        names.items = items;
+    }
+
+    fn set(&self, child: u32, properties: [windows::core::GUID; 2], text: &str) {
+        if text.is_empty() {
+            // SAFETY: Clearing annotations on a live HWND child.
+            unsafe {
+                let _ =
+                    self.service
+                        .ClearHwndProps(self.hwnd, OBJID_CLIENT as u32, child, &properties);
+            }
+            return;
+        }
+        let text = wide(text);
+        // SAFETY: The HWND is live and the annotation copies the string.
+        unsafe {
+            for property in properties {
+                let _ = self.service.SetHwndPropStr(
+                    self.hwnd,
+                    OBJID_CLIENT as u32,
+                    child,
+                    property,
+                    PCWSTR(text.as_ptr()),
+                );
+            }
+        }
+    }
+
+    fn clear(&self, child: u32) {
+        // SAFETY: Clearing annotations is safe before and after window teardown.
+        unsafe {
+            let _ = self.service.ClearHwndProps(
+                self.hwnd,
+                OBJID_CLIENT as u32,
+                child,
+                &ITEM_PROPERTIES,
+            );
+        }
+    }
+}
+
+impl Drop for ItemNames {
+    fn drop(&mut self) {
+        for index in 0..self.items.len() {
+            self.clear(index as u32 + 1);
+        }
+    }
+}
+
 fn related_element(hwnd: RawHwnd, list: bool) -> windows::core::Result<VARIANT> {
     // SAFETY: The target is an owned, mounted STATIC. Its native provider stays
     // accessible through a COM reference while the property is annotated.

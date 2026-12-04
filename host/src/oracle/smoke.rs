@@ -195,7 +195,7 @@ fn mutated_streams_never_panic_or_corrupt_the_tree() {
         )
         .unwrap_or_else(|error| panic!("{error}\ninput: {data:?}"));
     }
-    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!(
             "fuzz: {} seeds, {iterations} mutated inputs, {applied} commands applied",
             seeds.len()

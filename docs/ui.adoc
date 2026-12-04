@@ -108,7 +108,7 @@ for state, stores, and worker tasks.
 | `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`
 | `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP) and `tone` (`SemanticTone`)
 | `Ui.radio_group` | Labeled radio buttons | `label`, `selected` key, `on_select`, optional `enabled`, and a fixed list of `Ui.radio` items
-| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled`, `visible_rows` (default 8), `height`, and its nodes as children
+| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled`, `visible_rows` (default 8), `height`, and its nodes (`Ui.tree_node`, with an optional `icon`) as children
 | `Ui.tabs` | Tab strip and active page | `label`, `selected` key, `on_select`, optional `style` (`Underline`, `Segmented`) and `label_visibility`, a fixed list of `Ui.tab` / `Ui.tab_with` items, and the page element
 | `Ui.file_drop_target` | Explorer drop area | `label`, `on_files`, optional `style` (`DropZone`, `Borderless`), `label_visibility`, `radius`, and content
 | `Ui.file_button` | System file picker | Title, `on_files`, and optional `selection`, `filters`, `enabled`, `icon`, `emphasis`, and `tooltip`
@@ -214,9 +214,10 @@ supply an application policy for timezones, offsets and ambiguous times.
 === Tree views
 
 `Ui.tree_view(props, nodes)` takes its nodes as flat children. Each
-`Ui.tree_node(label, { key, parent, expanded })` names its parent, `Root`
-or `ChildOf(key)`, and whether it is expanded (default `False`). Parents
-can appear anywhere among the nodes. The order of the children orders
+`Ui.tree_node(label, { key, parent, expanded, icon })` names its parent,
+`Root` or `ChildOf(key)`, whether it is expanded (default `False`), and an
+optional `icon` (default `NoIcon`). Parents can appear anywhere among the
+nodes. The order of the children orders
 siblings. Use unique nonempty keys and existing parents. Build the nodes in
 one of three ways:
 
@@ -225,10 +226,11 @@ one of three ways:
   `Ui.TreeLiteral`, with the branches in the `expanded` signal of keys
   open. Expansion is controlled, so update that set from `on_expand`.
 * `Ui.tree_nodes(nodes, expanded)` for nodes that follow a `Signal` of a
-  `List(Ui.TreeNode)` and a `Signal` of the expanded set of keys.
+  `List(Ui.TreeNode)`, each a `{ key, label, parent, icon }` record, and
+  a `Signal` of the expanded set of keys.
 * `Ui.rows_by(table, sort, template)` with `Ui.tree_node` rows, for nodes
-  kept in an `Engine.table`. A label or expansion change then updates
-  that one node.
+  kept in an `Engine.table`. A label, icon or expansion change then
+  updates that one node.
 
 [source,roc]
 ----
@@ -236,6 +238,22 @@ Ui.tree_view(
     { label: "Folders", selected, on_select, on_expand },
     Ui.tree_literal([Branch("docs", "Documents", [Leaf("cv", "CV.docx")]), Leaf("notes", "Notes.txt")], expanded),
 )
+----
+
+A node's icon is a `Ui.CommandIcon`, as on buttons and tabs:
+`IconGlyph(Folder)` draws a Segoe Fluent Icons glyph (Segoe MDL2 Assets on
+Windows 10) and `IconAsset("folder.ico")` an `.ico` asset, both at 16 DIP
+between the chevron and the label. Glyphs take the label's color, so they
+follow light, dark, High Contrast, hover, selection and the disabled
+state, and they scale with the window's DPI. Once any node has an icon,
+every node keeps an icon's width before its label, so sibling labels
+stay aligned. Icons are decorative: a node's accessible name is its label.
+Prefer a glyph to a symbol in the label text, which Windows draws from
+whichever fallback font has it.
+
+[source,roc]
+----
+Ui.tree_node(name, { key, parent: Engine.const(Root), icon: Engine.const(IconGlyph(Folder)) })
 ----
 
 A tree supports up to 16,384 nodes, 64 levels, keys of up to 1024 UTF-8
@@ -295,6 +313,9 @@ name changes. Windows may still allow another program to edit that file
 in place.
 On Windows, `Engine.object_url` returns `Err(Unavailable)` for these
 capabilities. Use a file read or image decode to display the contents.
+A file read or hash returns `Unreadable`, `TooLarge`, or `Unavailable`
+when Windows cannot supply the bytes, and `Refused` when the request was
+not admitted or the host could not run it.
 
 Save As asks the user to confirm an overwrite before it writes to an
 existing file. It holds the chosen directory and the confirmed file.
@@ -328,6 +349,15 @@ display and:
   persist and reopen folder capabilities across sessions, and
   `Files.open_folder_at` / `Files.open_file_at` to open local drive or UNC
   paths directly.
+
+Each folder service reports why it failed. Listings return
+`FolderListError`: `Unavailable` when Windows cannot read the folder,
+`TimedOut` after 10 seconds, and `Refused` when the request was not
+admitted or the host could not run it. Relative opens, bookmark
+reopening, and path opens report `TimedOut` and `Refused` the same way
+beside their specific errors (`NotFound`, `InvalidName`,
+`NotADirectory`, `AccessDenied`, and so on). Folder writes have no
+deadline and report `Refused` when the host could not run them.
 
 [#toolbar]
 == Command toolbars
@@ -511,6 +541,8 @@ Win.Ui.window(
   packaged static TrueType face across interactive controls and default text
   labels (with automatic fallback to Segoe UI if unavailable, and `Monospace`
   preserving Consolas).
+* `backdrop` is `Solid`, `Mica`, `MicaAlt`, `Acrylic` or
+  `ShaderBackdrop({ shader, parameters })`. See <<window-backdrops>>.
 
 The host derives tints, outlines and secondary and accent text from these
 colors. Text keeps at least 4.5:1 contrast and interactive outlines 3:1,
@@ -566,7 +598,9 @@ remaining horizontal space inside an `hstack`.
 `Ui.panel(props, content)` defaults to `Inset` surface, `NoBorder`,
 `radius: 0`, 12 DIP of padding and `Natural` width. Use `Elevated` for a
 lifted card surface with subtle elevation shadow, `AccentTint` for a tinted
-surface, `Transparent` to pass the parent surface through, `Subtle` for a
+surface, `Transparent` to pass the parent surface through,
+`ShaderSurface({ shader, parameters })` for a hero card with its own shader
+backdrop (see <<card-backdrops>>), `Subtle` for a
 decorative hairline border, `Outline` for a 3:1 contrast border, `radius`
 (in DIP, e.g. `6` or `8`) for antialiased rounded corners, and `Fill` for
 the width available after fixed-width siblings and gaps. A panel uses a
@@ -582,6 +616,79 @@ caption in an app-owned style record, and tint only their entry panel.
 See Appearance for live theme switching. It derives one appearance signal
 from a mode, a theme preset and toggle switches, and its `Themes` module
 collects the example palettes for reuse.
+
+[#window-backdrops]
+=== Window backdrops
+
+The `backdrop` field of `AppearanceProps` sets what shows behind a
+window's content. `Solid`, the default, paints the palette's window color.
+
+[source,roc]
+----
+appearance: Engine.const({ backdrop: Mica })
+----
+
+* `Mica`, `MicaAlt` and `Acrylic` ask Windows 11 (22H2 or later) for its
+  system material. The compositor draws it, so the app spends no GPU time
+  on it. Without a custom palette, the window color is the material's
+  Fluent tone for the scheme: `#F3F3F3` or `#202020` for Mica, `#DADADA`
+  or `#0A0A0A` for Mica Alt, and `#FCFCFC` or `#2C2C2C` for Acrylic.
+* `ShaderBackdrop({ shader, parameters })` draws a packaged `ps_5_0`
+  pixel shader, as `Ui.shader_view` does, behind the whole client area.
+  The host bakes it once into a cached bitmap. It bakes again only when
+  the window size, DPI, scheme or parameters change, so an idle window
+  uses no GPU time. The shader receives `TEXCOORD0` from 0 to 1 across
+  the window and its scalars at `b0`. The host fills `width` and `height`
+  (client pixels), `aspect` (width over height), `scale` (DPI over 96) and
+  `dark` (1 in a dark scheme) when the shader declares them and
+  `parameters` leaves them out. Return opaque color: the host composites
+  any transparency over the window color. Apps that use one call
+  `Win.Features.direct3d!`.
+
+The backdrop shows through the window ground and everything on it: text,
+images, `Transparent` panels, the space around rounded corners and
+shadows, and the status bar. `Inset`, `Elevated` and `AccentTint` panels,
+fields, lists and the controls on those panels stay opaque, so cards stay
+crisp with their border and shadow. Changing only the backdrop's
+parameters bakes again without restyling any control.
+
+Windows 10, contrast themes and dialogs use the solid window color. A
+shader that does not load or a missing Direct3D device also leaves the
+solid window color. Spec screenshots show a baked shader backdrop as on
+screen. They show a system material as the solid window color, since only
+the compositor can draw it.
+
+Each control on a window with a backdrop is a layered child window keyed
+on a color one step from the window color. That needs the Windows 10
+`supportedOS` entry, which the platform's application manifest declares.
+Text anti-aliases against the window color on a system material, which is
+why the window color follows the material's tone. With a custom palette,
+pick a window color near that tone. Hover and pressed fills never take the
+key color, so they never vanish into the material. On a shader backdrop,
+text, images, card corners and shadows draw over the baked bitmap itself.
+
+The Appearance example's Backdrop box switches between the materials and
+an accent glow shader (`examples/appearance/shaders/glow.hlsl`) that bakes
+again when the accent hue changes.
+
+[#card-backdrops]
+==== Hero cards
+
+A panel with `surface: ShaderSurface({ shader, parameters })` is an
+elevated card that shows its own packaged shader, on any window backdrop.
+The host bakes it for the card's size, as it does a window's shader
+backdrop: again only when the card's size, the DPI, the scheme or the
+parameters change. The shader gets the same `TEXCOORD0` and built-in
+constants, measured on the card. Texts and images on the card draw over its
+bitmap, and the controls on it show it around their own fills. The card
+keeps its border, rounded corners and shadow. The parameters are part of
+the panel's props, so they are fixed for the card's life. Use the window's
+backdrop for parameters that follow app state.
+
+System materials are whole-window effects in Windows, so a card cannot
+show Mica or Acrylic of its own. Contrast themes show a plain elevated
+card, as does a shader that fails to bake. The Appearance example's
+Shader surface sample is such a card.
 
 [#packaged-fonts]
 === Packaged fonts
@@ -642,7 +749,11 @@ picture in the requested size while keeping its aspect ratio. The default
 surface, and JPEG orientation is applied before fitting.
 
 To preview a picked or dropped `Engine.File`, issue `Ui.decode_image(file)`
-with `Engine.watch_latest`. Keep the resulting `Ui.Raster` in app state.
+with `Engine.watch_latest`. A failed decode reports `Unreadable`,
+`UnsupportedFormat`, `TooLarge`, or `DecodeFailed` for the file;
+`Unavailable` when no decoder is available; `TimedOut` after 15 seconds;
+and `Refused` when the request was not admitted or could not run.
+Keep the resulting `Ui.Raster` in app state.
 Show it as `RasterImage(raster)` with `Ui.image`, or pass `NoImage` to clear
 the surface. Use `Ui.raster({ width, height, rgba })` when the app already
 has the pixels, such as a heatmap or rendered report page. Supply

@@ -208,14 +208,38 @@ impl Entry {
     }
 
     pub(super) fn read_range(&self, start: u64, len: u64) -> io::Result<Vec<u8>> {
+        self.check_range(start, len)?;
+        let mut data = vec![0; len as usize];
+        self.read_range_into(start, &mut data)?;
+        Ok(data)
+    }
+
+    /// Whether `start..start + len` lies in the file and under the read
+    /// limit, so a caller can check before allocating `len` bytes.
+    pub(super) fn check_range(&self, start: u64, len: u64) -> io::Result<()> {
         if len > MAX_FILE_BYTES || !start.checked_add(len).is_some_and(|end| end <= self.size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "file range is outside the supported bounds",
             ));
         }
+        Ok(())
+    }
+
+    /// Fill `out` from `start`. A Roc worker reads straight into the list
+    /// it hands back, so a read costs one buffer of its size rather than a
+    /// growing `Vec` plus a copy of it.
+    pub(super) fn read_range_into(&self, start: u64, out: &mut [u8]) -> io::Result<()> {
+        self.check_range(start, out.len() as u64)?;
         let mut file = self.lock_file()?;
-        read_range(&mut file, start, len)
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(out).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(error.kind(), "file changed while being read")
+            } else {
+                error
+            }
+        })
     }
 
     pub(super) fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
@@ -244,6 +268,13 @@ impl Entry {
     #[cfg(test)]
     pub(super) fn mime(&self) -> &str {
         &self.mime
+    }
+
+    /// Watches the OS file this entry shares, which closes when the last
+    /// clone holding it drops.
+    #[cfg(test)]
+    pub(super) fn file_watch(&self) -> Option<std::sync::Weak<Mutex<File>>> {
+        self.file.as_ref().map(Arc::downgrade)
     }
 }
 
@@ -277,6 +308,7 @@ static HANDLES: std::sync::LazyLock<Mutex<Handles>> = std::sync::LazyLock::new(|
 });
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static LIVE_BOXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RELEASED_BOXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(super) fn next_token() -> u64 {
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -300,12 +332,17 @@ pub(crate) fn released_box(base: *mut c_void) {
         LIVE_BOXES.fetch_sub(1, Ordering::AcqRel);
         if handles.files.contains_key(&token) {
             handles.released.push(token);
+            RELEASED_BOXES.fetch_add(1, Ordering::Release);
         }
     }
 }
 
 pub(super) fn collect_released() {
+    if RELEASED_BOXES.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut handles = HANDLES.lock().unwrap();
+    RELEASED_BOXES.store(0, Ordering::Release);
     for token in std::mem::take(&mut handles.released) {
         handles.files.remove(&token);
     }
@@ -316,6 +353,12 @@ pub(super) fn discard_entries(tokens: Vec<u64>) {
     for token in tokens {
         handles.files.remove(&token);
     }
+}
+
+/// Hold the global handle table, as a busy UI thread or worker would.
+#[cfg(test)]
+pub(super) fn lock_handles() -> impl Drop {
+    HANDLES.lock().unwrap()
 }
 
 pub(super) fn resolve(token: u64) -> Result<Entry> {
@@ -333,9 +376,39 @@ pub(super) struct Selection {
     pub(super) entries: Vec<Entry>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the handle table look full to this thread only, so a test of
+    /// the ceiling need not fill the table every parallel test shares.
+    static CEILING_REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How many handles the table holds, as seen by this thread.
+fn handle_limit() -> usize {
+    #[cfg(test)]
+    if CEILING_REACHED.get() {
+        return 0;
+    }
+    MAX_HANDLES
+}
+
+/// Run `f` as if the handle table were full, on this thread only.
+#[cfg(test)]
+pub(super) fn at_handle_ceiling<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CEILING_REACHED.set(false);
+        }
+    }
+    CEILING_REACHED.set(true);
+    let _reset = Reset;
+    f()
+}
+
 pub(super) fn remaining_handles() -> usize {
     let table = HANDLES.lock().unwrap();
-    MAX_HANDLES.saturating_sub(table.files.len() + table.reserved)
+    handle_limit().saturating_sub(table.files.len() + table.reserved)
 }
 
 /// RAII reservation of one handle-table slot so mutating folder operations
@@ -346,7 +419,7 @@ pub(super) struct HandleReservation {
 
 pub(super) fn reserve_handle() -> Option<HandleReservation> {
     let mut table = HANDLES.lock().unwrap();
-    if table.files.len() + table.reserved >= MAX_HANDLES {
+    if table.files.len() + table.reserved >= handle_limit() {
         return None;
     }
     table.reserved += 1;
@@ -401,7 +474,7 @@ pub(super) fn selection_record(selection: Selection) -> Option<(Vec<u8>, Vec<u64
 
 pub(super) fn mint_entries(entries: Vec<Entry>, record: &mut Vec<u8>) -> Option<Vec<u64>> {
     let mut table = HANDLES.lock().unwrap();
-    if entries.len() > MAX_HANDLES.saturating_sub(table.files.len() + table.reserved) {
+    if entries.len() > handle_limit().saturating_sub(table.files.len() + table.reserved) {
         return None;
     }
     let mut handles = Vec::with_capacity(entries.len());
@@ -440,6 +513,19 @@ pub(super) struct FileTask {
     operation: Operation,
 }
 
+// Codes in a file task's error answer (13).
+pub(super) const FILE_UNREADABLE: u8 = 1;
+pub(super) const FILE_TOO_LARGE: u8 = 2;
+/// Windows could not supply the result, or the files feature is absent.
+pub(super) const FILE_UNAVAILABLE: u8 = 3;
+/// The host could not run the task: its work queue was full or the task
+/// ended without an answer.
+pub(super) const FILE_REFUSED: u8 = 4;
+
+pub(super) fn task_error(code: u8) -> Vec<u8> {
+    service_answer(true, 13, 0, &[code])
+}
+
 impl FileTask {
     pub(super) fn read(kind: u16, handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
         if handles.len() != 1 {
@@ -466,25 +552,25 @@ impl FileTask {
     pub(super) fn run(self, stop: &AtomicBool) -> Vec<u8> {
         if let Operation::Url = self.operation {
             // A file URL would give the pathname rather than the opened object.
-            return service_answer(true, 13, 0, &[3]);
+            return task_error(FILE_UNAVAILABLE);
         }
         let limit = match self.operation {
             Operation::Read(_, limit) => limit,
             _ => MAX_FILE_BYTES,
         };
         if self.len > limit.min(MAX_FILE_BYTES) {
-            return service_answer(true, 13, 0, &[2]);
+            return task_error(FILE_TOO_LARGE);
         }
         if stop.load(Ordering::Relaxed) {
-            return service_answer(true, 13, 0, &[3]);
+            return task_error(FILE_UNAVAILABLE);
         }
         let Ok(data) = self.entry.read_range(self.start, self.len) else {
-            return service_answer(true, 13, 0, &[1]);
+            return task_error(FILE_UNREADABLE);
         };
         match self.operation {
             Operation::Read(tag, _) => service_answer(true, u16::from(tag), 0, &data),
             Operation::Digest => crate::win32::crypto::sha256(&data).map_or_else(
-                || service_answer(true, 13, 0, &[3]),
+                || task_error(FILE_UNAVAILABLE),
                 |digest| service_answer(true, 18, 0, &digest),
             ),
             Operation::Url => unreachable!(),
@@ -701,7 +787,7 @@ mod tests {
         };
         assert_eq!(
             url.run(&AtomicBool::new(false)),
-            service_answer(true, 13, 0, &[3])
+            task_error(FILE_UNAVAILABLE)
         );
         write_range(entry, 1, 3, || open_fixture_export(&exported)).unwrap();
         assert_eq!(std::fs::read(exported).unwrap(), b"irs");

@@ -96,13 +96,10 @@ impl ExpanderView {
         );
     }
 
-    pub(crate) fn hide(&self) {
-        // SAFETY: `body_bg` is owned by this view on this UI thread.
-        unsafe {
-            if GetWindowLongPtrW(self.body_bg, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
-                ShowWindow(self.body_bg, SW_HIDE);
-            }
-        }
+    /// The windows to hide with the view; `native::hide` skips any
+    /// already hidden and batches the rest.
+    pub(crate) fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
+        hidden.push(self.body_bg);
     }
 }
 
@@ -140,6 +137,7 @@ unsafe extern "system" fn expander_body_proc(
             WM_ERASEBKGND => return 1,
             WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
             WM_PAINT => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 let state = *(data as *const BodyPaint);

@@ -10,6 +10,7 @@ creates the corresponding Win32 controls and routes events back to Roc.
 App authors can start at xref:apps.adoc#get-started[Create a Windows app]
 and refer to xref:ui.adoc#controls[the control reference]. Contributors can
 start at xref:contributing.adoc#verify-native-windows[Run the examples on Windows].
+To find out why an app is slow, see xref:observatory.adoc#observatory[Record and read performance].
 
 Browse the https://github.com/lukewilliamboswell/roc-native-windows[source repository]
 and the https://github.com/lukewilliamboswell/roc-native-windows/releases[platform releases].
@@ -21,6 +22,8 @@ include::ui.adoc[leveloffset=+1]
 include::accessibility.adoc[leveloffset=+1]
 
 include::spec-runner.adoc[leveloffset=+1]
+
+include::observatory.adoc[leveloffset=+1]
 
 include::architecture.adoc[leveloffset=+1]
 

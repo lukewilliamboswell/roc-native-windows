@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <wchar.h>
+#include "keys.h"
 
 static HWND focus(HWND window) {
     GUITHREADINFO info = { .cbSize = sizeof(info) };
@@ -9,11 +10,7 @@ static HWND focus(HWND window) {
 }
 
 static void key(WORD code, int shift) {
-    if (shift) keybd_event(VK_SHIFT, 0, 0, 0);
-    keybd_event(code, 0, 0, 0);
-    keybd_event(code, 0, KEYEVENTF_KEYUP, 0);
-    if (shift) keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
-    Sleep(100);
+    press(code, shift, 100);
 }
 
 static void type_date(HWND edit, const WCHAR *date) {
@@ -58,7 +55,7 @@ static int verify(HWND owner, HWND choose) {
     HWND date = FindWindowExW(owner, title, L"EDIT", NULL);
     if (!date) return 2;
 
-    SetForegroundWindow(owner);
+    bring_to_front(owner);
     for (int i = 0; focus(owner) != date && i < 8; ++i)
         key(VK_TAB, 0);
     if (focus(owner) != date) return 3;

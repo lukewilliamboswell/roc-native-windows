@@ -182,6 +182,7 @@ fn worker_size(source: &Pixels, (width, height): (i32, i32), contain: bool) -> O
 
 impl Drop for Picture {
     fn drop(&mut self) {
+        crate::theme::ground::forget_painter(self.hwnd);
         // SAFETY: Unregister the callback before its state goes away.
         unsafe {
             RemoveWindowSubclass(self.hwnd, Some(paint_proc), SUBCLASS);
@@ -252,6 +253,7 @@ unsafe extern "system" fn paint_proc(
         match message {
             WM_ERASEBKGND => 1,
             WM_PAINT => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 if !dc.is_null() {
@@ -276,9 +278,12 @@ unsafe fn paint_image(hwnd: HWND, dc: HDC, state: &Paint, fill: bool) {
         GetClientRect(hwnd, &mut bounds);
         if fill {
             if let Some(background) = state.background {
-                let previous = SetDCBrushColor(dc, background);
-                FillRect(dc, &bounds, GetStockObject(DC_BRUSH) as HBRUSH);
-                SetDCBrushColor(dc, previous);
+                // An image on a shader backdrop blends over the backdrop.
+                if !crate::theme::ground::paint_under(hwnd, dc, bounds, background) {
+                    let previous = SetDCBrushColor(dc, background);
+                    FillRect(dc, &bounds, GetStockObject(DC_BRUSH) as HBRUSH);
+                    SetDCBrushColor(dc, previous);
+                }
             } else {
                 FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));
             }

@@ -5,9 +5,9 @@
 //! It is the specification the optimised layout must match exactly.
 
 use super::{
-    Align, Detail, Edges, Font, GridColumns, HeightSpec, Item, Justify, Leaf, Measure, Natural,
-    Placement, ScrollAxis, SizeSpec, Slot, Source, Stretch, TextId, distribute_flex_widths,
-    info_bar_metrics, justify_offsets, scale, switch_width,
+    Align, Detail, Edges, FILL_PROBE, Font, GridColumns, HeightSpec, Item, Justify, Leaf, Measure,
+    Natural, Placement, ScrollAxis, SizeSpec, Slot, Source, Stretch, TextId,
+    distribute_flex_widths, info_bar_metrics, justify_offsets, scale, share_heights, switch_width,
 };
 use crate::wire::Key;
 
@@ -160,7 +160,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 let (cw, ch) = child.map_or((0, 0), |child| {
                     self.layout(child, max_width, x, y, stretch, avail_height, placements)
                 });
-                let width = if stretch.width { max_width } else { cw };
+                let width = if stretch.width { max_width.max(cw) } else { cw };
                 let height = avail_height
                     .map_or(ch, |ah| ch.max(ah))
                     .max(stretch.min_height);
@@ -881,7 +881,8 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     });
                     return (max_width, height);
                 }
-                let label_height = self.label_height(key, font, leaf.label.as_deref(), max_width);
+                let fill_label_height = avail_height
+                    .map(|_| self.label_height(key, font, leaf.label.as_deref(), max_width));
                 let detail_height = match &leaf.detail {
                     Detail::None | Detail::InfoBar { .. } => 0,
                     Detail::Radio => self
@@ -895,9 +896,15 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     ) + self.dip(4))
                     .max(self.dip(22)),
                 };
-                let control_avail_h = avail_height.map(|ah| (ah - label_height).max(0));
+                let control_avail_h =
+                    avail_height.map(|ah| (ah - fill_label_height.unwrap_or(0)).max(0));
                 let (width, height) =
                     self.natural(key, &leaf, max_width, detail_height, control_avail_h);
+                // A label wraps at the width of the control it sits above.
+                let label_height = match fill_label_height {
+                    Some(height) if width == max_width => height,
+                    _ => self.label_height(key, font, leaf.label.as_deref(), width),
+                };
                 let note_height = leaf.civil.map_or(0, |civil| {
                     (self.measure.wrap_height(
                         TextId::new(key, Slot::Note),
@@ -978,7 +985,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     let count = i32::try_from(children.len()).unwrap_or(i32::MAX);
                     let raw_room = inner - spacing.saturating_mul((count - 1).max(0));
                     let mut has_vfill = false;
-                    let kinds: Vec<RowKind> = children
+                    let mut kinds: Vec<RowKind> = children
                         .iter()
                         .map(|&child| {
                             let item = source.item(child);
@@ -1000,15 +1007,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                             }
                         })
                         .collect();
-                    let spacer_count = kinds
-                        .iter()
-                        .filter(|kind| matches!(kind, RowKind::Spacer))
-                        .count() as i32;
-                    let control_flex_count = kinds
-                        .iter()
-                        .filter(|kind| matches!(kind, RowKind::ControlFlex { .. }))
-                        .count() as i32;
-                    let total_flex_count = spacer_count + control_flex_count;
                     let row_avail_h = if has_vfill {
                         avail_height.map(|ah| (ah - padding.vertical()).max(0))
                     } else {
@@ -1016,8 +1014,8 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     };
                     let preferred = children
                         .iter()
-                        .zip(&kinds)
-                        .map(|(&child, &kind)| {
+                        .zip(kinds.iter_mut())
+                        .map(|(&child, kind)| {
                             if !matches!(kind, RowKind::Fixed) {
                                 return 0;
                             }
@@ -1049,18 +1047,52 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                                     None
                                 };
                             let mut measured = Vec::new();
-                            self.layout(
-                                child,
-                                inner,
-                                0,
-                                0,
-                                Stretch::default(),
-                                child_ah,
-                                &mut measured,
-                            )
-                            .0
+                            let width = self
+                                .layout(
+                                    child,
+                                    inner,
+                                    0,
+                                    0,
+                                    Stretch::default(),
+                                    child_ah,
+                                    &mut measured,
+                                )
+                                .0;
+                            // A container that takes every width it is
+                            // given shares the leftover like a flex control.
+                            if width >= inner
+                                && !matches!(source.item(child), Item::Leaf(_))
+                                && self
+                                    .layout(
+                                        child,
+                                        FILL_PROBE,
+                                        0,
+                                        0,
+                                        Stretch::default(),
+                                        child_ah,
+                                        &mut measured,
+                                    )
+                                    .0
+                                    >= FILL_PROBE
+                            {
+                                *kind = RowKind::ControlFlex {
+                                    weight: 1,
+                                    wrapper: false,
+                                };
+                                return 0;
+                            }
+                            width
                         })
                         .collect::<Vec<_>>();
+                    let spacer_count = kinds
+                        .iter()
+                        .filter(|kind| matches!(kind, RowKind::Spacer))
+                        .count() as i32;
+                    let control_flex_count = kinds
+                        .iter()
+                        .filter(|kind| matches!(kind, RowKind::ControlFlex { .. }))
+                        .count() as i32;
+                    let total_flex_count = spacer_count + control_flex_count;
                     let fixed: i32 = preferred
                         .iter()
                         .zip(&kinds)
@@ -1276,18 +1308,29 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 }
             }
             let leftover_h = (inner_h - fixed_h - gaps).max(0);
-            for (&child, &w) in children.iter().zip(&vweights) {
-                if matches!(self.source.item(child), Item::Spacer) {
-                    let sh =
-                        ((i64::from(leftover_h) * i64::from(w)) / i64::from(total_vweight)) as i32;
-                    height = height.saturating_add(sh + spacing);
+            let spacers: Vec<bool> = children
+                .iter()
+                .map(|&child| matches!(self.source.item(child), Item::Spacer))
+                .collect();
+            let shares = share_heights(leftover_h, &vweights, &spacers, |index, share| {
+                let mut scratch = Vec::new();
+                self.layout(
+                    children[index],
+                    inner,
+                    0,
+                    0,
+                    Stretch::default(),
+                    Some(share),
+                    &mut scratch,
+                )
+                .1
+            });
+            for (position, (&child, &w)) in children.iter().zip(&vweights).enumerate() {
+                if spacers[position] {
+                    height = height.saturating_add(shares[position] + spacing);
                     continue;
                 }
-                let child_ah = if w > 0 {
-                    Some(((i64::from(leftover_h) * i64::from(w)) / i64::from(total_vweight)) as i32)
-                } else {
-                    None
-                };
+                let child_ah = (w > 0).then_some(shares[position]);
                 let stretch = Stretch {
                     width: align == Align::Stretch,
                     min_height: 0,

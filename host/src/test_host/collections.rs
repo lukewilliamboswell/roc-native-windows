@@ -246,6 +246,74 @@ fn one_cell_change_measures_one_cell() {
     ]);
 }
 
+// observatory: rewriting many cells of an auto column with a few
+// repeated values (a status, a date) measured every written cell.
+// Measured rewriting 200 cells cycling three strings: 200 texts beyond
+// a re-sync. Budget: one per distinct string.
+#[test]
+fn repeated_cell_values_are_measured_once() {
+    const VALUES: [&str; 3] = ["Pending", "Shipped", "Delivered"];
+    let mut list = Report::default();
+    let mut host = mount(|c, ids| list = report(c, ids, "ui-list-view", 200, 3));
+    host.apply(|c| {
+        for (row, texts) in list.texts.iter().enumerate() {
+            c.set_text(texts[1], VALUES[row % 3]);
+        }
+    });
+    let base = host.resync().get(Op::MeasureText);
+    let work = host.apply(|c| {
+        for (row, texts) in list.texts.iter().enumerate() {
+            c.set_text(texts[1], VALUES[(row + 1) % 3]);
+        }
+    });
+    let extra = work.get(Op::MeasureText).saturating_sub(base);
+    assert!(
+        extra <= 3,
+        "measured {extra} texts beyond a re-sync\n{work}"
+    );
+    work.at_most(&[
+        (Op::ListSetText, 200),
+        (Op::ListInsert, 0),
+        (Op::ListDelete, 0),
+    ]);
+}
+
+// observatory: hundreds of cell rewrites with a few inserts never
+// suspended redraw, because only inserts and deletes counted towards a
+// bulk change, so each LVM_SETITEMTEXTW repainted its row. Measured
+// with 150x3, every cell rewritten and five rows inserted: set-redraw=0.
+// Budget: redraw off and on once, one whole invalidation and no
+// per-row invalidation.
+#[test]
+fn many_cell_rewrites_suspend_redraw() {
+    let mut list = Report::default();
+    let mut ids = Ids::default();
+    let mut host = mount(|c, more| {
+        list = report(c, more, "ui-list-view", 150, 3);
+        ids = Ids(more.0);
+    });
+    let work = host.apply(|c| {
+        for (row, texts) in list.texts.iter().enumerate() {
+            for (column, &text) in texts.iter().enumerate() {
+                c.set_text(text, &format!("Rewritten {row} {column}"));
+            }
+        }
+        for extra in 0..5 {
+            let (row, _) = report_row(c, &mut ids, list.id, false, 900 + extra, 3);
+            c.attr(row, "list-key", Some(&format!("new{extra}")))
+                .move_before(row, list.rows[extra * 20]);
+        }
+    });
+    work.at_most(&[(Op::ListInsert, 5), (Op::ListDelete, 0)]);
+    assert!(work.get(Op::ListSetText) >= 450, "{work}");
+    let redraws = messages_to(&host, Op::SetRedraw, list.id);
+    assert_eq!(redraws, 2, "redraw was toggled {redraws} times\n{work}");
+    let partial = messages_to(&host, Op::InvalidateRect, list.id);
+    assert_eq!(partial, 0, "{work}");
+    let whole = messages_to(&host, Op::Invalidate, list.id);
+    assert!(whole <= 1, "the list was invalidated {whole} times\n{work}");
+}
+
 // data-2: remounting a row with the same key and text re-measured
 // everything, because row equality included the wire mount keys.
 // Measured with 400x3: 1203 texts beyond a re-sync. Budget: none.
@@ -313,6 +381,24 @@ fn inserting_one_row_inserts_one_row() {
         (Op::ListDelete, 0),
         (Op::ListSetText, 2),
     ]);
+}
+
+// observatory: a bulk option change turns redraw off and on once, and
+// a small one leaves it alone.
+#[test]
+fn bulk_option_edits_suspend_redraw_once() {
+    let mut options = (0, Vec::new());
+    let mut host = mount(|c, ids| options = choices(c, ids, "ui-combo-box", 40));
+    host.apply(|c| {
+        for (index, &node) in options.1.iter().enumerate() {
+            c.attr(node, "label", Some(&format!("Renamed {index}")));
+        }
+    });
+    assert_eq!(messages_to(&host, Op::SetRedraw, options.0), 2);
+    host.apply(|c| {
+        c.attr(options.1[3], "label", Some("Once more"));
+    });
+    assert_eq!(messages_to(&host, Op::SetRedraw, options.0), 0);
 }
 
 // data-7: moving the first option to the end deleted and re-inserted
@@ -405,6 +491,79 @@ fn one_tree_label_reads_one_node() {
         (Op::TreeEdit, 1),
         (Op::CollectionScan, 0),
     ]);
+}
+
+// A tree node's icon changes only its own item: one tree-read and one
+// TVM_SETITEM, plus attaching the tree's image list for its first icon
+// and detaching it with its last. Its label, the accessible name, stays.
+#[test]
+fn one_tree_icon_reads_one_node_and_edits_one_item() {
+    use windows_sys::Win32::UI::Controls::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let mut branches = (0, Vec::new());
+    let mut host = mount(|c, ids| branches = tree(c, ids, 200));
+    host.surface_mut().set_assets(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("starter")
+            .join("assets"),
+    );
+    let hwnd = host.handle(branches.0);
+    // SAFETY: Plain queries of the live tree.
+    let item = (0..120).fold(
+        unsafe { SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) },
+        |item, _| unsafe { SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_NEXT as usize, item) },
+    );
+    let native = || {
+        let mut buffer = [0u16; 64];
+        let mut native = TVITEMW {
+            mask: TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
+            hItem: item,
+            pszText: buffer.as_mut_ptr(),
+            cchTextMax: buffer.len() as i32,
+            ..TVITEMW::default()
+        };
+        // SAFETY: The tree writes within the buffer the item describes.
+        unsafe {
+            SendMessageW(hwnd, TVM_GETITEMW, 0, &mut native as *mut _ as isize);
+            let list = SendMessageW(hwnd, TVM_GETIMAGELIST, TVSIL_NORMAL as usize, 0);
+            let length = buffer.iter().position(|&unit| unit == 0).unwrap();
+            assert_eq!(native.iImage, native.iSelectedImage);
+            (
+                String::from_utf16_lossy(&buffer[..length]),
+                native.iImage,
+                list != 0,
+            )
+        }
+    };
+    let glyph_slot = if crate::style::native::icon_font_family().is_some() {
+        2
+    } else {
+        0
+    };
+    for (icon, edits, image, attached) in [
+        ("reading-list.ico", 2, 1, true),
+        ("glyph:E8B7", 1, glyph_slot, true),
+        ("reading-list.ico", 1, 1, true),
+        ("", 2, 0, false),
+    ] {
+        let work = host.apply(|c| {
+            c.attr(branches.1[120], "command-icon", Some(icon));
+        });
+        work.at_most(&[
+            (Op::TreeRead, 1),
+            (Op::TreeEdit, edits),
+            (Op::CollectionScan, 0),
+            (Op::IconDecode, 1),
+        ]);
+        assert_eq!(
+            native(),
+            ("Node b120".into(), image, attached),
+            "{icon:?}\n{work}"
+        );
+    }
 }
 
 /// A radio group with `n` radios, each with an `enabled` attribute.
@@ -1411,6 +1570,128 @@ fn one_cell_change_does_constant_collection_work() {
     ]);
 }
 
+// budget sentry: one option or tree node inserted, removed or moved
+// flattened the whole collection and compared it end to end with the
+// old one. Seen in a real app with ~255 items: collection-scan=514 for
+// 11 changed nodes. Budget: a structural edit scans the items it
+// touched and their nearest unchanged neighbours, at every size.
+#[test]
+fn structural_edits_scan_only_what_changed() {
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        Options,
+        Tree,
+        Rows,
+    }
+    let measure = |shape: Shape, n: usize| {
+        let mut items = Vec::new();
+        let mut owner = 0;
+        let mut ids = Ids::default();
+        let mut host = mount(|c, more| {
+            match shape {
+                Shape::Options => (owner, items) = choices(c, more, "ui-list-box", n),
+                Shape::Tree => (owner, items) = tree(c, more, n / 2),
+                Shape::Rows => {
+                    let list = report(c, more, "ui-list-view", n, 2);
+                    (owner, items) = (list.id, list.rows);
+                }
+            }
+            ids = Ids(more.0 + 100_000);
+        });
+        let mut total = 0;
+        // An insert in the middle.
+        total += host
+            .apply(|c| {
+                let node = ids.next();
+                match shape {
+                    Shape::Options => {
+                        c.element(node, owner, items[n / 2], "ui-choice")
+                            .attr(node, "key", Some("new"))
+                            .attr(node, "label", Some("New"));
+                    }
+                    Shape::Tree => {
+                        c.element(node, owner, items[n / 4], "ui-tree-node")
+                            .attr(node, "key", Some("new"))
+                            .attr(node, "label", Some("New"))
+                            .attr(node, "parent", Some(""))
+                            .attr(node, "expanded", Some("false"));
+                    }
+                    Shape::Rows => {
+                        let (row, _) = report_row(c, &mut ids, owner, false, 999, 2);
+                        c.attr(row, "list-key", Some("new"))
+                            .move_before(row, items[n / 2]);
+                    }
+                }
+            })
+            .get(Op::CollectionScan);
+        // A removal elsewhere: a leaf, so the tree keeps its shape.
+        let doomed = match shape {
+            Shape::Tree => items[n / 8] + 1,
+            _ => items[n / 4],
+        };
+        total += host
+            .apply(|c| {
+                c.remove(doomed);
+            })
+            .get(Op::CollectionScan);
+        // A move: a late item before an early one, or in the tree a
+        // branch before the leaf of the branch above it.
+        let (moved, before) = match shape {
+            Shape::Tree => (items[n / 4], items[n / 4 - 1] + 1),
+            _ => (items[3 * n / 4], items[n / 8]),
+        };
+        total += host
+            .apply(|c| {
+                c.move_before(moved, before);
+            })
+            .get(Op::CollectionScan);
+        total
+    };
+    for shape in [Shape::Options, Shape::Tree, Shape::Rows] {
+        let points = crate::oracle::scale::assert_scales(
+            &format!("{shape:?}: one insert, removal and move: collection-scan"),
+            400,
+            crate::oracle::scale::CONSTANT,
+            |n| measure(shape, n),
+        );
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
+            eprintln!("{shape:?}: collection-scan {points:?}");
+        }
+    }
+}
+
+// A run of new rows must not place each row by walking back over every
+// new row before it, which would scan 1,325 nodes for 50 rows. Budget:
+// a step or two per new row, so a run of n / 8 grows linearly with n.
+#[test]
+fn a_run_of_inserts_scans_each_once() {
+    let measure = |n: usize| {
+        let mut list = Report::default();
+        let mut ids = Ids::default();
+        let mut host = mount(|c, more| {
+            list = report(c, more, "ui-list-view", n, 2);
+            ids = Ids(more.0 + 100_000);
+        });
+        host.apply(|c| {
+            for row in 0..n / 8 {
+                let (node, _) = report_row(c, &mut ids, list.id, false, n + row, 2);
+                c.attr(node, "list-key", Some(&format!("new{row}")))
+                    .move_before(node, list.rows[n / 2]);
+            }
+        })
+        .get(Op::CollectionScan)
+    };
+    let points = crate::oracle::scale::assert_scales(
+        "a run of n / 8 inserts: collection-scan",
+        400,
+        crate::oracle::scale::LINEAR,
+        measure,
+    );
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
+        eprintln!("run of inserts: collection-scan {points:?}");
+    }
+}
+
 /// One mounted row of a random report: its element, key, cell and
 /// text elements, texts and feedback.
 #[derive(Clone)]
@@ -1902,86 +2183,119 @@ fn random_option_edits_match_a_fresh_mount() {
     }
 }
 
+// Each case: the rows, whether they overflow the list so it shows a
+// vertical scroll bar, and whether the list is added to a shown window.
+// A list held hidden through the arrange that first shows it has not
+// fitted its scroll bars when its columns are laid out, so the client
+// width they fill is worked out, not read from the window.
 #[test]
 fn flex_columns_fill_exact_client_width_on_list_view_and_data_grid() {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::Controls::LVM_GETCOLUMNWIDTH;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetClientRect, GetWindowLongPtrW, SendMessageW, WS_VSCROLL,
+    };
+
+    fn table(c: &mut Commands, ids: &mut Ids, tag: &str, rows: u32) -> u32 {
+        let grid = tag == "ui-data-grid";
+        let table_id = ids.next();
+        c.element(table_id, STACK, 0, tag)
+            .attr(table_id, "label", Some("Tasks"))
+            .attr(table_id, "visible-rows", Some("4"));
+        for (key, heading, width) in [
+            ("id", "ID", "80"),
+            ("title", "Title", "fill:2"),
+            ("status", "Status", "fill"),
+        ] {
+            let col = ids.next();
+            c.element(col, table_id, 0, "ui-list-column")
+                .attr(col, "list-key", Some(key))
+                .attr(col, "list-width", Some(width))
+                .text(ids.next(), col, 0, heading);
+        }
+        for row in 0..rows {
+            let row_node = ids.next();
+            c.element(
+                row_node,
+                table_id,
+                0,
+                if grid { "ui-grid-row" } else { "ui-list-row" },
+            );
+            if !grid {
+                c.attr(row_node, "list-key", Some(&format!("r{row}")));
+            }
+            for (key, value) in [
+                ("id", format!("#{row}")),
+                ("title", format!("Task {row}")),
+                ("status", "Active".into()),
+            ] {
+                let cell = ids.next();
+                c.element(
+                    cell,
+                    row_node,
+                    0,
+                    if grid { "ui-grid-cell" } else { "ui-list-cell" },
+                )
+                .attr(cell, "list-key", Some(key))
+                .text(ids.next(), cell, 0, &value);
+            }
+        }
+        table_id
+    }
 
     for tag in ["ui-list-view", "ui-data-grid"] {
-        let grid = tag == "ui-data-grid";
-        let mut table_id = 0;
-        let mut host = mount(|c, ids| {
-            table_id = ids.next();
-            c.element(table_id, STACK, 0, tag)
-                .attr(table_id, "label", Some("Tasks"));
-            for (key, heading, width) in [
-                ("id", "ID", "80"),
-                ("title", "Title", "fill:2"),
-                ("status", "Status", "fill"),
-            ] {
-                let col = ids.next();
-                c.element(col, table_id, 0, "ui-list-column")
-                    .attr(col, "list-key", Some(key))
-                    .attr(col, "list-width", Some(width))
-                    .text(ids.next(), col, 0, heading);
-            }
-            for row in 0..3 {
-                let row_node = ids.next();
-                c.element(
-                    row_node,
-                    table_id,
-                    0,
-                    if grid { "ui-grid-row" } else { "ui-list-row" },
-                );
-                if !grid {
-                    c.attr(row_node, "list-key", Some(&format!("r{row}")));
-                }
-                for (key, value) in [
-                    ("id", format!("#{row}")),
-                    ("title", format!("Task {row}")),
-                    ("status", "Active".into()),
-                ] {
-                    let cell = ids.next();
-                    c.element(
-                        cell,
-                        row_node,
-                        0,
-                        if grid { "ui-grid-cell" } else { "ui-list-cell" },
-                    )
-                    .attr(cell, "list-key", Some(key))
-                    .text(ids.next(), cell, 0, &value);
-                }
-            }
-        });
-        let hwnd = host.handle(table_id);
-        let mut client = RECT::default();
-        // SAFETY: Plain read-only queries against a live ListView on this thread.
-        let widths: Vec<i32> = unsafe {
-            GetClientRect(hwnd, &mut client);
-            (0..3)
-                .map(|col| SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, col, 0) as i32)
-                .collect()
-        };
-        let client_w = client.right - client.left;
-        assert!(
-            client_w > 200,
-            "{tag}: expected arranged width > 200, got {client_w}"
-        );
-        assert_eq!(
-            widths.iter().sum::<i32>(),
-            client_w,
-            "{tag}: columns {widths:?} must fill client width {client_w} with zero stub"
-        );
-        assert!(
-            widths[1] > widths[2],
-            "{tag}: Weighted(2) column ({}) should be wider than Fill(1) ({})",
-            widths[1],
-            widths[2]
-        );
-        // Unchanged resync sends zero column-width messages.
-        let work = host.resync();
-        assert_eq!(messages_to(&host, Op::ListMessage, table_id), 0, "{work}");
+        for (rows, overflow, shown) in [(3, false, false), (30, true, false), (30, true, true)] {
+            let case = format!(
+                "{tag} with {rows} rows{}",
+                if shown { ", shown" } else { "" }
+            );
+            let mut table_id = 0;
+            let mut host = if shown {
+                let mut host = mount(|_, _| {});
+                host.show();
+                host.apply(|c| table_id = table(c, &mut Ids(100), tag, rows));
+                host
+            } else {
+                mount(|c, ids| table_id = table(c, ids, tag, rows))
+            };
+            host.pump();
+            let hwnd = host.handle(table_id);
+            let mut client = RECT::default();
+            // SAFETY: Plain read-only queries against a live ListView on this thread.
+            let (widths, scrolls): (Vec<i32>, bool) = unsafe {
+                GetClientRect(hwnd, &mut client);
+                (
+                    (0..3)
+                        .map(|col| SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, col, 0) as i32)
+                        .collect(),
+                    GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VSCROLL != 0,
+                )
+            };
+            assert_eq!(scrolls, overflow, "{case}: vertical scroll bar");
+            let client_w = client.right - client.left;
+            assert!(
+                client_w > 200,
+                "{case}: expected arranged width > 200, got {client_w}"
+            );
+            assert_eq!(
+                widths.iter().sum::<i32>(),
+                client_w,
+                "{case}: columns {widths:?} must fill client width {client_w} with zero stub"
+            );
+            assert!(
+                widths[1] > widths[2],
+                "{case}: Weighted(2) column ({}) should be wider than Fill(1) ({})",
+                widths[1],
+                widths[2]
+            );
+            // Unchanged resync sends zero column-width messages.
+            let work = host.resync();
+            assert_eq!(
+                messages_to(&host, Op::ListMessage, table_id),
+                0,
+                "{case}: {work}"
+            );
+        }
     }
 }
 

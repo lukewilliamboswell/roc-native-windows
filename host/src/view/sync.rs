@@ -93,6 +93,16 @@ impl Surface {
             if let Some(styled) = styled.as_deref_mut() {
                 styled.insert(key);
             }
+            let kind = self.views[&key].kind;
+            if kind == Control::Tabs {
+                if let Some(page) = layout_bridge::tab_panel(tree, node) {
+                    self.style_node(tree, page, background, styled.as_deref_mut())?;
+                }
+                return Ok(());
+            }
+            if kind.owns_subtree() {
+                return Ok(());
+            }
         }
         for &child in &node.children {
             self.style_node(tree, child, background, styled.as_deref_mut())?;
@@ -134,10 +144,11 @@ impl Surface {
                     let (surface, border, radius) = panel_style(node);
                     if surface != PanelSurface::Transparent {
                         let outer = self.inherited_background(tree, parent);
-                        return self
+                        let fill = self
                             .palette
                             .panel(outer, surface, border, radius)
                             .background;
+                        return self.cards.fill(parent).unwrap_or(fill);
                     }
                 } else if view.kind == Control::Expander {
                     let outer = self.inherited_background(tree, parent);
@@ -157,6 +168,14 @@ impl Surface {
             if view.kind == Control::Panel {
                 let (surface, border, radius) = panel_style(node);
                 let panel = self.palette.panel(background, surface, border, radius);
+                let panel = self.cards.style(
+                    key,
+                    view.handle,
+                    node,
+                    surface,
+                    panel,
+                    self.palette.high_contrast(),
+                )?;
                 background = panel.background;
                 view.surface_color = Some(background);
                 view.paint(panel)?;
@@ -231,7 +250,7 @@ impl Surface {
                 shader.set_background(background);
             }
             let fill = if view.kind.is_field() {
-                self.palette.field()
+                self.palette.field_on(background)
             } else {
                 background
             };
@@ -376,28 +395,54 @@ impl Surface {
     /// first sync, when its content root changes, in the spec verify
     /// mode's fresh twins, in the differential tests, and for every batch
     /// under `ROC_WINDOWS_FULL_SYNC=1`.
-    pub(crate) fn sync(
+    pub(crate) fn sync_guarded(
         &mut self,
         tree: &Tree,
         wrapper: WindowDeclaration<'_>,
         scopes: &BTreeMap<Key, Key>,
         owner: Key,
         appearance: Appearance,
+        native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<()> {
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
         let focus = self.snapshot_focus();
         self.content = wrapper.content;
         self.set_appearance(appearance)?;
+        self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
         self.sync_status(wrapper.status)?;
+        let doomed: Vec<Key> = self
+            .views
+            .keys()
+            .copied()
+            .filter(|key| !owns(key))
+            .collect();
+        let suspended = self.suspend_redraw(&doomed);
         self.prune(owns);
         self.prints.clear();
-        self.sync_node(tree, self.content, None)?;
-        self.restyle(tree)?;
+        let held = native::RedrawHold::begin();
+        {
+            let _span = work::span(work::Span::SyncView);
+            self.sync_node(tree, self.content, None, native_dirty)?;
+        }
+        {
+            let _span = work::span(work::Span::Style);
+            self.restyle(tree)?;
+        }
         self.check_default_button()?;
         self.raster_changes.clear();
         self.mounted = true;
+        {
+            let _span = work::span(work::Span::Ground);
+            self.prepare_ground(true);
+        }
         self.arrange(tree)?;
+        drop(held);
+        {
+            let _span = work::span(work::Span::Ground);
+            self.sync_ground()?;
+        }
+        drop(suspended);
         if let Some(focus) = focus {
             let reveal = focus.was_in_view;
             self.restore_focus(focus);
@@ -423,7 +468,8 @@ impl Surface {
     ///
     /// `sync` is the reference: both give the same native state. Returns
     /// whether the window's set of views may have changed.
-    pub(crate) fn sync_changed(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_changed_guarded(
         &mut self,
         tree: &Tree,
         wrapper: WindowDeclaration<'_>,
@@ -431,9 +477,10 @@ impl Surface {
         owner: Key,
         appearance: Appearance,
         changes: &Changes,
+        native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<bool> {
         if !self.mounted || wrapper.content != self.content {
-            self.sync(tree, wrapper, scopes, owner, appearance)?;
+            self.sync_guarded(tree, wrapper, scopes, owner, appearance, native_dirty)?;
             return Ok(true);
         }
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
@@ -445,18 +492,36 @@ impl Surface {
             None
         };
         let (restyle, font_relayout) = self.set_appearance(appearance)?;
+        self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
         let status = self.sync_status(wrapper.status)?;
+        let doomed: Vec<Key> = changes
+            .removed
+            .iter()
+            .copied()
+            .filter(|key| self.views.contains_key(key))
+            .collect();
+        let mut suspended = self.suspend_redraw(&doomed);
         if !changes.removed.is_empty() {
-            if changes.removed.len() * 4 < self.views.len() {
-                self.prune_removed(&changes.removed);
+            if !doomed.is_empty() {
+                if doomed.len() * 4 < self.views.len() {
+                    self.prune_removed(&doomed);
+                } else {
+                    self.prune(owns);
+                }
+            }
+            if !self.raster_inputs.is_empty() {
+                for &key in &changes.removed {
+                    self.raster_inputs.remove(&key);
+                }
+            }
+            if changes.removed.len() * 4 < self.prints.len() {
                 for &key in &changes.removed {
                     self.prints.remove(&key);
                     self.layout_memo.remove(key);
                     self.text_cache.remove(key);
                 }
             } else {
-                self.prune(owns);
                 self.prints.retain(|&key, _| tree.contains(key));
                 self.layout_memo.retain(|key| tree.contains(key));
                 self.text_cache.retain(|key| tree.contains(key));
@@ -486,6 +551,22 @@ impl Surface {
                         delta.changed.push(*key);
                     }
                 }
+            }
+        }
+        // A collection whose children changed places what moved, came and
+        // went by those nodes alone, instead of flattening every item.
+        for key in &changes.moved {
+            if owns(key)
+                && let Some((target, _)) = self.sync_target(tree, *key)
+                && let Some(delta) = deltas.get_mut(&target)
+            {
+                delta.moved.push(*key);
+            }
+        }
+        let removed: std::rc::Rc<[Key]> = changes.removed.as_slice().into();
+        for delta in deltas.values_mut() {
+            if !delta.structure.is_empty() {
+                delta.removed = removed.clone();
             }
         }
         // A raster shows in its image, or is a shader's input.
@@ -519,47 +600,76 @@ impl Surface {
         let epoch = native::font_epoch();
         let mut moved = Vec::new();
         let mut default_button = false;
-        for &(target, tab_owner) in &targets {
-            let (_, collection) = self.sync_view(tree, target, tab_owner, deltas.get(&target))?;
-            let Some(view) = self.views.get(&target) else {
-                if self.remember_print(tree, target) {
+        let mut may_have_new_hwnds = status == StatusChange::Presence;
+        // A collection that suspends its painting for a bulk edit stays
+        // suspended until it is placed, and repaints once.
+        let held = native::RedrawHold::begin();
+        {
+            let _span = work::span(work::Span::SyncView);
+            for &(target, tab_owner) in &targets {
+                let existed = self.views.contains_key(&target);
+                let (_, collection) =
+                    self.sync_view(tree, target, tab_owner, deltas.get(&target), native_dirty)?;
+                let Some(view) = self.views.get(&target) else {
+                    if self.remember_print(tree, target) {
+                        moved.push(target);
+                    }
+                    continue;
+                };
+                if !existed
+                    || matches!(
+                        view.kind,
+                        Control::RadioGroup
+                            | Control::InfoBar
+                            | Control::Expander
+                            | Control::SearchBox
+                            | Control::DatePicker
+                            | Control::TimePicker
+                    )
+                {
+                    may_have_new_hwnds = true;
+                }
+                default_button |= view.props.window_default;
+                if view.kind == Control::Image {
+                    pictures.insert(target);
+                }
+                // A collection is measured from its native control (row and
+                // header heights, tab pages, toolbar rows) and places its radio
+                // buttons, so one that read its rows again lays out again.
+                if self.remember_print(tree, target) || collection {
                     moved.push(target);
                 }
-                continue;
-            };
-            default_button |= view.props.window_default;
-            if view.kind == Control::Image {
-                pictures.insert(target);
-            }
-            // A collection is measured from its native control (row and
-            // header heights, tab pages, toolbar rows) and places its radio
-            // buttons, so one that read its rows again lays out again.
-            if self.remember_print(tree, target) || collection {
-                moved.push(target);
             }
         }
         // A packaged font resolved during the sync can reuse a handle.
         let relayout =
             font_relayout || status == StatusChange::Presence || native::font_epoch() != epoch;
 
-        if restyle {
-            self.restyle(tree)?;
-        } else {
-            if status == StatusChange::Presence {
-                self.style_status();
-            }
-            // A panel whose background changed restyles its subtree, so
-            // the targets inside it, such as a remounted panel's children,
-            // need no second visit.
-            let mut styled = HashSet::new();
-            for &(target, _) in &targets {
-                if !styled.contains(&target) {
-                    self.style_one(tree, target, &mut styled)?;
+        {
+            let _span = work::span(work::Span::Style);
+            if restyle {
+                self.restyle(tree)?;
+            } else {
+                if status == StatusChange::Presence {
+                    self.style_status();
+                }
+                // A panel whose background changed restyles its subtree, so
+                // the targets inside it, such as a remounted panel's children,
+                // need no second visit.
+                let mut styled = HashSet::new();
+                for &(target, _) in &targets {
+                    if !styled.contains(&target) {
+                        self.style_one(tree, target, &mut styled)?;
+                    }
                 }
             }
         }
         if default_button {
             self.check_default_button()?;
+        }
+        {
+            let _span = work::span(work::Span::Ground);
+            self.prepare_ground(may_have_new_hwnds);
         }
 
         if relayout || !moved.is_empty() {
@@ -574,12 +684,19 @@ impl Surface {
             for key in self.place(tree)? {
                 pictures.remove(&key);
             }
+            suspended = None;
             if focus.is_none() {
                 self.reveal_focus(tree, was_in_view)?;
             }
         } else if status == StatusChange::Parts {
             self.arrange_status()?;
         }
+        drop(held);
+        {
+            let _span = work::span(work::Span::Ground);
+            self.sync_ground()?;
+        }
+        drop(suspended);
         for key in pictures {
             self.refresh_picture(tree, key)?;
         }
@@ -720,8 +837,41 @@ impl Surface {
         Ok(())
     }
 
+    /// Get the window ready for a sync that destroys the controls of
+    /// `doomed`. `DestroyWindow` hides a visible window with a move that
+    /// erases its parent at once, so the sync never destroys a shown one:
+    ///
+    /// - From `BULK_DESTROY` controls, stop painting the window, so they
+    ///   go and the rest move with no erase at all. Dropping the guard
+    ///   resumes painting and invalidates the whole window once.
+    /// - Below that, hide them first with deferred erasing, in one
+    ///   batch per parent, and return `None`.
+    ///
+    /// A window that is not shown needs neither. It must not be
+    /// suspended either: Windows clears `WS_VISIBLE` while redraw is off
+    /// and sets it on resume, which would show a hidden window.
+    fn suspend_redraw(&self, doomed: &[Key]) -> Option<SuspendedRedraw> {
+        // SAFETY: The surface window is live on this thread.
+        if doomed.is_empty() || unsafe { IsWindowVisible(self.window) } == 0 {
+            return None;
+        }
+        if doomed.len() >= BULK_DESTROY {
+            native::set_redraw(self.window, false);
+            return Some(SuspendedRedraw(self.window));
+        }
+        let mut hidden = Vec::new();
+        for key in doomed {
+            if let Some(view) = self.views.get(key) {
+                view.hidden_parts(&mut hidden);
+            }
+        }
+        native::hide(&hidden);
+        None
+    }
+
     /// Drop the views of nodes this window no longer owns.
     fn prune(&mut self, owns: impl Fn(&Key) -> bool) {
+        let _span = work::span(work::Span::Prune);
         self.raster_inputs.retain(|key, _| owns(key));
         self.views.retain(|key, view| {
             if owns(key) {
@@ -755,6 +905,7 @@ impl Surface {
 
     /// Drop only the removed keys in O(R).
     fn prune_removed(&mut self, removed: &[Key]) {
+        let _span = work::span(work::Span::Prune);
         for &key in removed {
             self.raster_inputs.remove(&key);
             if let Some(view) = self.views.remove(&key) {
@@ -888,18 +1039,24 @@ impl Surface {
     }
     /// The full walk: sync `key` and everything below it that the content
     /// shows, recording each node's layout fingerprint.
-    fn sync_node(&mut self, tree: &Tree, key: Key, tab_owner: Option<Key>) -> Result<()> {
-        let (below, _) = self.sync_view(tree, key, tab_owner, None)?;
+    fn sync_node(
+        &mut self,
+        tree: &Tree,
+        key: Key,
+        tab_owner: Option<Key>,
+        native_dirty: &BTreeMap<Key, u64>,
+    ) -> Result<()> {
+        let (below, _) = self.sync_view(tree, key, tab_owner, None, native_dirty)?;
         if matches!(tree.node(key).kind, Kind::Element(_)) {
             self.remember_print(tree, key);
         }
         match below {
             Below::Children => {
                 for &child in &tree.node(key).children {
-                    self.sync_node(tree, child, tab_owner)?;
+                    self.sync_node(tree, child, tab_owner, native_dirty)?;
                 }
             }
-            Below::Page(panel) => self.sync_node(tree, panel, Some(key))?,
+            Below::Page(panel) => self.sync_node(tree, panel, Some(key), native_dirty)?,
             Below::Nothing => {}
         }
         Ok(())
@@ -932,6 +1089,7 @@ impl Surface {
         key: Key,
         tab_owner: Option<Key>,
         delta: Option<&Delta>,
+        native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<(Below, bool)> {
         work::count(Op::SyncVisit);
         let node = tree.node(key);
@@ -1048,6 +1206,7 @@ impl Surface {
                     let icon_font = self.fonts.icon(icon_size).unwrap_or(null_mut());
                     view.set_text_font(icon_font);
                 }
+                let is_dirty = !created && native_dirty.contains_key(&key);
                 view.update(
                     parent,
                     self.font,
@@ -1081,6 +1240,7 @@ impl Surface {
                         tabular: node.attr("text-numerals") == Some("tabular"),
                         icon_size,
                     },
+                    is_dirty,
                 )?;
                 if view.props.window_default {
                     self.default_buttons.insert(key);
@@ -1120,7 +1280,9 @@ impl Surface {
                     }
                 }
                 if let Some(expander) = &mut view.expander {
-                    expander.expanded = node.attr("expanded").is_some_and(enabled_flag);
+                    if !is_dirty {
+                        expander.expanded = node.attr("expanded").is_some_and(enabled_flag);
+                    }
                     let subtitle = node.attr("subtitle").unwrap_or("");
                     if expander.subtitle != subtitle {
                         expander.subtitle.clear();
@@ -1158,7 +1320,7 @@ impl Surface {
                     surface_input::attach(view.handle, keys)?;
                     view.input_attached = true;
                 }
-                if kind == Control::Slider {
+                if kind == Control::Slider && !is_dirty {
                     view.slider.sync(view.handle, node)?;
                 }
                 if let (Some(shader), Some(inputs)) = (&mut view.shader, shader_inputs) {
@@ -1193,6 +1355,10 @@ impl Surface {
                 } else {
                     Below::Nothing
                 };
+                if is_dirty && kind != Control::Toolbar {
+                    view.collection_synced = None;
+                    return Ok((below, false));
+                }
                 let stamp = (
                     node.subtree_revision(),
                     self.font as usize,
@@ -1207,7 +1373,17 @@ impl Surface {
                 let delta = delta.filter(|_| view.collection_synced.is_some());
                 view.collection_synced = None;
                 if kind == Control::TreeView {
-                    view.tree.sync(view.handle, tree, key, delta)?;
+                    view.tree.sync(
+                        view.handle,
+                        tree,
+                        key,
+                        delta,
+                        crate::controls::tree_view::IconContext {
+                            assets: &self.assets,
+                            dpi: self.dpi,
+                            icon_font: self.fonts.icon(16),
+                        },
+                    )?;
                 } else if kind.is_choice() {
                     if kind == Control::RadioGroup {
                         for &radio in view.choices.radios() {
@@ -1294,6 +1470,30 @@ fn panel_style(node: &Node) -> (PanelSurface, PanelBorder, u16) {
         .unwrap_or(0)
         .clamp(0, 256) as u16;
     (surface, border, radius)
+}
+
+/// How many controls a sync must destroy before it suspends painting.
+/// Below it, each doomed control is hidden first with deferred erasing,
+/// one `SetWindowPos` of about 0.1 to 0.2 ms in a debug test build, so
+/// 32 cost a few milliseconds. Suspending costs nothing in the sync, but
+/// afterwards every control in the window repaints, not only the ones
+/// the sync touched, and while painting is off the window has no
+/// `WS_VISIBLE` and so takes no clicks. A sync that destroys a few dozen
+/// controls usually rebuilds most of a page, where that repaint is due
+/// anyway. Removing 200 panels from a shown window took 146 ms before
+/// (16 synchronous erases) and 95 ms suspended (none), and the
+/// observatory saw syncs spend 45 to 72 ms in 149 such erases.
+const BULK_DESTROY: usize = 32;
+
+/// Painting suspended on a surface window; dropping it resumes painting
+/// and invalidates every child once, for `WM_PAINT` to repaint.
+pub(super) struct SuspendedRedraw(HWND);
+
+impl Drop for SuspendedRedraw {
+    fn drop(&mut self) {
+        native::set_redraw(self.0, true);
+        native::redraw_bulk(self.0);
+    }
 }
 
 /// Record a control's `WM_CTLCOLOR*` colors and, when they change, switch

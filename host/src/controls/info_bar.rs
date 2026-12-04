@@ -248,15 +248,10 @@ impl InfoBarView {
         }
     }
 
-    pub(crate) fn hide(&self) {
-        for hwnd in [self.action, self.dismiss].into_iter().flatten() {
-            // SAFETY: Auxiliary button HWNDs belong to this view on this UI thread.
-            unsafe {
-                if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-            }
-        }
+    /// The windows to hide with the view; `native::hide` skips any
+    /// already hidden and batches the rest.
+    pub(crate) fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
+        hidden.extend([self.action, self.dismiss].into_iter().flatten());
     }
 
     pub(crate) fn is_action(&self, hwnd: HWND) -> bool {
@@ -321,6 +316,7 @@ unsafe extern "system" fn info_bar_proc(
             WM_ERASEBKGND => return 1,
             WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
             WM_PAINT => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 let state = &*(data as *const PaintState);

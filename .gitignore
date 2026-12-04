@@ -12,3 +12,4 @@
 /tests/native-input/build/
 .zig-cache/
 .claude/
+/host/proptest-regressions/

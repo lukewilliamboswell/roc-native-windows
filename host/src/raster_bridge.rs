@@ -191,6 +191,7 @@ impl Bridge {
             self.assets.retain(|key, _| tree.contains(*key));
             self.pending.retain(|job, _| tree.contains(job.key()));
             self.pending_bytes = self.pending.values().map(|(_, bytes)| bytes).sum();
+            self.note_backlog();
         }
         self.synced = Some((tree.removed_revision(), tree.revision()));
 
@@ -329,6 +330,7 @@ impl Bridge {
         }
         self.pending.insert(job, (self.revision, bytes));
         self.pending_bytes += bytes;
+        self.note_backlog();
         self.worker
             .as_ref()
             .unwrap()
@@ -342,7 +344,17 @@ impl Bridge {
     fn unpend(&mut self, job: Job) -> Option<u64> {
         let (revision, bytes) = self.pending.remove(&job)?;
         self.pending_bytes -= bytes;
+        self.note_backlog();
         Some(revision)
+    }
+
+    /// Publish the pending job count for the observatory's samples.
+    #[inline]
+    fn note_backlog(&self) {
+        crate::observe::GAUGES.raster_backlog.store(
+            self.pending.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Take the images of every batch the worker has finished. The jobs
@@ -536,9 +548,18 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
     // The weak source keeps the allocation identity unique while the cache entry lives.
     let mut scaled = BTreeMap::<(usize, u32, u32), (Weak<Pixels>, Weak<Pixels>)>::new();
     let mut since_prune = 0;
+    // Whether this thread has prepared a job since it last flushed its
+    // observatory records.
+    let mut prepared = false;
     loop {
         let (revision, job, source, decoder) = {
             let mut state = mailbox.lock().unwrap();
+            if prepared && state.queued.is_empty() {
+                // The batch is done: hand its records over before waiting.
+                drop(state);
+                crate::observe::flush_thread();
+                state = mailbox.lock().unwrap();
+            }
             while state.queued.is_empty() && !state.closing {
                 state = ready.wait(state).unwrap();
             }
@@ -561,6 +582,8 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
             scaled
                 .retain(|_, (source, image)| source.strong_count() > 0 && image.strong_count() > 0);
         }
+        prepared = true;
+        let span = crate::work::span_with(crate::work::Span::RasterDecode, revision);
         let pixels = match source {
             Source::Raw {
                 width,
@@ -620,6 +643,7 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
             }
             Source::Ready(_) => unreachable!("ready image attached on the window thread"),
         };
+        drop(span);
         let mut state = mailbox.lock().unwrap();
         state.running = None;
         // A newer input queued meanwhile replaces this result.
@@ -674,7 +698,7 @@ mod tests {
             }
             total
         });
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("bridge visits: {points:?}");
         }
     }

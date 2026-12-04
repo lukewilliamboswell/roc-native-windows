@@ -41,6 +41,30 @@ impl Snapshot {
     }
 }
 
+/// The environment fact a snapshot could not sample. Its discriminant is
+/// the wire code the environment service reports for the failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum Unsampled {
+    /// The wall clock is outside signed Unix milliseconds.
+    Clock = 1,
+    /// Windows supplied no random seed.
+    Seed = 2,
+    /// Windows, or a spec's regional fixture, supplied no time-zone offsets
+    /// covering the sample instant.
+    TimeZone = 3,
+}
+
+impl std::fmt::Display for Unsampled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Clock => "wall clock outside signed Unix milliseconds",
+            Self::Seed => "could not obtain random seed from Windows",
+            Self::TimeZone => "could not obtain a time-zone offset covering the wall sample",
+        })
+    }
+}
+
 fn reach(now: i64, days: u16) -> (i64, i64) {
     let reach = i64::from(days) * DAY_MS;
     (now.saturating_sub(reach), now.saturating_add(reach))
@@ -146,11 +170,15 @@ mod native {
         crate::win32::crypto::random(bytes)
     }
 
-    pub(crate) fn snapshot(days: u16, boot: bool, live_entropy: bool) -> Result<Snapshot> {
-        let now = unix_ms(SystemTime::now())?;
+    pub(crate) fn snapshot(
+        days: u16,
+        boot: bool,
+        live_entropy: bool,
+    ) -> std::result::Result<Snapshot, Unsampled> {
+        let now = unix_ms(SystemTime::now()).map_err(|_| Unsampled::Clock)?;
         let mut seed = [1; 16];
         if live_entropy && !random(&mut seed) {
-            return Err("could not obtain random seed from Windows".into());
+            return Err(Unsampled::Seed);
         }
         let zone = match TimeZone::read().and_then(|zone| zone.table(now, days)) {
             Some(zone) => zone,
@@ -160,7 +188,7 @@ mod native {
                 );
                 Zone::constant(now, days, 0)
             }
-            None => return Err("could not obtain a Windows time-zone offset".into()),
+            None => return Err(Unsampled::TimeZone),
         };
         Ok(Snapshot {
             now,

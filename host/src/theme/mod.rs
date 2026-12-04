@@ -41,6 +41,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, PCWSTR, w};
 
 mod brushes;
+pub(crate) mod ground;
 pub(crate) mod motion;
 mod paint;
 mod props;
@@ -49,7 +50,8 @@ mod uxtheme;
 pub(crate) use brushes::Brushes;
 pub(crate) use paint::{
     attach_badge, attach_header, attach_link, attach_painter, attach_progress, ctl_color,
-    custom_draw, draw_item, erase, owner_draw_heights,
+    custom_draw, draw_item, erase, owner_draw_heights, tab_badge_fillers, tab_item_label,
+    tab_item_text,
 };
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
@@ -59,7 +61,7 @@ pub(crate) use props::{
     set_drop_target, set_drop_target_active, set_expander_header, set_field_colors,
     set_field_invalid, set_header, set_icon_button, set_link, set_list_colors, set_list_styles,
     set_list_tabular, set_menu_chevron, set_range, set_selection, set_switch, set_tab_badges,
-    set_tab_glyphs, set_tab_style, set_toolbar_glyphs,
+    set_tab_glyphs, set_tab_style, set_toolbar_glyphs, set_tree_glyphs,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
 
@@ -359,7 +361,8 @@ mod tests {
             let config = props::tab_style(hwnd).expect("fluent tab config in non-HC");
             assert!(!config.segmented);
 
-            // Native TCITEMW keeps the clean label without polluting it with the badge text.
+            // Native TCITEMW holds the clean label (then only filler that makes
+            // room for the badge), never the badge text.
             let mut buf = [0u16; 64];
             let mut item = TCITEMW {
                 mask: TCIF_TEXT,
@@ -370,7 +373,10 @@ mod tests {
             // SAFETY: Live tab control on this thread.
             unsafe { SendMessageW(hwnd, TCM_GETITEMW, 0, (&mut item as *mut TCITEMW) as LPARAM) };
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            assert_eq!(String::from_utf16_lossy(&buf[..len]), "Files");
+            assert_eq!(
+                String::from_utf16_lossy(tab_item_label(&buf[..len])),
+                "Files"
+            );
 
             // Underline paint includes the accent indicator bar and badge fill, with zero GDI allocations.
             let (width, height, underline_pixels, work) = capture_control(hwnd);
@@ -436,6 +442,257 @@ mod tests {
                 segmented_pixels.contains(&seg_config.colors.active_fill),
                 "expected segmented elevated active pill fill for {appearance}"
             );
+        }
+    }
+
+    #[test]
+    fn fluent_tab_items_make_room_for_badges_without_ellipsizing_labels() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        // Every label paints at its full width, and its badge fits inside the
+        // item beside it.
+        let assert_unclipped = |hwnd: HWND, case: &str| {
+            // SAFETY: Live tab control on this thread.
+            let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
+            let inset = crate::layout::scale(dpi, paint::TAB_CONTENT_INSET);
+            let tabs = paint::fluent_tab_layout(hwnd);
+            assert_eq!(tabs.len(), 3, "{case}");
+            for (index, (rect, label_w, label, badge)) in tabs.into_iter().enumerate() {
+                assert!(label_w > 0, "{case}: tab {index} label measured");
+                assert_eq!(
+                    label.right - label.left,
+                    label_w,
+                    "{case}: tab {index} label ellipsized in a {}px item",
+                    rect.right - rect.left
+                );
+                if let Some(badge) = badge {
+                    assert!(
+                        badge.left >= label.right && badge.right <= rect.right - inset,
+                        "{case}: tab {index} badge {}..{} must follow label ..{} inside ..{}",
+                        badge.left,
+                        badge.right,
+                        label.right,
+                        rect.right - inset
+                    );
+                }
+            }
+        };
+        let item_width = |hwnd: HWND, index: usize| {
+            let mut rect = RECT::default();
+            // SAFETY: Live tab control on this thread.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    TCM_GETITEMRECT,
+                    index,
+                    (&mut rect as *mut RECT) as LPARAM,
+                )
+            };
+            rect.right - rect.left
+        };
+
+        for style in ["underline", "segmented"] {
+            let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-tabs")
+                    .attr(10, "label", Some("Sections"))
+                    .attr(10, "tab-style", Some(style))
+                    .attr(10, "selected", Some("t0"))
+                    .element(11, 10, 0, "ui-choice")
+                    .attr(11, "key", Some("t0"))
+                    .attr(11, "label", Some("Files & Templates"))
+                    .attr(11, "badge", Some("3"))
+                    .element(12, 10, 0, "ui-choice")
+                    .attr(12, "key", Some("t1"))
+                    .attr(12, "label", Some("Clean up"))
+                    .attr(12, "badge", Some("38"))
+                    .element(14, 10, 0, "ui-choice")
+                    .attr(14, "key", Some("t2"))
+                    .attr(14, "label", Some("Settings"))
+                    .element(13, 10, 0, "ui-tab-panel");
+            });
+            let hwnd = host
+                .surface()
+                .spec_handle(host.tree.key(10).unwrap())
+                .unwrap();
+            assert_unclipped(hwnd, &format!("{style} initial badges"));
+
+            // A wider badge widens only its own tab; the others keep their
+            // widths, so the room never pushes later tabs off the strip.
+            let before = item_width(hwnd, 0);
+            let others = (item_width(hwnd, 1), item_width(hwnd, 2));
+            host.apply(|c| {
+                c.attr(11, "badge", Some("38 new"));
+            });
+            assert_unclipped(hwnd, &format!("{style} wider badge"));
+            assert!(
+                item_width(hwnd, 0) > before,
+                "{style}: a wider badge must widen its tab"
+            );
+            assert_eq!(
+                (item_width(hwnd, 1), item_width(hwnd, 2)),
+                others,
+                "{style}: other tabs keep their widths"
+            );
+
+            // Dropping every badge gives the room back; a tab that never had
+            // a badge kept its plain width (label plus base padding) all along.
+            host.apply(|c| {
+                c.attr(11, "badge", None).attr(12, "badge", None);
+            });
+            assert_unclipped(hwnd, &format!("{style} no badges"));
+            assert!(
+                item_width(hwnd, 0) < before && item_width(hwnd, 1) < others.0,
+                "{style}: removing badges must narrow their tabs"
+            );
+            assert_eq!(
+                item_width(hwnd, 2),
+                others.1,
+                "{style}: a tab without a badge never widens"
+            );
+
+            // Badges that arrive after the strip was laid out (counts that
+            // load later) re-measure it too.
+            host.apply(|c| {
+                c.attr(11, "badge", Some("3")).attr(12, "badge", Some("38"));
+            });
+            assert_unclipped(hwnd, &format!("{style} late badges"));
+        }
+    }
+
+    #[test]
+    fn tab_items_expose_plain_names_and_badges_to_assistive_technology() {
+        use crate::test_host::{CONTENT, TestHost};
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+        use windows::core::Interface;
+
+        let _apartment = crate::accessibility::enter_apartment().unwrap();
+        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
+            c.element(3, CONTENT, 0, "ui-vstack")
+                .element(10, 3, 0, "ui-tabs")
+                .attr(10, "label", Some("Sample pages"))
+                .attr(10, "selected", Some("recent"))
+                .element(11, 10, 0, "ui-choice")
+                .attr(11, "key", Some("recent"))
+                .attr(11, "label", Some("Recent"))
+                .element(12, 10, 0, "ui-choice")
+                .attr(12, "key", Some("components"))
+                .attr(12, "label", Some("Components & parts"))
+                .attr(12, "badge", Some("New"))
+                .element(13, 10, 0, "ui-tab-panel");
+        });
+        let hwnd = host
+            .surface()
+            .spec_handle(host.tree.key(10).unwrap())
+            .unwrap();
+        // The native item text carries filler that makes room for the badge.
+        assert_eq!(paint::fluent_tab_layout(hwnd).len(), 2);
+        let accessible = || -> IAccessible {
+            let mut object: *mut std::ffi::c_void = null_mut();
+            // SAFETY: Live tab control on this thread; oleacc returns an
+            // owned IAccessible reference in `object`.
+            unsafe {
+                AccessibleObjectFromWindow(
+                    windows::Win32::Foundation::HWND(hwnd),
+                    OBJID_CLIENT as u32,
+                    &IAccessible::IID,
+                    &mut object,
+                )
+                .unwrap();
+                IAccessible::from_raw(object)
+            }
+        };
+        let read = |child: i32| {
+            let accessible = accessible();
+            let child = VARIANT::from(child);
+            // SAFETY: Plain MSAA property reads on this thread.
+            unsafe {
+                (
+                    accessible.get_accName(&child).unwrap().to_string(),
+                    accessible
+                        .get_accDescription(&child)
+                        .map(|text| text.to_string())
+                        .unwrap_or_default(),
+                )
+            }
+        };
+        assert_eq!(read(1), ("Recent".to_owned(), String::new()));
+        assert_eq!(read(2), ("Components & parts".to_owned(), "New".to_owned()));
+
+        // Badge and label changes follow; a removed badge leaves no description.
+        host.apply(|c| {
+            c.attr(12, "badge", None)
+                .attr(12, "label", Some("Components"));
+        });
+        assert_eq!(read(2), ("Components".to_owned(), String::new()));
+    }
+
+    #[test]
+    fn fluent_tab_overflow_scroller_paints_fluent_chevrons_on_the_strip() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let mut host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-tabs")
+                    .attr(10, "label", Some("Sections"))
+                    .attr(10, "selected", Some("t0"));
+                for i in 0..12u32 {
+                    c.element(20 + i, 10, 0, "ui-choice")
+                        .attr(20 + i, "key", Some(&format!("t{i}")))
+                        .attr(20 + i, "label", Some(&format!("Section number {i}")));
+                }
+                c.element(13, 10, 0, "ui-tab-panel");
+            });
+            host.show();
+            let tab = host
+                .surface()
+                .spec_handle(host.tree.key(10).unwrap())
+                .unwrap();
+            let scroller = paint::tab_scroller_for_test(tab).expect("the strip overflows");
+            let colors = props::colors(tab).unwrap();
+            let config = props::tab_style(tab).unwrap();
+            let chevrons = |pixels: &[u32]| {
+                (
+                    pixels.contains(&config.colors.text),
+                    pixels.iter().filter(|&&p| p == colors.background).count() * 2 > pixels.len(),
+                )
+            };
+
+            // At the start only the right chevron is live (text colour); the
+            // scroller sits on the strip's own background, not button face.
+            let (_, _, pixels, work) = capture_control(scroller);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert_eq!(chevrons(&pixels), (true, true), "{appearance} at start");
+
+            // Selecting the last tab scrolls it into view.
+            host.apply(|c| {
+                c.attr(10, "selected", Some("t11"));
+            });
+            host.pump();
+            let mut last = RECT::default();
+            let mut client = RECT::default();
+            let mut bounds = RECT::default();
+            // SAFETY: Live tab control and scroller on this thread.
+            unsafe {
+                SendMessageW(tab, TCM_GETITEMRECT, 11, (&mut last as *mut RECT) as LPARAM);
+                GetClientRect(tab, &mut client);
+                GetWindowRect(scroller, &mut bounds);
+                MapWindowPoints(null_mut(), tab, (&mut bounds as *mut RECT).cast(), 2);
+            }
+            assert!(
+                last.left >= client.left && last.right <= bounds.left,
+                "{appearance}: the selected last tab is fully visible beside the scroller"
+            );
+            let (_, _, pixels, _) = capture_control(scroller);
+            assert_eq!(chevrons(&pixels), (true, true), "{appearance} at end");
         }
     }
 
@@ -1397,6 +1654,142 @@ mod tests {
                     "clicking chevron should expand root"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn tree_node_glyph_icons_paint_between_chevron_and_label_in_fluent_and_native_rows() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        if crate::style::native::icon_font_family().is_none() {
+            return;
+        }
+        // The first column holding a pixel other than `fill`, within `columns`.
+        let ink = |pixels: &[u32], width: i32, fill: u32, columns: std::ops::Range<i32>| {
+            columns.into_iter().find(|&x| {
+                pixels
+                    .iter()
+                    .skip(x as usize)
+                    .step_by(width as usize)
+                    .any(|&pixel| pixel != fill)
+            })
+        };
+        let (width, height) = (240, 28);
+        const MAGENTA: COLORREF = 0x00FF_00FF;
+        const GREEN: COLORREF = 0x0000_FF00;
+        for appearance in [
+            "light;0,120,215;system;system",
+            "dark;0,120,215;system;system",
+        ] {
+            let host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-tree-view")
+                    .attr(10, "label", Some("Files"))
+                    .element(11, 10, 0, "ui-tree-node")
+                    .attr(11, "key", Some("docs"))
+                    .attr(11, "label", Some("Documents"))
+                    .attr(11, "command-icon", Some("glyph:E8B7"))
+                    .element(12, 10, 0, "ui-tree-node")
+                    .attr(12, "key", Some("notes"))
+                    .attr(12, "label", Some("Notes"));
+            });
+            let tree = host.handle(10);
+            let fc = props::field_colors(tree).expect("fluent tree colors");
+            // SAFETY: Query the mounted root items.
+            let (docs, notes) = unsafe {
+                let docs = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0);
+                (
+                    docs,
+                    SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, docs),
+                )
+            };
+            let paint = |item: isize, stage: u32| {
+                capture_dib(width, height, |dc| {
+                    let mut draw = NMTVCUSTOMDRAW::default();
+                    draw.nmcd.hdr.hwndFrom = tree;
+                    draw.nmcd.hdr.code = NM_CUSTOMDRAW;
+                    draw.nmcd.dwDrawStage = stage;
+                    draw.nmcd.dwItemSpec = item as usize;
+                    draw.nmcd.hdc = dc;
+                    draw.nmcd.rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    };
+                    if stage == CDDS_ITEMPOSTPAINT {
+                        // Stand in for the native row with a color no
+                        // scheme's text uses.
+                        // SAFETY: The capture's own DC and the stock DC brush.
+                        unsafe {
+                            SetDCBrushColor(dc, MAGENTA);
+                            FillRect(dc, &draw.nmcd.rc, GetStockObject(DC_BRUSH) as HBRUSH);
+                        }
+                    }
+                    // A row's paint leaves its own text background
+                    // behind, which the glyph must not fill.
+                    // SAFETY: The capture's own DC.
+                    unsafe { SetBkColor(dc, GREEN) };
+                    custom_draw(std::ptr::from_mut(&mut draw) as LPARAM);
+                })
+            };
+            // At 96 DPI a root row's chevron ends at 24, its 16-pixel icon
+            // box spans 28..44, and its label starts 8 pixels later, at 52.
+            let (with_icon, work) = paint(docs, CDDS_ITEMPREPAINT);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            assert!(
+                ink(&with_icon, width, fc.fill, 28..44).is_some(),
+                "{appearance}: glyph"
+            );
+            assert_eq!(
+                ink(&with_icon, width, fc.fill, 44..52),
+                None,
+                "{appearance}: gap"
+            );
+            assert!(ink(&with_icon, width, fc.fill, 52..width).is_some());
+            assert!(
+                !with_icon.contains(&GREEN),
+                "{appearance}: glyph background"
+            );
+            // A row without an icon keeps the slot, so labels align.
+            let (without, _) = paint(notes, CDDS_ITEMPREPAINT);
+            assert_eq!(
+                ink(&without, width, fc.fill, 24..52),
+                None,
+                "{appearance}: blank slot"
+            );
+            assert!(ink(&without, width, fc.fill, 52..width).is_some());
+
+            // High Contrast trees paint natively; the glyph is drawn over
+            // the blank image slot once the native row is done.
+            set_field_colors(tree, None);
+            let mut draw = NMTVCUSTOMDRAW::default();
+            draw.nmcd.hdr.hwndFrom = tree;
+            draw.nmcd.hdr.code = NM_CUSTOMDRAW;
+            draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+            draw.nmcd.dwItemSpec = docs as usize;
+            let result = custom_draw(std::ptr::from_mut(&mut draw) as LPARAM).unwrap();
+            assert_ne!(result & CDRF_NOTIFYPOSTPAINT as LRESULT, 0);
+            let mut text = RECT::default();
+            // SAFETY: TVM_GETITEMRECT reads the item handle from the RECT.
+            unsafe {
+                std::ptr::write_unaligned((&mut text as *mut RECT).cast::<HTREEITEM>(), docs);
+                SendMessageW(tree, TVM_GETITEMRECT, 1, (&mut text as *mut RECT) as LPARAM);
+            }
+            let (native, _) = paint(docs, CDDS_ITEMPOSTPAINT);
+            let glyph = ink(&native, width, MAGENTA, 0..width).expect("native glyph");
+            assert!(
+                !native.contains(&GREEN),
+                "{appearance}: native glyph background"
+            );
+            assert!(
+                (text.left - 3 - 16..text.left - 3).contains(&glyph),
+                "{appearance}: glyph at {glyph}, text at {}",
+                text.left
+            );
         }
     }
 

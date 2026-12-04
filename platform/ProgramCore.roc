@@ -10,7 +10,7 @@ import WorkerRuntime
 ProgramCore := [].{
 
 	## The shared program plus the platform declarations and worker registrations.
-	Program(st) :: { shared : Shared.Program(st), snapshot_declarations : List(U8), workers : List(WorkerRuntime.Registration), worker_names : List(Str) }.{
+	Program(st) :: { shared : Shared.Program(st), snapshot_declarations : List(U8), workers : List(WorkerRuntime.Registration), worker_names : List(Str), worker_budget_mib : U32 }.{
 
 		## Register the worker tasks the program's requests may use.
 		with_workers : Program(st), List(WorkerRuntime.Registration) -> Program(st)
@@ -21,6 +21,20 @@ ProgramCore := [].{
 				Err(reason) => crash reason
 			}
 			{ ..held, workers: combined, worker_names: catalogue }
+		}
+
+		## Set the pool-wide worker memory budget (`Auto` derives from free
+		## physical memory; `Mib(n)` sets an explicit budget in MiB).
+		## `ROC_HOST_WORKER_BUDGET_MIB` overrides this declaration, and an OS
+		## low-memory notification still shrinks whichever applies.
+		## `Mib(0)` and values above 1,048,576 (1 TiB) are contract errors.
+		with_worker_budget : Program(st), [Auto, Mib(U32)] -> Program(st)
+		with_worker_budget = |held, budget| {
+			mib = match validate_worker_budget(budget) {
+				Ok(value) => value
+				Err(reason) => crash reason
+			}
+			{ ..held, worker_budget_mib: mib }
 		}
 	}
 
@@ -82,9 +96,13 @@ ProgramCore := [].{
 
 	## Bind the engine driver with platform declarations and service checks.
 	driver : Program(st) -> EngineHost.Driver(st)
-	driver = |Program.({ shared, snapshot_declarations, worker_names, .. })| {
-		checked = EngineHost.with_service_check(
+	driver = |Program.({ shared, snapshot_declarations, worker_names, worker_budget_mib, .. })| {
+		with_budget = EngineHost.with_declaration(
 			shared,
+			{ section: 15, bytes: ServiceWire.put_u32([], worker_budget_mib), entries: [] },
+		)
+		checked = EngineHost.with_service_check(
+			with_budget,
 			|kind, bytes| WorkerRuntime.check(worker_names, kind, bytes),
 		)
 		plain = EngineHost.driver(checked)
@@ -159,7 +177,15 @@ wrap = |props, shared| {
 			Ok({})
 		},
 	)
-	ProgramCore.Program.({ shared: checked, snapshot_declarations: Environment.snapshot_declarations(props), workers: [], worker_names: [] })
+	ProgramCore.Program.({ shared: checked, snapshot_declarations: Environment.snapshot_declarations(props), workers: [], worker_names: [], worker_budget_mib: 0 })
+}
+
+validate_worker_budget : [Auto, Mib(U32)] -> Try(U32, Str)
+validate_worker_budget = |budget| match budget {
+	Auto => Ok(0)
+	Mib(0) => Err("contract: with_worker_budget Mib(0) would be read as Auto; write Auto instead")
+	Mib(n) if n > 1048576 => Err("contract: with_worker_budget Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)")
+	Mib(n) => Ok(n)
 }
 
 names : List(Str) -> List(U8)
@@ -175,4 +201,42 @@ boot_facts = |props, bytes| {
 		Ok(_) => facts
 		Err(reason) => crash reason
 	}
+}
+
+## Worker budget validation rejects Mib(0) and values above 1 TiB.
+expect {
+	[
+		validate_worker_budget(Auto) == Ok(0),
+		validate_worker_budget(Mib(1)) == Ok(1),
+		validate_worker_budget(Mib(512)) == Ok(512),
+		validate_worker_budget(Mib(1048576)) == Ok(1048576),
+		validate_worker_budget(Mib(0)).is_err(),
+		validate_worker_budget(Mib(1048577)).is_err(),
+	]
+		== [True, True, True, True, True, True]
+}
+
+## Declarations carry section 15 (4-byte LE MiB) for both default Auto and explicit budget.
+expect {
+	default_keys = ((ProgramCore.driver(ProgramCore.program(|| Shared.text("")))).keys)()
+	budgeted_keys = ((ProgramCore.driver(ProgramCore.program(|| Shared.text("")).with_worker_budget(Mib(512)))).keys)()
+	tags = |bytes| {
+		var $at = 0.U64
+		var $out = []
+		while $at < bytes.len() {
+			tag = bytes.get($at) ?? 0
+			len = (ServiceWire.get_u32(bytes, $at + 1) ?? 0).to_u64()
+			body = bytes.sublist({ start: $at + 5, len })
+			$out = $out.append((tag, body))
+			$at = $at + 5 + len
+		}
+		$out
+	}
+	default_tags = tags(default_keys)
+	budgeted_tags = tags(budgeted_keys)
+	default_15 = default_tags.find_first(|(tag, _)| tag == 15)
+	budgeted_15 = budgeted_tags.find_first(|(tag, _)| tag == 15)
+	default_tags.map(|(tag, _)| tag) == [2, 6, 10, 11, 14, 15]
+		and default_15 == Ok((15, [0, 0, 0, 0]))
+		and budgeted_15 == Ok((15, [0, 2, 0, 0]))
 }

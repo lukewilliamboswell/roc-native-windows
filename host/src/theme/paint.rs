@@ -41,6 +41,11 @@ pub(crate) fn ctl_color(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
 pub(crate) fn erase(hwnd: HWND, dc: HDC) -> bool {
     // SAFETY: WindowFromDC only inspects the DC.
     let source = unsafe { WindowFromDC(dc) };
+    // A window with a backdrop paints it as its ground, on screen or in a
+    // print's memory DC.
+    if (source == hwnd || source.is_null()) && super::ground::paint(hwnd, dc) {
+        return true;
+    }
     let Some(colors) = (source != hwnd)
         .then(|| colors(source))
         .flatten()
@@ -1344,46 +1349,148 @@ unsafe fn erase_column_lines(control: HWND, dc: HDC, background: COLORREF) {
     }
 }
 
-/// Compute the horizontal chevron box and label start for a Fluent tree row
-/// at nesting depth `level`.
-fn tree_row_geometry(bounds: RECT, level: i32, indent: i32, dpi: u32, rtl: bool) -> (RECT, RECT) {
+/// The horizontal boxes of a Fluent tree row at nesting depth `level`:
+/// its chevron, its icon when the tree reserves `icon` pixels for one, and
+/// its label, in reading order from the row's start edge.
+struct TreeRow {
+    chevron: RECT,
+    icon: Option<RECT>,
+    label: RECT,
+}
+
+fn tree_row_geometry(
+    bounds: RECT,
+    level: i32,
+    indent: i32,
+    dpi: u32,
+    rtl: bool,
+    icon: Option<i32>,
+) -> TreeRow {
     let dip = |value| crate::layout::scale(dpi, value);
     let chev_w = dip(16).max(12);
     let lead = dip(8) + level.max(0) * indent;
     let gap = dip(4);
+    let icon_gap = dip(8);
     let pad_end = dip(8);
+    let row = |left: i32, right: i32| RECT {
+        left,
+        top: bounds.top,
+        right,
+        bottom: bounds.bottom,
+    };
     if rtl {
         let chev_right = (bounds.right - lead).max(bounds.left);
         let chev_left = (chev_right - chev_w).max(bounds.left);
-        let chevron = RECT {
-            left: chev_left,
-            top: bounds.top,
-            right: chev_right,
-            bottom: bounds.bottom,
-        };
-        let label = RECT {
-            left: bounds.left + pad_end,
-            top: bounds.top,
-            right: (chev_left - gap).max(bounds.left + pad_end),
-            bottom: bounds.bottom,
-        };
-        (chevron, label)
+        let mut end = chev_left - gap;
+        let icon = icon.map(|edge| {
+            let right = end.max(bounds.left);
+            end = right - edge - icon_gap;
+            row((right - edge).max(bounds.left), right)
+        });
+        TreeRow {
+            chevron: row(chev_left, chev_right),
+            icon,
+            label: row(bounds.left + pad_end, end.max(bounds.left + pad_end)),
+        }
     } else {
         let chev_left = bounds.left + lead;
         let chev_right = (chev_left + chev_w).min(bounds.right);
-        let chevron = RECT {
-            left: chev_left,
-            top: bounds.top,
-            right: chev_right,
-            bottom: bounds.bottom,
+        let mut start = chev_right + gap;
+        let icon = icon.map(|edge| {
+            let left = start.min(bounds.right);
+            start = left + edge + icon_gap;
+            row(left, (left + edge).min(bounds.right))
+        });
+        TreeRow {
+            chevron: row(chev_left, chev_right),
+            icon,
+            label: row(start.min(bounds.right), (bounds.right - pad_end).max(start)),
+        }
+    }
+}
+
+/// The tree's icon image list and the edge of its icons, if it has one.
+fn tree_images(control: HWND) -> Option<(HIMAGELIST, i32)> {
+    // SAFETY: Plain queries of a live tree view and its image list.
+    unsafe {
+        let himl = SendMessageW(control, TVM_GETIMAGELIST, TVSIL_NORMAL as usize, 0);
+        if himl == 0 {
+            return None;
+        }
+        let (mut width, mut height) = (0, 0);
+        ImageList_GetIconSize(himl, &mut width, &mut height);
+        (width > 0).then_some((himl, width))
+    }
+}
+
+/// Draw the glyph a tree item's blank image slot stands for, where the
+/// native tree drew the slot, in the item's native text color. High
+/// Contrast trees paint natively and take their glyphs this way.
+unsafe fn paint_native_tree_glyph(
+    control: HWND,
+    draw: &NMTVCUSTOMDRAW,
+    selection: Option<Selection>,
+) {
+    // SAFETY: The DC and item handle come from this live tree's paint cycle.
+    unsafe {
+        let hitem = draw.nmcd.dwItemSpec as HTREEITEM;
+        let mut item = TVITEMW {
+            mask: TVIF_IMAGE | TVIF_STATE,
+            hItem: hitem,
+            stateMask: TVIS_SELECTED,
+            ..TVITEMW::default()
         };
-        let label = RECT {
-            left: (chev_right + gap).min(bounds.right),
-            top: bounds.top,
-            right: (bounds.right - pad_end).max(chev_right + gap),
-            bottom: bounds.bottom,
+        SendMessageW(
+            control,
+            TVM_GETITEMW,
+            0,
+            (&mut item as *mut TVITEMW) as LPARAM,
+        );
+        let Some((glyph, font)) = tree_glyph(control, item.iImage) else {
+            return;
         };
-        (chevron, label)
+        let Some((_, edge)) = tree_images(control) else {
+            return;
+        };
+        let mut text = RECT::default();
+        std::ptr::write_unaligned((&mut text as *mut RECT).cast::<HTREEITEM>(), hitem);
+        if SendMessageW(
+            control,
+            TVM_GETITEMRECT,
+            1,
+            (&mut text as *mut RECT) as LPARAM,
+        ) == 0
+        {
+            return;
+        }
+        // The native tree draws the image `edge` pixels wide, three
+        // pixels before the text.
+        let right = text.left - 3;
+        let rect = RECT {
+            left: right - edge,
+            top: text.top,
+            right,
+            bottom: text.bottom,
+        };
+        let focused = GetFocus() == control;
+        let color = if IsWindowEnabled(control) == 0 {
+            GetSysColor(COLOR_GRAYTEXT)
+        } else if item.state & TVIS_SELECTED != 0 {
+            match selection {
+                Some(selection) => selected_colors(control, selection).1,
+                None if focused => GetSysColor(COLOR_HIGHLIGHTTEXT),
+                None => GetSysColor(COLOR_WINDOWTEXT),
+            }
+        } else {
+            match SendMessageW(control, TVM_GETTEXTCOLOR, 0, 0) as i32 {
+                -1 => GetSysColor(COLOR_WINDOWTEXT),
+                color => color as COLORREF,
+            }
+        };
+        // The native row leaves its selection fill as the text background.
+        let previous = SetBkMode(draw.nmcd.hdc, TRANSPARENT as i32);
+        draw_glyph(draw.nmcd.hdc, glyph, font, color, rect);
+        SetBkMode(draw.nmcd.hdc, previous);
     }
 }
 
@@ -1401,19 +1508,31 @@ fn tree_draw(lparam: LPARAM, control: HWND) -> Option<LRESULT> {
             _ => None,
         };
     }
-    let selection = selection(control)?;
+    let selection = selection(control);
+    let glyphs = has_tree_glyphs(control);
+    if selection.is_none() && !glyphs {
+        return None;
+    }
     // SAFETY: Tree views send the extended custom-draw payload.
     let draw = unsafe { &mut *(lparam as *mut NMTVCUSTOMDRAW) };
     match draw.nmcd.dwDrawStage {
         CDDS_PREPAINT => Some(CDRF_NOTIFYITEMDRAW as LRESULT),
         CDDS_ITEMPREPAINT => {
-            if draw.nmcd.uItemState & CDIS_SELECTED != 0 {
+            if let Some(selection) = selection
+                && draw.nmcd.uItemState & CDIS_SELECTED != 0
+            {
                 let (fill, text) = selected_colors(control, selection);
                 draw.clrText = text;
                 draw.clrTextBk = fill;
                 draw.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_HOT);
                 fill_rect(draw.nmcd.hdc, &draw.nmcd.rc, fill);
             }
+            let post = if glyphs { CDRF_NOTIFYPOSTPAINT } else { 0 };
+            Some((CDRF_DODEFAULT | post) as LRESULT)
+        }
+        CDDS_ITEMPOSTPAINT => {
+            // SAFETY: The DC and item handle come from this live tree's paint cycle.
+            unsafe { paint_native_tree_glyph(control, draw, selection) };
             Some(CDRF_DODEFAULT as LRESULT)
         }
         _ => None,
@@ -1452,7 +1571,7 @@ unsafe fn paint_fluent_tree_row(control: HWND, draw: &NMTVCUSTOMDRAW, fc: FieldC
 
         let mut text_buf = [0u16; 260];
         let mut item = TVITEMW {
-            mask: TVIF_TEXT | TVIF_STATE,
+            mask: TVIF_TEXT | TVIF_STATE | TVIF_IMAGE,
             hItem: hitem,
             pszText: text_buf.as_mut_ptr(),
             cchTextMax: text_buf.len() as i32,
@@ -1468,8 +1587,19 @@ unsafe fn paint_fluent_tree_row(control: HWND, draw: &NMTVCUSTOMDRAW, fc: FieldC
         let has_children = SendMessageW(control, TVM_GETNEXTITEM, TVGN_CHILD as usize, hitem) != 0;
         let expanded = item.state & TVIS_EXPANDED != 0;
         let indent = (SendMessageW(control, TVM_GETINDENT, 0, 0) as i32).clamp(dip(14), dip(24));
-        let (chevron_rect, mut label_rect) =
-            tree_row_geometry(bounds, draw.iLevel, indent, dpi, rtl);
+        let images = tree_images(control);
+        let TreeRow {
+            chevron: chevron_rect,
+            icon: icon_rect,
+            label: mut label_rect,
+        } = tree_row_geometry(
+            bounds,
+            draw.iLevel,
+            indent,
+            dpi,
+            rtl,
+            images.map(|(_, edge)| edge),
+        );
 
         let inset_x = dip(4);
         let inset_y = dip(2);
@@ -1556,6 +1686,43 @@ unsafe fn paint_fluent_tree_row(control: HWND, draw: &NMTVCUSTOMDRAW, fc: FieldC
         }
         blit(dc, &canvas);
 
+        let text_color = if enabled {
+            fc.text
+        } else {
+            mix(fc.text, fc.fill, 45)
+        };
+        if let (Some((himl, edge)), Some(icon)) = (images, icon_rect)
+            && icon.right > icon.left
+        {
+            // The icon is decorative: it takes the label's color, and an
+            // asset fades toward the row like disabled text.
+            if let Some((glyph, font)) = tree_glyph(control, item.iImage) {
+                let previous = SetBkMode(dc, TRANSPARENT as i32);
+                draw_glyph(dc, glyph, font, text_color, icon);
+                SetBkMode(dc, previous);
+            } else if item.iImage > 0 {
+                let y = icon.top + (icon.bottom - icon.top - edge) / 2;
+                const NONE: COLORREF = CLR_NONE as COLORREF;
+                let (style, blend) = if enabled {
+                    (ILD_TRANSPARENT, NONE)
+                } else {
+                    (ILD_TRANSPARENT | ILD_BLEND50, row_bg)
+                };
+                ImageList_DrawEx(
+                    himl,
+                    item.iImage,
+                    dc,
+                    icon.left,
+                    y,
+                    edge,
+                    edge,
+                    NONE,
+                    blend,
+                    style,
+                );
+            }
+        }
+
         let text_len = text_buf
             .iter()
             .position(|&unit| unit == 0)
@@ -1567,14 +1734,7 @@ unsafe fn paint_fluent_tree_row(control: HWND, draw: &NMTVCUSTOMDRAW, fc: FieldC
                 SelectObject(dc, font);
             }
             SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(
-                dc,
-                if enabled {
-                    fc.text
-                } else {
-                    mix(fc.text, fc.fill, 45)
-                },
-            );
+            SetTextColor(dc, text_color);
             let mut format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
             if rtl {
                 format |= DT_RIGHT | DT_RTLREADING;
@@ -2394,6 +2554,7 @@ unsafe extern "system" fn progress_proc(
             match message {
                 WM_ERASEBKGND => return 1,
                 WM_PAINT => {
+                    let _paint = crate::work::paint(hwnd as usize);
                     let mut paint = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut paint);
                     buffered(hwnd, dc, |target| paint_progress(hwnd, target, range));
@@ -2462,6 +2623,7 @@ unsafe fn paint_progress(hwnd: HWND, dc: HDC, range: RangeColors) {
 pub(crate) fn attach_header(hwnd: HWND) {
     // SAFETY: The callback is static and the header HWND belongs to this thread.
     unsafe { SetWindowSubclass(hwnd, Some(header_proc), 0x6864, 0) };
+    crate::native::count_paints(hwnd);
 }
 
 unsafe extern "system" fn header_proc(
@@ -3259,7 +3421,8 @@ unsafe extern "system" fn painter(
                             let rtl = fc.rtl
                                 || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING
                                     != 0;
-                            let (chevron, _) = tree_row_geometry(bounds, level, indent, dpi, rtl);
+                            let chevron =
+                                tree_row_geometry(bounds, level, indent, dpi, rtl, None).chevron;
                             if x >= chevron.left && x < chevron.right {
                                 // Trigger native expand/collapse via double-click on the item's
                                 // text rect so TVN_ITEMEXPANDINGW / TVN_ITEMEXPANDEDW always fire.
@@ -3363,6 +3526,7 @@ unsafe extern "system" fn painter(
                     return 0;
                 }
                 WM_PAINT | WM_PRINTCLIENT if colors.dark && class == Class::ListView => {
+                    let _paint = (message == WM_PAINT).then(|| crate::work::paint(hwnd as usize));
                     // The dark list theme rules every column below items after
                     // custom draw ends, so render first and then erase the rules.
                     let render = |dc: HDC| {
@@ -3395,6 +3559,7 @@ unsafe extern "system" fn painter(
                     return result;
                 }
                 WM_PAINT | WM_PRINTCLIENT if colors.dark && colors.field && disabled_edit(hwnd) => {
+                    let _paint = (message == WM_PAINT).then(|| crate::work::paint(hwnd as usize));
                     if message == WM_PAINT {
                         let mut paint = PAINTSTRUCT::default();
                         let dc = BeginPaint(hwnd, &mut paint);
@@ -3408,6 +3573,7 @@ unsafe extern "system" fn painter(
                 _ if !painted => {}
                 WM_ERASEBKGND => return 1,
                 WM_PAINT => {
+                    let _paint = crate::work::paint(hwnd as usize);
                     let mut paint = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut paint);
                     buffered(hwnd, dc, draw);
@@ -3933,7 +4099,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                 continue;
             }
             bottom = bottom.max(rect.bottom);
-            let mut text = [0u16; 128];
+            let mut text = [0u16; 256];
             let mut item = TCITEMW {
                 mask: TCIF_TEXT,
                 pszText: text.as_mut_ptr(),
@@ -3946,6 +4112,13 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                 index,
                 (&mut item as *mut TCITEMW) as isize,
             );
+            let len = text
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(text.len());
+            let mut label = tab_item_label(&text[..len]).to_vec();
+            label.push(0);
+            item.pszText = label.as_mut_ptr();
             if index as isize == selected {
                 fill_rect(dc, &rect, fill_color);
                 frame_rect(dc, &rect, line_color);
@@ -3960,7 +4133,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                     item.pszText,
                     -1,
                     &mut measured,
-                    DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX,
+                    DT_SINGLELINE | DT_CALCRECT | DT_HIDEPREFIX,
                 );
                 let text_w = (measured.right - measured.left).max(0);
                 let total = icon_w + if text_w > 0 { gap + text_w } else { 0 };
@@ -3989,7 +4162,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                         item.pszText,
                         -1,
                         &mut text_rect,
-                        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                        DT_SINGLELINE | DT_VCENTER | DT_HIDEPREFIX,
                     );
                 }
             } else {
@@ -3998,7 +4171,7 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
                     item.pszText,
                     -1,
                     &mut rect,
-                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_HIDEPREFIX,
                 );
             }
             if index as isize == selected && GetFocus() == hwnd {
@@ -4018,12 +4191,490 @@ unsafe fn paint_tabs(hwnd: HWND, dc: HDC, colors: Colors, client: RECT, line_col
 struct MeasuredTab {
     rect: RECT,
     text: Vec<u16>,
+    /// The label's unclipped width; `label_rect` is narrower only when the
+    /// tab is too narrow for its content.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by layout tests"))]
+    label_w: i32,
     badge: Vec<u16>,
     icon_index: i32,
     glyph: Option<(char, HFONT)>,
     icon_rect: Option<RECT>,
     label_rect: RECT,
     badge_rect: Option<RECT>,
+}
+
+/// Fluent tab content spacing in DIPs. The painter lays tabs out with these
+/// and `tab_badge_room` sizes the native items from the same values, so a
+/// badge never squeezes its label.
+const TAB_ICON_GAP: i32 = 6;
+const TAB_BADGE_GAP: i32 = 6;
+const TAB_BADGE_PAD_X: i32 = 6;
+const TAB_BADGE_PAD_Y: i32 = 2;
+/// Horizontal inset of the tab content from each edge of its item rect.
+pub(crate) const TAB_CONTENT_INSET: i32 = 4;
+
+/// Tab labels hold `&&` for a literal `&` (see `Choices::sync_tabs`), so
+/// they draw and measure with prefix processing, as the native strip does,
+/// but never underline a mnemonic.
+fn tab_label_flags(text_flags: u32) -> u32 {
+    (text_flags & !DT_NOPREFIX) | DT_HIDEPREFIX
+}
+
+/// The pill a tab badge (NUL-terminated) paints as, in `dc`'s current font.
+/// `max_h` clamps the pill to the tab's height when it is known; without it
+/// the width is an upper bound of the painted one.
+unsafe fn tab_badge_size(
+    dc: HDC,
+    dpi: u32,
+    badge: &[u16],
+    text_flags: u32,
+    max_h: Option<i32>,
+) -> (i32, i32) {
+    let dip = |value| crate::layout::scale(dpi, value);
+    let mut measured = RECT::default();
+    // SAFETY: `badge` is NUL-terminated and `dc` is a live DC on this thread.
+    unsafe {
+        crate::native::draw_text(
+            dc,
+            badge.as_ptr(),
+            -1,
+            &mut measured,
+            text_flags | DT_CALCRECT,
+        )
+    };
+    let text_w = (measured.right - measured.left).max(0);
+    let text_h = (measured.bottom - measured.top).max(dip(12));
+    let mut height = text_h + dip(TAB_BADGE_PAD_Y);
+    if let Some(max_h) = max_h {
+        height = height.min(max_h);
+    }
+    let height = height.max(dip(14));
+    let width = (text_w + dip(TAB_BADGE_PAD_X) * 2).max(height);
+    (width, height)
+}
+
+/// Marks where a tab's label ends in its native item text; what follows is
+/// `TAB_FILLER` that widens only that item by its badge's room.
+pub(crate) const TAB_FILLER_MARK: char = '\u{2063}';
+/// Non-breaking spaces: the strip measures them but they draw nothing.
+const TAB_FILLER: char = '\u{a0}';
+
+/// The native item text for a tab: its label, with `&` escaped because the
+/// strip reads it as a mnemonic prefix, then `filler` fillers when its badge
+/// needs room. The strip sizes each item from its own text, so this widens
+/// only badged tabs, where uniform `TCM_SETPADDING` would widen every tab.
+pub(crate) fn tab_item_text(label: &str, filler: usize) -> String {
+    let mut text = crate::win32::escape_mnemonic(label).into_owned();
+    if filler > 0 {
+        text.push(TAB_FILLER_MARK);
+        text.extend(std::iter::repeat_n(TAB_FILLER, filler));
+    }
+    text
+}
+
+/// The label part of a native tab item's UTF-16 text, without its filler.
+pub(crate) fn tab_item_label(text: &[u16]) -> &[u16] {
+    let mark = TAB_FILLER_MARK as u16;
+    match text.iter().rposition(|&unit| unit == mark) {
+        Some(at) if text[at + 1..].iter().all(|&unit| unit == TAB_FILLER as u16) => &text[..at],
+        _ => text,
+    }
+}
+
+/// How many fillers each tab needs after its label so its item has room for
+/// the gap and pill of its badge as the painter draws them in `font`
+/// (0 for a tab without a badge).
+pub(crate) fn tab_badge_fillers(hwnd: HWND, font: HFONT, dpi: u32, badges: &[&str]) -> Vec<usize> {
+    if badges.iter().all(|badge| badge.is_empty()) {
+        return vec![0; badges.len()];
+    }
+    // SAFETY: The tab control is live on this thread; the DC and its
+    // selected font are restored and released before returning.
+    unsafe {
+        let dc = GetDC(hwnd);
+        if dc.is_null() {
+            return vec![0; badges.len()];
+        }
+        let previous = (!font.is_null()).then(|| SelectObject(dc, font));
+        let filler = crate::native::text_extent(dc, &[TAB_FILLER as u16])
+            .cx
+            .max(1);
+        let counts = badges
+            .iter()
+            .map(|badge| {
+                if badge.is_empty() {
+                    return 0;
+                }
+                let text = wide(badge);
+                let (width, _) = tab_badge_size(dc, dpi, &text, DT_SINGLELINE | DT_NOPREFIX, None);
+                let room = crate::layout::scale(dpi, TAB_BADGE_GAP) + width;
+                ((room + filler - 1) / filler) as usize
+            })
+            .collect();
+        if let Some(previous) = previous {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(hwnd, dc);
+        counts
+    }
+}
+
+/// Lay out each Fluent tab's icon, label and badge within its native item
+/// rect, measured in `dc`'s current font.
+unsafe fn measure_fluent_tabs(
+    hwnd: HWND,
+    dc: HDC,
+    dpi: u32,
+    rtl: bool,
+    himl: HIMAGELIST,
+) -> Vec<MeasuredTab> {
+    let dip = |value| crate::layout::scale(dpi, value);
+    let count = unsafe { SendMessageW(hwnd, TCM_GETITEMCOUNT, 0, 0) }.max(0) as usize;
+    let (mut icon_w, mut icon_h) = (0, 0);
+    if himl != 0 {
+        // SAFETY: The image list belongs to the live tab control.
+        unsafe { ImageList_GetIconSize(himl, &mut icon_w, &mut icon_h) };
+    }
+    let icon_gap = dip(TAB_ICON_GAP);
+    let badge_gap = dip(TAB_BADGE_GAP);
+    let inset = dip(TAB_CONTENT_INSET);
+    let text_flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | if rtl { DT_RTLREADING } else { 0 };
+    let mut tabs = Vec::with_capacity(count);
+    // SAFETY: The tab control and `dc` belong to this UI thread.
+    with_tab_badges(hwnd, |badges| unsafe {
+        for index in 0..count {
+            let mut rect = RECT::default();
+            if SendMessageW(
+                hwnd,
+                TCM_GETITEMRECT,
+                index,
+                (&mut rect as *mut RECT) as LPARAM,
+            ) == 0
+            {
+                continue;
+            }
+
+            let mut text_buf = [0u16; 256];
+            let mut item = TCITEMW {
+                mask: TCIF_TEXT | if himl != 0 { TCIF_IMAGE } else { 0 },
+                pszText: text_buf.as_mut_ptr(),
+                cchTextMax: text_buf.len() as i32,
+                iImage: -1,
+                ..TCITEMW::default()
+            };
+            SendMessageW(
+                hwnd,
+                TCM_GETITEMW,
+                index,
+                (&mut item as *mut TCITEMW) as LPARAM,
+            );
+            let full_len = text_buf
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(text_buf.len());
+            let label = tab_item_label(&text_buf[..full_len]);
+            let text_len = label.len();
+            let mut text = label.to_vec();
+            text.push(0);
+
+            let label_w = if text_len > 0 {
+                let mut measured = RECT::default();
+                crate::native::draw_text(
+                    dc,
+                    text.as_ptr(),
+                    text_len as i32,
+                    &mut measured,
+                    tab_label_flags(text_flags) | DT_CALCRECT,
+                );
+                (measured.right - measured.left).max(0)
+            } else {
+                0
+            };
+
+            let badge_str = badges.get(index).map_or("", String::as_str);
+            let badge = if badge_str.is_empty() {
+                Vec::new()
+            } else {
+                wide(badge_str)
+            };
+            let (badge_w, badge_h) = if badge.len() > 1 {
+                let max_h = ((rect.bottom - rect.top) - dip(6)).max(dip(12));
+                tab_badge_size(dc, dpi, &badge, text_flags, Some(max_h))
+            } else {
+                (0, 0)
+            };
+
+            let glyph = tab_glyph(hwnd, index);
+            let has_icon =
+                glyph.is_some() || (himl != 0 && item.iImage >= 0 && icon_w > 0 && icon_h > 0);
+            let eff_icon_w = if glyph.is_some() { dip(16) } else { icon_w };
+            let eff_icon_h = if glyph.is_some() { dip(16) } else { icon_h };
+            let iw = if has_icon { eff_icon_w } else { 0 };
+            let g1 = if has_icon && label_w > 0 { icon_gap } else { 0 };
+            let g2 = if badge_w > 0 && (has_icon || label_w > 0) {
+                badge_gap
+            } else {
+                0
+            };
+            let avail_left = rect.left + inset;
+            let avail_right = (rect.right - inset).max(avail_left);
+            let avail_w = (avail_right - avail_left).max(0);
+            let natural_total = iw + g1 + label_w + g2 + badge_w;
+            let shown_label_w = label_w.min((avail_w - iw - g1 - g2 - badge_w).max(0));
+            let total = (iw + g1 + shown_label_w + g2 + badge_w).min(natural_total);
+            let start_x = avail_left + ((avail_w - total) / 2).max(0);
+            let tab_mid_y = (rect.top + rect.bottom) / 2;
+
+            let (icon_rect, label_rect, badge_rect) = if !rtl {
+                let mut cursor = start_x;
+                let icon_rect = has_icon.then(|| {
+                    let r = RECT {
+                        left: cursor,
+                        top: tab_mid_y - eff_icon_h / 2,
+                        right: cursor + eff_icon_w,
+                        bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
+                    };
+                    cursor += eff_icon_w + g1;
+                    r
+                });
+                let label_rect = RECT {
+                    left: cursor,
+                    top: rect.top,
+                    right: (cursor + shown_label_w).min(avail_right),
+                    bottom: rect.bottom,
+                };
+                cursor += shown_label_w + g2;
+                let badge_rect = (badge_w > 0).then(|| RECT {
+                    left: cursor,
+                    top: tab_mid_y - badge_h / 2,
+                    right: (cursor + badge_w).min(avail_right),
+                    bottom: tab_mid_y - badge_h / 2 + badge_h,
+                });
+                (icon_rect, label_rect, badge_rect)
+            } else {
+                let mut cursor = start_x;
+                let badge_rect = (badge_w > 0).then(|| {
+                    let r = RECT {
+                        left: cursor,
+                        top: tab_mid_y - badge_h / 2,
+                        right: (cursor + badge_w).min(avail_right),
+                        bottom: tab_mid_y - badge_h / 2 + badge_h,
+                    };
+                    cursor += badge_w + g2;
+                    r
+                });
+                let label_rect = RECT {
+                    left: cursor,
+                    top: rect.top,
+                    right: (cursor + shown_label_w).min(avail_right),
+                    bottom: rect.bottom,
+                };
+                cursor += shown_label_w + g1;
+                let icon_rect = has_icon.then(|| RECT {
+                    left: cursor,
+                    top: tab_mid_y - eff_icon_h / 2,
+                    right: cursor + eff_icon_w,
+                    bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
+                });
+                (icon_rect, label_rect, badge_rect)
+            };
+
+            tabs.push(MeasuredTab {
+                rect,
+                text,
+                label_w,
+                badge,
+                icon_index: item.iImage,
+                glyph,
+                icon_rect,
+                label_rect,
+                badge_rect,
+            });
+        }
+    });
+    tabs
+}
+
+/// Each tab's item rect, unclipped label width, painted label rect and badge
+/// rect, as `paint_fluent_tabs` lays them out in the control's font.
+#[cfg(test)]
+pub(super) fn fluent_tab_layout(hwnd: HWND) -> Vec<(RECT, i32, RECT, Option<RECT>)> {
+    // SAFETY: Test-only measurement on a live tab control on this thread.
+    unsafe {
+        let dc = GetDC(hwnd);
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        let previous = (!font.is_null()).then(|| SelectObject(dc, font));
+        let himl = SendMessageW(hwnd, TCM_GETIMAGELIST, 0, 0) as HIMAGELIST;
+        let tabs = measure_fluent_tabs(hwnd, dc, dpi(hwnd), false, himl);
+        if let Some(previous) = previous {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(hwnd, dc);
+        tabs.into_iter()
+            .map(|tab| (tab.rect, tab.label_w, tab.label_rect, tab.badge_rect))
+            .collect()
+    }
+}
+
+/// The up-down scroller a tab strip creates once its tabs overflow, if any.
+fn tab_scroller(tab: HWND) -> Option<HWND> {
+    // SAFETY: Read-only child lookup on a live tab control.
+    let scroller = unsafe { FindWindowExW(tab, null_mut(), w!("msctls_updown32"), null()) };
+    (!scroller.is_null()).then_some(scroller)
+}
+
+#[cfg(test)]
+pub(super) fn tab_scroller_for_test(tab: HWND) -> Option<HWND> {
+    tab_scroller(tab)
+}
+
+/// Restyle a Fluent tab strip's overflow scroller and keep tab paint out
+/// of it, so the scroller sits on the strip as two Fluent chevron buttons.
+unsafe fn adopt_tab_scroller(tab: HWND, dc: HDC) {
+    let Some(scroller) = tab_scroller(tab) else {
+        return;
+    };
+    // SAFETY: Both windows are live on this UI thread. Installing the same
+    // subclass again only refreshes it.
+    unsafe {
+        SetWindowSubclass(scroller, Some(tab_scroller_proc), 0x7473, 0);
+        if IsWindowVisible(scroller) != 0 {
+            let mut rect = RECT::default();
+            GetWindowRect(scroller, &mut rect);
+            MapWindowPoints(null_mut(), tab, (&mut rect as *mut RECT).cast(), 2);
+            ExcludeClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
+        }
+    }
+}
+
+unsafe extern "system" fn tab_scroller_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: Windows invokes this on the UI thread with valid payloads.
+    unsafe {
+        match message {
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(tab_scroller_proc), id);
+            }
+            WM_ERASEBKGND if tab_style(GetParent(hwnd)).is_some() => return 1,
+            WM_PAINT if tab_style(GetParent(hwnd)).is_some() => {
+                let _paint = crate::work::paint(hwnd as usize);
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                buffered(hwnd, dc, |target| paint_tab_scroller(hwnd, target));
+                EndPaint(hwnd, &paint);
+                return 0;
+            }
+            WM_PRINTCLIENT if tab_style(GetParent(hwnd)).is_some() => {
+                paint_tab_scroller(hwnd, wparam as HDC);
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                arm_mouse_leave(hwnd);
+                crate::native::invalidate(hwnd, false);
+            }
+            WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                crate::native::invalidate(hwnd, false);
+                return result;
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// Paint the scroller as two chevron buttons on the strip's background,
+/// with hover and pressed fills, and a muted chevron at either end.
+unsafe fn paint_tab_scroller(hwnd: HWND, dc: HDC) {
+    if dc.is_null() {
+        return;
+    }
+    // SAFETY: The scroller, its tab strip parent and the DC are live on
+    // this UI thread.
+    unsafe {
+        let tab = GetParent(hwnd);
+        let (Some(colors), Some(config)) = (colors(tab), tab_style(tab)) else {
+            return;
+        };
+        let tc = config.colors;
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        let dpi = dpi(hwnd);
+        let dip = |value| crate::layout::scale(dpi, value);
+        let (mut low, mut high) = (0i32, 0i32);
+        SendMessageW(
+            hwnd,
+            UDM_GETRANGE32,
+            (&mut low as *mut i32) as WPARAM,
+            (&mut high as *mut i32) as LPARAM,
+        );
+        let position = SendMessageW(hwnd, UDM_GETPOS32, 0, 0) as i32;
+        let enabled = IsWindowEnabled(hwnd) != 0;
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor);
+        ScreenToClient(hwnd, &mut cursor);
+        let pressed = GetCapture() == hwnd
+            || windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x01) < 0;
+        let mid = (client.left + client.right) / 2;
+        let halves = [
+            (
+                RECT {
+                    right: mid,
+                    ..client
+                },
+                ChevronDirection::Left,
+                position > low.min(high),
+            ),
+            (
+                RECT {
+                    left: mid,
+                    ..client
+                },
+                ChevronDirection::Right,
+                position < high.max(low),
+            ),
+        ];
+        let mut canvas = Canvas::new(client, colors.background);
+        let inset = dip(2);
+        for (half, _, live) in halves {
+            if enabled && live && PtInRect(&half, cursor) != 0 {
+                let button = RECT {
+                    left: half.left + inset,
+                    top: half.top + inset,
+                    right: half.right - inset,
+                    bottom: half.bottom - inset,
+                };
+                let fill = if pressed {
+                    tc.active_fill
+                } else {
+                    tc.hover_fill
+                };
+                canvas.fill(button, dip(4) as f32, fill);
+            }
+        }
+        blit(dc, &canvas);
+        for (half, direction, live) in halves {
+            let color = if enabled && live {
+                tc.text
+            } else {
+                mix(tc.muted_text, colors.background, 45)
+            };
+            draw_chevron(
+                dc,
+                (half.left + half.right) / 2,
+                (half.top + half.bottom) / 2,
+                dpi,
+                color,
+                direction,
+            );
+        }
+    }
 }
 
 /// Paint modern Fluent underline or segmented tabs with hover highlights,
@@ -4049,194 +4700,26 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
         let tc = config.colors;
         let rtl = config.rtl && GetLayout(dc) & LAYOUT_RTL == 0;
         let himl = SendMessageW(hwnd, TCM_GETIMAGELIST, 0, 0) as HIMAGELIST;
-        let (mut icon_w, mut icon_h) = (0, 0);
-        if himl != 0 {
-            ImageList_GetIconSize(himl, &mut icon_w, &mut icon_h);
-        }
 
         let saved = SaveDC(dc);
+        adopt_tab_scroller(hwnd, dc);
         let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
         if !font.is_null() {
             SelectObject(dc, font);
         }
         SetBkMode(dc, TRANSPARENT as i32);
 
-        let mut strip_left = i32::MAX;
-        let mut strip_top = i32::MAX;
-        let mut strip_right = client.left;
-        let mut strip_bottom = client.top;
-        let mut tabs = Vec::with_capacity(count);
-        let icon_gap = dip(6);
-        let badge_gap = dip(6);
-        let badge_pad_x = dip(6);
-        let badge_pad_y = dip(2);
         let text_flags =
             DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | if rtl { DT_RTLREADING } else { 0 };
-
-        with_tab_badges(hwnd, |badges| {
-            for index in 0..count {
-                let mut rect = RECT::default();
-                if SendMessageW(
-                    hwnd,
-                    TCM_GETITEMRECT,
-                    index,
-                    (&mut rect as *mut RECT) as LPARAM,
-                ) == 0
-                {
-                    continue;
-                }
-                strip_left = strip_left.min(rect.left);
-                strip_top = strip_top.min(rect.top);
-                strip_right = strip_right.max(rect.right);
-                strip_bottom = strip_bottom.max(rect.bottom);
-
-                let mut text_buf = [0u16; 128];
-                let mut item = TCITEMW {
-                    mask: TCIF_TEXT | if himl != 0 { TCIF_IMAGE } else { 0 },
-                    pszText: text_buf.as_mut_ptr(),
-                    cchTextMax: text_buf.len() as i32,
-                    iImage: -1,
-                    ..TCITEMW::default()
-                };
-                SendMessageW(
-                    hwnd,
-                    TCM_GETITEMW,
-                    index,
-                    (&mut item as *mut TCITEMW) as LPARAM,
-                );
-                let text_len = text_buf
-                    .iter()
-                    .position(|&unit| unit == 0)
-                    .unwrap_or(text_buf.len());
-                let mut text = text_buf[..text_len].to_vec();
-                text.push(0);
-
-                let label_w = if text_len > 0 {
-                    let mut measured = RECT::default();
-                    crate::native::draw_text(
-                        dc,
-                        text.as_ptr(),
-                        text_len as i32,
-                        &mut measured,
-                        text_flags | DT_CALCRECT,
-                    );
-                    (measured.right - measured.left).max(0)
-                } else {
-                    0
-                };
-
-                let badge_str = badges.get(index).map_or("", String::as_str);
-                let badge = if badge_str.is_empty() {
-                    Vec::new()
-                } else {
-                    wide(badge_str)
-                };
-                let (badge_w, badge_h) = if badge.len() > 1 {
-                    let mut measured = RECT::default();
-                    crate::native::draw_text(
-                        dc,
-                        badge.as_ptr(),
-                        -1,
-                        &mut measured,
-                        text_flags | DT_CALCRECT,
-                    );
-                    let tw = (measured.right - measured.left).max(0);
-                    let th = (measured.bottom - measured.top).max(dip(12));
-                    let max_h = ((rect.bottom - rect.top) - dip(6)).max(dip(12));
-                    let bh = (th + badge_pad_y).min(max_h).max(dip(14));
-                    let bw = (tw + badge_pad_x * 2).max(bh);
-                    (bw, bh)
-                } else {
-                    (0, 0)
-                };
-
-                let glyph = tab_glyph(hwnd, index);
-                let has_icon =
-                    glyph.is_some() || (himl != 0 && item.iImage >= 0 && icon_w > 0 && icon_h > 0);
-                let eff_icon_w = if glyph.is_some() { dip(16) } else { icon_w };
-                let eff_icon_h = if glyph.is_some() { dip(16) } else { icon_h };
-                let iw = if has_icon { eff_icon_w } else { 0 };
-                let g1 = if has_icon && label_w > 0 { icon_gap } else { 0 };
-                let g2 = if badge_w > 0 && (has_icon || label_w > 0) {
-                    badge_gap
-                } else {
-                    0
-                };
-                let avail_left = rect.left + dip(4);
-                let avail_right = (rect.right - dip(4)).max(avail_left);
-                let avail_w = (avail_right - avail_left).max(0);
-                let natural_total = iw + g1 + label_w + g2 + badge_w;
-                let shown_label_w = label_w.min((avail_w - iw - g1 - g2 - badge_w).max(0));
-                let total = (iw + g1 + shown_label_w + g2 + badge_w).min(natural_total);
-                let start_x = avail_left + ((avail_w - total) / 2).max(0);
-                let tab_mid_y = (rect.top + rect.bottom) / 2;
-
-                let (icon_rect, label_rect, badge_rect) = if !rtl {
-                    let mut cursor = start_x;
-                    let icon_rect = has_icon.then(|| {
-                        let r = RECT {
-                            left: cursor,
-                            top: tab_mid_y - eff_icon_h / 2,
-                            right: cursor + eff_icon_w,
-                            bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
-                        };
-                        cursor += eff_icon_w + g1;
-                        r
-                    });
-                    let label_rect = RECT {
-                        left: cursor,
-                        top: rect.top,
-                        right: (cursor + shown_label_w).min(avail_right),
-                        bottom: rect.bottom,
-                    };
-                    cursor += shown_label_w + g2;
-                    let badge_rect = (badge_w > 0).then(|| RECT {
-                        left: cursor,
-                        top: tab_mid_y - badge_h / 2,
-                        right: (cursor + badge_w).min(avail_right),
-                        bottom: tab_mid_y - badge_h / 2 + badge_h,
-                    });
-                    (icon_rect, label_rect, badge_rect)
-                } else {
-                    let mut cursor = start_x;
-                    let badge_rect = (badge_w > 0).then(|| {
-                        let r = RECT {
-                            left: cursor,
-                            top: tab_mid_y - badge_h / 2,
-                            right: (cursor + badge_w).min(avail_right),
-                            bottom: tab_mid_y - badge_h / 2 + badge_h,
-                        };
-                        cursor += badge_w + g2;
-                        r
-                    });
-                    let label_rect = RECT {
-                        left: cursor,
-                        top: rect.top,
-                        right: (cursor + shown_label_w).min(avail_right),
-                        bottom: rect.bottom,
-                    };
-                    cursor += shown_label_w + g1;
-                    let icon_rect = has_icon.then(|| RECT {
-                        left: cursor,
-                        top: tab_mid_y - eff_icon_h / 2,
-                        right: cursor + eff_icon_w,
-                        bottom: tab_mid_y - eff_icon_h / 2 + eff_icon_h,
-                    });
-                    (icon_rect, label_rect, badge_rect)
-                };
-
-                tabs.push(MeasuredTab {
-                    rect,
-                    text,
-                    badge,
-                    icon_index: item.iImage,
-                    glyph,
-                    icon_rect,
-                    label_rect,
-                    badge_rect,
-                });
-            }
-        });
+        let tabs = measure_fluent_tabs(hwnd, dc, dpi, rtl, himl);
+        let (mut strip_left, mut strip_top) = (i32::MAX, i32::MAX);
+        let (mut strip_right, mut strip_bottom) = (client.left, client.top);
+        for tab in &tabs {
+            strip_left = strip_left.min(tab.rect.left);
+            strip_top = strip_top.min(tab.rect.top);
+            strip_right = strip_right.max(tab.rect.right);
+            strip_bottom = strip_bottom.max(tab.rect.bottom);
+        }
 
         if tabs.is_empty() {
             FillRect(dc, &client, colors.brush);
@@ -4361,7 +4844,7 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                     tab.text.as_ptr(),
                     -1,
                     &mut label_rect,
-                    text_flags | DT_END_ELLIPSIS,
+                    tab_label_flags(text_flags) | DT_END_ELLIPSIS,
                 );
             }
             if let Some(mut badge_rect) = tab.badge_rect {
@@ -4980,6 +5463,7 @@ unsafe extern "system" fn badge_proc(
             }
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 buffered(hwnd, dc, |target| paint_badge(hwnd, target));

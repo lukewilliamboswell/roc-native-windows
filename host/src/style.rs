@@ -121,6 +121,9 @@ pub(crate) struct Appearance {
     pub(crate) font: Option<AppearanceFont>,
     pub(crate) border: WindowBorder,
     pub(crate) corners: WindowCorners,
+    /// What fills the window behind its content. The `backdrop` attribute,
+    /// not the appearance word, carries it.
+    pub(crate) material: crate::backdrop::Material,
 }
 
 impl Appearance {
@@ -211,6 +214,7 @@ impl Appearance {
             font,
             border,
             corners,
+            material: crate::backdrop::Material::Solid,
         })
     }
 }
@@ -419,6 +423,7 @@ pub(crate) mod native {
         Appearance, ButtonEmphasis, Caption, InfoBarSeverity, Scheme, WindowBorder, WindowCorners,
     };
     use crate::Result;
+    use crate::backdrop::Material;
     use crate::controls::list_view::CellTone;
     use crate::win32::{wide, window_text};
     use std::cell::RefCell;
@@ -685,10 +690,39 @@ pub(crate) mod native {
         /// light dialog paints its face in `COLOR_BTNFACE`, but its edits,
         /// lists and trees keep `COLOR_WINDOW`.
         system_field: Option<COLORREF>,
+        /// The backdrop showing through the window ground and the color
+        /// that keys it, when one applies.
+        ground: Option<(Material, COLORREF)>,
     }
 
     /// Fluent's dark window, layer and text colors.
     const DARK: (COLORREF, COLORREF, COLORREF) = (0x0020_2020, 0x00ff_ffff, 0x002b_2b2b);
+
+    /// The tone a system material settles to without a palette, from
+    /// Fluent's fallback colors: what text on it anti-aliases against.
+    pub(crate) fn material_tone(material: Material, dark: bool) -> Option<COLORREF> {
+        Some(match (material, dark) {
+            (Material::Mica, false) => 0x00f3_f3f3,
+            (Material::Mica, true) => 0x0020_2020,
+            (Material::MicaAlt, false) => 0x00da_dada,
+            (Material::MicaAlt, true) => 0x000a_0a0a,
+            (Material::Acrylic, false) => 0x00fc_fcfc,
+            (Material::Acrylic, true) => 0x002c_2c2c,
+            (Material::Solid | Material::Shader, _) => return None,
+        })
+    }
+
+    /// The color that keys a backdrop through the controls on the window
+    /// ground: the ground color one step less blue, which no fill derived
+    /// from the palette matches by accident. A step down keeps it no
+    /// lighter than the ground, so light fields never take it as their fill.
+    pub(crate) fn ground_key(ground: COLORREF) -> COLORREF {
+        if ground & 0x00ff_0000 == 0 {
+            ground + 0x0001_0000
+        } else {
+            ground - 0x0001_0000
+        }
+    }
 
     /// Surface fill of a `Ui.panel`.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -698,6 +732,8 @@ pub(crate) mod native {
         Elevated,
         AccentTint,
         Transparent,
+        /// An elevated card that shows its own baked shader backdrop.
+        Shader,
     }
 
     impl PanelSurface {
@@ -706,6 +742,7 @@ pub(crate) mod native {
                 Some("elevated") => Self::Elevated,
                 Some("accent-tint") => Self::AccentTint,
                 Some("transparent") => Self::Transparent,
+                Some("shader") => Self::Shader,
                 Some(_) => Self::Inset,
                 None if legacy_accent_tint => Self::AccentTint,
                 None => Self::Inset,
@@ -751,10 +788,30 @@ pub(crate) mod native {
                         Scheme::FollowSystem => system.dark,
                     };
                 let mut system_field = None;
-                let (background, foreground, surface) =
+                // Dialogs and contrast themes keep a solid ground.
+                let material = Some(appearance.material).filter(|&material| {
+                    !high_contrast
+                        && style & WS_EX_DLGMODALFRAME == 0
+                        && crate::theme::ground::supported(material)
+                });
+                let (background, foreground, mut surface) =
                     if let (false, Some(tokens)) = (high_contrast, appearance.palette) {
                         let tokens = tokens[usize::from(dark)];
                         (tokens.window, tokens.text, tokens.surface)
+                    } else if let Some(tone) =
+                        material.and_then(|material| material_tone(material, dark))
+                    {
+                        // The material's own fallback tone, which text
+                        // anti-aliases against, with layers over it.
+                        if dark {
+                            (tone, DARK.1, DARK.2)
+                        } else {
+                            (
+                                tone,
+                                GetSysColor(COLOR_WINDOWTEXT),
+                                mix(tone, 0x00ff_ffff, 50),
+                            )
+                        }
                     } else if dark {
                         DARK
                     } else {
@@ -768,6 +825,24 @@ pub(crate) mod native {
                         let foreground = GetSysColor(foreground);
                         (background, foreground, mix(background, foreground, 4))
                     };
+                let ground = material.map(|material| {
+                    // Fields stay opaque: light ones keep their own fill
+                    // rather than the keyed ground.
+                    if !dark {
+                        system_field = Some(if appearance.palette.is_some() {
+                            background
+                        } else {
+                            GetSysColor(COLOR_WINDOW)
+                        });
+                    }
+                    // Fills derive from the ground color itself, so only
+                    // the ground and what matches it show the backdrop.
+                    let key = ground_key(background);
+                    if surface == background {
+                        surface = key;
+                    }
+                    (material, key)
+                });
                 Self {
                     background,
                     foreground,
@@ -790,12 +865,20 @@ pub(crate) mod native {
                     rtl: system.rtl || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
                     custom: appearance.accent.is_some() || appearance.palette.is_some(),
                     system_field,
+                    ground,
                 }
             }
         }
 
+        /// The window ground: under a backdrop, the color that keys it.
         pub(crate) fn background(&self) -> COLORREF {
-            self.background
+            self.ground.map_or(self.background, |(_, key)| key)
+        }
+
+        /// The backdrop behind the window ground and the color that keys
+        /// it: a control pixel in exactly this color shows the backdrop.
+        pub(crate) fn ground(&self) -> Option<(Material, COLORREF)> {
+            self.ground
         }
 
         /// The DWM border color (`DWMWA_BORDER_COLOR`), ignoring overrides in High Contrast.
@@ -837,12 +920,21 @@ pub(crate) mod native {
             self.dark
         }
 
-        /// The fill behind editable fields, lists and trees.
-        pub(crate) fn field(&self) -> COLORREF {
+        /// The fill behind editable fields, lists and trees on `surface`,
+        /// the fill of the panel or window they sit on. A light field is
+        /// never darker than that surface: on a card lighter than the field
+        /// fill, such as a custom palette's Elevated card, it takes the
+        /// card's fill instead of looking recessed. Dark and contrast
+        /// themes keep their fixed field fill.
+        pub(crate) fn field_on(&self, surface: COLORREF) -> COLORREF {
             if self.dark {
-                self.surface
+                return self.surface;
+            }
+            let field = self.system_field.unwrap_or(self.background);
+            if !self.high_contrast && luminance(surface) > luminance(field) {
+                surface
             } else {
-                self.system_field.unwrap_or(self.background)
+                field
             }
         }
 
@@ -870,7 +962,7 @@ pub(crate) mod native {
                 PanelSurface::Transparent => parent_background,
                 _ if self.high_contrast => self.background,
                 PanelSurface::Inset => self.surface,
-                PanelSurface::Elevated => {
+                PanelSurface::Elevated | PanelSurface::Shader => {
                     if self.dark {
                         mix(self.surface, 0x00ff_ffff, 6)
                     } else if self.custom {
@@ -901,13 +993,15 @@ pub(crate) mod native {
                     )
                 }),
             };
-            let elevation = (surface == PanelSurface::Elevated && !self.high_contrast).then(|| {
-                if self.dark {
-                    mix(parent_background, 0, 35)
-                } else {
-                    mix(parent_background, 0, 10)
-                }
-            });
+            let elevation = (matches!(surface, PanelSurface::Elevated | PanelSurface::Shader)
+                && !self.high_contrast)
+                .then(|| {
+                    if self.dark {
+                        mix(parent_background, 0, 35)
+                    } else {
+                        mix(parent_background, 0, 10)
+                    }
+                });
             Paint {
                 background,
                 foreground: self.foreground,
@@ -1815,6 +1909,25 @@ pub(crate) mod native {
             emphasis: ButtonEmphasis,
             window_default: bool,
         ) -> Option<ButtonPalette> {
+            let mut colors = self.button_states(background, emphasis, window_default)?;
+            // A hover or pressed fill in the ground key would show the
+            // backdrop instead of the state: step it off the key.
+            if let Some((_, key)) = self.ground {
+                for state in [&mut colors.hover, &mut colors.pressed] {
+                    if *state == key {
+                        *state = ground_key(key);
+                    }
+                }
+            }
+            Some(colors)
+        }
+
+        fn button_states(
+            &self,
+            background: COLORREF,
+            emphasis: ButtonEmphasis,
+            window_default: bool,
+        ) -> Option<ButtonPalette> {
             if self.high_contrast {
                 return None;
             }
@@ -2372,7 +2485,7 @@ pub(crate) mod native {
 
         /// Colors for a Fluent search input (`Ui.search_box`).
         pub(crate) fn search_box(&self, outer_bg: COLORREF) -> SearchBoxColors {
-            let fill = self.field();
+            let fill = self.field_on(outer_bg);
             if self.high_contrast {
                 // SAFETY: GetSysColor has no preconditions.
                 let (highlight, gray) =
@@ -2433,6 +2546,13 @@ pub(crate) mod native {
         pixels: Vec<[f32; 3]>,
     }
 
+    /// What a shape blends toward: one color, or a pixel each.
+    #[derive(Clone, Copy)]
+    enum Fill<'a> {
+        Color(COLORREF),
+        Pixels(&'a [u32]),
+    }
+
     const MAX_SCRATCH_PIXELS: usize = 262_144;
     const MAX_BACKBUFFER_PIXELS: i64 = 1_048_576;
 
@@ -2453,6 +2573,34 @@ pub(crate) mod native {
         /// a pill or circle.
         pub(crate) fn fill(&mut self, shape: RECT, radius: f32, color: COLORREF) {
             self.shape(shape, radius, color, None, None);
+        }
+
+        /// Start from these blue-first pixels, one per pixel of the area in
+        /// top-down rows, rather than one background color.
+        pub(crate) fn seed(&mut self, bgr: &[u32]) {
+            for (pixel, &value) in self.pixels.iter_mut().zip(bgr) {
+                let [blue, green, red, _] = value.to_le_bytes();
+                *pixel = [red, green, blue].map(f32::from);
+            }
+        }
+
+        /// Darken what a rounded rectangle covers by `amount` (0 to 1), as a
+        /// translucent shadow over whatever the canvas holds.
+        pub(crate) fn shade(&mut self, shape: RECT, radius: f32, amount: f32) {
+            self.shape_with(
+                shape,
+                radius,
+                Fill::Color(0),
+                None,
+                None,
+                amount.clamp(0.0, 1.0),
+            );
+        }
+
+        /// Fill a rounded rectangle with these blue-first pixels, one per
+        /// pixel of the area, such as a card's own backdrop.
+        pub(crate) fn fill_from(&mut self, shape: RECT, radius: f32, bgr: &[u32]) {
+            self.shape_with(shape, radius, Fill::Pixels(bgr), None, None, 1.0);
         }
 
         /// Stroke a rounded rectangle's inside edge.
@@ -2635,6 +2783,18 @@ pub(crate) mod native {
             stroke: Option<f32>,
             min_y: Option<i32>,
         ) {
+            self.shape_with(shape, radius, Fill::Color(color), stroke, min_y, 1.0);
+        }
+
+        fn shape_with(
+            &mut self,
+            shape: RECT,
+            radius: f32,
+            fill: Fill<'_>,
+            stroke: Option<f32>,
+            min_y: Option<i32>,
+            opacity: f32,
+        ) {
             let (width, height) = (
                 (shape.right - shape.left) as f32,
                 (shape.bottom - shape.top) as f32,
@@ -2649,7 +2809,10 @@ pub(crate) mod native {
             );
             let half = (width / 2.0 - radius, height / 2.0 - radius);
             let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
-            let color = color.to_le_bytes().map(f32::from);
+            let uniform = match fill {
+                Fill::Color(color) => color.to_le_bytes().map(f32::from),
+                Fill::Pixels(_) => [0.0; 4],
+            };
             let columns = self.area.right - self.area.left;
             let left = shape.left.max(self.area.left);
             let right = shape.right.min(self.area.right);
@@ -2664,14 +2827,23 @@ pub(crate) mod native {
                     let qy = (y as f32 + 0.5 - center.1).abs() - half.1;
                     let outside = qx.max(0.0).hypot(qy.max(0.0));
                     let distance = outside + qx.max(qy).min(0.0) - radius;
-                    let amount = match stroke {
-                        Some(stroke) => coverage(distance) - coverage(distance + stroke),
-                        None => coverage(distance),
-                    };
+                    let amount = opacity
+                        * match stroke {
+                            Some(stroke) => coverage(distance) - coverage(distance + stroke),
+                            None => coverage(distance),
+                        };
                     if amount <= 0.0 {
                         continue;
                     }
                     let index = ((y - self.area.top) * columns + x - self.area.left) as usize;
+                    let color = match fill {
+                        Fill::Color(_) => uniform,
+                        Fill::Pixels(pixels) => {
+                            let [blue, green, red, _] =
+                                pixels.get(index).copied().unwrap_or(0).to_le_bytes();
+                            [red, green, blue, 0].map(f32::from)
+                        }
+                    };
                     let pixel = &mut self.pixels[index];
                     for channel in 0..3 {
                         pixel[channel] += (color[channel] - pixel[channel]) * amount;
@@ -2887,6 +3059,7 @@ pub(crate) mod native {
 
     impl Drop for StyledWindow {
         fn drop(&mut self) {
+            crate::theme::ground::forget_painter(self.hwnd);
             // SAFETY: Removal is idempotent if WM_NCDESTROY already detached the subclass.
             unsafe { RemoveWindowSubclass(self.hwnd, Some(styled_proc), 1) };
         }
@@ -2916,6 +3089,7 @@ pub(crate) mod native {
                 WM_ERASEBKGND => return 1,
                 WM_NCHITTEST if (*(data as *const Paint)).panel => return HTTRANSPARENT as LRESULT,
                 WM_PAINT => {
+                    let _paint = crate::work::paint(hwnd as usize);
                     let mut paint = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut paint);
                     buffered(hwnd, dc, |target| {
@@ -3090,6 +3264,13 @@ pub(crate) mod native {
         });
     }
 
+    /// How much darker an elevation shadow is than the surface it falls
+    /// on, so it can darken a backdrop by as much.
+    fn shade(surface: COLORREF, shadow: COLORREF) -> f32 {
+        let green = |color: COLORREF| f32::from(color.to_le_bytes()[1]).max(1.0);
+        (1.0 - green(shadow) / green(surface)).clamp(0.0, 1.0)
+    }
+
     unsafe fn fill_rect(dc: HDC, brush: HGDIOBJ, rect: RECT, color: COLORREF) {
         if rect.right <= rect.left || rect.bottom <= rect.top {
             return;
@@ -3106,7 +3287,9 @@ pub(crate) mod native {
     /// straight interior and edges via fast GDI `FillRect` and only the four
     /// small corner tiles via `Canvas`, keeping memory bounded for arbitrarily
     /// tall scrolling panels.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_rounded_panel(
+        hwnd: HWND,
         dc: HDC,
         brush: HGDIOBJ,
         rect: RECT,
@@ -3128,14 +3311,28 @@ pub(crate) mod native {
             top: rect.top + shadow_px,
             ..rect
         };
+        // On a shader backdrop the corners and the shadow blend with the
+        // backdrop itself, not with the color that keys it.
         let paint_tile = |tile: RECT| {
             let mut canvas = Canvas::new(tile, paint.outer_background);
+            let under = crate::theme::ground::backdrop_under(hwnd, tile, paint.outer_background);
+            if let Some(under) = &under {
+                canvas.seed(under);
+            }
             if shadow_px > 0
                 && let Some(shadow) = paint.elevation
             {
-                canvas.fill(shadow_rect, radius, shadow);
+                if under.is_some() {
+                    canvas.shade(shadow_rect, radius, shade(paint.outer_background, shadow));
+                } else {
+                    canvas.fill(shadow_rect, radius, shadow);
+                }
             }
-            canvas.fill(card, radius, paint.background);
+            // A card with its own backdrop fills with it.
+            match crate::theme::ground::backdrop_under(hwnd, tile, paint.background) {
+                Some(own) => canvas.fill_from(card, radius, &own),
+                None => canvas.fill(card, radius, paint.background),
+            }
             if let Some(border) = paint.border {
                 canvas.ring(card, radius, stroke, border);
             }
@@ -3143,6 +3340,15 @@ pub(crate) mod native {
             unsafe { blit_canvas(dc, &canvas) };
         };
 
+        // The card's straight interior: its own backdrop, or its color.
+        let fill_surface = |part: RECT| {
+            // SAFETY: `dc` and `brush` are valid for the duration of `draw`.
+            unsafe {
+                if !crate::theme::ground::paint_under(hwnd, dc, part, paint.background) {
+                    fill_rect(dc, brush, part, paint.background);
+                }
+            }
+        };
         let corner_w = r + stroke_px + 1;
         let top_h = r + stroke_px + 1;
         let bot_h = r + stroke_px + shadow_px + 1;
@@ -3177,29 +3383,19 @@ pub(crate) mod native {
                         },
                         border,
                     );
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: rect.left + stroke_px,
-                            top: mid_top,
-                            right: rect.right - stroke_px,
-                            bottom: mid_bot,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: rect.left + stroke_px,
+                        top: mid_top,
+                        right: rect.right - stroke_px,
+                        bottom: mid_bot,
+                    });
                 } else {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: rect.left,
-                            top: mid_top,
-                            right: rect.right,
-                            bottom: mid_bot,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: rect.left,
+                        top: mid_top,
+                        right: rect.right,
+                        bottom: mid_bot,
+                    });
                 }
                 // Top straight strip between corners.
                 if let Some(border) = paint.border {
@@ -3214,43 +3410,28 @@ pub(crate) mod native {
                         },
                         border,
                     );
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: rect.top + stroke_px,
-                            right: cx1,
-                            bottom: mid_top,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: cx0,
+                        top: rect.top + stroke_px,
+                        right: cx1,
+                        bottom: mid_top,
+                    });
                 } else {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: rect.top,
-                            right: cx1,
-                            bottom: mid_top,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: cx0,
+                        top: rect.top,
+                        right: cx1,
+                        bottom: mid_top,
+                    });
                 }
                 // Bottom straight strip between corners.
                 if let Some(border) = paint.border {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: mid_bot,
-                            right: cx1,
-                            bottom: card.bottom - stroke_px,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: cx0,
+                        top: mid_bot,
+                        right: cx1,
+                        bottom: card.bottom - stroke_px,
+                    });
                     fill_rect(
                         dc,
                         brush,
@@ -3263,32 +3444,27 @@ pub(crate) mod native {
                         border,
                     );
                 } else {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: mid_bot,
-                            right: cx1,
-                            bottom: card.bottom,
-                        },
-                        paint.background,
-                    );
+                    fill_surface(RECT {
+                        left: cx0,
+                        top: mid_bot,
+                        right: cx1,
+                        bottom: card.bottom,
+                    });
                 }
                 if shadow_px > 0
                     && let Some(shadow) = paint.elevation
                 {
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            left: cx0,
-                            top: card.bottom,
-                            right: cx1,
-                            bottom: rect.bottom,
-                        },
-                        shadow,
-                    );
+                    let strip = RECT {
+                        left: cx0,
+                        top: card.bottom,
+                        right: cx1,
+                        bottom: rect.bottom,
+                    };
+                    if crate::theme::ground::baked_under(hwnd, paint.outer_background) {
+                        paint_tile(strip);
+                    } else {
+                        fill_rect(dc, brush, strip, shadow);
+                    }
                 }
             }
             // Four antialiased corner tiles.
@@ -3588,7 +3764,9 @@ pub(crate) mod native {
                         );
                     }
                 } else if radius_px > 0 {
-                    draw_rounded_panel(dc, brush, rect, paint, radius_px, stroke_px, shadow_px);
+                    draw_rounded_panel(
+                        hwnd, dc, brush, rect, paint, radius_px, stroke_px, shadow_px,
+                    );
                 } else if shadow_px > 0
                     && let Some(shadow) = paint.elevation
                 {
@@ -3596,7 +3774,9 @@ pub(crate) mod native {
                         bottom: rect.bottom - shadow_px,
                         ..rect
                     };
-                    fill_rect(dc, brush, card, paint.background);
+                    if !crate::theme::ground::paint_under(hwnd, dc, card, paint.background) {
+                        fill_rect(dc, brush, card, paint.background);
+                    }
                     if let Some(border) = paint.border {
                         SetDCBrushColor(dc, border);
                         if stroke_px == 1 {
@@ -3640,17 +3820,25 @@ pub(crate) mod native {
                             );
                         }
                     }
-                    fill_rect(
-                        dc,
-                        brush,
-                        RECT {
-                            top: card.bottom,
-                            ..rect
-                        },
-                        shadow,
-                    );
+                    let strip = RECT {
+                        top: card.bottom,
+                        ..rect
+                    };
+                    match crate::theme::ground::backdrop_under(hwnd, strip, paint.outer_background)
+                    {
+                        // A shadow on a shader backdrop darkens the backdrop.
+                        Some(under) => {
+                            let mut canvas = Canvas::new(strip, paint.outer_background);
+                            canvas.seed(&under);
+                            canvas.shade(strip, 0.0, shade(paint.outer_background, shadow));
+                            blit_canvas(dc, &canvas);
+                        }
+                        None => fill_rect(dc, brush, strip, shadow),
+                    }
                 } else {
-                    FillRect(dc, &rect, brush);
+                    if !crate::theme::ground::paint_under(hwnd, dc, rect, paint.background) {
+                        FillRect(dc, &rect, brush);
+                    }
                     if let Some(border) = paint.border {
                         SetDCBrushColor(dc, border);
                         FrameRect(dc, &rect, brush);
@@ -3659,7 +3847,11 @@ pub(crate) mod native {
                 SetDCBrushColor(dc, prior_color);
                 return;
             }
-            FillRect(dc, &rect, brush);
+            // Text on a shader backdrop draws over the backdrop itself, so
+            // its anti-aliasing blends with what shows around it.
+            if !crate::theme::ground::paint_under(hwnd, dc, rect, paint.background) {
+                FillRect(dc, &rect, brush);
+            }
             if let Some(border) = paint.border {
                 SetDCBrushColor(dc, border);
                 FrameRect(dc, &rect, brush);
@@ -3728,6 +3920,100 @@ pub(crate) mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        // A backdrop keys only the window ground: cards, tints and fields
+        // derive from the ground color itself and stay opaque.
+        #[test]
+        fn a_backdrop_keys_the_ground_but_not_the_fills_derived_from_it() {
+            crate::window::register_test_class();
+            let window = crate::window::create_window("ground-palette").unwrap();
+            assert_eq!(ground_key(0x00f3_f3f3), 0x00f2_f3f3);
+            assert_eq!(ground_key(0x0000_2020), 0x0001_2020);
+            // SAFETY: GetSysColor has no preconditions.
+            let white = unsafe { GetSysColor(COLOR_WINDOW) };
+            for (word, base) in [
+                ("light;0,120,215;system;system", white),
+                (
+                    "light;system;250,250,250/240,240,240/0,0,0/32,32,32/40,40,40/255,255,255;system",
+                    0x00fa_fafa,
+                ),
+            ] {
+                let mut appearance = Appearance::parse(word).unwrap();
+                appearance.material = Material::Shader;
+                let palette = Palette::new(&appearance, window.0);
+                let (material, key) = palette.ground().unwrap();
+                assert_eq!((material, key), (Material::Shader, ground_key(base)));
+                assert_eq!(palette.background(), key);
+                for surface in [
+                    PanelSurface::Inset,
+                    PanelSurface::Elevated,
+                    PanelSurface::AccentTint,
+                ] {
+                    let fill = palette.panel(key, surface, PanelBorder::None, 0).background;
+                    assert_ne!(fill, key, "{word} {surface:?}");
+                }
+                let clear = palette.panel(key, PanelSurface::Transparent, PanelBorder::None, 0);
+                assert_eq!(clear.background, key);
+                assert_ne!(palette.field_on(key), key, "{word}");
+            }
+            let mut mica = Appearance::parse("light;system;system;system").unwrap();
+            mica.material = Material::Mica;
+            let palette = Palette::new(&mica, window.0);
+            if crate::theme::ground::supported(Material::Mica) {
+                assert_eq!(
+                    palette.ground(),
+                    Some((Material::Mica, ground_key(0x00f3_f3f3)))
+                );
+                assert_eq!(palette.field_on(palette.background()), white);
+            } else {
+                assert_eq!(palette.ground(), None);
+            }
+            assert_eq!(
+                Palette::new(&Appearance::default(), window.0).ground(),
+                None
+            );
+        }
+
+        // Text on a system material anti-aliases against the window color,
+        // so each material keys on its own Fluent tone in each scheme, and
+        // a button's hover and pressed fills never take the key and vanish.
+        #[test]
+        fn system_materials_key_on_their_tone_and_button_states_avoid_the_key() {
+            crate::window::register_test_class();
+            let window = crate::window::create_window("material-tones").unwrap();
+            if !crate::theme::ground::supported(Material::Mica) {
+                return;
+            }
+            for material in [Material::Mica, Material::MicaAlt, Material::Acrylic] {
+                for (word, dark) in [("light", false), ("dark", true)] {
+                    let mut appearance =
+                        Appearance::parse(&format!("{word};system;system;system")).unwrap();
+                    appearance.material = material;
+                    let palette = Palette::new(&appearance, window.0);
+                    let tone = material_tone(material, dark).unwrap();
+                    assert_eq!(palette.ground(), Some((material, ground_key(tone))));
+                }
+            }
+            // A palette whose text is its window color makes a subtle
+            // button's hover mix to the key itself.
+            let mut appearance = Appearance::parse(
+                "light;system;243,243,243/250,250,250/243,243,243/32,32,32/40,40,40/255,255,255;system",
+            )
+            .unwrap();
+            appearance.material = Material::Mica;
+            let palette = Palette::new(&appearance, window.0);
+            let (_, key) = palette.ground().unwrap();
+            for emphasis in [
+                ButtonEmphasis::Standard,
+                ButtonEmphasis::Accent,
+                ButtonEmphasis::Subtle,
+                ButtonEmphasis::Critical,
+            ] {
+                let colors = palette.button(key, emphasis, false).unwrap();
+                assert_ne!(colors.hover, key, "{emphasis:?}");
+                assert_ne!(colors.pressed, key, "{emphasis:?}");
+            }
+        }
 
         #[test]
         fn resizing_a_styled_child_invalidates_its_entire_client_area() {
@@ -3953,6 +4239,7 @@ pub(crate) mod native {
                 rtl: false,
                 custom: true,
                 system_field: None,
+                ground: None,
             }
         }
 
@@ -3989,7 +4276,11 @@ pub(crate) mod native {
                             assert_eq!(panel.background, palette.background);
                         }
                         assert!(contrast(panel.border.unwrap(), panel.background) >= 3.0);
-                        for background in [panel.background, palette.background, palette.field()] {
+                        for background in [
+                            panel.background,
+                            palette.background,
+                            palette.field_on(palette.background),
+                        ] {
                             for tone in [
                                 "primary",
                                 "secondary",
@@ -4025,6 +4316,7 @@ pub(crate) mod native {
                 rtl: true,
                 custom: true,
                 system_field: None,
+                ground: None,
             };
             let panel = palette.panel(
                 palette.background,
@@ -4169,6 +4461,7 @@ pub(crate) mod native {
                 rtl: false,
                 custom: true,
                 system_field: None,
+                ground: None,
             };
             // SAFETY: GetSysColor has no preconditions.
             let system = |index| unsafe { GetSysColor(index) };
@@ -4245,7 +4538,11 @@ pub(crate) mod native {
             for tokens in PALETTES {
                 for accent in ACCENTS {
                     let palette = palette(tokens, accent);
-                    for background in [palette.field(), palette.background, palette.surface] {
+                    for background in [
+                        palette.field_on(palette.background),
+                        palette.background,
+                        palette.surface,
+                    ] {
                         let case = format!("{tokens:x?} {accent:x} {background:x}");
                         let selection = palette.selection(background).unwrap();
                         assert!(contrast(selection.fill, background) >= 3.0, "{case}");
@@ -4308,7 +4605,7 @@ pub(crate) mod native {
             assert!(light.accent_button(0x00ff_ffff).is_some());
             let mut dark = palette(DARK, 0x00d4_7800);
             dark.custom = false;
-            assert!(dark.selection(dark.field()).is_none());
+            assert!(dark.selection(dark.field_on(dark.background)).is_none());
             assert!(dark.range(dark.background).is_some());
             let mut contrast_theme = palette(DARK, 0x00d4_7800);
             contrast_theme.high_contrast = true;
@@ -4513,6 +4810,103 @@ pub(crate) mod native {
         }
 
         #[test]
+        fn light_fields_are_never_darker_than_the_surface_they_sit_on() {
+            let surfaces = [
+                PanelSurface::Inset,
+                PanelSurface::Elevated,
+                PanelSurface::AccentTint,
+                PanelSurface::Transparent,
+            ];
+            // The Fluent preset's light tokens: a grey window under lighter cards.
+            let custom = palette(
+                (
+                    color(243, 243, 243),
+                    color(27, 27, 27),
+                    color(251, 251, 251),
+                ),
+                0x00d4_7800,
+            );
+            let window = custom.background;
+            let on = |surface| {
+                let card = custom.panel(window, surface, PanelBorder::Subtle, 8);
+                (card.background, custom.field_on(card.background))
+            };
+            assert_eq!(on(PanelSurface::Elevated), (0x00fd_fdfd, 0x00fd_fdfd));
+            assert_eq!(on(PanelSurface::Inset), (0x00fb_fbfb, 0x00fb_fbfb));
+            assert_eq!(on(PanelSurface::Transparent), (window, window));
+            let (tint, tint_field) = on(PanelSurface::AccentTint);
+            assert!(luminance(tint) < luminance(window));
+            assert_eq!(tint_field, window);
+            assert_eq!(custom.field_on(window), window);
+            for surface in surfaces {
+                let (card, field) = on(surface);
+                assert!(luminance(field) >= luminance(card), "{surface:?}");
+                // The outline is derived from the fill, so a field lifted
+                // onto a card keeps the outline it has on the window.
+                let colors = custom.field_colors(card, field).unwrap();
+                let on_window = custom.field_colors(window, window).unwrap();
+                let tolerance = 0.05;
+                assert!(
+                    contrast(colors.bottom_border, field) + tolerance
+                        >= contrast(on_window.bottom_border, window),
+                    "{surface:?}"
+                );
+                assert!(contrast(colors.border, card) > 1.2, "{surface:?}");
+                assert!(contrast(colors.focus, field) >= 4.5, "{surface:?}");
+            }
+            // A warm custom window with a darker surface: only Elevated lifts.
+            let warm = palette((0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed), 0x00d4_7800);
+            let card = warm.panel(
+                warm.background,
+                PanelSurface::Elevated,
+                PanelBorder::None,
+                8,
+            );
+            assert_eq!(
+                warm.field_on(card.background),
+                mix(0x00e4_eff5, 0x00ff_ffff, 85)
+            );
+            assert_eq!(warm.field_on(warm.surface), warm.background);
+
+            // System light (built-in Fluent): white fields everywhere.
+            let mut system = palette((0x00ff_ffff, 0, mix(0x00ff_ffff, 0, 4)), 0x00d4_7800);
+            system.custom = false;
+            for surface in surfaces {
+                let card = system.panel(0x00ff_ffff, surface, PanelBorder::Subtle, 8);
+                assert_eq!(system.field_on(card.background), 0x00ff_ffff, "{surface:?}");
+            }
+            // A light dialog face keeps the system window fill for fields.
+            let mut dialog = palette((0x00f0_f0f0, 0, mix(0x00f0_f0f0, 0, 4)), 0x00d4_7800);
+            dialog.custom = false;
+            dialog.system_field = Some(0x00ff_ffff);
+            for surface in surfaces {
+                let card = dialog.panel(0x00f0_f0f0, surface, PanelBorder::Subtle, 8);
+                assert_eq!(dialog.field_on(card.background), 0x00ff_ffff, "{surface:?}");
+            }
+
+            // Dark schemes keep the surface fill, custom or not.
+            let dark = palette(DARK, 0x00d4_7800);
+            let dark_custom = palette((0x0019_1d22, 0x00f0_e8e2, 0x0021_2824), 0x00d4_7800);
+            for palette in [&dark, &dark_custom] {
+                for surface in surfaces {
+                    let card = palette.panel(palette.background, surface, PanelBorder::None, 8);
+                    assert_eq!(palette.field_on(card.background), palette.surface);
+                }
+            }
+            assert_eq!(dark.field_on(0x00ff_ffff), DARK.2);
+
+            // Contrast themes keep the paired system window color.
+            for (window, text) in [(0, 0x00ff_ffff), (0x00ff_ffff, 0)] {
+                let mut contrast_theme = palette((window, text, window), 0x00d4_7800);
+                contrast_theme.high_contrast = true;
+                contrast_theme.dark = false;
+                for card in [0, 0x00ff_ffff, 0x0080_8080] {
+                    assert_eq!(contrast_theme.field_on(card), window);
+                }
+            }
+        }
+
+        #[test]
         fn rounded_elevated_panel_renders_antialiased_corners_without_gdi_allocations() {
             use crate::surfaces::OwnedWindow;
             use windows_sys::core::w;
@@ -4637,7 +5031,11 @@ pub(crate) mod native {
             for tokens in PALETTES {
                 for accent in ACCENTS {
                     let palette = palette(tokens, accent);
-                    for field in [palette.field(), palette.background, palette.surface] {
+                    for field in [
+                        palette.field_on(palette.background),
+                        palette.background,
+                        palette.surface,
+                    ] {
                         let list = palette.list(field);
                         assert!(!list.high_contrast);
                         assert!(
@@ -4685,7 +5083,7 @@ pub(crate) mod native {
             );
 
             let dark = palette(DARK, 0x00d4_7800);
-            let dark_list = dark.list(dark.field());
+            let dark_list = dark.list(dark.field_on(dark.background));
             assert_eq!(
                 dark_list.semantic.pill[CellTone::Positive.index()].fill,
                 color(0x1C, 0x3B, 0x1E)

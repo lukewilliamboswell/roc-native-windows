@@ -290,6 +290,12 @@ pub(crate) fn is_animating(hwnd: HWND) -> bool {
     })
 }
 
+/// Whether any control on this thread is still mid-transition.
+#[cfg(test)]
+pub(crate) fn any_animating() -> bool {
+    TRACKS.with(|tracks| tracks.borrow().values().any(|track| track.active))
+}
+
 #[cfg(test)]
 pub(crate) fn has_entry(hwnd: HWND) -> bool {
     TRACKS.with(|tracks| tracks.borrow().contains_key(&(hwnd as usize)))

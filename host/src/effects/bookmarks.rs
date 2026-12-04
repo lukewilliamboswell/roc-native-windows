@@ -14,12 +14,22 @@ pub(super) const OPEN_TIMEOUT_MS: u32 = 10_000;
 
 pub(super) const BOOKMARK_NOT_FOUND: u8 = 1;
 pub(super) const BOOKMARK_UNAVAILABLE: u8 = 2;
+/// Reopening outlived `OPEN_TIMEOUT_MS`.
+pub(super) const BOOKMARK_TIMED_OUT: u8 = 3;
+/// The host could not run the reopen: its work queue was full or the open
+/// ended without an answer.
+pub(super) const BOOKMARK_REFUSED: u8 = 4;
 
 pub(super) const PATH_NOT_FOUND: u8 = 1;
 pub(super) const PATH_WRONG_KIND: u8 = 2;
 pub(super) const PATH_INVALID: u8 = 3;
 pub(super) const PATH_ACCESS_DENIED: u8 = 4;
 pub(super) const PATH_UNAVAILABLE: u8 = 5;
+/// The open outlived `OPEN_TIMEOUT_MS`.
+pub(super) const PATH_TIMED_OUT: u8 = 6;
+/// The host could not run the open: its work queue was full or the open
+/// ended without an answer.
+pub(super) const PATH_REFUSED: u8 = 7;
 
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_PATH_NOT_FOUND: i32 = 3;

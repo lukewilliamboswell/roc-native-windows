@@ -20,6 +20,10 @@ use crate::wire::Key;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+/// A width wider than any window, for asking whether a row's child fills
+/// whatever width it gets.
+const FILL_PROBE: i32 = 1 << 20;
+
 pub(crate) fn scale(dpi: u32, value: i32) -> i32 {
     ((i64::from(value) * i64::from(dpi) + 48) / 96) as i32
 }
@@ -1169,7 +1173,12 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let entry = self.memo.entries.get_mut(&key)?.iter_mut().find(|entry| {
             let width_ok =
                 entry.max_width == max_width || (entry.size.rigid && entry.size.width <= max_width);
-            let height_ok = entry.avail_height == avail_height || entry.size.height_rigid;
+            // A measurement without an available height cannot say how a
+            // fill-height descendant would grow given one, so only one
+            // taken with an available height answers for another.
+            let height_ok = entry.avail_height == avail_height
+                || (entry.size.height_rigid
+                    && entry.avail_height.is_some() == avail_height.is_some());
             width_ok && height_ok
         })?;
         entry.used = generation;
@@ -1640,8 +1649,11 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         )
                     },
                 );
+                // Stretching widens the wrapper to its slot but never
+                // narrows it below a child that overflows the slot, so the
+                // overflow reaches the ancestors as it does unstretched.
                 let width = if stretch.width {
-                    max_width
+                    max_width.max(content.width)
                 } else {
                     content.width
                 };
@@ -2312,12 +2324,18 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             .filter(|&(_, child)| !matches!(self.source.item(child), Item::Skip))
             .collect();
         if items.is_empty() {
-            return Size {
+            let size = Size {
                 width: padding.horizontal(),
                 height: padding.vertical(),
                 rigid: true,
                 height_rigid: true,
             };
+            #[cfg(test)]
+            if out.is_some() {
+                let floor = padding.horizontal();
+                self.flow_frame(key, x, y, size, max_width, padding, Vec::new(), floor);
+            }
+            return size;
         }
         let mut all_rigid = true;
         let mut lines: Vec<Vec<(usize, Key, i32, i32)>> = Vec::new();
@@ -2375,6 +2393,8 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             line_heights.push(cur_h);
         }
         let mut cursor_y = 0;
+        #[cfg(test)]
+        let mut rects = Vec::new();
         if let Some(out) = out.as_deref_mut() {
             for (line_idx, line) in lines.iter().enumerate() {
                 let mut cursor_x = 0;
@@ -2384,16 +2404,11 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         parent: Some(key),
                         index,
                     };
-                    self.place(
-                        child,
-                        link,
-                        pref_w,
-                        x + padding.left + cursor_x,
-                        cy,
-                        Stretch::default(),
-                        None,
-                        out,
-                    );
+                    let cx = x + padding.left + cursor_x;
+                    let _size =
+                        self.place(child, link, pref_w, cx, cy, Stretch::default(), None, out);
+                    #[cfg(test)]
+                    rects.push((cx, cy, _size.width, _size.height));
                     cursor_x += cw + sx;
                 }
                 cursor_y += line_heights[line_idx] + sy;
@@ -2405,12 +2420,18 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         }
         let max_line_w = line_widths.into_iter().max().unwrap_or(0);
         let total_h = (cursor_y - sy).max(0);
-        Size {
+        let size = Size {
             width: max_line_w + padding.horizontal(),
             height: total_h + padding.vertical(),
             rigid: lines.len() <= 1 && all_rigid && max_line_w <= inner,
             height_rigid: true,
+        };
+        #[cfg(test)]
+        if out.is_some() {
+            let floor = padding.horizontal() + 1;
+            self.flow_frame(key, x, y, size, max_width, padding, rects, floor);
         }
+        size
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2438,12 +2459,18 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             .filter(|&(_, child)| !matches!(self.source.item(child), Item::Skip))
             .collect();
         if items.is_empty() {
-            return Size {
+            let size = Size {
                 width: padding.horizontal(),
                 height: padding.vertical(),
                 rigid: true,
                 height_rigid: true,
             };
+            #[cfg(test)]
+            if out.is_some() {
+                let floor = padding.horizontal();
+                self.flow_frame(key, x, y, size, max_width, padding, Vec::new(), floor);
+            }
+            return size;
         }
         let cols = match columns {
             GridColumns::Fixed(count) => count.clamp(1, 64) as usize,
@@ -2466,6 +2493,8 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             cx += w + cg;
         }
         let mut cursor_y = 0;
+        #[cfg(test)]
+        let mut rects = Vec::new();
         for row_items in items.chunks(cols) {
             let mut row_h = 0;
             for (c, &(_, child)) in row_items.iter().enumerate() {
@@ -2483,19 +2512,27 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         width: true,
                         min_height: row_h,
                     };
-                    self.place(child, link, col_w[c], col_x[c], cy, stretch, None, out);
+                    let _size = self.place(child, link, col_w[c], col_x[c], cy, stretch, None, out);
+                    #[cfg(test)]
+                    rects.push((col_x[c], cy, _size.width, _size.height));
                 }
             }
             cursor_y += row_h + rg;
         }
         let total_h = (cursor_y - rg).max(0);
         let used_w = avail_tracks + total_gaps;
-        Size {
+        let size = Size {
             width: used_w + padding.horizontal(),
             height: total_h + padding.vertical(),
             rigid: false,
             height_rigid: true,
+        };
+        #[cfg(test)]
+        if out.is_some() {
+            let floor = padding.horizontal() + total_gaps + cols as i32;
+            self.flow_frame(key, x, y, size, max_width, padding, rects, floor);
         }
+        size
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2730,7 +2767,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         // width to flex controls and flexible spacers.
         let mut has_vdivider = false;
         let mut has_vfill = false;
-        let kinds: Vec<RowKind> = children
+        let mut kinds: Vec<RowKind> = children
             .iter()
             .map(|&(_, child)| {
                 let item = self.source.item(child);
@@ -2761,6 +2798,71 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 }
             })
             .collect();
+        let row_avail_h = if has_vfill {
+            avail_height.map(|ah| (ah - padding.vertical()).max(0))
+        } else {
+            None
+        };
+        let mut rigid = justify == Justify::Start || children.is_empty();
+        let mut height_rigid = row_avail_h.is_none();
+        let mut preferred = Vec::with_capacity(children.len());
+        for (&(_, child), kind) in children.iter().zip(kinds.iter_mut()) {
+            // Stretched controls and spacers take leftover width, so
+            // their own preferred width is never used.
+            if !matches!(kind, RowKind::Fixed) {
+                preferred.push(0);
+                continue;
+            }
+            if let Item::Leaf(Leaf {
+                natural: Natural::Text { .. },
+                font,
+                caption,
+                ..
+            }) = self.source.item(child)
+            {
+                let width = caption
+                    .lines()
+                    .enumerate()
+                    .map(|(line, text)| {
+                        self.measure.text_width(
+                            TextId::new(child, Slot::Line(line as u32)),
+                            font,
+                            text,
+                        )
+                    })
+                    .max()
+                    .unwrap_or(1);
+                rigid &= width <= inner;
+                preferred.push(width.clamp(1, inner));
+                continue;
+            }
+            let child_ah = if row_avail_h.is_some() && self.wants_vfill_in_row(child) {
+                row_avail_h
+            } else {
+                None
+            };
+            let size = self.measured(child, inner, child_ah).size;
+            rigid &= size.rigid;
+            // A container that takes every width it is given, such as a
+            // column of texts or a row around a stretched field, has no
+            // width of its own to reserve. Reserving the whole row for it
+            // stacked the row whenever it had a sibling, so it shares the
+            // leftover width like a flex control instead. Fill-width leaf
+            // controls keep needing ill to share a row.
+            if !size.rigid
+                && size.width >= inner
+                && !matches!(self.source.item(child), Item::Leaf(_))
+                && self.fills(child, child_ah)
+            {
+                *kind = RowKind::ControlFlex {
+                    weight: 1,
+                    wrapper: false,
+                };
+                preferred.push(0);
+                continue;
+            }
+            preferred.push(size.width);
+        }
         let spacer_count = kinds
             .iter()
             .filter(|kind| matches!(kind, RowKind::Spacer))
@@ -2770,54 +2872,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             .filter(|kind| matches!(kind, RowKind::ControlFlex { .. }))
             .count() as i32;
         let total_flex_count = spacer_count + control_flex_count;
-        let row_avail_h = if has_vfill {
-            avail_height.map(|ah| (ah - padding.vertical()).max(0))
-        } else {
-            None
-        };
-        let mut rigid = total_flex_count == 0 && (justify == Justify::Start || children.is_empty());
-        let mut height_rigid = row_avail_h.is_none();
-        let preferred: Vec<i32> = children
-            .iter()
-            .zip(&kinds)
-            .map(|(&(_, child), &kind)| {
-                // Stretched controls and spacers take leftover width, so
-                // their own preferred width is never used.
-                if !matches!(kind, RowKind::Fixed) {
-                    return 0;
-                }
-                if let Item::Leaf(Leaf {
-                    natural: Natural::Text { .. },
-                    font,
-                    caption,
-                    ..
-                }) = self.source.item(child)
-                {
-                    let width = caption
-                        .lines()
-                        .enumerate()
-                        .map(|(line, text)| {
-                            self.measure.text_width(
-                                TextId::new(child, Slot::Line(line as u32)),
-                                font,
-                                text,
-                            )
-                        })
-                        .max()
-                        .unwrap_or(1);
-                    rigid &= width <= inner;
-                    return width.clamp(1, inner);
-                }
-                let child_ah = if row_avail_h.is_some() && self.wants_vfill_in_row(child) {
-                    row_avail_h
-                } else {
-                    None
-                };
-                let size = self.measured(child, inner, child_ah).size;
-                rigid &= size.rigid;
-                size.width
-            })
-            .collect();
+        rigid &= total_flex_count == 0;
         let fixed: i32 = preferred
             .iter()
             .zip(&kinds)
@@ -3109,15 +3164,23 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 }
             }
             let leftover_h = (inner_h - fixed_h - gaps).max(0);
-            for (&(index, child), &w) in children.iter().zip(&vweights) {
+            let spacers: Vec<bool> = children
+                .iter()
+                .map(|&(_, child)| matches!(self.source.item(child), Item::Spacer))
+                .collect();
+            let shares = share_heights(leftover_h, &vweights, &spacers, |index, share| {
+                self.measured(children[index].1, inner, Some(share))
+                    .size
+                    .height
+            });
+            for (position, (&(index, child), &w)) in children.iter().zip(&vweights).enumerate() {
                 let cy = y + padding.top + height;
                 let link = Link {
                     parent: Some(key),
                     index,
                 };
-                if matches!(self.source.item(child), Item::Spacer) {
-                    let sh =
-                        ((i64::from(leftover_h) * i64::from(w)) / i64::from(total_vweight)) as i32;
+                if spacers[position] {
+                    let sh = shares[position];
                     if let Some(out) = out.as_deref_mut() {
                         self.place(
                             child,
@@ -3135,11 +3198,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     height = height.saturating_add(sh + spacing);
                     continue;
                 }
-                let child_ah = if w > 0 {
-                    Some(((i64::from(leftover_h) * i64::from(w)) / i64::from(total_vweight)) as i32)
-                } else {
-                    None
-                };
+                let child_ah = (w > 0).then_some(shares[position]);
                 let stretch = Stretch {
                     width: align == Align::Stretch,
                     min_height: 0,
@@ -3319,6 +3378,13 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         size
     }
 
+    /// Whether `key` takes every width it is given: laid out at a width
+    /// wider than any window, it is that wide. A control clamped to a
+    /// narrow row is not; it stays at its natural width there.
+    fn fills(&mut self, key: Key, avail_height: Option<i32>) -> bool {
+        self.measured(key, FILL_PROBE, avail_height).size.width >= FILL_PROBE
+    }
+
     fn label_height(&mut self, key: Key, font: Font, label: Option<&str>, width: i32) -> i32 {
         label.map_or(0, |title| {
             (self
@@ -3337,7 +3403,13 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         avail_height: Option<i32>,
     ) -> (Size, Parts) {
         let font = leaf.font;
-        let label_height = self.label_height(key, font, leaf.label.as_deref(), max_width);
+        let label = leaf.label.as_deref();
+        // A fill-height control shares the available height with its
+        // label, so it needs the label's height before its own. Only
+        // controls as wide as `max_width` fill a height, so this label
+        // height at `max_width` is also its final one.
+        let fill_label_height =
+            avail_height.map(|_| self.label_height(key, font, label, max_width));
         let detail_height = match &leaf.detail {
             Detail::None => 0,
             Detail::Radio => self
@@ -3392,9 +3464,16 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 },
             );
         }
-        let control_avail_h = avail_height.map(|ah| (ah - label_height).max(0));
+        let control_avail_h = avail_height.map(|ah| (ah - fill_label_height.unwrap_or(0)).max(0));
         let (width, height, fixed, height_rigid) =
             self.natural(key, leaf, max_width, detail_height, control_avail_h);
+        // The label sits above the control at the control's width, so it
+        // wraps there. Wrapped at a wider `max_width`, a label over a
+        // narrower control got too few lines and was clipped.
+        let label_height = match fill_label_height {
+            Some(height) if width == max_width => height,
+            _ => self.label_height(key, font, label, width),
+        };
         let note_height = leaf.civil.map_or(0, |civil| {
             (self
                 .measure
@@ -3612,6 +3691,53 @@ fn justify_offsets(justify: Justify, count: usize, spacing: i32, leftover: i32) 
                 let gaps = (count - 1) as i32;
                 (0, spacing + leftover / gaps, leftover % gaps)
             }
+        }
+    }
+}
+
+/// Share a column's `leftover` height among its children by `weights`.
+/// A child that is taller at its share than the share, because its
+/// content cannot shrink that far, keeps its own height, and the rest is
+/// shared again among the others. So the shares add up to `leftover`
+/// whenever the children fit in it, and a column given a height takes
+/// exactly that height rather than overflowing it while room is left.
+/// Spacers have no height of their own and always take their share.
+/// When nothing overflows, each share is `leftover * weight / total`.
+pub(crate) fn share_heights(
+    leftover: i32,
+    weights: &[u32],
+    spacers: &[bool],
+    mut height_at: impl FnMut(usize, i32) -> i32,
+) -> Vec<i32> {
+    let mut shares = vec![0; weights.len()];
+    let mut frozen = vec![false; weights.len()];
+    loop {
+        let free: Vec<usize> = (0..weights.len())
+            .filter(|&index| weights[index] > 0 && !frozen[index])
+            .collect();
+        let weight: i64 = free.iter().map(|&index| i64::from(weights[index])).sum();
+        if weight == 0 {
+            return shares;
+        }
+        let taken: i32 = (0..weights.len())
+            .filter(|&index| frozen[index])
+            .map(|index| shares[index])
+            .fold(0, i32::saturating_add);
+        let room = i64::from((leftover - taken).max(0));
+        let mut froze = false;
+        for &index in &free {
+            shares[index] = (room * i64::from(weights[index]) / weight) as i32;
+            if !spacers[index] {
+                let height = height_at(index, shares[index]);
+                if height > shares[index] {
+                    shares[index] = height;
+                    frozen[index] = true;
+                    froze = true;
+                }
+            }
+        }
+        if !froze {
+            return shares;
         }
     }
 }
@@ -3972,6 +4098,10 @@ struct Frame {
     justify: Justify,
     spacing: i32,
     children: Vec<(i32, i32, i32, i32)>,
+    /// The least width the container takes whatever its content: its
+    /// padding and a pixel for content, and a grid's gaps and a pixel per
+    /// track. Given less, it overflows its maximum.
+    floor: i32,
 }
 
 #[cfg(test)]
@@ -4001,7 +4131,41 @@ impl<S: Source, M: Measure> Layout<'_, S, M> {
             justify,
             spacing,
             children,
+            floor: padding.horizontal() + 1,
         });
+    }
+
+    /// A wrap's or grid's frame: its children sit in its content box,
+    /// spaced by lines or tracks rather than one spacing, and it takes at
+    /// least `floor` whatever its content.
+    #[allow(clippy::too_many_arguments)]
+    fn flow_frame(
+        &mut self,
+        key: Key,
+        x: i32,
+        y: i32,
+        size: Size,
+        max_width: i32,
+        padding: Edges,
+        children: Vec<(i32, i32, i32, i32)>,
+        floor: i32,
+    ) {
+        self.frame(
+            key,
+            x,
+            y,
+            size,
+            max_width,
+            padding,
+            Mode::Single,
+            Align::Start,
+            Justify::Start,
+            0,
+            children,
+        );
+        if let Some(frame) = self.frames.last_mut() {
+            frame.floor = floor;
+        }
     }
 }
 

@@ -258,6 +258,19 @@ fn notify_changed(hwnd: HWND) {
     }
 }
 
+/// The screen point of a mouse message to the bar. Its client coordinates
+/// are relative to where the bar was when the message was read, which is
+/// where it still is while the message is handled.
+fn screen_point(hwnd: HWND, lparam: LPARAM) -> POINT {
+    let mut pt = POINT {
+        x: i32::from((lparam & 0xffff) as u16 as i16),
+        y: i32::from(((lparam >> 16) & 0xffff) as u16 as i16),
+    };
+    // SAFETY: `hwnd` is a live splitter bar on this UI thread.
+    unsafe { ClientToScreen(hwnd, &mut pt) };
+    pt
+}
+
 unsafe fn paint_bar(hwnd: HWND, dc: HDC) {
     let Some(data) = SPLIT_BARS.with(|map| map.borrow().get(&(hwnd as usize)).copied()) else {
         return;
@@ -412,8 +425,7 @@ unsafe extern "system" fn split_bar_proc(
                 let mut need_track = false;
                 let mut need_invalidate = false;
                 let mut changed = false;
-                let mut pt = POINT::default();
-                GetCursorPos(&mut pt);
+                let pt = screen_point(hwnd, lparam);
                 SPLIT_BARS.with(|map| {
                     let mut map = map.borrow_mut();
                     let Some(data) = map.get_mut(&(hwnd as usize)) else {
@@ -470,8 +482,7 @@ unsafe extern "system" fn split_bar_proc(
             WM_LBUTTONDOWN => {
                 SetFocus(hwnd);
                 SetCapture(hwnd);
-                let mut pt = POINT::default();
-                GetCursorPos(&mut pt);
+                let pt = screen_point(hwnd, lparam);
                 SPLIT_BARS.with(|map| {
                     let mut map = map.borrow_mut();
                     if let Some(data) = map.get_mut(&(hwnd as usize)) {
@@ -551,6 +562,7 @@ unsafe extern "system" fn split_bar_proc(
                 }
             }
             WM_PAINT => {
+                let _paint = crate::work::paint(hwnd as usize);
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
                 buffered(hwnd, dc, |target| paint_bar(hwnd, target));
@@ -695,5 +707,224 @@ mod tests {
         // Horizontal divider has 1px height.
         let divider = host.rect(13);
         assert_eq!(divider.3, 1);
+    }
+
+    /// Handle the `SPLIT_PANE_CHANGED` notices the bar posted, as the app
+    /// window's procedure does, without dispatching anything else: a
+    /// captured drag keeps input queued, so `WM_PAINT` never comes between
+    /// steps. Returns how many it handled.
+    fn handle_split_changes(host: &mut TestHost, bar: HWND) -> usize {
+        let mut handled = 0;
+        let mut message = MSG::default();
+        // SAFETY: Remove only this thread's own posted split notices.
+        while unsafe {
+            PeekMessageW(
+                &mut message,
+                null_mut(),
+                SPLIT_PANE_CHANGED,
+                SPLIT_PANE_CHANGED,
+                PM_REMOVE,
+            )
+        } != 0
+        {
+            assert_eq!(message.lParam, bar as LPARAM);
+            let tree = std::mem::replace(&mut host.tree, crate::wire::Tree::new());
+            host.surface_mut().split_pane_changed(&tree, bar).unwrap();
+            host.tree = tree;
+            handled += 1;
+        }
+        handled
+    }
+
+    /// The screen as it is now, without letting any queued paint run,
+    /// against a repaint from scratch: the pixels that differ and their
+    /// bounds.
+    fn stale_pixels(host: &TestHost) -> (usize, (usize, usize, usize, usize)) {
+        // SAFETY: Wait for the compositor to present what was drawn.
+        unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+        let now = host.screen();
+        host.repaint();
+        let fresh = host.screen();
+        let width = fresh.0 as usize;
+        let differing: Vec<(usize, usize)> = now
+            .2
+            .iter()
+            .zip(&fresh.2)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| (i % width, i / width))
+            .collect();
+        let bounds = differing.iter().fold(
+            (usize::MAX, usize::MAX, 0, 0),
+            |(x0, y0, x1, y1), &(x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+        );
+        (differing.len(), bounds)
+    }
+
+    fn drag_host() -> TestHost {
+        let mut host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-split-pane")
+                .attr(3, "orientation", Some("horizontal"))
+                .attr(3, "initial-primary", Some("220"))
+                .attr(3, "min-primary", Some("120"))
+                .attr(3, "min-secondary", Some("160"))
+                .attr(3, "height", Some("fill"))
+                .element(10, 3, 0, "ui-vstack")
+                .element(11, 10, 0, "ui-button")
+                .text(12, 11, 0, "Primary action")
+                .element(14, 10, 0, "ui-text")
+                .text(
+                    15,
+                    14,
+                    0,
+                    "Primary pane text that wraps across the pane width",
+                )
+                .element(20, 3, 0, "ui-vstack")
+                .element(21, 20, 0, "ui-button")
+                .text(22, 21, 0, "Secondary action")
+                .element(24, 20, 0, "ui-checkbox")
+                .text(25, 24, 0, "Secondary option");
+        });
+        host.resync();
+        host
+    }
+
+    /// Send the bar a mouse message at screen point `(x, y)`, as Windows
+    /// reads one from the queue: in the bar's client coordinates.
+    fn mouse(bar: HWND, message: u32, x: i32, y: i32) {
+        let mut pt = POINT { x, y };
+        // SAFETY: The bar is live on this thread.
+        unsafe {
+            ScreenToClient(bar, &mut pt);
+            let lparam = ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as LPARAM;
+            SendMessageW(bar, message, 0x0001, lparam);
+        }
+    }
+
+    /// Drag the bar right in six steps, then nudge it left with the
+    /// keyboard three times, handling each change as the app window does
+    /// and calling `check` after each without letting the queue idle.
+    /// Returns what `check` reported, by step.
+    fn drag_and_nudge(
+        host: &mut TestHost,
+        mut check: impl FnMut(&TestHost) -> Option<String>,
+    ) -> Vec<String> {
+        let bar = host.handle(3);
+        let mut rect = RECT::default();
+        let mut found = Vec::new();
+        // SAFETY: The bar is live on this thread.
+        unsafe { GetWindowRect(bar, &mut rect) };
+        let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+        mouse(bar, WM_LBUTTONDOWN, x, y);
+        for step in 1..=6 {
+            let before = host.rect(3).0;
+            mouse(bar, WM_MOUSEMOVE, x + step * 24, y);
+            assert_eq!(handle_split_changes(host, bar), 1, "drag step {step}");
+            assert_eq!(
+                host.rect(3).0,
+                before + 24,
+                "drag step {step} moves the bar"
+            );
+            if let Some(report) = check(host) {
+                found.push(format!("drag step {step}: {report}"));
+            }
+        }
+        mouse(bar, WM_LBUTTONUP, x + 6 * 24, y);
+        for step in 1..=3 {
+            let before = host.rect(3).0;
+            // SAFETY: The bar is live on this thread.
+            unsafe { SendMessageW(bar, WM_KEYDOWN, usize::from(VK_LEFT), 0) };
+            assert_eq!(handle_split_changes(host, bar), 1, "key step {step}");
+            assert!(host.rect(3).0 < before, "key step {step} moves the bar");
+            if let Some(report) = check(host) {
+                found.push(format!("key step {step}: {report}"));
+            }
+        }
+        found
+    }
+
+    /// The window and every descendant that still waits for `WM_PAINT`.
+    fn pending_paints(host: &TestHost) -> Option<String> {
+        unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> i32 {
+            // SAFETY: `list` is the Vec passed to EnumChildWindows below.
+            unsafe { (*(list as *mut Vec<HWND>)).push(hwnd) };
+            1
+        }
+        let mut windows = vec![host.window()];
+        // SAFETY: Enumerate this thread's live windows into a local Vec.
+        unsafe {
+            EnumChildWindows(
+                host.window(),
+                Some(collect),
+                &mut windows as *mut Vec<HWND> as LPARAM,
+            )
+        };
+        let pending: Vec<String> = windows
+            .into_iter()
+            .filter_map(|hwnd| {
+                let mut rect = RECT::default();
+                // SAFETY: Query a live window's update region.
+                (unsafe { GetUpdateRect(hwnd, &mut rect, 0) } != 0).then(|| {
+                    let mut class = [0u16; 64];
+                    // SAFETY: The buffer's length is passed.
+                    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), 64) };
+                    format!(
+                        "{} {:?}",
+                        String::from_utf16_lossy(&class[..len.max(0) as usize]),
+                        (rect.left, rect.top, rect.right, rect.bottom)
+                    )
+                })
+            })
+            .collect();
+        (!pending.is_empty()).then(|| pending.join(", "))
+    }
+
+    // Dragging the bar re-lays out the panes on every step. The moves
+    // defer erasing and painting to WM_PAINT, which Windows only makes
+    // when the queue is empty, and a captured drag keeps mouse input
+    // queued: the old bar and the panes' uncovered strips stayed on
+    // screen beside the new bar until the drag paused. Each step must
+    // leave nothing waiting to paint. Measured before painting each step:
+    // the root window (the old bar's strip) and the moved panes' controls
+    // still had update regions after every step.
+    #[test]
+    fn dragging_the_bar_leaves_nothing_waiting_to_paint() {
+        let mut host = drag_host();
+        host.show();
+        host.pump();
+        assert_eq!(pending_paints(&host), None, "settled before the drag");
+        let pending = drag_and_nudge(&mut host, pending_paints);
+        assert!(
+            pending.is_empty(),
+            "{}",
+            pending.join(
+                "
+"
+            )
+        );
+    }
+
+    // The screen after each step, before the queue idles, equals a
+    // repaint from scratch: no second bar, no stale pane strips.
+    #[test]
+    #[ignore = "reads screen pixels: needs a visible, foreground, unobscured window on an interactive desktop"]
+    fn dragging_the_bar_paints_each_step_completely() {
+        let mut host = drag_host();
+        host.show_in_front();
+        host.repaint();
+        let stale = drag_and_nudge(&mut host, |host| {
+            let (count, bounds) = stale_pixels(host);
+            (count > 0).then(|| format!("{count} pixels differ within {bounds:?}"))
+        });
+        host.pump();
+        assert!(
+            stale.is_empty(),
+            "frames left stale until the queue idled:
+{}",
+            stale.join(
+                "
+"
+            )
+        );
     }
 }
