@@ -1,0 +1,230 @@
+= roc-native-windows 0.2.1
+
+This release adds preemptive fiber-backed Roc workers with per-job memory arenas and budgets, asynchronous UI turns on a dedicated engine thread, Windows 11 window backdrops and shader hero cards, typed worker file-builder errors, tree node icons, SQLite observatory recording, and explicit service failure tags.
+
+== Roc compiler
+
+Built and tested with Roc `{roc-version}`. Earlier versions may be incompatible.
+Use `roc version` to check your installation.
+https://github.com/roc-lang/nightlies/releases/tag/{roc-version}[Download the tested Roc nightly].
+
+== Use this release
+
+Use this header in the Reading List starter's `src/main.roc`. Update the `pf`
+declaration in an existing app to use the same platform bundle.
+
+[source,roc]
+----
+app [main, native] {
+    logic: "../logic/main.roc",
+    pf: platform "{platform-url}",
+}
+----
+
+The platform uses
+https://github.com/lukewilliamboswell/roc-signals/releases/tag/0.8.0[Roc Signals 0.8.0]
+and wire protocol 24. If your app declares its own Roc Signals dependency,
+update it to 0.8.0 when updating the platform.
+
+== Getting started
+
+With the tested compiler available as `roc`, run this in PowerShell on Windows x64.
+
+[source,powershell]
+----
+$tool = '{cli-url}'
+roc $tool -- init reading-list
+Set-Location reading-list
+roc windows.roc -- test --target x64mingw
+roc windows.roc -- package --target x64mingw
+----
+
+Packaging writes `dist/reading-list-x64mingw.msi`. Use `--target arm64mingw`
+to package for Windows ARM64.
+
+== Preemptive workers, memory limits, and asynchronous UI turns
+
+* Roc worker jobs now run on dedicated Windows fiber worker threads with
+  per-job arenas, separate from the native effect pool. Cancelling,
+  superseding, or timing out a worker job stops it promptly—even inside
+  a non-allocating loop—and releases its arena and in-progress files
+  without leaving orphaned threads behind.
+* `Worker.TaskProps` and `Worker.PreparedTaskProps` add optional
+  `memory_expect : [Auto, Mib(U32)]` (advisory reservation; `Auto` learns
+  from each task's last eight completed runs) and
+  `memory_limit : [Unlimited, Mib(U32)]` (hard per-job memory cap).
+* `Program.with_worker_budget` sets the pool's memory budget
+  (`[Auto, Mib(U32)]`), overridden by `ROC_HOST_WORKER_BUDGET_MIB` and
+  automatically reduced under Windows low-memory notifications.
+  `Worker.capacity` subscribes to live pool snapshots (`budget`,
+  `reserved`, `committed`, `running`, `waiting_cpu`, `waiting_memory`,
+  and `low_memory`, pushed immediately and at most four times a second).
+  Under memory pressure the scheduler evicts younger jobs (preserving
+  their requests to re-run from the start) so the oldest live job makes
+  progress, and refuses excess queued requests with `Refused`.
+* A `crash` inside a worker job now answers `Lost(AppCrash)` and exceeding
+  `memory_limit` or system memory answers `Lost(OutOfMemory)` instead of
+  terminating the application.
+* Live apps run Roc UI turns asynchronously on a dedicated `roc-engine`
+  thread so painting, window movement, resizing, and non-client chrome
+  stay responsive during long turns while client input is held and
+  replayed in order and native-dirty controls are protected from stale
+  writes.
+
+== Window backdrops
+
+* `Ui.AppearanceProps` takes `backdrop : Backdrop` (default `Solid`).
+  `Mica`, `MicaAlt` and `Acrylic` use the Windows 11 system materials.
+  `ShaderBackdrop({ shader, parameters })` bakes a packaged `ps_5_0`
+  pixel shader into a cached bitmap once per size, DPI, scheme or
+  parameter change. The host fills the shader's `width`, `height`,
+  `aspect`, `scale` and `dark` constants when it declares them.
+* Text, images, `Transparent` panels and the window ground show the
+  backdrop. Cards, fields and the controls on cards stay opaque. Spec
+  screenshots include a shader backdrop, and show a system material as
+  the solid window color.
+* Windows 10, contrast themes, dialogs and a shader that fails to bake
+  fall back to the solid window color.
+* The platform's application manifest now declares Windows 10 and 11 as
+  supported operating systems, which layered child windows need.
+* The Appearance example has a Backdrop box with the three materials and
+  an accent glow shader.
+* `Ui.PanelSurface` has `ShaderSurface({ shader, parameters })`: an
+  elevated hero card that bakes its own shader for its size. The controls
+  and text on it show it. The Appearance example has a Shader surface
+  sample.
+* On a shader backdrop, card corners and elevation shadows blend with the
+  backdrop instead of keeping a grey rim, and a layout change or scroll
+  repaints only the parts that show the backdrop.
+* Mica, Mica Alt and Acrylic each set the window color to their own
+  Fluent tone in both schemes, so text anti-aliases against a color close
+  to the material. A button's hover or pressed fill never takes the key
+  color and vanishes.
+
+== Worker builder errors
+
+* `Files.build!` answers `Try(Builder, _)`, and `Builder.append_file!`
+  and `Builder.finish!` answer a `Try` too, so a job handles the limits
+  and failures of the files it writes instead of crashing the app. Each
+  operation answers only what it can meet, from `Files.BuildError`:
+** `TooLarge({ limit, size, adding })`: the builder would pass its
+   64 MiB bound (`build!` from a larger file, `append!`,
+   `append_file!`). The bound is per builder, whatever else the job
+   writes; the old docs called it job-wide.
+** `Unreadable`: a file being copied changed or went away (`build!`,
+   `append_file!`), as `File.read!` answers it.
+** `TooManyHandles({ limit })`: the job holds as many handles as it may,
+   its input files included (`build!`).
+** `Unwritable(DiskFull | AccessDenied | Other(code))`: the finished file
+   could not be written (`finish!`). The builder stays open, so finishing
+   it again may succeed.
+* `finish!` turns the builder's own handle into its file, so finishing
+  never needs a free handle.
+* Appending to a finished builder, or using a builder or file from an
+  earlier job, still crashes, with a message naming the call.
+* The Workers example has an Export CSV button whose task writes the
+  submitted counts to a file.
+
+== Tree node icons
+
+* `Ui.TreeNodeProps` takes an optional
+  `icon : Signal(ctx, CommandIcon)` (default `NoIcon`), drawn between the
+  chevron and the label like the icons of `Ui.button` and `Ui.tab_with`:
+  a Segoe Fluent Icons glyph in the label's color, or an `.ico` asset.
+  An icon change updates its node in place, and the node's accessible
+  name stays its label.
+* `Ui.TreeNode` records, which `Ui.tree_nodes` takes, have an optional
+  `icon : CommandIcon` field that defaults to `NoIcon`, so existing
+  records keep working. Literal trees from `Ui.tree_literal` have no
+  icons.
+* The files example shows folder and file glyphs in its grouped tree.
+
+== Record performance with the observatory
+
+* Run any build, including a shipped app, with `--host-observe` or
+  `ROC_HOST_OBSERVE=1` to record its UI ticks, Roc turns, native syncs,
+  effects, workers, input latency, threads and resource use to a SQLite
+  capture. `--host-observe-detail=summary|standard|full` chooses how much
+  to record. The host uses the SQLite that ships with Windows and bundles
+  nothing. Where it is missing, as under Wine, the app runs unrecorded.
+* `roc windows.roc -- dev --observe[=PATH]` records a dev session, and
+  `test --observe` records each spec run to `observatory.db` in its
+  artifacts directory.
+* The queries in `observatory/queries/` read a capture with the SQLite
+  shell: `health.sql`, `summary.sql`, `slow_ticks.sql`, `turns.sql` and
+  more. Each one says whether the capture is complete enough to trust.
+* Spec runs record `expect-work` steps to the capture's `spec_steps`
+  table instead of `work.txt`, and `blueprint run bench` reads them from
+  the capture. `ROC_HOST_WORK_REPORT` is gone. The host's Cargo tests
+  print their diagnostics with `ROC_HOST_TEST_REPORT=1` instead.
+
+== Failure results name their cause
+
+Platform services no longer fold timeouts, host refusals, and malformed
+answers into one generic result. Each failure reaches the app as its
+own tag, and an answer outside a service's contract stops the app with
+a contract error instead of passing as an ordinary failure.
+
+* `Engine.environment` returns `EnvironmentError`:
+  `Unavailable(Clock | Seed | TimeZone)` names the fact Windows could
+  not supply, beside `TimedOut` and `Refused`.
+* `Engine.timer` and `Engine.interval` return `Unavailable` when the
+  wall clock is outside signed Unix milliseconds. An interval keeps
+  running after one.
+* `System.regional_settings` returns `RegionalFailure`, and
+  `System.format_timestamps` adds `TimedOut` to `FormatFailure`.
+* `Ui.RasterError` adds `TimedOut` and `Refused` for `Ui.decode_image`.
+* `Folder.files` and `Folder.children` return `FolderListError`
+  (`Unavailable`, `TimedOut`, `Refused`). `FolderOpenError`,
+  `PathOpenError`, and `BookmarkError` add `TimedOut`, and their
+  `Refused` now also covers a host that could not run the request.
+  Folder writes report that case as `Refused` instead of `Unavailable`.
+* The Files example tells a slow folder listing apart from an
+  unreadable one.
+* File reads, hashes, and object URLs report `Refused` when the host
+  could not run them (a full work queue or a lost task) instead of
+  `Unavailable`.
+* `Clipboard.text` returns `Refused` only for the engine's own refusal.
+  It used to report any unrecognized answer as `Refused`.
+
+== Host performance and rendering fixes
+
+* Batched sibling moves (`DeferWindowPos` with `SWP_NOREDRAW`) and
+  parent-level `RedrawWindow(..., RDW_ALLCHILDREN)` now propagate
+  invalidation to visible `WS_EX_LAYERED` descendants so resizing or
+  restyling backdrop windows repaints layered controls cleanly without
+  unpainted black regions.
+* Deferred synchronous `WM_PAINT` out of syncs for `StatusBar`,
+  `ComboBox`, `ProgressBar`, `TreeView`, `ListView`, `TabControl`, and
+  shader backdrop repaints.
+* Layer newly created controls while still hidden before `place()`, skip
+  no-op ground walks on ticks that add no HWNDs, skip collection DOM
+  subtrees during panel restyling, and add `CBS_NOINTEGRALHEIGHT` plus
+  hidden bulk redraw suppression for faster large `ComboBox` mounts.
+* Formal Quint coverage expanded to ten models including `worker_preempt`
+  and `worker_memory`, with `host_pump` extended for asynchronous engine
+  turns.
+
+== MSI packager marker check
+
+* `roc-windows-msi` reads executables with the `object` crate. It finds
+  the scenario and development marker in the section that maps the
+  resource RVA, judged by each section's virtual size as the Windows
+  loader does. The old reader judged sections by their raw size, so an
+  earlier section whose raw data ran past its virtual size could hide the
+  marker and let a scenario or development build be packaged.
+* Packaging now stops with a malformed-executable error for a truncated
+  executable, a resource directory that runs past its section's virtual
+  size, or a data directory count larger than the optional header holds.
+  A zero resource RVA with a non-zero size counts as no resources, as it
+  does for the loader.
+* The fix reaches `windows.roc -- package` with the next packager release
+  pinned in `packaging/msi-release.sha256`.
+
+== Known issue
+
+* The tested Roc nightly can miscompile `List.map` over UI elements or
+  signals under `--opt=speed`, the default for `build` and `package`.
+  If an app crashes while mounting a window, try `--profile size` or
+  construct the list with a fold.
+  https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391].
