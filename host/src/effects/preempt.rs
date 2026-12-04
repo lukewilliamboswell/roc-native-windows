@@ -1215,6 +1215,7 @@ pub(crate) fn worker_region() -> Result<&'static Arc<Region>, ArenaError> {
 }
 
 /// Fast-path lookup of the worker arena region if it has been initialized.
+#[cfg(debug_assertions)]
 #[inline]
 pub(crate) fn worker_region_if_init() -> Option<&'static Arc<Region>> {
     DEFAULT_REGION.get()
