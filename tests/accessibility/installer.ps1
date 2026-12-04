@@ -16,21 +16,67 @@ foreach ($name in @('ROC_HOST_OBSERVE', 'ROC_HOST_OBSERVE_DETAIL')) {
     [Environment]::SetEnvironmentVariable($name, $null)
 }
 
-function Get-ProductCode($msi) {
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($msi, 0))
-    $view = $database.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'ProductCode'")
-    try {
-        $view.Execute()
-        $record = $view.Fetch()
-        if (!$record) { throw "$msi has no ProductCode." }
-        $record.StringData(1)
-    } finally {
-        $view.Close()
-        [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($view)
-        [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($database)
-        [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
+# Call msi.dll directly rather than WindowsInstaller.Installer COM, whose
+# IDispatch marshaling fails with DISP_E_TYPEMISMATCH on PowerShell 7 runners.
+if (-not ('RocWindowsMsiReader' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class RocWindowsMsiReader {
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    static extern uint MsiOpenDatabaseW(string szDatabasePath, IntPtr szPersist, out uint phDatabase);
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    static extern uint MsiDatabaseOpenViewW(uint hDatabase, string szQuery, out uint phView);
+
+    [DllImport("msi.dll")]
+    static extern uint MsiViewExecute(uint hView, uint hRecord);
+
+    [DllImport("msi.dll")]
+    static extern uint MsiViewFetch(uint hView, out uint phRecord);
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    static extern uint MsiRecordGetStringW(uint hRecord, uint iField, StringBuilder szValueBuf, ref uint pcchValueBuf);
+
+    [DllImport("msi.dll")]
+    static extern uint MsiCloseHandle(uint hAny);
+
+    public static string GetProductCode(string msiPath) {
+        uint db = 0, view = 0, rec = 0;
+        try {
+            uint rc = MsiOpenDatabaseW(msiPath, IntPtr.Zero, out db);
+            if (rc != 0) throw new InvalidOperationException("MsiOpenDatabaseW failed with error " + rc + " for " + msiPath);
+            rc = MsiDatabaseOpenViewW(db, "SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", out view);
+            if (rc != 0) throw new InvalidOperationException("MsiDatabaseOpenViewW failed with error " + rc);
+            rc = MsiViewExecute(view, 0);
+            if (rc != 0) throw new InvalidOperationException("MsiViewExecute failed with error " + rc);
+            rc = MsiViewFetch(view, out rec);
+            if (rc == 259) throw new InvalidOperationException(msiPath + " has no ProductCode.");
+            if (rc != 0) throw new InvalidOperationException("MsiViewFetch failed with error " + rc);
+            uint len = 256;
+            var sb = new StringBuilder((int)len);
+            rc = MsiRecordGetStringW(rec, 1, sb, ref len);
+            if (rc == 234) {
+                len += 1;
+                sb = new StringBuilder((int)len);
+                rc = MsiRecordGetStringW(rec, 1, sb, ref len);
+            }
+            if (rc != 0) throw new InvalidOperationException("MsiRecordGetStringW failed with error " + rc);
+            return sb.ToString();
+        } finally {
+            if (rec != 0) MsiCloseHandle(rec);
+            if (view != 0) MsiCloseHandle(view);
+            if (db != 0) MsiCloseHandle(db);
+        }
     }
+}
+'@
+}
+
+function Get-ProductCode($msi) {
+    [RocWindowsMsiReader]::GetProductCode($msi)
 }
 
 # Runs msiexec with a deadline. 1605 means the product is not installed, which
