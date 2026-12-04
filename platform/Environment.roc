@@ -5,8 +5,8 @@ import ServiceWire
 
 ## Environment facts and media reports are platform services. Their requests use
 ## the ordinary engine effect lifecycle and their typed readers own decoding.
-## Windows can refuse a refresh after admission if native facts are unavailable;
-## the host sends the empty Timeout result (tag 7), which maps to Refused.
+## A refresh that fails after admission reports why: the fact the host could not
+## sample, a sampler past its deadline, or a host that could not run it.
 Environment := [].{
 
 	## Service kind used to subscribe to a declared media query.
@@ -24,6 +24,25 @@ Environment := [].{
 	## Result tag for an encoded environment snapshot.
 	snapshot_answer : U16
 	snapshot_answer = 31
+
+	## Result tag for a refresh that could not sample one fact. Its one-byte
+	## payload names the fact: 1 clock, 2 seed, 3 time zone.
+	unsampled_answer : U16
+	unsampled_answer = 81
+
+	## Result tag for a refresh whose sampler outlived its deadline.
+	timed_out_answer : U16
+	timed_out_answer = 82
+
+	## Result tag for a refresh the host could not run, because its work queue
+	## was full or the sampler ended without an answer.
+	refused_answer : U16
+	refused_answer = 83
+
+	## Why an environment refresh produced no snapshot. `Unavailable` names the
+	## fact Windows (or a spec's regional fixture) could not supply: the wall
+	## clock, the random seed, or time-zone offsets covering the sample instant.
+	Error : [Refused, TimedOut, Unavailable([Clock, Seed, TimeZone])]
 
 	## Observe the active match state of a declared query.
 	media_changes : Str -> Engine.Ask(Bool, [Refused])
@@ -50,7 +69,7 @@ Environment := [].{
 	}
 
 	## Sample declared environment facts in an ordinary result turn.
-	snapshot : {} -> Engine.Ask(Boot.Facts, [Refused])
+	snapshot : {} -> Engine.Ask(Boot.Facts, Environment.Error)
 	snapshot = |_| EngineHost.service_ask(
 		{
 			kind: Environment.snapshot_kind,
@@ -59,12 +78,7 @@ Environment := [].{
 			policy: { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 },
 			local_refusal: None,
 		},
-		|outcome| match outcome {
-			Answered({ tag, payload, handles: [] }) if tag == Environment.snapshot_answer =>
-				Ok(read_snapshot(payload) ?? crash "contract: malformed environment snapshot result")
-			Answered({ tag: 7, payload: [], handles: [] }) | Refused => Err(Refused)
-			_ => crash "contract: environment snapshot received an unrelated result"
-		},
+		read_snapshot_outcome,
 	)
 
 	## Build the immutable validation prefix a snapshot reader needs. Flags on
@@ -107,6 +121,19 @@ take_names = |bytes, at| {
 	Ok(($names, $next))
 }
 
+read_snapshot_outcome : EngineHost.ServiceOutcome -> Try(Boot.Facts, Environment.Error)
+read_snapshot_outcome = |outcome| match outcome {
+	Answered({ tag, payload, handles: [] }) if tag == Environment.snapshot_answer =>
+		Ok(read_snapshot(payload) ?? crash "contract: malformed environment snapshot result")
+	Answered({ tag, payload: [1], handles: [] }) if tag == Environment.unsampled_answer => Err(Unavailable(Clock))
+	Answered({ tag, payload: [2], handles: [] }) if tag == Environment.unsampled_answer => Err(Unavailable(Seed))
+	Answered({ tag, payload: [3], handles: [] }) if tag == Environment.unsampled_answer => Err(Unavailable(TimeZone))
+	Answered({ tag, payload: [], handles: [] }) if tag == Environment.timed_out_answer => Err(TimedOut)
+	Answered({ tag, payload: [], handles: [] }) if tag == Environment.refused_answer => Err(Refused)
+	Refused => Err(Refused)
+	_ => crash "contract: environment snapshot received an unrelated result"
+}
+
 read_snapshot : List(U8) -> Try(Boot.Facts, Str)
 read_snapshot = |payload| {
 	(media, after_media) = take_names(payload, 0)?
@@ -128,4 +155,18 @@ expect {
 	prefix = Environment.snapshot_declarations(props)
 	bytes = Boot.write_environment(facts)
 	read_snapshot(prefix.concat(bytes)) == Ok(facts)
+}
+
+## Refresh failures decode to the fact or condition the host reported.
+expect {
+	answer = |tag, payload| Answered({ tag, payload, handles: [] })
+	[
+		read_snapshot_outcome(answer(81, [1])),
+		read_snapshot_outcome(answer(81, [2])),
+		read_snapshot_outcome(answer(81, [3])),
+		read_snapshot_outcome(answer(82, [])),
+		read_snapshot_outcome(answer(83, [])),
+		read_snapshot_outcome(Refused),
+	]
+		== [Err(Unavailable(Clock)), Err(Unavailable(Seed)), Err(Unavailable(TimeZone)), Err(TimedOut), Err(Refused), Err(Refused)]
 }

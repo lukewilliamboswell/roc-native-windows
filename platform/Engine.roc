@@ -554,9 +554,12 @@ Engine := [].{
 	)
 
 	## Request current boot facts and declared storage/media values after
-	## construction. The normal in-flight bound applies; admission beyond it
-	## answers `Err(Refused)`.
-	environment : {} -> Ask(Boot, [Refused])
+	## construction. The normal in-flight bound applies; admission beyond it,
+	## or a host that cannot run the sampler, answers `Err(Refused)`. A sampler
+	## past its deadline answers `Err(TimedOut)`, and `Err(Unavailable(fact))`
+	## names the fact Windows could not supply: `Clock`, `Seed`, or `TimeZone`
+	## (no offsets cover the sample instant).
+	environment : {} -> Ask(Boot, EnvironmentError)
 	environment = Environment.snapshot
 
 	## Sample the wall clock once after the delay; `timer(0)` is a legal sample.
@@ -1084,6 +1087,9 @@ Engine := [].{
 	## Environment facts from a boot-based first render or an environment
 	## request.
 	Boot : HostBoot.Facts
+
+	## Why `environment` produced no snapshot.
+	EnvironmentError : Environment.Error
 
 	## The user's UTC offsets over an inclusive millisecond span, as boot
 	## measured them (`boot.zone`).

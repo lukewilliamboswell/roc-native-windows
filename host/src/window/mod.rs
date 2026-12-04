@@ -170,7 +170,10 @@ impl App {
         if let Some(options) = options {
             app.effects.configure_spec(options)?;
         }
-        let facts = app.effects.snapshot(true)?;
+        let facts = app
+            .effects
+            .snapshot(true)
+            .map_err(|fact| fact.to_string())?;
         let boot =
             declarations.boot(&facts, |session, key| app.effects.boot_value(session, key))?;
         let _tick = recording::tick(crate::observe::TickKind::Deliver);

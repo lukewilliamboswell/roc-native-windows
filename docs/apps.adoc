@@ -214,8 +214,11 @@ east of UTC and has inclusive bounds. Windows zone keys are provided in
 regional settings. At boot, Windows may supply coverage for only the
 sample instant when extended rules are unavailable. If that offset
 cannot be read, boot logs a diagnostic and uses UTC. A failed refresh
-returns `Refused`. Use `Engine.utc` when the app wants an explicit
-UTC policy.
+reports why: `Unavailable(TimeZone)`, `Unavailable(Clock)`, or
+`Unavailable(Seed)` names the fact Windows could not supply,
+`TimedOut` means sampling outlived its deadline, and `Refused` means
+the request was not admitted or could not run. Use `Engine.utc` when
+the app wants an explicit UTC policy.
 
 `System.format_timestamps(instants, {})` formats up to 64 timestamps
 using the local time zone and the Windows short date format by default.

@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::clipboard;
 use crate::observe::{self, Detail, EffectEvent};
-use crate::regional::{self, Snapshot};
+use crate::regional::{self, Snapshot, Unsampled};
 use crate::spec::effects::{self as spec_effects, Simulated};
 use crate::spec::plan::valid_file_name;
 use crate::wire::{Declarations, Reader, service_answer};
@@ -43,9 +43,18 @@ pub(crate) use pickers::parse_filters;
 
 const EFFECT_NODE: u32 = u32::MAX;
 const MAX_TIMEOUT: u32 = 600_000;
-// The pinned environment adapter maps any non-environment result to Refused.
-// Timeout is the supported empty wire result for an unsuccessful refresh.
-const REFRESH_FAILED: u16 = 7;
+/// An environment snapshot answer: declared facts encoded by `Declarations`.
+const ENVIRONMENT_SNAPSHOT: u16 = 31;
+/// An environment refresh that could not sample a fact; the one-byte body
+/// is the `Unsampled` code naming which fact.
+const ENVIRONMENT_UNSAMPLED: u16 = 81;
+/// An environment refresh whose sampler outlived its deadline.
+const ENVIRONMENT_TIMED_OUT: u16 = 82;
+/// An environment refresh the host could not run: its work queue was full
+/// or the sampler ended without an answer.
+const ENVIRONMENT_REFUSED: u16 = 83;
+/// How long a live environment sampler may run before it times out.
+const ENVIRONMENT_TIMEOUT_MS: u32 = 15_000;
 /// The upper bound on jobs admitted at once. Live apps reserve one core for
 /// the Win32 UI thread; specs can set an explicit `worker_limit` up to this cap.
 const WORKER_LIMIT: usize = 32;
@@ -904,7 +913,9 @@ impl Effects {
             }
             let (payload, outcome) = match regional::unix_ms(SystemTime::now()) {
                 Ok(timestamp) => (crate::wire::timer_tick(timestamp, timer.recurring), "ok"),
-                Err(_) => (service_answer(true, REFRESH_FAILED, 0, &[]), "error"),
+                // The empty Timeout tag: a timer has no result for a wall
+                // clock outside signed Unix milliseconds.
+                Err(_) => (service_answer(true, 7, 0, &[]), "error"),
             };
             // A timer runs on no worker: each firing completes it.
             let kind = if timer.recurring { 4 } else { 3 };
@@ -1953,7 +1964,7 @@ impl Effects {
         Ok(())
     }
 
-    pub(crate) fn snapshot(&self, boot: bool) -> Result<Snapshot> {
+    pub(crate) fn snapshot(&self, boot: bool) -> std::result::Result<Snapshot, Unsampled> {
         let span = self.declarations.zone_days;
         let live_entropy = self
             .spec
@@ -1965,9 +1976,9 @@ impl Effects {
                 .regional
                 .snapshot(spec.simulated.now, span)
                 .or_else(|| boot.then(|| Snapshot::simulated(spec.simulated.now, span)))
-                .ok_or("the regional fixture does not cover the wall sample")?;
+                .ok_or(Unsampled::TimeZone)?;
             if live_entropy && !crate::win32::crypto::random(&mut snapshot.seed) {
-                return Err("could not obtain random seed from Windows".into());
+                return Err(Unsampled::Seed);
             }
             Ok(snapshot)
         } else {
@@ -1984,7 +1995,7 @@ impl Effects {
         };
         let local = sampled(false, &declarations.local_keys);
         let session = sampled(true, &declarations.session_keys);
-        let encode = move |facts: Result<Snapshot>| match facts {
+        let encode = move |facts: std::result::Result<Snapshot, Unsampled>| match facts {
             Ok(facts) => {
                 let body = declarations.environment(&facts, |is_session, key| {
                     if is_session {
@@ -1994,9 +2005,9 @@ impl Effects {
                     }
                     .cloned()
                 });
-                service_answer(true, 31, 0, &body)
+                service_answer(true, ENVIRONMENT_SNAPSHOT, 0, &body)
             }
-            Err(_) => service_answer(true, REFRESH_FAILED, 0, &[]),
+            Err(fact) => service_answer(true, ENVIRONMENT_UNSAMPLED, 0, &[fact as u8]),
         };
         if self
             .spec
@@ -2010,9 +2021,16 @@ impl Effects {
                 .as_ref()
                 .is_none_or(|spec| spec.options.live_entropy);
             let span = self.declarations.zone_days;
-            self.system_request(id, 15_000, move || {
-                encode(regional::snapshot(span, false, live_entropy))
-            });
+            self.spawn(
+                id,
+                WorkOptions {
+                    timeout: ENVIRONMENT_TIMEOUT_MS,
+                    timeout_tag: ENVIRONMENT_TIMED_OUT,
+                    finish_on_cancel: false,
+                    unavailable: service_answer(true, ENVIRONMENT_REFUSED, 0, &[]),
+                },
+                move |_, _| Outcome::Bytes(encode(regional::snapshot(span, false, live_entropy))),
+            );
         }
     }
 
@@ -2026,9 +2044,11 @@ impl Effects {
             id,
             WorkOptions {
                 timeout,
-                timeout_tag: REFRESH_FAILED,
+                // System readers report any answer outside their own tag as
+                // Unavailable, so the empty generic tag 7 stands for both.
+                timeout_tag: 7,
                 finish_on_cancel: false,
-                unavailable: service_answer(true, REFRESH_FAILED, 0, &[]),
+                unavailable: service_answer(true, 7, 0, &[]),
             },
             move |_, _| Outcome::Bytes(work()),
         );
@@ -3240,6 +3260,41 @@ mod tests {
             "{JOBS} jobs ran on {threads} threads with {LIMIT} admitted at once"
         );
         assert!(effects.pool.threads() <= 2 * LIMIT);
+    }
+
+    // A refresh that could not sample a fact once answered with the empty
+    // Timeout tag, so the app saw Refused instead of what went wrong.
+    #[test]
+    fn environment_refresh_names_the_fact_it_could_not_sample() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        let mut options = spec_options(1);
+        // The fixture's zone covers 100..=200, not the wall sample at 0.
+        options.regional = crate::spec::regional::Regional::read(
+            "span 100 200
+offset 100 60",
+        )
+        .unwrap();
+        effects.spec = Some(SpecState::new(options));
+
+        effects.start(1, 22, 0, &[], &mut Reader::new(&[])).unwrap();
+        let first = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            first.get(&1),
+            Some(&service_answer(
+                true,
+                ENVIRONMENT_UNSAMPLED,
+                0,
+                &[Unsampled::TimeZone as u8]
+            ))
+        );
+        assert_eq!(Unsampled::TimeZone as u8, 3);
+
+        effects.spec.as_mut().unwrap().simulated.now = 150;
+        effects.start(2, 22, 0, &[], &mut Reader::new(&[])).unwrap();
+        let second = answers(&mut effects, &receive, 1);
+        let snapshot = second.get(&2).unwrap();
+        assert_eq!(snapshot[..4], [32, 1, ENVIRONMENT_SNAPSHOT as u8, 0]);
     }
 
     #[test]
