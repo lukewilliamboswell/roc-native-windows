@@ -913,9 +913,7 @@ impl Effects {
             }
             let (payload, outcome) = match regional::unix_ms(SystemTime::now()) {
                 Ok(timestamp) => (crate::wire::timer_tick(timestamp, timer.recurring), "ok"),
-                // The empty Timeout tag: a timer has no result for a wall
-                // clock outside signed Unix milliseconds.
-                Err(_) => (service_answer(true, 7, 0, &[]), "error"),
+                Err(_) => (crate::wire::clock_unavailable(timer.recurring), "error"),
             };
             // A timer runs on no worker: each firing completes it.
             let kind = if timer.recurring { 4 } else { 3 };

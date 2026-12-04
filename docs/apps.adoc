@@ -199,7 +199,9 @@ Move its text signal and response handling to the button.
 
 `boot.now_ms` and `Engine.timer(0)` provide signed Unix milliseconds.
 `Engine.interval(milliseconds)` uses a monotonic schedule and samples the
-Windows wall clock on each tick. For elapsed time, request
+Windows wall clock on each tick. A firing whose wall clock is outside
+signed Unix milliseconds delivers `Unavailable`; an interval keeps
+running after one. For elapsed time, request
 `System.monotonic({})` at both ends and call
 `later.elapsed_ms_since(earlier)`. Marks are meaningful only during the
 current app process. Equal millisecond marks are valid, and reversing

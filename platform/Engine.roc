@@ -563,11 +563,15 @@ Engine := [].{
 	environment = Environment.snapshot
 
 	## Sample the wall clock once after the delay; `timer(0)` is a legal sample.
-	timer : U32 -> Ask(I64, [Refused])
+	## `Unavailable` means Windows reported a wall clock outside signed Unix
+	## milliseconds.
+	timer : U32 -> Ask(I64, [Refused, Unavailable])
 	timer = HostEffects.timer
 
 	## Sample the wall clock on each interval tick until its site is disposed.
-	interval : U32 -> Ask(I64, [Refused])
+	## A tick whose wall clock cannot be read delivers `Unavailable`, and the
+	## interval keeps running.
+	interval : U32 -> Ask(I64, [Refused, Unavailable])
 	interval = HostEffects.interval
 
 	## Queue a follow-up in this turn, answered with an empty value.

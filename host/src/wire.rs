@@ -123,8 +123,18 @@ pub(crate) fn service_answer(ends: bool, tag: u16, handles: usize, body: &[u8]) 
     payload
 }
 
+/// A timer or interval firing that sampled the wall clock.
+const CLOCK_TICK: u16 = 5;
+/// A timer or interval firing whose wall clock was outside signed Unix
+/// milliseconds. An interval keeps running after one.
+const CLOCK_UNAVAILABLE: u16 = 84;
+
 pub(crate) fn timer_tick(now: i64, recurring: bool) -> Vec<u8> {
-    service_answer(!recurring, 5, 0, &now.to_le_bytes())
+    service_answer(!recurring, CLOCK_TICK, 0, &now.to_le_bytes())
+}
+
+pub(crate) fn clock_unavailable(recurring: bool) -> Vec<u8> {
+    service_answer(!recurring, CLOCK_UNAVAILABLE, 0, &[])
 }
 
 pub(crate) fn put_str(bytes: &mut Vec<u8>, text: &str) {
@@ -1935,6 +1945,15 @@ mod tests {
             keys.extend(body);
         }
         assert_eq!(Declarations::decode(&keys).unwrap().zone_days, 3);
+    }
+
+    // A firing that could not read the wall clock once reused the empty
+    // Timeout tag, which the Roc clock reader rejects as a contract error.
+    #[test]
+    fn clock_failures_have_their_own_answer_and_keep_intervals_running() {
+        assert_eq!(clock_unavailable(false), service_answer(true, 84, 0, &[]));
+        assert_eq!(clock_unavailable(true), service_answer(false, 84, 0, &[]));
+        assert_eq!(timer_tick(-1, true), service_answer(false, 5, 0, &[255; 8]));
     }
 
     #[test]
