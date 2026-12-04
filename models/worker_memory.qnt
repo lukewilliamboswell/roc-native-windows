@@ -175,21 +175,23 @@ module worker_memory {
   /// scanning in arrival order and stopping at an aged job that does not
   /// fit (a barrier). -1 when none may start.
   def pickIndex: int =
-    range(0, queue.length()).foldl((-1, false), (acc, i) =>
-      if (acc._1 >= 0 or acc._2) acc
-      else if (fits(queue[i])) (i, false)
-      else if (queue[i].in(aged)) (-1, true)
-      else acc
+    queue.foldl((-1, false, 0), (acc, j) =>
+      if (acc._1 >= 0 or acc._2) (acc._1, acc._2, acc._3 + 1)
+      else if (fits(j)) (acc._3, false, acc._3 + 1)
+      else if (j.in(aged)) (-1, true, acc._3 + 1)
+      else (-1, false, acc._3 + 1)
     )._1
 
   /// Remove the element at index `i` of `l`.
   pure def removeAt(l: List[int], i: int): List[int] =
-    l.slice(0, i).concat(l.slice(i + 1, l.length()))
+    l.foldl((List(), 0), (acc, x) =>
+      (if (acc._2 == i) acc._1 else acc._1.append(x), acc._2 + 1)
+    )._1
 
   /// The oldest queued job not yet aged, or -1.
   def oldestUnaged: int =
-    range(0, queue.length()).foldl(-1, (acc, i) =>
-      if (acc >= 0 or queue[i].in(aged)) acc else queue[i]
+    queue.foldl(-1, (acc, j) =>
+      if (acc >= 0 or j.in(aged)) acc else j
     )
 
   // =========================================================================
