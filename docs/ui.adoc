@@ -737,7 +737,11 @@ picture in the requested size while keeping its aspect ratio. The default
 surface, and JPEG orientation is applied before fitting.
 
 To preview a picked or dropped `Engine.File`, issue `Ui.decode_image(file)`
-with `Engine.watch_latest`. Keep the resulting `Ui.Raster` in app state.
+with `Engine.watch_latest`. A failed decode reports `Unreadable`,
+`UnsupportedFormat`, `TooLarge`, or `DecodeFailed` for the file;
+`Unavailable` when no decoder is available; `TimedOut` after 15 seconds;
+and `Refused` when the request was not admitted or could not run.
+Keep the resulting `Ui.Raster` in app state.
 Show it as `RasterImage(raster)` with `Ui.image`, or pass `NoImage` to clear
 the surface. Use `Ui.raster({ width, height, rgba })` when the app already
 has the pixels, such as a heatmap or rendered report page. Supply

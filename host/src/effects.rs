@@ -999,7 +999,7 @@ impl Effects {
                             Vec::new(),
                             vec![files::Entry::image(pixels)],
                             &[],
-                            images::error(5),
+                            images::error(images::UNAVAILABLE),
                         );
                     }
                     Outcome::Folder { flags, files } => {
@@ -1719,16 +1719,16 @@ impl Effects {
             41 => {
                 let request = images::Request::read(handles, reader)?;
                 let Some((_, decoder)) = crate::raster::decoders() else {
-                    self.answer(id, images::error(5));
+                    self.answer(id, images::error(images::UNAVAILABLE));
                     return Ok(());
                 };
                 self.spawn(
                     id,
                     WorkOptions {
                         timeout: images::TIMEOUT_MS,
-                        timed_out: service_answer(true, 7, 0, &[]),
+                        timed_out: images::error(images::TIMED_OUT),
                         finish_on_cancel: false,
-                        unavailable: images::error(5),
+                        unavailable: images::error(images::REFUSED),
                     },
                     move |_, _| match request.decode(decoder) {
                         Ok(pixels) => Outcome::Raster(pixels),

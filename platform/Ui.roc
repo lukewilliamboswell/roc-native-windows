@@ -1553,7 +1553,11 @@ Ui := [].{
 		is_eq = |left, right| left.data == right.data
 	}
 
-	RasterError : [InvalidDimensions, InvalidBytes, TooLarge, UnsupportedFormat, Unreadable, DecodeFailed, Unavailable]
+	## `raster` reports the first three cases. `decode_image` reports the rest:
+	## `Unavailable` when no decoder is available, `TimedOut` when decoding took
+	## longer than 15 seconds, and `Refused` when the request was not admitted or
+	## the host could not run it.
+	RasterError : [InvalidDimensions, InvalidBytes, TooLarge, UnsupportedFormat, Unreadable, DecodeFailed, Unavailable, TimedOut, Refused]
 
 	RasterProps : { width : U32, height : U32, rgba : List(U8) }
 
@@ -1849,15 +1853,29 @@ bind_raster_command = |binding, source| match source {
 read_decoded_image : EngineHost.ServiceOutcome -> Try(Ui.Raster, Ui.RasterError)
 read_decoded_image = |outcome| match outcome {
 	Answered({ tag: 42, payload, handles: [handle] }) =>
-		match FileInternal.decode_single_snapshot(payload, handle) {
-			Ok(file) => Ok(Ui.Raster.{ data: Decoded(file) })
-			Err(_) => Err(Unavailable)
-		}
+		Ok(Ui.Raster.{ data: Decoded(FileInternal.decode_single_snapshot(payload, handle) ?? crash "contract: malformed decoded image result") })
 	Answered({ tag: 43, payload: [1], handles: [] }) => Err(Unreadable)
 	Answered({ tag: 43, payload: [2], handles: [] }) => Err(UnsupportedFormat)
 	Answered({ tag: 43, payload: [3], handles: [] }) => Err(TooLarge)
 	Answered({ tag: 43, payload: [4], handles: [] }) => Err(DecodeFailed)
-	_ => Err(Unavailable)
+	Answered({ tag: 43, payload: [5], handles: [] }) => Err(Unavailable)
+	Answered({ tag: 43, payload: [6], handles: [] }) => Err(TimedOut)
+	Answered({ tag: 43, payload: [7], handles: [] }) | Refused => Err(Refused)
+	_ => crash "contract: image decoding received an unrelated result"
+}
+
+## Decode failures, including a timeout and a host refusal, keep their cause.
+expect {
+	failures = [1, 2, 3, 4, 5, 6, 7].map(|code| read_decoded_image(Answered({ tag: 43, payload: [code], handles: [] })).is_ok())
+	reasons = [5, 6, 7].map(
+		|code| match read_decoded_image(Answered({ tag: 43, payload: [code], handles: [] })) {
+			Err(Unavailable) => 5
+			Err(TimedOut) => 6
+			Err(Refused) => 7
+			_ => 0
+		},
+	)
+	failures == List.repeat(Bool.False, 7) and reasons == [5, 6, 7]
 }
 
 stack : Engine.Tag, Ui.StackProps, List(Elem(ctx)) -> Elem(ctx)
