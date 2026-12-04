@@ -35,6 +35,9 @@ pub(super) enum WriteError {
     TooLarge = 5,
     Unreadable = 6,
     Unavailable = 7,
+    /// The host could not run the write: its work queue was full or the
+    /// write ended without an answer.
+    Refused = 8,
 }
 
 pub(super) fn error(tag: u16, code: WriteError) -> Vec<u8> {

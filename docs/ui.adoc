@@ -347,6 +347,15 @@ display and:
   `Files.open_folder_at` / `Files.open_file_at` to open local drive or UNC
   paths directly.
 
+Each folder service reports why it failed. Listings return
+`FolderListError`: `Unavailable` when Windows cannot read the folder,
+`TimedOut` after 10 seconds, and `Refused` when the request was not
+admitted or the host could not run it. Relative opens, bookmark
+reopening, and path opens report `TimedOut` and `Refused` the same way
+beside their specific errors (`NotFound`, `InvalidName`,
+`NotADirectory`, `AccessDenied`, and so on). Folder writes have no
+deadline and report `Refused` when the host could not run them.
+
 [#toolbar]
 == Command toolbars
 

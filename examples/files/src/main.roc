@@ -728,7 +728,7 @@ receive_folder = |choice| match choice {
 	FolderRefused(_) => [clear_folder, cells.pick_status.set("Could not open the selected folder.")]
 }
 
-folder_listed : U64, FolderRequest, Try(Win.Files.FolderListing, Win.Files.FolderFailure) -> List(Engine.Write(_))
+folder_listed : U64, FolderRequest, Try(Win.Files.FolderListing, Win.Files.FolderListError) -> List(Engine.Write(_))
 folder_listed = |base, request, answer| match (request.selected, answer) {
 	(ReadFolder(folder), Ok({ files, completeness })) => {
 		name = folder.name()
@@ -739,7 +739,9 @@ folder_listed = |base, request, answer| match (request.selected, answer) {
 		}
 		[cells.pick_status.set(status)].concat(set_queue(base, files, Clear))
 	}
-	(ReadFolder(_), Err(_)) => [cells.pick_status.set("Could not read the selected folder.")]
+	(ReadFolder(_), Err(Unavailable)) => [cells.pick_status.set("Could not read the selected folder.")]
+	(ReadFolder(_), Err(TimedOut)) => [cells.pick_status.set("Reading the selected folder took too long.")]
+	(ReadFolder(_), Err(Refused)) => [cells.pick_status.set("The folder could not be read right now. Try again.")]
 	(NoFolder, _) => []
 }
 

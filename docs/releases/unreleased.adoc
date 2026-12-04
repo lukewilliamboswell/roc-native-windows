@@ -74,6 +74,30 @@ See link:0.2.0.adoc[the 0.2.0 release notes] for changes in that version.
 The manual's Record and read performance section describes the flags,
 tables and queries.
 
+=== Failure results name their cause
+
+Platform services no longer fold timeouts, host refusals, and malformed
+answers into one generic result. Each failure reaches the app as its
+own tag, and an answer outside a service's contract stops the app with
+a contract error instead of passing as an ordinary failure.
+
+* `Engine.environment` returns `EnvironmentError`:
+  `Unavailable(Clock | Seed | TimeZone)` names the fact Windows could
+  not supply, beside `TimedOut` and `Refused`.
+* `Engine.timer` and `Engine.interval` return `Unavailable` when the
+  wall clock is outside signed Unix milliseconds. An interval keeps
+  running after one.
+* `System.regional_settings` returns `RegionalFailure`, and
+  `System.format_timestamps` adds `TimedOut` to `FormatFailure`.
+* `Ui.RasterError` adds `TimedOut` and `Refused` for `Ui.decode_image`.
+* `Folder.files` and `Folder.children` return `FolderListError`
+  (`Unavailable`, `TimedOut`, `Refused`). `FolderOpenError`,
+  `PathOpenError`, and `BookmarkError` add `TimedOut`, and their
+  `Refused` now also covers a host that could not run the request.
+  Folder writes report that case as `Refused` instead of `Unavailable`.
+* The Files example tells a slow folder listing apart from an
+  unreadable one.
+
 === MSI packager marker check
 
 * `roc-windows-msi` reads executables with the `object` crate. It finds

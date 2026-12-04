@@ -194,7 +194,10 @@ extern "C" fn roc_windows_register_files() -> u8 {
         run: files::FileTask::run,
         list: |request, stop| match request.folder.list(request.limit, &request.after, stop) {
             Ok((files, flags)) => Outcome::Folder { files, flags },
-            Err(_) => Outcome::Bytes(service_answer(true, 41, 0, &[])),
+            Err(_) => Outcome::Bytes(folders::list_error(
+                folders::FILES_ERROR,
+                folders::ListError::Unavailable,
+            )),
         },
         entries: |request, stop| match request.folder.list_entries(
             request.limit,
@@ -206,7 +209,10 @@ extern "C" fn roc_windows_register_files() -> u8 {
                 kinds,
                 entries,
             },
-            Err(_) => Outcome::Bytes(service_answer(true, 52, 0, &[])),
+            Err(_) => Outcome::Bytes(folders::list_error(
+                folders::CHILDREN_ERROR,
+                folders::ListError::Unavailable,
+            )),
         },
         subdirectory: |request, stop| match request
             .folder
@@ -217,7 +223,7 @@ extern "C" fn roc_windows_register_files() -> u8 {
                 error_tag: 48,
                 entry,
             },
-            Err(error) => Outcome::Bytes(service_answer(true, 48, 0, &[error.code()])),
+            Err(error) => Outcome::Bytes(error.answer(48)),
         },
         open_file: |request, stop| match request.folder.open_file(&request.rel_path, stop) {
             Ok(entry) => Outcome::FolderOpen {
@@ -225,7 +231,7 @@ extern "C" fn roc_windows_register_files() -> u8 {
                 error_tag: 50,
                 entry,
             },
-            Err(error) => Outcome::Bytes(service_answer(true, 50, 0, &[error.code()])),
+            Err(error) => Outcome::Bytes(error.answer(50)),
         },
         write: folder_write::Request::run,
         take_drop: crate::win32::paths_from_drop,
@@ -579,6 +585,49 @@ fn system_options(timeout: u32, failure: fn(u8) -> Vec<u8>) -> WorkOptions {
         timed_out: failure(system::TIMED_OUT),
         finish_on_cancel: false,
         unavailable: failure(system::REFUSED),
+    }
+}
+
+/// A folder listing (`error_tag` 41 or 52) answers its own timeout and
+/// refusal codes.
+fn folder_list_options(error_tag: u16) -> WorkOptions {
+    WorkOptions {
+        timeout: folders::TIMEOUT_MS,
+        timed_out: folders::list_error(error_tag, folders::ListError::TimedOut),
+        finish_on_cancel: false,
+        unavailable: folders::list_error(error_tag, folders::ListError::Refused),
+    }
+}
+
+/// A relative open (`error_tag` 48 or 50) answers its own timeout and
+/// refusal codes.
+fn folder_open_options(error_tag: u16) -> WorkOptions {
+    WorkOptions {
+        timeout: folders::TIMEOUT_MS,
+        timed_out: folders::OpenError::TimedOut.answer(error_tag),
+        finish_on_cancel: false,
+        unavailable: folders::OpenError::Refused.answer(error_tag),
+    }
+}
+
+/// Reopening a bookmark answers its own timeout and refusal codes.
+fn bookmark_open_options() -> WorkOptions {
+    WorkOptions {
+        timeout: bookmarks::OPEN_TIMEOUT_MS,
+        timed_out: bookmarks::open_bookmark_err(bookmarks::BOOKMARK_TIMED_OUT),
+        finish_on_cancel: false,
+        unavailable: bookmarks::open_bookmark_err(bookmarks::BOOKMARK_REFUSED),
+    }
+}
+
+/// Opening a path answers its own timeout and refusal codes through `error`,
+/// the folder or file path error answer.
+fn path_open_options(error: fn(u8) -> Vec<u8>) -> WorkOptions {
+    WorkOptions {
+        timeout: bookmarks::OPEN_TIMEOUT_MS,
+        timed_out: error(bookmarks::PATH_TIMED_OUT),
+        finish_on_cancel: false,
+        unavailable: error(bookmarks::PATH_REFUSED),
     }
 }
 
@@ -1009,7 +1058,10 @@ impl Effects {
                             folders::answer_body(files.len(), flags),
                             files,
                             &[],
-                            service_answer(true, 41, 0, &[]),
+                            folders::list_error(
+                                folders::FILES_ERROR,
+                                folders::ListError::Unavailable,
+                            ),
                         );
                     }
                     Outcome::FolderEntries {
@@ -1023,7 +1075,10 @@ impl Effects {
                             folders::entries_answer_body(&kinds, flags),
                             entries,
                             &[],
-                            service_answer(true, 52, 0, &[]),
+                            folders::list_error(
+                                folders::CHILDREN_ERROR,
+                                folders::ListError::Unavailable,
+                            ),
                         );
                     }
                     Outcome::FolderOpen {
@@ -1037,12 +1092,7 @@ impl Effects {
                             Vec::new(),
                             vec![entry],
                             &[],
-                            service_answer(
-                                true,
-                                error_tag,
-                                0,
-                                &[folders::OpenError::Unavailable.code()],
-                            ),
+                            folders::OpenError::Unavailable.answer(error_tag),
                         );
                     }
                     Outcome::Entry {
@@ -1618,32 +1668,32 @@ impl Effects {
                     move |stop, _| run(order, stop),
                 );
             }
-            40 => {
+            40 | 47 => {
+                let error_tag = if kind == 40 {
+                    folders::FILES_ERROR
+                } else {
+                    folders::CHILDREN_ERROR
+                };
                 if let (Some(request), Some(operations)) =
                     (folders::list_request(handles, reader)?, FILES.get())
                 {
-                    self.spawn(
-                        id,
-                        WorkOptions {
-                            timeout: folders::TIMEOUT_MS,
-                            timed_out: service_answer(true, 41, 0, &[]),
-                            finish_on_cancel: false,
-                            unavailable: service_answer(true, 41, 0, &[]),
-                        },
-                        move |stop, _| (operations.list)(request, stop),
-                    );
+                    let list = if kind == 40 {
+                        operations.list
+                    } else {
+                        operations.entries
+                    };
+                    self.spawn(id, folder_list_options(error_tag), move |stop, _| {
+                        list(request, stop)
+                    });
                 } else {
-                    self.answer(id, service_answer(true, 41, 0, &[]));
+                    self.answer(
+                        id,
+                        folders::list_error(error_tag, folders::ListError::Unavailable),
+                    );
                 }
             }
             45 | 46 => {
                 let error_tag = if kind == 45 { 48 } else { 50 };
-                let unavailable = service_answer(
-                    true,
-                    error_tag,
-                    0,
-                    &[folders::OpenError::Unavailable.code()],
-                );
                 if let (Some(request), Some(operations)) =
                     (folders::open_request(handles, reader)?, FILES.get())
                 {
@@ -1652,36 +1702,11 @@ impl Effects {
                     } else {
                         operations.open_file
                     };
-                    self.spawn(
-                        id,
-                        WorkOptions {
-                            timeout: folders::TIMEOUT_MS,
-                            timed_out: service_answer(true, error_tag, 0, &[]),
-                            finish_on_cancel: false,
-                            unavailable,
-                        },
-                        move |stop, _| open(request, stop),
-                    );
+                    self.spawn(id, folder_open_options(error_tag), move |stop, _| {
+                        open(request, stop)
+                    });
                 } else {
-                    self.answer(id, unavailable);
-                }
-            }
-            47 => {
-                if let (Some(request), Some(operations)) =
-                    (folders::list_request(handles, reader)?, FILES.get())
-                {
-                    self.spawn(
-                        id,
-                        WorkOptions {
-                            timeout: folders::TIMEOUT_MS,
-                            timed_out: service_answer(true, 52, 0, &[]),
-                            finish_on_cancel: false,
-                            unavailable: service_answer(true, 52, 0, &[]),
-                        },
-                        move |stop, _| (operations.entries)(request, stop),
-                    );
-                } else {
-                    self.answer(id, service_answer(true, 52, 0, &[]));
+                    self.answer(id, folders::OpenError::Unavailable.answer(error_tag));
                 }
             }
             53..=58 => {
@@ -1710,7 +1735,7 @@ impl Effects {
                         finish_on_cancel: false,
                         unavailable: folder_write::error(
                             err_tag,
-                            folder_write::WriteError::Unavailable,
+                            folder_write::WriteError::Refused,
                         ),
                     },
                     move |stop, _| (operations.write)(request, stop),
@@ -1854,12 +1879,7 @@ impl Effects {
                 };
                 self.spawn(
                     id,
-                    WorkOptions {
-                        timeout: bookmarks::OPEN_TIMEOUT_MS,
-                        timed_out: service_answer(true, 58, 0, &[]),
-                        finish_on_cancel: false,
-                        unavailable: bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
-                    },
+                    bookmark_open_options(),
                     move |_, _| match files::Entry::for_folder(path) {
                         Ok(entry) => Outcome::Entry {
                             tag: 57,
@@ -1895,12 +1915,7 @@ impl Effects {
                 };
                 self.spawn(
                     id,
-                    WorkOptions {
-                        timeout: bookmarks::OPEN_TIMEOUT_MS,
-                        timed_out: service_answer(true, 60, 0, &[]),
-                        finish_on_cancel: false,
-                        unavailable: bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE),
-                    },
+                    path_open_options(bookmarks::open_folder_err),
                     move |_, _| match files::Entry::open_folder_at(path) {
                         Ok(entry) => Outcome::Entry {
                             tag: 59,
@@ -1931,12 +1946,7 @@ impl Effects {
                 };
                 self.spawn(
                     id,
-                    WorkOptions {
-                        timeout: bookmarks::OPEN_TIMEOUT_MS,
-                        timed_out: service_answer(true, 62, 0, &[]),
-                        finish_on_cancel: false,
-                        unavailable: bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE),
-                    },
+                    path_open_options(bookmarks::open_file_err),
                     move |_, _| match files::Entry::open_file_at(&path) {
                         Ok(entry) => Outcome::Entry {
                             tag: 61,
@@ -3001,6 +3011,82 @@ mod tests {
         assert_eq!(decode_answer(&record), (50, 0, &[1u8][..]));
 
         files::discard_entries(folder_tokens);
+    }
+
+    // Folder services once timed out with an empty answer under their error
+    // tag and refused with Unavailable; the Roc readers' catch-all turned
+    // both, and anything malformed, into Unavailable.
+    #[test]
+    fn folder_services_answer_timeouts_and_refusals_with_their_own_codes() {
+        let pair = |options: WorkOptions| (options.timed_out, options.unavailable);
+        assert_eq!(
+            pair(folder_list_options(41)),
+            (
+                service_answer(true, 41, 0, &[2]),
+                service_answer(true, 41, 0, &[3])
+            )
+        );
+        assert_eq!(
+            pair(folder_list_options(52)),
+            (
+                service_answer(true, 52, 0, &[2]),
+                service_answer(true, 52, 0, &[3])
+            )
+        );
+        for tag in [48, 50] {
+            assert_eq!(
+                pair(folder_open_options(tag)),
+                (
+                    service_answer(true, tag, 0, &[4]),
+                    service_answer(true, tag, 0, &[5])
+                )
+            );
+        }
+        assert_eq!(
+            pair(bookmark_open_options()),
+            (
+                service_answer(true, 58, 0, &[3]),
+                service_answer(true, 58, 0, &[4])
+            )
+        );
+        assert_eq!(
+            pair(path_open_options(bookmarks::open_folder_err)),
+            (
+                service_answer(true, 60, 0, &[6]),
+                service_answer(true, 60, 0, &[7])
+            )
+        );
+        assert_eq!(
+            pair(path_open_options(bookmarks::open_file_err)),
+            (
+                service_answer(true, 62, 0, &[6]),
+                service_answer(true, 62, 0, &[7])
+            )
+        );
+        assert_eq!(
+            folder_write::error(64, folder_write::WriteError::Refused),
+            service_answer(true, 64, 0, &[8])
+        );
+
+        // A listing whose handle is not a held folder is Unavailable, not an
+        // empty answer.
+        roc_windows_register_files();
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        let mut request = Vec::new();
+        request.extend_from_slice(&0u64.to_le_bytes());
+        request.extend_from_slice(&0u64.to_le_bytes());
+        request.extend_from_slice(&16u16.to_le_bytes());
+        put_string(&mut request, "");
+        effects
+            .start(1, 40, 0, &[0], &mut Reader::new(&request))
+            .unwrap();
+        effects
+            .start(2, 47, 0, &[0], &mut Reader::new(&request))
+            .unwrap();
+        let answered = answers(&mut effects, &receive, 2);
+        assert_eq!(answered.get(&1), Some(&service_answer(true, 41, 0, &[1])));
+        assert_eq!(answered.get(&2), Some(&service_answer(true, 52, 0, &[1])));
     }
 
     #[test]
