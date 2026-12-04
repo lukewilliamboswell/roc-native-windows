@@ -847,9 +847,9 @@ Engine := [].{
 	## - `Unreadable`: the user's file changed or went away since it was given;
 	## - `TooLarge`: it is more than the operation accepts: a page read past
 	##   its `max_bytes` or the page's `maxFileBytes` mount option, a digest of
-	##   a range past `maxFileBytes`, a URL for a 17th range of one file, or,
-	##   in a task's job, an `append!` that would take what the job has
-	##   appended past the `maxOutputBytes` mount option;
+	##   a range past `maxFileBytes`, or a URL for a 17th range of one file
+	##   (a builder's bound is `Files.BuildError`'s `TooLarge`, which says
+	##   how far it would go);
 	## - `InvalidUtf8`: text was asked for and the bytes are not UTF-8;
 	## - `Unavailable`: the browser cannot perform the operation (a digest
 	##   without WebCrypto, which a page served over plain HTTP from another
@@ -883,7 +883,8 @@ Engine := [].{
 
 	## A file a task's job is writing: make one with `Files.build!`, append
 	## to it with `append!` and `append_file!`, and `finish!` it into a
-	## [File]. It lives only in the job that opened it.
+	## [File]. It lives only in the job that opened it, and holds at most
+	## 64 MiB; `Files.BuildError` lists what its operations answer.
 	Builder : FileInternal.Builder
 
 	## What an effect site does with a result: what it writes, given the value

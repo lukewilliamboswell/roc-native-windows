@@ -422,15 +422,34 @@ Files := [].{
 
 	## How a builder starts: the new file's `name`, its media `mime` type
 	## (`Auto`: the type of the file it starts from, or none), and what it
-	## starts with: nothing (`Empty`), or the bytes of a file the job holds
-	## (`From(file)`). A builder holds at most 64 MiB, so starting from a
-	## larger file faults the job.
+	## starts with: nothing (`Empty`), or a copy of a file the job holds
+	## (`From(file)`).
 	BuildProps : FileInternal.BuildProps
+
+	## How far a builder would go: its `limit` in bytes, the bytes it holds
+	## (`size`) and the bytes a refused call would have added (`adding`).
+	BuildLimit : FileInternal.BuildLimit
+
+	## Why a finished builder could not be written out.
+	WriteProblem : FileInternal.WriteProblem
+
+	## Every reason a builder operation answers instead of doing it:
+	## `TooLarge`, `Unreadable`, `TooManyHandles` and `Unwritable`. Each
+	## operation answers some of them, so `?` gathers exactly the ones a
+	## job's code can meet; this names them all, for a task's error type.
+	BuildError : FileInternal.BuildError
 
 	## In a task's job: a new builder for a file the job writes. Append to
 	## it with `append!` and `append_file!`, then `finish!` it into an
-	## immutable file the job can return in its answer.
-	build! : BuildProps => Engine.Builder
+	## immutable file the job can return in its answer. A builder holds at
+	## most 64 MiB, whatever else the job writes. Answers:
+	##
+	## - `TooLarge`: `From(file)` is more than a builder holds (`size` is
+	##   0), checked before anything is read;
+	## - `Unreadable`: `From(file)` changed or went away;
+	## - `TooManyHandles`: the job holds as many handles as it may, the
+	##   files it was given included.
+	build! : BuildProps => Try(Engine.Builder, [TooLarge(BuildLimit), Unreadable, TooManyHandles({ limit : U64 })])
 	build! = |props| FileInternal.open_builder!(Effects.job, props)
 }
 

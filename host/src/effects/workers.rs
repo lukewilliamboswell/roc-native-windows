@@ -7,7 +7,11 @@ use crate::abi::{
 use crate::wire::Reader;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL,
+};
 
 const MAX_HANDLES: usize = 64;
 const CONTRACT: u8 = 1;
@@ -225,6 +229,122 @@ extern "C" fn roc_task_mint() -> RocBox {
     box_worker_handle(token)
 }
 
+const MAX_BUILDER_BYTES: usize = 64 << 20;
+
+/// Why a builder effect did nothing. `open!`, `append!`, `append_file!`
+/// and `finish!` answer an empty list when they did what was asked, and
+/// otherwise the refusal's code byte followed by its payload, every number
+/// little-endian (`Hosted.roc` documents the layout). Codes below 16 are
+/// conditions a job handles; 16 and above are contract violations, which
+/// the platform turns into a crash naming the call.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// The builder would pass [`MAX_BUILDER_BYTES`]: it holds `size`
+    /// bytes and the call would add `adding` more. Nothing was added.
+    TooLarge { size: u64, adding: u64 },
+    /// The source file could not be read: it changed or went away.
+    Unreadable,
+    /// The job already holds [`MAX_HANDLES`] handles.
+    TooManyHandles,
+    /// The finished file could not be written to temporary storage.
+    Unwritable { problem: u8, code: u32 },
+    /// `open!` on a handle that is already a builder or a file.
+    NotFresh,
+    /// The builder was finished.
+    Finished,
+    /// No builder of this job has the token: one from an earlier job.
+    StaleBuilder,
+    /// No file of this job has the token: one from an earlier job.
+    StaleSource,
+    /// The range does not lie within the source file.
+    OutsideSource,
+}
+
+const TOO_LARGE: u8 = 1;
+const UNREADABLE: u8 = 2;
+const TOO_MANY_HANDLES: u8 = 3;
+const UNWRITABLE: u8 = 4;
+const NOT_FRESH: u8 = 16;
+const FINISHED: u8 = 17;
+const STALE_BUILDER: u8 = 18;
+const STALE_SOURCE: u8 = 19;
+const OUTSIDE_SOURCE: u8 = 20;
+
+const DISK_FULL: u8 = 1;
+const ACCESS_DENIED: u8 = 2;
+const OTHER_PROBLEM: u8 = 3;
+
+impl Refusal {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match *self {
+            Self::TooLarge { size, adding } => {
+                out.push(TOO_LARGE);
+                out.extend((MAX_BUILDER_BYTES as u64).to_le_bytes());
+                out.extend(size.to_le_bytes());
+                out.extend(adding.to_le_bytes());
+            }
+            Self::Unreadable => out.push(UNREADABLE),
+            Self::TooManyHandles => {
+                out.push(TOO_MANY_HANDLES);
+                out.extend((MAX_HANDLES as u64).to_le_bytes());
+            }
+            Self::Unwritable { problem, code } => {
+                out.push(UNWRITABLE);
+                out.push(problem);
+                out.extend(code.to_le_bytes());
+            }
+            Self::NotFresh => out.push(NOT_FRESH),
+            Self::Finished => out.push(FINISHED),
+            Self::StaleBuilder => out.push(STALE_BUILDER),
+            Self::StaleSource => out.push(STALE_SOURCE),
+            Self::OutsideSource => out.push(OUTSIDE_SOURCE),
+        }
+        out
+    }
+
+    /// Classify a failure to write a finished builder out.
+    fn unwritable(error: &io::Error) -> Self {
+        let code = error.raw_os_error().map_or(0, |code| code as u32);
+        let problem = if error.kind() == io::ErrorKind::StorageFull
+            || code == ERROR_DISK_FULL
+            || code == ERROR_HANDLE_DISK_FULL
+        {
+            DISK_FULL
+        } else if error.kind() == io::ErrorKind::PermissionDenied || code == ERROR_ACCESS_DENIED {
+            ACCESS_DENIED
+        } else {
+            OTHER_PROBLEM
+        };
+        Self::Unwritable { problem, code }
+    }
+}
+
+/// The answer list for a builder effect: empty when it was done.
+fn answer(result: std::result::Result<(), Refusal>) -> RocList {
+    match result {
+        Ok(()) => RocList::EMPTY,
+        Err(refusal) => RocList::owned_bytes(&refusal.encode()),
+    }
+}
+
+/// The refusal for a token that is not an open builder of this job.
+fn not_a_builder(resource: Option<&Resource>) -> Refusal {
+    match resource {
+        // `finish!` turns the builder's own handle into its file.
+        Some(Resource::File(_)) => Refusal::Finished,
+        _ => Refusal::StaleBuilder,
+    }
+}
+
+/// A source file of this job that holds `start..start + len`.
+fn source(token: u64, start: u64, len: u64) -> std::result::Result<Entry, Refusal> {
+    let file = entry(token).ok_or(Refusal::StaleSource)?;
+    file.check_range(start, len)
+        .map_err(|_| Refusal::OutsideSource)?;
+    Ok(file)
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_open(
     token: u64,
@@ -233,128 +353,141 @@ extern "C" fn roc_task_open(
     from: u64,
     start: u64,
     len: u64,
-) -> u8 {
+) -> RocList {
     let chosen_name = String::from_utf8_lossy(name.bytes()).into_owned();
     let chosen_mime = String::from_utf8_lossy(mime.bytes()).into_owned();
     unsafe {
         name.release_bytes();
         mime.release_bytes();
     }
+    answer(open(token, chosen_name, chosen_mime, from, start, len))
+}
+
+fn open(
+    token: u64,
+    name: String,
+    mime: String,
+    from: u64,
+    start: u64,
+    len: u64,
+) -> std::result::Result<(), Refusal> {
+    // `mint!` leaves a handle out of the table when the job holds as many
+    // as it may, and `open!` follows it directly.
+    WORKER.with(|worker| match worker.borrow().get(&token) {
+        Some(Resource::Empty) => Ok(()),
+        Some(_) => Err(Refusal::NotFresh),
+        None => Err(Refusal::TooManyHandles),
+    })?;
     let data = if from == 0 {
         Vec::new()
     } else {
         // The starting range is copied into the builder, so it counts
         // against the builder bound like any append; refuse before reading.
         if len > MAX_BUILDER_BYTES as u64 {
-            return 1;
+            return Err(Refusal::TooLarge {
+                size: 0,
+                adding: len,
+            });
         }
-        let Some(data) = entry(from).and_then(|file| file.read_range(start, len).ok()) else {
-            return 2;
-        };
-        data
+        source(from, start, len)?
+            .read_range(start, len)
+            .map_err(|_| Refusal::Unreadable)?
     };
     WORKER.with(|worker| {
-        let mut worker = worker.borrow_mut();
-        if !matches!(worker.get(&token), Some(Resource::Empty)) {
-            return 2;
-        }
-        worker.insert(
-            token,
-            Resource::Builder {
-                name: chosen_name,
-                mime: chosen_mime,
-                data,
-            },
-        );
-        0
-    })
+        worker
+            .borrow_mut()
+            .insert(token, Resource::Builder { name, mime, data })
+    });
+    Ok(())
 }
 
-const MAX_BUILDER_BYTES: usize = 64 << 20;
-
-/// Make room for `extra` more bytes, or false when that would pass the
+/// Make room for `extra` more bytes, or refuse when that would pass the
 /// builder bound. Capacity still grows geometrically, so many small
 /// appends stay linear, but never past the bound: a builder near it
 /// cannot reserve up to twice the bound.
-fn grow(data: &mut Vec<u8>, extra: usize) -> bool {
-    let Some(needed) = data
-        .len()
-        .checked_add(extra)
+fn grow(data: &mut Vec<u8>, extra: u64) -> std::result::Result<(), Refusal> {
+    let needed = usize::try_from(extra)
+        .ok()
+        .and_then(|extra| data.len().checked_add(extra))
         .filter(|&needed| needed <= MAX_BUILDER_BYTES)
-    else {
-        return false;
-    };
+        .ok_or(Refusal::TooLarge {
+            size: data.len() as u64,
+            adding: extra,
+        })?;
     if needed > data.capacity() {
         let target = needed.max(data.capacity().saturating_mul(2).min(MAX_BUILDER_BYTES));
         data.reserve_exact(target - data.len());
     }
-    true
+    Ok(())
 }
 
-fn append(token: u64, bytes: &[u8]) -> u8 {
+fn append(token: u64, bytes: &[u8]) -> std::result::Result<(), Refusal> {
     WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
         let Some(Resource::Builder { data, .. }) = worker.get_mut(&token) else {
-            return 2;
+            return Err(not_a_builder(worker.get(&token)));
         };
-        if !grow(data, bytes.len()) {
-            return 1;
-        }
+        grow(data, bytes.len() as u64)?;
         data.extend(bytes);
-        0
+        Ok(())
     })
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn roc_task_append(token: u64, bytes: RocList) -> u8 {
-    let status = append(token, bytes.bytes());
+extern "C" fn roc_task_append(token: u64, bytes: RocList) -> RocList {
+    let result = append(token, bytes.bytes());
     unsafe {
         bytes.release_bytes();
     }
-    status
+    answer(result)
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn roc_task_append_file(token: u64, file: u64, start: u64, len: u64) -> u8 {
-    let Some(file) = entry(file).filter(|file| file.check_range(start, len).is_ok()) else {
-        return 2;
-    };
+fn append_file(token: u64, file: u64, start: u64, len: u64) -> std::result::Result<(), Refusal> {
+    let file = source(file, start, len);
     // Read straight onto the builder's tail rather than through a copy.
     WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
         let Some(Resource::Builder { data, .. }) = worker.get_mut(&token) else {
-            return 2;
+            return Err(not_a_builder(worker.get(&token)));
         };
+        // The bound comes first, so a range past it is too large even when
+        // it is also past what one read takes.
+        grow(data, len)?;
+        let file = file?;
         let at = data.len();
-        if !grow(data, len as usize) {
-            return 1;
-        }
         data.resize(at + len as usize, 0);
         if file.read_range_into(start, &mut data[at..]).is_err() {
             data.truncate(at);
-            return 2;
+            return Err(Refusal::Unreadable);
         }
-        0
+        Ok(())
     })
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn roc_task_finish(token: u64, destination: u64) -> u8 {
+extern "C" fn roc_task_append_file(token: u64, file: u64, start: u64, len: u64) -> RocList {
+    answer(append_file(token, file, start, len))
+}
+
+/// Write the builder out and make its own handle the finished file, so
+/// finishing never needs a handle the job may not have room for. A
+/// builder whose file could not be written stays open.
+fn finish(token: u64) -> std::result::Result<(), Refusal> {
     WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
-        if !matches!(worker.get(&destination), Some(Resource::Empty)) {
-            return 2;
-        }
         let Some(Resource::Builder { name, mime, data }) = worker.get(&token) else {
-            return 2;
+            return Err(not_a_builder(worker.get(&token)));
         };
-        let Ok(file) = Entry::temporary(name, mime, data) else {
-            return 2;
-        };
-        worker.remove(&token);
-        worker.insert(destination, Resource::File(file));
-        0
+        let file =
+            Entry::temporary(name, mime, data).map_err(|error| Refusal::unwritable(&error))?;
+        worker.insert(token, Resource::File(file));
+        Ok(())
     })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn roc_task_finish(token: u64) -> RocList {
+    answer(finish(token))
 }
 
 #[cfg(test)]
@@ -386,8 +519,11 @@ mod tests {
             mime: "application/octet-stream".into(),
             data: b"ab".to_vec(),
         });
-        assert_eq!(roc_task_append_file(builder, file, 7, 3), 0);
-        assert_eq!(roc_task_append_file(builder, file, 9, 2), 2);
+        assert!(roc_task_append_file(builder, file, 7, 3).bytes().is_empty());
+        assert_eq!(
+            append_file(builder, file, 9, 2),
+            Err(Refusal::OutsideSource)
+        );
         WORKER.with(|worker| match worker.borrow().get(&builder) {
             Some(Resource::Builder { data, .. }) => assert_eq!(data, b"ab789"),
             _ => panic!("the builder is gone"),
@@ -430,33 +566,25 @@ mod tests {
             }
 
             let builder = roc_task_mint();
-            let destination = roc_task_mint();
-            // SAFETY: Both are live handle boxes holding their tokens.
-            let (builder_token, destination_token) = unsafe {
-                (
-                    builder.cast::<u64>().read(),
-                    destination.cast::<u64>().read(),
-                )
-            };
-            assert_eq!(
-                roc_task_open(builder_token, RocList::EMPTY, RocList::EMPTY, 0, 0, 0),
-                0
+            // SAFETY: A live handle box holding its token.
+            let token = unsafe { builder.cast::<u64>().read() };
+            let opened = roc_task_open(token, RocList::EMPTY, RocList::EMPTY, 0, 0, 0);
+            assert!(opened.bytes().is_empty());
+            assert!(
+                roc_task_append(token, RocList::owned_bytes(b"xyz"))
+                    .bytes()
+                    .is_empty()
             );
-            assert_eq!(
-                roc_task_append(builder_token, RocList::owned_bytes(b"xyz")),
-                0
-            );
-            assert_eq!(roc_task_finish(builder_token, destination_token), 0);
-            let output = entry(destination_token).expect("the finished file");
+            assert!(roc_task_finish(token).bytes().is_empty());
+            // The builder's own handle is now the finished file.
+            let output = entry(token).expect("the finished file");
+            assert_eq!(output.read_range(0, 3).expect("its bytes"), b"xyz");
             let output_file = output.file_watch().expect("an OS file");
             drop(output);
-            // SAFETY: Roc would free these at refcount zero; we hold the only ones.
-            unsafe {
-                free_box(builder);
-                free_box(destination);
-            }
+            // SAFETY: Roc would free it at refcount zero; we hold the only one.
+            unsafe { free_box(builder) };
             // The worker table, not the box, owns the handle until the job ends.
-            assert!(entry(destination_token).is_some());
+            assert!(entry(token).is_some());
             WORKER.with(|worker| worker.borrow_mut().clear());
             done.send((source_file, output_file)).unwrap();
         });
@@ -471,14 +599,6 @@ mod tests {
 
     #[test]
     fn builders_never_hold_more_than_their_bound() {
-        let empty = || {
-            let token = roc_task_mint();
-            // SAFETY: A fresh handle box holding its token.
-            let id = unsafe { token.cast::<u64>().read() };
-            // SAFETY: We hold the only reference to the box.
-            unsafe { free_box(token) };
-            id
-        };
         // A starting range past the bound is refused before any read, and
         // the handle stays unopened; one at the bound opens.
         let past = vec![1u8; MAX_BUILDER_BYTES + 1];
@@ -486,49 +606,66 @@ mod tests {
             Entry::temporary("big.bin", "application/octet-stream", &past).expect("temporary file"),
         ));
         drop(past);
-        let refused = empty();
-        assert_eq!(
-            roc_task_open(
-                refused,
-                RocList::EMPTY,
-                RocList::EMPTY,
-                source,
-                0,
-                MAX_BUILDER_BYTES as u64 + 1
-            ),
-            1
+        let refused = minted();
+        let past_bound = MAX_BUILDER_BYTES as u64 + 1;
+        let answer = roc_task_open(
+            refused,
+            RocList::EMPTY,
+            RocList::EMPTY,
+            source,
+            0,
+            past_bound,
         );
+        assert_eq!(
+            answer.bytes(),
+            Refusal::TooLarge {
+                size: 0,
+                adding: past_bound
+            }
+            .encode()
+        );
+        // SAFETY: The host owns the only reference to the list it made.
+        unsafe { answer.release_bytes() };
         WORKER.with(|worker| {
             assert!(matches!(
                 worker.borrow().get(&refused),
                 Some(Resource::Empty)
             ));
         });
-        let opened = empty();
+        let opened = minted();
+        let at_bound = MAX_BUILDER_BYTES as u64;
+        let answer = roc_task_open(opened, RocList::EMPTY, RocList::EMPTY, source, 1, at_bound);
+        assert!(answer.bytes().is_empty());
         assert_eq!(
-            roc_task_open(
-                opened,
-                RocList::EMPTY,
-                RocList::EMPTY,
-                source,
-                1,
-                MAX_BUILDER_BYTES as u64
-            ),
-            0
+            append(opened, &[0]),
+            Err(Refusal::TooLarge {
+                size: at_bound,
+                adding: 1
+            })
         );
-        assert_eq!(append(opened, &[0]), 1);
+        // A whole file past the bound is too large to append, before any read.
+        let fresh = builder(b"ab");
+        assert_eq!(
+            append_file(fresh, source, 0, past_bound),
+            Err(Refusal::TooLarge {
+                size: 2,
+                adding: past_bound
+            })
+        );
 
         // Appends grow capacity geometrically but never past the bound.
-        let builder = hold(Resource::Builder {
-            name: "out.bin".into(),
-            mime: "application/octet-stream".into(),
-            data: Vec::new(),
-        });
+        let growing = builder(b"");
         let chunk = vec![7u8; 5 << 20];
-        while append(builder, &chunk) == 0 {}
-        assert_eq!(append(builder, &[0; 4 << 20]), 0);
-        assert_eq!(append(builder, &[0]), 1);
-        WORKER.with(|worker| match worker.borrow().get(&builder) {
+        while append(growing, &chunk).is_ok() {}
+        assert_eq!(append(growing, &[0; 4 << 20]), Ok(()));
+        assert_eq!(
+            append(growing, &[0]),
+            Err(Refusal::TooLarge {
+                size: MAX_BUILDER_BYTES as u64,
+                adding: 1
+            })
+        );
+        WORKER.with(|worker| match worker.borrow().get(&growing) {
             Some(Resource::Builder { data, .. }) => {
                 assert_eq!(data.len(), MAX_BUILDER_BYTES);
                 assert!(data.capacity() <= MAX_BUILDER_BYTES);
@@ -536,5 +673,163 @@ mod tests {
             _ => panic!("the builder is gone"),
         });
         WORKER.with(|worker| worker.borrow_mut().clear());
+    }
+
+    /// The token of a handle from `mint!`, its box freed.
+    fn minted() -> u64 {
+        let token = roc_task_mint();
+        // SAFETY: A fresh handle box holding its token.
+        let id = unsafe { token.cast::<u64>().read() };
+        // SAFETY: We hold the only reference to the box.
+        unsafe { free_box(token) };
+        id
+    }
+
+    fn builder(data: &[u8]) -> u64 {
+        hold(Resource::Builder {
+            name: "out.txt".into(),
+            mime: "text/plain".into(),
+            data: data.to_vec(),
+        })
+    }
+
+    #[test]
+    fn refusals_carry_their_payloads() {
+        let mut too_large = vec![TOO_LARGE];
+        too_large.extend((MAX_BUILDER_BYTES as u64).to_le_bytes());
+        too_large.extend(5u64.to_le_bytes());
+        too_large.extend(9u64.to_le_bytes());
+        assert_eq!(Refusal::TooLarge { size: 5, adding: 9 }.encode(), too_large);
+        let mut handles = vec![TOO_MANY_HANDLES];
+        handles.extend((MAX_HANDLES as u64).to_le_bytes());
+        assert_eq!(Refusal::TooManyHandles.encode(), handles);
+        assert_eq!(Refusal::Unreadable.encode(), [UNREADABLE]);
+        assert_eq!(Refusal::Finished.encode(), [FINISHED]);
+        assert!(answer(Ok(())).bytes().is_empty());
+
+        let classified = |error: io::Error| match Refusal::unwritable(&error) {
+            Refusal::Unwritable { problem, code } => (problem, code),
+            other => panic!("not an unwritable refusal: {other:?}"),
+        };
+        let os = |code: u32| io::Error::from_raw_os_error(code as i32);
+        assert_eq!(
+            classified(os(ERROR_DISK_FULL)),
+            (DISK_FULL, ERROR_DISK_FULL)
+        );
+        assert_eq!(
+            classified(os(ERROR_HANDLE_DISK_FULL)),
+            (DISK_FULL, ERROR_HANDLE_DISK_FULL)
+        );
+        assert_eq!(
+            classified(io::ErrorKind::StorageFull.into()),
+            (DISK_FULL, 0)
+        );
+        assert_eq!(
+            classified(os(ERROR_ACCESS_DENIED)),
+            (ACCESS_DENIED, ERROR_ACCESS_DENIED)
+        );
+        assert_eq!(classified(os(21)), (OTHER_PROBLEM, 21));
+        assert_eq!(
+            Refusal::Unwritable {
+                problem: DISK_FULL,
+                code: 112
+            }
+            .encode(),
+            [UNWRITABLE, DISK_FULL, 112, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn builder_effects_say_why_they_did_nothing() {
+        let name = || String::from("out.txt");
+        let source = hold(Resource::File(
+            Entry::temporary("in.txt", "text/plain", b"abc").expect("temporary file"),
+        ));
+
+        // `mint!` leaves the handle out of a full table, so `open!` of it
+        // says the job holds too many.
+        let crowded: Vec<u64> = (1..MAX_HANDLES).map(|_| minted()).collect();
+        let unminted = minted();
+        assert!(WORKER.with(|worker| !worker.borrow().contains_key(&unminted)));
+        assert_eq!(
+            open(unminted, name(), String::new(), 0, 0, 0),
+            Err(Refusal::TooManyHandles)
+        );
+        WORKER.with(|worker| {
+            let mut worker = worker.borrow_mut();
+            for token in crowded {
+                worker.remove(&token);
+            }
+        });
+
+        let fresh = hold(Resource::Empty);
+        assert_eq!(
+            open(fresh, name(), String::new(), files::next_token(), 0, 1),
+            Err(Refusal::StaleSource)
+        );
+        assert_eq!(
+            open(fresh, name(), String::new(), source, 2, 2),
+            Err(Refusal::OutsideSource)
+        );
+        assert_eq!(open(fresh, name(), String::new(), source, 1, 2), Ok(()));
+        assert_eq!(
+            open(fresh, name(), String::new(), 0, 0, 0),
+            Err(Refusal::NotFresh)
+        );
+        assert_eq!(
+            open(source, name(), String::new(), 0, 0, 0),
+            Err(Refusal::NotFresh)
+        );
+
+        // Finishing turns the builder's own handle into its file, after
+        // which the builder takes nothing more.
+        assert_eq!(append(fresh, b"!"), Ok(()));
+        assert_eq!(finish(fresh), Ok(()));
+        let finished = entry(fresh).expect("the finished file");
+        assert_eq!(finished.read_range(0, 3).expect("its bytes"), b"bc!");
+        assert_eq!(append(fresh, b"?"), Err(Refusal::Finished));
+        assert_eq!(append_file(fresh, source, 0, 1), Err(Refusal::Finished));
+        assert_eq!(finish(fresh), Err(Refusal::Finished));
+
+        // A token from an earlier job names nothing in this one.
+        let stale = files::next_token();
+        assert_eq!(append(stale, b"?"), Err(Refusal::StaleBuilder));
+        assert_eq!(finish(stale), Err(Refusal::StaleBuilder));
+        assert_eq!(
+            append_file(builder(b""), stale, 0, 0),
+            Err(Refusal::StaleSource)
+        );
+        WORKER.with(|worker| worker.borrow_mut().clear());
+    }
+
+    #[test]
+    fn a_source_that_shrank_is_unreadable() {
+        let path = std::env::temp_dir().join(format!(
+            "roc-builder-source-{}-{}.txt",
+            std::process::id(),
+            files::next_token()
+        ));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let shrunk = Entry::open_picked(&path).expect("the source");
+        std::fs::write(&path, b"01").unwrap();
+        let source = hold(Resource::File(shrunk));
+
+        let fresh = hold(Resource::Empty);
+        assert_eq!(
+            open(fresh, "out.txt".into(), String::new(), source, 0, 8),
+            Err(Refusal::Unreadable)
+        );
+        let open_builder = builder(b"ab");
+        assert_eq!(
+            append_file(open_builder, source, 4, 4),
+            Err(Refusal::Unreadable)
+        );
+        // Nothing of the failed read stays in the builder.
+        assert_eq!(finish(open_builder), Ok(()));
+        let finished = entry(open_builder).expect("the finished file");
+        assert_eq!(finished.read_range(0, 2).expect("its bytes"), b"ab");
+        assert_eq!(finished.read_range(0, 3).ok(), None);
+        WORKER.with(|worker| worker.borrow_mut().clear());
+        let _ = std::fs::remove_file(path);
     }
 }

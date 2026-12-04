@@ -367,7 +367,7 @@ describes a distinct policy result.
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List] | A pure logic package, specs, and fuzz cases
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/counter[Counter] | Local state and a label updated by button actions
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/todos[Todos] | Tasks, due dates, and notes in a modal dialog
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/workers[Workers] | A stock-count grid with validation and snapshot reconciliation on a Roc worker
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/workers[Workers] | A stock-count grid with validation, snapshot reconciliation on a Roc worker, and a CSV export a worker job writes with `Files.build!`
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/files[Files] | File selection, text and raster previews, contrast adjustment, image comparison and SHA-256
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/http[HTTP] | WinHTTP requests and bounded response previews
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches

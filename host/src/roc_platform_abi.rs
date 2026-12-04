@@ -1311,7 +1311,7 @@ const _: () = assert!(core::mem::size_of::<AnonStructF29a1b847614096c>() == 28, 
 const _: () = assert!(core::mem::align_of::<AnonStructF29a1b847614096c>() == 4, "AnonStructF29a1b847614096c alignment mismatch");
 
 /// Arguments for Hosted.append!
-/// Roc signature: U64, List(U8) => U8
+/// Roc signature: U64, List(U8) => List(U8)
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1321,7 +1321,7 @@ pub struct HostedAppendArgs {
 }
 
 /// Arguments for Hosted.append_file!
-/// Roc signature: U64, U64, U64, U64 => U8
+/// Roc signature: U64, U64, U64, U64 => List(U8)
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1333,17 +1333,16 @@ pub struct HostedAppendFileArgs {
 }
 
 /// Arguments for Hosted.finish!
-/// Roc signature: U64, U64 => U8
+/// Roc signature: U64 => List(U8)
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HostedFinishArgs {
     pub arg0: u64,
-    pub arg1: u64,
 }
 
 /// Arguments for Hosted.open!
-/// Roc signature: U64, List(U8), List(U8), U64, U64, U64 => U8
+/// Roc signature: U64, List(U8), List(U8), U64, U64, U64 => List(U8)
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1565,19 +1564,22 @@ fn direct_roc_host() -> RocHost {
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     /// Hosted symbol for Hosted.append!
-    /// Roc signature: U64, List(U8) => U8
+    /// Roc signature: U64, List(U8) => List(U8)
     /// Owned arguments. Release each exactly once before returning, unless it is
     /// moved into storage or into the result:
     ///     unsafe { arg1.decref(roc_host); }
-    pub fn roc_task_append(arg0: u64, arg1: RocListWith<u8, false>) -> u8;
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_task_append(arg0: u64, arg1: RocListWith<u8, false>) -> RocListWith<u8, false>;
 
     /// Hosted symbol for Hosted.append_file!
-    /// Roc signature: U64, U64, U64, U64 => U8
-    pub fn roc_task_append_file(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u8;
+    /// Roc signature: U64, U64, U64, U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_task_append_file(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> RocListWith<u8, false>;
 
     /// Hosted symbol for Hosted.finish!
-    /// Roc signature: U64, U64 => U8
-    pub fn roc_task_finish(arg0: u64, arg1: u64) -> u8;
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_task_finish(arg0: u64) -> RocListWith<u8, false>;
 
     /// Hosted symbol for Hosted.mint!
     /// Roc signature: {} => Box(U64)
@@ -1585,12 +1587,13 @@ unsafe extern "C" {
     pub fn roc_task_mint() -> *mut u64;
 
     /// Hosted symbol for Hosted.open!
-    /// Roc signature: U64, List(U8), List(U8), U64, U64, U64 => U8
+    /// Roc signature: U64, List(U8), List(U8), U64, U64, U64 => List(U8)
     /// Owned arguments. Release each exactly once before returning, unless it is
     /// moved into storage or into the result:
     ///     unsafe { arg1.decref(roc_host); }
     ///     unsafe { arg2.decref(roc_host); }
-    pub fn roc_task_open(arg0: u64, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u64, arg4: u64, arg5: u64) -> u8;
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_task_open(arg0: u64, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u64, arg4: u64, arg5: u64) -> RocListWith<u8, false>;
 
     /// Hosted symbol for Hosted.read!
     /// Roc signature: U64, U64, U64 => List(U8)

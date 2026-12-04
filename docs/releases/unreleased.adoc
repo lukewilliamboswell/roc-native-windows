@@ -37,6 +37,30 @@ See link:0.2.0.adoc[the 0.2.0 release notes] for changes in that version.
   to the material. A button's hover or pressed fill never takes the key
   color and vanishes.
 
+=== Worker builder errors
+
+* `Files.build!` answers `Try(Builder, _)`, and `Builder.append_file!`
+  and `Builder.finish!` answer a `Try` too, so a job handles the limits
+  and failures of the files it writes instead of crashing the app. Each
+  operation answers only what it can meet, from `Files.BuildError`:
+** `TooLarge({ limit, size, adding })`: the builder would pass its
+   64 MiB bound (`build!` from a larger file, `append!`,
+   `append_file!`). The bound is per builder, whatever else the job
+   writes; the old docs called it job-wide.
+** `Unreadable`: a file being copied changed or went away (`build!`,
+   `append_file!`), as `File.read!` answers it.
+** `TooManyHandles({ limit })`: the job holds as many handles as it may,
+   its input files included (`build!`).
+** `Unwritable(DiskFull | AccessDenied | Other(code))`: the finished file
+   could not be written (`finish!`). The builder stays open, so finishing
+   it again may succeed.
+* `finish!` turns the builder's own handle into its file, so finishing
+  never needs a free handle.
+* Appending to a finished builder, or using a builder or file from an
+  earlier job, still crashes, with a message naming the call.
+* The Workers example has an Export CSV button whose task writes the
+  submitted counts to a file.
+
 === Tree node icons
 
 * `Ui.TreeNodeProps` takes an optional
