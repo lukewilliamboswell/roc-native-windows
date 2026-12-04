@@ -3455,11 +3455,6 @@ unsafe extern "system" fn painter(
                 }
                 _ => {}
             }
-        } else if message == WM_PAINT && crate::native::held(hwnd) {
-            // A tab control keeps its WS_VISIBLE through WM_SETREDRAW and
-            // still updates itself inside TCM_SETCURSEL. Held by a sync,
-            // it is left invalid, to paint once from WM_PAINT after.
-            return 0;
         } else if !matches!(
             message,
             WM_NOTIFY | WM_NCPAINT | WM_PAINT | WM_PRINTCLIENT | WM_PRINT | WM_ERASEBKGND

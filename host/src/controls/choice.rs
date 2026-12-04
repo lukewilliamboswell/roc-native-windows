@@ -849,7 +849,7 @@ impl Choices {
             if send(hwnd, get_selected, 0, 0) as usize != selected {
                 // A tab control repaints itself inside TCM_SETCURSEL, a
                 // paint inside the sync. Held by the sync, it is left
-                // invalid (see `theme::paint::painter`) and paints once,
+                // invalid (see `native::defer_paints`) and paints once,
                 // from WM_PAINT, after the sync.
                 if kind == Control::Tabs {
                     crate::native::hold_redraw(hwnd);

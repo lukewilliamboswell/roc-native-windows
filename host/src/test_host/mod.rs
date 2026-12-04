@@ -230,14 +230,15 @@ impl TestHost {
         }
     }
 
-    /// Repaint the whole window and every child from scratch.
+    /// Repaint the whole window and every child from scratch, frames,
+    /// such as a list's scroll bars, included.
     pub(crate) fn repaint(&self) {
         use windows_sys::Win32::Graphics::Gdi::{
-            RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+            RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
         };
         crate::native::redraw(
             self.window(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
         );
         self.pump();
     }

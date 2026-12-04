@@ -24,11 +24,22 @@ fn row_ids(row: u32) -> (u32, Vec<(u32, u32)>) {
 }
 
 fn add_row(c: &mut Commands, row: u32, before: u32) {
+    add_table_row(c, false, row, before);
+}
+
+/// Add a row to the list view, or to the data grid when `grid`, whose
+/// rows have no keys of their own.
+fn add_table_row(c: &mut Commands, grid: bool, row: u32, before: u32) {
     let (id, cells) = row_ids(row);
-    c.element(id, LIST, before, "ui-list-row")
-        .attr(id, "list-key", Some(&format!("r{row}")));
+    if grid {
+        c.element(id, LIST, before, "ui-grid-row");
+    } else {
+        c.element(id, LIST, before, "ui-list-row")
+            .attr(id, "list-key", Some(&format!("r{row}")));
+    }
+    let cell_tag = if grid { "ui-grid-cell" } else { "ui-list-cell" };
     for (column, (cell, text)) in cells.into_iter().enumerate() {
-        c.element(cell, id, 0, "ui-list-cell")
+        c.element(cell, id, 0, cell_tag)
             .attr(cell, "list-key", Some(&format!("c{column}")))
             .text(text, cell, 0, &format!("Item {row} {column}"));
     }
@@ -118,7 +129,8 @@ pub(super) fn assert_painted(host: &TestHost) {
 // moves every control below it. Each move without SWP_DEFERERASE sent
 // WM_SYNCPAINT, which erased the parent and painted frames inside the
 // sync. Measured before deferring: nc-paint=1. The list itself, held
-// through its move, repaints its new frame once when it resumes.
+// through its move, repainted its new frame as it resumed (nc-paint=1)
+// until its hold deferred that paint too.
 #[test]
 fn bulk_list_growth_defers_painting() {
     list_growth(false);
@@ -157,13 +169,12 @@ fn list_growth(pixels: bool) {
         }
     });
     assert_ne!(host.rect(BUTTONS.start), before, "the buttons should move");
-    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 1), (Op::RedrawBulk, 0)]);
-    let list = host.handle(LIST) as usize;
-    let framed = host.touched(Op::NcPaint);
-    assert!(
-        framed.iter().all(|&hwnd| hwnd == list),
-        "{framed:?}: {work}"
-    );
+    work.at_most(&[
+        (Op::Erase, 0),
+        (Op::NcPaint, 0),
+        (Op::Paint, 0),
+        (Op::RedrawBulk, 0),
+    ]);
     if pixels {
         assert_painted(&host);
     }
@@ -327,19 +338,36 @@ fn clamped_scroll(name: &str, first: u32, pixels: bool) {
 // Measured before, with 1,500 rows scrolled to the end: growing the list
 // spent 24-87 ms in window-pos, and the first edit-and-resize painted the
 // list 8 times inside the sync. Now the list stays held until it is
-// placed, window-pos takes 2-8 ms, and the list paints at most once, as
-// it resumes (wall times vary with load; the paint counts do not).
+// placed, window-pos takes 2-8 ms, and the list painted at most once, as
+// it resumed (wall times vary with load; the paint counts do not).
+// Resuming, a list view scrolls, fits its scroll bars and updates itself,
+// its frame and its header at once, and its header repaints inside
+// LVM_SETCOLUMNWIDTH while the list is suspended: paint=3 nc-paint=1 in
+// the first resize, paint=2 in the first edit that widens columns, and an
+// uncounted erase and frame in every resume. The hold now defers each of
+// those paints to WM_PAINT after the sync: paint=0 nc-paint=0.
 #[test]
 fn bulk_list_edit_and_resize_defer_painting() {
-    list_edit_and_resize(false);
+    list_edit_and_resize(false, false);
 }
 
-// What the held list and its move leave on screen must equal a fresh
-// repaint.
+#[test]
+fn bulk_grid_edit_and_resize_defer_painting() {
+    list_edit_and_resize(true, false);
+}
+
+// What the held list and its move leave on screen after each sync, with
+// the list focused and a row selected, must equal a fresh repaint.
 #[test]
 #[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
 fn bulk_list_edit_and_resize_paints_like_a_fresh_repaint() {
-    list_edit_and_resize(true);
+    list_edit_and_resize(false, true);
+}
+
+#[test]
+#[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
+fn bulk_grid_edit_and_resize_paints_like_a_fresh_repaint() {
+    list_edit_and_resize(true, true);
 }
 
 thread_local! {
@@ -368,64 +396,66 @@ unsafe extern "system" fn count_paints(
 }
 
 /// Run one batch and check that nothing erased or painted inside the
-/// sync but the list, once, when its painting resumes after it is placed:
-/// a list view resuming painting updates what it invalidated while
-/// suspended at once (`RDW_UPDATENOW`), frame and scroll bars included.
-fn quiet(host: &mut TestHost, name: &str, list: HWND, edit: impl FnOnce(&mut Commands)) {
+/// sync, the list included: a list view resuming painting updates what it
+/// invalidated while suspended at once (`RDW_UPDATENOW`), frame, scroll
+/// bars and header included, and its hold defers all of it to `WM_PAINT`.
+/// With `pixels`, the screen after those paints must equal a fresh repaint.
+fn quiet(host: &mut TestHost, name: &str, pixels: bool, edit: impl FnOnce(&mut Commands)) {
+    use crate::work::sentry::{Finding, judge};
     let paints = LIST_PAINTS.with(std::cell::Cell::get);
     let work = timed(host, name, edit);
     let painted = LIST_PAINTS.with(std::cell::Cell::get) - paints;
     if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!("{name}: the list painted {painted} times inside the sync");
     }
-    assert!(
-        painted <= 1,
-        "{name}: the list painted {painted} times: {work}"
+    assert_eq!(
+        painted, 0,
+        "{name}: the list painted inside the sync: {work}"
     );
-    // That one paint of the list paints its header too, which the header
-    // takes as two WM_PAINTs; nothing else paints.
-    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 1), (Op::Paint, 3)]);
-    // SAFETY: A plain query of the live list view on this thread.
-    let header = unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-            list,
-            windows_sys::Win32::UI::Controls::LVM_GETHEADER,
-            0,
-            0,
-        )
-    } as usize;
-    let painted = host.touched(Op::Paint);
+    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 0), (Op::Paint, 0)]);
+    let findings = judge(&work, 1, 0, false);
     assert!(
-        painted
+        !findings
             .iter()
-            .all(|&hwnd| hwnd == list as usize || hwnd == header),
-        "{name}: {painted:?}: {work}"
+            .any(|finding| matches!(finding, Finding::PaintInSync(_))),
+        "{name}: {findings:?}: {work}"
     );
-    let framed = host.touched(Op::NcPaint);
-    assert!(
-        framed.iter().all(|&hwnd| hwnd == list as usize),
-        "{name}: {framed:?}: {work}"
-    );
+    if pixels {
+        assert_painted(host);
+    }
     if name.contains("cells") {
         assert_eq!(work.get(Op::SetRedraw), 2, "{name}: {work}");
     }
 }
 
-fn list_edit_and_resize(pixels: bool) {
+fn list_edit_and_resize(grid: bool, pixels: bool) {
     use windows_sys::Win32::UI::Controls::LVM_ENSUREVISIBLE;
-    const ROWS_SHOWN: u32 = 1_500;
+    // A data grid holds at most 1,024 rows, and three rounds add 300.
+    let rows_shown: u32 = if grid { 700 } else { 1_500 };
+    let add_row = |c: &mut Commands, row, before| add_table_row(c, grid, row, before);
+    let tag = if grid {
+        crate::controls::grid::enable_for_tests();
+        "ui-data-grid"
+    } else {
+        "ui-list-view"
+    };
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack")
-            .element(LIST, STACK, 0, "ui-list-view")
+            .element(LIST, STACK, 0, tag)
             .attr(LIST, "label", Some("Items"))
             .attr(LIST, "visible-rows", Some("20"));
+        if !grid {
+            // The last row, in view once scrolled to the end, so every
+            // resume repaints a selection.
+            c.attr(LIST, "selected", Some(&format!("r{}", rows_shown - 1)));
+        }
         for column in 0..COLUMNS as u32 {
             let node = 500 + column * 2;
             c.element(node, LIST, 0, "ui-list-column")
                 .attr(node, "list-key", Some(&format!("c{column}")))
                 .text(node + 1, node, 0, &format!("Column {column}"));
         }
-        for row in 0..ROWS_SHOWN {
+        for row in 0..rows_shown {
             add_row(c, row, 0);
         }
         buttons(c);
@@ -437,26 +467,28 @@ fn list_edit_and_resize(pixels: bool) {
         Op::ListMessage,
         list,
         LVM_ENSUREVISIBLE,
-        ROWS_SHOWN as usize - 1,
+        rows_shown as usize - 1,
         0,
     );
     // SAFETY: The list is live on this thread; the subclass forwards
-    // every message and goes with the window.
+    // every message and goes with the window. Focused, the list paints
+    // its focus and selection as active.
     unsafe {
         windows_sys::Win32::UI::Shell::SetWindowSubclass(list, Some(count_paints), 0x5041, 0);
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(list);
     }
     host.repaint();
-    let mut next = ROWS_SHOWN;
+    let mut next = rows_shown;
     for round in 0..3 {
         let before = host.rect(BUTTONS.start);
-        quiet(&mut host, "resize to 30 rows", list, |c| {
+        quiet(&mut host, "resize to 30 rows", pixels, |c| {
             c.attr(LIST, "visible-rows", Some("30"));
         });
         assert_ne!(host.rect(BUTTONS.start), before, "the buttons should move");
         quiet(
             &mut host,
             "50 inserts, 400 cells, resize to 20 rows",
-            list,
+            pixels,
             |c| {
                 c.attr(LIST, "visible-rows", Some("20"));
                 for _ in 0..50 {
@@ -470,7 +502,7 @@ fn list_edit_and_resize(pixels: bool) {
                 }
             },
         );
-        quiet(&mut host, "50 inserts, 400 cells", list, |c| {
+        quiet(&mut host, "50 inserts, 400 cells", pixels, |c| {
             for _ in 0..50 {
                 add_row(c, next, row_ids(0).0);
                 next += 1;
@@ -481,9 +513,6 @@ fn list_edit_and_resize(pixels: bool) {
                 }
             }
         });
-        if pixels {
-            assert_painted(&host);
-        }
     }
 }
 

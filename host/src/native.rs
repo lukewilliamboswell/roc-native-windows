@@ -379,9 +379,10 @@ thread_local! {
 /// its visible rows inside `SetWindowPos`, and one resuming painting
 /// updates at once (`RDW_UPDATENOW`) whatever it invalidated while
 /// suspended, so resuming it before arrange paints it twice inside the
-/// sync, once at each size. Moving a held control costs no paint;
-/// resuming it after invalidates it once, and its old place in the parent
-/// if it moved.
+/// sync, once at each size. Moving a held control costs no paint, and
+/// whatever paint messages it and its children are still sent while held,
+/// or as it resumes, are deferred (`defer_paints`). Resuming it after
+/// invalidates it once, and its old place in the parent if it moved.
 pub(crate) struct RedrawHold(());
 
 impl RedrawHold {
@@ -441,8 +442,144 @@ pub(crate) fn hold_redraw(hwnd: HWND) -> bool {
     }
     let was = rect_in_parent(hwnd);
     set_redraw(hwnd, false);
+    defer_paints(hwnd);
     HELD.with(|held| held.borrow_mut().push((hwnd, Some(was))));
     true
+}
+
+/// A window inside a held one whose paint messages are deferred to
+/// `WM_PAINT` after the hold, and which of them it was sent while held.
+struct Deferred {
+    hwnd: HWND,
+    /// The held window it is, or is inside.
+    held: HWND,
+    /// `WM_ERASEBKGND` left the background unerased.
+    erase: bool,
+    /// `WM_NCPAINT` left the frame unpainted.
+    frame: bool,
+}
+
+thread_local! {
+    static DEFERRED: RefCell<Vec<Deferred>> = const { RefCell::new(Vec::new()) };
+}
+
+const DEFER_PAINTS: usize = 0x4446;
+
+/// Leave every paint message `held` and its children are sent until the
+/// hold ends unhandled, to be painted from `WM_PAINT` after the sync.
+/// Suspending a window's painting does not stop all of them: a list
+/// view's header repaints inside `LVM_SETCOLUMNWIDTH` while the list is
+/// suspended, a tab control keeps `WS_VISIBLE` through `WM_SETREDRAW` and
+/// repaints inside `TCM_SETCURSEL`, and a list view resuming after a
+/// resize scrolls, fits its scroll bars and updates itself, its frame and
+/// its header (`RDW_UPDATENOW`) inside `WM_SETREDRAW`. Unhandled, a
+/// `WM_PAINT` leaves its update region invalid; `resume` invalidates
+/// again what an unhandled `WM_ERASEBKGND` or `WM_NCPAINT` left.
+fn defer_paints(held: HWND) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumChildWindows;
+    unsafe extern "system" fn add(hwnd: HWND, held: LPARAM) -> i32 {
+        // One inside a window already held stays with that hold.
+        let fresh = DEFERRED.with(|deferred| {
+            let mut deferred = deferred.borrow_mut();
+            let fresh = !deferred.iter().any(|at| at.hwnd == hwnd);
+            if fresh {
+                deferred.push(Deferred {
+                    hwnd,
+                    held: held as HWND,
+                    erase: false,
+                    frame: false,
+                });
+            }
+            fresh
+        });
+        if fresh {
+            // SAFETY: The callback is static and the window belongs to
+            // this thread, as a child of one that does.
+            unsafe { SetWindowSubclass(hwnd, Some(deferring), DEFER_PAINTS, 0) };
+        }
+        1
+    }
+    // SAFETY: A live window on this thread; the callback only records and
+    // subclasses each child, and runs before the call returns.
+    unsafe {
+        add(held, held as LPARAM);
+        EnumChildWindows(held, Some(add), held as LPARAM);
+    }
+}
+
+unsafe extern "system" fn deferring(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT,
+    };
+    let mark = |erase: bool| {
+        DEFERRED.with(|deferred| {
+            if let Some(at) = deferred.borrow_mut().iter_mut().find(|at| at.hwnd == hwnd) {
+                if erase {
+                    at.erase = true;
+                } else {
+                    at.frame = true;
+                }
+            }
+        });
+    };
+    match message {
+        // Unhandled, it leaves the update region as it was.
+        WM_PAINT => return 0,
+        WM_ERASEBKGND => {
+            mark(true);
+            return 0;
+        }
+        WM_NCPAINT => {
+            mark(false);
+            return 0;
+        }
+        WM_NCDESTROY => {
+            DEFERRED.with(|deferred| deferred.borrow_mut().retain(|at| at.hwnd != hwnd));
+            // SAFETY: Removing this subclass from the window it is on.
+            unsafe { RemoveWindowSubclass(hwnd, Some(deferring), id) };
+        }
+        _ => {}
+    }
+    // SAFETY: Windows calls this on the window's thread with its payloads.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+/// Let `held` and its children paint again. A `WM_PAINT` left unhandled
+/// is still pending, but a frame or background left unpainted is not:
+/// each child's is invalidated again here, and the `RDW_` flags `held`
+/// needs beyond its client are returned for `resume`.
+fn end_deferral(held: HWND) -> u32 {
+    use windows_sys::Win32::UI::Shell::RemoveWindowSubclass;
+    let ended: Vec<Deferred> = DEFERRED.with(|deferred| {
+        let mut deferred = deferred.borrow_mut();
+        let (ended, kept) = std::mem::take(&mut *deferred)
+            .into_iter()
+            .partition(|at| at.held == held);
+        *deferred = kept;
+        ended
+    });
+    let mut own = 0;
+    for at in ended {
+        // SAFETY: A window subclassed by `defer_paints` and not destroyed,
+        // which would have removed it from the list.
+        unsafe { RemoveWindowSubclass(at.hwnd, Some(deferring), DEFER_PAINTS) };
+        let flags = (if at.erase { RDW_ERASE } else { 0 }) | if at.frame { RDW_FRAME } else { 0 };
+        if at.hwnd == held {
+            own = flags;
+        } else if flags != 0 {
+            redraw(at.hwnd, RDW_INVALIDATE | flags);
+        }
+    }
+    own
 }
 
 /// Hold `hwnd`, which arrange is about to show, until the outermost
@@ -577,7 +714,17 @@ fn resume(hwnd: HWND, was: Option<RECT>) {
             invalidate_rect(parent, &was, true);
         }
     }
-    invalidate(hwnd, false);
+    // A list view resuming erases and updates its frame at once; left
+    // unpainted, they are invalidated with the client for `WM_PAINT`.
+    match end_deferral(hwnd) {
+        0 => {
+            invalidate(hwnd, false);
+        }
+        flags if on_screen(hwnd) && !COVERED.with(std::cell::Cell::get) => {
+            redraw(hwnd, RDW_INVALIDATE | flags);
+        }
+        _ => {}
+    }
 }
 
 /// A held window keeps its suspended state through a move: showing it
