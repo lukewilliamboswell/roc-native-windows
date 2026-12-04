@@ -12,22 +12,25 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::null;
-use windows_sys::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{
+    COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     CombineRgn, CreateFontIndirectW, CreateRectRgn, CreateRectRgnIndirect, CreateSolidBrush,
-    DT_CALCRECT, DeleteObject, DrawTextW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, LOGFONTW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RGN_OR,
-    RedrawWindow,
+    DT_CALCRECT, DeleteObject, DrawTextW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, HRGN,
+    InvalidateRect, LOGFONTW, MapWindowPoints, OffsetRgn, RDW_ALLCHILDREN, RDW_ERASE, RDW_ERASENOW,
+    RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RGN_COPY, RGN_OR, RectInRegion, RedrawWindow,
 };
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GWL_STYLE, GetParent,
-    GetWindowLongPtrW, SCROLLINFO, SW_ERASE, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN,
-    SWP_DEFERERASE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ScrollWindowEx, SendMessageW, SetPropW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WM_SETFONT, WM_SETREDRAW, WS_VISIBLE,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE,
+    GWL_STYLE, GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect, SCROLLINFO, SW_ERASE,
+    SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_DEFERERASE, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    ScrollWindowEx, SendMessageW, SetPropW, SetWindowPos, SetWindowTextW, ShowWindow, WM_SETFONT,
+    WM_SETREDRAW, WS_EX_LAYERED, WS_VISIBLE,
 };
 use windows_sys::core::PCWSTR;
 
@@ -696,9 +699,8 @@ fn resume(hwnd: HWND, was: Option<RECT>) {
                     | SWP_NOACTIVATE
                     | SWP_NOREDRAW,
             );
-            RedrawWindow(
+            redraw_window(
                 hwnd,
-                null(),
                 std::ptr::null_mut(),
                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
             );
@@ -743,14 +745,13 @@ fn unless_held(hwnd: HWND, flags: u32) -> u32 {
 /// budget sentry does not take it for a stray whole-window repaint.
 pub(crate) fn redraw_bulk(hwnd: HWND) -> bool {
     touch(Op::RedrawBulk, hwnd as usize);
-    // SAFETY: Null update rectangle and region name the whole window.
+    // SAFETY: Null update region names the whole window.
     unsafe {
-        RedrawWindow(
+        redraw_window(
             hwnd,
-            null(),
             std::ptr::null_mut(),
             RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-        ) != 0
+        )
     }
 }
 
@@ -817,8 +818,8 @@ pub(crate) fn redraw(hwnd: HWND, flags: u32) -> bool {
     if flags & RDW_ALLCHILDREN != 0 {
         count(Op::RedrawAllChildren);
     }
-    // SAFETY: Null update rectangle and region name the whole window.
-    unsafe { RedrawWindow(hwnd, null(), std::ptr::null_mut(), flags) != 0 }
+    // SAFETY: Null update region names the whole window.
+    unsafe { redraw_window(hwnd, std::ptr::null_mut(), flags) }
 }
 
 /// `RedrawWindow` over the union of `parts`, in `hwnd`'s client
@@ -840,9 +841,106 @@ pub(crate) fn redraw_parts(hwnd: HWND, parts: &[RECT], flags: u32) -> bool {
                 DeleteObject(piece);
             }
         }
-        let done = RedrawWindow(hwnd, null(), region, flags) != 0;
+        let done = redraw_window(hwnd, region, flags);
         DeleteObject(region);
         done
+    }
+}
+
+/// Run `RedrawWindow` over `hwnd` (and `region`, or the whole window when
+/// null), also invalidating visible `WS_EX_LAYERED` descendants when
+/// `RDW_INVALIDATE | RDW_ALLCHILDREN` is set.
+///
+/// On Windows 8+, `RedrawWindow(ancestor, ..., RDW_INVALIDATE | RDW_ALLCHILDREN)`
+/// does not propagate invalidation into `WS_EX_LAYERED` children because each
+/// layered child owns an independent redirection surface. Without invalidating
+/// them directly, batched `DeferWindowPos(..., SWP_NOREDRAW)` resizes leave
+/// newly grown bitmap regions unpainted (solid black), and theme/backdrop/bulk
+/// redraws skip layered controls completely.
+unsafe fn redraw_window(hwnd: HWND, region: HRGN, flags: u32) -> bool {
+    let propagate_layered =
+        flags & (RDW_INVALIDATE | RDW_ALLCHILDREN) == (RDW_INVALIDATE | RDW_ALLCHILDREN);
+    if !propagate_layered {
+        // SAFETY: Upheld by caller.
+        return unsafe { RedrawWindow(hwnd, null(), region, flags) != 0 };
+    }
+    let now_flags = flags & (RDW_UPDATENOW | RDW_ERASENOW);
+    let inv_flags = flags & !(RDW_UPDATENOW | RDW_ERASENOW);
+    // SAFETY: Upheld by caller; `hwnd` and optional `region` are live on this thread.
+    let done = unsafe { RedrawWindow(hwnd, null(), region, inv_flags) != 0 };
+    // SAFETY: `hwnd` and optional `region` (in `hwnd`'s client coords) are live on this thread.
+    unsafe { invalidate_layered_descendants(hwnd, hwnd, region, inv_flags) };
+    if now_flags != 0 {
+        // SAFETY: Upheld by caller; flush `hwnd` and every newly invalidated descendant.
+        unsafe { RedrawWindow(hwnd, null(), region, now_flags | RDW_ALLCHILDREN) };
+    }
+    done
+}
+
+/// Walk visible descendants of `parent`, invalidating every `WS_EX_LAYERED`
+/// descendant intersecting `root_region` (in `root`'s client coordinates,
+/// or the whole descendant when `root_region` is null).
+unsafe fn invalidate_layered_descendants(
+    root: HWND,
+    parent: HWND,
+    root_region: HRGN,
+    inv_flags: u32,
+) {
+    // SAFETY: `root` and `parent` are live windows on this thread.
+    let mut child = unsafe { GetWindow(parent, GW_CHILD) };
+    while !child.is_null() {
+        // SAFETY: `child` is a live child window on this thread.
+        let (layered, first_grandchild) = unsafe {
+            let ex = GetWindowLongPtrW(child, GWL_EXSTYLE) as u32;
+            (ex & WS_EX_LAYERED != 0, GetWindow(child, GW_CHILD))
+        };
+        if (layered || !first_grandchild.is_null()) && style_visible(child) {
+            let intersects = if root_region.is_null() {
+                true
+            } else {
+                let mut bounds = RECT::default();
+                // SAFETY: `child` and `root` are live on this thread.
+                unsafe {
+                    GetWindowRect(child, &mut bounds);
+                    MapWindowPoints(
+                        std::ptr::null_mut(),
+                        root,
+                        (&raw mut bounds).cast::<POINT>(),
+                        2,
+                    );
+                    RectInRegion(root_region, &bounds) != 0
+                }
+            };
+            if intersects {
+                if layered {
+                    if root_region.is_null() {
+                        // SAFETY: `child` is live on this thread.
+                        unsafe { RedrawWindow(child, null(), std::ptr::null_mut(), inv_flags) };
+                    } else {
+                        let mut origin = POINT::default();
+                        // SAFETY: `child`, `root`, and `root_region` are live on this thread.
+                        unsafe {
+                            MapWindowPoints(child, root, &mut origin, 1);
+                            let child_rgn = CreateRectRgn(0, 0, 0, 0);
+                            if !child_rgn.is_null() {
+                                CombineRgn(child_rgn, root_region, std::ptr::null_mut(), RGN_COPY);
+                                OffsetRgn(child_rgn, -origin.x, -origin.y);
+                                RedrawWindow(child, null(), child_rgn, inv_flags);
+                                DeleteObject(child_rgn);
+                            } else {
+                                RedrawWindow(child, null(), std::ptr::null_mut(), inv_flags);
+                            }
+                        }
+                    }
+                }
+                if !first_grandchild.is_null() {
+                    // SAFETY: `child` is live on this thread.
+                    unsafe { invalidate_layered_descendants(root, child, root_region, inv_flags) };
+                }
+            }
+        }
+        // SAFETY: `child` is live on this thread.
+        child = unsafe { GetWindow(child, GW_HWNDNEXT) };
     }
 }
 
@@ -1383,6 +1481,145 @@ mod tests {
             DeleteObject(update);
             for child in children {
                 DestroyWindow(child);
+            }
+        }
+    }
+
+    // Batched moves and parent-level RedrawWindow(..., RDW_ALLCHILDREN) must
+    // also invalidate WS_EX_LAYERED descendants (which Win32's RedrawWindow
+    // stops before on Windows 8+ manifested processes), while leaving untouched
+    // siblings outside `parts` clean and painting nothing synchronously.
+    #[test]
+    fn redraw_propagates_invalidation_to_layered_descendants() {
+        use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, LWA_ALPHA, LWA_COLORKEY, SetLayeredWindowAttributes, SetWindowLongPtrW,
+        };
+        let host = TestHost::mount(LIGHT, |_| {});
+        host.show();
+        let parent = host.window();
+        let class = wide("STATIC");
+        let make = |owner, x, y, w, h| {
+            let child =
+                crate::win32::child(owner, std::ptr::null_mut(), 0, class.as_ptr(), WS_VISIBLE)
+                    .unwrap();
+            set_window_pos(
+                child,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            // SAFETY: Live child window on this thread.
+            unsafe {
+                let ex = GetWindowLongPtrW(child, GWL_EXSTYLE) as u32;
+                SetWindowLongPtrW(child, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as isize);
+                SetLayeredWindowAttributes(child, 0x00F0_F0F0, 255, LWA_COLORKEY | LWA_ALPHA);
+            }
+            child
+        };
+        let resized = make(parent, 10, 10, 80, 20);
+        let moved = make(parent, 10, 40, 80, 20);
+        let untouched = make(parent, 10, 200, 80, 20);
+        let container = make(parent, 10, 80, 140, 60);
+        let nested = make(container, 10, 10, 80, 20);
+        let all = [resized, moved, untouched, container, nested];
+        host.repaint();
+
+        let validate_all = || {
+            // SAFETY: Live windows on this thread.
+            unsafe {
+                ValidateRect(parent, null());
+                for &hwnd in &all {
+                    ValidateRect(hwnd, null());
+                }
+            }
+        };
+        let is_dirty = |hwnd: HWND| {
+            let mut rect = RECT::default();
+            // SAFETY: Live window on this thread.
+            unsafe { GetUpdateRect(hwnd, &mut rect, 0) != 0 }
+        };
+
+        // 1. apply_window_pos_batch resizing/moving children invalidates them without painting.
+        validate_all();
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE;
+        let (_, work) = measure(|| {
+            apply_window_pos_batch(&[
+                WindowPosMove {
+                    hwnd: resized,
+                    after: std::ptr::null_mut(),
+                    x: 10,
+                    y: 10,
+                    width: 220,
+                    height: 20,
+                    flags,
+                },
+                WindowPosMove {
+                    hwnd: moved,
+                    after: std::ptr::null_mut(),
+                    x: 50,
+                    y: 40,
+                    width: 80,
+                    height: 20,
+                    flags,
+                },
+            ]);
+        });
+        work.at_most(&[(Op::Paint, 0), (Op::Erase, 0), (Op::NcPaint, 0)]);
+        assert!(is_dirty(resized), "resized child must be invalidated");
+        assert!(is_dirty(moved), "moved child must be invalidated");
+        assert!(!is_dirty(untouched), "untouched sibling stays clean");
+
+        // 2. redraw_parts invalidates intersecting nested descendants only.
+        validate_all();
+        let (_, work) = measure(|| {
+            redraw_parts(
+                parent,
+                &[RECT {
+                    left: 15,
+                    top: 85,
+                    right: 120,
+                    bottom: 130,
+                }],
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        });
+        work.at_most(&[(Op::Paint, 0), (Op::RedrawAllChildren, 0)]);
+        assert!(is_dirty(container), "intersecting container invalidated");
+        assert!(is_dirty(nested), "intersecting nested child invalidated");
+        assert!(!is_dirty(untouched), "non-intersecting sibling stays clean");
+
+        // 3. redraw_bulk invalidates every visible descendant.
+        validate_all();
+        let (_, work) = measure(|| redraw_bulk(parent));
+        work.at_most(&[(Op::Paint, 0)]);
+        for &hwnd in &all {
+            assert!(is_dirty(hwnd), "redraw_bulk must invalidate every child");
+        }
+
+        // 4. whole-window redraw(..., RDW_INVALIDATE | RDW_ALLCHILDREN) invalidates all.
+        validate_all();
+        let (_, work) = measure(|| {
+            redraw(
+                parent,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            )
+        });
+        work.at_most(&[(Op::Paint, 0)]);
+        for &hwnd in &all {
+            assert!(
+                is_dirty(hwnd),
+                "redraw(RDW_ALLCHILDREN) must invalidate all"
+            );
+        }
+
+        // SAFETY: Live child windows on this thread.
+        unsafe {
+            for hwnd in [nested, container, untouched, moved, resized] {
+                DestroyWindow(hwnd);
             }
         }
     }

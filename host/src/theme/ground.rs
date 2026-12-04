@@ -280,7 +280,7 @@ pub(crate) fn set_image(window: HWND, pixels: Option<&Pixels>) {
             crate::native::redraw_parts(
                 root,
                 &[rect],
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
             );
         }
     }
@@ -343,8 +343,8 @@ pub(crate) fn moved(window: HWND, controls: &[HWND]) {
     repaint_painters(window, &painters);
 }
 
-/// Repaint the parts of `painters` that show the backdrop, and the ground
-/// under them, in one synchronous pass over just that region.
+/// Invalidate the parts of `painters` that show the backdrop, and the ground
+/// under them, for `WM_PAINT` after the sync or scroll.
 fn repaint_painters(window: HWND, painters: &[(HWND, i32)]) {
     let mut parts = Vec::new();
     for &(painter, band) in painters {
@@ -407,11 +407,7 @@ fn repaint_painters(window: HWND, painters: &[(HWND, i32)]) {
                     .sum::<i64>(),
         )
     });
-    crate::native::redraw_parts(
-        window,
-        &parts,
-        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-    );
+    crate::native::redraw_parts(window, &parts, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 thread_local! {
@@ -442,14 +438,11 @@ pub(crate) fn forget_painter(hwnd: HWND) {
     PAINTERS.with_borrow_mut(|painters| painters.remove(&(hwnd as usize)));
 }
 
-/// Repaint `hwnd`'s ground and every control on it now, as the external
-/// `RedrawWindow` a resize needs: layered children keep their pixels until
-/// told, and the ground under keyed pixels must match what they paint.
+/// Invalidate `hwnd`'s ground and every control on it for `WM_PAINT`:
+/// layered children keep their pixels until told, and the ground under
+/// keyed pixels must match what they paint.
 fn repaint_all(hwnd: HWND) {
-    crate::native::redraw(
-        hwnd,
-        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-    );
+    crate::native::redraw(hwnd, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 /// Whether a control painting `fill` sits on a baked shader backdrop.

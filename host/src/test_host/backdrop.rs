@@ -369,7 +369,7 @@ fn backdrop_repaints_only_what_shows_it() {
         moved < whole / 5,
         "repainted {moved} of {whole} pixels\n{work}"
     );
-    work.at_most(&[(Op::RedrawAllChildren, 0)]);
+    work.at_most(&[(Op::RedrawAllChildren, 0), (Op::Paint, 0)]);
 
     let scrolled = repainted(|| {
         host.scroll_line();
