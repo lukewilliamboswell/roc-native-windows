@@ -5,7 +5,8 @@ import engine.WireCodec
 ## Encode and decode typed values that cross between an app and its workers.
 Wire := [].{
 
-	# Derivation needs the canonical format path until roc-lang/roc#13022 is fixed.
+	# TODO(roc-lang/roc#13022): derivation needs the canonical format path until
+	# https://github.com/roc-lang/roc/issues/13022 is fixed.
 	## Types that can cross between instances, with derived or handwritten
 	## codecs. Functions and absent codecs are compile errors.
 	a.Sendable :

@@ -11,6 +11,7 @@ mod http_policy;
 mod images;
 mod pickers;
 mod pool;
+pub(crate) mod scheduler;
 mod storage;
 mod system;
 mod workers;
@@ -679,7 +680,12 @@ impl JobHeap {
                 reserved: 0,
                 peak,
                 retained,
-                cancelled,
+                outcome: if cancelled {
+                    observe::WorkerOutcome::Cancelled
+                } else {
+                    observe::WorkerOutcome::Ok
+                },
+                ..observe::WorkerJob::default()
             })));
         }
     }
@@ -2674,7 +2680,7 @@ mod tests {
 
         let job = rows(
             &format!(
-                "SELECT task, wait, peak_bytes, retained_bytes, cancelled, \
+                "SELECT task, wait, peak_bytes, retained_bytes, outcome, \
                  started_ns >= queued_ns AND ended_ns >= started_ns \
                  FROM worker_jobs WHERE effect_id = {WORKER}"
             ),
@@ -2693,7 +2699,7 @@ mod tests {
             "the kept list is retained: {}",
             number(3)
         );
-        assert_eq!(number(4), 0);
+        assert_eq!(field(&job[0], 4), "ok");
         assert_eq!(number(5), 1);
         let Held(list) = kept.recv().unwrap();
         // SAFETY: The finished job gave this thread its only reference.

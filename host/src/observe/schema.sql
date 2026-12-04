@@ -304,10 +304,10 @@ CREATE TABLE allocations (
 );
 CREATE INDEX allocations_by_turn ON allocations (turn_id);
 
--- One row per Roc worker job, written when its call returns: the wait
--- before it started and why, and its Roc heap (effects::heap). Bytes
--- include each allocation's header. declared_bytes is 0 when the request
--- left the reservation to the host.
+-- One row per Roc worker job run, written when a run finishes, is evicted,
+-- or is abandoned. Bytes count usable arena bytes plus host bytes held for
+-- the job. declared_bytes is 0 when the request left the reservation to the
+-- host (`Auto`).
 CREATE TABLE worker_jobs (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
@@ -321,9 +321,86 @@ CREATE TABLE worker_jobs (
     reserved_bytes INTEGER NOT NULL,
     peak_bytes INTEGER NOT NULL,
     retained_bytes INTEGER NOT NULL,
-    cancelled INTEGER NOT NULL
+    outcome TEXT NOT NULL CHECK (outcome IN ('ok', 'failed', 'cancelled', 'timeout', 'evicted', 'lost-crash', 'lost-memory')),
+    run_ns INTEGER NOT NULL,
+    host_ns INTEGER NOT NULL,
+    paused_cpu_ns INTEGER NOT NULL,
+    paused_memory_ns INTEGER NOT NULL,
+    slices INTEGER NOT NULL,
+    restarts INTEGER NOT NULL,
+    clock_deliveries INTEGER NOT NULL,
+    tail_deliveries INTEGER NOT NULL,
+    host_stops INTEGER NOT NULL,
+    max_host_call_ns INTEGER NOT NULL,
+    max_host_gap_ns INTEGER NOT NULL,
+    cancel_requested_ns INTEGER,
+    cancel_done_ns INTEGER,
+    arena_peak_usable INTEGER NOT NULL,
+    arena_peak_committed INTEGER NOT NULL,
+    host_peak_bytes INTEGER NOT NULL,
+    stack_peak_bytes INTEGER NOT NULL,
+    released_bytes INTEGER NOT NULL,
+    released_by TEXT NOT NULL CHECK (released_by IN ('owner', 'claimant'))
 );
 CREATE INDEX worker_jobs_by_task ON worker_jobs (task);
+
+-- Full detail: one row per worker execution slice, with its end reason and
+-- interrupted instruction pointer (0 when ended synchronously).
+CREATE TABLE worker_slices (
+    id INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads (id),
+    job_id INTEGER NOT NULL,
+    effect_id INTEGER NOT NULL,
+    start_ns INTEGER NOT NULL,
+    end_ns INTEGER NOT NULL,
+    end_reason TEXT NOT NULL CHECK (end_reason IN ('finished', 'slice', 'parked', 'cancelled', 'timeout', 'evicted', 'upkeep', 'crashed', 'out-of-memory')),
+    ip INTEGER NOT NULL
+);
+CREATE INDEX worker_slices_by_job ON worker_slices (job_id, start_ns);
+
+-- Preemption ticker counters snapshot (Summary detail).
+CREATE TABLE preempt_ticker (
+    id INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads (id),
+    ts_ns INTEGER NOT NULL,
+    attempts INTEGER NOT NULL,
+    deliveries INTEGER NOT NULL,
+    refused_depth INTEGER NOT NULL,
+    refused_fiber INTEGER NOT NULL,
+    refused_outside INTEGER NOT NULL,
+    refused_want INTEGER NOT NULL,
+    retries INTEGER NOT NULL,
+    upkeep INTEGER NOT NULL,
+    apc_failures INTEGER NOT NULL
+);
+CREATE INDEX preempt_ticker_by_ts ON preempt_ticker (ts_ns);
+
+-- Worker pool memory budget and job state transitions (Standard detail).
+CREATE TABLE worker_budget (
+    id INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads (id),
+    ts_ns INTEGER NOT NULL,
+    budget INTEGER NOT NULL,
+    reserved INTEGER NOT NULL,
+    committed INTEGER NOT NULL,
+    running INTEGER NOT NULL,
+    waiting_cpu INTEGER NOT NULL,
+    waiting_memory INTEGER NOT NULL,
+    low_memory INTEGER NOT NULL
+);
+CREATE INDEX worker_budget_by_ts ON worker_budget (ts_ns);
+
+-- Wholesale worker arena releases (Standard detail), matching the live-byte
+-- subtraction from `LIVE_BYTES` when an arena is torn down.
+CREATE TABLE arena_released (
+    id INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads (id),
+    ts_ns INTEGER NOT NULL,
+    job_id INTEGER NOT NULL,
+    usable_bytes INTEGER NOT NULL,
+    blocks INTEGER NOT NULL
+);
+CREATE INDEX arena_released_by_job ON arena_released (job_id);
 -- allocations_by_address (address, ts_ns), which matches an alloc to its
 -- free, is built when the capture is finalized: rows arrive in random
 -- address order, and maintaining it per insert cut the writer's rate in

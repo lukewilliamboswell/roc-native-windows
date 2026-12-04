@@ -1,6 +1,7 @@
 import engine.EngineHost
 import WorkerRuntime
 import FileInternal
+import ServiceWire
 import engine.Engine exposing [Elem, In, Signal]
 import FileWire as Wire
 import engine.WireCodec
@@ -42,10 +43,21 @@ import engine.WireCodec
 ## ran other jobs before. A job is stopped when its site is disposed (unless
 ## the task says `on_dispose: Keep`), when a `watch_latest` or `resource` site moves
 ## on to a newer input, or when its timeout expires: a job still waiting
-## for a worker is dropped, and a running one is stopped by ending its
-## instance, so the next job starts a new one (a task that says `on_cancel:
-## Finish` instead lets a cancelled job complete and drops its answer). A
-## job that is stopped, times out or fails leaves nothing the page can see:
+## for a worker is dropped, and a running one is stopped promptly at an
+## arbitrary point in the job with no cooperation API to write. No code of
+## the job runs afterwards (Roc has no finalizers to skip), and the files it
+## was building are discarded. A task that says `on_cancel: Finish` instead
+## lets a cancelled job complete at background priority and drops its answer,
+## though under memory pressure a cancelled `Finish` job is abandoned rather
+## than re-queued.
+##
+## Under memory pressure the host may stop a running or paused job and
+## re-execute it from the start (keeping its input). Only the last run's
+## answer and files are seen. Time spent waiting and in earlier runs counts
+## against `timeout`, so a job that would have finished without a restart can
+## answer `Timeout`. A crash in a job is `Lost(AppCrash)`; exceeding
+## `memory_limit`, or the OS refusing memory, is `Lost(OutOfMemory)`.
+## A job that is stopped, times out or fails leaves nothing the page can see:
 ## the files it was building go with it.
 ##
 ## A [Preparation] is an optional shared step, from an input to a state that
@@ -75,6 +87,8 @@ Worker := [].{
 	## answers `Ok`, and a `match` on its `result` needs no `Failed` arm.
 	## (The empty union `[]` says the same, but `Wire` derives no codec for
 	## it, so a task's error is never `[]`.)
+	# TODO: remove handwritten codecs once upstream `Wire` (roc-signals) /
+	# compiler derivation supports the empty union `[]` directly.
 	Never := [].{
 
 		## Equal, vacuously: there are no values to compare.
@@ -111,17 +125,30 @@ Worker := [].{
 	##   not be lost when a panel closes.
 	## - `on_cancel`: what a running job whose request is cancelled (its site
 	##   disposed, or a `watch_latest` or `resource` site moving on) does: `Stop`, the
-	##   default, ends the worker running it; `Finish` lets the job complete
-	##   and drops its answer, so the worker, and any prepared state it
-	##   holds, is kept for the next job. A timeout always stops the job, a
-	##   finishing one included, and a finishing job of a task with no
-	##   timeout is stopped ten minutes after it was asked for.
+	##   default, stops the job promptly at an arbitrary point; `Finish` lets the
+	##   job complete at background priority and drops its answer (under memory
+	##   pressure, a cancelled `Finish` job is abandoned rather than re-queued).
+	##   A timeout always stops the job, a finishing one included, and a
+	##   finishing job of a task with no timeout is stopped ten minutes after it
+	##   was asked for.
+	## - `memory_expect`: the reservation the scheduler makes before starting a
+	##   job (`Auto` learns from earlier jobs of the task; `Mib(n)` reserves `n`
+	##   MiB). Never fails a job. `Mib(0)` and values above 1,048,576 (1 TiB) are
+	##   contract errors.
+	## - `memory_limit`: enforced hard ceiling on the job's Roc heap plus host
+	##   bytes held for it (builders, input, output). Exceeding it stops the job
+	##   with `Lost(OutOfMemory)`. `Unlimited`, the default, leaves the job
+	##   bounded by the pool budget (and OS memory when running alone). `Mib(0)`,
+	##   values above 1,048,576 (1 TiB), and a limit below `memory_expect` are
+	##   contract errors.
 	TaskProps(input, output, error) := {
 		name : Str,
 		run! : input => Try(output, error),
 		timeout : [Unlimited, Ms(U32)] ?? Unlimited,
 		on_dispose : [Stop, Keep] ?? Stop,
 		on_cancel : [Stop, Finish] ?? Stop,
+		memory_expect : [Auto, Mib(U32)] ?? Auto,
+		memory_limit : [Unlimited, Mib(U32)] ?? Unlimited,
 	}
 
 	## A worker task from `input` to `output` that may fail with `error`.
@@ -133,6 +160,8 @@ Worker := [].{
 		timeout_ms : U32,
 		on_dispose : [Stop, Keep],
 		on_cancel : [Stop, Finish],
+		memory_expect_mib : U32,
+		memory_limit_mib : U32,
 		send : (input -> Try({ bytes : List(U8), files : List(FileInternal.File) }, [TooDeep, NanKeys])),
 		receive : (List(U8), List(FileInternal.File) -> Answer(output, error)),
 		entry! : (List(U8), List(FileInternal.File) => List(U8)),
@@ -165,8 +194,8 @@ Worker := [].{
 		## result is `NanKeys`.
 		request : Task(input, output, error), input -> Engine.Request
 		request = |t, input| match (t.send)(input) {
-			Ok({ bytes, files }) => WorkerRuntime.request({ task: t.name, input: bytes, files, timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, refusal: None })
-			Err(why) => WorkerRuntime.request({ task: t.name, input: [], files: [], timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, refusal: refusal_of(why) })
+			Ok({ bytes, files }) => WorkerRuntime.request({ task: t.name, input: bytes, files, timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: None })
+			Err(why) => WorkerRuntime.request({ task: t.name, input: [], files: [], timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: refusal_of(why) })
 		}
 
 		## Read a raw result through the task's declared protocol: the
@@ -186,12 +215,15 @@ Worker := [].{
 	task : TaskProps(input, output, error) -> Task(input, output, error)
 		where [input.Wire.Sendable, output.Wire.Sendable, error.Wire.Sendable]
 	task = |props| {
-		{ name, run!, timeout, on_dispose, on_cancel } = props
+		{ name, run!, timeout, on_dispose, on_cancel, memory_expect, memory_limit } = props
+		(memory_expect_mib, memory_limit_mib) = checked_memory_mib(memory_expect, memory_limit)
 		{
 			name,
 			timeout_ms: timeout_ms_of(timeout),
 			on_dispose,
 			on_cancel,
+			memory_expect_mib,
+			memory_limit_mib,
 			send: |input| sent(name, input),
 			receive: |bytes, files| received(name, bytes, files),
 			entry!: |bytes, files| answer_of(name, run!(held_input(name, bytes, files))),
@@ -237,9 +269,50 @@ Worker := [].{
 		where [work.request : work, input -> Engine.Request, work.result : work, Engine.Result -> Try(output, Error(error)), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
 	gather = |work, inputs, body| Engine.gather(work, inputs, body)
 
+	## A snapshot of the worker pool's memory budget and job counts.
+	##
+	## - `budget`, `reserved` and `committed` are in bytes, so small jobs do
+	##   not read as zero. `reserved` is the sum of holds across admitted jobs
+	##   (`committed <= reserved` always).
+	## - Every job the host knows is counted exactly once: `running` (admitted
+	##   and on a worker thread now), `waiting_cpu` (queued for a slot, or
+	##   admitted and paused for a time slice), or `waiting_memory` (queued for
+	##   memory, or admitted and parked at the memory gate).
+	## - `low_memory` reflects the OS low-memory resource notification.
+	Capacity : {
+		budget : U64,
+		reserved : U64,
+		committed : U64,
+		running : U32,
+		waiting_cpu : U32,
+		waiting_memory : U32,
+		low_memory : Bool,
+	}
+
+	## Subscribe to worker pool [Capacity] snapshots. Delivers once immediately,
+	## then on change at most four times a second until the site is disposed.
+	##
+	## Like other subscriptions, this takes one slot of the engine's
+	## `max_inflight` bound (32 by default; see `Engine.program_boot`), and
+	## answers `Refused` if the bound is already full.
+	## Uses service kind 23 (`WorkerRuntime.capacity_kind`).
+	capacity : {} -> Engine.Ask(Capacity, [Refused])
+	capacity = |_| EngineHost.service_ask(
+		{
+			kind: WorkerRuntime.capacity_kind,
+			payload: [],
+			handles: [],
+			policy: { dispose: Cancel, supersede: Cancel, keep_current: Forbid, delivery: Subscription, exclusive: 0 },
+			local_refusal: None,
+		},
+		read_capacity_outcome,
+	)
+
 	## How a resource that follows a task stands, in one match: no job asked
 	## for yet (`Unasked`), a job `Working`, its answer, or why there is
 	## none: the task's own error (`Failed`) beside the platform's.
+	# Tracking upstream roc-signals support for per-job Waiting([Cpu, Memory]) /
+	# Running states in resources: https://github.com/lukewilliamboswell/roc-signals/issues/327
 	Status(output, error) : [Unasked, Working, Answered(output), Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
 	## A worker resource's value as a [Status], so a view matches one flat union
@@ -311,13 +384,16 @@ Worker := [].{
 
 	## What a preparation's `task` is told about a task: as [TaskProps],
 	## with `run!` taking the preparation's state beside the job's own
-	## input. A timeout includes the time a worker spends preparing.
+	## input. `timeout`, `memory_expect` and `memory_limit` cover the whole job,
+	## preparing included.
 	PreparedTaskProps(state, input, output, error) := {
 		name : Str,
 		run! : (state, input => Try(output, error)),
 		timeout : [Unlimited, Ms(U32)] ?? Unlimited,
 		on_dispose : [Stop, Keep] ?? Stop,
 		on_cancel : [Stop, Finish] ?? Stop,
+		memory_expect : [Auto, Mib(U32)] ?? Auto,
+		memory_limit : [Unlimited, Mib(U32)] ?? Unlimited,
 	}
 
 	## What a preparation's task is asked: the preparation's `init` and the
@@ -339,6 +415,8 @@ Worker := [].{
 		timeout_ms : U32,
 		on_dispose : [Stop, Keep],
 		on_cancel : [Stop, Finish],
+		memory_expect_mib : U32,
+		memory_limit_mib : U32,
 		send_init : (init -> Try({ bytes : List(U8), files : List(FileInternal.File) }, [TooDeep, NanKeys])),
 		send_input : (input -> Try({ bytes : List(U8), files : List(FileInternal.File) }, [TooDeep, NanKeys])),
 		receive : (List(U8), List(FileInternal.File) -> Answer(output, error)),
@@ -367,9 +445,9 @@ Worker := [].{
 		request = |t, { init, input }| match ((t.send_init)(init), (t.send_input)(input)) {
 			(Ok(initialized), Ok(asked)) => {
 				of = Prepared({ name: t.prep, input_len: initialized.bytes.len(), input_files: initialized.files.len() })
-				WorkerRuntime.request({ task: t.name, input: initialized.bytes.concat(asked.bytes), files: initialized.files.concat(asked.files), timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: of, refusal: None })
+				WorkerRuntime.request({ task: t.name, input: initialized.bytes.concat(asked.bytes), files: initialized.files.concat(asked.files), timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: of, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: None })
 			}
-			(Err(why), _) | (_, Err(why)) => WorkerRuntime.request({ task: t.name, input: [], files: [], timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Prepared({ name: t.prep, input_len: 0, input_files: 0 }), refusal: refusal_of(why) })
+			(Err(why), _) | (_, Err(why)) => WorkerRuntime.request({ task: t.name, input: [], files: [], timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Prepared({ name: t.prep, input_len: 0, input_files: 0 }), memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: refusal_of(why) })
 		}
 
 		## The answer to a `request`, as `Task.result`.
@@ -397,13 +475,16 @@ WorkerPreparation(init, state, error) :: {
 	task : Worker.Preparation(init, state, error), Worker.PreparedTaskProps(state, input, output, error) -> Worker.PreparedTask(init, state, input, output, error)
 		where [input.Wire.Sendable, output.Wire.Sendable, error.Wire.Sendable]
 	task = |p, props| {
-		{ name, run!, timeout, on_dispose, on_cancel } = props
+		{ name, run!, timeout, on_dispose, on_cancel, memory_expect, memory_limit } = props
+		(memory_expect_mib, memory_limit_mib) = checked_memory_mib(memory_expect, memory_limit)
 		{
 			name,
 			prep: p.name,
 			timeout_ms: timeout_ms_of(timeout),
 			on_dispose,
 			on_cancel,
+			memory_expect_mib,
+			memory_limit_mib,
 			send_init: p.send,
 			send_input: |input| sent(name, input),
 			receive: |bytes, files| received(name, bytes, files),
@@ -558,6 +639,63 @@ timeout_ms_of = |timeout| match timeout {
 	Ms(ms) => ms
 }
 
+## Maximum declared memory in MiB (1 TiB).
+max_memory_mib : U32
+max_memory_mib = 1048576
+
+## Validate and encode `memory_expect` and `memory_limit` to wire MiB (0 = Auto / Unlimited).
+validate_memory_mib : [Auto, Mib(U32)], [Unlimited, Mib(U32)] -> Try((U32, U32), Str)
+validate_memory_mib = |expect_mem, limit_mem| {
+	expect_mib = match expect_mem {
+		Auto => 0
+		Mib(0) => return Err("contract: memory_expect of Mib(0) would be read as Auto; write Auto instead")
+		Mib(n) if n > max_memory_mib => return Err("contract: memory_expect of Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)")
+		Mib(n) => n
+	}
+	limit_mib = match limit_mem {
+		Unlimited => 0
+		Mib(0) => return Err("contract: memory_limit of Mib(0) would be read as Unlimited; write Unlimited instead")
+		Mib(n) if n > max_memory_mib => return Err("contract: memory_limit of Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)")
+		Mib(n) => n
+	}
+	if expect_mib > 0 and limit_mib > 0 and limit_mib < expect_mib {
+		return Err("contract: memory_limit of Mib(${limit_mib.to_str()}) cannot be below memory_expect of Mib(${expect_mib.to_str()})")
+	}
+	Ok((expect_mib, limit_mib))
+}
+
+checked_memory_mib : [Auto, Mib(U32)], [Unlimited, Mib(U32)] -> (U32, U32)
+checked_memory_mib = |expect_mem, limit_mem| match validate_memory_mib(expect_mem, limit_mem) {
+	Ok(pair) => pair
+	Err(reason) => crash reason
+}
+
+read_capacity_outcome : EngineHost.ServiceOutcome -> Try(Worker.Capacity, [Refused])
+read_capacity_outcome = |outcome| match outcome {
+	Answered({ tag, payload, handles: [] }) if tag == WorkerRuntime.capacity_answer =>
+		Ok(decode_capacity(payload) ?? crash "contract: worker capacity received a malformed result")
+	Refused => Err(Refused)
+	_ => crash "contract: worker capacity received an unrelated result"
+}
+
+decode_capacity : List(U8) -> Try(Worker.Capacity, Str)
+decode_capacity = |payload| {
+	if payload.len() != 37 {
+		return Err("worker capacity payload must be 37 bytes")
+	}
+	budget = ServiceWire.get_u64(payload, 0)?
+	reserved = ServiceWire.get_u64(payload, 8)?
+	committed = ServiceWire.get_u64(payload, 16)?
+	running = ServiceWire.get_u32(payload, 24)?
+	waiting_cpu = ServiceWire.get_u32(payload, 28)?
+	waiting_memory = ServiceWire.get_u32(payload, 32)?
+	flag = payload.get(36) ? |_| "short worker capacity payload"
+	if flag > 1 {
+		return Err("invalid low_memory flag in worker capacity payload")
+	}
+	Ok({ budget, reserved, committed, running, waiting_cpu, waiting_memory, low_memory: flag == 1 })
+}
+
 ## The two request forms expose the same engine request through ask and request.
 expect {
 	task : Worker.Task(U64, U64, Worker.Never)
@@ -616,4 +754,70 @@ expect {
 		Err(Lost(_)) => "lost"
 	}
 	shown == "42"
+}
+
+## Memory validation rejects Mib(0), values above 1 TiB, and limit below expect.
+expect {
+	valid = [
+		validate_memory_mib(Auto, Unlimited),
+		validate_memory_mib(Mib(1), Mib(1)),
+		validate_memory_mib(Mib(64), Mib(256)),
+		validate_memory_mib(Mib(1048576), Mib(1048576)),
+		validate_memory_mib(Auto, Mib(128)),
+		validate_memory_mib(Mib(128), Unlimited),
+	]
+	invalid = [
+		validate_memory_mib(Mib(0), Unlimited).is_err(),
+		validate_memory_mib(Auto, Mib(0)).is_err(),
+		validate_memory_mib(Mib(1048577), Unlimited).is_err(),
+		validate_memory_mib(Auto, Mib(1048577)).is_err(),
+		validate_memory_mib(Mib(128), Mib(64)).is_err(),
+	]
+	valid == [Ok((0, 0)), Ok((1, 1)), Ok((64, 256)), Ok((1048576, 1048576)), Ok((0, 128)), Ok((128, 0))]
+		and invalid == [True, True, True, True, True]
+}
+
+## Tasks and prepared tasks accept explicit memory_expect and memory_limit.
+expect {
+	task : Worker.Task(U64, U64, Worker.Never)
+	task = Worker.task({ name: "test/mem", run!: |n| Ok(n), memory_expect: Mib(32), memory_limit: Mib(128) })
+	preparation : Worker.Preparation(Str, U64, Worker.Never)
+	preparation = Worker.preparation({ name: "test/mem/prep", prepare!: |text| Ok(text.count_utf8_bytes()) })
+	prepared = preparation.task({ name: "test/mem/prep/run", run!: |len, n| Ok(len + n), memory_expect: Mib(16), memory_limit: Mib(64) })
+	task.ask(1).sent() == task.request(1) and prepared.ask({ init: "x", input: 2 }).sent() == prepared.request({ init: "x", input: 2 })
+}
+
+## Worker.capacity decodes 37-byte snapshots, handles Refused, and rejects malformed bytes.
+expect {
+	payload = ServiceWire.put_u32(
+		ServiceWire.put_u32(
+			ServiceWire.put_u32(
+				ServiceWire.put_u64(
+					ServiceWire.put_u64(
+						ServiceWire.put_u64([], 1073741824),
+						134217728,
+					),
+					67108864,
+				),
+				3,
+			),
+			2,
+		),
+		1,
+	).append(1)
+	ok = read_capacity_outcome(Answered({ tag: WorkerRuntime.capacity_answer, payload, handles: [] }))
+	refused = read_capacity_outcome(Refused)
+	short = decode_capacity(payload.drop_last(1)).is_err()
+	bad_flag = decode_capacity(payload.drop_last(1).append(2)).is_err()
+	ok == Ok({ budget: 1073741824, reserved: 134217728, committed: 67108864, running: 3, waiting_cpu: 2, waiting_memory: 1, low_memory: True })
+		and refused == Err(Refused)
+		and short
+		and bad_flag
+}
+
+## WorkerRuntime.outcome maps Refused through answer_from to Err(Refused).
+expect {
+	receive : List(U8), List(FileInternal.File) -> Answer(U64, Worker.Never)
+	receive = |bytes, files| received("test/refused", bytes, files)
+	answer_from(Refused, receive) == Err(Refused)
 }

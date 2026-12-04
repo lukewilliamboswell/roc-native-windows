@@ -31,6 +31,10 @@ pub(crate) enum Family {
     Allocation,
     AllocTotal,
     WorkerJob,
+    WorkerSlice,
+    PreemptTicker,
+    WorkerBudget,
+    ArenaReleased,
 }
 
 impl Family {
@@ -52,6 +56,10 @@ impl Family {
         Family::Allocation,
         Family::AllocTotal,
         Family::WorkerJob,
+        Family::WorkerSlice,
+        Family::PreemptTicker,
+        Family::WorkerBudget,
+        Family::ArenaReleased,
     ];
 
     /// The `measurement_status.family` and `gaps.family` name.
@@ -74,6 +82,10 @@ impl Family {
             Family::Allocation => "allocations",
             Family::AllocTotal => "alloc_totals",
             Family::WorkerJob => "worker_jobs",
+            Family::WorkerSlice => "worker_slices",
+            Family::PreemptTicker => "preempt_ticker",
+            Family::WorkerBudget => "worker_budget",
+            Family::ArenaReleased => "arena_released",
         }
     }
 
@@ -90,11 +102,18 @@ impl Family {
             | Family::Log
             | Family::SpecStep
             | Family::AllocTotal
-            | Family::WorkerJob => Detail::Summary,
-            Family::Effect | Family::Span | Family::Input => Detail::Standard,
-            Family::Message | Family::NativeCall | Family::Command | Family::Allocation => {
-                Detail::Full
-            }
+            | Family::WorkerJob
+            | Family::PreemptTicker => Detail::Summary,
+            Family::Effect
+            | Family::Span
+            | Family::Input
+            | Family::WorkerBudget
+            | Family::ArenaReleased => Detail::Standard,
+            Family::Message
+            | Family::NativeCall
+            | Family::Command
+            | Family::Allocation
+            | Family::WorkerSlice => Detail::Full,
         }
     }
 
@@ -282,10 +301,11 @@ pub(crate) struct Effect {
 }
 
 /// Why a worker job waited in the queue before it started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum WaitReason {
     /// It started when it was requested.
+    #[default]
     None,
     /// Every admission slot or worker thread was taken.
     Cpu,
@@ -293,9 +313,47 @@ pub(crate) enum WaitReason {
     Memory,
 }
 
-/// One Roc worker job, written when its call returns: how long it waited
-/// and why, and how much Roc heap it held.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// How one run of a Roc worker job ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WorkerOutcome {
+    #[default]
+    Ok,
+    Failed,
+    Cancelled,
+    Timeout,
+    Evicted,
+    LostCrash,
+    LostMemory,
+}
+
+/// Which thread released a worker job's run part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ReleasedBy {
+    #[default]
+    Owner,
+    Claimant,
+}
+
+/// Why one worker execution slice ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum SliceEndReason {
+    #[default]
+    Finished,
+    Slice,
+    Parked,
+    Cancelled,
+    Timeout,
+    Evicted,
+    Upkeep,
+    Crashed,
+    OutOfMemory,
+}
+
+/// One Roc worker job run, written when it finishes, is evicted, or is abandoned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorkerJob {
     pub(crate) effect_id: u32,
     /// The task's name, which identifies the worker function.
@@ -310,13 +368,80 @@ pub(crate) struct WorkerJob {
     /// The heap bytes it was admitted with: its declaration or the host's
     /// estimate from earlier jobs of the task.
     pub(crate) reserved: u64,
-    /// The most live Roc heap the job held at once.
+    /// The most live usable + host bytes the job held at once.
     pub(crate) peak: u64,
-    /// Live Roc heap its allocations still held when it returned, such as
-    /// an answer the page has not released yet.
+    /// Live Roc heap its allocations still held when it returned.
     pub(crate) retained: u64,
-    /// Its request was cancelled before the call returned.
-    pub(crate) cancelled: bool,
+    pub(crate) outcome: WorkerOutcome,
+    pub(crate) run_ns: u64,
+    pub(crate) host_ns: u64,
+    pub(crate) paused_cpu_ns: u64,
+    pub(crate) paused_memory_ns: u64,
+    pub(crate) slices: u64,
+    pub(crate) restarts: u32,
+    pub(crate) clock_deliveries: u64,
+    pub(crate) tail_deliveries: u64,
+    pub(crate) host_stops: u64,
+    pub(crate) max_host_call_ns: u64,
+    pub(crate) max_host_gap_ns: u64,
+    /// Raw QPC ticks when cancellation was requested (`None` if never cancelled).
+    pub(crate) cancel_requested: Option<u64>,
+    /// Raw QPC ticks when cancellation completed (`None` if never cancelled).
+    pub(crate) cancel_done: Option<u64>,
+    pub(crate) arena_peak_usable: u64,
+    pub(crate) arena_peak_committed: u64,
+    pub(crate) host_peak_bytes: u64,
+    pub(crate) stack_peak_bytes: u64,
+    pub(crate) released_bytes: u64,
+    pub(crate) released_by: ReleasedBy,
+}
+
+/// One execution slice of a Roc worker job (Full detail).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerSlice {
+    pub(crate) job_id: u64,
+    pub(crate) effect_id: u32,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) end_reason: SliceEndReason,
+    pub(crate) ip: u64,
+}
+
+/// Preemption ticker health counters snapshot (Summary detail).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreemptTicker {
+    pub(crate) at: u64,
+    pub(crate) attempts: u64,
+    pub(crate) deliveries: u64,
+    pub(crate) refused_depth: u64,
+    pub(crate) refused_fiber: u64,
+    pub(crate) refused_outside: u64,
+    pub(crate) refused_want: u64,
+    pub(crate) retries: u64,
+    pub(crate) upkeep: u64,
+    pub(crate) apc_failures: u64,
+}
+
+/// Worker pool memory budget and job counts snapshot (Standard detail).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkerBudget {
+    pub(crate) at: u64,
+    pub(crate) budget: u64,
+    pub(crate) reserved: u64,
+    pub(crate) committed: u64,
+    pub(crate) running: u32,
+    pub(crate) waiting_cpu: u32,
+    pub(crate) waiting_memory: u32,
+    pub(crate) low_memory: bool,
+}
+
+/// Wholesale worker arena release record (Standard detail).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArenaReleased {
+    pub(crate) at: u64,
+    pub(crate) job_id: u64,
+    pub(crate) usable_bytes: u64,
+    pub(crate) blocks: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,6 +560,10 @@ pub(crate) enum Record {
     },
     AllocTotal(AllocTotal),
     WorkerJob(Box<WorkerJob>),
+    WorkerSlice(WorkerSlice),
+    PreemptTicker(PreemptTicker),
+    WorkerBudget(WorkerBudget),
+    ArenaReleased(ArenaReleased),
 }
 
 impl Record {
@@ -457,6 +586,10 @@ impl Record {
             Record::Allocation { .. } => Family::Allocation,
             Record::AllocTotal(_) => Family::AllocTotal,
             Record::WorkerJob(_) => Family::WorkerJob,
+            Record::WorkerSlice(_) => Family::WorkerSlice,
+            Record::PreemptTicker(_) => Family::PreemptTicker,
+            Record::WorkerBudget(_) => Family::WorkerBudget,
+            Record::ArenaReleased(_) => Family::ArenaReleased,
         }
     }
 }
@@ -507,6 +640,27 @@ codes!(EffectEvent {
 codes!(LogLevel { Dbg = "dbg", Expect = "expect", Crash = "crash", Notice = "notice" });
 codes!(AllocKind { Alloc = "alloc", Realloc = "realloc", Free = "free" });
 codes!(WaitReason { None = "none", Cpu = "cpu", Memory = "memory" });
+codes!(WorkerOutcome {
+    Ok = "ok",
+    Failed = "failed",
+    Cancelled = "cancelled",
+    Timeout = "timeout",
+    Evicted = "evicted",
+    LostCrash = "lost-crash",
+    LostMemory = "lost-memory",
+});
+codes!(ReleasedBy { Owner = "owner", Claimant = "claimant" });
+codes!(SliceEndReason {
+    Finished = "finished",
+    Slice = "slice",
+    Parked = "parked",
+    Cancelled = "cancelled",
+    Timeout = "timeout",
+    Evicted = "evicted",
+    Upkeep = "upkeep",
+    Crashed = "crashed",
+    OutOfMemory = "out-of-memory",
+});
 
 /// The header: `u16` total length, then the `u8` family tag.
 const HEADER: usize = 3;
@@ -756,7 +910,62 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             w.u64(job.reserved);
             w.u64(job.peak);
             w.u64(job.retained);
-            w.bool(job.cancelled);
+            w.u8(job.outcome as u8);
+            w.u64(job.run_ns);
+            w.u64(job.host_ns);
+            w.u64(job.paused_cpu_ns);
+            w.u64(job.paused_memory_ns);
+            w.u64(job.slices);
+            w.u32(job.restarts);
+            w.u64(job.clock_deliveries);
+            w.u64(job.tail_deliveries);
+            w.u64(job.host_stops);
+            w.u64(job.max_host_call_ns);
+            w.u64(job.max_host_gap_ns);
+            w.opt(job.cancel_requested);
+            w.opt(job.cancel_done);
+            w.u64(job.arena_peak_usable);
+            w.u64(job.arena_peak_committed);
+            w.u64(job.host_peak_bytes);
+            w.u64(job.stack_peak_bytes);
+            w.u64(job.released_bytes);
+            w.u8(job.released_by as u8);
+        }
+        Record::WorkerSlice(slice) => {
+            w.u64(slice.job_id);
+            w.u32(slice.effect_id);
+            w.u64(slice.start);
+            w.u64(slice.end);
+            w.u8(slice.end_reason as u8);
+            w.u64(slice.ip);
+        }
+        Record::PreemptTicker(ticker) => {
+            w.u64(ticker.at);
+            w.u64(ticker.attempts);
+            w.u64(ticker.deliveries);
+            w.u64(ticker.refused_depth);
+            w.u64(ticker.refused_fiber);
+            w.u64(ticker.refused_outside);
+            w.u64(ticker.refused_want);
+            w.u64(ticker.retries);
+            w.u64(ticker.upkeep);
+            w.u64(ticker.apc_failures);
+        }
+        Record::WorkerBudget(budget) => {
+            w.u64(budget.at);
+            w.u64(budget.budget);
+            w.u64(budget.reserved);
+            w.u64(budget.committed);
+            w.u32(budget.running);
+            w.u32(budget.waiting_cpu);
+            w.u32(budget.waiting_memory);
+            w.bool(budget.low_memory);
+        }
+        Record::ArenaReleased(released) => {
+            w.u64(released.at);
+            w.u64(released.job_id);
+            w.u64(released.usable_bytes);
+            w.u64(released.blocks);
         }
     }
     let len = w.pos;
@@ -978,8 +1187,63 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
             reserved: r.u64()?,
             peak: r.u64()?,
             retained: r.u64()?,
-            cancelled: r.bool()?,
+            outcome: WorkerOutcome::from_code(r.u8()?)?,
+            run_ns: r.u64()?,
+            host_ns: r.u64()?,
+            paused_cpu_ns: r.u64()?,
+            paused_memory_ns: r.u64()?,
+            slices: r.u64()?,
+            restarts: r.u32()?,
+            clock_deliveries: r.u64()?,
+            tail_deliveries: r.u64()?,
+            host_stops: r.u64()?,
+            max_host_call_ns: r.u64()?,
+            max_host_gap_ns: r.u64()?,
+            cancel_requested: r.opt()?,
+            cancel_done: r.opt()?,
+            arena_peak_usable: r.u64()?,
+            arena_peak_committed: r.u64()?,
+            host_peak_bytes: r.u64()?,
+            stack_peak_bytes: r.u64()?,
+            released_bytes: r.u64()?,
+            released_by: ReleasedBy::from_code(r.u8()?)?,
         })),
+        Family::WorkerSlice => Record::WorkerSlice(WorkerSlice {
+            job_id: r.u64()?,
+            effect_id: r.u32()?,
+            start: r.u64()?,
+            end: r.u64()?,
+            end_reason: SliceEndReason::from_code(r.u8()?)?,
+            ip: r.u64()?,
+        }),
+        Family::PreemptTicker => Record::PreemptTicker(PreemptTicker {
+            at: r.u64()?,
+            attempts: r.u64()?,
+            deliveries: r.u64()?,
+            refused_depth: r.u64()?,
+            refused_fiber: r.u64()?,
+            refused_outside: r.u64()?,
+            refused_want: r.u64()?,
+            retries: r.u64()?,
+            upkeep: r.u64()?,
+            apc_failures: r.u64()?,
+        }),
+        Family::WorkerBudget => Record::WorkerBudget(WorkerBudget {
+            at: r.u64()?,
+            budget: r.u64()?,
+            reserved: r.u64()?,
+            committed: r.u64()?,
+            running: r.u32()?,
+            waiting_cpu: r.u32()?,
+            waiting_memory: r.u32()?,
+            low_memory: r.bool()?,
+        }),
+        Family::ArenaReleased => Record::ArenaReleased(ArenaReleased {
+            at: r.u64()?,
+            job_id: r.u64()?,
+            usable_bytes: r.u64()?,
+            blocks: r.u64()?,
+        }),
     };
     r.bytes.is_empty().then_some((record, len))
 }
@@ -1346,8 +1610,63 @@ pub(crate) mod tests {
                 reserved: 90,
                 peak: 91,
                 retained: 92,
-                cancelled: true,
+                outcome: WorkerOutcome::Evicted,
+                run_ns: 93,
+                host_ns: 94,
+                paused_cpu_ns: 95,
+                paused_memory_ns: 96,
+                slices: 97,
+                restarts: 2,
+                clock_deliveries: 98,
+                tail_deliveries: 99,
+                host_stops: 100,
+                max_host_call_ns: 101,
+                max_host_gap_ns: 102,
+                cancel_requested: Some(103),
+                cancel_done: Some(104),
+                arena_peak_usable: 105,
+                arena_peak_committed: 106,
+                host_peak_bytes: 107,
+                stack_peak_bytes: 108,
+                released_bytes: 109,
+                released_by: ReleasedBy::Claimant,
             })),
+            Record::WorkerSlice(WorkerSlice {
+                job_id: 110,
+                effect_id: 85,
+                start: 111,
+                end: 112,
+                end_reason: SliceEndReason::Evicted,
+                ip: 0x0000_7ff7_1234_5678,
+            }),
+            Record::PreemptTicker(PreemptTicker {
+                at: 113,
+                attempts: 114,
+                deliveries: 115,
+                refused_depth: 116,
+                refused_fiber: 117,
+                refused_outside: 118,
+                refused_want: 119,
+                retries: 120,
+                upkeep: 121,
+                apc_failures: 122,
+            }),
+            Record::WorkerBudget(WorkerBudget {
+                at: 123,
+                budget: 124,
+                reserved: 125,
+                committed: 126,
+                running: 3,
+                waiting_cpu: 2,
+                waiting_memory: 1,
+                low_memory: true,
+            }),
+            Record::ArenaReleased(ArenaReleased {
+                at: 127,
+                job_id: 110,
+                usable_bytes: 128,
+                blocks: 129,
+            }),
         ]
     }
 

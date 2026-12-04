@@ -142,6 +142,9 @@ pub(crate) fn put_str(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend_from_slice(text.as_bytes());
 }
 
+/// Maximum declared worker memory budget in MiB (1 TiB).
+pub(crate) const MAX_WORKER_BUDGET_MIB: u32 = 1_048_576;
+
 #[derive(Clone, Default)]
 pub(crate) struct Declarations {
     pub(crate) local_keys: Vec<String>,
@@ -149,6 +152,9 @@ pub(crate) struct Declarations {
     pub(crate) zone_days: u16,
     pub(crate) session_keys: Vec<String>,
     pub(crate) startup: Vec<u8>,
+    /// Declared worker memory budget in MiB, or 0 for `Auto` (section 15).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) worker_budget_mib: u32,
 }
 
 impl Declarations {
@@ -177,6 +183,25 @@ impl Declarations {
             if !body.done() {
                 return Err(format!("unread data in declaration {tag}"));
             }
+        }
+        if !reader.done() {
+            let tag = reader.u8()?;
+            if tag != 15 {
+                return Err(format!("expected declaration 15, got {tag}"));
+            }
+            let len = reader.u32()? as usize;
+            let section = reader.raw(len)?;
+            let mut body = Reader::new(section);
+            let mib = body.u32()?;
+            if !body.done() {
+                return Err("unread data in declaration 15".into());
+            }
+            if mib > MAX_WORKER_BUDGET_MIB {
+                return Err(format!(
+                    "worker budget {mib} MiB exceeds {MAX_WORKER_BUDGET_MIB} MiB (1 TiB)"
+                ));
+            }
+            out.worker_budget_mib = mib;
         }
         if !reader.done() {
             return Err("unread data after declarations".into());
@@ -1944,7 +1969,41 @@ mod tests {
             ints(&mut keys, &[body.len() as u32]);
             keys.extend(body);
         }
-        assert_eq!(Declarations::decode(&keys).unwrap().zone_days, 3);
+        let decoded = Declarations::decode(&keys).unwrap();
+        assert_eq!(decoded.zone_days, 3);
+        assert_eq!(decoded.worker_budget_mib, 0);
+
+        let with_section_15 = |body: &[u8]| {
+            let mut bytes = keys.clone();
+            bytes.push(15);
+            ints(&mut bytes, &[body.len() as u32]);
+            bytes.extend_from_slice(body);
+            bytes
+        };
+        assert_eq!(
+            Declarations::decode(&with_section_15(&0_u32.to_le_bytes()))
+                .unwrap()
+                .worker_budget_mib,
+            0
+        );
+        assert_eq!(
+            Declarations::decode(&with_section_15(&512_u32.to_le_bytes()))
+                .unwrap()
+                .worker_budget_mib,
+            512
+        );
+        assert_eq!(
+            Declarations::decode(&with_section_15(&MAX_WORKER_BUDGET_MIB.to_le_bytes()))
+                .unwrap()
+                .worker_budget_mib,
+            MAX_WORKER_BUDGET_MIB
+        );
+        assert!(
+            Declarations::decode(&with_section_15(&(MAX_WORKER_BUDGET_MIB + 1).to_le_bytes()))
+                .is_err()
+        );
+        assert!(Declarations::decode(&with_section_15(&[1, 2])).is_err());
+        assert!(Declarations::decode(&with_section_15(&[0, 0, 0, 0, 0])).is_err());
     }
 
     // A firing that could not read the wall clock once reused the empty

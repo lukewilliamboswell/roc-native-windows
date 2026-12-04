@@ -34,8 +34,9 @@ mod writer;
 // land after the recorder core.
 #[allow(unused_imports)]
 pub(crate) use packet::{
-    AllocKind, AllocTotal, Effect, EffectEvent, Family, FindingKind, Input, LogLevel, Record,
-    SpanRecord, SpecStep, Sync, Tick, TickKind, Turn, TurnKind, WaitReason, WorkerJob,
+    AllocKind, AllocTotal, ArenaReleased, Effect, EffectEvent, Family, FindingKind, Input,
+    LogLevel, PreemptTicker, Record, ReleasedBy, SliceEndReason, SpanRecord, SpecStep, Sync, Tick,
+    TickKind, Turn, TurnKind, WaitReason, WorkerBudget, WorkerJob, WorkerOutcome, WorkerSlice,
 };
 
 pub(crate) use config::Config;
@@ -341,6 +342,22 @@ pub(crate) fn note_alloc(
             });
         }
     }
+}
+
+/// Note a wholesale worker arena release: atomically subtract `usable_bytes`
+/// from `LIVE_BYTES` (wrapping) so the global live heap counter stays exact
+/// without synthesising per-block free rows, and emit one `arena_released`
+/// record.
+pub(crate) fn note_arena_released(job_id: u64, usable_bytes: u64, blocks: u64) {
+    if usable_bytes != 0 {
+        LIVE_BYTES.fetch_sub(usable_bytes, Ordering::Relaxed);
+    }
+    emit(Record::ArenaReleased(ArenaReleased {
+        at: crate::work::ticks(),
+        job_id,
+        usable_bytes,
+        blocks,
+    }));
 }
 
 /// Live queue depths, read by the writer for each `samples` row. Producers
@@ -798,6 +815,10 @@ pub(crate) mod tests {
                 ("allocations", Family::Allocation),
                 ("alloc_totals", Family::AllocTotal),
                 ("worker_jobs", Family::WorkerJob),
+                ("worker_slices", Family::WorkerSlice),
+                ("preempt_ticker", Family::PreemptTicker),
+                ("worker_budget", Family::WorkerBudget),
+                ("arena_released", Family::ArenaReleased),
             ] {
                 assert_eq!(
                     count(&db, &format!("SELECT count(*) FROM {table} WHERE {mine}")),
@@ -886,7 +907,7 @@ pub(crate) mod tests {
             ] {
                 assert!(summary.contains(part), "{part:?} missing from:\n{summary}");
             }
-            assert_eq!(meta(&db, "schema_version"), "2");
+            assert_eq!(meta(&db, "schema_version"), "3");
             assert_eq!(meta(&db, "clean_shutdown"), "1");
             assert_eq!(meta(&db, "final_state"), "complete");
             assert_eq!(meta(&db, "ending"), "normal");
@@ -1003,7 +1024,9 @@ pub(crate) mod tests {
                 let expected = match family.as_str() {
                     "gpu_timing" => "unavailable",
                     "effects" | "spans" | "input" | "messages" | "native_calls" | "commands"
-                    | "allocations" => "not_recorded",
+                    | "allocations" | "worker_slices" | "worker_budget" | "arena_released" => {
+                        "not_recorded"
+                    }
                     _ => "complete",
                 };
                 assert_eq!(status, expected, "{family}");
@@ -1037,6 +1060,37 @@ pub(crate) mod tests {
             let db = reopen(&path);
             assert_eq!(meta(&db, "final_state"), "output_limit");
             assert_eq!(meta(&db, "output_limited"), "1");
+            drop(db);
+        }
+
+        #[test]
+        fn arena_release_subtracts_live_bytes_and_records_row() {
+            let _session = session_lock();
+            let Some(dir) = scratch("arena-release") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            start(Config::new(path.clone(), Detail::Standard)).unwrap();
+            let before = roc_heap().0;
+            note_alloc(AllocKind::Alloc, 0x1000, 0, 4096, 0);
+            note_alloc(AllocKind::Alloc, 0x2000, 0, 8192, 0);
+            assert_eq!(roc_heap().0, before + 12288);
+            note_arena_released(77, 12288, 2);
+            assert_eq!(roc_heap().0, before);
+            flush_thread();
+            stop(Ending::Normal);
+            let db = reopen(&path);
+            let rows = db
+                .query_rows(
+                    "SELECT job_id, usable_bytes, blocks FROM arena_released WHERE job_id = 77",
+                    3,
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0],
+                vec![Some("77".into()), Some("12288".into()), Some("2".into())]
+            );
             drop(db);
         }
 

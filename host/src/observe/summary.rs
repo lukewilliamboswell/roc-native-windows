@@ -351,6 +351,7 @@ fn effect_name(kind: i64) -> String {
         19 => "clipboard",
         21 => "random",
         22 => "environment",
+        23 => "worker capacity",
         40 | 47 => "folder list",
         41 => "image decode",
         42 => "clock",
@@ -581,12 +582,20 @@ mod tests {
             "INSERT INTO threads VALUES (1, 7, 'roc-effect', 0, NULL);
              INSERT INTO worker_jobs (thread_id, effect_id, task, queued_ns, started_ns,
                  ended_ns, wait, declared_bytes, reserved_bytes, peak_bytes,
-                 retained_bytes, cancelled) VALUES
+                 retained_bytes, outcome, run_ns, host_ns, paused_cpu_ns,
+                 paused_memory_ns, slices, restarts, clock_deliveries, tail_deliveries,
+                 host_stops, max_host_call_ns, max_host_gap_ns, cancel_requested_ns,
+                 cancel_done_ns, arena_peak_usable, arena_peak_committed,
+                 host_peak_bytes, stack_peak_bytes, released_bytes, released_by) VALUES
                  (1, 1, 'classify', 0, 3100000000, 4000000000, 'memory', 67108864,
-                  67108864, 429916160, 0, 0),
+                  67108864, 429916160, 0, 'ok', 900000000, 0, 0, 0, 1, 0, 0, 0, 0,
+                  0, 0, NULL, NULL, 429916160, 429916160, 0, 0, 429916160, 'owner'),
                  (1, 2, 'classify', 0, 5000000, 9000000, 'cpu', 67108864,
-                  67108864, 1048576, 0, 0),
-                 (1, 3, 'count', 0, 0, 1000, 'none', 0, 16777216, 2048, 0, 1);",
+                  67108864, 1048576, 0, 'ok', 4000000, 0, 0, 0, 1, 0, 0, 0, 0,
+                  0, 0, NULL, NULL, 1048576, 1048576, 0, 0, 1048576, 'owner'),
+                 (1, 3, 'count', 0, 0, 1000, 'none', 0, 16777216, 2048, 0, 'cancelled',
+                  1000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 500, 1000, 2048, 4096, 0, 0,
+                  2048, 'owner');",
         )
         .unwrap();
         assert_eq!(

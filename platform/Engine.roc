@@ -1351,6 +1351,7 @@ Engine := [].{
 	## the boot data and runs one turn per UI event or effect result.
 	## `with_workers` adds the worker tasks its requests may name:
 	## `Engine.program(view).with_workers([count.registration()])`.
+	## `with_worker_budget` overrides the pool-wide worker memory budget.
 	Program(st) : ProgramCore.Program(st)
 
 	## Check the default first page while the app compiles. Bind this call as
