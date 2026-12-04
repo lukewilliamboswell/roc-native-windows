@@ -1,5 +1,6 @@
 //! Operating-system effects requested by the engine. Only the UI thread delivers turns.
 
+pub(crate) mod arena;
 mod bookmarks;
 mod files;
 mod folder_write;
