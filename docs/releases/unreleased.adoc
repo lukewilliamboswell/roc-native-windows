@@ -97,6 +97,8 @@ a contract error instead of passing as an ordinary failure.
   Folder writes report that case as `Refused` instead of `Unavailable`.
 * The Files example tells a slow folder listing apart from an
   unreadable one.
+* `Clipboard.text` returns `Refused` only for the engine's own refusal.
+  It used to report any unrecognized answer as `Refused`.
 
 === MSI packager marker check
 

@@ -5,6 +5,9 @@ import ServiceWire
 ## App-authored clipboard requests. Windows denies requests without native
 ## clipboard authority. Use Win.Ui.copy_button for an explicit Copy action.
 Clipboard := [].{
+
+	## `Refused` means the request was not admitted. An answer outside the
+	## clipboard service's contract is a contract violation.
 	text : Str -> Engine.Ask({}, [NotAllowed, Unavailable, Refused])
 	text = |value| EngineHost.service_ask(
 		{
@@ -23,7 +26,19 @@ read_copy = |result| match result {
 	Answered({ tag: 23, payload: [], handles: [] }) => Ok({})
 	Answered({ tag: 24, payload: [1], handles: [] }) => Err(NotAllowed)
 	Answered({ tag: 24, payload: [2], handles: [] }) => Err(Unavailable)
-	_ => Err(Refused)
+	Refused => Err(Refused)
+	_ => crash "contract: clipboard text received an unrelated result"
+}
+
+## Each host answer and the engine's refusal decode to their own result.
+expect {
+	[
+		read_copy(Answered({ tag: 23, payload: [], handles: [] })),
+		read_copy(Answered({ tag: 24, payload: [1], handles: [] })),
+		read_copy(Answered({ tag: 24, payload: [2], handles: [] })),
+		read_copy(Refused),
+	]
+		== [Ok({}), Err(NotAllowed), Err(Unavailable), Err(Refused)]
 }
 
 expect match Clipboard.text("hello").sent() {
