@@ -31,6 +31,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// native changes so live UI state never lags indefinitely under continuous events.
 pub(super) const BATCH_LIMIT: Duration = Duration::from_millis(50);
 
+/// Virtual stack reservation for the dedicated `"roc-engine"` UI turn thread.
+///
+/// Matches the 64 MiB PE `SizeOfStackReserve` of the main UI thread (where
+/// `Engine::mount` and `TurnExecutor::Inline` spec turns run). On 64-bit
+/// Windows `std::thread::Builder::stack_size` passes
+/// `STACK_SIZE_PARAM_IS_A_RESERVATION`, so stack pages are committed lazily on
+/// demand rather than upfront. Without an explicit stack size, Rust defaults to
+/// 2 MiB on Windows, which overflows (`STATUS_STACK_OVERFLOW` / `0xC00000FD`)
+/// on deep unoptimized (`--opt=dev`) Roc UI turns that pass on the main thread.
+const ENGINE_STACK_SIZE: usize = 64 << 20;
+
 /// Client pointer message range (`WM_POINTERUPDATE`..=`WM_POINTERROUTEDRELEASED`).
 /// Non-client pointer messages (`WM_NCPOINTER*`, `0x0241..=0x0243`) are excluded.
 const WM_POINTER_CLIENT_FIRST: u32 = 0x0245;
@@ -342,6 +353,7 @@ impl EngineThread {
         let pump_addr = pump as usize;
         let handle = std::thread::Builder::new()
             .name("roc-engine".into())
+            .stack_size(ENGINE_STACK_SIZE)
             .spawn(move || {
                 crate::observe::name_thread("engine");
                 crate::abi::register_thread_role(crate::abi::ThreadRole::Engine);
@@ -1342,5 +1354,86 @@ mod tests {
         // Dropping the executor must join the engine thread and drop its state there.
         drop(executor);
         assert!(dropped_on_engine_thread.load(Ordering::Acquire));
+    }
+
+    /// Verify `EngineThread` reserves enough stack space for deep Roc UI turns
+    /// (> 4 MiB of live stack frames, which overflows Windows Rust's 2 MiB
+    /// default thread stack).
+    #[test]
+    fn engine_thread_handles_deep_stack_usage_beyond_default_2_mib() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+
+        const PAGES_PER_FRAME: usize = 16; // 16 * 4 KiB = 64 KiB per frame
+        const FRAME_BYTES: usize = PAGES_PER_FRAME * 4096;
+        // 65 frames * 64 KiB = 4,160 KiB (> 4 MiB) of live stack.
+        const DEPTH: usize = 64;
+        const SEED: u8 = 0x5A;
+
+        #[inline(never)]
+        fn touch_stack_frames(depth: usize, seed: u8) -> u8 {
+            let mut buf = [0u8; FRAME_BYTES];
+            for (i, slot) in buf.iter_mut().step_by(4096).enumerate() {
+                *slot = seed.wrapping_add(i as u8).wrapping_add(depth as u8);
+            }
+            std::hint::black_box(&buf);
+            if depth == 0 {
+                buf[(PAGES_PER_FRAME - 1) * 4096]
+            } else {
+                let child = touch_stack_frames(depth - 1, seed.wrapping_add(1));
+                std::hint::black_box(buf[(PAGES_PER_FRAME - 1) * 4096]).wrapping_add(child)
+            }
+        }
+
+        let expected: u8 = (0..=DEPTH).fold(0u8, |acc, step| {
+            let depth = DEPTH - step;
+            let seed = SEED.wrapping_add(step as u8);
+            let page_val = seed
+                .wrapping_add((PAGES_PER_FRAME - 1) as u8)
+                .wrapping_add(depth as u8);
+            acc.wrapping_add(page_val)
+        });
+
+        crate::window::register_test_class();
+        let pump = crate::window::create_pump().unwrap();
+        let thread = EngineThread::from_runner(pump.0, move |_event| {
+            let checksum = touch_stack_frames(DEPTH, SEED);
+            Ok(vec![0, checksum])
+        })
+        .unwrap();
+
+        let mut executor = TurnExecutor::EngineThread(thread);
+        executor
+            .begin_turn(
+                Event::Turn {
+                    node: 1,
+                    handler: 1,
+                    payload: Vec::new(),
+                },
+                0,
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut msg = MSG::default();
+        let mut saw_turn_complete = false;
+        while Instant::now() < deadline {
+            // SAFETY: Peeks messages for our test thread's pump HWND.
+            if unsafe { PeekMessageW(&mut msg, pump.0, TURN_COMPLETE, TURN_COMPLETE, PM_REMOVE) }
+                != 0
+            {
+                saw_turn_complete = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            saw_turn_complete,
+            "expected TURN_COMPLETE posted to pump HWND"
+        );
+
+        let completion = executor
+            .try_take_completion()
+            .expect("completion must be ready when TURN_COMPLETE arrives");
+        assert_eq!(completion.output.unwrap(), vec![0, expected]);
     }
 }
