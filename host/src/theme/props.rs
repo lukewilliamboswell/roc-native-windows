@@ -48,6 +48,7 @@ pub(crate) fn clear_props(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    super::ground::forget_child(hwnd);
     motion::cleanup(hwnd);
     let key = hwnd as usize;
     TABLE_STATES.with(|states| {

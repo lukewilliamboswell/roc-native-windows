@@ -11,7 +11,6 @@ use crate::native;
 use crate::win32::{APPLY_PENDING_EDIT, last_error};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::Once;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -96,26 +95,13 @@ impl ScrollView {
     /// Create a native child scroll container HWND under `parent`.
     pub(crate) fn create(parent: HWND) -> Result<(HWND, Self)> {
         ensure_class()?;
-        // SAFETY: `parent` is a live HWND on this UI thread and `SCROLL_VIEW_CLASS` is registered.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_CONTROLPARENT,
-                SCROLL_VIEW_CLASS,
-                w!(""),
-                WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                0,
-                0,
-                0,
-                0,
-                parent,
-                null_mut(),
-                GetModuleHandleW(null()),
-                null::<c_void>(),
-            )
-        };
-        if hwnd.is_null() {
-            return Err(last_error("create scroll view"));
-        }
+        let hwnd = crate::win32::create_child_window(
+            parent,
+            WS_EX_CONTROLPARENT,
+            SCROLL_VIEW_CLASS,
+            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+        )
+        .map_err(|_| last_error("create scroll view"))?;
         SCROLL_VIEWS.with(|map| {
             map.borrow_mut()
                 .insert(hwnd as usize, ScrollData::default());

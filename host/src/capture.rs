@@ -372,7 +372,7 @@ mod native {
             width,
             height,
         };
-        paint_descendants(window, window, &canvas, screen)
+        paint_descendants(window, window, &canvas, screen, None)
     }
 
     /// The capture bitmap, the scratch a child prints into, and their
@@ -392,6 +392,7 @@ mod native {
         parent: HWND,
         canvas: &Canvas<'_>,
         clip: RECT,
+        inherited_key: Option<u32>,
     ) -> Result<()> {
         // SAFETY: Window and its child HWNDs belong to the runner's UI thread.
         // Child drawing uses a private DIB with a child-relative origin; only
@@ -421,9 +422,10 @@ mod native {
                 let mut client_origin = POINT::default();
                 MapWindowPoints(child, window, &mut client_origin, 1);
                 let extent = (bounds.right - bounds.left, bounds.bottom - bounds.top);
-                // A child keyed over a window backdrop shows what lies
-                // under it wherever it paints the key color.
-                let key = crate::theme::ground::child_key(child);
+                // A child keyed over a window backdrop (or a non-layered child
+                // inside a keyed RocScrollView) shows what lies under it
+                // wherever it paints the key color.
+                let key = crate::theme::ground::child_key(child).or(inherited_key);
                 if extent != (client.right, client.bottom) {
                     compose(canvas, key, clip, origin, extent, |dc| {
                         SendMessageW(child, WM_PRINT, dc as usize, PRF_NONCLIENT as isize);
@@ -451,7 +453,12 @@ mod native {
                     bottom: (client_origin.y + client.bottom).min(clip.bottom),
                 };
                 if inner.left < inner.right && inner.top < inner.bottom {
-                    paint_descendants(window, child, canvas, inner)?;
+                    let child_inherited = if crate::controls::scroll_view::is_scroll_view(child) {
+                        key
+                    } else {
+                        inherited_key
+                    };
+                    paint_descendants(window, child, canvas, inner, child_inherited)?;
                 }
             }
         }

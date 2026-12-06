@@ -2445,3 +2445,148 @@ fn cell_style_update_invalidates_only_changed_row_and_paints_cleanly() {
         }
     }
 }
+
+// perf: bulk-inserting and replacing 250x10 rows in a visible `ui-list-view`
+// pre-sizes storage with `LVM_SETITEMCOUNT` (both on append and after
+// `Change::Clear`), avoids painting inside the sync, and matches a fresh
+// mount identically.
+#[test]
+fn bulk_list_view_250x10_insert_and_replace_matches_fresh_without_painting() {
+    use crate::native_snapshot::NativeSnapshot;
+
+    const ROWS: usize = 250;
+    const COLS: usize = 10;
+
+    let build_table =
+        |c: &mut Commands, ids: &mut Ids, key_prefix: &str, rows: usize| -> (u32, Vec<u32>) {
+            let table = ids.next();
+            c.element(table, STACK, 0, "ui-list-view")
+                .attr(table, "label", Some("Manifest"));
+            for col in 0..COLS {
+                let col_id = ids.next();
+                c.element(col_id, table, 0, "ui-list-column")
+                    .attr(col_id, "list-key", Some(&format!("c{col}")))
+                    .text(ids.next(), col_id, 0, &format!("Col {col}"));
+            }
+            let mut row_ids = Vec::with_capacity(rows);
+            for row in 0..rows {
+                let row_id = ids.next();
+                c.element(row_id, table, 0, "ui-list-row").attr(
+                    row_id,
+                    "list-key",
+                    Some(&format!("{key_prefix}{row}")),
+                );
+                for col in 0..COLS {
+                    let cell = ids.next();
+                    c.element(cell, row_id, 0, "ui-list-cell")
+                        .attr(cell, "list-key", Some(&format!("c{col}")))
+                        .text(ids.next(), cell, 0, &format!("{key_prefix}-{row}-{col}"));
+                }
+                row_ids.push(row_id);
+            }
+            (table, row_ids)
+        };
+
+    let mut table_id = 0;
+    let mut ids = Ids(100);
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(STACK, CONTENT, 0, "ui-vstack");
+        let (table, _) = build_table(c, &mut ids, "r", 0);
+        table_id = table;
+    });
+    host.show();
+    host.repaint();
+
+    // 1. Bulk insert 250 rows x 10 columns incrementally.
+    let mut first_rows = Vec::with_capacity(ROWS);
+    let insert_work = host.apply(|c| {
+        for row in 0..ROWS {
+            let row_id = ids.next();
+            c.element(row_id, table_id, 0, "ui-list-row").attr(
+                row_id,
+                "list-key",
+                Some(&format!("r{row}")),
+            );
+            for col in 0..COLS {
+                let cell = ids.next();
+                c.element(cell, row_id, 0, "ui-list-cell")
+                    .attr(cell, "list-key", Some(&format!("c{col}")))
+                    .text(ids.next(), cell, 0, &format!("r-{row}-{col}"));
+            }
+            first_rows.push(row_id);
+        }
+    });
+    assert_eq!(
+        insert_work.get(Op::ListInsert),
+        ROWS as u64,
+        "{insert_work}"
+    );
+    assert_eq!(
+        insert_work.get(Op::ListSetText),
+        (ROWS * (COLS - 1)) as u64,
+        "{insert_work}"
+    );
+    insert_work.at_most(&[(Op::Paint, 0), (Op::Erase, 0)]);
+
+    let fresh_first = TestHost::mount(LIGHT, |c| {
+        c.element(STACK, CONTENT, 0, "ui-vstack");
+        let mut fresh_ids = Ids(100);
+        build_table(c, &mut fresh_ids, "r", ROWS);
+    });
+    let inc_snap = NativeSnapshot::take(host.window(), host.surface(), &host.tree);
+    let fresh_snap = NativeSnapshot::take(
+        fresh_first.window(),
+        fresh_first.surface(),
+        &fresh_first.tree,
+    );
+    let diffs = inc_snap.differences(&fresh_snap, &host.tree);
+    assert!(diffs.is_empty(), "bulk insert mismatch: {diffs:#?}");
+
+    // 2. Replace all 250 rows with 120 new rows (exercises Change::Clear + post-clear LVM_SETITEMCOUNT).
+    const REPLACED_ROWS: usize = 120;
+    host.repaint();
+    let replace_work = host.apply(|c| {
+        for row_id in first_rows {
+            c.remove(row_id);
+        }
+        for row in 0..REPLACED_ROWS {
+            let row_id = ids.next();
+            c.element(row_id, table_id, 0, "ui-list-row").attr(
+                row_id,
+                "list-key",
+                Some(&format!("n{row}")),
+            );
+            for col in 0..COLS {
+                let cell = ids.next();
+                c.element(cell, row_id, 0, "ui-list-cell")
+                    .attr(cell, "list-key", Some(&format!("c{col}")))
+                    .text(ids.next(), cell, 0, &format!("n-{row}-{col}"));
+            }
+        }
+    });
+    assert_eq!(
+        replace_work.get(Op::ListInsert),
+        REPLACED_ROWS as u64,
+        "{replace_work}"
+    );
+    assert_eq!(
+        replace_work.get(Op::ListSetText),
+        (REPLACED_ROWS * (COLS - 1)) as u64,
+        "{replace_work}"
+    );
+    replace_work.at_most(&[(Op::Paint, 0), (Op::Erase, 0)]);
+
+    let fresh_second = TestHost::mount(LIGHT, |c| {
+        c.element(STACK, CONTENT, 0, "ui-vstack");
+        let mut fresh_ids = Ids(100);
+        build_table(c, &mut fresh_ids, "n", REPLACED_ROWS);
+    });
+    let inc_snap2 = NativeSnapshot::take(host.window(), host.surface(), &host.tree);
+    let fresh_snap2 = NativeSnapshot::take(
+        fresh_second.window(),
+        fresh_second.surface(),
+        &fresh_second.tree,
+    );
+    let diffs2 = inc_snap2.differences(&fresh_snap2, &host.tree);
+    assert!(diffs2.is_empty(), "bulk replace mismatch: {diffs2:#?}");
+}

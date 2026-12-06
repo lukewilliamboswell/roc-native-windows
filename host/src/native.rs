@@ -17,10 +17,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    CombineRgn, CreateFontIndirectW, CreateRectRgn, CreateRectRgnIndirect, CreateSolidBrush,
-    DT_CALCRECT, DeleteObject, DrawTextW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, HRGN,
-    InvalidateRect, LOGFONTW, MapWindowPoints, OffsetRgn, RDW_ALLCHILDREN, RDW_ERASE, RDW_ERASENOW,
-    RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RGN_COPY, RGN_OR, RectInRegion, RedrawWindow,
+    CombineRgn, CreateFontIndirectW, CreateRectRgn, CreateSolidBrush, DT_CALCRECT, DeleteObject,
+    DrawTextW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, HRGN, InvalidateRect, LOGFONTW,
+    MapWindowPoints, OffsetRgn, RDW_ALLCHILDREN, RDW_ERASE, RDW_ERASENOW, RDW_FRAME,
+    RDW_INVALIDATE, RDW_UPDATENOW, RGN_COPY, RGN_OR, RectInRegion, RedrawWindow, SetRectRgn,
 };
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -949,19 +949,20 @@ pub(crate) fn redraw(hwnd: HWND, flags: u32) -> bool {
 /// meet the parts, so it never counts as `redraw-all`.
 pub(crate) fn redraw_parts(hwnd: HWND, parts: &[RECT], flags: u32) -> bool {
     touch(Op::Redraw, hwnd as usize);
-    // SAFETY: The region is created, used and deleted here; the rectangles
+    // SAFETY: The regions are created, reused and deleted here; the rectangles
     // outlive the calls that read them.
     unsafe {
         let region = CreateRectRgn(0, 0, 0, 0);
         if region.is_null() {
             return false;
         }
-        for part in parts {
-            let piece = CreateRectRgnIndirect(part);
-            if !piece.is_null() {
+        let piece = CreateRectRgn(0, 0, 0, 0);
+        if !piece.is_null() {
+            for part in parts {
+                SetRectRgn(piece, part.left, part.top, part.right, part.bottom);
                 CombineRgn(region, region, piece, RGN_OR);
-                DeleteObject(piece);
             }
+            DeleteObject(piece);
         }
         let done = redraw_window(hwnd, region, flags);
         DeleteObject(region);
@@ -991,7 +992,17 @@ unsafe fn redraw_window(hwnd: HWND, region: HRGN, flags: u32) -> bool {
     // SAFETY: Upheld by caller; `hwnd` and optional `region` are live on this thread.
     let done = unsafe { RedrawWindow(hwnd, null(), region, inv_flags) != 0 };
     // SAFETY: `hwnd` and optional `region` (in `hwnd`'s client coords) are live on this thread.
-    unsafe { invalidate_layered_descendants(hwnd, hwnd, region, inv_flags) };
+    unsafe {
+        let scratch = if region.is_null() {
+            std::ptr::null_mut()
+        } else {
+            CreateRectRgn(0, 0, 0, 0)
+        };
+        invalidate_layered_descendants(hwnd, hwnd, region, scratch, inv_flags);
+        if !scratch.is_null() {
+            DeleteObject(scratch);
+        }
+    }
     if now_flags != 0 {
         // SAFETY: Upheld by caller; flush `hwnd` and every newly invalidated descendant.
         unsafe { RedrawWindow(hwnd, null(), region, now_flags | RDW_ALLCHILDREN) };
@@ -1006,6 +1017,7 @@ unsafe fn invalidate_layered_descendants(
     root: HWND,
     parent: HWND,
     root_region: HRGN,
+    scratch: HRGN,
     inv_flags: u32,
 ) {
     // SAFETY: `root` and `parent` are live windows on this thread.
@@ -1043,21 +1055,32 @@ unsafe fn invalidate_layered_descendants(
                         // SAFETY: `child`, `root`, and `root_region` are live on this thread.
                         unsafe {
                             MapWindowPoints(child, root, &mut origin, 1);
-                            let child_rgn = CreateRectRgn(0, 0, 0, 0);
-                            if !child_rgn.is_null() {
-                                CombineRgn(child_rgn, root_region, std::ptr::null_mut(), RGN_COPY);
-                                OffsetRgn(child_rgn, -origin.x, -origin.y);
-                                RedrawWindow(child, null(), child_rgn, inv_flags);
-                                DeleteObject(child_rgn);
+                            if !scratch.is_null() {
+                                CombineRgn(scratch, root_region, std::ptr::null_mut(), RGN_COPY);
+                                OffsetRgn(scratch, -origin.x, -origin.y);
+                                RedrawWindow(child, null(), scratch, inv_flags);
                             } else {
                                 RedrawWindow(child, null(), std::ptr::null_mut(), inv_flags);
                             }
                         }
                     }
                 }
-                if !first_grandchild.is_null() {
+                // A RocScrollView with no individually layered descendants has
+                // all its non-layered children invalidated automatically by the
+                // `RedrawWindow(child, ..., inv_flags)` above.
+                let skip_scroll_children = crate::controls::scroll_view::is_scroll_view(child)
+                    && !crate::theme::ground::has_layered_children(child);
+                if !first_grandchild.is_null() && !skip_scroll_children {
                     // SAFETY: `child` is live on this thread.
-                    unsafe { invalidate_layered_descendants(root, child, root_region, inv_flags) };
+                    unsafe {
+                        invalidate_layered_descendants(
+                            root,
+                            child,
+                            root_region,
+                            scratch,
+                            inv_flags,
+                        );
+                    }
                 }
             }
         }

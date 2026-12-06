@@ -12,7 +12,6 @@ use crate::style::native::{Canvas, SplitterColors, buffered};
 use crate::win32::{SPLIT_PANE_CHANGED, last_error};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::Once;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -141,26 +140,13 @@ pub(crate) struct SplitPane {
 impl SplitPane {
     pub(crate) fn create(parent: HWND) -> Result<(HWND, Self)> {
         ensure_class()?;
-        // SAFETY: `parent` is live on this UI thread and `SPLIT_BAR_CLASS` is registered.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                SPLIT_BAR_CLASS,
-                w!(""),
-                WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP,
-                0,
-                0,
-                0,
-                0,
-                parent,
-                null_mut(),
-                GetModuleHandleW(null()),
-                null::<c_void>(),
-            )
-        };
-        if hwnd.is_null() {
-            return Err(last_error("create split pane bar"));
-        }
+        let hwnd = crate::win32::create_child_window(
+            parent,
+            0,
+            SPLIT_BAR_CLASS,
+            WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP,
+        )
+        .map_err(|_| last_error("create split pane bar"))?;
         SPLIT_BARS.with(|map| {
             map.borrow_mut().insert(hwnd as usize, SplitData::default());
         });

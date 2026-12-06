@@ -90,7 +90,7 @@ pub(crate) trait Measure {
 }
 
 /// Per-edge padding in device-independent pixels (or scaled pixels after `scale`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Edges {
     pub(crate) top: i32,
     pub(crate) right: i32,
@@ -162,7 +162,7 @@ impl Edges {
 }
 
 /// Container sizing along one axis.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum SizeSpec {
     #[default]
     Natural,
@@ -187,7 +187,7 @@ impl SizeSpec {
 }
 
 /// Height mode for scrollable controls (`ListView`, `DataGrid`, `TreeView`, `TextArea`, `ListBox`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum HeightSpec {
     #[default]
     Auto,
@@ -211,7 +211,7 @@ impl HeightSpec {
 }
 
 /// Main-axis distribution of leftover space inside a stack.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Justify {
     #[default]
     Start,
@@ -233,7 +233,7 @@ impl Justify {
 }
 
 /// Scrollable axis or axes of a `Ui.scroll_view`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum ScrollAxis {
     #[default]
     Vertical,
@@ -253,7 +253,7 @@ impl ScrollAxis {
 }
 
 /// Column track configuration for `Ui.grid`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GridColumns {
     Fixed(u32),
     AutoFill { min_width: i32 },
@@ -285,7 +285,7 @@ impl GridColumns {
 
 /// How a leaf control sizes itself. Numbers are the node's attributes, in
 /// device-independent pixels, before clamping.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Natural {
     Text {
         ellipsize: bool,
@@ -366,7 +366,7 @@ impl Natural {
 }
 
 /// Cross-axis alignment of children inside a stack.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Align {
     #[default]
     Start,
@@ -396,7 +396,7 @@ struct Stretch {
     min_height: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Detail {
     None,
     /// A radio group's rows.
@@ -412,13 +412,13 @@ pub(crate) enum Detail {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Civil<'a> {
     pub(crate) help: &'a str,
     pub(crate) chooser: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub(crate) struct Leaf<'a> {
     pub(crate) font: Font,
     pub(crate) natural: Natural,
@@ -429,7 +429,7 @@ pub(crate) struct Leaf<'a> {
     pub(crate) civil: Option<Civil<'a>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub(crate) enum Item<'a> {
     /// Text nodes and dialogs take no room.
     Skip,

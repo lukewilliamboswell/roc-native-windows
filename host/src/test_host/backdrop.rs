@@ -79,7 +79,11 @@ fn keys_children(host: &TestHost, key: u32) -> bool {
         eprintln!("this process cannot make layered child windows; skipping key checks");
         return false;
     }
-    assert_eq!(keyed, [Some(key); 3]);
+    // Text (10) and elevated card panel (12) sit on the window ground and key
+    // it through; checkbox (13) sits on the opaque elevated card and uses fast
+    // opaque LWA_ALPHA layering without a color key.
+    assert_eq!(keyed, [Some(key), Some(key), None]);
+    assert!(ground::is_layered(host.handle(13)));
     true
 }
 
@@ -462,4 +466,74 @@ fn a_shader_card_bakes_its_own_backdrop() {
     assert_eq!(pixel(&failed, card.left + 12, card.top + 12), tone);
     crate::shader::configure(false);
     crate::shader::shutdown();
+}
+
+// perf: children inside a layered `ui-scroll-view` render into the scroll
+// view's single redirection surface rather than paying per-child
+// `WS_EX_LAYERED` DWM setup. Captures inherit the scroll view's color key so
+// ground controls inside it still show the backdrop while cards stay opaque,
+// and switching back to solid clears all layering.
+#[test]
+fn scroll_view_children_stay_unlayered_and_capture_keys_through_backdrop() {
+    crate::shader::register_for_tests();
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(10, CONTENT, 0, "ui-scroll-view")
+            .attr(10, "fill", Some("true"))
+            .element(11, 10, 0, "ui-vstack")
+            .attr(11, "padding", Some("24"))
+            .attr(11, "spacing", Some("16"))
+            .element(20, 11, 0, "ui-text")
+            .text(21, 20, 0, "Scrolled ground")
+            .element(22, 11, 0, "ui-panel")
+            .attr(22, "surface", Some("elevated"))
+            .attr(22, "padding", Some("16"))
+            .element(23, 22, 0, "ui-checkbox")
+            .attr(23, "title", Some("Scrolled card"));
+        c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
+    });
+    let window = host.window();
+    let scroll = host.handle(10);
+    let (material, key) = ground::current(window).unwrap();
+    assert_eq!(material, Material::Shader);
+    assert!(
+        !ground::has_layered_children(scroll),
+        "scroll view children must stay unlayered when no shader card is nested inside"
+    );
+    for id in [20, 22, 23] {
+        assert_eq!(
+            ground::child_key(host.handle(id)),
+            None,
+            "control {id} inside scroll view should not carry its own color key"
+        );
+    }
+
+    let backdrop = 0x00d0_6020; // COLORREF of [0x20, 0x60, 0xd0]
+    ground::set_image(window, Some(&flat_bake(window, [0x20, 0x60, 0xd0])));
+    host.show();
+    host.repaint();
+    let frame = crate::capture::print_window(window).unwrap();
+    let text = placed(&host, 20);
+    let card = placed(&host, 22);
+    assert_eq!(
+        pixel(&frame, text.right - 2, text.top + 1),
+        backdrop,
+        "ground text inside scroll view must show the baked backdrop"
+    );
+    let card_pixel = pixel(&frame, card.left + 8, card.top + 8);
+    assert_ne!(
+        card_pixel, backdrop,
+        "elevated card inside scroll view stays opaque"
+    );
+    assert_ne!(
+        card_pixel, key,
+        "elevated card does not show the ground key"
+    );
+
+    // Switching back to a solid backdrop removes layering cleanly.
+    host.apply(|c| {
+        c.attr(WINDOW, "backdrop", Some("solid"));
+    });
+    assert!(ground::current(window).is_none());
+    assert!(!ground::has_layered_children(window));
+    assert!(!ground::has_layered_children(scroll));
 }

@@ -12,6 +12,19 @@ pub(super) enum StatusChange {
     Presence,
 }
 
+#[derive(Clone, Copy)]
+enum ParentTarget {
+    Skip,
+    Owned(Key, Option<Key>),
+    Open(Option<Key>),
+}
+
+#[derive(Default)]
+struct TargetCache {
+    parents: HashMap<Key, ParentTarget>,
+    path: Vec<Key>,
+}
+
 /// How far `Surface::sync_view` leaves the walk to go below a node.
 pub(super) enum Below {
     /// Every child is synced as a node of the content.
@@ -58,6 +71,7 @@ impl Surface {
             let palette = &self.palette;
             let background = palette.background();
             let brush = self.brushes.get(background);
+            theme::ground::set_outer_bg(status.handle, background);
             theme::set_colors(
                 status.handle,
                 brush,
@@ -164,7 +178,23 @@ impl Surface {
     /// background its children sit on.
     fn style_view(&mut self, tree: &Tree, key: Key, mut background: u32) -> Result<u32> {
         let node = tree.node(key);
+        let outer_background = background;
         if let Some(view) = self.views.get_mut(&key) {
+            theme::ground::set_outer_bg(view.handle, outer_background);
+            if !view.label.is_null() {
+                theme::ground::set_outer_bg(view.label, outer_background);
+            }
+            if let Some(editor) = &view.civil_edit {
+                if let Some(chooser) = editor.chooser {
+                    theme::ground::set_outer_bg(chooser, outer_background);
+                }
+                if !editor.note.is_null() {
+                    theme::ground::set_outer_bg(editor.note, outer_background);
+                }
+            }
+            if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status()) {
+                theme::ground::set_outer_bg(status, outer_background);
+            }
             if view.kind == Control::Panel {
                 let (surface, border, radius) = panel_style(node);
                 let panel = self.palette.panel(background, surface, border, radius);
@@ -214,6 +244,12 @@ impl Surface {
                 let severity = InfoBarSeverity::parse(node.attr("severity"));
                 let colors = self.palette.info_bar(severity, background);
                 let fill_brush = self.brushes.get(colors.fill);
+                if let Some(btn) = bar.action {
+                    theme::ground::set_outer_bg(btn, colors.fill);
+                }
+                if let Some(btn) = bar.dismiss {
+                    theme::ground::set_outer_bg(btn, colors.fill);
+                }
                 bar.style(&self.palette, colors, fill_brush);
             } else if let Some(expander) = &mut view.expander {
                 let colors = self.palette.expander(background);
@@ -222,6 +258,7 @@ impl Surface {
                     .as_ref()
                     .and_then(|app| app.get(FontRole::Caption))
                     .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
+                theme::ground::set_outer_bg(expander.body_bg, outer_background);
                 expander.style(view.handle, colors, self.fonts.body_strong(), caption_font);
                 background = colors.fill;
                 view.surface_color = Some(background);
@@ -259,6 +296,8 @@ impl Surface {
             let chrome_brush = self.brushes.get(background);
             if let Some(search) = &mut view.search_box {
                 let search_colors = self.palette.search_box(background);
+                theme::ground::set_outer_bg(search.frame, outer_background);
+                theme::ground::set_outer_bg(search.clear, search_colors.fill);
                 search.style(&self.palette, search_colors, brush);
             }
             apply_colors(
@@ -409,6 +448,7 @@ impl Surface {
         self.content = wrapper.content;
         self.set_appearance(appearance)?;
         self.backdrop = wrapper.backdrop;
+        crate::win32::set_layered_parent(self.window, self.palette.ground().is_some());
         self.taskbar_progress = wrapper.taskbar_progress;
         self.sync_status(wrapper.status)?;
         let doomed: Vec<Key> = self
@@ -493,6 +533,7 @@ impl Surface {
         };
         let (restyle, font_relayout) = self.set_appearance(appearance)?;
         self.backdrop = wrapper.backdrop;
+        crate::win32::set_layered_parent(self.window, self.palette.ground().is_some());
         self.taskbar_progress = wrapper.taskbar_progress;
         let status = self.sync_status(wrapper.status)?;
         let doomed: Vec<Key> = changes
@@ -532,6 +573,7 @@ impl Surface {
         // What changed below each mounted collection, so it reads only the
         // rows those nodes belong to (data-1).
         let mut deltas: BTreeMap<Key, Delta> = BTreeMap::new();
+        let mut target_cache = TargetCache::default();
         let parents = changes.structure.iter().map(|key| (key, true));
         for (key, restructured) in changes
             .changed
@@ -540,7 +582,8 @@ impl Surface {
             .chain(parents)
         {
             if owns(key)
-                && let Some((target, tab_owner)) = self.sync_target(tree, *key)
+                && let Some((target, tab_owner)) =
+                    self.sync_target_cached(tree, *key, &mut target_cache)
             {
                 targets.insert(target, tab_owner);
                 if self.views.get(&target).is_some_and(View::is_collection) {
@@ -557,7 +600,7 @@ impl Surface {
         // went by those nodes alone, instead of flattening every item.
         for key in &changes.moved {
             if owns(key)
-                && let Some((target, _)) = self.sync_target(tree, *key)
+                && let Some((target, _)) = self.sync_target_cached(tree, *key, &mut target_cache)
                 && let Some(delta) = deltas.get_mut(&target)
             {
                 delta.moved.push(*key);
@@ -581,7 +624,10 @@ impl Surface {
                         pictures.insert(at);
                     }
                     Some(Control::ShaderView) => {
-                        if let Some((target, tab_owner)) = self.sync_target(tree, at) {
+                        let mut cache = TargetCache::default();
+                        if let Some((target, tab_owner)) =
+                            self.sync_target_cached(tree, at, &mut cache)
+                        {
                             targets.insert(target, tab_owner);
                         }
                     }
@@ -945,60 +991,126 @@ impl Surface {
     /// from the content root would reach it: a text is read by its parent,
     /// and a node inside a list, tree, option list, toolbar, grid or shader
     /// by that control. `None` when the walk never reaches `key`, such as a
-    /// window declaration or a dialog's content. O(depth).
-    fn sync_target(&self, tree: &Tree, key: Key) -> Option<(Key, Option<Key>)> {
-        let mut path = vec![key];
+    /// window declaration or a dialog's content. O(depth), memoized across a
+    /// batch so thousands of cells inside one collection resolve in O(1).
+    fn sync_target_cached(
+        &self,
+        tree: &Tree,
+        key: Key,
+        cache: &mut TargetCache,
+    ) -> Option<(Key, Option<Key>)> {
+        // Fast path: check cached parent state before walking to content root.
+        if key != self.content
+            && let Some(parent) = tree.parent(key)
+            && let Some(&parent_state) = cache.parents.get(&parent)
+        {
+            return match parent_state {
+                ParentTarget::Skip => None,
+                ParentTarget::Owned(target, tab_owner) => {
+                    if matches!(tree.node(key).kind, Kind::Element(_)) {
+                        cache.parents.insert(key, parent_state);
+                    }
+                    Some((target, tab_owner))
+                }
+                ParentTarget::Open(tab_owner) => {
+                    let node = tree.node(key);
+                    match &node.kind {
+                        Kind::Element(tag) if tag == "ui-dialog" => {
+                            cache.parents.insert(key, ParentTarget::Skip);
+                            None
+                        }
+                        Kind::Element(tag) => {
+                            match Control::from_tag(tag).ok().flatten() {
+                                Some(Control::Tabs) => {
+                                    // Tabs routes its tab_panel child differently from its choices,
+                                    // so leave it out of `cache.parents` and fall back when queried.
+                                }
+                                Some(kind) if kind.owns_subtree() => {
+                                    cache
+                                        .parents
+                                        .insert(key, ParentTarget::Owned(key, tab_owner));
+                                }
+                                _ => {
+                                    cache.parents.insert(key, ParentTarget::Open(tab_owner));
+                                }
+                            }
+                            Some((key, tab_owner))
+                        }
+                        _ => Some((parent, tab_owner)),
+                    }
+                }
+            };
+        }
+        cache.path.clear();
+        cache.path.push(key);
         let mut at = key;
         while at != self.content {
             at = tree.parent(at)?;
-            path.push(at);
+            cache.path.push(at);
         }
         let mut tab_owner = None;
         let mut parent_owner = None;
-        for index in (0..path.len()).rev() {
-            let at = path[index];
+        let len = cache.path.len();
+        for index in (0..len).rev() {
+            let at = cache.path[index];
             let node = tree.node(at);
             let Kind::Element(tag) = &node.kind else {
                 // Text and comments sit only below elements.
-                return path.get(index + 1).map(|&parent| (parent, parent_owner));
+                return cache
+                    .path
+                    .get(index + 1)
+                    .map(|&parent| (parent, parent_owner));
             };
             if tag == "ui-dialog" {
+                cache.parents.insert(at, ParentTarget::Skip);
                 return None;
             }
             if index == 0 {
+                match Control::from_tag(tag).ok().flatten() {
+                    Some(Control::Tabs) => {}
+                    Some(kind) if kind.owns_subtree() => {
+                        cache.parents.insert(at, ParentTarget::Owned(at, tab_owner));
+                    }
+                    _ => {
+                        cache.parents.insert(at, ParentTarget::Open(tab_owner));
+                    }
+                }
                 return Some((at, tab_owner));
             }
-            let next = path[index - 1];
+            let next = cache.path[index - 1];
             parent_owner = tab_owner;
             match Control::from_tag(tag).ok().flatten() {
                 Some(Control::Tabs) if tab_panel(tree, node) == Some(next) => {
                     tab_owner = Some(at);
                 }
                 Some(kind) if kind.owns_subtree() => {
+                    if kind != Control::Tabs {
+                        cache.parents.insert(at, ParentTarget::Owned(at, tab_owner));
+                    }
+                    for &desc in &cache.path[..index] {
+                        if matches!(tree.node(desc).kind, Kind::Element(_)) {
+                            cache
+                                .parents
+                                .insert(desc, ParentTarget::Owned(at, tab_owner));
+                        }
+                    }
                     return Some((at, tab_owner));
                 }
-                _ => {}
+                _ => {
+                    cache.parents.insert(at, ParentTarget::Open(tab_owner));
+                }
             }
         }
         None
     }
+
     /// A fingerprint of everything layout reads about `key`: its item,
     /// whether it stretches in a row, and whether it shows.
     fn print(&self, tree: &Tree, key: Key) -> u64 {
         use std::hash::{Hash, Hasher};
-        struct Writer<'a>(&'a mut std::collections::hash_map::DefaultHasher);
-        impl std::fmt::Write for Writer<'_> {
-            fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                self.0.write(text.as_bytes());
-                Ok(())
-            }
-        }
         let nodes = self.nodes(tree);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let _ = std::fmt::Write::write_fmt(
-            &mut Writer(&mut hasher),
-            format_args!("{:?}", nodes.item(key)),
-        );
+        nodes.item(key).hash(&mut hasher);
         nodes.flex(key).hash(&mut hasher);
         if let Some(view) = self.views.get(&key) {
             view.progress.visible().hash(&mut hasher);
@@ -1106,13 +1218,37 @@ impl Surface {
                         .as_ref()
                         .and_then(|app| app.get(FontRole::Caption))
                         .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
-                    let view = View::new(
+                    let initial_text_font = match kind {
+                        Control::Text => {
+                            let role = FontRole::read(node.attr("text-style").unwrap_or(""));
+                            let typeface = Typeface::read(node);
+                            if typeface.is_none() && self.ui_fonts.is_none() {
+                                Some(self.fonts.get(role))
+                            } else {
+                                // `rebuild_text_font` immediately selects the packaged font below;
+                                // skip sending a throwaway `WM_SETFONT(Body)` during `CreateWindowExW`.
+                                Some(null_mut())
+                            }
+                        }
+                        Control::Icon => {
+                            let icon_size = number(node, "size", 16).clamp(8, 256) as u16;
+                            Some(self.fonts.icon(icon_size).unwrap_or(null_mut()))
+                        }
+                        _ => None,
+                    };
+                    let mut view = View::new(
                         parent,
                         self.font,
                         self.fonts.body_strong(),
                         caption_font,
                         kind,
+                        initial_text_font,
                     )?;
+                    if kind == Control::Text
+                        && initial_text_font.is_some_and(|font| !font.is_null())
+                    {
+                        view.font_role = FontRole::read(node.attr("text-style").unwrap_or(""));
+                    }
                     self.handles.insert(view.handle as usize, key);
                     if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser)
                     {

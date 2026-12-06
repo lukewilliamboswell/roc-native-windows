@@ -562,9 +562,23 @@ impl View {
         strong_font: HFONT,
         caption_font: HFONT,
         kind: Control,
+        initial_text_font: Option<HFONT>,
     ) -> Result<Self> {
-        let initial_font = if kind == Control::Badge {
+        let initial_font = if let Some(override_font) = initial_text_font {
+            override_font
+        } else if kind == Control::Badge {
             caption_font
+        } else if matches!(
+            kind,
+            Control::Panel
+                | Control::Divider
+                | Control::Image
+                | Control::ShaderView
+                | Control::ProgressBar
+                | Control::Slider
+        ) {
+            // None of these custom-painted or non-text controls read WM_GETFONT.
+            null_mut()
         } else {
             font
         };
@@ -725,15 +739,19 @@ impl View {
         // SAFETY: Both `self.handle` and `parent` are live HWNDs on this UI thread.
         unsafe {
             SetParent(self.handle, parent);
+            theme::ground::reparented(self.handle, parent);
             if !self.label.is_null() {
                 SetParent(self.label, parent);
+                theme::ground::reparented(self.label, parent);
             }
             if let Some(editor) = &self.civil_edit {
                 if let Some(chooser) = editor.chooser {
                     SetParent(chooser, parent);
+                    theme::ground::reparented(chooser, parent);
                 }
                 if !editor.note.is_null() {
                     SetParent(editor.note, parent);
+                    theme::ground::reparented(editor.note, parent);
                 }
             }
         }

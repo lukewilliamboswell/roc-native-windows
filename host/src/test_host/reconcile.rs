@@ -1199,3 +1199,44 @@ fn mounting_large_combo_box_does_not_paint_inside_sync() {
     });
     work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 2)]);
 }
+
+// perf: mounting styled texts, icons, and non-text custom-painted controls
+// sends at most one WM_SETFONT per text/icon (directly with its target font
+// instead of default body font followed by an immediate style font) and zero
+// WM_SETFONT calls for panels, dividers, progress bars, and unlabeled sliders.
+#[test]
+fn mounting_styled_text_icons_and_panels_avoids_redundant_set_font() {
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(10, CONTENT, 0, "ui-vstack");
+    });
+    host.resync();
+    let work = host.apply(|c| {
+        c.element(20, 10, 0, "ui-panel")
+            .attr(20, "surface", Some("elevated"))
+            .element(21, 10, 0, "ui-divider")
+            .element(22, 10, 0, "ui-progress-bar")
+            .attr(22, "value", Some("50"))
+            .attr(22, "label-visibility", Some("accessible-only"))
+            .element(23, 10, 0, "ui-slider")
+            .attr(23, "value", Some("25"))
+            .element(30, 10, 0, "ui-text")
+            .attr(30, "text-style", Some("heading"))
+            .text(31, 30, 0, "Heading")
+            .element(32, 10, 0, "ui-text")
+            .attr(32, "text-style", Some("title"))
+            .text(33, 32, 0, "Title")
+            .element(34, 10, 0, "ui-text")
+            .attr(34, "text-style", Some("caption"))
+            .text(35, 34, 0, "Caption")
+            .element(36, 10, 0, "ui-text")
+            .attr(36, "text-style", Some("monospace"))
+            .text(37, 36, 0, "Mono")
+            .element(40, 10, 0, "ui-icon")
+            .attr(40, "glyph", Some("check"))
+            .attr(40, "size", Some("16"))
+            .element(41, 10, 0, "ui-icon")
+            .attr(41, "glyph", Some("info"))
+            .attr(41, "size", Some("24"));
+    });
+    work.at_most(&[(Op::SetFont, 6)]);
+}

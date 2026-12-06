@@ -356,15 +356,22 @@ fn read_row(
         item_key(tree.node(key))?.into()
     };
     let mut cells = vec![None; columns.len()];
-    for (cell, tag) in elements(tree, key) {
+    for (expected, (cell, tag)) in elements(tree, key).enumerate() {
         if tag != cell_tag {
             return Err(format!("report row {key_value:?} contains {tag}"));
         }
         let cell_node = tree.node(cell);
         let column = item_key(cell_node)?;
-        let &index = by_key
-            .get(column)
-            .ok_or_else(|| format!("report row {key_value:?} names unknown column {column:?}"))?;
+        let index = if columns
+            .get(expected)
+            .is_some_and(|col| col.key.as_str() == column)
+        {
+            expected
+        } else {
+            *by_key.get(column).ok_or_else(|| {
+                format!("report row {key_value:?} names unknown column {column:?}")
+            })?
+        };
         let style = CellStyle {
             tone: CellTone::parse(cell_node.attr("cell-tone")),
             pill: cell_node.attr("cell-presentation") == Some("pill"),
@@ -422,12 +429,31 @@ fn item_key(node: &Node) -> Result<&str> {
 fn caption(tree: &Tree, key: Key) -> Result<String> {
     #[cfg(windows)]
     crate::work::count(crate::work::Op::ListRead);
-    if elements(tree, key).next().is_some() {
-        return Err("report headings and cells hold text only".into());
+    let children = &tree.node(key).children;
+    if children.len() == 1
+        && let Some(&first) = children.first()
+    {
+        let child = tree.node(first);
+        if matches!(child.kind, Kind::Text) {
+            if child.text.contains('\0') {
+                return Err("report text contains a NUL".into());
+            }
+            return Ok(child.text.clone());
+        }
     }
-    let text = tree.caption(key);
-    if text.contains('\0') {
-        return Err("report text contains a NUL".into());
+    let mut text = String::new();
+    for &child_key in children {
+        let child = tree.node(child_key);
+        match child.kind {
+            Kind::Element(_) => return Err("report headings and cells hold text only".into()),
+            Kind::Text => {
+                if child.text.contains('\0') {
+                    return Err("report text contains a NUL".into());
+                }
+                text.push_str(&child.text);
+            }
+            Kind::Comment => {}
+        }
     }
     Ok(text)
 }
@@ -1108,6 +1134,7 @@ mod native {
                 .iter()
                 .map(|&key| (key, true))
                 .chain(delta.changed.iter().map(|&key| (key, false)));
+            let mut last_top: Option<Key> = None;
             for (key, structure) in keys {
                 if key == root {
                     restructured |= structure;
@@ -1116,6 +1143,10 @@ mod native {
                 let Some(top) = child_of(tree, root, key) else {
                     return Ok(None);
                 };
+                if last_top == Some(top) {
+                    continue;
+                }
+                last_top = Some(top);
                 if self.items.column_mounts.contains(&top) {
                     return Ok(None);
                 }
@@ -1479,22 +1510,18 @@ mod native {
                 if !held {
                     crate::native::set_redraw(hwnd, false);
                 }
-                if desired.rows.len() > old_len {
-                    // SAFETY: Pre-allocate ListView storage for the target row count.
-                    unsafe {
-                        SendMessageW(
-                            hwnd,
-                            LVM_SETITEMCOUNT,
-                            desired.rows.len(),
-                            LVSICF_NOINVALIDATEALL as isize,
-                        );
-                    }
+                if !has_clear && desired.rows.len() > old_len {
+                    preallocate_items(hwnd, desired.rows.len());
                 }
             }
+            let mut wide_buf = Vec::new();
             for change in &plan {
                 match *change {
                     Change::Clear => {
                         native_ok(send(hwnd, LVM_DELETEALLITEMS, 0, 0), "clear the report")?;
+                        if desired.rows.len() > 8 {
+                            preallocate_items(hwnd, desired.rows.len());
+                        }
                         self.measured.rows.clear();
                         for counts in &mut self.measured.columns {
                             counts.clear();
@@ -1511,7 +1538,7 @@ mod native {
                     }
                     Change::Insert(index) => {
                         let row = &desired.rows[index];
-                        insert(hwnd, index, row)?;
+                        insert(hwnd, index, row, &mut wide_buf)?;
                         if incremental && !bulk_measure {
                             let widths = measure.row(&desired.columns, row, dpi)?;
                             self.measured.count(&widths);
@@ -1520,7 +1547,7 @@ mod native {
                     }
                     Change::Cell { row, column } => {
                         let text = &desired.rows[row].cells[column];
-                        set_cell(hwnd, row, column, text)?;
+                        set_cell(hwnd, row, column, text, &mut wide_buf)?;
                         if incremental
                             && (!bulk_measure || !(start..start + inserted).contains(&row))
                             && desired.columns[column].width.is_auto()
@@ -2001,12 +2028,33 @@ mod native {
         }
     }
 
-    fn insert(hwnd: HWND, index: usize, row: &Row) -> Result<()> {
-        let mut title = wide(&row.cells[0]);
+    fn preallocate_items(hwnd: HWND, count: usize) {
+        // SAFETY: Pre-allocate ListView item array without invalidating or scrolling.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                LVM_SETITEMCOUNT,
+                count,
+                (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize,
+            );
+        }
+    }
+
+    fn encode_wide(buf: &mut Vec<u16>, text: &str) {
+        buf.clear();
+        buf.extend(
+            text.encode_utf16()
+                .map(|word| if word == 0 { 0xfffd } else { word }),
+        );
+        buf.push(0);
+    }
+
+    fn insert(hwnd: HWND, index: usize, row: &Row, buf: &mut Vec<u16>) -> Result<()> {
+        encode_wide(buf, &row.cells[0]);
         let mut item = LVITEMW {
             mask: LVIF_TEXT,
             iItem: index as i32,
-            pszText: title.as_mut_ptr(),
+            pszText: buf.as_mut_ptr(),
             ..LVITEMW::default()
         };
         if send(hwnd, LVM_INSERTITEMW, 0, addr_of(&mut item)) != index as isize {
@@ -2015,17 +2063,23 @@ mod native {
         // A new item's subitems start empty.
         for (column, text) in row.cells.iter().enumerate().skip(1) {
             if !text.is_empty() {
-                set_cell(hwnd, index, column, text)?;
+                set_cell(hwnd, index, column, text, buf)?;
             }
         }
         Ok(())
     }
 
-    fn set_cell(hwnd: HWND, row: usize, column: usize, text: &str) -> Result<()> {
-        let mut value = wide(text);
+    fn set_cell(
+        hwnd: HWND,
+        row: usize,
+        column: usize,
+        text: &str,
+        buf: &mut Vec<u16>,
+    ) -> Result<()> {
+        encode_wide(buf, text);
         let mut item = LVITEMW {
             iSubItem: column as i32,
-            pszText: value.as_mut_ptr(),
+            pszText: buf.as_mut_ptr(),
             ..LVITEMW::default()
         };
         native_ok(
