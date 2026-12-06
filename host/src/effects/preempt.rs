@@ -1223,6 +1223,7 @@ pub(crate) fn worker_region_if_init() -> Option<&'static Arc<Region>> {
 
 /// O(1) check whether `ptr` belongs to the worker arena region (or the active
 /// job's custom test region).
+#[cfg(test)]
 #[inline]
 pub(crate) fn region_contains(ptr: *const u8) -> bool {
     if let Some(region) = DEFAULT_REGION.get()
@@ -1311,7 +1312,7 @@ unsafe extern "system" fn tier1_apc_routine(data_ptr: usize) {
 
     // Resumed by scheduler: lower depth with the `want` re-check before returning
     // to the kernel, which restores the full interrupted context (including YMM).
-    enter_roc_for_slot(slot);
+    enter_roc_for_slot(slot, ACTIVE_JOB.get());
 }
 
 /// Tier 3 trampoline entered when the ticker redirected `Rip`/`Rsp` on a suspended
@@ -1400,7 +1401,7 @@ extern "C" fn roc_preempt_tier3_trampoline() -> ! {
     unsafe { SwitchToFiber(sched) };
 
     // Resumed: lower depth with the `want` re-check.
-    enter_roc_for_slot(slot);
+    enter_roc_for_slot(slot, ACTIVE_JOB.get());
 
     let restore = apis
         .rtl_restore_context
@@ -1865,12 +1866,13 @@ struct RunPart {
     pre_reserved_credit: usize,
     host_bytes: usize,
     host_peak: usize,
-    host_ns: u64,
-    max_host_call_ns: u64,
-    max_host_gap_ns: u64,
+    host_ticks: u64,
+    max_host_call_ticks: u64,
+    max_host_gap_ticks: u64,
     last_host_exit_ticks: u64,
     host_stops: u64,
     tail_deliveries: u64,
+    worker_slot: usize,
     crash_message: Option<String>,
     pending_fate: Option<StopCause>,
     /// Set by scheduler when resuming a parked job with newly granted credit.
@@ -2201,6 +2203,7 @@ fn request_gate_bytes(run_ptr: *mut RunPart, needed: usize) -> usize {
 }
 
 /// Allocate from the active job's arena, consulting the gate if local credit runs out.
+#[cfg(test)]
 pub(crate) fn arena_alloc(size: usize, align: usize) -> Result<(*mut u8, usize), ArenaError> {
     let ptr = ACTIVE_JOB.get();
     debug_assert!(!ptr.is_null());
@@ -2223,26 +2226,11 @@ pub(crate) fn arena_try_alloc(size: usize, align: usize) -> Option<(*mut u8, usi
     run.arena.alloc(size, align, &mut credit).ok()
 }
 
-/// Reallocate inside the active job's arena, reserving the whole new block on move (§4.4).
-///
-/// # Safety
-/// `block` must be null or a live allocation in the active job's arena.
-pub(crate) unsafe fn arena_realloc(
-    block: *mut u8,
-    size: usize,
-    align: usize,
-) -> Result<(*mut u8, usize, usize), ArenaError> {
-    let ptr = ACTIVE_JOB.get();
-    debug_assert!(!ptr.is_null());
-    let mut credit = ActiveGateCredit { run_ptr: ptr };
-    // SAFETY: Caller guarantees `block` belongs to this arena.
-    unsafe { (*ptr).arena.realloc(block, size, align, &mut credit) }
-}
-
 /// Free a block in the active job's arena, returning its usable byte size.
 ///
 /// # Safety
 /// `block` must be null or a live allocation in the active job's arena.
+#[cfg(test)]
 pub(crate) unsafe fn arena_dealloc(block: *mut u8) -> usize {
     let ptr = ACTIVE_JOB.get();
     debug_assert!(
@@ -2251,6 +2239,121 @@ pub(crate) unsafe fn arena_dealloc(block: *mut u8) -> usize {
     );
     // SAFETY: Caller guarantees `block` belongs to this arena.
     unsafe { (*ptr).arena.dealloc(block) }
+}
+
+/// Fast path for `roc_alloc` on an active worker fiber.
+///
+/// Returns `None` when not executing inside a worker job fiber so the caller
+/// falls back to the global allocator. Reads TLS (`ACTIVE_JOB`) once and skips
+/// `take_pending_decommitted`/`should_purge` because pure allocations never
+/// free or decommit arena pages.
+#[inline]
+pub(crate) fn try_worker_roc_alloc(size: usize, alignment: usize) -> Option<*mut c_void> {
+    let run_ptr = ACTIVE_JOB.get();
+    if run_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `run_ptr` is the active job's `RunPart` on this worker fiber.
+    let slot = unsafe { (*run_ptr).worker_slot };
+    debug_assert_eq!(slot, current_slot());
+    let ptr = host_call_on_slot::<false, _>(slot, run_ptr, || {
+        let mut credit = ActiveGateCredit { run_ptr };
+        // SAFETY: `run_ptr` is the active job's `RunPart` on this fiber.
+        match unsafe { (*run_ptr).arena.alloc(size, alignment, &mut credit) } {
+            Ok((ptr, usable)) => {
+                if observe::on() {
+                    observe::note_alloc(observe::AllocKind::Alloc, ptr as u64, 0, usable as u64, 0);
+                }
+                ptr.cast()
+            }
+            Err(_) => abandon_active_job(StopCause::OutOfMemory),
+        }
+    });
+    Some(ptr)
+}
+
+/// Fast path for `roc_dealloc` when `ptr` lies inside the active worker job's arena.
+///
+/// Returns `false` when not on a worker fiber or when `ptr` is outside the
+/// active arena region so the caller falls back to the global allocator.
+///
+/// # Safety
+/// If `ptr` lies inside the active job's arena region, it must be a live
+/// allocation belonging to that arena.
+#[inline]
+pub(crate) unsafe fn try_worker_roc_dealloc(ptr: *mut c_void) -> bool {
+    let run_ptr = ACTIVE_JOB.get();
+    if run_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `run_ptr` is the active job's `RunPart` on this worker fiber,
+    // and its `Region` bounds are immutable for the lifetime of the region.
+    if !unsafe { (*run_ptr).arena.region().contains(ptr.cast()) } {
+        return false;
+    }
+    // SAFETY: `run_ptr` is the active job's `RunPart` on this worker fiber.
+    let slot = unsafe { (*run_ptr).worker_slot };
+    debug_assert_eq!(slot, current_slot());
+    host_call_on_slot::<true, _>(slot, run_ptr, || {
+        // SAFETY: Caller guarantees `ptr` is a live block inside this arena.
+        let usable = unsafe { (*run_ptr).arena.dealloc(ptr.cast()) };
+        if observe::on() {
+            observe::note_alloc(observe::AllocKind::Free, ptr as u64, 0, 0, usable as u64);
+        }
+    });
+    true
+}
+
+/// Fast path for `roc_realloc` when `ptr` lies inside the active worker job's arena.
+///
+/// Returns `None` when not on a worker fiber or when `ptr` is outside the
+/// active arena region so the caller falls back to the global allocator.
+///
+/// # Safety
+/// If `ptr` lies inside the active job's arena region, it must be a live
+/// allocation belonging to that arena.
+#[inline]
+pub(crate) unsafe fn try_worker_roc_realloc(
+    ptr: *mut c_void,
+    size: usize,
+    alignment: usize,
+) -> Option<*mut c_void> {
+    let run_ptr = ACTIVE_JOB.get();
+    if run_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `run_ptr` is the active job's `RunPart` on this worker fiber,
+    // and its `Region` bounds are immutable for the lifetime of the region.
+    if !unsafe { (*run_ptr).arena.region().contains(ptr.cast()) } {
+        return None;
+    }
+    // SAFETY: `run_ptr` is the active job's `RunPart` on this worker fiber.
+    let slot = unsafe { (*run_ptr).worker_slot };
+    debug_assert_eq!(slot, current_slot());
+    let new_ptr = host_call_on_slot::<true, _>(slot, run_ptr, || {
+        let mut credit = ActiveGateCredit { run_ptr };
+        // SAFETY: Caller guarantees `ptr` is a live block inside this arena.
+        match unsafe {
+            (*run_ptr)
+                .arena
+                .realloc(ptr.cast(), size, alignment, &mut credit)
+        } {
+            Ok((new_ptr, old_usable, new_usable)) => {
+                if observe::on() {
+                    observe::note_alloc(
+                        observe::AllocKind::Realloc,
+                        new_ptr as u64,
+                        ptr as u64,
+                        new_usable as u64,
+                        old_usable as u64,
+                    );
+                }
+                new_ptr.cast()
+            }
+            Err(_) => abandon_active_job(StopCause::OutOfMemory),
+        }
+    });
+    Some(new_ptr)
 }
 
 /// Abandon the active job immediately (Rule R2: caller MUST own zero host values).
@@ -2307,9 +2410,13 @@ pub(crate) fn enter_roc() {
     if slot == NO_SLOT {
         return;
     }
+    enter_roc_with_slot(slot, ACTIVE_JOB.get());
+}
+
+#[inline]
+fn enter_roc_with_slot(slot: usize, ptr: *mut RunPart) {
     assert_no_owned_values();
     // Spec mode deterministic tail yield (§4.9).
-    let ptr = ACTIVE_JOB.get();
     if !ptr.is_null() {
         // SAFETY: `ptr` is the active job's `RunPart`.
         let yield_now = unsafe { (*ptr).spec_yield_every_tail };
@@ -2324,11 +2431,11 @@ pub(crate) fn enter_roc() {
             yield_to_scheduler(YieldReason::Preempt);
         }
     }
-    enter_roc_for_slot(slot);
+    enter_roc_for_slot(slot, ptr);
 }
 
 #[inline]
-fn enter_roc_for_slot(slot: usize) {
+fn enter_roc_for_slot(slot: usize, ptr: *mut RunPart) {
     let ctrl = &CONTROL_BLOCKS[slot];
     loop {
         ctrl.depth.store(0, Ordering::SeqCst);
@@ -2336,7 +2443,6 @@ fn enter_roc_for_slot(slot: usize) {
             return;
         }
         ctrl.depth.store(1, Ordering::SeqCst);
-        let ptr = ACTIVE_JOB.get();
         if !ptr.is_null() {
             // SAFETY: `ptr` is exclusively accessed by this fiber while running.
             unsafe {
@@ -2361,46 +2467,61 @@ pub(crate) fn host_call<R>(f: impl FnOnce() -> R) -> R {
     if slot == NO_SLOT {
         return f();
     }
+    host_call_on_slot::<true, R>(slot, ACTIVE_JOB.get(), f)
+}
+
+#[inline]
+fn host_call_on_slot<const CHECK_PURGE: bool, R>(
+    slot: usize,
+    run_ptr: *mut RunPart,
+    f: impl FnOnce() -> R,
+) -> R {
+    if slot == NO_SLOT {
+        return f();
+    }
     let ctrl = &CONTROL_BLOCKS[slot];
     let prev = ctrl.depth.fetch_add(1, Ordering::SeqCst);
-    let started = if prev == 0 {
+    let timed = prev == 0 && observe::on();
+    let t0 = if timed {
         let now = work::ticks();
-        let ptr = ACTIVE_JOB.get();
-        if !ptr.is_null() {
-            // SAFETY: `ptr` is the active job's `RunPart`.
-            let run = unsafe { &mut *ptr };
+        if !run_ptr.is_null() {
+            // SAFETY: `run_ptr` is the active job's `RunPart`.
+            let run = unsafe { &mut *run_ptr };
             if run.last_host_exit_ticks != 0 {
-                let gap_ns = ticks_to_ns(now.saturating_sub(run.last_host_exit_ticks));
-                if gap_ns > run.max_host_gap_ns {
-                    run.max_host_gap_ns = gap_ns;
+                let gap = now.saturating_sub(run.last_host_exit_ticks);
+                if gap > run.max_host_gap_ticks {
+                    run.max_host_gap_ticks = gap;
                 }
             }
         }
-        Some(now)
+        now
     } else {
-        None
+        0
     };
     let result = f();
     // Every owned local of `f` has now been dropped!
-    if let Some(t0) = started {
-        let t1 = work::ticks();
-        let elapsed_ns = ticks_to_ns(t1.saturating_sub(t0));
-        let ptr = ACTIVE_JOB.get();
-        if !ptr.is_null() {
-            // SAFETY: `ptr` is the active job's `RunPart`.
-            let run = unsafe { &mut *ptr };
-            run.host_ns = run.host_ns.saturating_add(elapsed_ns);
-            if elapsed_ns > run.max_host_call_ns {
-                run.max_host_call_ns = elapsed_ns;
+    if prev == 0 {
+        if !run_ptr.is_null() {
+            // SAFETY: `run_ptr` is the active job's `RunPart`.
+            let run = unsafe { &mut *run_ptr };
+            if timed {
+                let t1 = work::ticks();
+                let elapsed = t1.saturating_sub(t0);
+                run.host_ticks = run.host_ticks.saturating_add(elapsed);
+                if elapsed > run.max_host_call_ticks {
+                    run.max_host_call_ticks = elapsed;
+                }
+                run.last_host_exit_ticks = t1;
             }
-            run.last_host_exit_ticks = t1;
-            // Flush inline decommits or excess free pages at the outermost tail (§4.5).
-            let mut decommitted = run.arena.take_pending_decommitted();
-            if run.arena.should_purge() {
-                decommitted = decommitted.saturating_add(run.arena.purge_free_pages());
-            }
-            if decommitted > 0 {
-                run.gate.note_decommit(run.job_id, decommitted);
+            if CHECK_PURGE {
+                // Flush inline decommits or excess free pages at the outermost tail (§4.5).
+                let mut decommitted = run.arena.take_pending_decommitted();
+                if run.arena.should_purge() {
+                    decommitted = decommitted.saturating_add(run.arena.purge_free_pages());
+                }
+                if decommitted > 0 {
+                    run.gate.note_decommit(run.job_id, decommitted);
+                }
             }
             if let Some(cause) = run.pending_fate.take() {
                 abandon_active_job(cause);
@@ -2410,7 +2531,7 @@ pub(crate) fn host_call<R>(f: impl FnOnce() -> R) -> R {
                 ctrl.want.store(true, Ordering::SeqCst);
             }
         }
-        enter_roc();
+        enter_roc_with_slot(slot, run_ptr);
     } else {
         ctrl.depth.fetch_sub(1, Ordering::SeqCst);
     }
@@ -2706,12 +2827,13 @@ impl WorkerPool {
             pre_reserved_credit: 0,
             host_bytes: 0,
             host_peak: 0,
-            host_ns: 0,
-            max_host_call_ns: 0,
-            max_host_gap_ns: 0,
+            host_ticks: 0,
+            max_host_call_ticks: 0,
+            max_host_gap_ticks: 0,
             last_host_exit_ticks: 0,
             host_stops: 0,
             tail_deliveries: 0,
+            worker_slot: NO_SLOT,
             crash_message: None,
             pending_fate: None,
             park_grant: 0,
@@ -3511,6 +3633,7 @@ fn worker_thread_main(
             // than inheriting a stale `Completed` value!
             // SAFETY: `run_ptr` is live and exclusively owned while Running.
             let save_ptr = unsafe {
+                (*run_ptr).worker_slot = slot;
                 (*run_ptr).yield_reason = YieldReason::Preempt;
                 (&mut *(*run_ptr).xstate_save) as *mut XStateSave
             };
@@ -3577,9 +3700,9 @@ fn worker_thread_main(
                 (
                     r.yield_reason,
                     r.last_stack_bytes,
-                    r.host_ns,
-                    r.max_host_call_ns,
-                    r.max_host_gap_ns,
+                    ticks_to_ns(r.host_ticks),
+                    ticks_to_ns(r.max_host_call_ticks),
+                    ticks_to_ns(r.max_host_gap_ticks),
                     r.host_stops,
                     r.tail_deliveries,
                 )
@@ -4606,5 +4729,126 @@ mod tests {
             .wait_timeout(Duration::from_secs(2))
             .expect("resumed job");
         assert_eq!(stats.outcome, Some(JobOutcome::Ok));
+    }
+
+    #[test]
+    fn host_call_skips_timing_when_observe_off_and_records_ticks_when_observe_on() {
+        let _session = crate::observe::tests::session_lock();
+        assert!(!observe::on());
+        let pool = test_pool(1, Some(PreemptTier::Tier1ApcContext));
+
+        // 1. With observatory off, `host_call` skips per-call QPC timing.
+        let unobs = pool.submit(
+            (),
+            FnBody(|| {
+                enter_roc();
+                for _ in 0..4 {
+                    host_call(|| {
+                        std::thread::sleep(Duration::from_millis(1));
+                    });
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }),
+            None,
+            Arc::new(BudgetGate::new(None)),
+        );
+        let unobs_stats = unobs.wait_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(unobs_stats.outcome, Some(JobOutcome::Ok));
+        assert_eq!(unobs_stats.host_ns, 0);
+        assert_eq!(unobs_stats.max_host_call_ns, 0);
+        assert_eq!(unobs_stats.max_host_gap_ns, 0);
+
+        // 2. With observatory on, raw ticks accumulate and convert once at slice exit.
+        if crate::observe::sqlite::available().is_err() {
+            return;
+        }
+        let dir = crate::observe::tests::Scratch::new("host-call-ticks");
+        let path = dir.join("capture.db");
+        observe::start(observe::Config::new(path, observe::Detail::Summary)).unwrap();
+
+        let obs = pool.submit(
+            (),
+            FnBody(|| {
+                enter_roc();
+                for _ in 0..3 {
+                    host_call(|| {
+                        std::thread::sleep(Duration::from_millis(2));
+                    });
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }),
+            None,
+            Arc::new(BudgetGate::new(None)),
+        );
+        let obs_stats = obs.wait_timeout(Duration::from_secs(2)).unwrap();
+        observe::stop(observe::Ending::Normal);
+
+        assert_eq!(obs_stats.outcome, Some(JobOutcome::Ok));
+        assert!(
+            obs_stats.host_ns >= 3_000_000,
+            "expected host_ns >= 3ms, got {}",
+            obs_stats.host_ns
+        );
+        assert!(
+            obs_stats.max_host_call_ns >= 1_000_000,
+            "expected max_host_call_ns >= 1ms, got {}",
+            obs_stats.max_host_call_ns
+        );
+        assert!(
+            obs_stats.max_host_gap_ns >= 1_000_000,
+            "expected max_host_gap_ns >= 1ms, got {}",
+            obs_stats.max_host_gap_ns
+        );
+    }
+
+    #[test]
+    fn worker_roc_alloc_realloc_dealloc_fast_path_preserves_purge_and_stop_invariants() {
+        let pool = test_pool(1, Some(PreemptTier::Tier1ApcContext));
+        let gate = Arc::new(BudgetGate::new(None));
+        let charged_after_purge = Arc::new(AtomicUsize::new(usize::MAX));
+        let charged_after_purge_t = Arc::clone(&charged_after_purge);
+        let gate_t = Arc::clone(&gate);
+
+        let job = pool.submit(
+            (),
+            FnBody(move || {
+                enter_roc();
+                // Pure allocs go through `try_worker_roc_alloc` (`CHECK_PURGE = false`).
+                let mut ptrs = Vec::with_capacity(24);
+                for _ in 0..24 {
+                    let p = try_worker_roc_alloc(64 << 10, 16).expect("worker arena alloc");
+                    // SAFETY: `p` is a live 64 KiB block in the active arena.
+                    unsafe { p.cast::<u8>().write_bytes(0xCD, 64 << 10) };
+                    ptrs.push(p);
+                }
+                // Realloc grows a block cleanly and preserves its bytes.
+                let grown = unsafe { try_worker_roc_realloc(ptrs[0], 128 << 10, 16) }
+                    .expect("worker arena realloc");
+                // SAFETY: First 64 KiB must preserve the written pattern.
+                let preserved = unsafe { std::slice::from_raw_parts(grown.cast::<u8>(), 64 << 10) };
+                assert!(preserved.iter().all(|&b| b == 0xCD));
+                ptrs[0] = grown;
+
+                // Freeing > 1 MiB of medium blocks triggers `CHECK_PURGE = true` tail purge
+                // inside `try_worker_roc_dealloc` and credits the gate via `note_decommit`.
+                let peak_charged = gate_t.charged();
+                for p in ptrs.drain(..) {
+                    // SAFETY: Live worker arena block.
+                    assert!(unsafe { try_worker_roc_dealloc(p) });
+                }
+                let after = gate_t.charged();
+                assert!(
+                    after < peak_charged,
+                    "expected dealloc tail purge to reduce gate charge ({peak_charged} -> {after})"
+                );
+                charged_after_purge_t.store(after, Ordering::Release);
+            }),
+            None,
+            Arc::clone(&gate) as Arc<dyn GateHook>,
+        );
+
+        let stats = job.wait_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(stats.outcome, Some(JobOutcome::Ok));
+        assert!(charged_after_purge.load(Ordering::Acquire) < (1 << 20));
     }
 }

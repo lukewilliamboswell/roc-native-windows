@@ -1137,8 +1137,13 @@ impl Arena {
 
     /// Take any bytes decommitted inline (e.g. during large-block shrinks) so
     /// the scheduler can lower `charged` under lock.
+    #[inline]
     pub(crate) fn take_pending_decommitted(&mut self) -> usize {
-        std::mem::take(&mut self.pending_decommitted)
+        let pending = self.pending_decommitted;
+        if pending != 0 {
+            self.pending_decommitted = 0;
+        }
+        pending
     }
 
     /// Whether free committed pages exceed `max(1 MiB, 12.5% of usable live)`.

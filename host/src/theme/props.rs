@@ -4,16 +4,6 @@ use super::*;
 
 const BRUSH: PCWSTR = w!("RocWindows.ThemeBrush");
 const COLORS: PCWSTR = w!("RocWindows.ThemeColors");
-const SWITCH: PCWSTR = w!("RocWindows.SwitchColors");
-const SELECTION: PCWSTR = w!("RocWindows.Selection");
-const SELECTION_MUTED: PCWSTR = w!("RocWindows.SelectionMuted");
-const BUTTON: PCWSTR = w!("RocWindows.Button");
-const BUTTON_STATES: PCWSTR = w!("RocWindows.ButtonStates");
-const BUTTON_BORDER: PCWSTR = w!("RocWindows.ButtonBorder");
-const FACE: PCWSTR = w!("RocWindows.DisabledFace");
-const FACE_BORDER: PCWSTR = w!("RocWindows.DisabledBorder");
-const RANGE: PCWSTR = w!("RocWindows.Range");
-const RANGE_THUMB: PCWSTR = w!("RocWindows.RangeThumb");
 const HEADER: PCWSTR = w!("RocWindows.Header");
 const HEADER_LINE: PCWSTR = w!("RocWindows.HeaderLine");
 pub(super) const CAPTION: PCWSTR = w!("RocWindows.Caption");
@@ -21,27 +11,8 @@ pub(super) const BORDER_CORNERS: PCWSTR = w!("RocWindows.BorderCorners");
 const STATUS_CLASS: &str = "msctls_statusbar32";
 const TAB_CLASS: &str = "SysTabControl32";
 const BUTTON_CLASS: &str = "Button";
-const ALL_PROPS: [PCWSTR; 16] = [
-    BRUSH,
-    COLORS,
-    SWITCH,
-    SELECTION,
-    SELECTION_MUTED,
-    BUTTON,
-    BUTTON_STATES,
-    BUTTON_BORDER,
-    FACE,
-    FACE_BORDER,
-    RANGE,
-    RANGE_THUMB,
-    HEADER,
-    HEADER_LINE,
-    CAPTION,
-    BORDER_CORNERS,
-];
+const ALL_PROPS: [PCWSTR; 6] = [BRUSH, COLORS, HEADER, HEADER_LINE, CAPTION, BORDER_CORNERS];
 const RTL_FLAG: usize = 1;
-const BORDER_FLAG: usize = 2;
-const BOTTOM_BORDER_FLAG: usize = 4;
 
 /// Remove every window property installed by `theme` before HWND destruction.
 pub(crate) fn clear_props(hwnd: HWND) {
@@ -102,6 +73,18 @@ pub(crate) fn clear_props(hwnd: HWND) {
     ICON_BUTTONS.with(|map| {
         map.borrow_mut().remove(&key);
     });
+    SWITCHES.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    SELECTIONS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    BUTTONS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    RANGES.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
     // SAFETY: RemovePropW tolerates absent properties on live HWNDs.
     unsafe {
         for prop in ALL_PROPS {
@@ -137,14 +120,20 @@ pub(crate) fn set_colors(
     // SAFETY: The HWND is live; the properties hold plain values, and the
     // surface keeps the brush alive while any of its controls reference it.
     unsafe {
-        let changed = !std::ptr::eq(GetPropW(hwnd, BRUSH), brush)
-            || GetPropW(hwnd, COLORS) as usize != packed;
-        if !changed {
+        let prev_brush = GetPropW(hwnd, BRUSH);
+        let prev_colors = GetPropW(hwnd, COLORS);
+        let brush_changed = !std::ptr::eq(prev_brush, brush);
+        let colors_changed = prev_colors as usize != packed;
+        if !brush_changed && !colors_changed {
             return;
         }
-        let first = GetPropW(hwnd, COLORS).is_null();
-        crate::native::set_prop(hwnd, BRUSH, brush as _);
-        crate::native::set_prop(hwnd, COLORS, packed as _);
+        let first = prev_colors.is_null();
+        if brush_changed {
+            crate::native::set_prop(hwnd, BRUSH, brush as _);
+        }
+        if colors_changed {
+            crate::native::set_prop(hwnd, COLORS, packed as _);
+        }
         if !first {
             // Repaint only what changed. Windows and dialogs paint their
             // background in WM_ERASEBKGND; controls paint opaquely.
@@ -204,7 +193,7 @@ pub(super) fn inherited_colors(hwnd: HWND) -> Option<Colors> {
 
 /// The accent fill and outline a toggle switch paints with, plus how it
 /// lays out. Contrast themes take system colors at paint time.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Switch {
     pub(super) on: COLORREF,
     pub(super) off: COLORREF,
@@ -212,33 +201,51 @@ pub(super) struct Switch {
     pub(super) rtl: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ButtonConfig {
+    button: Option<ButtonPalette>,
+    disabled: Option<ButtonFace>,
+    rtl: bool,
+}
+
+thread_local! {
+    static SWITCHES: std::cell::RefCell<std::collections::HashMap<usize, Switch>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static SELECTIONS: std::cell::RefCell<std::collections::HashMap<usize, Selection>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static BUTTONS: std::cell::RefCell<std::collections::HashMap<usize, ButtonConfig>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static RANGES: std::cell::RefCell<std::collections::HashMap<usize, RangeColors>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Mark a check box as a toggle switch and record its colors for the
 /// background it sits on.
 pub(crate) fn set_switch(hwnd: HWND, palette: &Palette, background: COLORREF) {
     let colors = palette.switch(background);
-    let packed = (colors.on as usize & 0xff_ffff)
-        | ((colors.off as usize & 0xff_ffff) << 24)
-        | (usize::from(palette.high_contrast()) << 48)
-        | (1 << 49)
-        | (usize::from(palette.rtl()) << 50);
-    // SAFETY: The HWND is live and the property holds a plain value.
-    let changed = unsafe { GetPropW(hwnd, SWITCH) } as usize != packed;
+    let next = Switch {
+        on: colors.on,
+        off: colors.off,
+        high_contrast: palette.high_contrast(),
+        rtl: palette.rtl(),
+    };
+    let changed = SWITCHES.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.get(&(hwnd as usize)) == Some(&next) {
+            false
+        } else {
+            map.insert(hwnd as usize, next);
+            true
+        }
+    });
     if changed {
         motion::cleanup(hwnd);
-        crate::native::set_prop(hwnd, SWITCH, packed as _);
         crate::native::invalidate(hwnd, false);
     }
 }
 
 pub(super) fn switch_colors(hwnd: HWND) -> Option<Switch> {
-    // SAFETY: GetPropW only reads values set by set_switch.
-    let packed = unsafe { GetPropW(hwnd, SWITCH) } as usize;
-    (packed & (1 << 49) != 0).then_some(Switch {
-        on: (packed & 0xff_ffff) as u32,
-        off: ((packed >> 24) & 0xff_ffff) as u32,
-        high_contrast: packed & (1 << 48) != 0,
-        rtl: packed & (1 << 50) != 0,
-    })
+    SWITCHES.with(|map| map.borrow().get(&(hwnd as usize)).copied())
 }
 
 /// The control classes the painters treat differently.
@@ -351,30 +358,22 @@ fn repaint_if(hwnd: HWND, changed: bool) {
 /// Draw a list's, tree's, grid's or dropdown's selected rows with these
 /// colors, or with the native selection when `None`.
 pub(crate) fn set_selection(hwnd: HWND, selection: Option<Selection>) {
-    let first = set_pair(
-        hwnd,
-        SELECTION,
-        selection.map(|colors| (colors.fill, colors.text)),
-        0,
-    );
-    let second = set_pair(
-        hwnd,
-        SELECTION_MUTED,
-        selection.map(|colors| (colors.muted, colors.muted_text)),
-        0,
-    );
-    repaint_if(hwnd, first | second);
+    let changed = SELECTIONS.with(|map| {
+        let mut map = map.borrow_mut();
+        match selection {
+            Some(colors) if map.get(&(hwnd as usize)) == Some(&colors) => false,
+            Some(colors) => {
+                map.insert(hwnd as usize, colors);
+                true
+            }
+            None => map.remove(&(hwnd as usize)).is_some(),
+        }
+    });
+    repaint_if(hwnd, changed);
 }
 
 pub(super) fn selection(hwnd: HWND) -> Option<Selection> {
-    let (fill, text, _) = pair(hwnd, SELECTION)?;
-    let (muted, muted_text, _) = pair(hwnd, SELECTION_MUTED)?;
-    Some(Selection {
-        fill,
-        text,
-        muted,
-        muted_text,
-    })
+    SELECTIONS.with(|map| map.borrow().get(&(hwnd as usize)).copied())
 }
 
 /// Paint a push button in Fluent rounded style and, when disabled, as a flat
@@ -385,53 +384,24 @@ pub(crate) fn set_button(
     disabled: Option<ButtonFace>,
     rtl: bool,
 ) {
-    let rtl_flag = if rtl { RTL_FLAG } else { 0 };
-    let button_flags = button.map_or(0, |colors| {
-        rtl_flag
-            | if colors.border.is_some() {
-                BORDER_FLAG
+    let changed = BUTTONS.with(|map| {
+        let mut map = map.borrow_mut();
+        if button.is_none() && disabled.is_none() {
+            map.remove(&(hwnd as usize)).is_some()
+        } else {
+            let next = ButtonConfig {
+                button,
+                disabled,
+                rtl,
+            };
+            if map.get(&(hwnd as usize)) == Some(&next) {
+                false
             } else {
-                0
+                map.insert(hwnd as usize, next);
+                true
             }
-            | if colors.bottom_border.is_some() {
-                BOTTOM_BORDER_FLAG
-            } else {
-                0
-            }
+        }
     });
-    let changes = [
-        set_pair(
-            hwnd,
-            BUTTON,
-            button.map(|colors| (colors.fill, colors.text)),
-            button_flags,
-        ),
-        set_pair(
-            hwnd,
-            BUTTON_STATES,
-            button.map(|colors| (colors.hover, colors.pressed)),
-            0,
-        ),
-        set_pair(
-            hwnd,
-            BUTTON_BORDER,
-            button.map(|colors| {
-                (
-                    colors.border.unwrap_or(0),
-                    colors.bottom_border.unwrap_or(0),
-                )
-            }),
-            0,
-        ),
-        set_pair(
-            hwnd,
-            FACE,
-            disabled.map(|face| (face.fill, face.text)),
-            rtl_flag,
-        ),
-        set_pair(hwnd, FACE_BORDER, disabled.map(|face| (face.border, 0)), 0),
-    ];
-    let changed = changes.contains(&true);
     if changed {
         motion::cleanup(hwnd);
     }
@@ -439,40 +409,35 @@ pub(crate) fn set_button(
 }
 
 pub(super) fn button_palette(hwnd: HWND) -> Option<(ButtonPalette, bool)> {
-    let (fill, text, flags) = pair(hwnd, BUTTON)?;
-    let (hover, pressed, _) = pair(hwnd, BUTTON_STATES)?;
-    let (border_color, bottom_color, _) = pair(hwnd, BUTTON_BORDER)?;
-    Some((
-        ButtonPalette {
-            fill,
-            hover,
-            pressed,
-            text,
-            border: (flags & BORDER_FLAG != 0).then_some(border_color),
-            bottom_border: (flags & BOTTOM_BORDER_FLAG != 0).then_some(bottom_color),
-        },
-        flags & RTL_FLAG != 0,
-    ))
+    BUTTONS.with(|map| {
+        let config = map.borrow().get(&(hwnd as usize)).copied()?;
+        config.button.map(|palette| (palette, config.rtl))
+    })
 }
 
 pub(super) fn disabled_face(hwnd: HWND) -> Option<(ButtonFace, bool)> {
-    let (fill, text, flags) = pair(hwnd, FACE)?;
-    let (border, _, _) = pair(hwnd, FACE_BORDER)?;
-    Some((ButtonFace { fill, border, text }, flags & RTL_FLAG != 0))
+    BUTTONS.with(|map| {
+        let config = map.borrow().get(&(hwnd as usize)).copied()?;
+        config.disabled.map(|face| (face, config.rtl))
+    })
 }
 
 /// Paint a slider or progress bar with these colors, or natively.
 pub(crate) fn set_range(hwnd: HWND, range: Option<RangeColors>) {
-    let first = set_pair(
-        hwnd,
-        RANGE,
-        range.map(|colors| (colors.fill, colors.track)),
-        0,
-    );
-    let second = set_pair(hwnd, RANGE_THUMB, range.map(|colors| (colors.thumb, 0)), 0);
+    let changed = RANGES.with(|map| {
+        let mut map = map.borrow_mut();
+        match range {
+            Some(colors) if map.get(&(hwnd as usize)) == Some(&colors) => false,
+            Some(colors) => {
+                map.insert(hwnd as usize, colors);
+                true
+            }
+            None => map.remove(&(hwnd as usize)).is_some(),
+        }
+    });
     // SAFETY: The HWND is live on this thread.
     unsafe {
-        if (first | second) && GetCapture() != hwnd && class_of(hwnd) == Class::Trackbar {
+        if changed && GetCapture() != hwnd && class_of(hwnd) == Class::Trackbar {
             // A trackbar repaints from its last rendering, and its cached
             // background brush, until its enabled state is reapplied.
             crate::native::send_repaint(
@@ -483,13 +448,11 @@ pub(crate) fn set_range(hwnd: HWND, range: Option<RangeColors>) {
             );
         }
     }
-    repaint_if(hwnd, first | second);
+    repaint_if(hwnd, changed);
 }
 
 pub(super) fn range(hwnd: HWND) -> Option<RangeColors> {
-    let (fill, track, _) = pair(hwnd, RANGE)?;
-    let (thumb, _, _) = pair(hwnd, RANGE_THUMB)?;
-    Some(RangeColors { fill, track, thumb })
+    RANGES.with(|map| map.borrow().get(&(hwnd as usize)).copied())
 }
 
 /// Paint a list view's column header with these colors, or natively.

@@ -128,9 +128,16 @@ struct AllocTally {
     bytes: u64,
     calls: u64,
     frees: u64,
+    /// Net live-byte delta buffered on this thread before flushing to `LIVE_BYTES`.
+    pending_live: i64,
     /// The calls since the last `alloc_totals` record.
     open: packet::AllocTotal,
 }
+
+/// Net per-thread live-byte delta threshold before flushing to the process-wide
+/// `LIVE_BYTES` atomic. Eliminates cross-core `LOCK XADD` contention on small
+/// transient alloc/free churn while flushing immediately on >= 64 KiB swings.
+const LIVE_BATCH_BYTES: u64 = 64 * 1024;
 
 thread_local! {
     static CURRENT_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -139,6 +146,7 @@ thread_local! {
             bytes: 0,
             calls: 0,
             frees: 0,
+            pending_live: 0,
             open: packet::AllocTotal::ZERO,
         })
     };
@@ -175,15 +183,46 @@ pub(crate) fn set_current_turn(id: u64) -> u64 {
     CURRENT_TURN.with(|turn| turn.replace(id))
 }
 
+#[inline]
+fn flush_live_delta(delta: i64) {
+    if delta == 0 {
+        return;
+    }
+    let live = LIVE_BYTES
+        .fetch_add(delta as u64, Ordering::Relaxed)
+        .wrapping_add(delta as u64);
+    if delta > 0 && (live as i64) > PEAK_LIVE_BYTES.load(Ordering::Relaxed) as i64 {
+        PEAK_LIVE_BYTES.fetch_max(live, Ordering::Relaxed);
+    }
+}
+
+fn flush_thread_live_bytes() {
+    let pending = ALLOC
+        .try_with(|tally| {
+            tally
+                .try_borrow_mut()
+                .map_or(0, |mut t| std::mem::replace(&mut t.pending_live, 0))
+        })
+        .unwrap_or(0);
+    flush_live_delta(pending);
+}
+
 /// Record the calls since this thread's last `alloc_totals` row, if any.
 fn flush_alloc_totals() {
-    let open = ALLOC.try_with(|tally| {
-        let mut tally = tally.try_borrow_mut().ok()?;
-        (tally.open.calls() > 0).then(|| std::mem::take(&mut tally.open))
+    let flushed = ALLOC.try_with(|tally| {
+        let Ok(mut tally) = tally.try_borrow_mut() else {
+            return (0i64, None);
+        };
+        let pending = std::mem::replace(&mut tally.pending_live, 0);
+        let open = (tally.open.calls() > 0).then(|| std::mem::take(&mut tally.open));
+        (pending, open)
     });
-    if let Ok(Some(mut total)) = open {
-        total.end = crate::work::ticks();
-        emit(Record::AllocTotal(total));
+    if let Ok((pending, open)) = flushed {
+        flush_live_delta(pending);
+        if let Some(mut total) = open {
+            total.end = crate::work::ticks();
+            emit(Record::AllocTotal(total));
+        }
     }
 }
 
@@ -233,6 +272,7 @@ impl AllocTotals {
 
 /// The live Roc heap and its peak, in bytes, while recording.
 pub(crate) fn roc_heap() -> (u64, u64) {
+    flush_thread_live_bytes();
     let live = (LIVE_BYTES.load(Ordering::Relaxed) as i64).max(0) as u64;
     (live, PEAK_LIVE_BYTES.load(Ordering::Relaxed))
 }
@@ -266,6 +306,60 @@ pub(crate) fn sampled_weight(address: u64, bytes: u64) -> u32 {
     }
 }
 
+const _: () = {
+    assert!(packet::ALLOC_CLASSES[0] == 64);
+    assert!(packet::ALLOC_CLASSES[1] == 1024);
+    assert!(packet::ALLOC_CLASSES[2] == 64 * 1024);
+    assert!(packet::ALLOC_CLASSES[3] == 1024 * 1024);
+    assert!(packet::ALLOC_CLASSES[4] == u64::MAX);
+};
+
+#[inline(always)]
+fn alloc_class_index(bytes: u64) -> usize {
+    if bytes <= 64 {
+        0
+    } else if bytes <= 1024 {
+        1
+    } else if bytes <= 64 * 1024 {
+        2
+    } else if bytes <= 1024 * 1024 {
+        3
+    } else {
+        4
+    }
+}
+
+#[cold]
+fn note_alloc_sampled(
+    kind: AllocKind,
+    address: u64,
+    prior_address: u64,
+    bytes: u64,
+    prior_bytes: u64,
+) {
+    let (weight, prior_weight) = match kind {
+        AllocKind::Alloc => (sampled_weight(address, bytes), 0),
+        AllocKind::Free => (0, sampled_weight(address, prior_bytes)),
+        AllocKind::Realloc => (
+            sampled_weight(address, bytes),
+            sampled_weight(prior_address, prior_bytes),
+        ),
+    };
+    if weight != 0 || prior_weight != 0 {
+        emit_slow(Record::Allocation {
+            at: crate::work::ticks(),
+            kind,
+            address,
+            prior_address,
+            bytes,
+            prior_bytes,
+            turn: current_turn(),
+            weight,
+            prior_weight,
+        });
+    }
+}
+
 /// Note one Roc allocator call. The allocator calls this only when `on()`.
 /// `bytes` is the new size (0 for a free) and `prior_bytes` the old size
 /// (0 for an alloc). Every call counts toward the thread's `alloc_totals`
@@ -279,6 +373,8 @@ pub(crate) fn note_alloc(
     bytes: u64,
     prior_bytes: u64,
 ) {
+    let delta = (bytes as i64).wrapping_sub(prior_bytes as i64);
+    let mut flush_delta = delta;
     let _ = ALLOC.try_with(|tally| {
         let Ok(mut tally) = tally.try_borrow_mut() else {
             return;
@@ -302,45 +398,25 @@ pub(crate) fn note_alloc(
                 } else {
                     open.reallocs += 1;
                 }
-                let class = packet::ALLOC_CLASSES
-                    .iter()
-                    .position(|&most| bytes <= most)
-                    .unwrap_or(packet::ALLOC_CLASSES.len() - 1);
-                open.classes[class] += 1;
+                open.classes[alloc_class_index(bytes)] += 1;
             }
         }
         open.allocated_bytes += bytes;
         open.released_bytes += prior_bytes;
+        let next_pending = tally.pending_live.wrapping_add(delta);
+        if next_pending.unsigned_abs() >= LIVE_BATCH_BYTES {
+            tally.pending_live = 0;
+            flush_delta = next_pending;
+        } else {
+            tally.pending_live = next_pending;
+            flush_delta = 0;
+        }
     });
-    let delta = bytes.wrapping_sub(prior_bytes);
-    let live = LIVE_BYTES
-        .fetch_add(delta, Ordering::Relaxed)
-        .wrapping_add(delta);
-    if (live as i64) > PEAK_LIVE_BYTES.load(Ordering::Relaxed) as i64 {
-        PEAK_LIVE_BYTES.fetch_max(live, Ordering::Relaxed);
+    if flush_delta != 0 {
+        flush_live_delta(flush_delta);
     }
     if admits(Detail::Full) {
-        let (weight, prior_weight) = match kind {
-            AllocKind::Alloc => (sampled_weight(address, bytes), 0),
-            AllocKind::Free => (0, sampled_weight(address, prior_bytes)),
-            AllocKind::Realloc => (
-                sampled_weight(address, bytes),
-                sampled_weight(prior_address, prior_bytes),
-            ),
-        };
-        if weight != 0 || prior_weight != 0 {
-            emit_slow(Record::Allocation {
-                at: crate::work::ticks(),
-                kind,
-                address,
-                prior_address,
-                bytes,
-                prior_bytes,
-                turn: current_turn(),
-                weight,
-                prior_weight,
-            });
-        }
+        note_alloc_sampled(kind, address, prior_address, bytes, prior_bytes);
     }
 }
 
@@ -352,6 +428,7 @@ pub(crate) fn note_arena_released(job_id: u64, usable_bytes: u64, blocks: u64) {
     if !on() {
         return;
     }
+    flush_thread_live_bytes();
     if usable_bytes != 0 {
         LIVE_BYTES.fetch_sub(usable_bytes, Ordering::Relaxed);
     }
@@ -1124,6 +1201,57 @@ pub(crate) mod tests {
                 vec![Some("77".into()), Some(TOTAL.to_string()), Some("2".into()),]
             );
             drop(db);
+        }
+
+        #[test]
+        fn note_alloc_batches_small_live_deltas_and_flushes_accurately() {
+            let _session = session_lock();
+            let Some(dir) = scratch("live-batch") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            start(Config::new(path.clone(), Detail::Summary)).unwrap();
+
+            // Flush any prior delta on this thread.
+            let _ = roc_heap();
+            let pending = || ALLOC.with(|tally| tally.borrow().pending_live);
+            assert_eq!(pending(), 0);
+
+            // Matched small alloc/free churn stays buffered at 0 net delta.
+            for i in 0..2_000u64 {
+                let addr = 0x10_0000 + i * 32;
+                note_alloc(AllocKind::Alloc, addr, 0, 32, 0);
+                assert_eq!(pending(), 32);
+                note_alloc(AllocKind::Free, addr, 0, 0, 32);
+                assert_eq!(pending(), 0);
+            }
+
+            // A small net delta (< LIVE_BATCH_BYTES) stays buffered until `roc_heap()`.
+            note_alloc(AllocKind::Alloc, 0x20_0000, 0, 1024, 0);
+            assert_eq!(pending(), 1024);
+            let _ = roc_heap();
+            assert_eq!(pending(), 0);
+
+            // Clean up the 1024-byte test delta via `flush_thread()`.
+            note_alloc(AllocKind::Free, 0x20_0000, 0, 0, 1024);
+            assert_eq!(pending(), -1024);
+            flush_thread();
+            assert_eq!(pending(), 0);
+
+            // A >= LIVE_BATCH_BYTES alloc flushes immediately without leaving a buffered delta.
+            let before_large = LIVE_BYTES.load(Ordering::Relaxed) as i64;
+            const BIG: u64 = 16 << 20;
+            note_alloc(AllocKind::Alloc, 0x30_0000, 0, BIG, 0);
+            assert_eq!(pending(), 0);
+            let after_large = LIVE_BYTES.load(Ordering::Relaxed) as i64;
+            assert!(
+                after_large - before_large >= (BIG - (4 << 20)) as i64,
+                "expected immediate LIVE_BYTES flush for {BIG} bytes: {before_large} -> {after_large}"
+            );
+            note_alloc(AllocKind::Free, 0x30_0000, 0, 0, BIG);
+            assert_eq!(pending(), 0);
+            flush_thread();
+            stop(Ending::Normal);
         }
 
         #[test]

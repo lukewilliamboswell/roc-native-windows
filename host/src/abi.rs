@@ -516,16 +516,8 @@ fn try_roc_alloc(size: usize, alignment: usize) -> Option<*mut c_void> {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_alloc(size: usize, alignment: usize) -> *mut c_void {
-    if preempt::has_active_arena() {
-        return preempt::host_call(|| match preempt::arena_alloc(size, alignment) {
-            Ok((ptr, usable)) => {
-                if observe::on() {
-                    observe::note_alloc(AllocKind::Alloc, ptr as u64, 0, usable as u64, 0);
-                }
-                ptr.cast()
-            }
-            Err(_) => preempt::abandon_active_job(preempt::StopCause::OutOfMemory),
-        });
+    if let Some(ptr) = preempt::try_worker_roc_alloc(size, alignment) {
+        return ptr;
     }
     let result = allocate(size, alignment);
     if observe::on() {
@@ -561,14 +553,9 @@ unsafe extern "C" fn roc_dealloc(ptr: *mut c_void, _alignment: usize) {
     if ptr.is_null() {
         return;
     }
-    if preempt::region_contains(ptr.cast()) {
-        preempt::host_call(|| {
-            // SAFETY: `ptr` lies inside the worker arena region and belongs to the active job.
-            let usable = unsafe { preempt::arena_dealloc(ptr.cast()) };
-            if observe::on() {
-                observe::note_alloc(AllocKind::Free, ptr as u64, 0, 0, usable as u64);
-            }
-        });
+    // SAFETY: Caller passes a live Roc allocation; `try_worker_roc_dealloc` only
+    // frees `ptr` if it lies inside the active worker job's arena region.
+    if unsafe { preempt::try_worker_roc_dealloc(ptr) } {
         return;
     }
     // SAFETY: Roc passes a previously allocated address at refcount zero.
@@ -600,25 +587,10 @@ unsafe extern "C" fn roc_realloc(ptr: *mut c_void, size: usize, alignment: usize
     if ptr.is_null() {
         return roc_alloc(size, alignment);
     }
-    if preempt::region_contains(ptr.cast()) {
-        return preempt::host_call(|| {
-            // SAFETY: `ptr` lies inside the worker arena region and belongs to the active job.
-            match unsafe { preempt::arena_realloc(ptr.cast(), size, alignment) } {
-                Ok((new_ptr, old_usable, new_usable)) => {
-                    if observe::on() {
-                        observe::note_alloc(
-                            AllocKind::Realloc,
-                            new_ptr as u64,
-                            ptr as u64,
-                            new_usable as u64,
-                            old_usable as u64,
-                        );
-                    }
-                    new_ptr.cast()
-                }
-                Err(_) => preempt::abandon_active_job(preempt::StopCause::OutOfMemory),
-            }
-        });
+    // SAFETY: Caller passes a live Roc allocation; `try_worker_roc_realloc` only
+    // reallocates `ptr` if it lies inside the active worker job's arena region.
+    if let Some(new_ptr) = unsafe { preempt::try_worker_roc_realloc(ptr, size, alignment) } {
+        return new_ptr;
     }
     // SAFETY: `ptr` is a live Roc allocation preceded by its `Allocation` header.
     let (result, prior) = unsafe { reallocate(ptr, size, alignment) };
