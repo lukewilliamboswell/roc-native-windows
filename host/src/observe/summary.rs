@@ -363,6 +363,7 @@ fn effect_name(kind: i64) -> String {
         50 => "open bookmark",
         51 => "open folder",
         52 => "open file",
+        61 => "machine id",
         0 => "unknown kind",
         other => return format!("kind {other}"),
     }

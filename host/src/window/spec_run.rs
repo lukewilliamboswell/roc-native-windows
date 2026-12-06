@@ -153,6 +153,7 @@ fn read_setup(
         live_http: demo,
         live_entropy: demo,
         regional: crate::spec::regional::Regional::default(),
+        machine_id: None,
         worker_limit: 32,
     };
     let mut size = (640, 520);
@@ -179,6 +180,12 @@ fn read_setup(
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| step.problem("expected a UTF-8 regional fixture"))?;
                 options.regional = crate::spec::regional::Regional::read(text).map_err(parse)?;
+            }
+            ("setup-machine-id", [value]) => {
+                if value.is_empty() {
+                    return Err(step.problem("machine-id must not be empty"));
+                }
+                options.machine_id = Some((*value).into());
             }
             ("setup-local-storage", [key, value]) => {
                 options.local.push(((*key).into(), (*value).into()))
@@ -1699,5 +1706,47 @@ mod tests {
         }
         Windows::new((16, 16), false).messages().unwrap();
         assert_eq!(*observed.borrow(), [CHECKPOINT]);
+    }
+
+    #[test]
+    fn setup_machine_id_parses_override_and_rejects_empty() {
+        let mut plan_text = [
+            PROTOCOL,
+            "test",
+            "machine-id",
+            "1",
+            "2",
+            "2",
+            "setup-machine-id",
+            "spec-machine-b",
+            "2",
+            "2",
+            "1",
+            "await-work",
+        ]
+        .join("\0");
+        plan_text.push('\0');
+        let plan = Plan::read(&plan_text).unwrap();
+        let (options, _) = read_setup(&plan, Path::new("."), Path::new(".")).unwrap();
+        assert_eq!(options.machine_id.as_deref(), Some("spec-machine-b"));
+
+        let mut empty_text = [
+            PROTOCOL,
+            "test",
+            "empty-machine-id",
+            "1",
+            "2",
+            "2",
+            "setup-machine-id",
+            "",
+            "2",
+            "2",
+            "1",
+            "await-work",
+        ]
+        .join("\0");
+        empty_text.push('\0');
+        let empty_plan = Plan::read(&empty_text).unwrap();
+        assert!(read_setup(&empty_plan, Path::new("."), Path::new(".")).is_err());
     }
 }

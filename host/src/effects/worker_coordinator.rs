@@ -1408,6 +1408,7 @@ mod tests {
                 live_http: false,
                 live_entropy: false,
                 regional: Default::default(),
+                machine_id: None,
                 worker_limit: 2,
             })
             .unwrap();
@@ -1431,6 +1432,7 @@ mod tests {
                 live_http: false,
                 live_entropy: false,
                 regional: Default::default(),
+                machine_id: None,
                 worker_limit: 1,
             })
             .unwrap();

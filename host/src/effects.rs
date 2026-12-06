@@ -699,6 +699,7 @@ pub(crate) struct SpecOptions {
     pub(crate) live_http: bool,
     pub(crate) live_entropy: bool,
     pub(crate) regional: crate::spec::regional::Regional,
+    pub(crate) machine_id: Option<String>,
     pub(crate) worker_limit: usize,
 }
 
@@ -1827,6 +1828,22 @@ impl Effects {
                     None => self.answer(id, system::formatted_failure(system::TOO_LARGE)),
                 }
             }
+            system::MACHINE_ID_KIND => {
+                if !handles.is_empty() {
+                    return Err("machine id request takes no handles".into());
+                }
+                let answer = if let Some(spec) = self.spec.as_ref() {
+                    let fingerprint = spec
+                        .options
+                        .machine_id
+                        .clone()
+                        .unwrap_or_else(system::spec_default_machine_id);
+                    system::machine_id_answer(0, &fingerprint)
+                } else {
+                    system::machine_id()
+                };
+                self.answer(id, answer);
+            }
             48 => {
                 if handles.len() != 1 {
                     return Err("file path request requires one file handle".into());
@@ -2533,6 +2550,7 @@ mod tests {
             live_http: false,
             live_entropy: false,
             regional: Default::default(),
+            machine_id: None,
             worker_limit,
         }
     }
@@ -2893,6 +2911,7 @@ mod tests {
             live_http: false,
             live_entropy: false,
             regional: Default::default(),
+            machine_id: None,
             worker_limit: 1,
         }));
         effects.spec_mut().unwrap().clipboard_busy = true;
@@ -3611,5 +3630,58 @@ offset 100 60",
         };
         assert!(error.contains("folder picker"), "{error}");
         assert!(error.contains("(files …) or (folder …)"), "{error}");
+    }
+
+    #[test]
+    fn machine_id_serves_live_and_deterministic_or_overridden_spec_values() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        // Reject handles.
+        assert!(
+            effects
+                .start(1, system::MACHINE_ID_KIND, 0, &[42], &mut Reader::new(&[]))
+                .is_err()
+        );
+
+        // Live mode returns tag 86 with a 64-char lowercase hex SHA-256 fingerprint.
+        effects
+            .start(2, system::MACHINE_ID_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let live = answers(&mut effects, &receive, 1);
+        let live_payload = live.get(&2).unwrap();
+        assert!(live_payload.starts_with(&[32, 1, 86, 0]));
+        assert_eq!(live_payload[12], 0);
+        let mut reader = Reader::new(&live_payload[13..]);
+        let live_id = reader.string().unwrap();
+        assert!(reader.done());
+        assert_eq!(live_id.len(), 64);
+
+        // Spec mode without override returns deterministic default machine ID.
+        effects.spec = Some(SpecState::new(spec_options(1)));
+        effects
+            .start(3, system::MACHINE_ID_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let spec_default = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            spec_default.get(&3),
+            Some(&system::machine_id_answer(
+                0,
+                &system::spec_default_machine_id()
+            ))
+        );
+
+        // Spec mode with override returns the configured machine ID.
+        let mut custom = spec_options(1);
+        custom.machine_id = Some("other-machine-fingerprint".into());
+        effects.spec = Some(SpecState::new(custom));
+        effects
+            .start(4, system::MACHINE_ID_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let spec_override = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            spec_override.get(&4),
+            Some(&system::machine_id_answer(0, "other-machine-fingerprint"))
+        );
     }
 }

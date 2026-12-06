@@ -2,7 +2,7 @@ import engine.EngineHost
 import Engine
 import ServiceWire
 
-## Native Windows clocks, regional presentation, and secure entropy.
+## Native Windows clocks, regional presentation, secure entropy, and machine identity.
 System := [].{
 
 	## `Unavailable`: Windows could not supply the value. `Refused`: the request
@@ -96,6 +96,22 @@ System := [].{
 		},
 		read_random,
 	)
+
+	## Read a stable 64-character lowercase hex SHA-256 digest derived from
+	## Windows' `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (opened
+	## with `KEY_READ | KEY_WOW64_64KEY` so 32-bit and 64-bit views match).
+	## Returns `Unavailable` if the registry value cannot be read.
+	machine_id : {} -> Engine.Ask(Str, Failure)
+	machine_id = |_| EngineHost.service_ask(
+		{
+			kind: machine_id_kind,
+			payload: [],
+			handles: [],
+			policy: one_shot_policy,
+			local_refusal: None,
+		},
+		read_machine_id,
+	)
 }
 
 monotonic_kind : U16
@@ -106,6 +122,9 @@ regional_kind = 43
 
 format_time_kind : U16
 format_time_kind = 44
+
+machine_id_kind : U16
+machine_id_kind = 61
 
 one_shot_policy : EngineHost.ServicePolicy
 one_shot_policy = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
@@ -177,20 +196,44 @@ read_random = |outcome| match outcome {
 	_ => crash "contract: secure random received an unrelated result"
 }
 
+read_machine_id : EngineHost.ServiceOutcome -> Try(Str, System.Failure)
+read_machine_id = |outcome| match outcome {
+	Answered({ tag: 86, payload: [0, .. as rest], handles: [] }) =>
+		Ok(decode_machine_id(rest) ?? crash "contract: malformed machine id result")
+	Answered({ tag: 86, payload: [1], handles: [] }) => Err(Unavailable)
+	Answered({ tag: 86, payload: [2], handles: [] }) | Refused => Err(Refused)
+	_ => crash "contract: machine id received an unrelated result"
+}
+
+decode_machine_id : List(U8) -> Try(Str, Str)
+decode_machine_id = |bytes| {
+	(fingerprint, end) = ServiceWire.get_str(bytes, 0)?
+	if end != bytes.len() {
+		return Err("trailing machine id bytes")
+	}
+	Ok(fingerprint)
+}
+
 expect System.Mark.elapsed_ms_since(System.Mark.(12), System.Mark.(3)) == Ok(9)
 expect System.Mark.elapsed_ms_since(System.Mark.(3), System.Mark.(12)) == Err(OutOfOrder)
 
 expect read_monotonic(Answered({ tag: 44, payload: ServiceWire.put_u64([0], 98765), handles: [] })) == Ok(System.Mark.(98765))
 expect read_regional(Answered({ tag: 45, payload: ServiceWire.put_str(ServiceWire.put_str([0], "en-AU"), "AUS Eastern Standard Time"), handles: [] })) == Ok({ format_locale: "en-AU", zone: WindowsZone("AUS Eastern Standard Time") })
 expect read_formatted_times(Answered({ tag: 46, payload: ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u32([0], 1), "1/12/2026"), "9:30 AM"), handles: [] })) == Ok([{ date: "1/12/2026", time: "9:30 AM" }])
+expect {
+	fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	read_machine_id(Answered({ tag: 86, payload: ServiceWire.put_str([0], fingerprint), handles: [] })) == Ok(fingerprint)
+}
 
 ## Failures decode to the case the host reported, including timeouts.
 expect {
 	answer = |tag, code| Answered({ tag, payload: [code], handles: [] })
 	regional = [1, 2, 5].map(|code| read_regional(answer(45, code)))
 	formatted = [1, 2, 3, 4, 5].map(|code| read_formatted_times(answer(46, code)))
+	machine = [read_machine_id(answer(86, 1)), read_machine_id(answer(86, 2)), read_machine_id(Refused)]
 	regional == [Err(Unavailable), Err(Refused), Err(TimedOut)]
 		and formatted == [Err(Unavailable), Err(Refused), Err(TooLarge), Err(OutsideRange), Err(TimedOut)]
 		and read_monotonic(answer(44, 1)) == Err(Unavailable)
+		and machine == [Err(Unavailable), Err(Refused), Err(Refused)]
 		and [1, 2, 5, 6].map(|code| read_random(answer(30, code))) == [Err(Unavailable), Err(TooLarge), Err(Refused), Err(Unavailable)]
 }

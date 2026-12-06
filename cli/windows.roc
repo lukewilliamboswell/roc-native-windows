@@ -810,6 +810,7 @@ spec_setup = |expr| {
 			Ok(("setup-initial-time", [time]))
 		}
 		Form([Word("regional-fixture", _), Quoted(path, _)], _) => Ok(("setup-regional-fixture", [path]))
+		Form([Word("machine-id", _), Quoted(value, _)], _) if !value.is_empty() => Ok(("setup-machine-id", [value]))
 		Form([Word("worker-pool", _), value], _) => {
 			count = spec_number(value, "worker limit", 1, 32)?
 			Ok(("setup-worker-pool", [count]))
@@ -2248,7 +2249,7 @@ expect spec_parse("broken.scm", "(test \"a\"\n  (steps\n    (clik (button \"Add\
 expect {
 	source =
 		\\(demo "run"
-		\\  (setup (window-size 640 480) (live-effects http))
+		\\  (setup (window-size 640 480) (live-effects http) (machine-id "machine-a"))
 		\\  (steps
 		\\    (expect-checked (within (test-id "row") (checkbox "Read")) #t)
 		\\    (stub-http "OK" :url "http://localhost/" :status 201 :headers (("content-type" "text/plain")))
@@ -2266,6 +2267,7 @@ expect {
 		steps: [
 			("setup-window-size", ["640", "480"]),
 			("setup-live-effects", ["http"]),
+			("setup-machine-id", ["machine-a"]),
 			("expect-checked", ["2", "test-id", "row", "checkbox", "Read", "true"]),
 			("stub-http", ["http://localhost/", "201", "", "1", "content-type", "text/plain"]),
 			("expect-request", ["1", "2", "method", "GET", "timeout", "25"]),
@@ -2283,6 +2285,7 @@ expect {
 		"(test \"a\" (steps (expect-checked (checkbox \"X\") yes)))",
 		"(test \"a\" (steps (advance-time -1)))",
 		"(test \"a\" (steps (expect-visible (test-id \"\"))))",
+		"(test \"a\" (setup (machine-id \"\")) (steps (await-work)))",
 		"(test \"a\" (steps (files \"\")))",
 		"(test \"a\" (steps (files \"bad\\z\")))",
 		"(test \"a\" (steps (await-work))",
