@@ -4,7 +4,7 @@ use crate::{Result, regional::Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(windows)]
-pub(crate) const VERSION: u32 = 24;
+pub(crate) const VERSION: u32 = 25;
 #[cfg(windows)]
 pub(crate) const EFFECT_NODE: u32 = u32::MAX;
 const MAX_DEPTH: usize = 256;

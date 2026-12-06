@@ -11,7 +11,7 @@ platform ""
 		native : Features.Config
 	}
 	exposes [Clipboard, Engine, Files, Layout, System, Ui, Win, Wire, Worker]
-	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.8.0/engine-AEVCB1CEes94BPmRU1bhqgPThmYHVZ1HUziniyVwbXLU.tar.zst" }
+	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.9.0/engine-89c4j6jKR5nMdnByvNgPPwJN8QZZJx22PJq2TpicHTcf.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
 		"roc_engine_drop": drop_for_host,

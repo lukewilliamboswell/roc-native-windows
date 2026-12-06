@@ -162,23 +162,33 @@ pub(crate) fn key_payload(
     }
     while !map.is_empty() {
         if matches!(map, "a*" | "o*") {
-            return Some((false, encode_key(key, key, modifiers, repeat)));
+            return Some((false, encode_key(key, key, modifiers, modifiers, repeat)));
         }
-        let (header, rest) = map.split_at_checked(6)?;
-        let [prevent, site, ctrl, alt, shift, meta] = *header.as_bytes() else {
+        let (header, rest) = map.split_at_checked(7)?;
+        let [prevent, site, ctrl, alt, shift, meta, primary] = *header.as_bytes() else {
             return None;
         };
         if !matches!(prevent, b'p' | b'k') || !matches!(site, b'a' | b'o') {
             return None;
         }
-        let mask = [(ctrl, b'C'), (alt, b'A'), (shift, b'S'), (meta, b'M')]
-            .into_iter()
-            .enumerate()
-            .try_fold(0, |bits, (bit, (mark, expected))| match mark {
-                b'-' => Some(bits),
-                actual if actual == expected => Some(bits | 1 << bit),
-                _ => None,
-            })?;
+        // The declared chord: Ctrl, Alt, Shift, Meta, then primary (16), as
+        // the key payload's `heard` byte carries it.
+        let declared = [
+            (ctrl, b'C'),
+            (alt, b'A'),
+            (shift, b'S'),
+            (meta, b'M'),
+            (primary, b'P'),
+        ]
+        .into_iter()
+        .enumerate()
+        .try_fold(0u8, |bits, (bit, (mark, expected))| match mark {
+            b'-' => Some(bits),
+            actual if actual == expected => Some(bits | 1 << bit),
+            _ => None,
+        })?;
+        // Windows' shortcut modifier is Ctrl, so primary requires Ctrl.
+        let mask = (declared & 15) | (declared & 16) >> 4;
         let colon = rest.find(':')?;
         let length = rest[..colon]
             .parse::<usize>()
@@ -186,18 +196,21 @@ pub(crate) fn key_payload(
             .filter(|&len| len != 0)?;
         let (chord, following) = rest[colon + 1..].split_at_checked(length)?;
         if (chord == key || chord.strip_prefix("code:") == Some(key)) && mask == modifiers {
-            return Some((prevent == b'p', encode_key(key, chord, modifiers, repeat)));
+            return Some((
+                prevent == b'p',
+                encode_key(key, chord, modifiers, declared, repeat),
+            ));
         }
         map = following;
     }
     None
 }
 
-fn encode_key(key: &str, chord: &str, modifiers: u8, repeat: bool) -> Vec<u8> {
+fn encode_key(key: &str, chord: &str, modifiers: u8, heard: u8, repeat: bool) -> Vec<u8> {
     let mut payload = vec![modifiers | u8::from(repeat) << 4];
     put_str(&mut payload, key);
     put_str(&mut payload, key); // Navigation key code and key have the same name.
-    payload.push(modifiers);
+    payload.push(heard);
     put_str(&mut payload, chord);
     payload
 }
@@ -394,7 +407,7 @@ mod tests {
 
     #[test]
     fn matches_exact_navigation_chords_and_respects_keep() {
-        let map = "paC---9:ArrowLeftka--S-4:Homea*";
+        let map = "paC----9:ArrowLeftka--S--4:Homea*";
         let (prevent, payload) = key_payload(map, "ArrowLeft", 1, true).unwrap();
         assert!(prevent);
         assert_eq!(payload[0], 17);
@@ -407,7 +420,26 @@ mod tests {
             Some(false)
         );
         assert!(key_payload(map, "Tab", 0, false).is_none());
+        assert!(key_payload("ka---M-4:Home", "Home", 1, false).is_none());
         assert_eq!(Phase::KeyDown.event(), "keydown");
         assert_eq!(Phase::KeyUp.event(), "keyup");
+    }
+
+    #[test]
+    fn primary_chords_hear_ctrl_and_report_the_declared_chord() {
+        let map = "pa----P4:Home";
+        assert!(key_payload(map, "Home", 0, false).is_none());
+        assert!(key_payload(map, "Home", 8, false).is_none()); // Windows key is not primary.
+        let (prevent, payload) = key_payload(map, "Home", 1, false).unwrap();
+        assert!(prevent);
+        // flags, key, code, heard, heard_key: heard is primary alone, not Ctrl.
+        let heard = payload[1 + 8 + 8];
+        assert_eq!((payload[0], heard), (1, 16));
+        // Primary with explicit Ctrl is still Ctrl on Windows and heard as both.
+        let (_, payload) = key_payload("kaC---P4:Home", "Home", 1, false).unwrap();
+        assert_eq!(payload[1 + 8 + 8], 17);
+        // `every` reports the event's chord, never primary.
+        let (_, payload) = key_payload("a*", "Home", 1, false).unwrap();
+        assert_eq!(payload[1 + 8 + 8], 1);
     }
 }

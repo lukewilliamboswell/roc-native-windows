@@ -8,7 +8,7 @@ import ServiceWire
 import WorkerRuntime
 import engine.Engine as SharedEngine
 
-## The Windows platform Engine API forwards to the roc-signals 0.8.0 engine package.
+## The Windows platform Engine API forwards to the roc-signals 0.9.0 engine package.
 
 Engine := [].{
 
