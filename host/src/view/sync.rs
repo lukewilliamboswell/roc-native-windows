@@ -71,7 +71,7 @@ impl Surface {
             let palette = &self.palette;
             let background = palette.background();
             let brush = self.brushes.get(background);
-            theme::ground::set_outer_bg(status.handle, background);
+            theme::ground::set_outer_bg(status.handle, background, false);
             theme::set_colors(
                 status.handle,
                 brush,
@@ -180,20 +180,29 @@ impl Surface {
         let node = tree.node(key);
         let outer_background = background;
         if let Some(view) = self.views.get_mut(&key) {
-            theme::ground::set_outer_bg(view.handle, outer_background);
+            let self_paints_shader = matches!(
+                view.kind,
+                Control::Panel
+                    | Control::Divider
+                    | Control::Text
+                    | Control::Icon
+                    | Control::Image
+                    | Control::InfoBar
+            );
+            theme::ground::set_outer_bg(view.handle, outer_background, self_paints_shader);
             if !view.label.is_null() {
-                theme::ground::set_outer_bg(view.label, outer_background);
+                theme::ground::set_outer_bg(view.label, outer_background, true);
             }
             if let Some(editor) = &view.civil_edit {
                 if let Some(chooser) = editor.chooser {
-                    theme::ground::set_outer_bg(chooser, outer_background);
+                    theme::ground::set_outer_bg(chooser, outer_background, false);
                 }
                 if !editor.note.is_null() {
-                    theme::ground::set_outer_bg(editor.note, outer_background);
+                    theme::ground::set_outer_bg(editor.note, outer_background, true);
                 }
             }
             if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status()) {
-                theme::ground::set_outer_bg(status, outer_background);
+                theme::ground::set_outer_bg(status, outer_background, false);
             }
             if view.kind == Control::Panel {
                 let (surface, border, radius) = panel_style(node);
@@ -245,10 +254,10 @@ impl Surface {
                 let colors = self.palette.info_bar(severity, background);
                 let fill_brush = self.brushes.get(colors.fill);
                 if let Some(btn) = bar.action {
-                    theme::ground::set_outer_bg(btn, colors.fill);
+                    theme::ground::set_outer_bg(btn, colors.fill, false);
                 }
                 if let Some(btn) = bar.dismiss {
-                    theme::ground::set_outer_bg(btn, colors.fill);
+                    theme::ground::set_outer_bg(btn, colors.fill, false);
                 }
                 bar.style(&self.palette, colors, fill_brush);
             } else if let Some(expander) = &mut view.expander {
@@ -258,7 +267,7 @@ impl Surface {
                     .as_ref()
                     .and_then(|app| app.get(FontRole::Caption))
                     .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
-                theme::ground::set_outer_bg(expander.body_bg, outer_background);
+                theme::ground::set_outer_bg(expander.body_bg, outer_background, true);
                 expander.style(view.handle, colors, self.fonts.body_strong(), caption_font);
                 background = colors.fill;
                 view.surface_color = Some(background);
@@ -296,8 +305,9 @@ impl Surface {
             let chrome_brush = self.brushes.get(background);
             if let Some(search) = &mut view.search_box {
                 let search_colors = self.palette.search_box(background);
-                theme::ground::set_outer_bg(search.frame, outer_background);
-                theme::ground::set_outer_bg(search.clear, search_colors.fill);
+                theme::ground::set_outer_bg(view.handle, search_colors.fill, false);
+                theme::ground::set_outer_bg(search.frame, outer_background, true);
+                theme::ground::set_outer_bg(search.clear, search_colors.fill, false);
                 search.style(&self.palette, search_colors, brush);
             }
             apply_colors(
@@ -448,7 +458,6 @@ impl Surface {
         self.content = wrapper.content;
         self.set_appearance(appearance)?;
         self.backdrop = wrapper.backdrop;
-        crate::win32::set_layered_parent(self.window, self.palette.ground().is_some());
         self.taskbar_progress = wrapper.taskbar_progress;
         self.sync_status(wrapper.status)?;
         let doomed: Vec<Key> = self
@@ -524,7 +533,10 @@ impl Surface {
             return Ok(true);
         }
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
-        let structure = changes.structure.iter().any(owns);
+        let structure = changes
+            .structure
+            .iter()
+            .any(|&key| crate::surfaces::scope_of(tree, scopes, key) == Some(owner));
         // Save focus before any view goes, and only when it could move.
         let focus = if structure || self.focus_touched(tree, changes) {
             self.snapshot_focus()
@@ -533,7 +545,6 @@ impl Surface {
         };
         let (restyle, font_relayout) = self.set_appearance(appearance)?;
         self.backdrop = wrapper.backdrop;
-        crate::win32::set_layered_parent(self.window, self.palette.ground().is_some());
         self.taskbar_progress = wrapper.taskbar_progress;
         let status = self.sync_status(wrapper.status)?;
         let doomed: Vec<Key> = changes
@@ -581,9 +592,12 @@ impl Surface {
             .map(|key| (key, false))
             .chain(parents)
         {
-            if owns(key)
-                && let Some((target, tab_owner)) =
-                    self.sync_target_cached(tree, *key, &mut target_cache)
+            if scopes.get(key).is_some_and(|&id| id != owner) {
+                continue;
+            }
+            if let Some((target, tab_owner)) =
+                self.sync_target_cached(tree, *key, &mut target_cache)
+                && owns(&target)
             {
                 targets.insert(target, tab_owner);
                 if self.views.get(&target).is_some_and(View::is_collection) {
@@ -599,8 +613,11 @@ impl Surface {
         // A collection whose children changed places what moved, came and
         // went by those nodes alone, instead of flattening every item.
         for key in &changes.moved {
-            if owns(key)
-                && let Some((target, _)) = self.sync_target_cached(tree, *key, &mut target_cache)
+            if scopes.get(key).is_some_and(|&id| id != owner) {
+                continue;
+            }
+            if let Some((target, _)) = self.sync_target_cached(tree, *key, &mut target_cache)
+                && owns(&target)
                 && let Some(delta) = deltas.get_mut(&target)
             {
                 delta.moved.push(*key);

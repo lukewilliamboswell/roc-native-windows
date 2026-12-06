@@ -2526,7 +2526,7 @@ fn bulk_list_view_250x10_insert_and_replace_matches_fresh_without_painting() {
         (ROWS * (COLS - 1)) as u64,
         "{insert_work}"
     );
-    insert_work.at_most(&[(Op::Paint, 0), (Op::Erase, 0)]);
+    insert_work.at_most(&[(Op::Paint, 0), (Op::Erase, 0), (Op::PlanVisit, 8)]);
 
     let fresh_first = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack");
@@ -2574,7 +2574,7 @@ fn bulk_list_view_250x10_insert_and_replace_matches_fresh_without_painting() {
         (REPLACED_ROWS * (COLS - 1)) as u64,
         "{replace_work}"
     );
-    replace_work.at_most(&[(Op::Paint, 0), (Op::Erase, 0)]);
+    replace_work.at_most(&[(Op::Paint, 0), (Op::Erase, 0), (Op::PlanVisit, 8)]);
 
     let fresh_second = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack");

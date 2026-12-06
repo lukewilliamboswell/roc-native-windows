@@ -14,20 +14,18 @@ pub(crate) mod resources;
 use crate::Result;
 use crate::native;
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::{HDC, HFONT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, PostMessageW, WM_APP, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_CLIPSIBLINGS,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -98,47 +96,7 @@ pub(crate) fn text_width(dc: HDC, text: &str) -> i32 {
     native::text_extent(dc, &text[..text.len() - 1]).cx
 }
 
-/// Whether the process manifest enables `WS_EX_LAYERED` on `WS_CHILD` HWNDs:
-/// 0 = unknown, 1 = unsupported (e.g. unit test binary without manifest), 2 = supported.
-static LAYERED_CHILDREN: AtomicU8 = AtomicU8::new(0);
-
-thread_local! {
-    /// Top-level HWNDs with an active backdrop ground whose direct children
-    /// should be created with `WS_EX_LAYERED` up front to avoid a post-create
-    /// `SetWindowLongPtrW(GWL_EXSTYLE)` style flip.
-    static LAYERED_PARENTS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
-    /// `(hwnd, parent)` pairs created with `WS_EX_LAYERED` up front and awaiting
-    /// ingestion into `theme::ground`'s layer cache.
-    static PENDING_LAYERED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Record whether direct children created under `parent` should receive
-/// `WS_EX_LAYERED` up front at `CreateWindowExW` time.
-pub(crate) fn set_layered_parent(parent: HWND, layered: bool) {
-    LAYERED_PARENTS.with_borrow_mut(|parents| {
-        if layered {
-            parents.insert(parent as usize);
-        } else {
-            parents.remove(&(parent as usize));
-        }
-    });
-}
-
-fn wants_layered_child(parent: HWND) -> bool {
-    !parent.is_null()
-        && LAYERED_CHILDREN.load(Ordering::Relaxed) != 1
-        && LAYERED_PARENTS.with_borrow(|parents| parents.contains(&(parent as usize)))
-}
-
-/// Drain the `(hwnd, parent)` pairs created with `WS_EX_LAYERED` since the
-/// last drain so `theme::ground` tracks them without extra Win32 style reads.
-pub(crate) fn take_pending_layered() -> Vec<(usize, usize)> {
-    PENDING_LAYERED.with_borrow_mut(std::mem::take)
-}
-
-/// Create a child HWND under `parent`, passing `WS_EX_LAYERED` directly in
-/// `CreateWindowExW` when `parent` is a grounded top-level window and the
-/// process manifest supports layered child windows.
+/// Create a child HWND under `parent`.
 pub(crate) fn create_child_window(
     parent: HWND,
     ex: u32,
@@ -148,70 +106,25 @@ pub(crate) fn create_child_window(
     // SAFETY: `parent` is live on this thread and `class` is a valid terminated
     // window class string.
     unsafe {
-        let instance = GetModuleHandleW(null());
-        let mut created_layered = false;
-        let hwnd = if ex & WS_EX_LAYERED == 0 && wants_layered_child(parent) {
-            let layered = CreateWindowExW(
-                ex | WS_EX_LAYERED,
-                class,
-                w!(""),
-                style,
-                0,
-                0,
-                0,
-                0,
-                parent,
-                null_mut(),
-                instance,
-                null(),
-            );
-            if layered.is_null() {
-                LAYERED_CHILDREN.store(1, Ordering::Relaxed);
-                CreateWindowExW(
-                    ex,
-                    class,
-                    w!(""),
-                    style,
-                    0,
-                    0,
-                    0,
-                    0,
-                    parent,
-                    null_mut(),
-                    instance,
-                    null(),
-                )
-            } else {
-                LAYERED_CHILDREN.store(2, Ordering::Relaxed);
-                created_layered = true;
-                layered
-            }
-        } else {
-            CreateWindowExW(
-                ex,
-                class,
-                w!(""),
-                style,
-                0,
-                0,
-                0,
-                0,
-                parent,
-                null_mut(),
-                instance,
-                null(),
-            )
-        };
+        let hwnd = CreateWindowExW(
+            ex,
+            class,
+            w!(""),
+            style,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
         if hwnd.is_null() {
             return Err(format!(
                 "cannot create Windows control: {}",
                 std::io::Error::last_os_error()
             ));
-        }
-        if created_layered {
-            PENDING_LAYERED.with_borrow_mut(|pending| {
-                pending.push((hwnd as usize, parent as usize));
-            });
         }
         Ok(hwnd)
     }

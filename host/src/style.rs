@@ -3751,7 +3751,9 @@ pub(crate) mod native {
                     0
                 };
                 if paint.top_border_only {
-                    FillRect(dc, &rect, brush);
+                    if !crate::theme::ground::paint_under(hwnd, dc, rect, paint.background) {
+                        FillRect(dc, &rect, brush);
+                    }
                     if let Some(border) = paint.border {
                         fill_rect(
                             dc,

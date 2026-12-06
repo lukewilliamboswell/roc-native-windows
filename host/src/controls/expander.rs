@@ -180,6 +180,9 @@ unsafe fn paint_body(hwnd: HWND, dc: HDC, state: BodyPaint) {
             bottom: client.bottom,
         };
         let mut canvas = Canvas::new(client, state.outer_bg);
+        if let Some(under) = crate::theme::ground::backdrop_under(hwnd, client, state.outer_bg) {
+            canvas.seed(&under);
+        }
         canvas.fill(extended, radius as f32, state.fill);
         canvas.ring(extended, radius as f32, stroke, state.border);
         blit_canvas(dc, &canvas);

@@ -1700,12 +1700,11 @@ impl Surface {
     pub(super) fn prepare_ground(&mut self, may_have_new_hwnds: bool) {
         let ground = self.palette.ground();
         let ground_changed = theme::ground::apply(self.window, ground);
-        let key = ground.map(|(_, key)| key);
-        let layered = key.is_some() || !self.cards.is_empty();
+        let layered = ground.is_some() || !self.cards.is_empty();
         if (layered || self.ground_layered)
             && (may_have_new_hwnds || ground_changed || layered != self.ground_layered)
         {
-            theme::ground::layer_children(self.window, key);
+            theme::ground::layer_children(self.window, ground);
             self.ground_layered = layered;
         }
     }
@@ -1733,12 +1732,11 @@ impl Surface {
             self.dpi,
         )?;
         let has_cards = !self.cards.is_empty();
-        let key = ground.map(|(_, key)| key);
-        let layered = key.is_some() || has_cards;
+        let layered = ground.is_some() || has_cards;
         if (layered || self.ground_layered)
             && (had_cards || has_cards || ground_changed || layered != self.ground_layered)
         {
-            theme::ground::layer_children(self.window, key);
+            theme::ground::layer_children(self.window, ground);
             self.ground_layered = layered;
         }
         Ok(())

@@ -588,7 +588,7 @@ impl App {
             self.unsynced = true;
         }
         for update in resized {
-            if let Some(owner) = self.surface.for_key(update.key)
+            if let Some(owner) = self.surface.for_key(&self.tree, update.key)
                 && let Some(surface) = self.surface.at_mut(owner)
             {
                 surface.accept_image_resize(update.key, update.source, update.image)?;
@@ -874,7 +874,7 @@ impl App {
         let focus_changed = self.dirty.focus_changed_since(turn_start_focus);
         for (op, id) in references {
             if let Some(key) = self.tree.reference(id)
-                && let Some(owner) = self.surface.for_key(key)
+                && let Some(owner) = self.surface.for_key(&self.tree, key)
                 && !self.window_blocked(owner)
                 && let Some(surface) = self.surface.at_mut(owner)
             {
@@ -966,7 +966,7 @@ impl App {
     fn surface_for_key(&self, key: Key) -> Option<Key> {
         self.tree
             .contains(key)
-            .then(|| self.surface.for_key(key))
+            .then(|| self.surface.for_key(&self.tree, key))
             .flatten()
     }
 
@@ -1103,7 +1103,7 @@ impl App {
     fn publish_rasters(&mut self, images: Vec<RasterUpdate>) -> bool {
         let mut changed = false;
         for (key, pixels) in images {
-            if let Some(owner) = self.surface.for_key(key)
+            if let Some(owner) = self.surface.for_key(&self.tree, key)
                 && let Some(surface) = self.surface.at_mut(owner)
             {
                 surface.set_raster(key, pixels);

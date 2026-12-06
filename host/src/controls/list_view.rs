@@ -1406,9 +1406,31 @@ mod native {
 
             // Track rows whose cell styles changed even if their text did not,
             // so custom draw repaints updated tones/pills immediately.
+            let has_clear = plan.iter().any(|change| matches!(change, Change::Clear));
             let mut style_invalidations: Vec<usize> = Vec::new();
             let mut pill_remeasure: Vec<(usize, usize)> = Vec::new();
+            let style_candidates = rewritten.len()
+                + if inserted == removed {
+                    old_mid.len()
+                } else {
+                    0
+                };
+            let touched_rows: Option<HashSet<usize>> =
+                (!has_clear && style_candidates > 16 && plan.len() > 16).then(|| {
+                    plan.iter()
+                        .filter_map(|change| match *change {
+                            Change::Insert(row) | Change::Cell { row, .. } => Some(row),
+                            Change::Clear | Change::Delete(_) => None,
+                        })
+                        .collect()
+                });
             let plan_touched_row = |target: usize| {
+                if has_clear {
+                    return true;
+                }
+                if let Some(touched) = &touched_rows {
+                    return touched.contains(&target);
+                }
                 plan.iter().any(|change| match *change {
                     Change::Clear => true,
                     Change::Insert(row) | Change::Cell { row, .. } => row == target,
@@ -1448,7 +1470,6 @@ mod native {
             let incremental = self.measured.font == Some((font as usize, dpi));
             let mut measure = Measure::new(hwnd, font, dpi, &mut self.text_widths);
             let desired = &self.items;
-            let has_clear = plan.iter().any(|change| matches!(change, Change::Clear));
             let structural_edits = plan
                 .iter()
                 .filter(|change| matches!(change, Change::Delete(_) | Change::Insert(_)))

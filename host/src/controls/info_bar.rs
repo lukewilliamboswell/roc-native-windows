@@ -353,6 +353,9 @@ unsafe fn paint_info_bar(hwnd: HWND, dc: HDC, state: &PaintState) {
         let stroke = dip(1).max(1) as f32;
 
         let mut canvas = Canvas::new(client, colors.outer_bg);
+        if let Some(under) = crate::theme::ground::backdrop_under(hwnd, client, colors.outer_bg) {
+            canvas.seed(&under);
+        }
         canvas.fill(client, radius, colors.fill);
         canvas.ring(client, radius, stroke, colors.border);
 

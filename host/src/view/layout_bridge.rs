@@ -375,6 +375,7 @@ impl Surface {
         let mut arranged = Vec::with_capacity(changes.len());
         let mut arranged_lists = Vec::new();
         let mut arranged_expanders = Vec::new();
+        let mut hidden = Vec::new();
         let mut batch = WindowPosBatch::with_capacity(changes.len());
         for Change {
             placement: item,
@@ -427,7 +428,7 @@ impl Surface {
                 after = view.label;
             }
             if !view.label.is_null() && label_height == 0 {
-                native::hide(&[view.label]);
+                hidden.push(view.label);
             }
             let control_y = y + label_height;
             let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
@@ -681,7 +682,6 @@ impl Surface {
             };
         }
         batch.flush();
-        let mut hidden = Vec::new();
         for (key, x, body_y, width, body_h) in arranged_expanders {
             let Some(view) = self.views.get(&key) else {
                 continue;
@@ -704,8 +704,10 @@ impl Surface {
                 .and_then(|k| self.views.get(&k))
                 .map(|v| if !v.tail.is_null() { v.tail } else { v.handle })
                 .unwrap_or(view.handle);
-            position(expander.body_bg, after_hwnd, x, body_y, width, body_h);
+            batch.set_parent(view.parent);
+            batch.position(expander.body_bg, after_hwnd, x, body_y, width, body_h);
         }
+        batch.flush();
         for key in arranged_lists {
             if let Some(view) = self.views.get_mut(&key)
                 && let Some(report) = &mut view.list_view
@@ -1200,21 +1202,19 @@ impl WindowPosBatch {
         }
         let after_moved = !after.is_null() && self.reordered.contains(&(after as usize));
         let z_ok = !after_moved && ordered(hwnd, after);
-        // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
-        unsafe {
-            let bounds = client_rect_in_parent(hwnd);
+        if z_ok && native::shown(hwnd) == visible {
+            // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
+            let bounds = unsafe { client_rect_in_parent(hwnd) };
             let top = match far(hwnd) {
                 Some(far) if (far.x, far.y) == (x, y) => far.top,
                 _ => y,
             };
-            if z_ok
-                && native::shown(hwnd) == visible
-                && (
-                    bounds.left,
-                    bounds.top,
-                    bounds.right - bounds.left,
-                    bounds.bottom - bounds.top,
-                ) == (x, top, width, height)
+            if (
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+            ) == (x, top, width, height)
             {
                 return;
             }
@@ -1291,24 +1291,22 @@ pub(super) fn position_visible(
     if !visible {
         native::release_redraw(hwnd);
     }
-    // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
-    unsafe {
+    if ordered(hwnd, after) && native::shown(hwnd) == visible {
+        // SAFETY: The target and its preceding sibling, if any, are live HWNDs.
         // A control that keeps its place, order and visibility is left
         // alone so nothing repaints. A far control is where its last move
         // left it while it still wants the same place.
-        let bounds = client_rect_in_parent(hwnd);
+        let bounds = unsafe { client_rect_in_parent(hwnd) };
         let top = match far(hwnd) {
             Some(far) if (far.x, far.y) == (x, y) => far.top,
             _ => y,
         };
-        if ordered(hwnd, after)
-            && native::shown(hwnd) == visible
-            && (
-                bounds.left,
-                bounds.top,
-                bounds.right - bounds.left,
-                bounds.bottom - bounds.top,
-            ) == (x, top, width, height)
+        if (
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+        ) == (x, top, width, height)
         {
             return;
         }

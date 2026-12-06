@@ -185,7 +185,12 @@ fn shader_backdrop_bakes_once_and_shows_under_keyed_controls() {
     let window = host.window();
     let (material, key) = ground::current(window).unwrap();
     assert_eq!(material, Material::Shader);
-    let keyed = keys_children(&host, key);
+    // Text (10) and elevated card panel (12) self-paint the shader backdrop,
+    // and checkbox (13) sits on the opaque card: none require WS_EX_LAYERED.
+    assert!(
+        !ground::has_layered_children(window),
+        "shader backdrop with only self-painted and opaque-card controls needs no layered children"
+    );
     assert!(!crate::shader::ready(), "the first bake is pending");
     bake(&mut host);
     host.show();
@@ -195,9 +200,7 @@ fn shader_backdrop_bakes_once_and_shows_under_keyed_controls() {
     let margin = pixel(&frame, 2, 2);
     let behind_text = pixel(&frame, text.right - 2, text.top + 1);
     assert_ne!(margin, key, "the ground shows the bake");
-    if keyed {
-        assert_ne!(behind_text, key, "the text's background shows the bake");
-    }
+    assert_ne!(behind_text, key, "the text's background shows the bake");
     assert_ne!(pixel(&frame, card.left + 8, card.top + 8), behind_text);
     // The glow is not flat: its top-left pool tints the ground.
     let far = client(window);
@@ -536,4 +539,84 @@ fn scroll_view_children_stay_unlayered_and_capture_keys_through_backdrop() {
     assert!(ground::current(window).is_none());
     assert!(!ground::has_layered_children(window));
     assert!(!ground::has_layered_children(scroll));
+}
+
+// perf: on a shader backdrop (which keeps an ordinary opaque top-level frame
+// without DwmExtendFrameIntoClientArea), opaque-card children and controls
+// that self-paint the shader backdrop (Panel, Text, Icon, Divider, Image,
+// InfoBar, Expander body, SearchBox frame) stay unlayered, avoiding per-child
+// DWM redirection surfaces while still blending smoothly over the baked
+// shader.
+#[test]
+fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
+    crate::shader::register_for_tests();
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .attr(3, "padding", Some("16"))
+            .attr(3, "spacing", Some("8"))
+            .element(10, 3, 0, "ui-text")
+            .text(11, 10, 0, "Header")
+            .element(12, 3, 0, "ui-panel")
+            .attr(12, "surface", Some("elevated"))
+            .attr(12, "radius", Some("8"))
+            .attr(12, "padding", Some("12"))
+            .element(13, 12, 0, "ui-vstack")
+            .element(14, 13, 0, "ui-button")
+            .text(15, 14, 0, "Card Action")
+            .element(16, 13, 0, "ui-search-box")
+            .attr(16, "placeholder", Some("Filter"))
+            .element(17, 3, 0, "ui-info-bar")
+            .attr(17, "title", Some("Notice"))
+            .attr(17, "message", Some("Ready"))
+            .element(18, 3, 0, "ui-expander")
+            .attr(18, "title", Some("Details"))
+            .attr(18, "expanded", Some("true"))
+            .element(19, 18, 0, "ui-text")
+            .text(20, 19, 0, "Body");
+        c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
+    });
+    let window = host.window();
+    assert_eq!(
+        ground::current(window).map(|(m, _)| m),
+        Some(Material::Shader)
+    );
+    for id in [10, 12, 14, 16, 17, 19] {
+        assert!(
+            !ground::is_layered(host.handle(id)),
+            "control {id} should stay unlayered on shader backdrop"
+        );
+    }
+    let (frame, clear) = host
+        .surface()
+        .search_box_handles(host.tree.key(16).unwrap())
+        .unwrap();
+    assert!(!ground::is_layered(frame));
+    assert!(!ground::is_layered(clear));
+    let body = host
+        .surface()
+        .expander_body_handle(host.tree.key(18).unwrap())
+        .unwrap();
+    assert!(!ground::is_layered(body));
+
+    let backdrop = 0x00d0_6020;
+    ground::set_image(window, Some(&flat_bake(window, [0x20, 0x60, 0xd0])));
+    host.show();
+    host.repaint();
+    let capture = crate::capture::print_window(window).unwrap();
+    let header = placed(&host, 10);
+    assert_eq!(
+        pixel(&capture, header.right - 2, header.top + 1),
+        backdrop,
+        "self-painted ground text shows baked shader without WS_EX_LAYERED"
+    );
+
+    // Transitioning shader -> mica-alt -> solid leaves no stale layer state.
+    host.apply(|c| {
+        c.attr(WINDOW, "backdrop", Some("mica-alt"));
+    });
+    host.apply(|c| {
+        c.attr(WINDOW, "backdrop", Some("solid"));
+    });
+    assert!(ground::current(window).is_none());
+    assert!(!ground::has_layered_children(window));
 }

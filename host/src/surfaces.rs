@@ -191,6 +191,41 @@ impl CachedPlan {
     }
 }
 
+/// Data-projected collection tags whose subtrees contain only rows, cells,
+/// tree items, or options (never nested windows, dialogs, or independently
+/// mounted views). Skipping them during window planning avoids thousands of
+/// redundant plan visits and `scopes` entries on large tables.
+fn is_data_collection(tag: &str) -> bool {
+    matches!(
+        tag,
+        "ui-list-view"
+            | "ui-data-grid"
+            | "ui-tree-view"
+            | "ui-combo-box"
+            | "ui-list-box"
+            | "ui-radio-group"
+    )
+}
+
+/// Resolve the window scope that owns `key`: direct lookup in `scopes`, or
+/// inherited from an enclosing data-collection ancestor whose subtree was
+/// skipped during planning.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn scope_of(tree: &Tree, scopes: &BTreeMap<Key, Key>, key: Key) -> Option<Key> {
+    if let Some(&owner) = scopes.get(&key) {
+        return Some(owner);
+    }
+    let mut at = tree.parent(key)?;
+    loop {
+        if let Kind::Element(tag) = &tree.node(at).kind
+            && is_data_collection(tag)
+        {
+            return scopes.get(&at).copied();
+        }
+        at = tree.parent(at)?;
+    }
+}
+
 /// Give every node below `key` changed since `since` the scope `owner`,
 /// as `WindowPlan::visit` would. `false` on a window, on a dialog the plan
 /// does not know, and on a known dialog under another owner than its
@@ -216,6 +251,10 @@ fn rescope(
                 return declarations
                     .iter()
                     .any(|declaration| declaration.id == key && declaration.owner == Some(owner));
+            }
+            tag if is_data_collection(tag) => {
+                scopes.insert(key, owner);
+                return true;
             }
             _ => {}
         }
@@ -440,6 +479,9 @@ impl WindowPlan {
             _ => {}
         }
         self.scopes.insert(key, owner);
+        if matches!(&node.kind, Kind::Element(tag) if is_data_collection(tag)) {
+            return Ok(());
+        }
         for &child in &node.children {
             self.visit(tree, child, owner, in_dialog, dialogs)?;
         }
@@ -1222,11 +1264,10 @@ mod native {
             self.mounted.get(&id).map(|entry| entry.window.0)
         }
 
-        pub(crate) fn for_key(&self, key: Key) -> Option<Key> {
+        pub(crate) fn for_key(&self, tree: &Tree, key: Key) -> Option<Key> {
             self.plans
                 .scopes()
-                .and_then(|scopes| scopes.get(&key))
-                .copied()
+                .and_then(|scopes| super::scope_of(tree, scopes, key))
                 .filter(|id| self.mounted.contains_key(id))
         }
 

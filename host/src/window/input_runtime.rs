@@ -41,7 +41,7 @@ pub(super) struct InputState {
 impl App {
     fn input_handle(&self, key: Key) -> Option<HWND> {
         self.surface
-            .at(self.surface.for_key(key)?)?
+            .at(self.surface.for_key(&self.tree, key)?)?
             .spec_handle(key)
     }
 
@@ -62,7 +62,7 @@ impl App {
     }
 
     fn input_open(&self, key: Key) -> bool {
-        let Some(owner) = self.surface.for_key(key) else {
+        let Some(owner) = self.surface.for_key(&self.tree, key) else {
             return false;
         };
         if self.window_blocked(owner) {
@@ -100,7 +100,7 @@ impl App {
 
     pub(super) fn cancel_surface_drag(&mut self, surface_id: Key) {
         if let Some(drag) = self.input.captured
-            && self.surface.for_key(drag.key) == Some(surface_id)
+            && self.surface.for_key(&self.tree, drag.key) == Some(surface_id)
         {
             self.cancel_drag();
         }

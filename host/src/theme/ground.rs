@@ -18,7 +18,7 @@
 use crate::backdrop::Material;
 use crate::raster::Pixels;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
@@ -250,7 +250,6 @@ fn extend_frame(window: HWND, inset: i32) {
 
 /// Forget a destroyed window's ground.
 pub(crate) fn forget(window: HWND) {
-    crate::win32::set_layered_parent(window, false);
     GROUNDS.with_borrow_mut(|grounds| grounds.remove(&(window as usize)));
     LAYERED_COUNTS.with_borrow_mut(|counts| counts.remove(&(window as usize)));
 }
@@ -329,15 +328,32 @@ pub(crate) fn moved(window: HWND, controls: &[HWND]) {
     if !any_baked(window) || controls.is_empty() {
         return;
     }
+    let moved_set: Option<HashSet<usize>> =
+        (controls.len() > 8).then(|| controls.iter().map(|&hwnd| hwnd as usize).collect());
+    let contains = |hwnd: HWND| match &moved_set {
+        Some(set) => set.contains(&(hwnd as usize)),
+        None => controls.contains(&hwnd),
+    };
     let painters = PAINTERS.with_borrow(|painters| {
+        if painters.is_empty() {
+            return Vec::new();
+        }
         painters
             .iter()
             .filter(|&(&painter, _)| {
-                let painter = painter as HWND;
-                controls.iter().any(|&control| {
-                    // SAFETY: IsChild only reads the window hierarchy.
-                    control == painter || unsafe { IsChild(control, painter) } != 0
-                })
+                let mut at = painter as HWND;
+                while !at.is_null() {
+                    if contains(at) {
+                        return true;
+                    }
+                    if at == window {
+                        break;
+                    }
+                    // SAFETY: GetParent only reads the window hierarchy; a
+                    // destroyed handle returns null and ends the walk.
+                    at = unsafe { GetParent(at) };
+                }
+                false
             })
             .map(|(&painter, &band)| (painter as HWND, band))
             .collect::<Vec<_>>()
@@ -638,13 +654,9 @@ pub(crate) fn scrolled(hwnd: HWND) {
 /// The layering state currently applied to a child HWND.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayerState {
-    /// Created with `WS_EX_LAYERED` up front, awaiting its first
-    /// `SetLayeredWindowAttributes` call.
-    Pending,
     /// Layered opaque (`WS_EX_LAYERED` with `LWA_ALPHA` = 255): insulates a
     /// control on an opaque card from `DwmExtendFrameIntoClientArea(-1)` and
-    /// keeps it composited above its layered sibling card, at ~4x lower DWM
-    /// cost than `LWA_COLORKEY`.
+    /// keeps it composited above its layered sibling card.
     Opaque,
     /// Layered color-keyed (`WS_EX_LAYERED` with `LWA_COLORKEY | LWA_ALPHA`).
     Keyed(COLORREF),
@@ -656,6 +668,15 @@ struct LayeredEntry {
     parent: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OuterSurface {
+    background: COLORREF,
+    /// Whether this HWND paints a baked shader backdrop directly into its own
+    /// DC (`paint_under` / `backdrop_under`), so it needs no `WS_EX_LAYERED`
+    /// color-keying on `Material::Shader` backdrops.
+    self_paints_shader: bool,
+}
+
 thread_local! {
     /// Applied layering state per child HWND, avoiding redundant Win32
     /// `GetWindowLongPtrW` / `GetLayeredWindowAttributes` / `SetLayeredWindowAttributes`
@@ -665,10 +686,11 @@ thread_local! {
     /// `layer_within` and `invalidate_layered_descendants` can skip subtrees
     /// (such as `RocScrollView` children) in O(1) when none are layered.
     static LAYERED_COUNTS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
-    /// Container (outer) background color recorded for each styled control
-    /// HWND, so opaque-card children can use fast `LWA_ALPHA` while ground
-    /// and shader-card children use `LWA_COLORKEY | LWA_ALPHA`.
-    static OUTER_BG: RefCell<HashMap<usize, COLORREF>> = RefCell::new(HashMap::new());
+    /// Container (outer) background surface recorded for each styled control
+    /// HWND, so opaque-card and self-painting controls avoid unnecessary
+    /// `WS_EX_LAYERED` surfaces on shader backdrops and use `LWA_ALPHA` on
+    /// system backdrops.
+    static OUTER_BG: RefCell<HashMap<usize, OuterSurface>> = RefCell::new(HashMap::new());
 }
 
 fn adjust_parent_count(parent: usize, delta: isize) {
@@ -684,45 +706,32 @@ fn adjust_parent_count(parent: usize, delta: isize) {
     });
 }
 
-fn ingest_pending() {
-    let pending = crate::win32::take_pending_layered();
-    if pending.is_empty() {
-        return;
-    }
-    LAYERED.with_borrow_mut(|layered| {
-        for (hwnd, parent) in pending {
-            if let Some(old) = layered.insert(
-                hwnd,
-                LayeredEntry {
-                    state: LayerState::Pending,
-                    parent,
-                },
-            ) {
-                if old.parent != parent {
-                    adjust_parent_count(old.parent, -1);
-                    adjust_parent_count(parent, 1);
-                }
-            } else {
-                adjust_parent_count(parent, 1);
-            }
-        }
-    });
-}
-
-/// Record the container background color that `hwnd` visually sits on.
-pub(crate) fn set_outer_bg(hwnd: HWND, background: COLORREF) {
+/// Record the container background color that `hwnd` visually sits on, and
+/// whether `hwnd` paints a baked shader backdrop directly into its own DC.
+pub(crate) fn set_outer_bg(hwnd: HWND, background: COLORREF, self_paints_shader: bool) {
     if hwnd.is_null() {
         return;
     }
     OUTER_BG.with_borrow_mut(|map| {
-        map.insert(hwnd as usize, background);
+        map.insert(
+            hwnd as usize,
+            OuterSurface {
+                background,
+                self_paints_shader,
+            },
+        );
     });
 }
 
-fn outer_bg_of(hwnd: HWND) -> Option<COLORREF> {
+fn outer_surface_of(hwnd: HWND) -> Option<OuterSurface> {
     OUTER_BG
         .with_borrow(|map| map.get(&(hwnd as usize)).copied())
-        .or_else(|| super::props::colors(hwnd).map(|colors| colors.background))
+        .or_else(|| {
+            super::props::colors(hwnd).map(|colors| OuterSurface {
+                background: colors.background,
+                self_paints_shader: false,
+            })
+        })
 }
 
 /// Update parent bookkeeping when a child control is reparented.
@@ -730,7 +739,6 @@ pub(crate) fn reparented(hwnd: HWND, new_parent: HWND) {
     if hwnd.is_null() {
         return;
     }
-    ingest_pending();
     let next = new_parent as usize;
     LAYERED.with_borrow_mut(|layered| {
         if let Some(entry) = layered.get_mut(&(hwnd as usize))
@@ -749,7 +757,6 @@ pub(crate) fn forget_child(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    ingest_pending();
     let key = hwnd as usize;
     OUTER_BG.with_borrow_mut(|map| map.remove(&key));
     PAINTERS.with_borrow_mut(|painters| painters.remove(&key));
@@ -764,43 +771,51 @@ pub(crate) fn forget_child(hwnd: HWND) {
 /// Whether `parent` currently has any direct `WS_EX_LAYERED` child tracked by
 /// `ground`.
 pub(crate) fn has_layered_children(parent: HWND) -> bool {
-    ingest_pending();
     LAYERED_COUNTS.with_borrow(|counts| counts.get(&(parent as usize)).copied().unwrap_or(0) > 0)
 }
 
-/// Make every control on `window` a layered child when `key` or a shader card
-/// is active, or an ordinary child again when neither is.
+/// Layer the children of `window` that require `WS_EX_LAYERED` for `ground` or
+/// any active shader cards, and remove `WS_EX_LAYERED` from the rest.
 ///
-/// A `RocScrollView` owns its own layered surface, so non-layered children
-/// inside it render directly into that single redirection bitmap and inherit
-/// its color key without paying per-child DWM layered surface setup. Only
-/// children inside a scroll view that sit on a shader card with a distinct
-/// key are layered individually. Direct children of `window` sitting on an
-/// opaque card use `LWA_ALPHA` (opaque) instead of `LWA_COLORKEY | LWA_ALPHA`.
-pub(crate) fn layer_children(window: HWND, key: Option<COLORREF>) {
-    ingest_pending();
+/// - On system backdrops (`Mica`, `MicaAlt`, `Acrylic`), `DwmExtendFrameIntoClientArea(-1)`
+///   is active, so every direct child needs `WS_EX_LAYERED`: keyed on the
+///   ground (`LWA_COLORKEY | LWA_ALPHA`) and opaque (`LWA_ALPHA`) on cards.
+/// - On `Material::Shader` backdrops, the top-level window keeps an ordinary
+///   opaque frame (no `DwmExtendFrameIntoClientArea`), so opaque-card controls
+///   and controls that paint the baked shader directly (`Panel`, `Text`,
+///   `Icon`, `Divider`, `Image`, `InfoBar`, `Expander` body, `SearchBox`
+///   frame) stay plain unlayered HWNDs, avoiding per-child DWM redirection
+///   surfaces. Only other controls sitting directly on the shader ground or a
+///   shader card are color-keyed.
+/// - Inside a layered `RocScrollView`, non-layered children render directly
+///   into the scroll view's single redirection surface and inherit its key.
+pub(crate) fn layer_children(window: HWND, ground: Option<(Material, COLORREF)>) {
     let cards = card_keys(root_of(window));
-    layer_within(window, None, key, &cards);
+    layer_within(window, None, ground, &cards);
 }
 
 /// Layer each child of `parent` according to `parent_layer` (when `parent` is
-/// itself a layered `RocScrollView`), the window ground `key`, and any shader
+/// itself a layered `RocScrollView`), the window `ground`, and any shader
 /// `cards`.
 fn layer_within(
     parent: HWND,
     parent_layer: Option<LayerState>,
-    key: Option<COLORREF>,
+    ground: Option<(Material, COLORREF)>,
     cards: &[COLORREF],
 ) {
+    let system_backdrop = ground.is_some_and(|(material, _)| material.system());
+    let key = ground.map(|(_, key)| key);
     // SAFETY: The window and its children live on this thread.
     unsafe {
         let mut child = GetWindow(parent, GW_CHILD);
         while !child.is_null() {
-            let outer_bg = if parent_layer.is_none() || !cards.is_empty() {
-                outer_bg_of(child)
+            let surface = if parent_layer.is_none() || !cards.is_empty() {
+                outer_surface_of(child)
             } else {
                 None
             };
+            let outer_bg = surface.map(|s| s.background);
+            let self_paints = surface.is_some_and(|s| s.self_paints_shader);
             let on_card = if cards.is_empty() {
                 None
             } else {
@@ -809,6 +824,8 @@ fn layer_within(
             let desired = if let Some(card_key) = on_card {
                 if parent_layer == Some(LayerState::Keyed(card_key)) {
                     None
+                } else if self_paints {
+                    (parent_layer.is_none() && system_backdrop).then_some(LayerState::Opaque)
                 } else {
                     Some(LayerState::Keyed(card_key))
                 }
@@ -818,10 +835,16 @@ fn layer_within(
                 // inherit its color key / opacity.
                 None
             } else if let Some(wk) = key {
-                if outer_bg.is_none_or(|bg| bg == wk) {
+                if system_backdrop {
+                    if outer_bg.is_none_or(|bg| bg == wk) {
+                        Some(LayerState::Keyed(wk))
+                    } else {
+                        Some(LayerState::Opaque)
+                    }
+                } else if outer_bg.is_none_or(|bg| bg == wk) && !self_paints {
                     Some(LayerState::Keyed(wk))
                 } else {
-                    Some(LayerState::Opaque)
+                    None
                 }
             } else {
                 None
@@ -830,7 +853,7 @@ fn layer_within(
             if crate::controls::scroll_view::is_scroll_view(child) {
                 let effective = desired.or(parent_layer);
                 if effective.is_none() || !cards.is_empty() || has_layered_children(child) {
-                    layer_within(child, effective, key, cards);
+                    layer_within(child, effective, ground, cards);
                 }
             }
             child = GetWindow(child, GW_HWNDNEXT);
@@ -879,7 +902,6 @@ fn layer(hwnd: HWND, parent: HWND, desired: Option<LayerState>) {
                     LayerState::Opaque => {
                         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
                     }
-                    LayerState::Pending => unreachable!(),
                 }
                 LAYERED.with_borrow_mut(|layered| {
                     let parent_id = parent as usize;
@@ -901,15 +923,12 @@ fn layer(hwnd: HWND, parent: HWND, desired: Option<LayerState>) {
             }
             None => {
                 let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                let was_pending = cached.is_some_and(|entry| entry.state == LayerState::Pending);
                 if style & WS_EX_LAYERED != 0 {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style & !WS_EX_LAYERED) as isize);
-                    if !was_pending {
-                        crate::native::redraw(
-                            hwnd,
-                            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-                        );
-                    }
+                    crate::native::redraw(
+                        hwnd,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+                    );
                 }
                 LAYERED.with_borrow_mut(|layered| {
                     if let Some(old) = layered.remove(&key) {
@@ -930,11 +949,10 @@ pub(crate) fn is_layered(child: HWND) -> bool {
 
 /// The color key a capture applies to `child`'s printed pixels.
 pub(crate) fn child_key(child: HWND) -> Option<COLORREF> {
-    ingest_pending();
     if let Some(entry) = LAYERED.with_borrow(|map| map.get(&(child as usize)).copied()) {
         return match entry.state {
             LayerState::Keyed(key) => Some(key),
-            LayerState::Opaque | LayerState::Pending => None,
+            LayerState::Opaque => None,
         };
     }
     // SAFETY: The reads write only the locals.
