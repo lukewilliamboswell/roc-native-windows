@@ -904,6 +904,12 @@ pub(crate) mod native {
             }
         }
 
+        /// Whether custom-painted controls should use crisp sharp architectural
+        /// corners (`WindowCorners::Square`) instead of Fluent rounding.
+        pub(crate) fn square_corners(&self) -> bool {
+            self.corners == WindowCorners::Square
+        }
+
         /// The text color for a control filled with `fill`: the palette's
         /// text, or black or white where that would fall below 4.5:1.
         /// Contrast themes keep their paired system colors.
@@ -1509,8 +1515,20 @@ pub(crate) mod native {
             None,
             if on { 1.0 } else { 0.0 },
             stroke,
+            false,
             f,
         )
+    }
+
+    /// Signed distance to an axis-aligned rounded box centered at `(cx, cy)`
+    /// with half-extents `(hx, hy)` and corner radius `r`.
+    fn sd_round_rect(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+        let r = r.min(hx).min(hy).max(0.0);
+        let qx = (x - cx).abs() - (hx - r);
+        let qy = (y - cy).abs() - (hy - r);
+        let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+        let inside = qx.max(qy).min(0.0);
+        outside + inside - r
     }
 
     /// Antialiased BGRA pixels for a toggle switch at continuous animation
@@ -1518,6 +1536,8 @@ pub(crate) mod native {
     /// the thumb X and crossfading track fill & thumb color. When `backdrop`
     /// is supplied (top-down BGR pixels matching `layout.track`), uncovered
     /// pixels and antialiased edges blend directly over the baked shader.
+    /// When `square` is true, renders a crisp rectangular track and square
+    /// inner thumb (1–2 DIP radius) instead of a capsule and circle.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_switch_pixels_progress<R>(
         layout: &SwitchLayout,
@@ -1527,6 +1547,7 @@ pub(crate) mod native {
         progress: f32,
         rtl: bool,
         stroke: f32,
+        square: bool,
         f: impl FnOnce(&[u32]) -> R,
     ) -> R {
         let progress = progress.clamp(0.0, 1.0);
@@ -1554,6 +1575,7 @@ pub(crate) mod native {
             backdrop,
             progress,
             stroke,
+            square,
             f,
         )
     }
@@ -1568,12 +1590,19 @@ pub(crate) mod native {
         backdrop: Option<&[u32]>,
         progress: f32,
         stroke: f32,
+        square: bool,
         f: impl FnOnce(&[u32]) -> R,
     ) -> R {
         let (width, height) = (track.right - track.left, track.bottom - track.top);
         let radius = height as f32 / 2.0;
         let ends = (track.left as f32 + radius, track.right as f32 - radius);
         let middle = track.top as f32 + radius;
+        let track_cx = (track.left + track.right) as f32 / 2.0;
+        let track_cy = (track.top + track.bottom) as f32 / 2.0;
+        let track_hx = width as f32 / 2.0;
+        let track_hy = height as f32 / 2.0;
+        let square_track_r = (stroke * 1.5).clamp(1.0, 2.0);
+        let square_thumb_r = stroke.clamp(1.0, 1.5);
         let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
         let blend = |under: [f32; 3], color: COLORREF, amount: f32| {
             let color = color.to_le_bytes();
@@ -1607,8 +1636,12 @@ pub(crate) mod native {
                     };
                     let x = (track.left + column) as f32 + 0.5;
                     let y = (track.top + row) as f32 + 0.5;
-                    let nearest = x.clamp(ends.0, ends.1);
-                    let edge = ((x - nearest).powi(2) + (y - middle).powi(2)).sqrt() - radius;
+                    let edge = if square {
+                        sd_round_rect(x, y, track_cx, track_cy, track_hx, track_hy, square_track_r)
+                    } else {
+                        let nearest = x.clamp(ends.0, ends.1);
+                        ((x - nearest).powi(2) + (y - middle).powi(2)).sqrt() - radius
+                    };
                     let mut color = if progress >= 1.0 {
                         blend(base, colors.on, coverage(edge))
                     } else if progress <= 0.0 {
@@ -1619,9 +1652,20 @@ pub(crate) mod native {
                         let under = blend(base, colors.off, ring);
                         blend(under, colors.on, coverage(edge) * progress)
                     };
-                    let thumb_edge = ((x - thumb_center.0).powi(2) + (y - thumb_center.1).powi(2))
-                        .sqrt()
-                        - thumb_radius;
+                    let thumb_edge = if square {
+                        sd_round_rect(
+                            x,
+                            y,
+                            thumb_center.0,
+                            thumb_center.1,
+                            thumb_radius,
+                            thumb_radius,
+                            square_thumb_r,
+                        )
+                    } else {
+                        ((x - thumb_center.0).powi(2) + (y - thumb_center.1).powi(2)).sqrt()
+                            - thumb_radius
+                    };
                     color = blend(color, knob, coverage(thumb_edge));
                     // COLORREF is red-first; a DIB pixel is blue-first.
                     let [red, green, blue] = color.map(|channel| channel.round() as u8);
@@ -1684,6 +1728,19 @@ pub(crate) mod native {
         pub(crate) muted_text: COLORREF,
     }
 
+    /// Resolve a control corner radius in pixels: preserves `rounded_dip` for
+    /// standard Fluent schemes, and tightens to a crisp `1 DIP` architectural
+    /// bevel (or `0` when `rounded_dip == 0`) under `WindowCorners::Square`.
+    pub(crate) fn control_radius(square: bool, rounded_dip: i32, dpi: u32) -> f32 {
+        if !square {
+            crate::layout::scale(dpi, rounded_dip) as f32
+        } else if rounded_dip <= 0 {
+            0.0
+        } else {
+            crate::layout::scale(dpi, 1).max(1) as f32
+        }
+    }
+
     /// A Fluent push button's colors across rest, hover, and pressed states.
     /// Every state keeps at least 4.5:1 text contrast.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1694,6 +1751,7 @@ pub(crate) mod native {
         pub(crate) text: COLORREF,
         pub(crate) border: Option<COLORREF>,
         pub(crate) bottom_border: Option<COLORREF>,
+        pub(crate) square: bool,
     }
 
     /// A flat button face, used for disabled buttons that draw themselves.
@@ -1702,6 +1760,7 @@ pub(crate) mod native {
         pub(crate) fill: COLORREF,
         pub(crate) border: COLORREF,
         pub(crate) text: COLORREF,
+        pub(crate) square: bool,
     }
 
     /// Slider and progress colors: an accent fill over a neutral track, and
@@ -1711,6 +1770,7 @@ pub(crate) mod native {
         pub(crate) fill: COLORREF,
         pub(crate) track: COLORREF,
         pub(crate) thumb: COLORREF,
+        pub(crate) square: bool,
     }
 
     /// Colors for a Fluent 2 dual-handle `Ui.range_slider` with optional histogram preview.
@@ -1729,6 +1789,7 @@ pub(crate) mod native {
         pub(crate) dark: bool,
         pub(crate) high_contrast: bool,
         pub(crate) rtl: bool,
+        pub(crate) square: bool,
     }
 
     /// Column headers above a list or grid.
@@ -1767,6 +1828,7 @@ pub(crate) mod native {
         pub(crate) heat: [PillColors; 6],
         pub(crate) high_contrast: bool,
         pub(crate) rtl: bool,
+        pub(crate) square: bool,
     }
 
     /// Colors for modern Fluent underline and segmented tab strips.
@@ -1784,6 +1846,7 @@ pub(crate) mod native {
         pub(crate) badge_text: COLORREF,
         pub(crate) active_badge_fill: COLORREF,
         pub(crate) active_badge_text: COLORREF,
+        pub(crate) square: bool,
     }
 
     /// Colors for an interactive `Ui.split_pane` splitter bar.
@@ -1842,6 +1905,7 @@ pub(crate) mod native {
         pub(crate) hover_row: COLORREF,
         pub(crate) focus: COLORREF,
         pub(crate) rtl: bool,
+        pub(crate) square: bool,
     }
 
     /// Colors for a Fluent inline notification banner (`Ui.info_bar`).
@@ -1857,6 +1921,7 @@ pub(crate) mod native {
         pub(crate) message: COLORREF,
         pub(crate) high_contrast: bool,
         pub(crate) rtl: bool,
+        pub(crate) square: bool,
     }
 
     /// Colors for an accessible hyperlink (`Ui.link`).
@@ -1886,6 +1951,7 @@ pub(crate) mod native {
         pub(crate) disabled_text: COLORREF,
         pub(crate) high_contrast: bool,
         pub(crate) rtl: bool,
+        pub(crate) square: bool,
     }
 
     /// Colors for a Fluent search input (`Ui.search_box`).
@@ -1903,6 +1969,7 @@ pub(crate) mod native {
         pub(crate) disabled_text: COLORREF,
         pub(crate) high_contrast: bool,
         pub(crate) rtl: bool,
+        pub(crate) square: bool,
     }
 
     impl Palette {
@@ -1992,6 +2059,7 @@ pub(crate) mod native {
                         text,
                         border: None,
                         bottom_border: None,
+                        square: self.square_corners(),
                     }
                 }
                 ButtonEmphasis::Standard => {
@@ -2029,6 +2097,7 @@ pub(crate) mod native {
                         text: button_text(self.foreground, [fill, hover, pressed]),
                         border,
                         bottom_border,
+                        square: self.square_corners(),
                     }
                 }
                 ButtonEmphasis::Subtle => {
@@ -2042,6 +2111,7 @@ pub(crate) mod native {
                         text: button_text(self.foreground, [fill, hover, pressed]),
                         border: None,
                         bottom_border: None,
+                        square: self.square_corners(),
                     }
                 }
                 ButtonEmphasis::Critical => {
@@ -2068,6 +2138,7 @@ pub(crate) mod native {
                         text,
                         border: None,
                         bottom_border: None,
+                        square: self.square_corners(),
                     }
                 }
             })
@@ -2086,6 +2157,7 @@ pub(crate) mod native {
                 fill: mix(background, self.foreground, 5),
                 border: mix(background, self.foreground, 16),
                 text: mix(self.foreground, background, 58),
+                square: self.square_corners(),
             })
         }
 
@@ -2114,6 +2186,7 @@ pub(crate) mod native {
                     dark: luminance(background) < 0.2,
                     high_contrast: true,
                     rtl: self.rtl,
+                    square: self.square_corners(),
                 };
             }
             let dark_bg = luminance(background) < 0.2;
@@ -2148,6 +2221,7 @@ pub(crate) mod native {
                 dark: dark_bg,
                 high_contrast: false,
                 rtl: self.rtl,
+                square: self.square_corners(),
             }
         }
 
@@ -2223,7 +2297,12 @@ pub(crate) mod native {
             } else {
                 0x00ff_ffff
             };
-            Some(RangeColors { fill, track, thumb })
+            Some(RangeColors {
+                fill,
+                track,
+                thumb,
+                square: self.square_corners(),
+            })
         }
 
         pub(crate) fn header(&self, field: COLORREF) -> HeaderColors {
@@ -2286,6 +2365,7 @@ pub(crate) mod native {
                     heat,
                     high_contrast: true,
                     rtl: self.rtl,
+                    square: self.square_corners(),
                 };
             }
             let dark_bg = luminance(field) < 0.2;
@@ -2304,6 +2384,7 @@ pub(crate) mod native {
                 heat,
                 high_contrast: false,
                 rtl: self.rtl,
+                square: self.square_corners(),
             }
         }
 
@@ -2346,6 +2427,7 @@ pub(crate) mod native {
                 badge_text,
                 active_badge_fill,
                 active_badge_text,
+                square: self.square_corners(),
             })
         }
 
@@ -2471,6 +2553,7 @@ pub(crate) mod native {
                 hover_row,
                 focus: text,
                 rtl: self.rtl,
+                square: self.square_corners(),
             })
         }
 
@@ -2492,6 +2575,7 @@ pub(crate) mod native {
                     message: self.foreground,
                     high_contrast: true,
                     rtl: self.rtl,
+                    square: self.square_corners(),
                 };
             }
             let dark = self.dark || luminance(outer_bg) < 0.2;
@@ -2540,6 +2624,7 @@ pub(crate) mod native {
                 message,
                 high_contrast: false,
                 rtl: self.rtl,
+                square: self.square_corners(),
             }
         }
 
@@ -2600,6 +2685,7 @@ pub(crate) mod native {
                     disabled_text,
                     high_contrast: true,
                     rtl: self.rtl,
+                    square: self.square_corners(),
                 };
             }
             let dark = self.dark || luminance(fill) < 0.2;
@@ -2628,6 +2714,7 @@ pub(crate) mod native {
                 disabled_text: mix(self.foreground, fill, 55),
                 high_contrast: false,
                 rtl: self.rtl,
+                square: self.square_corners(),
             }
         }
 
@@ -2651,6 +2738,7 @@ pub(crate) mod native {
                     disabled_text: gray,
                     high_contrast: true,
                     rtl: self.rtl,
+                    square: self.square_corners(),
                 };
             }
             let dark = self.dark || luminance(fill) < 0.2;
@@ -2683,6 +2771,7 @@ pub(crate) mod native {
                 disabled_text,
                 high_contrast: false,
                 rtl: self.rtl,
+                square: self.square_corners(),
             }
         }
     }
@@ -5592,6 +5681,142 @@ pub(crate) mod native {
                 DeleteDC(memory);
                 ReleaseDC(null_mut(), screen);
             }
+        }
+
+        #[test]
+        fn square_corners_propagates_to_custom_controls_without_affecting_rounded_or_system() {
+            let make = |corners| {
+                let mut p = palette((0x001e_1e1e, 0x00ff_ffff, 0x002b_2b2b), 0x00d7_7800);
+                p.dark = true;
+                p.corners = corners;
+                p
+            };
+            let square_pal = make(WindowCorners::Square);
+            let rounded_pal = make(WindowCorners::Rounded);
+            let system_pal = make(WindowCorners::System);
+            let small_pal = make(WindowCorners::SmallRounded);
+
+            assert!(square_pal.square_corners());
+            assert!(!rounded_pal.square_corners());
+            assert!(!system_pal.square_corners());
+            assert!(!small_pal.square_corners());
+
+            // Control radius helper tightens only for Square.
+            assert_eq!(control_radius(true, 8, 96), 1.0);
+            assert_eq!(control_radius(true, 4, 96), 1.0);
+            assert_eq!(control_radius(true, 0, 96), 0.0);
+            assert_eq!(control_radius(false, 8, 96), 8.0);
+            assert_eq!(control_radius(false, 4, 96), 4.0);
+
+            let bg = square_pal.background;
+            let field = square_pal.field_on(bg);
+
+            // Every custom-painted control color bundle reflects square_corners().
+            assert!(
+                square_pal
+                    .button(bg, ButtonEmphasis::Standard, false)
+                    .unwrap()
+                    .square
+            );
+            assert!(
+                !rounded_pal
+                    .button(bg, ButtonEmphasis::Standard, false)
+                    .unwrap()
+                    .square
+            );
+            assert!(
+                square_pal
+                    .button(bg, ButtonEmphasis::Accent, false)
+                    .unwrap()
+                    .square
+            );
+            assert!(square_pal.disabled_button(bg).unwrap().square);
+            assert!(!system_pal.disabled_button(bg).unwrap().square);
+            assert!(square_pal.range(bg).unwrap().square);
+            assert!(!rounded_pal.range(bg).unwrap().square);
+            assert!(square_pal.range_slider(bg).square);
+            assert!(!rounded_pal.range_slider(bg).square);
+            assert!(square_pal.list(field).square);
+            assert!(!rounded_pal.list(field).square);
+            assert!(square_pal.tabs(bg).unwrap().square);
+            assert!(!rounded_pal.tabs(bg).unwrap().square);
+            assert!(square_pal.field_colors(bg, field).unwrap().square);
+            assert!(!rounded_pal.field_colors(bg, field).unwrap().square);
+            assert!(square_pal.info_bar(InfoBarSeverity::Warning, bg).square);
+            assert!(!rounded_pal.info_bar(InfoBarSeverity::Warning, bg).square);
+            assert!(square_pal.expander(bg).square);
+            assert!(!rounded_pal.expander(bg).square);
+            assert!(square_pal.search_box(bg).square);
+            assert!(!rounded_pal.search_box(bg).square);
+
+            // High Contrast preserves system-color fallback while still respecting Square.
+            let mut hc_square = make(WindowCorners::Square);
+            hc_square.high_contrast = true;
+            assert!(hc_square.range_slider(bg).high_contrast);
+            assert!(hc_square.range_slider(bg).square);
+            assert!(hc_square.list(field).high_contrast);
+            assert!(hc_square.list(field).square);
+            assert!(
+                hc_square
+                    .info_bar(InfoBarSeverity::Informational, bg)
+                    .high_contrast
+            );
+            assert!(
+                hc_square
+                    .info_bar(InfoBarSeverity::Informational, bg)
+                    .square
+            );
+            assert!(hc_square.expander(bg).high_contrast);
+            assert!(hc_square.expander(bg).square);
+            assert!(hc_square.search_box(bg).high_contrast);
+            assert!(hc_square.search_box(bg).square);
+
+            // ToggleSwitch: rectangular track fills the (1, 1) corner in Square mode
+            // whereas the capsule track leaves (1, 1) as the background color.
+            let client = RECT {
+                left: 0,
+                top: 0,
+                right: 120,
+                bottom: 32,
+            };
+            let layout = switch_layout(client, 96, true, false, false);
+            let switch_colors = SwitchColors::accent(0x00d7_7800, 0x0088_8888, 0x00ff_ffff, bg);
+            let track_w = (layout.track.right - layout.track.left) as usize;
+            let corner_idx = track_w + 1; // (x=1, y=1) inside the track rect
+            let bg_bgr = {
+                let [r, g, b, _] = bg.to_le_bytes();
+                u32::from_le_bytes([b, g, r, 0])
+            };
+            let rounded_corner = with_switch_pixels_progress(
+                &layout,
+                switch_colors,
+                bg,
+                None,
+                1.0,
+                false,
+                1.0,
+                false,
+                |px| px[corner_idx],
+            );
+            let square_corner = with_switch_pixels_progress(
+                &layout,
+                switch_colors,
+                bg,
+                None,
+                1.0,
+                false,
+                1.0,
+                true,
+                |px| px[corner_idx],
+            );
+            assert_eq!(
+                rounded_corner, bg_bgr,
+                "capsule switch track should leave outer corner (1, 1) at background"
+            );
+            assert_ne!(
+                square_corner, bg_bgr,
+                "square switch track should fill rectangular corner (1, 1) with accent"
+            );
         }
     }
 }

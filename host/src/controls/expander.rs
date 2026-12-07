@@ -27,6 +27,7 @@ struct BodyPaint {
     fill: u32,
     border: u32,
     divider: u32,
+    square: bool,
 }
 
 /// Manages the collapsible body card backdrop for an `Expander` control.
@@ -45,6 +46,7 @@ impl ExpanderView {
             fill: 0x00ff_ffff,
             border: 0x00e0_e0e0,
             divider: 0x00e0_e0e0,
+            square: false,
         });
         // SAFETY: `paint` remains boxed at a stable address until Drop / WM_NCDESTROY.
         if unsafe {
@@ -79,6 +81,7 @@ impl ExpanderView {
             fill: colors.fill,
             border: colors.border,
             divider: colors.divider,
+            square: colors.square,
         };
         if *self.paint != next {
             *self.paint = next;
@@ -168,7 +171,11 @@ unsafe fn paint_body(hwnd: HWND, dc: HDC, state: BodyPaint) {
             return;
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let radius = scale(dpi, 8);
+        let radius = if state.square {
+            scale(dpi, 1).max(1)
+        } else {
+            scale(dpi, 8)
+        };
         let stroke = scale(dpi, 1).max(1) as f32;
         // Extending the rounded shape upward by `radius` clips its top corners
         // flat at `y = 0` while preserving 8 DIP rounded bottom corners and

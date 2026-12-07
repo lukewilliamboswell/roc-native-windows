@@ -268,6 +268,7 @@ impl Surface {
                         text: pill.text,
                         high_contrast: self.palette.high_contrast(),
                         rtl: self.palette.rtl(),
+                        square: self.palette.square_corners(),
                     }),
                 );
             } else if let Some(bar) = &mut view.info_bar {

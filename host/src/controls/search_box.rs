@@ -72,6 +72,7 @@ impl SearchBoxView {
                 disabled_text: 0x0099_9999,
                 high_contrast: false,
                 rtl: false,
+                square: false,
             },
             enabled: true,
         });
@@ -164,6 +165,7 @@ impl SearchBoxView {
                 foreground: colors.icon,
                 disabled: colors.disabled_text,
                 high_contrast: colors.high_contrast,
+                square: colors.square,
             }),
         );
         if changed {
@@ -254,7 +256,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, state: FrameState) {
         } else {
             colors.disabled_fill
         };
-        let radius = dip(4) as f32;
+        let radius = crate::style::native::control_radius(colors.square, 4, dpi);
         let stroke = dip(1).max(1) as f32;
 
         let mut canvas = Canvas::new(client, colors.outer_bg);

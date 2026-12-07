@@ -46,6 +46,9 @@ pub(crate) fn clear_props(hwnd: HWND) {
     TOOLBAR_GLYPHS.with(|map| {
         map.borrow_mut().remove(&key);
     });
+    HEADER_INTERACTION.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
     TAB_GLYPHS.with(|map| {
         map.borrow_mut().remove(&key);
     });
@@ -199,6 +202,7 @@ pub(super) struct Switch {
     pub(super) off: COLORREF,
     pub(super) high_contrast: bool,
     pub(super) rtl: bool,
+    pub(super) square: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,6 +232,7 @@ pub(crate) fn set_switch(hwnd: HWND, palette: &Palette, background: COLORREF) {
         off: colors.off,
         high_contrast: palette.high_contrast(),
         rtl: palette.rtl(),
+        square: palette.square_corners(),
     };
     let changed = SWITCHES.with(|map| {
         let mut map = map.borrow_mut();
@@ -475,6 +480,62 @@ pub(super) fn header_colors(hwnd: HWND) -> Option<(HeaderColors, bool)> {
     let (fill, text, flags) = pair(hwnd, HEADER)?;
     let (line, _, _) = pair(hwnd, HEADER_LINE)?;
     Some((HeaderColors { fill, text, line }, flags & RTL_FLAG != 0))
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct HeaderInteraction {
+    pub(super) hot_item: Option<usize>,
+    pub(super) pressed_item: Option<usize>,
+    pub(super) tracking_leave: bool,
+}
+
+thread_local! {
+    static HEADER_INTERACTION: std::cell::RefCell<std::collections::HashMap<usize, HeaderInteraction>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub(super) fn header_interaction(hwnd: HWND) -> HeaderInteraction {
+    HEADER_INTERACTION.with(|map| {
+        map.borrow()
+            .get(&(hwnd as usize))
+            .copied()
+            .unwrap_or_default()
+    })
+}
+
+pub(super) fn set_header_hot(hwnd: HWND, hot_item: Option<usize>) -> (bool, bool) {
+    HEADER_INTERACTION.with(|map| {
+        let mut map = map.borrow_mut();
+        let state = map.entry(hwnd as usize).or_default();
+        let changed = state.hot_item != hot_item;
+        state.hot_item = hot_item;
+        let arm_leave = hot_item.is_some() && !state.tracking_leave;
+        if arm_leave {
+            state.tracking_leave = true;
+        }
+        (changed, arm_leave)
+    })
+}
+
+pub(super) fn leave_header_hot(hwnd: HWND) -> bool {
+    HEADER_INTERACTION.with(|map| {
+        let mut map = map.borrow_mut();
+        let Some(state) = map.get_mut(&(hwnd as usize)) else {
+            return false;
+        };
+        state.tracking_leave = false;
+        state.hot_item.take().is_some()
+    })
+}
+
+pub(super) fn set_header_pressed(hwnd: HWND, pressed_item: Option<usize>) -> bool {
+    HEADER_INTERACTION.with(|map| {
+        let mut map = map.borrow_mut();
+        let state = map.entry(hwnd as usize).or_default();
+        let changed = state.pressed_item != pressed_item;
+        state.pressed_item = pressed_item;
+        changed
+    })
 }
 
 pub(super) fn colors_of_root(hwnd: HWND) -> Option<Colors> {
@@ -1253,6 +1314,7 @@ pub(crate) struct BadgeConfig {
     pub(crate) text: COLORREF,
     pub(crate) high_contrast: bool,
     pub(crate) rtl: bool,
+    pub(crate) square: bool,
 }
 
 /// Visual configuration for a `Ui.expander` header button.
@@ -1281,6 +1343,7 @@ pub(crate) struct IconButtonConfig {
     pub(crate) foreground: COLORREF,
     pub(crate) disabled: COLORREF,
     pub(crate) high_contrast: bool,
+    pub(crate) square: bool,
 }
 
 thread_local! {

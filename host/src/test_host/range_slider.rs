@@ -553,3 +553,62 @@ fn range_slider_spec_helpers_read_label_and_propose_range() {
             .is_err()
     );
 }
+
+#[test]
+fn range_slider_square_corners_paints_boxy_handles_and_sharp_bars() {
+    let host = TestHost::mount("dark;0,120,215;system;system;system;system;square", |c| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .attr(3, "padding", Some("12"))
+            .element(10, 3, 0, "ui-range-slider")
+            .attr(10, "range-min", Some("0"))
+            .attr(10, "range-max", Some("100"))
+            .attr(10, "low", Some("25"))
+            .attr(10, "high", Some("75"))
+            .attr(10, "bins", Some("10,50,100,60,20"));
+    });
+    host.show();
+    host.repaint();
+
+    let window = host.window();
+    let hwnd = host.handle(10);
+    let bounds = placed_in_window(&host, 10);
+    let client = client_rect(hwnd);
+    // SAFETY: `hwnd` is live on this UI thread.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let spec = RangeSpec::new(0, 100, 1).unwrap();
+    let geom = Geometry::compute(
+        client.right,
+        client.bottom,
+        dpi,
+        true,
+        false,
+        spec,
+        (25, 75),
+    );
+
+    let frame = crate::capture::print_window(window).unwrap();
+    let bg_px = pixel(&frame, bounds.left + 1, bounds.top + 1);
+    let low_thumb_center = pixel(
+        &frame,
+        bounds.left + geom.low_x,
+        bounds.top + geom.track_mid_y,
+    );
+    let high_thumb_center = pixel(
+        &frame,
+        bounds.left + geom.high_x,
+        bounds.top + geom.track_mid_y,
+    );
+    let active_track_px = pixel(
+        &frame,
+        bounds.left + (geom.low_x + geom.high_x) / 2,
+        bounds.top + geom.track_mid_y,
+    );
+    // Rectangular vertical accent bar inside both handles and active track render visibly.
+    assert_ne!(low_thumb_center, bg_px);
+    assert_ne!(high_thumb_center, bg_px);
+    assert_ne!(active_track_px, bg_px);
+    assert_eq!(
+        low_thumb_center, active_track_px,
+        "square range slider vertical thumb indicator must match active accent fill"
+    );
+}

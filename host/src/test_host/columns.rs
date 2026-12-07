@@ -197,3 +197,138 @@ fn column_widths(pixels: bool) {
         }
     }
 }
+
+// Regression test for Windows 11 DarkMode_ItemsView SysHeader32 bug: in Dark
+// mode, every column header must paint its label text immediately after mount
+// before any hover or click, never rendering as blank flat fills.
+#[test]
+fn dark_list_view_headers_paint_all_column_labels_before_hover_or_click() {
+    use windows_sys::Win32::Foundation::{COLORREF, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteDC, GetDC, ReleaseDC, SelectObject,
+    };
+    use windows_sys::Win32::UI::Controls::{HDM_GETITEMCOUNT, HDM_GETITEMRECT, LVM_GETHEADER};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, PRF_CLIENT, SendMessageW, WM_PRINTCLIENT,
+    };
+
+    const DARK_SQUARE: &str = "dark;0,120,215;system;system;system;system;square";
+    let host = TestHost::mount(DARK_SQUARE, |c| {
+        c.element(STACK, CONTENT, 0, "ui-vstack")
+            .attr(STACK, "padding", Some("12"))
+            .element(LIST, STACK, 0, "ui-list-view")
+            .attr(LIST, "label", Some("Holdings"))
+            .attr(LIST, "visible-rows", Some("6"));
+        let labels = ["Ticker", "Allocation", "Sharpe", "Max Drawdown"];
+        for (idx, heading) in labels.iter().enumerate() {
+            let node = 500 + (idx as u32) * 2;
+            c.element(node, LIST, 0, "ui-list-column")
+                .attr(node, "list-key", Some(&format!("col{idx}")))
+                .attr(node, "list-width", Some("110"))
+                .text(node + 1, node, 0, heading);
+        }
+        c.element(700, LIST, 0, "ui-list-row")
+            .attr(700, "list-key", Some("r0"));
+        for idx in 0..4u32 {
+            let cell = 710 + idx * 2;
+            c.element(cell, 700, 0, "ui-list-cell")
+                .attr(cell, "list-key", Some(&format!("col{idx}")))
+                .text(cell + 1, cell, 0, "10.0%");
+        }
+    });
+    host.show();
+    host.repaint();
+
+    let list = host.handle(LIST);
+    // SAFETY: `list` is a live SysListView32 on this UI thread.
+    let header = unsafe { SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND };
+    assert!(!header.is_null(), "list view must have a SysHeader32");
+
+    // SAFETY: `header` is live on this UI thread; DIB section is freed before return.
+    unsafe {
+        let mut client = RECT::default();
+        GetClientRect(header, &mut client);
+        let width = (client.right - client.left).max(1);
+        let height = (client.bottom - client.top).max(1);
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
+        };
+        let screen = GetDC(std::ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(
+            dc,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert!(!bitmap.is_null() && !bits.is_null());
+        let prev = SelectObject(dc, bitmap);
+
+        SendMessageW(header, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
+
+        let pixels = std::slice::from_raw_parts(bits as *const u32, (width * height) as usize);
+        let pixel_at = |x: i32, y: i32| -> COLORREF {
+            let raw = pixels[(y as usize) * (width as usize) + (x as usize)];
+            let [b, g, r, _] = raw.to_le_bytes();
+            u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+        };
+        // Top-left interior pixel of column 0 is the flat header background fill.
+        let flat_fill = pixel_at(2, 2);
+
+        let count = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+        assert_eq!(count, 4);
+        for index in 0..count {
+            let mut rect = RECT::default();
+            assert_ne!(
+                SendMessageW(
+                    header,
+                    HDM_GETITEMRECT,
+                    index,
+                    (&mut rect as *mut RECT) as LPARAM
+                ),
+                0
+            );
+            // Scan the interior text area (excluding vertical divider and bottom hairline).
+            let x0 = (rect.left + 4).clamp(0, width - 1);
+            let x1 = (rect.right - 4).clamp(x0, width);
+            let y0 = (rect.top + 4).clamp(0, height - 1);
+            let y1 = (rect.bottom - 4).clamp(y0, height);
+            let mut bright_text_pixels = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = pixel_at(x, y);
+                    if px != flat_fill {
+                        bright_text_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                bright_text_pixels >= 12,
+                "dark header column {index} ({},{},{},{}) had only {bright_text_pixels} non-fill pixels before hover/click",
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom
+            );
+        }
+
+        SelectObject(dc, prev);
+        crate::native::delete_object(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+    }
+}

@@ -659,6 +659,7 @@ unsafe fn paint_switch(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, sw
             progress,
             rtl,
             stroke,
+            switch.square,
             |pixels| {
                 SetDIBitsToDevice(
                     dc,
@@ -968,7 +969,12 @@ unsafe fn paint_fluent_list_row(
                 list.selected_inactive
             };
             let mut canvas = Canvas::new(highlight, list.field);
-            canvas.fill(highlight, dip(4) as f32, fill);
+            let row_radius = if list.square {
+                dip(1).max(1) as f32
+            } else {
+                dip(4) as f32
+            };
+            canvas.fill(highlight, row_radius, fill);
             let bar_w = dip(3).max(2);
             let highlight_h = highlight.bottom - highlight.top;
             let bar_h = ((highlight_h * 56) / 100).max(dip(12).min(highlight_h));
@@ -988,12 +994,18 @@ unsafe fn paint_fluent_list_row(
                     bottom: bar_top + bar_h,
                 }
             };
-            canvas.fill(bar, bar_w as f32 / 2.0, list.accent_bar);
+            let bar_radius = if list.square { 0.0 } else { bar_w as f32 / 2.0 };
+            canvas.fill(bar, bar_radius, list.accent_bar);
             blit(dc, &canvas);
             fill
         } else if hovered && highlight.right > highlight.left && highlight.bottom > highlight.top {
             let mut canvas = Canvas::new(highlight, list.field);
-            canvas.fill(highlight, dip(4) as f32, list.hover);
+            let row_radius = if list.square {
+                dip(1).max(1) as f32
+            } else {
+                dip(4) as f32
+            };
+            canvas.fill(highlight, row_radius, list.hover);
             blit(dc, &canvas);
             list.hover
         } else {
@@ -1163,7 +1175,12 @@ unsafe fn paint_fluent_list_row(
                     };
                     let pill_colors = semantic.pill[style.tone.index()];
                     let mut canvas = Canvas::new(pill_rect, row_bg);
-                    canvas.fill(pill_rect, pill_h as f32 / 2.0, pill_colors.fill);
+                    let pill_radius = if list.square {
+                        dip(1).max(1) as f32
+                    } else {
+                        pill_h as f32 / 2.0
+                    };
+                    canvas.fill(pill_rect, pill_radius, pill_colors.fill);
                     blit(dc, &canvas);
 
                     SetTextColor(dc, pill_colors.text);
@@ -1993,38 +2010,81 @@ unsafe fn paint_slider(control: HWND, dc: HDC, colors: Colors, range: RangeColor
         };
         let style = GetWindowLongPtrW(control, GWL_STYLE) as u32;
         let (mut canvas, _) = canvas_on(control, client, colors.background);
-        let round = height as f32 / 2.0;
+        let round = if range.square {
+            0.0
+        } else {
+            height as f32 / 2.0
+        };
         canvas.fill(track, round, dim(range.track));
         canvas.fill(
             slider_fill(track, thumb, style & TBS_REVERSED != 0),
             round,
             dim(range.fill),
         );
-        let size = dip(20).min(client.bottom - client.top);
         let center = (thumb.left + thumb.right) / 2;
-        let knob = RECT {
-            left: center - size / 2,
-            top: middle - size / 2,
-            right: center - size / 2 + size,
-            bottom: middle - size / 2 + size,
-        };
-        let radius = size as f32 / 2.0;
-        canvas.fill(knob, radius, dim(range.thumb));
-        canvas.ring(knob, radius, dip(1).max(1) as f32, dim(range.track));
-        let dot = dip(if pressed {
-            8
-        } else if hot {
-            12
+        if range.square {
+            let thumb_h = dip(18).min(client.bottom - client.top);
+            let thumb_w = dip(10).max(8);
+            let knob = RECT {
+                left: center - thumb_w / 2,
+                top: middle - thumb_h / 2,
+                right: center - thumb_w / 2 + thumb_w,
+                bottom: middle - thumb_h / 2 + thumb_h,
+            };
+            let knob_radius = dip(1).max(1) as f32;
+            canvas.fill(knob, knob_radius, dim(range.thumb));
+            canvas.ring(knob, knob_radius, dip(1).max(1) as f32, dim(range.track));
+            let bar_w = dip(if pressed {
+                2
+            } else if hot {
+                4
+            } else {
+                3
+            })
+            .max(2)
+            .min(thumb_w - dip(4));
+            let bar_h = dip(if pressed {
+                8
+            } else if hot {
+                12
+            } else {
+                10
+            })
+            .max(4)
+            .min(thumb_h - dip(4));
+            let inner = RECT {
+                left: center - bar_w / 2,
+                top: middle - bar_h / 2,
+                right: center - bar_w / 2 + bar_w,
+                bottom: middle - bar_h / 2 + bar_h,
+            };
+            canvas.fill(inner, 0.0, dim(range.fill));
         } else {
-            10
-        });
-        let inner = RECT {
-            left: center - dot / 2,
-            top: middle - dot / 2,
-            right: center - dot / 2 + dot,
-            bottom: middle - dot / 2 + dot,
-        };
-        canvas.fill(inner, dot as f32 / 2.0, dim(range.fill));
+            let size = dip(20).min(client.bottom - client.top);
+            let knob = RECT {
+                left: center - size / 2,
+                top: middle - size / 2,
+                right: center - size / 2 + size,
+                bottom: middle - size / 2 + size,
+            };
+            let radius = size as f32 / 2.0;
+            canvas.fill(knob, radius, dim(range.thumb));
+            canvas.ring(knob, radius, dip(1).max(1) as f32, dim(range.track));
+            let dot = dip(if pressed {
+                8
+            } else if hot {
+                12
+            } else {
+                10
+            });
+            let inner = RECT {
+                left: center - dot / 2,
+                top: middle - dot / 2,
+                right: center - dot / 2 + dot,
+                bottom: middle - dot / 2 + dot,
+            };
+            canvas.fill(inner, dot as f32 / 2.0, dim(range.fill));
+        }
         blit(dc, &canvas);
     }
 }
@@ -2192,7 +2252,7 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
         let item = details.uItemState;
         let pressed = state & BST_PUSHED != 0 || item & CDIS_SELECTED != 0;
         let hot = state & BST_HOT != 0 || item & CDIS_HOT != 0;
-        let (fill, border, bottom_border, text, rtl) = match face {
+        let (fill, border, bottom_border, text, rtl, square) = match face {
             ButtonPaint::Enabled((palette, rtl)) => {
                 let target_fill = if pressed {
                     palette.pressed
@@ -2207,16 +2267,26 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
                     if pressed { None } else { palette.bottom_border },
                     palette.text,
                     rtl,
+                    palette.square,
                 )
             }
-            ButtonPaint::Disabled((face, rtl)) => {
-                (face.fill, Some(face.border), None, face.text, rtl)
-            }
+            ButtonPaint::Disabled((face, rtl)) => (
+                face.fill,
+                Some(face.border),
+                None,
+                face.text,
+                rtl,
+                face.square,
+            ),
         };
         let (mut canvas, seeded) = canvas_on(control, rect, colors.background);
         let mut shape = rect;
         InflateRect(&mut shape, -1, -1);
-        let radius = dip(4) as f32;
+        let radius = if square {
+            dip(1).max(1) as f32
+        } else {
+            dip(4) as f32
+        };
         let stroke = dip(1).max(1) as f32;
         if !(seeded && fill == colors.background) {
             canvas.fill(shape, radius, fill);
@@ -2231,7 +2301,12 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
             let inset = dip(2) + 1;
             let mut ring = shape;
             InflateRect(&mut ring, -inset, -inset);
-            canvas.ring(ring, (radius - inset as f32).max(1.0), stroke, text);
+            let focus_radius = if square {
+                0.0
+            } else {
+                (radius - inset as f32).max(1.0)
+            };
+            canvas.ring(ring, focus_radius, stroke, text);
         }
         blit(dc, &canvas);
         let saved = SaveDC(dc);
@@ -2758,9 +2833,19 @@ unsafe fn paint_progress(hwnd: HWND, dc: HDC, range: RangeColors) {
             (position - low, high - low)
         });
         let (mut canvas, _) = canvas_on(hwnd, client, background);
-        canvas.fill(track, track.bottom as f32, range.track);
+        let track_radius = if range.square {
+            0.0
+        } else {
+            track.bottom as f32
+        };
+        let fill_radius = if range.square {
+            0.0
+        } else {
+            (bar.bottom - bar.top) as f32 / 2.0
+        };
+        canvas.fill(track, track_radius, range.track);
         let fill = progress_fill(bar, position, GetTickCount64());
-        canvas.fill(fill, (bar.bottom - bar.top) as f32 / 2.0, range.fill);
+        canvas.fill(fill, fill_radius, range.fill);
         blit(dc, &canvas);
     }
 }
@@ -2771,6 +2856,27 @@ pub(crate) fn attach_header(hwnd: HWND) {
     // SAFETY: The callback is static and the header HWND belongs to this thread.
     unsafe { SetWindowSubclass(hwnd, Some(header_proc), 0x6864, 0) };
     crate::native::count_paints(hwnd);
+}
+
+unsafe fn header_hit_item(hwnd: HWND, lparam: LPARAM) -> Option<usize> {
+    let mut hit = HDHITTESTINFO {
+        pt: POINT {
+            x: i32::from((lparam & 0xffff) as u16 as i16),
+            y: i32::from(((lparam >> 16) & 0xffff) as u16 as i16),
+        },
+        flags: 0,
+        iItem: -1,
+    };
+    // SAFETY: `hwnd` is a live SysHeader32 on this UI thread.
+    let index = unsafe {
+        SendMessageW(
+            hwnd,
+            HDM_HITTEST,
+            0,
+            (&mut hit as *mut HDHITTESTINFO) as LPARAM,
+        )
+    };
+    (index >= 0 && hit.flags & HHT_ONHEADER != 0).then_some(index as usize)
 }
 
 unsafe extern "system" fn header_proc(
@@ -2788,200 +2894,244 @@ unsafe extern "system" fn header_proc(
             RemoveWindowSubclass(hwnd, Some(header_proc), id);
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }
-        if message == HDM_LAYOUT && lparam != 0 && header_colors(hwnd).is_some() {
-            let result = DefSubclassProc(hwnd, message, wparam, lparam);
-            if result != 0 {
-                let layout = &mut *(lparam as *mut HDLAYOUT);
-                if !layout.pwpos.is_null() && !layout.prc.is_null() {
-                    let min_h = crate::layout::scale(dpi(hwnd), 32);
-                    let pwpos = &mut *layout.pwpos;
-                    let prc = &mut *layout.prc;
-                    if pwpos.cy < min_h {
-                        let delta = min_h - pwpos.cy;
-                        pwpos.cy = min_h;
-                        prc.top += delta;
+        if let Some((colors, rtl)) = header_colors(hwnd) {
+            match message {
+                HDM_LAYOUT if lparam != 0 => {
+                    let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                    if result != 0 {
+                        let layout = &mut *(lparam as *mut HDLAYOUT);
+                        if !layout.pwpos.is_null() && !layout.prc.is_null() {
+                            let min_h = crate::layout::scale(dpi(hwnd), 32);
+                            let pwpos = &mut *layout.pwpos;
+                            let prc = &mut *layout.prc;
+                            if pwpos.cy < min_h {
+                                let delta = min_h - pwpos.cy;
+                                pwpos.cy = min_h;
+                                prc.top += delta;
+                            }
+                        }
+                    }
+                    return result;
+                }
+                WM_ERASEBKGND => return 1,
+                WM_PAINT => {
+                    let _paint = crate::work::paint(hwnd as usize);
+                    let mut paint = PAINTSTRUCT::default();
+                    let dc = BeginPaint(hwnd, &mut paint);
+                    buffered(hwnd, dc, |target| paint_header(hwnd, target, colors, rtl));
+                    EndPaint(hwnd, &paint);
+                    return 0;
+                }
+                WM_PRINTCLIENT => {
+                    paint_header(hwnd, wparam as HDC, colors, rtl);
+                    return 0;
+                }
+                WM_MOUSEMOVE => {
+                    let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                    let hot = header_hit_item(hwnd, lparam);
+                    let (changed, arm_leave) = set_header_hot(hwnd, hot);
+                    if arm_leave {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        TrackMouseEvent(&mut track);
+                    }
+                    if changed {
+                        crate::native::invalidate(hwnd, false);
+                    }
+                    return result;
+                }
+                WM_MOUSELEAVE => {
+                    let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                    if leave_header_hot(hwnd) {
+                        crate::native::invalidate(hwnd, false);
+                    }
+                    return result;
+                }
+                WM_LBUTTONDOWN => {
+                    let pressed = header_hit_item(hwnd, lparam);
+                    if set_header_pressed(hwnd, pressed) {
+                        crate::native::invalidate(hwnd, false);
+                    }
+                    let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                    if GetCapture() != hwnd && set_header_pressed(hwnd, None) {
+                        crate::native::invalidate(hwnd, false);
+                    }
+                    return result;
+                }
+                WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                    if set_header_pressed(hwnd, None) {
+                        crate::native::invalidate(hwnd, false);
                     }
                 }
+                HDM_SETITEMW | HDM_INSERTITEMW | HDM_DELETEITEM | HDM_SETORDERARRAY => {
+                    let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                    crate::native::invalidate(hwnd, false);
+                    return result;
+                }
+                _ => {}
             }
-            return result;
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
     }
 }
 
-/// Column headers in Fluent colors: a flat fill, subtle dividers, generous
-/// padding and a crisp sort chevron.
-unsafe fn header_draw(details: &NMCUSTOMDRAW) -> Option<LRESULT> {
-    let header = details.hdr.hwndFrom;
-    let (colors, rtl) = header_colors(header)?;
-    let dc = details.hdc;
-    let dpi = dpi(header);
-    let dip = |value| crate::layout::scale(dpi, value);
-    // SAFETY: The DC and rectangles come from the header's paint cycle and
-    // the selected font is restored before returning.
+/// Paint every column header directly in Fluent colors: a flat fill with subtle
+/// hover/pressed state, full-width bottom hairline, subtle vertical dividers,
+/// crisp text with alignment/RTL/ellipsis, and sort chevron. Painting directly
+/// in `header_proc` completely bypasses Windows 11 `DarkMode_ItemsView`
+/// buffered theme transitions that can drop `NM_CUSTOMDRAW` text until hover.
+unsafe fn paint_header(header: HWND, dc: HDC, colors: HeaderColors, rtl: bool) {
+    if dc.is_null() {
+        return;
+    }
+    // SAFETY: `header` and `dc` are live on this UI thread for this paint cycle.
     unsafe {
-        match details.dwDrawStage {
-            CDDS_PREPAINT => {
-                fill_rect(dc, &details.rc, colors.fill);
-                let rule = RECT {
-                    top: details.rc.bottom - 1,
-                    ..details.rc
-                };
-                fill_rect(dc, &rule, colors.line);
-                Some((CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT)
-            }
-            CDDS_POSTPAINT => {
-                // Fill any remaining space past the last column flatly with
-                // the header fill and bottom hairline (no sunken bevel).
-                let count = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
-                let mut end = details.rc.left;
-                for index in 0..count {
-                    let mut item = RECT::default();
-                    if SendMessageW(
-                        header,
-                        HDM_GETITEMRECT,
-                        index,
-                        (&mut item as *mut RECT) as LPARAM,
-                    ) != 0
-                    {
-                        end = end.max(item.right);
-                    }
-                }
-                if end < details.rc.right {
-                    let rest = RECT {
-                        left: end,
-                        bottom: details.rc.bottom - 1,
-                        ..details.rc
-                    };
-                    fill_rect(dc, &rest, colors.fill);
-                    let rule = RECT {
-                        left: end,
-                        top: details.rc.bottom - 1,
-                        ..details.rc
-                    };
-                    fill_rect(dc, &rule, colors.line);
-                }
-                Some(CDRF_DODEFAULT as LRESULT)
-            }
-            CDDS_ITEMPREPAINT => {
-                let rect = details.rc;
-                let item = details.uItemState;
-                let fill = if item & CDIS_SELECTED != 0 {
-                    mix(colors.fill, colors.text, 10)
-                } else if item & CDIS_HOT != 0 {
-                    mix(colors.fill, colors.text, 5)
-                } else {
-                    colors.fill
-                };
-                fill_rect(
-                    dc,
-                    &RECT {
-                        bottom: rect.bottom - 1,
-                        ..rect
-                    },
-                    fill,
-                );
-                let rule = RECT {
-                    top: rect.bottom - 1,
-                    ..rect
-                };
-                fill_rect(dc, &rule, colors.line);
-                let mut header_client = RECT::default();
-                GetClientRect(header, &mut header_client);
-                if rect.right < header_client.right {
-                    let divider = RECT {
-                        left: rect.right - 1,
-                        top: rect.top + dip(6),
-                        right: rect.right,
-                        bottom: (rect.bottom - dip(6)).max(rect.top + dip(6)),
-                    };
-                    fill_rect(dc, &divider, colors.line);
-                }
-                let mut text = [0u16; 260];
-                let mut info = HDITEMW {
-                    mask: HDI_TEXT | HDI_FORMAT,
-                    pszText: text.as_mut_ptr(),
-                    cchTextMax: text.len() as i32,
-                    ..HDITEMW::default()
-                };
-                SendMessageW(
-                    header,
-                    HDM_GETITEMW,
-                    details.dwItemSpec,
-                    (&mut info as *mut HDITEMW) as LPARAM,
-                );
-                let saved = SaveDC(dc);
-                let font = SendMessageW(header, WM_GETFONT, 0, 0) as HFONT;
-                if !font.is_null() {
-                    SelectObject(dc, font);
-                }
-                SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, colors.text);
-                let format = info.fmt;
-                let mut format_flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-                format_flags |= if format & HDF_CENTER != 0 {
-                    DT_CENTER
-                } else if format & HDF_RIGHT != 0 {
-                    DT_RIGHT
-                } else {
-                    DT_LEFT
-                };
-                if rtl {
-                    format_flags |= DT_RTLREADING;
-                }
-                let pad = dip(10);
-                let lead = if details.dwItemSpec == 0 {
-                    dip(12)
-                } else {
-                    pad
-                };
-                let mut label = if rtl {
-                    RECT {
-                        left: rect.left + pad,
-                        right: rect.right - lead,
-                        ..rect
-                    }
-                } else {
-                    RECT {
-                        left: rect.left + lead,
-                        right: rect.right - pad,
-                        ..rect
-                    }
-                };
-                crate::native::draw_text(dc, text.as_ptr(), -1, &mut label, format_flags);
-                if format & (HDF_SORTUP | HDF_SORTDOWN) != 0 {
-                    // A small chevron centered above the label, as in Explorer.
-                    let center = (rect.left + rect.right) / 2;
-                    let (width, height) = (dip(4), dip(2).max(2));
-                    let top = rect.top + dip(2);
-                    let up = format & HDF_SORTUP != 0;
-                    let (tip, base) = if up {
-                        (top, top + height)
-                    } else {
-                        (top + height, top)
-                    };
-                    let previous = SelectObject(dc, GetStockObject(DC_PEN));
-                    let previous_color = SetDCPenColor(dc, colors.text);
-                    let points = [
-                        POINT {
-                            x: center - width,
-                            y: base,
-                        },
-                        POINT { x: center, y: tip },
-                        POINT {
-                            x: center + width + 1,
-                            y: base + if up { 1 } else { -1 },
-                        },
-                    ];
-                    Polyline(dc, points.as_ptr(), points.len() as i32);
-                    SetDCPenColor(dc, previous_color);
-                    SelectObject(dc, previous);
-                }
-                RestoreDC(dc, saved);
-                Some(CDRF_SKIPDEFAULT as LRESULT)
-            }
-            _ => Some(CDRF_DODEFAULT as LRESULT),
+        let mut client = RECT::default();
+        GetClientRect(header, &mut client);
+        if client.right <= client.left || client.bottom <= client.top {
+            return;
         }
+        let dpi = dpi(header);
+        let dip = |value| crate::layout::scale(dpi, value);
+
+        // Flat fill across the full header strip and a 1px bottom hairline.
+        fill_rect(dc, &client, colors.fill);
+        let bottom_rule = RECT {
+            top: (client.bottom - 1).max(client.top),
+            ..client
+        };
+        fill_rect(dc, &bottom_rule, colors.line);
+
+        let interaction = header_interaction(header);
+        let count = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+        let saved = SaveDC(dc);
+        let font = SendMessageW(header, WM_GETFONT, 0, 0) as HFONT;
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, colors.text);
+
+        let pad = dip(10);
+        for index in 0..count {
+            let mut rect = RECT::default();
+            if SendMessageW(
+                header,
+                HDM_GETITEMRECT,
+                index,
+                (&mut rect as *mut RECT) as LPARAM,
+            ) == 0
+                || rect.right <= rect.left
+                || rect.bottom <= rect.top
+            {
+                continue;
+            }
+            let fill = if interaction.pressed_item == Some(index) {
+                mix(colors.fill, colors.text, 10)
+            } else if interaction.hot_item == Some(index) {
+                mix(colors.fill, colors.text, 5)
+            } else {
+                colors.fill
+            };
+            let body = RECT {
+                bottom: (rect.bottom - 1).max(rect.top),
+                ..rect
+            };
+            fill_rect(dc, &body, fill);
+            let rule = RECT {
+                top: (rect.bottom - 1).max(rect.top),
+                ..rect
+            };
+            fill_rect(dc, &rule, colors.line);
+
+            if rect.right < client.right {
+                let divider = RECT {
+                    left: rect.right - 1,
+                    top: rect.top + dip(6),
+                    right: rect.right,
+                    bottom: (rect.bottom - dip(6)).max(rect.top + dip(6)),
+                };
+                fill_rect(dc, &divider, colors.line);
+            }
+
+            let mut text = [0u16; 260];
+            let mut info = HDITEMW {
+                mask: HDI_TEXT | HDI_FORMAT,
+                pszText: text.as_mut_ptr(),
+                cchTextMax: text.len() as i32,
+                ..HDITEMW::default()
+            };
+            SendMessageW(
+                header,
+                HDM_GETITEMW,
+                index,
+                (&mut info as *mut HDITEMW) as LPARAM,
+            );
+
+            let format = info.fmt;
+            let mut format_flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+            format_flags |= if format & HDF_CENTER != 0 {
+                DT_CENTER
+            } else if format & HDF_RIGHT != 0 {
+                DT_RIGHT
+            } else {
+                DT_LEFT
+            };
+            if rtl {
+                format_flags |= DT_RTLREADING;
+            }
+            let lead = if index == 0 { dip(12) } else { pad };
+            let mut label = if rtl {
+                RECT {
+                    left: rect.left + pad,
+                    right: rect.right - lead,
+                    ..rect
+                }
+            } else {
+                RECT {
+                    left: rect.left + lead,
+                    right: rect.right - pad,
+                    ..rect
+                }
+            };
+            if label.right > label.left {
+                crate::native::draw_text(dc, text.as_ptr(), -1, &mut label, format_flags);
+            }
+
+            if format & (HDF_SORTUP | HDF_SORTDOWN) != 0 {
+                // A small chevron centered above the label, as in Explorer.
+                let center = (rect.left + rect.right) / 2;
+                let (width, height) = (dip(4), dip(2).max(2));
+                let top = rect.top + dip(2);
+                let up = format & HDF_SORTUP != 0;
+                let (tip, base) = if up {
+                    (top, top + height)
+                } else {
+                    (top + height, top)
+                };
+                let previous = SelectObject(dc, GetStockObject(DC_PEN));
+                let previous_color = SetDCPenColor(dc, colors.text);
+                let points = [
+                    POINT {
+                        x: center - width,
+                        y: base,
+                    },
+                    POINT { x: center, y: tip },
+                    POINT {
+                        x: center + width + 1,
+                        y: base + if up { 1 } else { -1 },
+                    },
+                ];
+                Polyline(dc, points.as_ptr(), points.len() as i32);
+                SetDCPenColor(dc, previous_color);
+                SelectObject(dc, previous);
+            }
+        }
+        RestoreDC(dc, saved);
     }
 }
 
@@ -3612,16 +3762,9 @@ unsafe extern "system" fn painter(
             }
         } else if !matches!(
             message,
-            WM_NOTIFY | WM_NCPAINT | WM_PAINT | WM_PRINTCLIENT | WM_PRINT | WM_ERASEBKGND
+            WM_NCPAINT | WM_PAINT | WM_PRINTCLIENT | WM_PRINT | WM_ERASEBKGND
         ) {
             // Mouse, keyboard and list messages pass straight through.
-        } else if message == WM_NOTIFY
-            && lparam != 0
-            && (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW
-            && let Some(result) = header_draw(&*(lparam as *const NMCUSTOMDRAW))
-        {
-            // List view headers notify the list view, not the window.
-            return result;
         } else if let Some(colors) = colors(hwnd) {
             let class = class_of(hwnd);
             let tab_cfg = (class == Class::Tab).then(|| tab_style(hwnd)).flatten();
@@ -3841,7 +3984,11 @@ unsafe fn paint_edit_frame(hwnd: HWND, dc: HDC, fc: FieldColors, colors: Colors)
         }
         let dpi = dpi(hwnd);
         let dip = |value| crate::layout::scale(dpi, value);
-        let radius = dip(4) as f32;
+        let radius = if fc.square {
+            dip(1).max(1) as f32
+        } else {
+            dip(4) as f32
+        };
         let stroke = dip(1).max(1) as f32;
         let accent_stroke = dip(2).max(2) as f32;
         let enabled = IsWindowEnabled(hwnd) != 0;
@@ -3952,7 +4099,11 @@ unsafe fn paint_combo_box(hwnd: HWND, dc: HDC, fc: FieldColors) {
         if client.right - client.left > 4 && client.bottom - client.top > 4 {
             InflateRect(&mut shape, -1, -1);
         }
-        let radius = dip(4) as f32;
+        let radius = if fc.square {
+            dip(1).max(1) as f32
+        } else {
+            dip(4) as f32
+        };
         let stroke = dip(1).max(1) as f32;
         let fill = if !enabled {
             mix(fc.outer, fc.text, 5)
@@ -4895,9 +5046,18 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                 right: strip_right.min(client.right),
                 bottom: strip_bottom.min(client.bottom),
             };
-            canvas.fill(tray, dip(6) as f32, tc.surface);
+            let tray_radius = if tc.square {
+                dip(1).max(1) as f32
+            } else {
+                dip(6) as f32
+            };
+            canvas.fill(tray, tray_radius, tc.surface);
             let inset = dip(3);
-            let pill_radius = dip(4) as f32;
+            let pill_radius = if tc.square {
+                dip(1).max(1) as f32
+            } else {
+                dip(4) as f32
+            };
             let stroke = dip(1).max(1) as f32;
             for (index, tab) in tabs.iter().enumerate() {
                 let pill = RECT {
@@ -4921,7 +5081,11 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                 bottom: strip_bottom,
             };
             canvas.fill(divider, 0.0, tc.line);
-            let hover_radius = dip(4) as f32;
+            let hover_radius = if tc.square {
+                dip(1).max(1) as f32
+            } else {
+                dip(4) as f32
+            };
             let indicator_h = dip(3).max(2);
             let mut target_indicator = None;
             for (index, tab) in tabs.iter().enumerate() {
@@ -4952,7 +5116,12 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                     right: anim_right.round() as i32,
                     bottom: strip_bottom,
                 };
-                canvas.fill(indicator, indicator_h as f32 / 2.0, tc.accent);
+                let ind_radius = if tc.square {
+                    0.0
+                } else {
+                    indicator_h as f32 / 2.0
+                };
+                canvas.fill(indicator, ind_radius, tc.accent);
             }
         }
 
@@ -4964,11 +5133,12 @@ unsafe fn paint_fluent_tabs(hwnd: HWND, dc: HDC, colors: Colors, config: TabStyl
                 } else {
                     tc.badge_fill
                 };
-                canvas.fill(
-                    badge_rect,
-                    (badge_rect.bottom - badge_rect.top) as f32 / 2.0,
-                    fill,
-                );
+                let badge_radius = if tc.square {
+                    dip(1).max(1) as f32
+                } else {
+                    (badge_rect.bottom - badge_rect.top) as f32 / 2.0
+                };
+                canvas.fill(badge_rect, badge_radius, fill);
             }
         }
         blit(dc, &canvas);
@@ -5381,7 +5551,7 @@ unsafe fn paint_expander_header(
         } else {
             colors.fill
         };
-        let radius = dip(8);
+        let radius = if colors.square { dip(1).max(1) } else { dip(8) };
         let stroke = dip(1).max(1) as f32;
         let shape = if config.expanded {
             // Extend downward by `radius` so bottom corners stay flat to meet body_bg.
@@ -5401,12 +5571,12 @@ unsafe fn paint_expander_header(
             let inset = dip(2) + 1;
             let mut ring = rect;
             InflateRect(&mut ring, -inset, -inset);
-            canvas.ring(
-                ring,
-                (radius as f32 - inset as f32).max(2.0),
-                stroke,
-                colors.title,
-            );
+            let focus_radius = if colors.square {
+                0.0
+            } else {
+                (radius as f32 - inset as f32).max(2.0)
+            };
+            canvas.ring(ring, focus_radius, stroke, colors.title);
         }
         blit(dc, &canvas);
 
@@ -5548,7 +5718,11 @@ unsafe fn paint_icon_button(control: HWND, details: &NMCUSTOMDRAW, config: IconB
 
         let mut shape = rect;
         InflateRect(&mut shape, -1, -1);
-        let radius = dip(4) as f32;
+        let radius = if config.square {
+            dip(1).max(1) as f32
+        } else {
+            dip(4) as f32
+        };
         let stroke = dip(1).max(1) as f32;
         let (mut canvas, _) = canvas_on(control, rect, config.background);
         if pressed {
@@ -5659,7 +5833,11 @@ unsafe fn paint_badge(hwnd: HWND, dc: HDC) {
         let dpi = dpi(hwnd);
         let dip = |value| crate::layout::scale(dpi, value);
         let height = (client.bottom - client.top).max(1);
-        let radius = height as f32 / 2.0;
+        let radius = if config.square {
+            dip(1).max(1) as f32
+        } else {
+            height as f32 / 2.0
+        };
         let stroke = dip(1).max(1) as f32;
 
         let (mut canvas, _) = canvas_on(hwnd, client, config.outer_bg);

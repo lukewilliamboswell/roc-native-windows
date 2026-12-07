@@ -816,7 +816,8 @@ pub(crate) mod native {
                 } else {
                     0.11
                 };
-                canvas.fill_alpha(band_rect, dip(3) as f32, fill_color, band_alpha);
+                let band_radius = if colors.square { 0.0 } else { dip(3) as f32 };
+                canvas.fill_alpha(band_rect, band_radius, fill_color, band_alpha);
             }
 
             let max_bin = state.bins.iter().copied().max().unwrap_or(0);
@@ -858,9 +859,13 @@ pub(crate) mod native {
                     right: bar_right,
                     bottom: geom.hist_bottom,
                 };
-                let bar_radius = (dip(2) as f32)
-                    .min((bar_right - bar_left) as f32 * 0.5)
-                    .min((bar_rect.bottom - bar_rect.top) as f32 * 0.5);
+                let bar_radius = if colors.square {
+                    0.0
+                } else {
+                    (dip(2) as f32)
+                        .min((bar_right - bar_left) as f32 * 0.5)
+                        .min((bar_rect.bottom - bar_rect.top) as f32 * 0.5)
+                };
 
                 if colors.high_contrast {
                     let bar_color = if in_range {
@@ -912,7 +917,11 @@ pub(crate) mod native {
             right: geom.track_right,
             bottom: track_top + geom.track_height,
         };
-        let track_radius = geom.track_height as f32 / 2.0;
+        let track_radius = if colors.square {
+            0.0
+        } else {
+            geom.track_height as f32 / 2.0
+        };
         canvas.fill(track_rect, track_radius, track_color);
 
         let active_left = geom
@@ -955,12 +964,6 @@ pub(crate) mod native {
                 Thumb::Low => geom.low_x,
                 Thumb::High => geom.high_x,
             };
-            let knob = RECT {
-                left: cx - geom.thumb_size / 2,
-                top: geom.track_mid_y - geom.thumb_size / 2,
-                right: cx - geom.thumb_size / 2 + geom.thumb_size,
-                bottom: geom.track_mid_y - geom.thumb_size / 2 + geom.thumb_size,
-            };
             let pressed = enabled
                 && matches!(
                     (thumb, state.drag),
@@ -974,18 +977,6 @@ pub(crate) mod native {
                     (thumb, state.hover),
                     (Thumb::Low, HoverPart::ThumbLow) | (Thumb::High, HoverPart::ThumbHigh)
                 );
-
-            if focused && thumb == state.active_thumb {
-                let pad = dip(2).max(2);
-                let focus_rect = RECT {
-                    left: knob.left - pad,
-                    top: knob.top - pad,
-                    right: knob.right + pad,
-                    bottom: knob.bottom + pad,
-                };
-                canvas.ring(focus_rect, thumb_radius + pad as f32, stroke, colors.focus);
-            }
-
             let thumb_fill = if enabled {
                 colors.thumb
             } else {
@@ -996,25 +987,92 @@ pub(crate) mod native {
             } else {
                 colors.disabled_track
             };
-            canvas.fill(knob, thumb_radius, thumb_fill);
-            canvas.ring(knob, thumb_radius, stroke, thumb_border);
 
-            let dot = dip(if pressed {
-                7
-            } else if hovered {
-                11
+            if colors.square {
+                let thumb_w = dip(10).max(8);
+                let thumb_h = geom.thumb_size;
+                let knob = RECT {
+                    left: cx - thumb_w / 2,
+                    top: geom.track_mid_y - thumb_h / 2,
+                    right: cx - thumb_w / 2 + thumb_w,
+                    bottom: geom.track_mid_y - thumb_h / 2 + thumb_h,
+                };
+                let knob_radius = dip(1).max(1) as f32;
+                if focused && thumb == state.active_thumb {
+                    let pad = dip(2).max(2);
+                    let focus_rect = RECT {
+                        left: knob.left - pad,
+                        top: knob.top - pad,
+                        right: knob.right + pad,
+                        bottom: knob.bottom + pad,
+                    };
+                    canvas.ring(focus_rect, knob_radius, stroke, colors.focus);
+                }
+                canvas.fill(knob, knob_radius, thumb_fill);
+                canvas.ring(knob, knob_radius, stroke, thumb_border);
+
+                let bar_w = dip(if pressed {
+                    2
+                } else if hovered {
+                    4
+                } else {
+                    3
+                })
+                .max(2)
+                .min(thumb_w - dip(4));
+                let bar_h = dip(if pressed {
+                    8
+                } else if hovered {
+                    12
+                } else {
+                    10
+                })
+                .max(4)
+                .min(thumb_h - dip(4));
+                let inner = RECT {
+                    left: cx - bar_w / 2,
+                    top: geom.track_mid_y - bar_h / 2,
+                    right: cx - bar_w / 2 + bar_w,
+                    bottom: geom.track_mid_y - bar_h / 2 + bar_h,
+                };
+                canvas.fill(inner, 0.0, fill_color);
             } else {
-                9
-            })
-            .min(geom.thumb_size - dip(4))
-            .max(4);
-            let inner = RECT {
-                left: cx - dot / 2,
-                top: geom.track_mid_y - dot / 2,
-                right: cx - dot / 2 + dot,
-                bottom: geom.track_mid_y - dot / 2 + dot,
-            };
-            canvas.fill(inner, dot as f32 / 2.0, fill_color);
+                let knob = RECT {
+                    left: cx - geom.thumb_size / 2,
+                    top: geom.track_mid_y - geom.thumb_size / 2,
+                    right: cx - geom.thumb_size / 2 + geom.thumb_size,
+                    bottom: geom.track_mid_y - geom.thumb_size / 2 + geom.thumb_size,
+                };
+                if focused && thumb == state.active_thumb {
+                    let pad = dip(2).max(2);
+                    let focus_rect = RECT {
+                        left: knob.left - pad,
+                        top: knob.top - pad,
+                        right: knob.right + pad,
+                        bottom: knob.bottom + pad,
+                    };
+                    canvas.ring(focus_rect, thumb_radius + pad as f32, stroke, colors.focus);
+                }
+                canvas.fill(knob, thumb_radius, thumb_fill);
+                canvas.ring(knob, thumb_radius, stroke, thumb_border);
+
+                let dot = dip(if pressed {
+                    7
+                } else if hovered {
+                    11
+                } else {
+                    9
+                })
+                .min(geom.thumb_size - dip(4))
+                .max(4);
+                let inner = RECT {
+                    left: cx - dot / 2,
+                    top: geom.track_mid_y - dot / 2,
+                    right: cx - dot / 2 + dot,
+                    bottom: geom.track_mid_y - dot / 2 + dot,
+                };
+                canvas.fill(inner, dot as f32 / 2.0, fill_color);
+            }
         }
 
         // SAFETY: `dc` is live for this paint cycle.

@@ -65,6 +65,7 @@ impl InfoBarView {
                 message: 0x0044_4444,
                 high_contrast: false,
                 rtl: false,
+                square: false,
             },
             title: String::new(),
             message: String::new(),
@@ -231,6 +232,7 @@ impl InfoBarView {
                     foreground: colors.title,
                     disabled: colors.message,
                     high_contrast: colors.high_contrast,
+                    square: colors.square,
                 }),
             );
         }
@@ -349,7 +351,7 @@ unsafe fn paint_info_bar(hwnd: HWND, dc: HDC, state: &PaintState) {
         let dpi = GetDpiForWindow(hwnd).max(96);
         let dip = |value| scale(dpi, value);
         let colors = state.colors;
-        let radius = dip(8) as f32;
+        let radius = crate::style::native::control_radius(colors.square, 8, dpi);
         let stroke = dip(1).max(1) as f32;
 
         let mut canvas = Canvas::new(client, colors.outer_bg);
@@ -375,10 +377,15 @@ unsafe fn paint_info_bar(hwnd: HWND, dc: HDC, state: &PaintState) {
             right: icon_left + badge_size,
             bottom: icon_top + badge_size,
         };
-        if colors.high_contrast {
-            canvas.ring(icon_rect, badge_size as f32 / 2.0, stroke, colors.icon_bg);
+        let icon_radius = if colors.square {
+            dip(1).max(1) as f32
         } else {
-            canvas.fill(icon_rect, badge_size as f32 / 2.0, colors.icon_bg);
+            badge_size as f32 / 2.0
+        };
+        if colors.high_contrast {
+            canvas.ring(icon_rect, icon_radius, stroke, colors.icon_bg);
+        } else {
+            canvas.fill(icon_rect, icon_radius, colors.icon_bg);
         }
         blit_canvas(dc, &canvas);
 
