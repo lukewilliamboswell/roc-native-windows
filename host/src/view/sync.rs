@@ -200,6 +200,7 @@ impl Surface {
                     | Control::Tabs
                     | Control::Toolbar
                     | Control::Slider
+                    | Control::RangeSlider
                     | Control::ProgressBar
                     | Control::Badge
                     | Control::Expander
@@ -239,6 +240,10 @@ impl Surface {
             } else if view.kind == Control::SplitPane {
                 if let Some(split) = &view.split_pane {
                     split.set_colors(self.palette.splitter(background));
+                }
+            } else if view.kind == Control::RangeSlider {
+                if let Some(rs) = &view.range_slider {
+                    rs.set_colors(self.palette.range_slider(background));
                 }
             } else if view.kind == Control::Text {
                 view.paint(self.palette.text_styled(
@@ -1491,6 +1496,11 @@ impl Surface {
                 }
                 if kind == Control::Slider && !is_dirty {
                     view.slider.sync(view.handle, node)?;
+                }
+                if let Some(rs) = &view.range_slider
+                    && !is_dirty
+                {
+                    rs.sync(node, self.dpi)?;
                 }
                 if let (Some(shader), Some(inputs)) = (&mut view.shader, shader_inputs) {
                     shader.set_inputs(inputs);

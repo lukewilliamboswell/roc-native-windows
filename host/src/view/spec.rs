@@ -184,6 +184,25 @@ impl Surface {
         Ok((view.handle, Slider::actual(view.handle)))
     }
 
+    pub(crate) fn spec_range_slider(
+        &self,
+        key: Key,
+        proposal: Option<(i32, i32)>,
+    ) -> Result<(HWND, (i32, i32))> {
+        let view = self
+            .views
+            .get(&key)
+            .filter(|view| view.kind == Control::RangeSlider)
+            .ok_or("locator needs a native range slider")?;
+        if let Some((low, high)) = proposal {
+            if self.spec_disabled(key)? {
+                return Err("control is disabled".into());
+            }
+            RangeSlider::propose(view.handle, low, high);
+        }
+        Ok((view.handle, RangeSlider::actual(view.handle)))
+    }
+
     pub(crate) fn spec_progress(&self, key: Key, wire: &str) -> Result<()> {
         let view = self
             .views

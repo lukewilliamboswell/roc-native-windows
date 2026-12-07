@@ -940,6 +940,12 @@ impl Source for Nodes<'_> {
             | Control::TimePicker
             | Control::ComboBox => Natural::Field,
             Control::Slider => Natural::Slider,
+            Control::RangeSlider => Natural::RangeSlider {
+                has_bins: view
+                    .range_slider
+                    .as_ref()
+                    .is_some_and(RangeSlider::has_bins),
+            },
             Control::ProgressBar => Natural::Progress {
                 steady: view.progress.steady(),
                 height: number(node, "height", 16),

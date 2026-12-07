@@ -317,6 +317,10 @@ fn parts(surface: &Surface, key: Key, hwnd: HWND, class: &str) -> Vec<String> {
         "ListBox" => read_choice_items(hwnd, LB_GETCOUNT, LB_GETTEXTLEN, LB_GETTEXT),
         "SysTabControl32" => read_tab_items(hwnd),
         "SysTreeView32" => read_tree_parts(hwnd),
+        "RocRangeSlider" => {
+            let (low, high) = crate::controls::range_slider::native::RangeSlider::actual(hwnd);
+            vec![format!("range:{low},{high}")]
+        }
         _ => surface
             .radio_handles(key)
             .into_iter()

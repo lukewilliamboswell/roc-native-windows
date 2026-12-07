@@ -22,6 +22,8 @@ pub(crate) mod menu;
 pub(crate) mod picture;
 #[cfg(any(test, windows))]
 pub(crate) mod progress;
+#[cfg(any(test, windows))]
+pub(crate) mod range_slider;
 #[cfg(windows)]
 pub(crate) mod scroll_view;
 #[cfg(windows)]

@@ -362,11 +362,12 @@ impl App {
             .input_handle(key)
             .ok_or("key input needs a mounted control")?;
         let surface = self.surface.active()?;
-        if surface.kind(key) == Control::Slider {
+        let kind = surface.kind(key);
+        if matches!(kind, Control::Slider | Control::RangeSlider) {
             if surface.spec_disabled(key)? {
                 return Err("control is disabled".into());
             }
-            // SAFETY: The live native trackbar handles the normal key messages.
+            // SAFETY: The live slider handles standard keyboard messages.
             unsafe {
                 SendMessageW(hwnd, WM_KEYDOWN, usize::from(code), 1);
                 SendMessageW(
@@ -376,7 +377,11 @@ impl App {
                     (1 | (3u32 << 30)) as isize,
                 );
             }
-            return self.slider_changed(hwnd);
+            return if kind == Control::RangeSlider {
+                self.range_slider_changed(hwnd)
+            } else {
+                self.slider_changed(hwnd)
+            };
         }
         if self.input_target(key, Phase::KeyDown).is_none()
             && self.input_target(key, Phase::KeyUp).is_none()

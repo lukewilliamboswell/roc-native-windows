@@ -999,6 +999,12 @@ spec_step = |expr| {
 			position = spec_number(value, "slider position", -2147483648, 2147483647)?
 			Ok(parts.append(position))
 		}
+		("set-range", [locator, low, high]) | ("expect-range", [locator, low, high]) => {
+			parts = spec_locator(locator)?
+			low_val = spec_number(low, "range low", -2147483648, 2147483647)?
+			high_val = spec_number(high, "range high", -2147483648, 2147483647)?
+			Ok(parts.append(low_val).append(high_val))
+		}
 		("close-window", [locator]) => spec_native_surface(locator, "window")
 		("dismiss", [locator]) => spec_native_surface(locator, "dialog")
 		("expect-clipboard", [count, Quoted(value, _)]) =>
@@ -1189,7 +1195,7 @@ spec_screenshot_name = |name, pos|
 
 spec_locator_parts : SpecExpr -> Try(List(Str), SpecIssue)
 spec_locator_parts = |expr| {
-	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "toolbar", "toolbar-button", "tree-view", "slider", "shader-view"]
+	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
 	match expr {
 		Form([Word("within", _), outer, inner], _) => {
 			left = spec_locator_parts(outer)?
@@ -2821,7 +2827,7 @@ expect {
 	invalid.all(|source| spec_parse("test.scm", source).is_err())
 }
 
-expect spec_parse("input.scm", "(test \"a\" (steps (pointer-down (image \"Preview\") 2500 5000) (pointer-move (image \"Preview\") outside 7500 5000) (pointer-up (image \"Preview\") outside) (key-press (slider \"Value\") \"ArrowRight\") (expect-slider (slider \"Value\") -9)))").is_ok()
+expect spec_parse("input.scm", "(test \"a\" (steps (pointer-down (image \"Preview\") 2500 5000) (pointer-move (image \"Preview\") outside 7500 5000) (pointer-up (image \"Preview\") outside) (key-press (slider \"Value\") \"ArrowRight\") (expect-slider (slider \"Value\") -9) (expect-visible (range-slider \"Price\")) (set-range (range-slider \"Price\") 10 80) (expect-range (range-slider \"Price\") 10 80)))").is_ok()
 
 expect {
 	invalid = [

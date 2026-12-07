@@ -1538,6 +1538,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
             ),
             Natural::Field => (max_width, single_line),
             Natural::Slider => (max_width, dip(34)),
+            Natural::RangeSlider { has_bins } => (max_width, dip(if has_bins { 64 } else { 32 })),
             Natural::Progress { steady, height } => {
                 (max_width, if steady { 0 } else { dip(height.max(1)) })
             }

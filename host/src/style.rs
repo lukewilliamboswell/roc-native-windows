@@ -1713,6 +1713,24 @@ pub(crate) mod native {
         pub(crate) thumb: COLORREF,
     }
 
+    /// Colors for a Fluent 2 dual-handle `Ui.range_slider` with optional histogram preview.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct RangeSliderColors {
+        pub(crate) background: COLORREF,
+        pub(crate) fill: COLORREF,
+        pub(crate) track: COLORREF,
+        pub(crate) thumb: COLORREF,
+        pub(crate) thumb_border: COLORREF,
+        pub(crate) focus: COLORREF,
+        pub(crate) hist_active: COLORREF,
+        pub(crate) hist_inactive: COLORREF,
+        pub(crate) disabled_track: COLORREF,
+        pub(crate) disabled_fill: COLORREF,
+        pub(crate) dark: bool,
+        pub(crate) high_contrast: bool,
+        pub(crate) rtl: bool,
+    }
+
     /// Column headers above a list or grid.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct HeaderColors {
@@ -2073,6 +2091,64 @@ pub(crate) mod native {
 
         pub(crate) fn range(&self, background: COLORREF) -> Option<RangeColors> {
             self.progress_range(background, CellTone::Accent)
+        }
+
+        /// Colors for a Fluent 2 dual-handle `Ui.range_slider`, including High Contrast
+        /// system-color fallback and RTL direction.
+        pub(crate) fn range_slider(&self, background: COLORREF) -> RangeSliderColors {
+            if self.high_contrast {
+                // SAFETY: GetSysColor has no preconditions.
+                let (highlight, gray) =
+                    unsafe { (GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_GRAYTEXT)) };
+                return RangeSliderColors {
+                    background,
+                    fill: highlight,
+                    track: self.foreground,
+                    thumb: background,
+                    thumb_border: self.foreground,
+                    focus: self.foreground,
+                    hist_active: highlight,
+                    hist_inactive: gray,
+                    disabled_track: gray,
+                    disabled_fill: gray,
+                    dark: luminance(background) < 0.2,
+                    high_contrast: true,
+                    rtl: self.rtl,
+                };
+            }
+            let dark_bg = luminance(background) < 0.2;
+            let fill = readable(self.accent, self.foreground, background, 3.0);
+            let track = readable(
+                mix(background, self.foreground, 40),
+                self.foreground,
+                background,
+                3.0,
+            );
+            let thumb = if luminance(background) < 0.3 {
+                mix(background, 0x00ff_ffff, 18)
+            } else {
+                0x00ff_ffff
+            };
+            let thumb_border = if dark_bg {
+                mix(thumb, 0x00ff_ffff, 18)
+            } else {
+                mix(background, self.foreground, 26)
+            };
+            RangeSliderColors {
+                background,
+                fill,
+                track,
+                thumb,
+                thumb_border,
+                focus: self.foreground_on(background),
+                hist_active: mix(background, fill, if dark_bg { 78 } else { 72 }),
+                hist_inactive: mix(background, self.foreground, if dark_bg { 20 } else { 16 }),
+                disabled_track: mix(track, background, 48),
+                disabled_fill: mix(fill, background, 52),
+                dark: dark_bg,
+                high_contrast: false,
+                rtl: self.rtl,
+            }
         }
 
         /// Progress bar colors for a semantic tone. Defers to native in High Contrast
@@ -2645,6 +2721,19 @@ pub(crate) mod native {
         /// a pill or circle.
         pub(crate) fn fill(&mut self, shape: RECT, radius: f32, color: COLORREF) {
             self.shape(shape, radius, color, None, None);
+        }
+
+        /// Blend a rounded rectangle of `color` at `alpha` (0 to 1) over whatever
+        /// the canvas currently holds.
+        pub(crate) fn fill_alpha(&mut self, shape: RECT, radius: f32, color: COLORREF, alpha: f32) {
+            self.shape_with(
+                shape,
+                radius,
+                Fill::Color(color),
+                None,
+                None,
+                alpha.clamp(0.0, 1.0),
+            );
         }
 
         /// Start from these blue-first pixels, one per pixel of the area in

@@ -307,6 +307,9 @@ pub(crate) enum Natural {
     /// Edits, combo boxes and civil pickers fill the width.
     Field,
     Slider,
+    RangeSlider {
+        has_bins: bool,
+    },
     Progress {
         steady: bool,
         height: i32,
@@ -3583,6 +3586,9 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             ),
             Natural::Field => (max_width, single_line(m), false),
             Natural::Slider => (max_width, dip(34), false),
+            Natural::RangeSlider { has_bins } => {
+                (max_width, dip(if has_bins { 64 } else { 32 }), false)
+            }
             Natural::Progress { steady, height } => (
                 max_width,
                 if steady { 0 } else { dip(height.max(1)) },

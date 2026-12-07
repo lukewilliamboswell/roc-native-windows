@@ -27,6 +27,7 @@ use crate::controls::list_view::{CellTone, ListView};
 use crate::controls::menu;
 use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::{Progress, native::ProgressBar};
+use crate::controls::range_slider::native::RangeSlider;
 use crate::controls::scroll_view::{self, ScrollView};
 use crate::controls::search_box::SearchBoxView;
 use crate::controls::slider::native::Slider;
@@ -119,6 +120,7 @@ pub(crate) enum Control {
     Tabs,
     ProgressBar,
     Slider,
+    RangeSlider,
     Toolbar,
     TreeView,
 }
@@ -165,6 +167,7 @@ impl Control {
             "ui-tabs" => Self::Tabs,
             "ui-progress-bar" => Self::ProgressBar,
             "ui-slider" => Self::Slider,
+            "ui-range-slider" => Self::RangeSlider,
             "ui-toolbar" => Self::Toolbar,
             "ui-tree-view" => Self::TreeView,
             _ => return Err(format!("unsupported native control {tag}")),
@@ -291,6 +294,7 @@ impl Control {
                 | Self::TreeView
                 | Self::ProgressBar
                 | Self::Slider
+                | Self::RangeSlider
                 | Self::ListBox
                 | Self::ComboBox
                 | Self::DatePicker
@@ -356,6 +360,7 @@ impl Control {
             ),
             Self::RadioGroup => (WS_EX_CONTROLPARENT, w!("BUTTON"), BS_GROUPBOX as u32),
             Self::Slider => (0, w!("msctls_trackbar32"), WS_TABSTOP),
+            Self::RangeSlider => (0, w!("STATIC"), WS_TABSTOP),
             Self::ProgressBar => (0, w!("msctls_progress32"), 0),
             Self::ListView | Self::DataGrid => (
                 WS_EX_CLIENTEDGE,
@@ -404,6 +409,7 @@ struct View {
     grid: Option<Box<dyn MountedGrid>>,
     progress: ProgressBar,
     slider: Slider,
+    range_slider: Option<RangeSlider>,
     input_attached: bool,
     toolbar: Option<Toolbar>,
     info_bar: Option<InfoBarView>,
@@ -576,24 +582,34 @@ impl View {
                 | Control::ShaderView
                 | Control::ProgressBar
                 | Control::Slider
+                | Control::RangeSlider
         ) {
             // None of these custom-painted or non-text controls read WM_GETFONT.
             null_mut()
         } else {
             font
         };
-        let (handle, scroll_view, split_pane) = match kind {
+        let (handle, scroll_view, split_pane, range_slider) = match kind {
             Control::ScrollView => {
                 let (hwnd, sv) = ScrollView::create(window)?;
-                (hwnd, Some(sv), None)
+                (hwnd, Some(sv), None, None)
             }
             Control::SplitPane => {
                 let (hwnd, sp) = SplitPane::create(window)?;
-                (hwnd, None, Some(sp))
+                (hwnd, None, Some(sp), None)
+            }
+            Control::RangeSlider => {
+                let (hwnd, rs) = RangeSlider::create(window)?;
+                (hwnd, None, None, Some(rs))
             }
             _ => {
                 let (ex, class, style) = kind.class();
-                (child(window, initial_font, ex, class, style)?, None, None)
+                (
+                    child(window, initial_font, ex, class, style)?,
+                    None,
+                    None,
+                    None,
+                )
             }
         };
         if matches!(kind, Control::ListBox | Control::ComboBox) {
@@ -702,6 +718,7 @@ impl View {
             list_view,
             progress: ProgressBar::default(),
             slider: Slider::default(),
+            range_slider,
             input_attached: false,
             grid,
             toolbar,
@@ -1822,6 +1839,14 @@ impl Surface {
         view.slider.change(view.handle)
     }
 
+    pub(crate) fn range_slider_change(&self, key: Key) -> Option<(i32, i32)> {
+        let view = self
+            .views
+            .get(&key)
+            .filter(|view| view.kind == Control::RangeSlider)?;
+        view.range_slider.as_ref()?.change()
+    }
+
     pub(crate) fn report(&self, key: Key) -> Option<(HWND, &ListView)> {
         let view = self.views.get(&key)?;
         Some((view.handle, view.list_view.as_ref()?))
@@ -1934,6 +1959,11 @@ impl Surface {
             kind if kind.is_choice() => view.choices.restore(view.handle, kind),
             Control::TreeView => view.tree.restore(view.handle)?,
             Control::Slider => view.slider.restore(view.handle),
+            Control::RangeSlider => {
+                if let Some(rs) = &view.range_slider {
+                    rs.restore();
+                }
+            }
             _ => {}
         }
         Ok(())

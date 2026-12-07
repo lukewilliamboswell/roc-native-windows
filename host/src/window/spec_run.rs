@@ -955,7 +955,7 @@ impl App {
             }
             (
                 "pointer-down" | "pointer-move" | "pointer-up" | "pointer-cancel" | "key-press"
-                | "set-slider" | "expect-slider",
+                | "set-slider" | "expect-slider" | "set-range" | "expect-range",
                 _,
             ) => self.control_step(step),
             (
@@ -1136,6 +1136,17 @@ impl App {
                     .active()?
                     .spec_slider(key, Some(number(value)?))?;
                 self.slider_changed(handle)
+            }
+            ("expect-range", [low, high]) => {
+                let (_, actual) = self.surface.active()?.spec_range_slider(key, None)?;
+                expect(actual, (number(low)?, number(high)?))
+            }
+            ("set-range", [low, high]) => {
+                let (handle, _) = self
+                    .surface
+                    .active()?
+                    .spec_range_slider(key, Some((number(low)?, number(high)?)))?;
+                self.range_slider_changed(handle)
             }
             ("expect-shader", [status]) => {
                 expect(self.surface.active()?.shader_status(key)?, *status)

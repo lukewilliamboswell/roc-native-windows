@@ -6,6 +6,7 @@ mod backdrop;
 mod bulk;
 mod collections;
 mod columns;
+mod range_slider;
 mod reconcile;
 
 use crate::display_preferences::DisplayPreferences;

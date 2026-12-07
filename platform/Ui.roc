@@ -937,6 +937,42 @@ Ui := [].{
 			[],
 		)
 
+	## Inclusive integer bounds for a dual-handle `Ui.range_slider`.
+	RangeValue := { low : I32, high : I32 }.{
+		is_eq : RangeValue, RangeValue -> Bool
+		is_eq = |a, b| a.low == b.low and a.high == b.high
+	}
+
+	RangeSliderProps(ctx) := {
+		reference : Str ?? "",
+		label : Signal(ctx, Str) ?? Engine.const(""),
+		range : { min : I32, max : I32 } ?? { min: 0, max: 100 },
+		step : I32 ?? 1,
+		bins : Signal(ctx, List(U32)) ?? Engine.const([]),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_change : HandlerOf(ctx, RangeValue),
+	}
+
+	## A Fluent 2 dual-handle range slider with an optional inline distribution histogram preview.
+	range_slider : Signal(ctx, RangeValue), RangeSliderProps(ctx) -> Elem(ctx)
+	range_slider = |value, props|
+		Engine.element(
+			"ui-range-slider",
+			[
+				Engine.ref(props.reference),
+				Engine.attr_s("label", props.label),
+				Engine.attr("range-min", props.range.min.to_str()),
+				Engine.attr("range-max", props.range.max.to_str()),
+				Engine.attr("step", props.step.to_str()),
+				Engine.attr_s("low", value.map(|v| v.low.to_str())),
+				Engine.attr_s("high", value.map(|v| v.high.to_str())),
+				Engine.attr_s("bins", props.bins.map(encode_range_bins)),
+				Engine.attr_s("enabled", props.enabled.map(bool_word)),
+				Engine.on("change", props.on_change.from_payload_by(value, |current, payload| decode_range_value(payload) ?? current)),
+			],
+			[],
+		)
+
 	## A stable native option key and its display label.
 	Choice := { key : Str, label : Str }
 
@@ -3077,6 +3113,59 @@ expect {
 					Ui.search_box(local.signal().map(|s| s.query), { label: Engine.const("Quick find"), on_input }),
 				],
 			)
+		},
+	)
+	Bool.True
+}
+
+encode_range_bins : List(U32) -> Str
+encode_range_bins = |bins| Str.join_with(bins.map(U32.to_str), ",")
+
+decode_range_value : Str -> Try(Ui.RangeValue, [InvalidRangePayload])
+decode_range_value = |payload|
+	match payload.split_on(",") {
+		[low_text, high_text] => {
+			low = I32.from_str(low_text) ? |_| InvalidRangePayload
+			high = I32.from_str(high_text) ? |_| InvalidRangePayload
+			Ok(Ui.RangeValue.{ low, high })
+		}
+		_ => Err(InvalidRangePayload)
+	}
+
+## Range slider histogram bins serialize as comma-separated unsigned counts.
+expect encode_range_bins([]) == ""
+	and encode_range_bins([12, 45, 89]) == "12,45,89"
+	and encode_range_bins([0, 7]) == "0,7"
+
+## Range slider change payloads parse signed "low,high" pairs and reject malformed text.
+expect decode_range_value("10,80") == Ok(Ui.RangeValue.{ low: 10, high: 80 })
+	and decode_range_value("-50,25") == Ok(Ui.RangeValue.{ low: -50, high: 25 })
+	and decode_range_value("42,42") == Ok(Ui.RangeValue.{ low: 42, high: 42 })
+	and decode_range_value("") == Err(InvalidRangePayload)
+	and decode_range_value("10") == Err(InvalidRangePayload)
+	and decode_range_value("10,20,30") == Err(InvalidRangePayload)
+	and decode_range_value("10,abc") == Err(InvalidRangePayload)
+
+## Ui.range_slider composes cleanly with defaulted props and with histogram bins.
+expect {
+	_ = Engine.state(
+		Ui.RangeValue.{ low: 20, high: 80 },
+		|local| {
+			on_change = local.set_value(|_, next| next)
+			plain = Ui.range_slider(local.signal(), { range: { min: 0, max: 100 }, on_change })
+			with_bins = Ui.range_slider(
+				local.signal(),
+				{
+					reference: "price-range",
+					label: Engine.const("Price"),
+					range: { min: 0, max: 500 },
+					step: 10,
+					bins: Engine.const([4, 18, 42, 31, 9]),
+					enabled: Engine.const(Bool.True),
+					on_change,
+				},
+			)
+			Ui.vstack({}, [plain, with_bins])
 		},
 	)
 	Bool.True

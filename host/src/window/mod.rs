@@ -13,8 +13,8 @@ use crate::taskbar::native::Taskbar;
 use crate::view::composing;
 use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
 use crate::win32::{
-    APPLY_PENDING_EDIT, SPLIT_PANE_CHANGED, TURN_COMPLETE, WAKE_PUMP, clear_pump_window,
-    last_error, set_pump_window, wide,
+    APPLY_PENDING_EDIT, RANGE_SLIDER_CHANGED, SPLIT_PANE_CHANGED, TURN_COMPLETE, WAKE_PUMP,
+    clear_pump_window, last_error, set_pump_window, wide,
 };
 use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, Tree, enabled_flag};
 use crate::{Event, Result};
@@ -1611,6 +1611,22 @@ impl App {
         Ok(())
     }
 
+    fn range_slider_changed(&mut self, source: HWND) -> Result<()> {
+        let changed = self.surface.current_mut().and_then(|surface| {
+            let key = surface.key(source)?;
+            Some((key, surface.range_slider_change(key)?))
+        });
+        if let Some((key, (low, high))) = changed {
+            self.drain_input()?;
+            if self.select_key(key)
+                && self.surface.current().and_then(|s| s.spec_handle(key)) == Some(source)
+            {
+                self.control_event(key, "change", format!("{low},{high}"))?;
+            }
+        }
+        Ok(())
+    }
+
     fn deliver_control_event(
         &mut self,
         key: crate::wire::Key,
@@ -2955,6 +2971,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             | APPLY_PENDING_EDIT
             | APPLY_TREE_INTENT
             | SPLIT_PANE_CHANGED
+            | RANGE_SLIDER_CHANGED
             | WM_ACTIVATE
             | WM_SETFOCUS
             | WM_KILLFOCUS
@@ -3178,6 +3195,9 @@ pub(crate) unsafe extern "system" fn window_proc(
                             if let Some(surface) = app.surface.at_mut(id) {
                                 surface.split_pane_changed(&app.tree, lparam as HWND)?;
                             }
+                        }
+                        RANGE_SLIDER_CHANGED if lparam != 0 && !app.driven => {
+                            app.range_slider_changed(lparam as HWND)?
                         }
                         WM_DROPFILES if !app.driven => {
                             let (point, files) = paths.unwrap_or_default();
@@ -3525,6 +3545,7 @@ mod turn_tests {
             ("SPLIT_PANE_CHANGED", crate::win32::SPLIT_PANE_CHANGED),
             ("MENU_EVENTS", MENU_EVENTS),
             ("TURN_COMPLETE", TURN_COMPLETE),
+            ("RANGE_SLIDER_CHANGED", crate::win32::RANGE_SLIDER_CHANGED),
         ];
         for (i, (name, id)) in ids.iter().enumerate() {
             for (other, other_id) in &ids[i + 1..] {

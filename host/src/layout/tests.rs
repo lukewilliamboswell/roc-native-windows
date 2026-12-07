@@ -362,7 +362,7 @@ fn height_spec(rng: &mut Rng) -> HeightSpec {
 }
 
 fn leaf(rng: &mut Rng) -> Shape {
-    let natural = match rng.below(16) {
+    let natural = match rng.below(17) {
         0 | 1 => Natural::Text {
             ellipsize: rng.chance(20),
         },
@@ -373,6 +373,9 @@ fn leaf(rng: &mut Rng) -> Shape {
         5 => Natural::Toggle,
         6 => Natural::Field,
         7 => Natural::Slider,
+        16 => Natural::RangeSlider {
+            has_bins: rng.chance(50),
+        },
         8 => Natural::Progress {
             steady: rng.chance(30),
             height: rng.range(0, 40),
