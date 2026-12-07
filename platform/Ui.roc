@@ -1319,7 +1319,7 @@ Ui := [].{
 	SemanticTone : [Primary, Secondary, Accent, Positive, Warning, Critical]
 
 	## Presentation for a report cell's text.
-	CellPresentation : [Plain, Pill]
+	CellPresentation : [Plain, Pill, Heat1, Heat2, Heat3, Heat4, Heat5, Heat6]
 
 	## The column whose header shows a sort arrow, and its direction. The
 	## app sorts the rows; the arrow only shows the order it chose.
@@ -2235,6 +2235,12 @@ cell_presentation_word : Ui.CellPresentation -> Str
 cell_presentation_word = |presentation| match presentation {
 	Plain => "plain"
 	Pill => "pill"
+	Heat1 => "heat-1"
+	Heat2 => "heat-2"
+	Heat3 => "heat-3"
+	Heat4 => "heat-4"
+	Heat5 => "heat-5"
+	Heat6 => "heat-6"
 }
 
 ## Column width attributes encode Auto, Fixed DIP, Fill, and Weighted (clamping zero weight to 1).
@@ -2262,9 +2268,18 @@ expect {
 		semantic_tone_word(Warning),
 		semantic_tone_word(Critical),
 	]
-	presentations = [cell_presentation_word(Plain), cell_presentation_word(Pill)]
+	presentations = [
+		cell_presentation_word(Plain),
+		cell_presentation_word(Pill),
+		cell_presentation_word(Heat1),
+		cell_presentation_word(Heat2),
+		cell_presentation_word(Heat3),
+		cell_presentation_word(Heat4),
+		cell_presentation_word(Heat5),
+		cell_presentation_word(Heat6),
+	]
 	tones == ["primary", "secondary", "accent", "positive", "warning", "critical"]
-		and presentations == ["plain", "pill"]
+		and presentations == ["plain", "pill", "heat-1", "heat-2", "heat-3", "heat-4", "heat-5", "heat-6"]
 }
 
 list_column : Ui.Column -> Elem(ctx)

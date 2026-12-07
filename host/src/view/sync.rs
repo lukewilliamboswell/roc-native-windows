@@ -188,6 +188,22 @@ impl Surface {
                     | Control::Icon
                     | Control::Image
                     | Control::InfoBar
+                    | Control::Button
+                    | Control::MenuButton
+                    | Control::FileButton
+                    | Control::FolderButton
+                    | Control::ToggleSwitch
+                    | Control::Checkbox
+                    | Control::AggregateCheckbox
+                    | Control::RadioGroup
+                    | Control::Link
+                    | Control::Tabs
+                    | Control::Toolbar
+                    | Control::Slider
+                    | Control::ProgressBar
+                    | Control::Badge
+                    | Control::Expander
+                    | Control::FileDropTarget
             );
             theme::ground::set_outer_bg(view.handle, outer_background, self_paints_shader);
             if !view.label.is_null() {
@@ -195,7 +211,7 @@ impl Surface {
             }
             if let Some(editor) = &view.civil_edit {
                 if let Some(chooser) = editor.chooser {
-                    theme::ground::set_outer_bg(chooser, outer_background, false);
+                    theme::ground::set_outer_bg(chooser, outer_background, true);
                 }
                 if !editor.note.is_null() {
                     theme::ground::set_outer_bg(editor.note, outer_background, true);
@@ -401,11 +417,21 @@ impl Surface {
                 theme::set_link(view.handle, Some(palette.link(background)));
             }
             Control::Slider => {
-                theme::set_range(view.handle, palette.range(background));
+                let range = if self.cards.contains_fill(background) {
+                    palette.shader_range(background, CellTone::Accent)
+                } else {
+                    palette.range(background)
+                };
+                theme::set_range(view.handle, range);
             }
             Control::ProgressBar => {
                 let tone = CellTone::parse(node.attr("tone").or(Some("accent")));
-                theme::set_range(view.handle, palette.progress_range(background, tone));
+                let range = if self.cards.contains_fill(background) {
+                    palette.shader_range(background, tone)
+                } else {
+                    palette.progress_range(background, tone)
+                };
+                theme::set_range(view.handle, range);
             }
             Control::Tabs => {
                 let segmented = node.attr("tab-style") == Some("segmented");

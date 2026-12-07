@@ -2137,4 +2137,61 @@ mod tests {
         assert_eq!(snap_inc, snap_full);
         assert_eq!(inc.surface().placements(), full.surface().placements());
     }
+
+    #[test]
+    fn fluent_list_view_paints_all_six_heat_shades_cleanly() {
+        use crate::test_host::{CONTENT, TestHost};
+
+        for appearance in [
+            "light;91,70,217;system;system",
+            "dark;139,124,246;system;system",
+        ] {
+            let host = TestHost::mount(appearance, |c| {
+                c.element(3, CONTENT, 0, "ui-vstack")
+                    .element(10, 3, 0, "ui-list-view")
+                    .attr(10, "label", Some("Cohort retention"))
+                    .element(11, 10, 0, "ui-list-column")
+                    .attr(11, "list-key", Some("cohort"))
+                    .attr(11, "list-width", Some("90"))
+                    .text(12, 11, 0, "Cohort");
+                for col in 0..6u32 {
+                    let cid = 20 + col * 2;
+                    c.element(cid, 10, 0, "ui-list-column")
+                        .attr(cid, "list-key", Some(&format!("m{col}")))
+                        .attr(cid, "list-width", Some("64"))
+                        .attr(cid, "list-align", Some("end"))
+                        .attr(cid, "list-numerals", Some("tabular"))
+                        .text(cid + 1, cid, 0, &format!("M{col}"));
+                }
+                c.element(50, 10, 0, "ui-list-row")
+                    .attr(50, "list-key", Some("r0"))
+                    .element(51, 50, 0, "ui-list-cell")
+                    .attr(51, "list-key", Some("cohort"))
+                    .text(52, 51, 0, "Jan");
+                for col in 0..6u32 {
+                    let cid = 60 + col * 2;
+                    c.element(cid, 50, 0, "ui-list-cell")
+                        .attr(cid, "list-key", Some(&format!("m{col}")))
+                        .attr(cid, "cell-presentation", Some(&format!("heat-{}", col + 1)))
+                        .text(cid + 1, cid, 0, &format!("{}%", 10 + col * 15));
+                }
+            });
+            host.show();
+            let hwnd = host.handle(10);
+            let list = props::list_colors(hwnd).expect("fluent list colors");
+            let (_, _, pixels, work) = capture_control(hwnd);
+            work.at_most(&[
+                (crate::work::Op::CreateBrush, 0),
+                (crate::work::Op::DeleteObject, 0),
+            ]);
+            for (level, shade) in list.heat.iter().enumerate() {
+                assert!(
+                    pixels.contains(&shade.fill),
+                    "{appearance}: expected heat-{} fill {:06x} in rendered ListView",
+                    level + 1,
+                    shade.fill
+                );
+            }
+        }
+    }
 }

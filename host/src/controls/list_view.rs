@@ -115,9 +115,47 @@ impl CellTone {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CellPresentation {
+    #[default]
+    Plain,
+    Pill,
+    Heat(u8),
+}
+
+impl CellPresentation {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("pill") => Self::Pill,
+            Some("heat-1") => Self::Heat(0),
+            Some("heat-2") => Self::Heat(1),
+            Some("heat-3") => Self::Heat(2),
+            Some("heat-4") => Self::Heat(3),
+            Some("heat-5") => Self::Heat(4),
+            Some("heat-6") => Self::Heat(5),
+            _ => Self::Plain,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CellStyle {
     pub(crate) tone: CellTone,
-    pub(crate) pill: bool,
+    pub(crate) presentation: CellPresentation,
+}
+
+impl CellStyle {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn is_pill(self) -> bool {
+        self.presentation == CellPresentation::Pill
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn heat_level(self) -> Option<usize> {
+        match self.presentation {
+            CellPresentation::Heat(level) => Some(usize::from(level)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -374,7 +412,7 @@ fn read_row(
         };
         let style = CellStyle {
             tone: CellTone::parse(cell_node.attr("cell-tone")),
-            pill: cell_node.attr("cell-presentation") == Some("pill"),
+            presentation: CellPresentation::parse(cell_node.attr("cell-presentation")),
         };
         if cells[index]
             .replace((caption(tree, cell)?, style, cell))
@@ -1007,7 +1045,7 @@ mod native {
                     if !column.width.is_auto() {
                         return Ok(0);
                     }
-                    let pill = row.styles.get(index).is_some_and(|style| style.pill);
+                    let pill = row.styles.get(index).is_some_and(|style| style.is_pill());
                     self.cell_width(&row.cells[index], pill, column.tabular, dpi)
                 })
                 .collect()
@@ -1446,7 +1484,7 @@ mod native {
                     for (column, (before, after)) in
                         old.styles.iter().zip(&current.styles).enumerate()
                     {
-                        if before.pill != after.pill
+                        if before.is_pill() != after.is_pill()
                             && self.items.columns[column].width.is_auto()
                             && old.cells[column] == current.cells[column]
                         {
@@ -1502,7 +1540,7 @@ mod native {
                                     .styles
                                     .iter()
                                     .zip(&row.styles)
-                                    .all(|(a, b)| a.pill == b.pill) =>
+                                    .all(|(a, b)| a.is_pill() == b.is_pill()) =>
                         {
                             widths
                         }
@@ -1576,7 +1614,7 @@ mod native {
                             let pill = desired.rows[row]
                                 .styles
                                 .get(column)
-                                .is_some_and(|style| style.pill);
+                                .is_some_and(|style| style.is_pill());
                             let width = measure.cell_width(
                                 text,
                                 pill,
@@ -1597,7 +1635,7 @@ mod native {
                     let pill = desired.rows[row]
                         .styles
                         .get(column)
-                        .is_some_and(|style| style.pill);
+                        .is_some_and(|style| style.is_pill());
                     let width =
                         measure.cell_width(text, pill, desired.columns[column].tabular, dpi)?;
                     let old = std::mem::replace(&mut self.measured.rows[row][column], width);
@@ -2656,6 +2694,67 @@ mod tests {
         assert_eq!(CellTone::parse(Some("warning")), CellTone::Warning);
         assert_eq!(CellTone::parse(Some("critical")), CellTone::Critical);
         assert_eq!(CellTone::parse(Some("other")), CellTone::Primary);
+
+        assert_eq!(CellPresentation::parse(None), CellPresentation::Plain);
+        assert_eq!(
+            CellPresentation::parse(Some("plain")),
+            CellPresentation::Plain
+        );
+        assert_eq!(
+            CellPresentation::parse(Some("pill")),
+            CellPresentation::Pill
+        );
+        for (index, word) in ["heat-1", "heat-2", "heat-3", "heat-4", "heat-5", "heat-6"]
+            .into_iter()
+            .enumerate()
+        {
+            let parsed = CellPresentation::parse(Some(word));
+            assert_eq!(parsed, CellPresentation::Heat(index as u8), "{word}");
+            let style = CellStyle {
+                tone: CellTone::Primary,
+                presentation: parsed,
+            };
+            assert!(!style.is_pill());
+            assert_eq!(style.heat_level(), Some(index));
+        }
+        assert_eq!(
+            CellPresentation::parse(Some("heat-7")),
+            CellPresentation::Plain
+        );
+        assert_eq!(
+            CellPresentation::parse(Some("unknown")),
+            CellPresentation::Plain
+        );
+    }
+
+    #[test]
+    fn report_reads_heat_presentations_on_list_cells() {
+        use crate::wire_builder::Commands;
+        let mut tree = Tree::new();
+        Commands::new()
+            .element(1, 0, 0, "ui-list-view")
+            .element(2, 1, 0, "ui-list-column")
+            .attr(2, "list-key", Some("m"))
+            .text(3, 2, 0, "Month")
+            .element(4, 1, 0, "ui-list-column")
+            .attr(4, "list-key", Some("v"))
+            .text(5, 4, 0, "Value")
+            .element(10, 1, 0, "ui-list-row")
+            .attr(10, "list-key", Some("r1"))
+            .element(11, 10, 0, "ui-list-cell")
+            .attr(11, "list-key", Some("m"))
+            .attr(11, "cell-presentation", Some("heat-1"))
+            .text(12, 11, 0, "Jan")
+            .element(13, 10, 0, "ui-list-cell")
+            .attr(13, "list-key", Some("v"))
+            .attr(13, "cell-presentation", Some("heat-6"))
+            .text(14, 13, 0, "92%")
+            .apply(&mut tree)
+            .unwrap();
+        let report = Report::read(&tree, tree.key(1).unwrap()).unwrap();
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].styles[0].heat_level(), Some(0));
+        assert_eq!(report.rows[0].styles[1].heat_level(), Some(5));
     }
 
     #[cfg(windows)]

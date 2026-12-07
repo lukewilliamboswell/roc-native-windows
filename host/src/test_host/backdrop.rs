@@ -580,10 +580,14 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
         ground::current(window).map(|(m, _)| m),
         Some(Material::Shader)
     );
-    for id in [10, 12, 14, 16, 17, 19] {
+    for id in [10, 12, 14, 16, 17, 18, 19] {
         assert!(
             !ground::is_layered(host.handle(id)),
             "control {id} should stay unlayered on shader backdrop"
+        );
+        assert!(
+            !ground::wants_layer(host.handle(id)),
+            "control {id} should not request WS_EX_LAYERED on shader backdrop"
         );
     }
     let (frame, clear) = host
@@ -619,4 +623,282 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
     });
     assert!(ground::current(window).is_none());
     assert!(!ground::has_layered_children(window));
+}
+
+// Regression test for the WS_EX_LAYERED | LWA_COLORKEY click-through bug over
+// shader backdrops: interactive controls sitting on a Material::Shader window
+// ground or ShaderSurface card must self-paint the baked shader backdrop, keep
+// plain unlayered HWNDs (neither is_layered nor wants_layer), show the baked
+// shader in their padding/corners instead of the color key, and report solid
+// Win32 hit-tests even at empty padding pixels far from their text glyphs.
+#[test]
+fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly() {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, ChildWindowFromPointEx, HTCLIENT, SendMessageW,
+        WM_NCHITTEST,
+    };
+
+    crate::shader::register_for_tests();
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .attr(3, "padding", Some("16"))
+            .attr(3, "spacing", Some("8"))
+            .element(10, 3, 0, "ui-button")
+            .attr(10, "emphasis", Some("subtle"))
+            .attr(10, "width", Some("220"))
+            .text(11, 10, 0, "Hi")
+            .element(12, 3, 0, "ui-button")
+            .attr(12, "emphasis", Some("standard"))
+            .text(13, 12, 0, "Run")
+            .element(14, 3, 0, "ui-toggle-switch")
+            .attr(14, "title", Some("Auto sync"))
+            .attr(14, "checked", Some("false"))
+            .element(15, 3, 0, "ui-tabs")
+            .attr(15, "label", Some("Views"))
+            .attr(15, "tab-style", Some("underline"))
+            .attr(15, "selected", Some("a"))
+            .element(16, 15, 0, "ui-choice")
+            .attr(16, "key", Some("a"))
+            .attr(16, "label", Some("One"))
+            .element(17, 15, 0, "ui-choice")
+            .attr(17, "key", Some("b"))
+            .attr(17, "label", Some("Two"))
+            .element(18, 15, 0, "ui-tab-panel")
+            .element(19, 3, 0, "ui-checkbox")
+            .attr(19, "title", Some("Remember"))
+            .element(20, 3, 0, "ui-link")
+            .text(21, 20, 0, "Docs")
+            .element(22, 3, 0, "ui-toolbar")
+            .element(23, 22, 0, "ui-toolbar-button")
+            .attr(23, "command-key", Some("open"))
+            .text(230, 23, 0, "Open")
+            .element(24, 3, 0, "ui-slider")
+            .attr(24, "min", Some("0"))
+            .attr(24, "max", Some("100"))
+            .attr(24, "value", Some("40"))
+            .element(25, 3, 0, "ui-progress-bar")
+            .attr(25, "value", Some("50"))
+            .attr(25, "total", Some("100"))
+            .element(26, 3, 0, "ui-badge")
+            .text(27, 26, 0, "Beta")
+            .element(28, 3, 0, "ui-expander")
+            .attr(28, "title", Some("More"))
+            .element(29, 3, 0, "ui-file-drop-target")
+            .attr(29, "drop-style", Some("borderless"))
+            .attr(29, "label", Some("Drop"))
+            .element(30, 3, 0, "ui-radio-group")
+            .attr(30, "label", Some("Mode"))
+            .attr(30, "selected", Some("r1"))
+            .element(31, 30, 0, "ui-choice")
+            .attr(31, "key", Some("r1"))
+            .attr(31, "label", Some("Fast"))
+            .element(32, 30, 0, "ui-choice")
+            .attr(32, "key", Some("r2"))
+            .attr(32, "label", Some("Safe"))
+            .element(40, 3, 0, "ui-text-field")
+            .attr(40, "value", Some("Field"));
+        c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
+    });
+
+    let window = host.window();
+    let (material, key) = ground::current(window).unwrap();
+    assert_eq!(material, Material::Shader);
+
+    let interactive_ids = [10, 12, 14, 15, 19, 20, 22, 24, 25, 26, 28, 29, 30];
+    for id in interactive_ids {
+        let hwnd = host.handle(id);
+        assert!(
+            !ground::is_layered(hwnd),
+            "interactive control {id} must not have WS_EX_LAYERED over a shader backdrop"
+        );
+        assert!(
+            !ground::wants_layer(hwnd),
+            "interactive control {id} must not request WS_EX_LAYERED over a shader backdrop"
+        );
+    }
+    // Non-self-painting fields on the ground still request layering for rounded corners.
+    assert!(
+        ground::wants_layer(host.handle(40)),
+        "Edit field on shader ground still requests layering"
+    );
+
+    // Bake a distinct vivid backdrop and show the window.
+    let backdrop = 0x00d0_6020; // COLORREF of [0x20, 0x60, 0xd0]
+    ground::set_image(window, Some(&flat_bake(window, [0x20, 0x60, 0xd0])));
+    host.show();
+    host.repaint();
+
+    // Real Win32 hit-testing at empty padding pixels far from text glyphs.
+    let hit_test = |control: HWND, client_pt: POINT, desc: &str| {
+        let mut screen = client_pt;
+        // SAFETY: `window` and `control` are live on this thread.
+        unsafe {
+            let hit_child =
+                ChildWindowFromPointEx(window, client_pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+            assert_eq!(
+                hit_child, control,
+                "{desc}: ChildWindowFromPointEx must hit control, not parent/sibling"
+            );
+            MapWindowPoints(window, std::ptr::null_mut(), &mut screen, 1);
+            let packed = ((screen.y as u32 & 0xffff) << 16) | (screen.x as u32 & 0xffff);
+            let nc = SendMessageW(control, WM_NCHITTEST, 0, packed as LPARAM);
+            assert_eq!(
+                nc, HTCLIENT as isize,
+                "{desc}: WM_NCHITTEST must return HTCLIENT"
+            );
+        }
+    };
+
+    // Subtle button: empty left and right padding far from centered "Hi".
+    let subtle_rect = placed(&host, 10);
+    hit_test(
+        host.handle(10),
+        POINT {
+            x: subtle_rect.left + 4,
+            y: (subtle_rect.top + subtle_rect.bottom) / 2,
+        },
+        "Subtle button left padding",
+    );
+    hit_test(
+        host.handle(10),
+        POINT {
+            x: subtle_rect.right - 5,
+            y: (subtle_rect.top + subtle_rect.bottom) / 2,
+        },
+        "Subtle button right padding",
+    );
+
+    // ToggleSwitch (unchecked): empty interior of the OFF track pill + padding.
+    let switch_rect = placed(&host, 14);
+    hit_test(
+        host.handle(14),
+        POINT {
+            x: switch_rect.left + 26,
+            y: (switch_rect.top + switch_rect.bottom) / 2,
+        },
+        "ToggleSwitch OFF track interior",
+    );
+    hit_test(
+        host.handle(14),
+        POINT {
+            x: switch_rect.right - 2,
+            y: switch_rect.top + 2,
+        },
+        "ToggleSwitch trailing padding",
+    );
+
+    // Standard button, Checkbox, Link all hit-test solidly at empty padding.
+    for (id, name) in [(12, "Standard button"), (19, "Checkbox"), (20, "Link")] {
+        let r = placed(&host, id);
+        hit_test(
+            host.handle(id),
+            POINT {
+                x: r.right - 2,
+                y: r.top + 2,
+            },
+            name,
+        );
+    }
+    // Tabs: empty corner padding inside tab 0's item rect hits the tab strip.
+    let tabs_hwnd = host.handle(15);
+    let tabs_rect = placed(&host, 15);
+    let mut tab0 = RECT::default();
+    // SAFETY: Live tab control on this thread.
+    unsafe {
+        assert_ne!(
+            SendMessageW(
+                tabs_hwnd,
+                windows_sys::Win32::UI::Controls::TCM_GETITEMRECT,
+                0,
+                (&mut tab0 as *mut RECT) as LPARAM,
+            ),
+            0
+        );
+    }
+    hit_test(
+        tabs_hwnd,
+        POINT {
+            x: tabs_rect.left + tab0.left + 2,
+            y: tabs_rect.top + tab0.top + 2,
+        },
+        "Tabs item 0 corner padding",
+    );
+
+    // Verify rendered pixels show the true baked shader backdrop (not color_key).
+    let frame = crate::capture::print_window(window).unwrap();
+    assert_eq!(
+        pixel(
+            &frame,
+            subtle_rect.left + 4,
+            (subtle_rect.top + subtle_rect.bottom) / 2
+        ),
+        backdrop,
+        "Subtle button padding must show the baked shader backdrop, not key"
+    );
+    assert_ne!(
+        pixel(
+            &frame,
+            subtle_rect.left + 4,
+            (subtle_rect.top + subtle_rect.bottom) / 2
+        ),
+        key
+    );
+    let std_rect = placed(&host, 12);
+    assert_eq!(
+        pixel(&frame, std_rect.left, std_rect.top),
+        backdrop,
+        "Standard button outer corner must show the baked shader backdrop"
+    );
+    assert_eq!(
+        pixel(
+            &frame,
+            switch_rect.left + 26,
+            (switch_rect.top + switch_rect.bottom) / 2
+        ),
+        backdrop,
+        "ToggleSwitch OFF track interior must show the baked shader backdrop"
+    );
+    let tabs_rect = placed(&host, 15);
+    assert_eq!(
+        pixel(&frame, tabs_rect.right - 2, tabs_rect.top + 2),
+        backdrop,
+        "Tabs strip empty area must show the baked shader backdrop"
+    );
+    let check_rect = placed(&host, 19);
+    assert_eq!(
+        pixel(&frame, check_rect.right - 2, check_rect.top + 2),
+        backdrop,
+        "Checkbox trailing area must show the baked shader backdrop"
+    );
+    let link_rect = placed(&host, 20);
+    assert_eq!(
+        pixel(&frame, link_rect.right - 2, link_rect.top + 2),
+        backdrop,
+        "Link padding must show the baked shader backdrop"
+    );
+    let drop_rect = placed(&host, 29);
+    assert_eq!(
+        pixel(&frame, drop_rect.left + 2, drop_rect.top + 2),
+        backdrop,
+        "Idle borderless FileDropTarget must show the baked shader backdrop"
+    );
+
+    // System backdrops (MicaAlt) still request layering on interactive controls
+    // when DwmExtendFrameIntoClientArea(-1) is supported.
+    if ground::supported(Material::MicaAlt) {
+        host.apply(|c| {
+            c.attr(WINDOW, "backdrop", Some("mica-alt"));
+        });
+        assert!(
+            ground::wants_layer(host.handle(10)),
+            "Subtle button still requests layering under MicaAlt system backdrop"
+        );
+    }
+
+    host.apply(|c| {
+        c.attr(WINDOW, "backdrop", Some("solid"));
+    });
+    assert!(ground::current(window).is_none());
+    assert!(!ground::wants_layer(host.handle(10)));
 }

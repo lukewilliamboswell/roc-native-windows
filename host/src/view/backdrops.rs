@@ -94,6 +94,11 @@ impl CardBackdrops {
         self.cards.get(&key).map(|card| card.key)
     }
 
+    /// Whether `fill` is the key color of any active `ShaderSurface` card.
+    pub(super) fn contains_fill(&self, fill: COLORREF) -> bool {
+        self.cards.values().any(|card| card.key == fill)
+    }
+
     /// Drop the cards that are gone, and give the others their inputs and
     /// size; each bakes again only when they changed.
     pub(super) fn sync(

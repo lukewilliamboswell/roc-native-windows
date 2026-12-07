@@ -616,7 +616,23 @@ pub(super) fn row_has_pill(hwnd: HWND, row: usize) -> bool {
         styles
             .borrow()
             .get(row)
-            .is_some_and(|cells| cells.iter().any(|cell| cell.pill))
+            .is_some_and(|cells| cells.iter().any(|cell| cell.is_pill()))
+    })
+}
+
+pub(super) fn row_has_heat(hwnd: HWND, row: usize) -> bool {
+    TABLE_STATES.with(|states| {
+        let states = states.borrow();
+        let Some(styles) = states
+            .get(&(hwnd as usize))
+            .and_then(|state| state.styles.as_ref())
+        else {
+            return false;
+        };
+        styles
+            .borrow()
+            .get(row)
+            .is_some_and(|cells| cells.iter().any(|cell| cell.heat_level().is_some()))
     })
 }
 

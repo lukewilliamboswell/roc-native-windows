@@ -1506,6 +1506,7 @@ pub(crate) mod native {
             thumb_radius,
             colors,
             background,
+            None,
             if on { 1.0 } else { 0.0 },
             stroke,
             f,
@@ -1514,11 +1515,15 @@ pub(crate) mod native {
 
     /// Antialiased BGRA pixels for a toggle switch at continuous animation
     /// `progress` in `0.0..=1.0` (`0.0` = off, `1.0` = on), smoothly gliding
-    /// the thumb X and crossfading track fill & thumb color.
+    /// the thumb X and crossfading track fill & thumb color. When `backdrop`
+    /// is supplied (top-down BGR pixels matching `layout.track`), uncovered
+    /// pixels and antialiased edges blend directly over the baked shader.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_switch_pixels_progress<R>(
         layout: &SwitchLayout,
         colors: SwitchColors,
         background: COLORREF,
+        backdrop: Option<&[u32]>,
         progress: f32,
         rtl: bool,
         stroke: f32,
@@ -1546,6 +1551,7 @@ pub(crate) mod native {
             size as f32 / 2.0,
             colors,
             background,
+            backdrop,
             progress,
             stroke,
             f,
@@ -1559,6 +1565,7 @@ pub(crate) mod native {
         thumb_radius: f32,
         colors: SwitchColors,
         background: COLORREF,
+        backdrop: Option<&[u32]>,
         progress: f32,
         stroke: f32,
         f: impl FnOnce(&[u32]) -> R,
@@ -1574,8 +1581,8 @@ pub(crate) mod native {
                 under[index] + (f32::from(color[index]) - under[index]) * amount
             })
         };
-        let base = background.to_le_bytes().map(f32::from);
-        let base = [base[0], base[1], base[2]];
+        let solid = background.to_le_bytes().map(f32::from);
+        let solid = [solid[0], solid[1], solid[2]];
         let knob = if progress <= 0.0 {
             colors.off
         } else if progress >= 1.0 {
@@ -1590,6 +1597,14 @@ pub(crate) mod native {
             pixels.reserve(count);
             for row in 0..height {
                 for column in 0..width {
+                    let base = if let Some(under) = backdrop {
+                        let index = (row * width + column) as usize;
+                        let [blue, green, red, _] =
+                            under.get(index).copied().unwrap_or(0).to_le_bytes();
+                        [f32::from(red), f32::from(green), f32::from(blue)]
+                    } else {
+                        solid
+                    };
                     let x = (track.left + column) as f32 + 0.5;
                     let y = (track.top + row) as f32 + 0.5;
                     let nearest = x.clamp(ends.0, ends.1);
@@ -1731,6 +1746,7 @@ pub(crate) mod native {
         pub(crate) accent_bar: COLORREF,
         pub(crate) semantic: SemanticColors,
         pub(crate) selected_semantic: SemanticColors,
+        pub(crate) heat: [PillColors; 6],
         pub(crate) high_contrast: bool,
         pub(crate) rtl: bool,
     }
@@ -1880,9 +1896,15 @@ pub(crate) mod native {
         }
 
         /// Whether sliders and progress bars draw themselves: anything but
-        /// the light system palette, outside contrast themes.
+        /// the light system palette (and always over a shader backdrop),
+        /// outside contrast themes.
         pub(crate) fn custom_ranges(&self) -> bool {
-            !self.high_contrast && (self.dark || self.custom)
+            !self.high_contrast
+                && (self.dark
+                    || self.custom
+                    || self
+                        .ground
+                        .is_some_and(|(material, _)| material == Material::Shader))
         }
 
         fn accent_fill(&self, background: COLORREF) -> COLORREF {
@@ -2060,10 +2082,30 @@ pub(crate) mod native {
             background: COLORREF,
             tone: CellTone,
         ) -> Option<RangeColors> {
+            self.progress_range_inner(background, tone, false)
+        }
+
+        /// Slider or progress colors forced onto the Fluent custom painter
+        /// (outside High Contrast), used when sitting on a `ShaderSurface` card
+        /// inside a solid light system window.
+        pub(crate) fn shader_range(
+            &self,
+            background: COLORREF,
+            tone: CellTone,
+        ) -> Option<RangeColors> {
+            self.progress_range_inner(background, tone, true)
+        }
+
+        fn progress_range_inner(
+            &self,
+            background: COLORREF,
+            tone: CellTone,
+            force_custom: bool,
+        ) -> Option<RangeColors> {
             if self.high_contrast {
                 return None;
             }
-            if tone == CellTone::Accent && !self.custom_ranges() {
+            if tone == CellTone::Accent && !self.custom_ranges() && !force_custom {
                 return None;
             }
             let dark_bg = luminance(background) < 0.2;
@@ -2124,8 +2166,36 @@ pub(crate) mod native {
             }
         }
 
+        /// Six-step monochromatic accent heat ramp from `field` toward
+        /// `self.accent`, with guaranteed WCAG AA >= 4.5:1 text contrast on
+        /// every shade. High Contrast preserves paired system colors.
+        pub(crate) fn heat_ramp(&self, field: COLORREF) -> [PillColors; 6] {
+            if self.high_contrast {
+                return [PillColors {
+                    fill: field,
+                    text: self.foreground,
+                }; 6];
+            }
+            let dark_bg = luminance(field) < 0.2;
+            let percents: [u16; 6] = if dark_bg {
+                [12, 24, 38, 54, 72, 90]
+            } else {
+                [8, 18, 31, 48, 70, 92]
+            };
+            percents.map(|percent| {
+                let fill = mix(field, self.accent, percent);
+                let text = if contrast(self.foreground, fill) >= 4.5 {
+                    self.foreground
+                } else {
+                    ink(fill)
+                };
+                PillColors { fill, text }
+            })
+        }
+
         /// Modern Fluent report table colors for both Light and Dark mode.
         pub(crate) fn list(&self, field: COLORREF) -> ListColors {
+            let heat = self.heat_ramp(field);
             if self.high_contrast {
                 let semantic = self.semantic_colors(field, field);
                 return ListColors {
@@ -2137,6 +2207,7 @@ pub(crate) mod native {
                     accent_bar: self.foreground,
                     semantic,
                     selected_semantic: semantic,
+                    heat,
                     high_contrast: true,
                     rtl: self.rtl,
                 };
@@ -2154,6 +2225,7 @@ pub(crate) mod native {
                 accent_bar,
                 semantic: self.semantic_colors(field, field),
                 selected_semantic: self.semantic_colors(selected_fill, field),
+                heat,
                 high_contrast: false,
                 rtl: self.rtl,
             }
@@ -5116,6 +5188,99 @@ pub(crate) mod native {
                 hc_list.semantic.pill[CellTone::Critical.index()].text,
                 hc.foreground
             );
+            for shade in hc_list.heat {
+                assert_eq!(shade.fill, 0x0012_3456);
+                assert_eq!(shade.text, hc.foreground);
+            }
+        }
+
+        #[test]
+        fn list_heat_ramp_is_monotonic_distinct_and_wcag_aa_in_light_and_dark() {
+            let color_dist = |a: COLORREF, b: COLORREF| -> i32 {
+                let a = a.to_le_bytes();
+                let b = b.to_le_bytes();
+                (0..3)
+                    .map(|i| (i32::from(a[i]) - i32::from(b[i])).abs())
+                    .sum()
+            };
+            let check_ramp = |name: &str, p: &Palette, field: COLORREF| {
+                let list = p.list(field);
+                let mut prev_dist = 0;
+                for (level, shade) in list.heat.iter().enumerate() {
+                    let ratio = contrast(shade.text, shade.fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name} heat-{} contrast {ratio:.2} < 4.5 (text={:06x}, fill={:06x})",
+                        level + 1,
+                        shade.text,
+                        shade.fill
+                    );
+                    let dist = color_dist(field, shade.fill);
+                    assert!(
+                        dist > prev_dist,
+                        "{name} heat-{} fill {:06x} did not move strictly further from field {:06x} ({dist} <= {prev_dist})",
+                        level + 1,
+                        shade.fill,
+                        field
+                    );
+                    if level > 0 {
+                        assert_ne!(
+                            shade.fill,
+                            list.heat[level - 1].fill,
+                            "{name} heat-{} must be distinct from heat-{}",
+                            level + 1,
+                            level
+                        );
+                    }
+                    prev_dist = dist;
+                }
+            };
+
+            // System Light and Dark palettes.
+            let light_sys = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
+            check_ramp("system-light", &light_sys, 0x00ff_ffff);
+            let dark_sys = palette(DARK, 0x00d4_7800);
+            check_ramp(
+                "system-dark",
+                &dark_sys,
+                dark_sys.field_on(dark_sys.background),
+            );
+
+            // Cubit Slate & Iris Light palette (#EEF0F6 / #FDFDFE / #141826 / #5B46D9).
+            let cubit_light = palette(
+                (
+                    color(0xEE, 0xF0, 0xF6),
+                    color(0x14, 0x18, 0x26),
+                    color(0xFD, 0xFD, 0xFE),
+                ),
+                color(0x5B, 0x46, 0xD9),
+            );
+            check_ramp("cubit-light-surface", &cubit_light, color(0xFD, 0xFD, 0xFE));
+            check_ramp("cubit-light-white", &cubit_light, color(0xFF, 0xFF, 0xFF));
+            // Verify exact 6-shade ramp for pure white field + #5B46D9 Iris accent.
+            let white_iris = cubit_light.list(color(0xFF, 0xFF, 0xFF)).heat;
+            assert_eq!(
+                white_iris.map(|s| s.fill),
+                [
+                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 8),
+                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 18),
+                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 31),
+                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 48),
+                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 70),
+                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 92),
+                ]
+            );
+
+            // Cubit Dark palette (#11131A / #1A1D28 / #F1F3F9 / #8B7CF6).
+            let cubit_dark = palette(
+                (
+                    color(0x11, 0x13, 0x1A),
+                    color(0xF1, 0xF3, 0xF9),
+                    color(0x1A, 0x1D, 0x28),
+                ),
+                color(0x8B, 0x7C, 0xF6),
+            );
+            check_ramp("cubit-dark", &cubit_dark, color(0x1A, 0x1D, 0x28));
         }
 
         #[test]

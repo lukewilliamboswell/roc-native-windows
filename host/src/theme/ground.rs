@@ -783,15 +783,67 @@ pub(crate) fn has_layered_children(parent: HWND) -> bool {
 /// - On `Material::Shader` backdrops, the top-level window keeps an ordinary
 ///   opaque frame (no `DwmExtendFrameIntoClientArea`), so opaque-card controls
 ///   and controls that paint the baked shader directly (`Panel`, `Text`,
-///   `Icon`, `Divider`, `Image`, `InfoBar`, `Expander` body, `SearchBox`
-///   frame) stay plain unlayered HWNDs, avoiding per-child DWM redirection
-///   surfaces. Only other controls sitting directly on the shader ground or a
-///   shader card are color-keyed.
+///   `Icon`, `Divider`, `Image`, `InfoBar`, `Expander`, `SearchBox` frame,
+///   buttons, switches, checkboxes, radios, links, tabs, toolbars, sliders,
+///   progress bars, badges, and drop targets) stay plain unlayered HWNDs,
+///   avoiding both per-child DWM redirection surfaces and `LWA_COLORKEY`
+///   click-through hit-test holes. Only other controls sitting directly on the
+///   shader ground or a shader card are color-keyed.
 /// - Inside a layered `RocScrollView`, non-layered children render directly
 ///   into the scroll view's single redirection surface and inherit its key.
 pub(crate) fn layer_children(window: HWND, ground: Option<(Material, COLORREF)>) {
     let cards = card_keys(root_of(window));
     layer_within(window, None, ground, &cards);
+}
+
+fn desired_layer(
+    child: HWND,
+    parent_layer: Option<LayerState>,
+    ground: Option<(Material, COLORREF)>,
+    cards: &[COLORREF],
+) -> Option<LayerState> {
+    let system_backdrop = ground.is_some_and(|(material, _)| material.system());
+    let key = ground.map(|(_, key)| key);
+    let surface = if parent_layer.is_none() || !cards.is_empty() {
+        outer_surface_of(child)
+    } else {
+        None
+    };
+    let outer_bg = surface.map(|s| s.background);
+    let self_paints = surface.is_some_and(|s| s.self_paints_shader);
+    let on_card = if cards.is_empty() {
+        None
+    } else {
+        outer_bg.filter(|fill| cards.contains(fill))
+    };
+    if let Some(card_key) = on_card {
+        if parent_layer == Some(LayerState::Keyed(card_key)) {
+            None
+        } else if self_paints {
+            (parent_layer.is_none() && system_backdrop).then_some(LayerState::Opaque)
+        } else {
+            Some(LayerState::Keyed(card_key))
+        }
+    } else if parent_layer.is_some() {
+        // Inside a layered RocScrollView: non-layered children draw
+        // directly into the scroll view's redirection surface and
+        // inherit its color key / opacity.
+        None
+    } else if let Some(wk) = key {
+        if system_backdrop {
+            if outer_bg.is_none_or(|bg| bg == wk) {
+                Some(LayerState::Keyed(wk))
+            } else {
+                Some(LayerState::Opaque)
+            }
+        } else if outer_bg.is_none_or(|bg| bg == wk) && !self_paints {
+            Some(LayerState::Keyed(wk))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Layer each child of `parent` according to `parent_layer` (when `parent` is
@@ -803,52 +855,11 @@ fn layer_within(
     ground: Option<(Material, COLORREF)>,
     cards: &[COLORREF],
 ) {
-    let system_backdrop = ground.is_some_and(|(material, _)| material.system());
-    let key = ground.map(|(_, key)| key);
     // SAFETY: The window and its children live on this thread.
     unsafe {
         let mut child = GetWindow(parent, GW_CHILD);
         while !child.is_null() {
-            let surface = if parent_layer.is_none() || !cards.is_empty() {
-                outer_surface_of(child)
-            } else {
-                None
-            };
-            let outer_bg = surface.map(|s| s.background);
-            let self_paints = surface.is_some_and(|s| s.self_paints_shader);
-            let on_card = if cards.is_empty() {
-                None
-            } else {
-                outer_bg.filter(|fill| cards.contains(fill))
-            };
-            let desired = if let Some(card_key) = on_card {
-                if parent_layer == Some(LayerState::Keyed(card_key)) {
-                    None
-                } else if self_paints {
-                    (parent_layer.is_none() && system_backdrop).then_some(LayerState::Opaque)
-                } else {
-                    Some(LayerState::Keyed(card_key))
-                }
-            } else if parent_layer.is_some() {
-                // Inside a layered RocScrollView: non-layered children draw
-                // directly into the scroll view's redirection surface and
-                // inherit its color key / opacity.
-                None
-            } else if let Some(wk) = key {
-                if system_backdrop {
-                    if outer_bg.is_none_or(|bg| bg == wk) {
-                        Some(LayerState::Keyed(wk))
-                    } else {
-                        Some(LayerState::Opaque)
-                    }
-                } else if outer_bg.is_none_or(|bg| bg == wk) && !self_paints {
-                    Some(LayerState::Keyed(wk))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let desired = desired_layer(child, parent_layer, ground, cards);
             layer(child, parent, desired);
             if crate::controls::scroll_view::is_scroll_view(child) {
                 let effective = desired.or(parent_layer);
@@ -945,6 +956,30 @@ fn layer(hwnd: HWND, parent: HWND, desired: Option<LayerState>) {
 pub(crate) fn is_layered(child: HWND) -> bool {
     // SAFETY: Plain style read on a live child HWND.
     unsafe { GetWindowLongPtrW(child, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0 }
+}
+
+/// Whether `layer_within` requests `WS_EX_LAYERED` for `child` under its
+/// window's current ground and shader cards (independent of whether the test
+/// binary's manifest permits layered child HWNDs).
+#[cfg(test)]
+pub(crate) fn wants_layer(child: HWND) -> bool {
+    let root = root_of(child);
+    let ground = current(root);
+    let cards = card_keys(root);
+    let mut ancestors = Vec::new();
+    // SAFETY: GetParent only reads the window hierarchy.
+    let mut at = unsafe { GetParent(child) };
+    while !at.is_null() && at != root {
+        ancestors.push(at);
+        at = unsafe { GetParent(at) };
+    }
+    let mut parent_layer = None;
+    for ancestor in ancestors.into_iter().rev() {
+        if crate::controls::scroll_view::is_scroll_view(ancestor) {
+            parent_layer = desired_layer(ancestor, parent_layer, ground, &cards).or(parent_layer);
+        }
+    }
+    desired_layer(child, parent_layer, ground, &cards).is_some()
 }
 
 /// The color key a capture applies to `child`'s printed pixels.
