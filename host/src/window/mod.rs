@@ -2846,6 +2846,13 @@ pub(crate) unsafe extern "system" fn window_proc(
         if message == WM_NCPAINT {
             crate::work::touch(crate::work::Op::NcPaint, hwnd as usize);
         }
+        if message == WM_SETREDRAW && crate::work::current_sync() != 0 {
+            // Never allow a sync to toggle WM_SETREDRAW on a top-level HWND:
+            // DefWindowProcW(WM_SETREDRAW, FALSE) clears WS_VISIBLE, which
+            // drops the taskbar button and flashes the window frame.
+            crate::work::touch(crate::work::Op::RedrawBulk, hwnd as usize);
+            debug_assert!(false, "WM_SETREDRAW received by top-level HWND during sync");
+        }
         if message == WM_DRAWITEM
             && lparam != 0
             && let Some(result) = crate::theme::draw_item(lparam)

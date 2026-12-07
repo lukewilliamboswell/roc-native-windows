@@ -778,6 +778,10 @@ impl View {
             [
                 self.handle,
                 self.label,
+                self.grid
+                    .as_ref()
+                    .and_then(|grid| grid.status())
+                    .unwrap_or(null_mut()),
                 civil
                     .and_then(|editor| editor.chooser)
                     .unwrap_or(null_mut()),

@@ -83,6 +83,7 @@ impl TestHost {
     pub(crate) fn apply(&mut self, edit: impl FnOnce(&mut Commands)) -> Work {
         let mut batch = Commands::new();
         edit(&mut batch);
+        let visibility = TopLevelVisibilityGuard::watch(self.visible_window());
         work::take_trace();
         let ((), work) = work::measure(|| {
             batch.apply(&mut self.tree).unwrap();
@@ -93,6 +94,9 @@ impl TestHost {
                 self.surfaces.sync_changed(&self.tree, &changes).unwrap();
             }
         });
+        if let Some(guard) = visibility {
+            guard.verify();
+        }
         self.finish(work)
     }
 
@@ -111,6 +115,7 @@ impl TestHost {
         batch: &Commands,
         rasters: &[(u32, Option<std::sync::Arc<crate::raster::Pixels>>)],
     ) -> crate::Result<Work> {
+        let visibility = TopLevelVisibilityGuard::watch(self.visible_window());
         work::take_trace();
         let start = Work::now();
         let applied = batch.apply(&mut self.tree);
@@ -126,6 +131,9 @@ impl TestHost {
         } else {
             self.surfaces.sync_changed(&self.tree, &changes)?;
         }
+        if let Some(guard) = visibility {
+            guard.verify();
+        }
         Ok(self.finish(Work::since(start)))
     }
 
@@ -137,31 +145,43 @@ impl TestHost {
     /// Scroll the window one line down, as WM_VSCROLL does.
     pub(crate) fn scroll_line(&mut self) -> Work {
         use windows_sys::Win32::UI::WindowsAndMessaging::SB_LINEDOWN;
+        let visibility = TopLevelVisibilityGuard::watch(self.visible_window());
         work::take_trace();
         let key = self.window_key();
         let tree = &self.tree;
         let surface = self.surfaces.at_mut(key).unwrap();
         let ((), work) = work::measure(|| surface.scroll(tree, SB_LINEDOWN as u16, None).unwrap());
+        if let Some(guard) = visibility {
+            guard.verify();
+        }
         self.finish(work)
     }
 
     /// Scroll the window to `position`, as dragging the thumb there does.
     pub(crate) fn scroll_to(&mut self, position: i32) -> Work {
+        let visibility = TopLevelVisibilityGuard::watch(self.visible_window());
         work::take_trace();
         let key = self.window_key();
         let surface = self.surfaces.at_mut(key).unwrap();
         let (_, work) = work::measure(|| surface.scroll_for_tests(position).unwrap());
+        if let Some(guard) = visibility {
+            guard.verify();
+        }
         self.finish(work)
     }
 
     /// Arrange the window again with no change, as a resize to the same
     /// size does.
     pub(crate) fn arrange(&mut self) -> Work {
+        let visibility = TopLevelVisibilityGuard::watch(self.visible_window());
         work::take_trace();
         let key = self.window_key();
         let tree = &self.tree;
         let surface = self.surfaces.at_mut(key).unwrap();
         let ((), work) = work::measure(|| surface.arrange(tree).unwrap());
+        if let Some(guard) = visibility {
+            guard.verify();
+        }
         self.finish(work)
     }
 
@@ -515,6 +535,14 @@ impl TestHost {
         self.surfaces.handle(self.window_key()).unwrap()
     }
 
+    fn visible_window(&self) -> Option<HWND> {
+        let key = self.tree.key(WINDOW)?;
+        let hwnd = self.surfaces.handle(key)?;
+        // SAFETY: The surface window is live on this thread.
+        (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) } != 0)
+            .then_some(hwnd)
+    }
+
     /// The windows the last batch touched with `op`.
     pub(crate) fn touched(&self, op: Op) -> BTreeSet<usize> {
         self.trace
@@ -523,6 +551,166 @@ impl TestHost {
             .map(|&(_, hwnd)| hwnd)
             .collect()
     }
+}
+
+const TOP_LEVEL_VISIBILITY_SUBCLASS: usize = 0x5456;
+
+thread_local! {
+    static TOP_LEVEL_VIOLATIONS: std::cell::RefCell<Vec<(usize, Vec<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Watches a visible top-level window across a sync, arrange, or scroll and
+/// fails the test if anything sends `WM_SETREDRAW`, hides the window, or
+/// clears `WS_VISIBLE` (which drops its taskbar button and flashes the frame).
+struct TopLevelVisibilityGuard {
+    hwnd: HWND,
+    active: bool,
+}
+
+impl TopLevelVisibilityGuard {
+    fn watch(window: Option<HWND>) -> Option<Self> {
+        use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+        let hwnd = window?;
+        TOP_LEVEL_VIOLATIONS.with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|(at, _)| *at != hwnd as usize);
+            list.push((hwnd as usize, Vec::new()));
+        });
+        // SAFETY: The window is live on this thread; the static subclass is
+        // removed on drop or WM_NCDESTROY.
+        let installed = unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(watch_top_level_visibility),
+                TOP_LEVEL_VISIBILITY_SUBCLASS,
+                0,
+            )
+        } != 0;
+        if !installed {
+            TOP_LEVEL_VIOLATIONS
+                .with(|list| list.borrow_mut().retain(|(at, _)| *at != hwnd as usize));
+            return None;
+        }
+        Some(Self { hwnd, active: true })
+    }
+
+    fn detach(&mut self) -> Vec<String> {
+        use windows_sys::Win32::UI::Shell::RemoveWindowSubclass;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        if !self.active {
+            return Vec::new();
+        }
+        self.active = false;
+        // SAFETY: Removes the subclass installed by `watch` if the HWND is still live.
+        unsafe {
+            if IsWindow(self.hwnd) != 0 {
+                RemoveWindowSubclass(
+                    self.hwnd,
+                    Some(watch_top_level_visibility),
+                    TOP_LEVEL_VISIBILITY_SUBCLASS,
+                );
+            }
+        }
+        TOP_LEVEL_VIOLATIONS.with(|list| {
+            let mut list = list.borrow_mut();
+            list.iter()
+                .position(|(at, _)| *at == self.hwnd as usize)
+                .map(|index| list.swap_remove(index).1)
+                .unwrap_or_default()
+        })
+    }
+
+    #[track_caller]
+    fn verify(mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, WS_VISIBLE,
+        };
+        let mut violations = self.detach();
+        // SAFETY: The window is live on this thread.
+        unsafe {
+            if IsWindowVisible(self.hwnd) == 0 {
+                violations.push("IsWindowVisible became false".into());
+            }
+            if GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
+                violations.push("GWL_STYLE lost WS_VISIBLE".into());
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "top-level window visibility/redraw disturbed during sync: {}",
+            violations.join("; ")
+        );
+    }
+}
+
+impl Drop for TopLevelVisibilityGuard {
+    fn drop(&mut self) {
+        let _ = self.detach();
+    }
+}
+
+unsafe extern "system" fn watch_top_level_visibility(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, STYLESTRUCT, SWP_HIDEWINDOW, WINDOWPOS, WM_NCDESTROY, WM_SETREDRAW,
+        WM_SHOWWINDOW, WM_STYLECHANGED, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_VISIBLE,
+    };
+    let mut violation: Option<String> = None;
+    match message {
+        WM_SETREDRAW => {
+            violation = Some(format!("WM_SETREDRAW(wparam={wparam})"));
+        }
+        WM_STYLECHANGING if wparam == GWL_STYLE as usize && lparam != 0 => {
+            // SAFETY: Win32 passes a live STYLESTRUCT pointer for WM_STYLECHANGING.
+            let styles = unsafe { &*(lparam as *const STYLESTRUCT) };
+            if styles.styleOld & WS_VISIBLE != 0 && styles.styleNew & WS_VISIBLE == 0 {
+                violation = Some("WM_STYLECHANGING cleared WS_VISIBLE".into());
+            }
+        }
+        WM_STYLECHANGED if wparam == GWL_STYLE as usize && lparam != 0 => {
+            // SAFETY: Win32 passes a live STYLESTRUCT pointer for WM_STYLECHANGED.
+            let styles = unsafe { &*(lparam as *const STYLESTRUCT) };
+            if styles.styleNew & WS_VISIBLE == 0 {
+                violation = Some("WM_STYLECHANGED left WS_VISIBLE cleared".into());
+            }
+        }
+        WM_SHOWWINDOW if wparam == 0 => {
+            violation = Some("WM_SHOWWINDOW(FALSE)".into());
+        }
+        WM_WINDOWPOSCHANGING if lparam != 0 => {
+            // SAFETY: Win32 passes a live WINDOWPOS pointer for WM_WINDOWPOSCHANGING.
+            let pos = unsafe { &*(lparam as *const WINDOWPOS) };
+            if pos.flags & SWP_HIDEWINDOW != 0 {
+                violation = Some("WM_WINDOWPOSCHANGING set SWP_HIDEWINDOW".into());
+            }
+        }
+        WM_NCDESTROY => {
+            // SAFETY: Removing this subclass on destroy.
+            unsafe { RemoveWindowSubclass(hwnd, Some(watch_top_level_visibility), id) };
+        }
+        _ => {}
+    }
+    if let Some(reason) = violation {
+        TOP_LEVEL_VIOLATIONS.with(|list| {
+            if let Some((_, reasons)) = list
+                .borrow_mut()
+                .iter_mut()
+                .find(|(at, _)| *at == hwnd as usize)
+            {
+                reasons.push(reason);
+            }
+        });
+    }
+    // SAFETY: Forward every message unchanged.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 /// Fail a pixel test whose capture can't be the window's own pixels.

@@ -309,21 +309,27 @@ unsafe extern "system" fn paint_counter(
     }
 }
 
-/// `WM_SETREDRAW`: stop or resume painting `hwnd` and its children. Off,
-/// Windows also clears the window's `WS_VISIBLE` style, so only suspend a
-/// visible window, and resume it before anything asks whether its
-/// controls are visible.
+/// `WM_SETREDRAW`: stop or resume painting child control `hwnd` and its
+/// children. Off, Windows also clears the window's `WS_VISIBLE` style, so
+/// only suspend a visible child window, and resume it before anything asks
+/// whether its controls are visible.
+///
+/// Never call this on a top-level window (`WS_CHILD == 0`): clearing
+/// `WS_VISIBLE` on a visible top-level window drops its taskbar button
+/// (`HSHELL_WINDOWDESTROYED`) and tears down its DWM surface, causing the
+/// taskbar icon to bounce and the whole frame to flash on resume.
 pub(crate) fn set_redraw(hwnd: HWND, on: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, WS_CHILD};
     // SAFETY: A live window on this thread; a destroyed one reads 0.
-    if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_CHILD == 0 {
-        TOP_LEVELS.with(|top| {
-            let mut top = top.borrow_mut();
-            top.suspended.retain(|&at| at != hwnd as usize);
-            if !on {
-                top.suspended.push(hwnd as usize);
-            }
-        });
+    let is_live = !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0;
+    let is_top_level =
+        is_live && unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_CHILD == 0;
+    debug_assert!(
+        !is_top_level,
+        "WM_SETREDRAW must never be sent to a top-level HWND (clears WS_VISIBLE and bounces the taskbar button)"
+    );
+    if is_top_level {
+        return;
     }
     send(Op::SetRedraw, hwnd, WM_SETREDRAW, usize::from(on), 0);
 }
@@ -335,8 +341,6 @@ struct TopLevels {
     /// it: a spec, scenario or test host shows a window only to take
     /// pictures of it, so specs never take over the desktop.
     driven: Vec<usize>,
-    /// Painting suspended (`WM_SETREDRAW`), which clears `WS_VISIBLE`.
-    suspended: Vec<usize>,
 }
 
 thread_local! {
@@ -359,14 +363,9 @@ pub(crate) fn shown_by_app(hwnd: HWND, shown: bool) {
 }
 
 /// Whether top-level `hwnd` is shown: visible, or shown by the app while a
-/// driver keeps it hidden, unless its painting is suspended.
+/// driver keeps it hidden.
 fn top_level_shown(hwnd: HWND) -> bool {
-    style_visible(hwnd)
-        || TOP_LEVELS.with(|top| {
-            let top = top.borrow();
-            let at = hwnd as usize;
-            top.driven.contains(&at) && !top.suspended.contains(&at)
-        })
+    style_visible(hwnd) || TOP_LEVELS.with(|top| top.borrow().driven.contains(&(hwnd as usize)))
 }
 thread_local! {
     /// Windows whose painting is held until the outermost `RedrawHold`
@@ -858,22 +857,6 @@ fn unless_held(hwnd: HWND, flags: u32) -> u32 {
         flags & !SWP_SHOWWINDOW
     } else {
         flags
-    }
-}
-
-/// Repaint a whole window and every child after a bulk sync suspended
-/// its redraw: invalidate, erase and frame everything, and let `WM_PAINT`
-/// do the painting. Counted as `redraw-bulk`, not `redraw-all`, so the
-/// budget sentry does not take it for a stray whole-window repaint.
-pub(crate) fn redraw_bulk(hwnd: HWND) -> bool {
-    touch(Op::RedrawBulk, hwnd as usize);
-    // SAFETY: Null update region names the whole window.
-    unsafe {
-        redraw_window(
-            hwnd,
-            std::ptr::null_mut(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-        )
     }
 }
 
@@ -1470,14 +1453,37 @@ mod tests {
         );
         let (_, work) = measure(|| invalidate(hwnd, false));
         assert_eq!(work.get(Op::Invalidate), 1);
-        // Its painting suspended, it is not, as a visible window is not.
-        set_redraw(host.window(), false);
+        shown_by_app(host.window(), false);
         let (_, work) = measure(|| invalidate(hwnd, false));
-        set_redraw(host.window(), true);
-        // Resuming sets WS_VISIBLE; the test host keeps the window hidden.
-        // SAFETY: The test window is live on this thread.
-        unsafe { ShowWindow(host.window(), SW_HIDE) };
+        shown_by_app(host.window(), true);
         assert_eq!(work.get(Op::Invalidate), 0);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "WM_SETREDRAW must never be sent to a top-level HWND")]
+    fn set_redraw_panics_on_top_level_window_in_debug() {
+        let host = TestHost::mount(LIGHT, |_| {});
+        host.show();
+        set_redraw(host.window(), false);
+    }
+
+    #[test]
+    fn set_redraw_still_works_on_child_controls() {
+        let host = TestHost::mount(LIGHT, |c| {
+            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Child");
+        });
+        host.show();
+        let child = host.handle(3);
+        assert!(style_visible(child));
+        let (_, work) = measure(|| {
+            set_redraw(child, false);
+            assert!(!style_visible(child));
+            set_redraw(child, true);
+            assert!(style_visible(child));
+        });
+        assert_eq!(work.get(Op::SetRedraw), 2);
+        assert!(style_visible(host.window()));
     }
     thread_local! {
         /// The position and paint messages the logged windows received.
@@ -1737,15 +1743,7 @@ mod tests {
         assert!(is_dirty(nested), "intersecting nested child invalidated");
         assert!(!is_dirty(untouched), "non-intersecting sibling stays clean");
 
-        // 3. redraw_bulk invalidates every visible descendant.
-        validate_all();
-        let (_, work) = measure(|| redraw_bulk(parent));
-        work.at_most(&[(Op::Paint, 0)]);
-        for &hwnd in &all {
-            assert!(is_dirty(hwnd), "redraw_bulk must invalidate every child");
-        }
-
-        // 4. whole-window redraw(..., RDW_INVALIDATE | RDW_ALLCHILDREN) invalidates all.
+        // 3. whole-window redraw(..., RDW_INVALIDATE | RDW_ALLCHILDREN) invalidates all.
         validate_all();
         let (_, work) = measure(|| {
             redraw(

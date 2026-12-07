@@ -687,11 +687,11 @@ pub(crate) mod sentry {
         let allowed = PER_NODE.saturating_mul(changed.max(1) as u64).max(FLOOR);
         let mut findings: Vec<Finding> = Op::ALL
             .iter()
-            .filter(|&&op| judged(op) && op != Op::RedrawAllChildren)
+            .filter(|&&op| judged(op) && !matches!(op, Op::RedrawAllChildren | Op::RedrawBulk))
             .filter(|&&op| work.get(op) > allowed)
             .map(|&op| Finding::PerNode(op, work.get(op)))
             .collect();
-        let redraws = work.get(Op::RedrawAllChildren);
+        let redraws = work.get(Op::RedrawAllChildren) + work.get(Op::RedrawBulk);
         if redraws > 0 && !restyle {
             findings.push(Finding::WholeRedraw(redraws));
         }
@@ -921,9 +921,10 @@ mod tests {
         let redraw = work(&[(Op::RedrawAllChildren, 1)]);
         assert_eq!(judge(&redraw, 1, 0, false), [Finding::WholeRedraw(1)]);
         assert!(judge(&redraw, 1, 0, true).is_empty());
-        // A bulk sync's one repaint after suspending redraw is not one.
+        // Top-level bulk redraws are also flagged as WholeRedraw so nothing
+        // can bypass the sentry by suspending/redrawing a top-level HWND.
         let bulk = work(&[(Op::SetRedraw, 2), (Op::RedrawBulk, 1)]);
-        assert!(judge(&bulk, 1, 0, false).is_empty());
+        assert_eq!(judge(&bulk, 1, 0, false), [Finding::WholeRedraw(1)]);
         // Polls never count against a change.
         assert!(judge(&work(&[(Op::PumpTick, 9_999)]), 1, 0, false).is_empty());
         // A paint inside the sync is named however few, unless the

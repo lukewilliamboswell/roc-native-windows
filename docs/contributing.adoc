@@ -264,23 +264,20 @@ tests read the rectangles back with `native::take_invalidated`.
 Moves and hides leave erasing and painting to `WM_PAINT`. Arrange
 moves with `SWP_DEFERERASE`, and `native::hide` hides with
 `SWP_HIDEWINDOW | SWP_DEFERERASE` in one deferred batch per parent, each
-counted as a `set-window-pos`. Without the flag each call sent
-`WM_SYNCPAINT`, which erased the uncovered parent (`erase`) and painted
-frames (`nc-paint`) inside the sync. Destroying a shown window erases its
-parent the same way, so a sync that destroys controls of a shown window
-hides them with `native::hide` first. From 32 controls
-(`view::sync::BULK_DESTROY`) it instead turns the window's painting off
-with `WM_SETREDRAW` (`set-redraw`, through `native::set_redraw`) around
-the prune, the sync and the arrange, then invalidates the whole window
-and every child once with `native::redraw_bulk`, counted as
-`redraw-bulk` rather than `redraw-all`. It does this only for a shown
-window, since `WM_SETREDRAW` clears `WS_VISIBLE` while painting is off
-and sets it again on resume, and resumes before focus is restored. The
-`test_host::bulk` tests check that a shown window erases and paints
-nothing inside such syncs. The ignored
-`bulk_syncs_paint_like_a_fresh_repaint` also checks that the screen then
-matches a fresh repaint. It needs an unobscured window, so run it with
-`--include-ignored` on an interactive desktop.
+counted as a `set-window-pos` (translated by `apply_window_pos_batch` to
+`DeferWindowPos(..., SWP_NOREDRAW)` plus a single `redraw_parts` per
+parent). Without the flag each call sent `WM_SYNCPAINT`, which erased the
+uncovered parent (`erase`) and painted frames (`nc-paint`) inside the
+sync. Destroying a shown window erases its parent the same way, so a sync
+that destroys controls of a shown window hides them first with
+`native::hide` (`view::sync::Surface::hide_doomed`). Top-level windows
+never receive `WM_SETREDRAW`: turning redraw off on a top-level HWND
+clears `WS_VISIBLE`, which drops its taskbar button and flashes its frame
+on resume. The `test_host::bulk` tests check that a shown window erases
+and paints nothing inside such syncs while keeping `WS_VISIBLE` intact.
+The ignored `bulk_syncs_paint_like_a_fresh_repaint` also checks that the
+screen then matches a fresh repaint. It needs an unobscured window, so
+run it with `--include-ignored` on an interactive desktop.
 
 Budget tests live in `host/src/test_host.rs`. `TestHost::mount` builds
 a tree with `wire_builder::Commands` and mounts it in a hidden native
@@ -427,11 +424,9 @@ sync when one of these holds:
 * A counter of native or tree work exceeds 16 per changed node and 256
   in all (`work::sentry::PER_NODE` and `FLOOR`). Polls, system queries,
   paints, Roc turns and command bytes are not judged.
-* `RedrawWindow` with `RDW_ALLCHILDREN` (`redraw-all`) ran on a sync that
-  changed no window's `appearance` and opened or closed no window.
-  A bulk sync's one repaint after it turned painting off (`redraw-bulk`,
-  see xref:contributing.adoc#work-budgets[Budget native work]) is not
-  such a redraw.
+* `RedrawWindow` with `RDW_ALLCHILDREN` (`redraw-all` or `redraw-bulk`)
+  ran on a sync that changed no window's `appearance` and opened or
+  closed no window.
 * The sync took longer than a 60 Hz frame, 16 ms.
 
 The mount is never judged. The log goes to standard error, at most one

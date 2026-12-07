@@ -182,30 +182,35 @@ fn list_growth(pixels: bool) {
 
 // Removing panels destroys their windows and moves the controls below.
 // Each destroy and move erased the parent synchronously. Measured before
-// deferring: erase=16 for 200 panels. A few hide first with deferred
-// erasing; many suspend the window's painting and redraw it once.
+// deferring: erase=16 for 200 panels. Doomed controls now hide first in one
+// DeferWindowPos(..., SWP_NOREDRAW) batch per parent without ever sending
+// WM_SETREDRAW to the top-level window (which clears WS_VISIBLE, drops the
+// taskbar button, and flashes the frame).
 #[test]
 fn bulk_removal_defers_painting() {
-    for (removed, bulk) in [(10, 0), (200, 1)] {
-        removal(removed, bulk, false);
+    for removed in [10, 32, 200] {
+        removal(removed, false);
     }
 }
 
-// What the deferred paints, the hides and the suspended redraw leave on
-// screen must equal a fresh repaint. Screen pixels need a visible,
-// foreground, unobscured window on an interactive desktop, so it is
-// ignored unless asked for, like `scrolled_pixels_match_a_full_repaint`.
+// What the deferred paints and batched hides leave on screen must equal a
+// fresh repaint. Screen pixels need a visible, foreground, unobscured
+// window on an interactive desktop, so it is ignored unless asked for,
+// like `scrolled_pixels_match_a_full_repaint`.
 #[test]
 #[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
 fn bulk_syncs_paint_like_a_fresh_repaint() {
     list_growth(true);
-    for (removed, bulk) in [(10, 0), (200, 1)] {
-        removal(removed, bulk, true);
+    for removed in [10, 32, 200] {
+        removal(removed, true);
     }
 }
 
-fn removal(removed: u32, bulk: u64, pixels: bool) {
+fn removal(removed: u32, pixels: bool) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
     const PANELS: u32 = 2_000;
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack");
@@ -220,6 +225,17 @@ fn removal(removed: u32, bulk: u64, pixels: bool) {
     host.resync();
     show(&host, pixels);
     host.repaint();
+    let window = host.window();
+    // SAFETY: The top-level test window is live on this thread.
+    let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 };
+    assert_eq!(
+        style & WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW,
+        "test host must exercise a real WS_OVERLAPPEDWINDOW top-level window"
+    );
+    assert_ne!(style & WS_VISIBLE, 0);
+    // SAFETY: The top-level test window is live on this thread.
+    assert_ne!(unsafe { IsWindowVisible(window) }, 0);
     let focused = host.handle(BUTTONS.start);
     // Focus and activation belong to this thread's input queue, so this
     // works with the window in the background and a user clicking other
@@ -235,10 +251,27 @@ fn removal(removed: u32, bulk: u64, pixels: bool) {
         }
     });
     assert_ne!(host.rect(BUTTONS.start), before, "the buttons should move");
-    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 0)]);
-    assert_eq!(work.get(Op::RedrawBulk), bulk);
-    // SAFETY: Read this thread's focus.
-    assert_eq!(unsafe { GetFocus() }, focused, "the focus stays put");
+    work.at_most(&[
+        (Op::Erase, 0),
+        (Op::NcPaint, 0),
+        (Op::Paint, 0),
+        (Op::RedrawBulk, 0),
+        (Op::RedrawAllChildren, 0),
+    ]);
+    assert!(
+        !host.touched(Op::SetRedraw).contains(&(window as usize)),
+        "WM_SETREDRAW must never touch the top-level window: {work}"
+    );
+    // SAFETY: Read this thread's focus and top-level visibility.
+    unsafe {
+        assert_eq!(GetFocus(), focused, "the focus stays put");
+        assert_ne!(IsWindowVisible(window), 0, "top-level window stays visible");
+        assert_ne!(
+            GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_VISIBLE,
+            0,
+            "top-level window keeps WS_VISIBLE"
+        );
+    }
     if pixels {
         assert_painted(&host);
     }
@@ -526,8 +559,8 @@ fn tab_page(tab: u32) -> u32 {
     10_000 + tab * 1_000
 }
 
-/// Form rows on tab `tab`'s page: few on the first, so leaving it
-/// destroys fewer than `BULK_DESTROY` controls, and many on the second.
+/// Form rows on tab `tab`'s page: few on the first and many (>= 32 controls)
+/// on the second, exercising both small and bulk control teardown.
 fn tab_rows(tab: u32) -> u32 {
     if tab == 0 { 6 } else { 24 }
 }
@@ -630,9 +663,10 @@ fn tab_switch(pixels: bool) {
     host.resync();
     show(&host, pixels);
     host.repaint();
-    // Back to the first tab, the sync destroys enough controls to suspend
-    // the window's painting, so the tab strip first paints its new
-    // selection, and starts sliding its bar there, only after the sync.
+    // Leaving the second tab destroys > 100 controls in one sync on a
+    // visible top-level window. Doomed controls hide in a deferred batch
+    // without touching WM_SETREDRAW or WS_VISIBLE on the top-level window.
+    let window = host.window() as usize;
     for (from, to) in [(0, 1), (1, 0), (0, 1)] {
         let work = timed(&mut host, &format!("tab switch {from} to {to}"), |c| {
             c.attr(TABS, "selected", Some(&format!("t{to}")))
@@ -647,9 +681,15 @@ fn tab_switch(pixels: bool) {
             (Op::Erase, 0),
             (Op::NcPaint, 0),
             (Op::Paint, 0),
+            (Op::RedrawBulk, 0),
+            (Op::RedrawAllChildren, 0),
             (Op::Invalidate, 1),
             (Op::InvalidateErase, 0),
         ]);
+        assert!(
+            !host.touched(Op::SetRedraw).contains(&window),
+            "tab switch must never send WM_SETREDRAW to the top-level window: {work}"
+        );
         let tabs = host.handle(TABS) as usize;
         assert!(
             host.touched(Op::Invalidate)
@@ -659,6 +699,122 @@ fn tab_switch(pixels: bool) {
         );
         if pixels {
             assert_painted(&host);
+        }
+    }
+}
+
+// Regression test for taskbar icon bounce & frame flash on tab switch:
+// tearing down a heavy tab page (including a ui-data-grid with its sibling
+// status label and >= 200 controls) on a visible WS_OVERLAPPEDWINDOW must
+// keep WS_VISIBLE set throughout, never send WM_SETREDRAW to the top-level
+// HWND, and defer all erasing/painting to WM_PAINT.
+#[test]
+fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    crate::controls::grid::enable_for_tests();
+    const HEAVY_GRID: u32 = 30_000;
+    fn build_heavy_page(c: &mut Commands, tab: u32) {
+        let page = tab_page(tab);
+        c.element(page, TAB_PANEL, 0, "ui-vstack");
+        if tab == 1 {
+            // 55 rows * 4 controls = 220 child HWNDs plus a data grid.
+            for row in 0..55 {
+                let id = page + 1 + row * 8;
+                c.element(id, page, 0, "ui-hstack")
+                    .element(id + 1, id, 0, "ui-text")
+                    .text(id + 2, id + 1, 0, &format!("Field {row}"))
+                    .element(id + 3, id, 0, "ui-text-field")
+                    .attr(id + 3, "label", Some(&format!("Input {row}")))
+                    .attr(id + 3, "value", Some(&format!("val-{row}")))
+                    .element(id + 4, id, 0, "ui-button")
+                    .text(id + 5, id + 4, 0, &format!("Go {row}"));
+            }
+            c.element(HEAVY_GRID, page, 0, "ui-data-grid")
+                .attr(HEAVY_GRID, "label", Some("Data"))
+                .attr(HEAVY_GRID, "visible-rows", Some("6"));
+            for col in 0..2u32 {
+                let col_id = HEAVY_GRID + 1 + col * 2;
+                c.element(col_id, HEAVY_GRID, 0, "ui-list-column")
+                    .attr(col_id, "list-key", Some(&format!("c{col}")))
+                    .text(col_id + 1, col_id, 0, &format!("Col {col}"));
+            }
+            for row in 0..10u32 {
+                let row_id = HEAVY_GRID + 100 + row * 5;
+                c.element(row_id, HEAVY_GRID, 0, "ui-grid-row");
+                for col in 0..2u32 {
+                    let cell_id = row_id + 1 + col * 2;
+                    c.element(cell_id, row_id, 0, "ui-grid-cell")
+                        .attr(cell_id, "list-key", Some(&format!("c{col}")))
+                        .text(cell_id + 1, cell_id, 0, &format!("Cell {row},{col}"));
+                }
+            }
+        } else {
+            for row in 0..8 {
+                let id = page + 1 + row * 2;
+                c.element(id, page, 0, "ui-text").text(
+                    id + 1,
+                    id,
+                    0,
+                    &format!("Overview line {row}"),
+                );
+            }
+        }
+    }
+
+    let mut host = TestHost::mount(LIGHT, |c| {
+        c.element(STACK, CONTENT, 0, "ui-vstack")
+            .element(TABS, STACK, 0, "ui-tabs")
+            .attr(TABS, "label", Some("Workbench"))
+            .attr(TABS, "selected", Some("t1"));
+        for tab in 0..2 {
+            let choice = TABS + 1 + tab;
+            c.element(choice, TABS, 0, "ui-choice")
+                .attr(choice, "key", Some(&format!("t{tab}")))
+                .attr(choice, "label", Some(&format!("Tab {tab}")));
+        }
+        c.element(TAB_PANEL, TABS, 0, "ui-tab-panel");
+        build_heavy_page(c, 1);
+        buttons(c);
+    });
+    host.resync();
+    host.show();
+    host.repaint();
+
+    let window = host.window();
+    // SAFETY: The top-level test window is live on this thread.
+    let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 };
+    assert_eq!(style & WS_OVERLAPPEDWINDOW, WS_OVERLAPPEDWINDOW);
+    assert_ne!(style & WS_VISIBLE, 0);
+    // SAFETY: The top-level test window is live on this thread.
+    assert_ne!(unsafe { IsWindowVisible(window) }, 0);
+
+    for (from, to) in [(1, 0), (0, 1), (1, 0)] {
+        let work = timed(
+            &mut host,
+            &format!("heavy tab switch {from} to {to}"),
+            |c| {
+                c.attr(TABS, "selected", Some(&format!("t{to}")))
+                    .remove(tab_page(from));
+                build_heavy_page(c, to);
+            },
+        );
+        work.at_most(&[
+            (Op::Erase, 0),
+            (Op::NcPaint, 0),
+            (Op::Paint, 0),
+            (Op::RedrawBulk, 0),
+            (Op::RedrawAllChildren, 0),
+        ]);
+        assert!(
+            !host.touched(Op::SetRedraw).contains(&(window as usize)),
+            "WM_SETREDRAW must never be sent to top-level HWND: {work}"
+        );
+        // SAFETY: The top-level test window is live on this thread.
+        unsafe {
+            assert_ne!(IsWindowVisible(window), 0);
+            assert_ne!(GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_VISIBLE, 0);
         }
     }
 }
