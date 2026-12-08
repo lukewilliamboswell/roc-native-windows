@@ -476,6 +476,56 @@ impl Surface {
     /// first sync, when its content root changes, in the spec verify
     /// mode's fresh twins, in the differential tests, and for every batch
     /// under `ROC_WINDOWS_FULL_SYNC=1`.
+    fn content_is_primitive(&self, tree: &Tree) -> bool {
+        tree.contains(self.content)
+            && matches!(
+                &tree.node(self.content).kind,
+                Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+            )
+    }
+
+    fn sync_top_level_scene(
+        &mut self,
+        tree: &Tree,
+        wrapper: WindowDeclaration<'_>,
+        appearance: Appearance,
+    ) -> Result<()> {
+        self.content = wrapper.content;
+        self.set_appearance(appearance)?;
+        self.backdrop = wrapper.backdrop;
+        self.taskbar_progress = wrapper.taskbar_progress;
+        self.sync_status(wrapper.status)?;
+        if !self.views.is_empty() {
+            let doomed: Vec<Key> = self.views.keys().copied().collect();
+            self.hide_doomed(&doomed);
+            self.prune(|_| false);
+        }
+        self.brushes.begin();
+        let background = self.palette.background();
+        let brush = self.brushes.get(background);
+        let dark = self.palette.dark();
+        theme::frame(self.window, &self.palette, brush, self.framed);
+        self.framed = Some(dark);
+        self.brushes.sweep();
+        self.sync_ground()?;
+
+        if self.scene_host.is_none() {
+            let title = window_text(self.window);
+            self.scene_host = Some(crate::scene::SceneHandle::new(self.window, true, title));
+        }
+        if let Some(host) = &self.scene_host {
+            let mut host = host.borrow_mut();
+            host.set_dpi(self.dpi);
+            host.set_backdrop_colorref(background);
+            if let Some(events) = host.sync_wire_tree(tree, self.content) {
+                self.pending_a11y.push(events);
+            }
+            host.present()?;
+        }
+        self.mounted = true;
+        Ok(())
+    }
+
     pub(crate) fn sync_guarded(
         &mut self,
         tree: &Tree,
@@ -485,9 +535,13 @@ impl Surface {
         appearance: Appearance,
         native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<()> {
+        self.content = wrapper.content;
+        if self.content_is_primitive(tree) {
+            return self.sync_top_level_scene(tree, wrapper, appearance);
+        }
+        self.scene_host = None;
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
         let focus = self.snapshot_focus();
-        self.content = wrapper.content;
         self.set_appearance(appearance)?;
         self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
@@ -560,6 +614,14 @@ impl Surface {
         native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<bool> {
         if !self.mounted || wrapper.content != self.content {
+            self.sync_guarded(tree, wrapper, scopes, owner, appearance, native_dirty)?;
+            return Ok(true);
+        }
+        if self.content_is_primitive(tree) {
+            self.sync_top_level_scene(tree, wrapper, appearance)?;
+            return Ok(false);
+        }
+        if self.scene_host.is_some() {
             self.sync_guarded(tree, wrapper, scopes, owner, appearance, native_dirty)?;
             return Ok(true);
         }
@@ -1315,7 +1377,8 @@ impl Surface {
                     Control::Panel
                     | Control::Divider
                     | Control::ScrollView
-                    | Control::SplitPane => String::new(),
+                    | Control::SplitPane
+                    | Control::Scene => String::new(),
                     Control::Checkbox
                     | Control::ToggleSwitch
                     | Control::AggregateCheckbox
@@ -1523,6 +1586,18 @@ impl Surface {
                 }
                 if let Some(grid) = &mut view.grid {
                     grid.mount_automation(view.handle, &view.props.label)?;
+                }
+                if kind == Control::Scene {
+                    if let Some(scene) = &view.scene {
+                        let mut host = scene.borrow_mut();
+                        host.set_dpi(self.dpi);
+                        host.set_backdrop_colorref(self.palette.background());
+                        if let Some(events) = host.sync_wire_tree(tree, key) {
+                            self.pending_a11y.push(events);
+                        }
+                        let _ = host.present();
+                    }
+                    return Ok((Below::Nothing, false));
                 }
                 if kind == Control::MenuButton {
                     return Ok((Below::Nothing, false));
