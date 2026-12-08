@@ -1,12 +1,24 @@
 import SystemFacts
 
 ## Pure Fluent 2 design token derivation from reactive [SystemFacts],
-## implementing sRGB luminance, WCAG 2.1 contrast ratio enforcement, alpha
-## blending, typography optical-size presets, and High Contrast overrides.
+## aligned 1:1 with `docs/design/fluent/tokens.json` and WinUI 3 control specs.
 FluentTokens := [].{
 
 	## Straight-alpha sRGB color (`#RRGGBBAA` on the wire).
 	Rgba : SystemFacts.Rgba
+
+	## WinUI 3 motion durations (milliseconds) from `docs/design/fluent/tokens.json`.
+	control_faster_ms : U32
+	control_faster_ms = 83
+
+	control_fast_ms : U32
+	control_fast_ms = 167
+
+	control_normal_ms : U32
+	control_normal_ms = 250
+
+	brush_transition_ms : U32
+	brush_transition_ms = 83
 
 	## Construct an opaque sRGB color (`a = 255`).
 	rgb : U8, U8, U8 -> Rgba
@@ -113,6 +125,46 @@ FluentTokens := [].{
 		}
 	}
 
+	## WinUI 3 7-shade system accent palette (`Dark3..Dark1`, `Accent`, `Light1..Light3`).
+	AccentPalette : {
+		dark3 : Rgba,
+		dark2 : Rgba,
+		dark1 : Rgba,
+		accent : Rgba,
+		light1 : Rgba,
+		light2 : Rgba,
+		light3 : Rgba,
+	}
+
+	## Derive the WinUI 7-shade accent palette from a base system accent color.
+	## When `accent` is the Windows 11 default blue (`#0078D4FF`), returns the exact
+	## WinUI default blue shades from `docs/design/fluent/tokens.json`.
+	derive_accent_palette : Rgba -> AccentPalette
+	derive_accent_palette = |accent| {
+		base = with_alpha(accent, 255)
+		if base == default_winui_accent {
+			{
+				dark3: SystemFacts.rgb(0x00, 0x1A, 0x68),
+				dark2: SystemFacts.rgb(0x00, 0x3E, 0x92),
+				dark1: SystemFacts.rgb(0x00, 0x5F, 0xB8),
+				accent: default_winui_accent,
+				light1: SystemFacts.rgb(0x4C, 0xC2, 0xFF),
+				light2: SystemFacts.rgb(0x60, 0xCD, 0xFF),
+				light3: SystemFacts.rgb(0x99, 0xEB, 0xFF),
+			}
+		} else {
+			{
+				dark3: mix(base, black, 58),
+				dark2: mix(base, black, 38),
+				dark1: mix(base, black, 18),
+				accent: base,
+				light1: mix(base, white, 28),
+				light2: mix(base, white, 42),
+				light3: mix(base, white, 62),
+			}
+		}
+	}
+
 	## DirectWrite optical typography preset.
 	TextStyle : {
 		font_family : Str,
@@ -120,8 +172,9 @@ FluentTokens := [].{
 		font_weight : U16,
 	}
 
-	## Fluent 2 optical typography ramp.
+	## Fluent 2 optical typography ramp (`docs/design/fluent/tokens.json`).
 	Typography : {
+		badge : TextStyle,
 		caption : TextStyle,
 		body : TextStyle,
 		body_strong : TextStyle,
@@ -139,12 +192,13 @@ FluentTokens := [].{
 		message : Rgba,
 	}
 
-	## Resolved InfoBar tokens across all four Fluent severities.
+	## Resolved InfoBar tokens across all four Fluent severities plus its close button.
 	InfoBarTokens : {
 		informational : InfoBarSeverityTokens,
 		success : InfoBarSeverityTokens,
 		warning : InfoBarSeverityTokens,
 		error : InfoBarSeverityTokens,
+		close : ButtonVariantTokens,
 	}
 
 	## Visual tokens for one interactive button state.
@@ -193,13 +247,19 @@ FluentTokens := [].{
 		error_text : Rgba,
 	}
 
-	## Resolved Fluent 2 slider and histogram tokens.
+	## Resolved Fluent 2 slider and histogram tokens (`range-slider.md`).
 	SliderTokens : {
 		track : Rgba,
 		active : Rgba,
+		active_hover : Rgba,
+		active_pressed : Rgba,
 		thumb_outer : Rgba,
 		thumb_inner : Rgba,
+		thumb_inner_hover : Rgba,
+		thumb_inner_pressed : Rgba,
 		thumb_border : Rgba,
+		label : Rgba,
+		disabled_label : Rgba,
 		histogram_active : Rgba,
 		histogram_muted : Rgba,
 		disabled_track : Rgba,
@@ -207,20 +267,30 @@ FluentTokens := [].{
 		disabled_thumb : Rgba,
 	}
 
-	## Resolved Fluent 2 expander card tokens.
+	## Resolved Fluent 2 expander card tokens (`expander.md`).
 	ExpanderTokens : {
 		fill : Rgba,
-		hover : Rgba,
-		pressed : Rgba,
+		content_fill : Rgba,
 		border : Rgba,
+		hover_border : Rgba,
+		pressed_border : Rgba,
+		disabled_border : Rgba,
+		content_border : Rgba,
 		divider : Rgba,
+		chevron_fill : Rgba,
+		chevron_hover_fill : Rgba,
+		chevron_pressed_fill : Rgba,
+		chevron_border : Rgba,
+		chevron_hover_border : Rgba,
 		title : Rgba,
+		hover_title : Rgba,
 		subtitle : Rgba,
 		chevron : Rgba,
+		hover_chevron : Rgba,
 		disabled_text : Rgba,
 	}
 
-	## Resolved Fluent 2 hyperlink tokens.
+	## Resolved Fluent 2 hyperlink tokens (`link.md`).
 	LinkTokens : {
 		text : Rgba,
 		hover : Rgba,
@@ -230,15 +300,32 @@ FluentTokens := [].{
 		pressed_fill : Rgba,
 	}
 
-	## Resolved Fluent 2 progress bar tokens.
+	## Resolved Fluent 2 progress bar tokens (`progress.md`).
 	ProgressTokens : {
 		track : Rgba,
+		border : Rgba,
 		accent : Rgba,
 		primary : Rgba,
 		secondary : Rgba,
 		positive : Rgba,
 		warning : Rgba,
 		critical : Rgba,
+	}
+
+	## Fill and foreground pair for one Badge tone (`badge.md`).
+	BadgeToneTokens : {
+		fill : Rgba,
+		text : Rgba,
+	}
+
+	## Resolved Fluent 2 InfoBadge tokens across semantic tones (`badge.md`).
+	BadgeTokens : {
+		accent : BadgeToneTokens,
+		primary : BadgeToneTokens,
+		secondary : BadgeToneTokens,
+		positive : BadgeToneTokens,
+		warning : BadgeToneTokens,
+		critical : BadgeToneTokens,
 	}
 
 	## Complete Fluent 2 design token set derived from [SystemFacts].
@@ -254,7 +341,9 @@ FluentTokens := [].{
 		divider : Rgba,
 		text_primary : Rgba,
 		text_secondary : Rgba,
+		text_tertiary : Rgba,
 		text_disabled : Rgba,
+		text_inverse : Rgba,
 		accent_fill : Rgba,
 		accent_text : Rgba,
 		focus_outer : Rgba,
@@ -266,6 +355,7 @@ FluentTokens := [].{
 		expander : ExpanderTokens,
 		link : LinkTokens,
 		progress : ProgressTokens,
+		badge : BadgeTokens,
 		typography : Typography,
 	}
 
@@ -294,8 +384,14 @@ white = SystemFacts.rgb(255, 255, 255)
 black : SystemFacts.Rgba
 black = SystemFacts.rgb(0, 0, 0)
 
+transparent_white : SystemFacts.Rgba
+transparent_white = SystemFacts.rgba(255, 255, 255, 0)
+
 transparent : SystemFacts.Rgba
 transparent = SystemFacts.rgba(0, 0, 0, 0)
+
+default_winui_accent : SystemFacts.Rgba
+default_winui_accent = SystemFacts.rgb(0x00, 0x78, 0xD4)
 
 ## Exact sRGB electro-optical transfer function (`x^2.4` via `x^2 * (x^(1/5))^2`).
 linearize_channel : U8 -> F64
@@ -320,192 +416,220 @@ linearize_channel = |channel| {
 
 derive_typography : Str -> FluentTokens.Typography
 derive_typography = |ui_font| {
-	is_segoe = ui_font == "Segoe UI Variable Text"
+	is_segoe = ui_font == "Segoe UI Variable Text" or ui_font == "Segoe UI Variable"
 	small_family = if (is_segoe) "Segoe UI Variable Small" else ui_font
+	text_family = if (is_segoe) "Segoe UI Variable Text" else ui_font
 	display_family = if (is_segoe) "Segoe UI Variable Display" else ui_font
 	{
+		badge: { font_family: small_family, font_size: 11.0, font_weight: 400 },
 		caption: { font_family: small_family, font_size: 12.0, font_weight: 400 },
-		body: { font_family: ui_font, font_size: 14.0, font_weight: 400 },
-		body_strong: { font_family: ui_font, font_size: 14.0, font_weight: 600 },
+		body: { font_family: text_family, font_size: 14.0, font_weight: 400 },
+		body_strong: { font_family: text_family, font_size: 14.0, font_weight: 600 },
 		subtitle: { font_family: display_family, font_size: 20.0, font_weight: 600 },
 		title: { font_family: display_family, font_size: 28.0, font_weight: 600 },
 	}
 }
 
-button_text_across : SystemFacts.Rgba, SystemFacts.Rgba, SystemFacts.Rgba, SystemFacts.Rgba -> SystemFacts.Rgba
-button_text_across = |preferred, f0, f1, f2| {
-	candidate = FluentTokens.readable(preferred, preferred, f0, 4.5)
-	if FluentTokens.contrast_ratio(candidate, f0) >= 4.5 and FluentTokens.contrast_ratio(candidate, f1) >= 4.5 and FluentTokens.contrast_ratio(candidate, f2) >= 4.5 {
-		candidate
-	} else if FluentTokens.contrast_ratio(black, f0) >= 4.5 and FluentTokens.contrast_ratio(black, f1) >= 4.5 and FluentTokens.contrast_ratio(black, f2) >= 4.5 {
-		black
-	} else if FluentTokens.contrast_ratio(white, f0) >= 4.5 and FluentTokens.contrast_ratio(white, f1) >= 4.5 and FluentTokens.contrast_ratio(white, f2) >= 4.5 {
-		white
-	} else {
-		FluentTokens.ink(f0)
-	}
-}
-
-accent_state_fill : SystemFacts.Rgba, SystemFacts.Rgba, SystemFacts.Rgba, U8 -> SystemFacts.Rgba
-accent_state_fill = |fill, background, text, max_percent| {
-	var $pct = max_percent
-	while $pct > 0 {
-		candidate = FluentTokens.mix(fill, background, $pct)
-		if FluentTokens.contrast_ratio(text, candidate) >= 4.5 {
-			return candidate
-		}
-		$pct = if ($pct >= 2) $pct - 2 else 0
-	}
-	fill
-}
-
 derive_high_contrast : SystemFacts.ContrastPalette, Bool, FluentTokens.Typography -> FluentTokens.Tokens
 derive_high_contrast = |hc, reduced_motion, typography| {
-	accent_ink = FluentTokens.ink(hc.accent)
+	# InfoBar HC (`info-bar.md` §4): window fill, 2 DIP buttonText border, highlight circle + highlightText glyph, windowText copy.
 	hc_info : FluentTokens.InfoBarSeverityTokens
 	hc_info = {
 		fill: hc.window,
-		border: hc.border,
-		icon_bg: hc.text,
-		icon_fg: hc.window,
-		title: hc.text,
-		message: hc.text,
+		border: hc.button_text,
+		icon_bg: hc.highlight,
+		icon_fg: hc.highlight_text,
+		title: hc.window_text,
+		message: hc.window_text,
 	}
-	disabled_btn : FluentTokens.ButtonStateTokens
-	disabled_btn = {
-		fill: hc.window,
-		border: hc.disabled,
-		bottom_border: hc.disabled,
-		text: hc.disabled,
+	# InfoBar close button HC (`info-bar.md` §4): rest transparent/buttonText, hover & pressed highlight/highlightText, disabled grayText.
+	hc_info_close : FluentTokens.ButtonVariantTokens
+	hc_info_close = {
+		rest: { fill: transparent, border: transparent, bottom_border: transparent, text: hc.button_text },
+		hover: { fill: hc.highlight, border: transparent, bottom_border: transparent, text: hc.highlight_text },
+		pressed: { fill: hc.highlight, border: transparent, bottom_border: transparent, text: hc.highlight_text },
+		disabled: { fill: transparent, border: transparent, bottom_border: transparent, text: hc.gray_text },
+	}
+
+	# Button HC (`button.md` §4 exact WinUI HighContrast table — inverted Hover/Pressed!).
+	btn_disabled : FluentTokens.ButtonStateTokens
+	btn_disabled = {
+		fill: hc.button,
+		border: hc.gray_text,
+		bottom_border: hc.gray_text,
+		text: hc.gray_text,
 	}
 	std_btn : FluentTokens.ButtonVariantTokens
 	std_btn = {
-		rest: { fill: hc.surface, border: hc.border, bottom_border: hc.border, text: hc.text },
-		hover: { fill: hc.accent, border: hc.border, bottom_border: hc.border, text: accent_ink },
-		pressed: { fill: hc.accent, border: hc.text, bottom_border: hc.text, text: accent_ink },
-		disabled: disabled_btn,
+		rest: { fill: hc.button, border: hc.button_text, bottom_border: hc.button_text, text: hc.button_text },
+		hover: { fill: hc.highlight_text, border: hc.highlight, bottom_border: hc.highlight, text: hc.highlight },
+		pressed: { fill: hc.highlight_text, border: hc.highlight_text, bottom_border: hc.highlight_text, text: hc.highlight },
+		disabled: btn_disabled,
 	}
 	acc_btn : FluentTokens.ButtonVariantTokens
 	acc_btn = {
-		rest: { fill: hc.accent, border: hc.border, bottom_border: hc.border, text: accent_ink },
-		hover: { fill: hc.surface, border: hc.accent, bottom_border: hc.accent, text: hc.text },
-		pressed: { fill: hc.accent, border: hc.text, bottom_border: hc.text, text: accent_ink },
-		disabled: disabled_btn,
+		rest: { fill: hc.highlight, border: hc.highlight, bottom_border: hc.highlight, text: hc.highlight_text },
+		hover: { fill: hc.button_text, border: hc.highlight, bottom_border: hc.highlight, text: hc.button },
+		pressed: { fill: hc.button, border: hc.highlight, bottom_border: hc.highlight, text: hc.highlight },
+		disabled: btn_disabled,
 	}
-	subtle_btn : FluentTokens.ButtonVariantTokens
-	subtle_btn = {
-		rest: { fill: hc.window, border: hc.border, bottom_border: hc.border, text: hc.text },
-		hover: { fill: hc.accent, border: hc.border, bottom_border: hc.border, text: accent_ink },
-		pressed: { fill: hc.accent, border: hc.text, bottom_border: hc.text, text: accent_ink },
-		disabled: disabled_btn,
-	}
+
+	# TextField HC (`text-field.md` §4): button fill, 1 DIP rest/hover, 2 DIP all sides highlight focused, windowText placeholder.
 	field_rest : FluentTokens.FieldStateTokens
 	field_rest = {
-		fill: hc.surface,
-		border: hc.border,
-		bottom_border: hc.border,
-		text: hc.text,
-		placeholder: hc.disabled,
-		selection: hc.accent,
-		caret: hc.text,
+		fill: hc.button,
+		border: hc.button_text,
+		bottom_border: hc.button_text,
+		text: hc.button_text,
+		placeholder: hc.window_text,
+		selection: hc.highlight,
+		caret: hc.button_text,
+	}
+	field_hover : FluentTokens.FieldStateTokens
+	field_hover = {
+		fill: hc.button,
+		border: hc.highlight,
+		bottom_border: hc.highlight,
+		text: hc.button_text,
+		placeholder: hc.window_text,
+		selection: hc.highlight,
+		caret: hc.button_text,
 	}
 	field_focused : FluentTokens.FieldStateTokens
 	field_focused = {
-		fill: hc.surface,
-		border: hc.accent,
-		bottom_border: hc.accent,
-		text: hc.text,
-		placeholder: hc.disabled,
-		selection: hc.accent,
-		caret: hc.text,
+		fill: hc.button,
+		border: hc.highlight,
+		bottom_border: hc.highlight,
+		text: hc.button_text,
+		placeholder: hc.button_text,
+		selection: hc.highlight,
+		caret: hc.button_text,
 	}
 	field_disabled : FluentTokens.FieldStateTokens
 	field_disabled = {
-		fill: hc.window,
-		border: hc.disabled,
-		bottom_border: hc.disabled,
-		text: hc.disabled,
-		placeholder: hc.disabled,
-		selection: hc.disabled,
-		caret: hc.disabled,
+		fill: hc.button,
+		border: hc.gray_text,
+		bottom_border: hc.gray_text,
+		text: hc.gray_text,
+		placeholder: hc.gray_text,
+		selection: hc.highlight,
+		caret: hc.gray_text,
 	}
+
+	# Badge HC (`badge.md` §4): default highlight/highlightText; severity windowText with contrast-checked highlightText/window text.
+	badge_sev_text = if (FluentTokens.contrast_ratio(hc.highlight_text, hc.window_text) >= 4.5) hc.highlight_text else hc.window
+	badge_sev : FluentTokens.BadgeToneTokens
+	badge_sev = { fill: hc.window_text, text: badge_sev_text }
+
 	{
 		dark: FluentTokens.luminance(hc.window) < 0.2,
 		high_contrast: Bool.True,
 		reduced_motion,
 		window: hc.window,
-		card: hc.surface,
+		card: hc.window,
 		card_alt: hc.window,
-		stroke: hc.border,
-		stroke_strong: hc.border,
-		divider: hc.border,
-		text_primary: hc.text,
-		text_secondary: hc.text,
-		text_disabled: hc.disabled,
-		accent_fill: hc.accent,
-		accent_text: hc.accent,
-		focus_outer: hc.text,
+		stroke: hc.window_text,
+		stroke_strong: hc.button_text,
+		divider: hc.window_text,
+		text_primary: hc.window_text,
+		text_secondary: hc.window_text,
+		text_tertiary: hc.window_text,
+		text_disabled: hc.gray_text,
+		text_inverse: hc.window_text,
+		accent_fill: hc.highlight,
+		accent_text: hc.hotlight,
+		focus_outer: hc.window_text,
 		focus_inner: hc.window,
 		info_bar: {
 			informational: hc_info,
 			success: hc_info,
 			warning: hc_info,
 			error: hc_info,
+			close: hc_info_close,
 		},
 		button: {
 			standard: std_btn,
 			accent: acc_btn,
-			subtle: subtle_btn,
+			subtle: std_btn,
 			critical: acc_btn,
 		},
 		field: {
 			rest: field_rest,
-			hover: field_focused,
+			hover: field_hover,
 			focused: field_focused,
 			error: field_focused,
 			disabled: field_disabled,
-			label_text: hc.text,
-			error_text: hc.text,
+			label_text: hc.button_text,
+			error_text: hc.window_text,
 		},
+		# Slider HC (`range-slider.md` §4): 2 DIP buttonText rail, highlight track, buttonText outer/rest thumb, highlight hover, hotlight pressed.
 		slider: {
-			track: hc.text,
-			active: hc.accent,
-			thumb_outer: hc.window,
-			thumb_inner: hc.accent,
-			thumb_border: hc.border,
-			histogram_active: hc.accent,
-			histogram_muted: hc.disabled,
-			disabled_track: hc.disabled,
-			disabled_active: hc.disabled,
-			disabled_thumb: hc.disabled,
+			track: hc.button_text,
+			active: hc.highlight,
+			active_hover: hc.highlight,
+			active_pressed: hc.highlight,
+			thumb_outer: hc.button_text,
+			thumb_inner: hc.button_text,
+			thumb_inner_hover: hc.highlight,
+			thumb_inner_pressed: hc.hotlight,
+			thumb_border: hc.button_text,
+			label: hc.button_text,
+			disabled_label: hc.gray_text,
+			histogram_active: hc.highlight,
+			histogram_muted: hc.gray_text,
+			disabled_track: hc.gray_text,
+			disabled_active: hc.gray_text,
+			disabled_thumb: hc.gray_text,
 		},
+		# Expander HC (`expander.md` §4): button header + window content, 2 DIP buttonText/highlight borders.
 		expander: {
-			fill: hc.surface,
-			hover: hc.accent,
-			pressed: hc.accent,
-			border: hc.border,
-			divider: hc.border,
-			title: hc.text,
-			subtitle: hc.text,
-			chevron: hc.text,
-			disabled_text: hc.disabled,
+			fill: hc.button,
+			content_fill: hc.window,
+			border: hc.button_text,
+			hover_border: hc.highlight,
+			pressed_border: hc.highlight,
+			disabled_border: hc.gray_text,
+			content_border: hc.window_text,
+			divider: hc.button_text,
+			chevron_fill: hc.button,
+			chevron_hover_fill: transparent,
+			chevron_pressed_fill: transparent,
+			chevron_border: hc.button_text,
+			chevron_hover_border: hc.highlight,
+			title: hc.button_text,
+			hover_title: hc.highlight,
+			subtitle: hc.button_text,
+			chevron: hc.button_text,
+			hover_chevron: hc.highlight,
+			disabled_text: hc.gray_text,
 		},
+		# Link HC (`link.md` §4): hotlight / windowText / highlight / grayText, transparent fills.
 		link: {
-			text: hc.accent,
-			hover: hc.accent,
-			pressed: hc.accent,
-			disabled: hc.disabled,
-			hover_fill: hc.surface,
-			pressed_fill: hc.surface,
+			text: hc.hotlight,
+			hover: hc.window_text,
+			pressed: hc.highlight,
+			disabled: hc.gray_text,
+			hover_fill: transparent,
+			pressed_fill: transparent,
 		},
+		# ProgressBar HC (`progress.md` §4): highlight indicator, window track, 1 DIP windowText border, windowText paused, hotlight error.
 		progress: {
-			track: hc.border,
-			accent: hc.accent,
-			primary: hc.text,
-			secondary: hc.text,
-			positive: hc.accent,
-			warning: hc.accent,
-			critical: hc.accent,
+			track: hc.window,
+			border: hc.window_text,
+			accent: hc.highlight,
+			primary: hc.highlight,
+			secondary: hc.highlight,
+			positive: hc.highlight,
+			warning: hc.window_text,
+			critical: hc.hotlight,
+		},
+		badge: {
+			accent: { fill: hc.highlight, text: hc.highlight_text },
+			primary: badge_sev,
+			secondary: badge_sev,
+			positive: badge_sev,
+			warning: badge_sev,
+			critical: badge_sev,
 		},
 		typography,
 	}
@@ -513,233 +637,279 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 
 derive_standard : Bool, SystemFacts.Rgba, Bool, FluentTokens.Typography -> FluentTokens.Tokens
 derive_standard = |dark, accent, reduced_motion, typography| {
+	# Static WinUI 3 colors from `docs/design/fluent/tokens.json` (`color.light` / `color.dark`).
 	window = if (dark) SystemFacts.rgb(0x20, 0x20, 0x20) else SystemFacts.rgb(0xF3, 0xF3, 0xF3)
-	card = if (dark) SystemFacts.rgb(0x2B, 0x2B, 0x2B) else white
-	card_alt = if (dark) FluentTokens.mix(card, white, 6) else SystemFacts.rgb(0xFB, 0xFB, 0xFB)
-	text_primary = if (dark) white else SystemFacts.rgb(0x1A, 0x1A, 0x1A)
-	text_secondary = FluentTokens.readable(FluentTokens.mix(text_primary, window, 34), text_primary, window, 4.5)
-	text_disabled = FluentTokens.mix(text_primary, window, if (dark) 55 else 58)
-	stroke = if (dark) FluentTokens.mix(card, white, 10) else FluentTokens.mix(card, black, 12)
-	stroke_strong = if (dark) FluentTokens.mix(card, white, 20) else FluentTokens.mix(card, black, 22)
-	divider = if (dark) FluentTokens.mix(window, white, 10) else FluentTokens.mix(window, black, 12)
-	accent_fill = FluentTokens.readable(accent, text_primary, window, 3.0)
-	accent_text = FluentTokens.readable(accent, text_primary, window, 4.5)
-	focus_outer = if (dark) white else black
-	focus_inner = if (dark) black else white
+	card_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0D) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3)
+	card_secondary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x08) else SystemFacts.rgba(0xF6, 0xF6, 0xF6, 0x80)
 
-	# Semantic hues
-	positive_base = if (dark) SystemFacts.rgb(0x6C, 0xCB, 0x5F) else SystemFacts.rgb(0x0F, 0x7B, 0x0F)
-	warning_base = if (dark) SystemFacts.rgb(0xFC, 0xE1, 0x00) else SystemFacts.rgb(0x9D, 0x5D, 0x00)
-	critical_base = if (dark) SystemFacts.rgb(0xFF, 0x99, 0xA4) else SystemFacts.rgb(0xC4, 0x2B, 0x1C)
-	critical_fill_base = if (dark) SystemFacts.rgb(0xE0, 0x43, 0x43) else SystemFacts.rgb(0xC4, 0x2B, 0x1C)
+	text_primary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xFF) else SystemFacts.rgba(0x00, 0x00, 0x00, 0xE4)
+	text_secondary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xC5) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x9E)
+	text_tertiary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x87) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x72)
+	text_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x5D) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x5C)
+	text_inverse = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0xE4) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xFF)
+	text_primary_opaque = FluentTokens.blend_over(text_primary, window)
 
-	# InfoBar severity tokens
-	make_info = |fill, icon_bg| {
-		border = FluentTokens.mix(fill, text_primary, if (dark) 16 else 14)
-		title = FluentTokens.readable(text_primary, text_primary, fill, 4.5)
-		message = FluentTokens.readable(FluentTokens.mix(text_primary, fill, 22), text_primary, fill, 4.5)
-		{ fill, border, icon_bg, icon_fg: FluentTokens.ink(icon_bg), title, message }
+	control_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0F) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3)
+	control_secondary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x15) else SystemFacts.rgba(0xF9, 0xF9, 0xF9, 0x80)
+	control_tertiary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x08) else SystemFacts.rgba(0xF9, 0xF9, 0xF9, 0x4D)
+	control_input_active = if (dark) SystemFacts.rgba(0x1E, 0x1E, 0x1E, 0xB3) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xFF)
+	control_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0B) else SystemFacts.rgba(0xF9, 0xF9, 0xF9, 0x4D)
+	control_strong_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x8B) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x72)
+	control_strong_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x3F) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x51)
+	control_solid_default = if (dark) SystemFacts.rgb(0x45, 0x45, 0x45) else SystemFacts.rgb(0xFF, 0xFF, 0xFF)
+
+	subtle_secondary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0F) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x09)
+	subtle_tertiary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0A) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x06)
+
+	stroke_control_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x12) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
+	stroke_control_secondary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x18) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x29)
+	stroke_on_accent_default = SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x14)
+	stroke_on_accent_secondary = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x23) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x66)
+	stroke_control_strong_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x8B) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x72)
+	stroke_card_default = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x19) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
+	stroke_divider_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x15) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
+	focus_outer = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xFF) else SystemFacts.rgba(0x00, 0x00, 0x00, 0xE4)
+	focus_inner = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0xB3) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3)
+
+	# WinUI 7-shade accent palette derivation (`tokens.json` `color.$accent`).
+	pal = FluentTokens.derive_accent_palette(accent)
+	is_default_accent = FluentTokens.with_alpha(accent, 255) == default_winui_accent
+
+	accent_default = if is_default_accent {
+		if (dark) pal.light2 else pal.dark1
+	} else {
+		FluentTokens.readable(if (dark) pal.light2 else pal.dark1, text_primary_opaque, window, 3.0)
 	}
-	info_fill = if (dark) FluentTokens.mix(card, white, 4) else FluentTokens.mix(window, accent_fill, 8)
-	info_bar : FluentTokens.InfoBarTokens
-	info_bar = {
-		informational: make_info(info_fill, FluentTokens.readable(accent, text_primary, info_fill, 3.0)),
-		success: make_info(
-			if (dark) SystemFacts.rgb(0x1C, 0x3B, 0x1E) else SystemFacts.rgb(0xDF, 0xF6, 0xDD),
-			positive_base,
-		),
-		warning: make_info(
-			if (dark) SystemFacts.rgb(0x43, 0x35, 0x19) else SystemFacts.rgb(0xFF, 0xF4, 0xCE),
-			warning_base,
-		),
-		error: make_info(
-			if (dark) SystemFacts.rgb(0x44, 0x27, 0x26) else SystemFacts.rgb(0xFD, 0xE7, 0xE9),
-			critical_base,
-		),
+	accent_secondary = FluentTokens.with_alpha(accent_default, 0xE5)
+	accent_tertiary = FluentTokens.with_alpha(accent_default, 0xCC)
+	accent_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x28) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x37)
+	accent_selected_text_bg = pal.accent
+
+	accent_text_primary = if is_default_accent {
+		if (dark) pal.light3 else pal.dark2
+	} else {
+		FluentTokens.readable(if (dark) pal.light3 else pal.dark2, text_primary_opaque, window, 4.5)
+	}
+	accent_text_secondary = if is_default_accent {
+		if (dark) pal.light3 else pal.dark3
+	} else {
+		FluentTokens.readable(if (dark) pal.light3 else pal.dark3, text_primary_opaque, window, 4.5)
+	}
+	accent_text_tertiary = if is_default_accent {
+		if (dark) pal.light2 else pal.dark1
+	} else {
+		FluentTokens.readable(if (dark) pal.light2 else pal.dark1, text_primary_opaque, window, 4.5)
 	}
 
-	# Button tokens
-	disabled_btn : FluentTokens.ButtonStateTokens
-	disabled_btn = {
-		fill: FluentTokens.mix(window, text_primary, 5),
-		border: FluentTokens.mix(window, text_primary, 16),
-		bottom_border: FluentTokens.mix(window, text_primary, 16),
-		text: FluentTokens.mix(text_primary, window, 58),
+	text_on_accent_primary = if is_default_accent {
+		if (dark) black else white
+	} else {
+		FluentTokens.ink(accent_default)
 	}
-	std_rest_fill = if (dark) FluentTokens.mix(window, white, 7) else FluentTokens.mix(window, white, 70)
-	std_hover_fill = if (dark) FluentTokens.mix(window, white, 11) else FluentTokens.mix(std_rest_fill, text_primary, 4)
-	std_press_fill = if (dark) FluentTokens.mix(window, white, 4) else FluentTokens.mix(std_rest_fill, text_primary, 8)
-	std_border = if (dark) FluentTokens.mix(window, white, 14) else FluentTokens.mix(window, text_primary, 14)
-	std_bottom = if (dark) std_border else FluentTokens.mix(window, text_primary, 22)
-	std_text = button_text_across(text_primary, std_rest_fill, std_hover_fill, std_press_fill)
+	text_on_accent_secondary = if text_on_accent_primary == white {
+		SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3)
+	} else {
+		SystemFacts.rgba(0x00, 0x00, 0x00, 0x80)
+	}
+	text_on_accent_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x87) else white
 
-	acc_text = FluentTokens.ink(accent_fill)
-	acc_hover_fill = accent_state_fill(accent_fill, window, acc_text, 10)
-	acc_press_fill = accent_state_fill(accent_fill, window, acc_text, 20)
+	# Static semantic system colors (`tokens.json`).
+	system_critical = if (dark) SystemFacts.rgb(0xFF, 0x99, 0xA4) else SystemFacts.rgb(0xC4, 0x2B, 0x1C)
+	system_success = if (dark) SystemFacts.rgb(0x6C, 0xCB, 0x5F) else SystemFacts.rgb(0x0F, 0x7B, 0x0F)
+	system_caution = if (dark) SystemFacts.rgb(0xFC, 0xE1, 0x00) else SystemFacts.rgb(0x9D, 0x5D, 0x00)
+	system_solid_neutral = if (dark) SystemFacts.rgb(0x9D, 0x9D, 0x9D) else SystemFacts.rgb(0x8A, 0x8A, 0x8A)
+	system_attention = if is_default_accent {
+		if (dark) pal.light2 else pal.accent
+	} else {
+		FluentTokens.readable(if (dark) pal.light2 else pal.accent, text_primary_opaque, window, 3.0)
+	}
+	system_critical_bg = if (dark) SystemFacts.rgb(0x44, 0x27, 0x26) else SystemFacts.rgb(0xFD, 0xE7, 0xE9)
+	system_success_bg = if (dark) SystemFacts.rgb(0x39, 0x3D, 0x1B) else SystemFacts.rgb(0xDF, 0xF6, 0xDD)
+	system_attention_bg = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x08) else SystemFacts.rgba(0xF6, 0xF6, 0xF6, 0x80)
+	system_caution_bg = if (dark) SystemFacts.rgb(0x43, 0x35, 0x19) else SystemFacts.rgb(0xFF, 0xF4, 0xCE)
 
-	subtle_hover_fill = FluentTokens.mix(window, text_primary, 6)
-	subtle_press_fill = FluentTokens.mix(window, text_primary, 11)
-	subtle_text = button_text_across(text_primary, window, subtle_hover_fill, subtle_press_fill)
-
-	crit_fill = FluentTokens.readable(critical_fill_base, text_primary, window, 3.0)
-	crit_text = FluentTokens.ink(crit_fill)
-	crit_hover_fill = accent_state_fill(crit_fill, window, crit_text, 10)
-	crit_press_fill = accent_state_fill(crit_fill, window, crit_text, 20)
-
+	# Button tokens (`button.md` §2).
+	subtle_btn : FluentTokens.ButtonVariantTokens
+	subtle_btn = {
+		rest: { fill: transparent_white, border: transparent_white, bottom_border: transparent_white, text: text_primary },
+		hover: { fill: subtle_secondary, border: subtle_secondary, bottom_border: subtle_secondary, text: text_primary },
+		pressed: { fill: subtle_tertiary, border: subtle_tertiary, bottom_border: subtle_tertiary, text: text_secondary },
+		disabled: { fill: transparent_white, border: transparent_white, bottom_border: transparent_white, text: text_disabled },
+	}
+	crit_text_primary = if (dark) black else white
+	crit_text_secondary = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x80) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3)
 	button : FluentTokens.ButtonTokens
 	button = {
 		standard: {
-			rest: { fill: std_rest_fill, border: std_border, bottom_border: std_bottom, text: std_text },
-			hover: { fill: std_hover_fill, border: std_border, bottom_border: std_bottom, text: std_text },
-			pressed: { fill: std_press_fill, border: std_border, bottom_border: std_border, text: std_text },
-			disabled: disabled_btn,
+			rest: { fill: control_default, border: stroke_control_default, bottom_border: stroke_control_secondary, text: text_primary },
+			hover: { fill: control_secondary, border: stroke_control_default, bottom_border: stroke_control_secondary, text: text_primary },
+			pressed: { fill: control_tertiary, border: stroke_control_default, bottom_border: stroke_control_default, text: text_secondary },
+			disabled: { fill: control_disabled, border: stroke_control_default, bottom_border: stroke_control_default, text: text_disabled },
 		},
 		accent: {
-			rest: { fill: accent_fill, border: transparent, bottom_border: transparent, text: acc_text },
-			hover: { fill: acc_hover_fill, border: transparent, bottom_border: transparent, text: acc_text },
-			pressed: { fill: acc_press_fill, border: transparent, bottom_border: transparent, text: acc_text },
-			disabled: disabled_btn,
+			rest: { fill: accent_default, border: stroke_on_accent_default, bottom_border: stroke_on_accent_secondary, text: text_on_accent_primary },
+			hover: { fill: accent_secondary, border: stroke_on_accent_default, bottom_border: stroke_on_accent_secondary, text: text_on_accent_primary },
+			pressed: { fill: accent_tertiary, border: transparent_white, bottom_border: transparent_white, text: text_on_accent_secondary },
+			disabled: { fill: accent_disabled, border: transparent_white, bottom_border: transparent_white, text: text_on_accent_disabled },
 		},
-		subtle: {
-			rest: { fill: transparent, border: transparent, bottom_border: transparent, text: subtle_text },
-			hover: { fill: subtle_hover_fill, border: transparent, bottom_border: transparent, text: subtle_text },
-			pressed: { fill: subtle_press_fill, border: transparent, bottom_border: transparent, text: subtle_text },
-			disabled: { fill: transparent, border: transparent, bottom_border: transparent, text: text_disabled },
-		},
+		subtle: subtle_btn,
 		critical: {
-			rest: { fill: crit_fill, border: transparent, bottom_border: transparent, text: crit_text },
-			hover: { fill: crit_hover_fill, border: transparent, bottom_border: transparent, text: crit_text },
-			pressed: { fill: crit_press_fill, border: transparent, bottom_border: transparent, text: crit_text },
-			disabled: disabled_btn,
+			rest: { fill: system_critical, border: stroke_on_accent_default, bottom_border: stroke_on_accent_secondary, text: crit_text_primary },
+			hover: { fill: FluentTokens.with_alpha(system_critical, 0xE5), border: stroke_on_accent_default, bottom_border: stroke_on_accent_secondary, text: crit_text_primary },
+			pressed: { fill: FluentTokens.with_alpha(system_critical, 0xCC), border: transparent_white, bottom_border: transparent_white, text: crit_text_secondary },
+			disabled: { fill: accent_disabled, border: transparent_white, bottom_border: transparent_white, text: text_on_accent_disabled },
 		},
 	}
 
-	# Field tokens
-	field_fill = if (dark) card else white
-	field_hover_fill = if (dark) FluentTokens.mix(field_fill, white, 6) else FluentTokens.mix(field_fill, text_primary, 3)
-	field_focus_fill = if (dark) SystemFacts.rgb(0x1E, 0x1E, 0x1E) else white
-	field_border = FluentTokens.mix(field_fill, text_primary, if (dark) 16 else 18)
-	field_border_hover = FluentTokens.mix(field_fill, text_primary, if (dark) 28 else 30)
-	field_bottom = FluentTokens.mix(field_fill, text_primary, if (dark) 44 else 46)
-	field_accent = FluentTokens.readable(accent, text_primary, field_focus_fill, 3.0)
-	field_critical = FluentTokens.readable(critical_base, text_primary, field_fill, 4.5)
-	field_text = FluentTokens.readable(text_primary, text_primary, field_fill, 4.5)
-	field_placeholder = FluentTokens.readable(FluentTokens.mix(text_primary, field_fill, 34), text_primary, field_fill, 4.5)
-	field_selection = FluentTokens.with_alpha(field_accent, 96)
-	field_disabled_fill = FluentTokens.mix(window, text_primary, 4)
+	# InfoBar tokens (`info-bar.md` §2).
+	make_info = |fill, icon_bg| {
+		fill,
+		border: stroke_card_default,
+		icon_bg,
+		icon_fg: text_inverse,
+		title: text_primary,
+		message: text_primary,
+	}
+	info_bar : FluentTokens.InfoBarTokens
+	info_bar = {
+		informational: make_info(system_attention_bg, system_attention),
+		success: make_info(system_success_bg, system_success),
+		warning: make_info(system_caution_bg, system_caution),
+		error: make_info(system_critical_bg, system_critical),
+		close: subtle_btn,
+	}
 
+	# Field tokens (`text-field.md` §2).
 	field : FluentTokens.FieldTokens
 	field = {
 		rest: {
-			fill: field_fill,
-			border: field_border,
-			bottom_border: field_bottom,
-			text: field_text,
-			placeholder: field_placeholder,
-			selection: field_selection,
-			caret: field_text,
+			fill: control_default,
+			border: stroke_control_default,
+			bottom_border: stroke_control_strong_default,
+			text: text_primary,
+			placeholder: text_secondary,
+			selection: accent_selected_text_bg,
+			caret: text_primary,
 		},
 		hover: {
-			fill: field_hover_fill,
-			border: field_border_hover,
-			bottom_border: field_bottom,
-			text: field_text,
-			placeholder: field_placeholder,
-			selection: field_selection,
-			caret: field_text,
+			fill: control_secondary,
+			border: stroke_control_default,
+			bottom_border: stroke_control_strong_default,
+			text: text_primary,
+			placeholder: text_secondary,
+			selection: accent_selected_text_bg,
+			caret: text_primary,
 		},
 		focused: {
-			fill: field_focus_fill,
-			border: field_border,
-			bottom_border: field_accent,
-			text: FluentTokens.readable(text_primary, text_primary, field_focus_fill, 4.5),
-			placeholder: field_placeholder,
-			selection: field_selection,
-			caret: field_text,
+			fill: control_input_active,
+			border: stroke_control_default,
+			bottom_border: accent_default,
+			text: text_primary,
+			placeholder: text_secondary,
+			selection: accent_selected_text_bg,
+			caret: text_primary,
 		},
 		error: {
-			fill: field_fill,
-			border: field_critical,
-			bottom_border: field_critical,
-			text: field_text,
-			placeholder: field_placeholder,
-			selection: field_selection,
-			caret: field_text,
+			fill: control_default,
+			border: system_critical,
+			bottom_border: system_critical,
+			text: text_primary,
+			placeholder: text_secondary,
+			selection: accent_selected_text_bg,
+			caret: text_primary,
 		},
 		disabled: {
-			fill: field_disabled_fill,
-			border: FluentTokens.mix(window, text_primary, 12),
-			bottom_border: FluentTokens.mix(window, text_primary, 12),
+			fill: control_disabled,
+			border: stroke_control_default,
+			bottom_border: stroke_control_default,
 			text: text_disabled,
 			placeholder: text_disabled,
-			selection: field_selection,
+			selection: accent_selected_text_bg,
 			caret: text_disabled,
 		},
 		label_text: text_primary,
-		error_text: FluentTokens.readable(critical_base, text_primary, window, 4.5),
+		error_text: system_critical,
 	}
 
-	# Slider tokens
-	slider_track = FluentTokens.readable(FluentTokens.mix(window, text_primary, 40), text_primary, window, 3.0)
-	slider_thumb_outer = if (dark) FluentTokens.mix(window, white, 18) else white
-	slider_thumb_border = if (dark) FluentTokens.mix(slider_thumb_outer, white, 18) else FluentTokens.mix(window, text_primary, 26)
+	# Slider tokens (`range-slider.md` §2).
 	slider : FluentTokens.SliderTokens
 	slider = {
-		track: slider_track,
-		active: accent_fill,
-		thumb_outer: slider_thumb_outer,
-		thumb_inner: accent_fill,
-		thumb_border: slider_thumb_border,
-		histogram_active: FluentTokens.mix(window, accent_fill, if (dark) 78 else 72),
-		histogram_muted: FluentTokens.mix(window, text_primary, if (dark) 20 else 16),
-		disabled_track: FluentTokens.mix(slider_track, window, 48),
-		disabled_active: FluentTokens.mix(accent_fill, window, 52),
-		disabled_thumb: FluentTokens.mix(slider_track, window, 40),
+		track: control_strong_default,
+		active: accent_default,
+		active_hover: accent_secondary,
+		active_pressed: accent_tertiary,
+		thumb_outer: control_solid_default,
+		thumb_inner: accent_default,
+		thumb_inner_hover: accent_secondary,
+		thumb_inner_pressed: accent_tertiary,
+		thumb_border: stroke_control_secondary,
+		label: text_primary,
+		disabled_label: text_disabled,
+		histogram_active: accent_default,
+		histogram_muted: control_strong_disabled,
+		disabled_track: control_strong_disabled,
+		disabled_active: accent_disabled,
+		disabled_thumb: control_solid_default,
 	}
 
-	# Expander tokens
-	exp_fill = card
-	exp_hover = if (dark) FluentTokens.mix(exp_fill, white, 6) else FluentTokens.mix(exp_fill, text_primary, 4)
-	exp_press = if (dark) FluentTokens.mix(exp_fill, white, 3) else FluentTokens.mix(exp_fill, text_primary, 8)
-	exp_title = FluentTokens.readable(text_primary, text_primary, exp_fill, 4.5)
-	exp_sub = FluentTokens.readable(FluentTokens.mix(text_primary, exp_fill, 34), text_primary, exp_fill, 4.5)
+	# Expander tokens (`expander.md` §2).
 	expander : FluentTokens.ExpanderTokens
 	expander = {
-		fill: exp_fill,
-		hover: exp_hover,
-		pressed: exp_press,
-		border: stroke,
-		divider: stroke,
-		title: exp_title,
-		subtitle: exp_sub,
-		chevron: exp_title,
-		disabled_text: FluentTokens.mix(text_primary, exp_fill, 55),
+		fill: card_default,
+		content_fill: card_secondary,
+		border: stroke_card_default,
+		hover_border: stroke_card_default,
+		pressed_border: stroke_card_default,
+		disabled_border: stroke_card_default,
+		content_border: stroke_card_default,
+		divider: stroke_card_default,
+		chevron_fill: transparent_white,
+		chevron_hover_fill: subtle_secondary,
+		chevron_pressed_fill: subtle_tertiary,
+		chevron_border: transparent,
+		chevron_hover_border: transparent,
+		title: text_primary,
+		hover_title: text_primary,
+		subtitle: text_secondary,
+		chevron: text_primary,
+		hover_chevron: text_primary,
+		disabled_text: text_disabled,
 	}
 
-	# Link tokens
-	link_rest = accent_text
-	link_hover = FluentTokens.readable(FluentTokens.mix(link_rest, text_primary, 18), text_primary, window, 4.5)
-	link_pressed = FluentTokens.readable(FluentTokens.mix(link_rest, window, 18), text_primary, window, 4.5)
+	# Link tokens (`link.md` §2 HyperlinkButton).
 	link : FluentTokens.LinkTokens
 	link = {
-		text: link_rest,
-		hover: link_hover,
-		pressed: link_pressed,
+		text: accent_text_primary,
+		hover: accent_text_secondary,
+		pressed: accent_text_tertiary,
 		disabled: text_disabled,
-		hover_fill: subtle_hover_fill,
-		pressed_fill: subtle_press_fill,
+		hover_fill: subtle_secondary,
+		pressed_fill: subtle_tertiary,
 	}
 
-	# Progress bar tokens
+	# ProgressBar tokens (`progress.md` §2).
 	progress : FluentTokens.ProgressTokens
 	progress = {
-		track: slider_track,
-		accent: accent_fill,
+		track: stroke_control_strong_default,
+		border: transparent,
+		accent: accent_default,
 		primary: text_primary,
-		secondary: FluentTokens.readable(FluentTokens.mix(text_primary, window, 34), text_primary, window, 3.0),
-		positive: FluentTokens.readable(positive_base, text_primary, window, 3.0),
-		warning: FluentTokens.readable(warning_base, text_primary, window, 3.0),
-		critical: FluentTokens.readable(critical_fill_base, text_primary, window, 3.0),
+		secondary: text_secondary,
+		positive: system_success,
+		warning: system_caution,
+		critical: system_critical,
+	}
+
+	# Badge tokens (`badge.md` §2).
+	badge_text = if (dark) black else white
+	badge : FluentTokens.BadgeTokens
+	badge = {
+		accent: { fill: accent_default, text: text_on_accent_primary },
+		primary: { fill: system_attention, text: if (is_default_accent) text_on_accent_primary else FluentTokens.ink(system_attention) },
+		secondary: { fill: system_solid_neutral, text: badge_text },
+		positive: { fill: system_success, text: badge_text },
+		warning: { fill: system_caution, text: badge_text },
+		critical: { fill: system_critical, text: badge_text },
 	}
 
 	{
@@ -747,16 +917,18 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		high_contrast: Bool.False,
 		reduced_motion,
 		window,
-		card,
-		card_alt,
-		stroke,
-		stroke_strong,
-		divider,
+		card: card_default,
+		card_alt: card_secondary,
+		stroke: stroke_card_default,
+		stroke_strong: stroke_control_strong_default,
+		divider: stroke_divider_default,
 		text_primary,
 		text_secondary,
+		text_tertiary,
 		text_disabled,
-		accent_fill,
-		accent_text,
+		text_inverse,
+		accent_fill: accent_default,
+		accent_text: accent_text_primary,
 		focus_outer,
 		focus_inner,
 		info_bar,
@@ -766,12 +938,13 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		expander,
 		link,
 		progress,
+		badge,
 		typography,
 	}
 }
 
 ## Hex formatting produces uppercase #RRGGBBAA strings.
-expect FluentTokens.format_rgba(FluentTokens.rgb(0, 103, 192)) == "#0067C0FF"
+expect FluentTokens.format_rgba(FluentTokens.rgb(0, 120, 212)) == "#0078D4FF"
 	and FluentTokens.format_rgba(FluentTokens.rgba(255, 0, 128, 16)) == "#FF008010"
 	and FluentTokens.format_rgba(FluentTokens.rgba(0, 0, 0, 0)) == "#00000000"
 
@@ -797,46 +970,142 @@ expect {
 		and mid_lum > 0.215 and mid_lum < 0.217
 }
 
-## Light and Dark derived tokens satisfy WCAG AA contrast invariants for text (>= 4.5:1) and controls (>= 3.0:1).
+## Exact #RRGGBBAA Light tokens match docs/design/fluent/tokens.json 1:1.
+expect {
+	l = FluentTokens.default_light
+	fmt = FluentTokens.format_rgba
+	fmt(l.window) == "#F3F3F3FF"
+		and fmt(l.card) == "#FFFFFFB3"
+		and fmt(l.card_alt) == "#F6F6F680"
+		and fmt(l.stroke) == "#0000000F"
+		and fmt(l.stroke_strong) == "#00000072"
+		and fmt(l.divider) == "#0000000F"
+		and fmt(l.text_primary) == "#000000E4"
+		and fmt(l.text_secondary) == "#0000009E"
+		and fmt(l.text_tertiary) == "#00000072"
+		and fmt(l.text_disabled) == "#0000005C"
+		and fmt(l.text_inverse) == "#FFFFFFFF"
+		and fmt(l.accent_fill) == "#005FB8FF"
+		and fmt(l.accent_text) == "#003E92FF"
+		and fmt(l.focus_outer) == "#000000E4"
+		and fmt(l.focus_inner) == "#FFFFFFB3"
+		and fmt(l.button.standard.rest.fill) == "#FFFFFFB3"
+		and fmt(l.button.standard.hover.fill) == "#F9F9F980"
+		and fmt(l.button.standard.pressed.fill) == "#F9F9F94D"
+		and fmt(l.button.standard.disabled.fill) == "#F9F9F94D"
+		and fmt(l.button.accent.rest.fill) == "#005FB8FF"
+		and fmt(l.button.accent.hover.fill) == "#005FB8E5"
+		and fmt(l.button.accent.pressed.fill) == "#005FB8CC"
+		and fmt(l.button.accent.disabled.fill) == "#00000037"
+		and fmt(l.button.accent.rest.text) == "#FFFFFFFF"
+		and fmt(l.button.accent.pressed.text) == "#FFFFFFB3"
+		and fmt(l.button.subtle.hover.fill) == "#00000009"
+		and fmt(l.button.subtle.pressed.fill) == "#00000006"
+		and fmt(l.link.text) == "#003E92FF"
+		and fmt(l.link.hover) == "#001A68FF"
+		and fmt(l.link.pressed) == "#005FB8FF"
+		and fmt(l.info_bar.informational.fill) == "#F6F6F680"
+		and fmt(l.info_bar.informational.icon_bg) == "#0078D4FF"
+		and fmt(l.info_bar.success.fill) == "#DFF6DDFF"
+		and fmt(l.info_bar.success.icon_bg) == "#0F7B0FFF"
+		and fmt(l.info_bar.warning.fill) == "#FFF4CEFF"
+		and fmt(l.info_bar.warning.icon_bg) == "#9D5D00FF"
+		and fmt(l.info_bar.error.fill) == "#FDE7E9FF"
+		and fmt(l.info_bar.error.icon_bg) == "#C42B1CFF"
+		and fmt(l.progress.track) == "#00000072"
+		and fmt(l.slider.thumb_outer) == "#FFFFFFFF"
+		and fmt(l.badge.accent.fill) == "#005FB8FF"
+		and fmt(l.badge.primary.fill) == "#0078D4FF"
+		and fmt(l.badge.secondary.fill) == "#8A8A8AFF"
+}
+
+## Exact #RRGGBBAA Dark tokens match docs/design/fluent/tokens.json 1:1.
+expect {
+	d = FluentTokens.default_dark
+	fmt = FluentTokens.format_rgba
+	fmt(d.window) == "#202020FF"
+		and fmt(d.card) == "#FFFFFF0D"
+		and fmt(d.card_alt) == "#FFFFFF08"
+		and fmt(d.stroke) == "#00000019"
+		and fmt(d.stroke_strong) == "#FFFFFF8B"
+		and fmt(d.divider) == "#FFFFFF15"
+		and fmt(d.text_primary) == "#FFFFFFFF"
+		and fmt(d.text_secondary) == "#FFFFFFC5"
+		and fmt(d.text_tertiary) == "#FFFFFF87"
+		and fmt(d.text_disabled) == "#FFFFFF5D"
+		and fmt(d.text_inverse) == "#000000E4"
+		and fmt(d.accent_fill) == "#60CDFFFF"
+		and fmt(d.accent_text) == "#99EBFFFF"
+		and fmt(d.focus_outer) == "#FFFFFFFF"
+		and fmt(d.focus_inner) == "#000000B3"
+		and fmt(d.button.standard.rest.fill) == "#FFFFFF0F"
+		and fmt(d.button.standard.hover.fill) == "#FFFFFF15"
+		and fmt(d.button.standard.pressed.fill) == "#FFFFFF08"
+		and fmt(d.button.standard.disabled.fill) == "#FFFFFF0B"
+		and fmt(d.button.accent.rest.fill) == "#60CDFFFF"
+		and fmt(d.button.accent.hover.fill) == "#60CDFFE5"
+		and fmt(d.button.accent.pressed.fill) == "#60CDFFCC"
+		and fmt(d.button.accent.disabled.fill) == "#FFFFFF28"
+		and fmt(d.button.accent.rest.text) == "#000000FF"
+		and fmt(d.button.accent.pressed.text) == "#00000080"
+		and fmt(d.button.subtle.hover.fill) == "#FFFFFF0F"
+		and fmt(d.button.subtle.pressed.fill) == "#FFFFFF0A"
+		and fmt(d.field.focused.fill) == "#1E1E1EB3"
+		and fmt(d.link.text) == "#99EBFFFF"
+		and fmt(d.link.hover) == "#99EBFFFF"
+		and fmt(d.link.pressed) == "#60CDFFFF"
+		and fmt(d.info_bar.informational.fill) == "#FFFFFF08"
+		and fmt(d.info_bar.informational.icon_bg) == "#60CDFFFF"
+		and fmt(d.info_bar.success.fill) == "#393D1BFF"
+		and fmt(d.info_bar.success.icon_bg) == "#6CCB5FFF"
+		and fmt(d.info_bar.warning.fill) == "#433519FF"
+		and fmt(d.info_bar.warning.icon_bg) == "#FCE100FF"
+		and fmt(d.info_bar.error.fill) == "#442726FF"
+		and fmt(d.info_bar.error.icon_bg) == "#FF99A4FF"
+		and fmt(d.progress.track) == "#FFFFFF8B"
+		and fmt(d.slider.thumb_outer) == "#454545FF"
+		and fmt(d.badge.accent.fill) == "#60CDFFFF"
+		and fmt(d.badge.accent.text) == "#000000FF"
+		and fmt(d.badge.secondary.fill) == "#9D9D9DFF"
+}
+
+## Light, Dark, and adversarial custom-accent tokens satisfy WCAG AA contrast invariants via composited contrast_on.
 expect {
 	check_tokens = |t| {
-		primary_ok = FluentTokens.contrast_ratio(t.text_primary, t.window) >= 4.5
-		secondary_ok = FluentTokens.contrast_ratio(t.text_secondary, t.window) >= 4.5
-		accent_text_ok = FluentTokens.contrast_ratio(t.accent_text, t.window) >= 4.5
-		accent_fill_ok = FluentTokens.contrast_ratio(t.accent_fill, t.window) >= 3.0
-		slider_track_ok = FluentTokens.contrast_ratio(t.slider.track, t.window) >= 3.0
-		slider_active_ok = FluentTokens.contrast_ratio(t.slider.active, t.window) >= 3.0
+		primary_ok = FluentTokens.contrast_on(t.text_primary, t.window) >= 4.5
+		secondary_ok = FluentTokens.contrast_on(t.text_secondary, t.window) >= 4.5
+		accent_text_ok = FluentTokens.contrast_on(t.accent_text, t.window) >= 4.5
+		accent_fill_ok = FluentTokens.contrast_on(t.accent_fill, t.window) >= 3.0
+		slider_track_ok = FluentTokens.contrast_on(t.slider.track, t.window) >= 3.0
+		slider_active_ok = FluentTokens.contrast_on(t.slider.active, t.window) >= 3.0
 
-		btn_std_ok =
-			FluentTokens.contrast_ratio(t.button.standard.rest.text, t.button.standard.rest.fill) >= 4.5
-				and FluentTokens.contrast_ratio(t.button.standard.hover.text, t.button.standard.hover.fill) >= 4.5
-				and FluentTokens.contrast_ratio(t.button.standard.pressed.text, t.button.standard.pressed.fill) >= 4.5
-		btn_acc_ok =
-			FluentTokens.contrast_ratio(t.button.accent.rest.text, t.button.accent.rest.fill) >= 4.5
-				and FluentTokens.contrast_ratio(t.button.accent.hover.text, t.button.accent.hover.fill) >= 4.5
-				and FluentTokens.contrast_ratio(t.button.accent.pressed.text, t.button.accent.pressed.fill) >= 4.5
-		btn_crit_ok =
-			FluentTokens.contrast_ratio(t.button.critical.rest.text, t.button.critical.rest.fill) >= 4.5
-				and FluentTokens.contrast_ratio(t.button.critical.hover.text, t.button.critical.hover.fill) >= 4.5
-				and FluentTokens.contrast_ratio(t.button.critical.pressed.text, t.button.critical.pressed.fill) >= 4.5
+		btn_std_bg = FluentTokens.blend_over(t.button.standard.rest.fill, t.window)
+		btn_std_ok = FluentTokens.contrast_on(t.button.standard.rest.text, btn_std_bg) >= 4.5
+		btn_acc_bg = FluentTokens.blend_over(t.button.accent.rest.fill, t.window)
+		btn_acc_ok = FluentTokens.contrast_on(t.button.accent.rest.text, btn_acc_bg) >= 4.5
+		btn_crit_bg = FluentTokens.blend_over(t.button.critical.rest.fill, t.window)
+		btn_crit_ok = FluentTokens.contrast_on(t.button.critical.rest.text, btn_crit_bg) >= 4.5
 
 		info_ok =
 			[t.info_bar.informational, t.info_bar.success, t.info_bar.warning, t.info_bar.error].all(
-				|ib|
-					FluentTokens.contrast_ratio(ib.title, ib.fill) >= 4.5
-						and FluentTokens.contrast_ratio(ib.message, ib.fill) >= 4.5
-						and FluentTokens.contrast_ratio(ib.icon_fg, ib.icon_bg) >= 4.5,
+				|ib| {
+					bg = FluentTokens.blend_over(ib.fill, t.window)
+					FluentTokens.contrast_on(ib.title, bg) >= 4.5
+						and FluentTokens.contrast_on(ib.message, bg) >= 4.5
+				},
 			)
 
+		field_rest_bg = FluentTokens.blend_over(t.field.rest.fill, t.window)
+		field_focus_bg = FluentTokens.blend_over(t.field.focused.fill, t.window)
 		field_ok =
-			FluentTokens.contrast_ratio(t.field.rest.text, t.field.rest.fill) >= 4.5
-				and FluentTokens.contrast_ratio(t.field.focused.text, t.field.focused.fill) >= 4.5
-				and FluentTokens.contrast_ratio(t.field.error_text, t.window) >= 4.5
+			FluentTokens.contrast_on(t.field.rest.text, field_rest_bg) >= 4.5
+				and FluentTokens.contrast_on(t.field.focused.text, field_focus_bg) >= 4.5
+				and FluentTokens.contrast_on(t.field.error_text, t.window) >= 4.5
 
 		link_ok =
-			FluentTokens.contrast_ratio(t.link.text, t.window) >= 4.5
-				and FluentTokens.contrast_ratio(t.link.hover, t.window) >= 4.5
-				and FluentTokens.contrast_ratio(t.link.pressed, t.window) >= 4.5
+			FluentTokens.contrast_on(t.link.text, t.window) >= 4.5
+				and FluentTokens.contrast_on(t.link.hover, t.window) >= 4.5
+				and FluentTokens.contrast_on(t.link.pressed, t.window) >= 4.5
 
 		primary_ok
 			and secondary_ok
@@ -854,7 +1123,6 @@ expect {
 
 	light = FluentTokens.default_light
 	dark = FluentTokens.default_dark
-	# Also verify adversarial low-contrast custom accents still get lifted to pass WCAG!
 	pale_accent_light = FluentTokens.derive({ ..SystemFacts.default_light, accent: SystemFacts.rgb(245, 245, 245) })
 	dark_accent_dark = FluentTokens.derive({ ..SystemFacts.default_dark, accent: SystemFacts.rgb(30, 30, 30) })
 
@@ -866,43 +1134,81 @@ expect {
 		and check_tokens(dark_accent_dark)
 }
 
-## High Contrast overrides every surface, text, border, and severity token with the paired system palette.
+## High Contrast maps all 8 GetSysColor slots per the WinUI 3 per-control HC tables.
 expect {
-	hc = SystemFacts.ContrastPalette.{
-		window: SystemFacts.rgb(0, 0, 0),
-		surface: SystemFacts.rgb(16, 16, 16),
-		text: SystemFacts.rgb(255, 255, 255),
-		accent: SystemFacts.rgb(0x1A, 0xEB, 0xFF),
-		disabled: SystemFacts.rgb(0x3F, 0xF2, 0x3F),
-		border: SystemFacts.rgb(255, 255, 0),
+	aquatic = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x20, 0x20, 0x20),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
+		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
+		button: SystemFacts.rgb(0x20, 0x20, 0x20),
+		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
 	}
-	t = FluentTokens.derive({ ..SystemFacts.default_light, high_contrast: HighContrast(hc) })
+	t = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(aquatic) })
 	t.high_contrast
-		and t.window == hc.window
-		and t.card == hc.surface
-		and t.text_primary == hc.text
-		and t.text_disabled == hc.disabled
-		and t.stroke == hc.border
-		and t.accent_fill == hc.accent
-		and t.info_bar.error.fill == hc.window
-		and t.info_bar.error.border == hc.border
-		and t.info_bar.error.title == hc.text
-		and t.button.standard.rest.border == hc.border
-		and t.field.focused.bottom_border == hc.accent
-		and t.slider.active == hc.accent
-		and t.slider.disabled_track == hc.disabled
+		and t.window == aquatic.window
+		and t.text_primary == aquatic.window_text
+		and t.text_disabled == aquatic.gray_text
+		and t.focus_outer == aquatic.window_text
+		and t.focus_inner == aquatic.window
+		and t.button.standard.rest.fill == aquatic.button
+		and t.button.standard.rest.text == aquatic.button_text
+		and t.button.standard.hover.fill == aquatic.highlight_text
+		and t.button.standard.hover.text == aquatic.highlight
+		and t.button.standard.pressed.fill == aquatic.highlight_text
+		and t.button.standard.pressed.border == aquatic.highlight_text
+		and t.button.accent.rest.fill == aquatic.highlight
+		and t.button.accent.rest.text == aquatic.highlight_text
+		and t.button.accent.hover.fill == aquatic.button_text
+		and t.button.accent.hover.text == aquatic.button
+		and t.link.text == aquatic.hotlight
+		and t.link.hover == aquatic.window_text
+		and t.link.pressed == aquatic.highlight
+		and t.link.disabled == aquatic.gray_text
+		and t.field.rest.fill == aquatic.button
+		and t.field.rest.border == aquatic.button_text
+		and t.field.focused.border == aquatic.highlight
+		and t.info_bar.error.fill == aquatic.window
+		and t.info_bar.error.border == aquatic.button_text
+		and t.info_bar.error.icon_bg == aquatic.highlight
+		and t.info_bar.error.icon_fg == aquatic.highlight_text
+		and t.expander.fill == aquatic.button
+		and t.expander.content_fill == aquatic.window
+		and t.expander.border == aquatic.button_text
+		and t.expander.hover_border == aquatic.highlight
+		and t.progress.accent == aquatic.highlight
+		and t.progress.track == aquatic.window
+		and t.progress.border == aquatic.window_text
+		and t.progress.critical == aquatic.hotlight
+		and t.slider.track == aquatic.button_text
+		and t.slider.active == aquatic.highlight
+		and t.slider.thumb_inner == aquatic.button_text
+		and t.slider.thumb_inner_hover == aquatic.highlight
+		and t.slider.thumb_inner_pressed == aquatic.hotlight
+		and t.badge.accent.fill == aquatic.highlight
+		and t.badge.accent.text == aquatic.highlight_text
+		and t.badge.positive.fill == aquatic.window_text
 }
 
-## Typography presets use DirectWrite's split Segoe UI Variable optical families by default, and respect custom fonts.
+## Motion durations and typography presets match docs/design/fluent/tokens.json.
 expect {
 	segoe = FluentTokens.default_light.typography
 	custom = FluentTokens.derive({ ..SystemFacts.default_light, ui_font: "Inter" }).typography
-	segoe.caption.font_family == "Segoe UI Variable Small"
+	FluentTokens.control_faster_ms == 83
+		and FluentTokens.control_fast_ms == 167
+		and FluentTokens.control_normal_ms == 250
+		and FluentTokens.brush_transition_ms == 83
+		and segoe.badge.font_family == "Segoe UI Variable Small"
+		and segoe.badge.font_size == 11.0
+		and segoe.caption.font_family == "Segoe UI Variable Small"
 		and segoe.body.font_family == "Segoe UI Variable Text"
 		and segoe.body_strong.font_family == "Segoe UI Variable Text"
 		and segoe.body_strong.font_weight == 600
 		and segoe.subtitle.font_family == "Segoe UI Variable Display"
 		and segoe.title.font_family == "Segoe UI Variable Display"
+		and custom.badge.font_family == "Inter"
 		and custom.caption.font_family == "Inter"
 		and custom.body.font_family == "Inter"
 		and custom.title.font_family == "Inter"

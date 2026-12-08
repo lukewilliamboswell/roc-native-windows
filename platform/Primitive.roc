@@ -39,6 +39,7 @@ Primitive := [].{
 		dir : Direction ?? Column,
 		gap : F32 ?? 0.0,
 		pad : Edges ?? Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
+		layout_margin : Edges ?? Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
 		align : Align ?? Stretch,
 		justify : Justify ?? Start,
 		grow : F32 ?? 0.0,
@@ -142,7 +143,7 @@ Primitive := [].{
 	TextEditMode : [Plain, Password]
 
 	## Accessibility role (`a11y-role`).
-	Role : [Status, Button, Link, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Generic]
+	Role : [Status, Button, Link, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Label, Generic]
 
 	## Live-region announcement politeness (`a11y-live`).
 	Live : [Off, Polite, Assertive]
@@ -164,6 +165,7 @@ Primitive := [].{
 		expanded : [Unset, Expanded(Bool)] ?? Unset,
 		checked : [Unset, Checked(CheckedState)] ?? Unset,
 		invalid : Bool ?? Bool.False,
+		read_only : Bool ?? Bool.False,
 		value_now : [Unset, Val(F64)] ?? Unset,
 		value_min : [Unset, Val(F64)] ?? Unset,
 		value_max : [Unset, Val(F64)] ?? Unset,
@@ -273,6 +275,7 @@ Primitive := [].{
 		a11y : Signal(ctx, A11y) ?? Engine.const({}),
 		input : Input(ctx) ?? {},
 		reference : Str ?? "",
+		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
 	## Emit a `prim-box` layout/paint container element.
@@ -285,6 +288,7 @@ Primitive := [].{
 				.concat(paint_attrs(props.paint))
 				.concat(a11y_attrs(props.a11y))
 				.concat(input_attrs(props.input))
+				.concat(props.extra_attrs)
 		Engine.element("prim-box", attrs, children)
 	}
 
@@ -534,6 +538,7 @@ Primitive := [].{
 		Heading => "heading"
 		Progress => "progress"
 		Disclosure => "disclosure"
+		Label => "label"
 		Generic => "generic"
 	}
 
@@ -710,6 +715,7 @@ layout_attrs = |sig| [
 	Engine.attr_s("layout-dir", sig.map(|l| Primitive.encode_dir(l.dir))),
 	Engine.attr_presence("layout-gap", sig.map(|l| if (l.gap != 0.0) Present(l.gap.to_str()) else Absent)),
 	Engine.attr_presence("layout-pad", sig.map(|l| if (has_non_zero_edges(l.pad)) Present(Primitive.encode_edges(l.pad)) else Absent)),
+	Engine.attr_presence("layout-margin", sig.map(|l| if (has_non_zero_edges(l.layout_margin)) Present(Primitive.encode_edges(l.layout_margin)) else Absent)),
 	Engine.attr_s("layout-align", sig.map(|l| Primitive.encode_align(l.align))),
 	Engine.attr_s("layout-justify", sig.map(|l| Primitive.encode_justify(l.justify))),
 	Engine.attr_presence("layout-grow", sig.map(|l| if (l.grow != 0.0) Present(l.grow.to_str()) else Absent)),
@@ -856,6 +862,7 @@ a11y_attrs = |sig| [
 		),
 	),
 	Engine.attr_presence("a11y-invalid", sig.map(|a| if (a.invalid) Present("true") else Absent)),
+	Engine.attr_presence("a11y-read-only", sig.map(|a| if (a.read_only) Present("true") else Absent)),
 	Engine.attr_presence(
 		"a11y-value-now",
 		sig.map(
@@ -975,7 +982,7 @@ expect {
 		{ x: 0.0, y: 0.5, w: 0.4, h: 0.5, r: 2.0, color: SystemFacts.rgb(0, 103, 192) },
 		{ x: 0.5, y: 0.25, w: 0.4, h: 0.75, r: 2.0, color: SystemFacts.rgba(255, 255, 255, 128) },
 	])
-	roles = [Status, Button, Link, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Generic].map(Primitive.encode_role)
+	roles = [Status, Button, Link, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Label, Generic].map(Primitive.encode_role)
 	actions = Primitive.encode_a11y_actions([Click, Focus, SetValue, Increment, Decrement])
 	axes = [Y, X, Both].map(Primitive.encode_scroll_axis)
 	captures = [NoCapture, CaptureOnPress].map(Primitive.encode_capture)
@@ -983,7 +990,7 @@ expect {
 		and cursors == ["default", "pointer", "text", "ew-resize", "ns-resize"]
 		and transitions == "fill:120:ease-out,scale:100:ease-out"
 		and bars == "0,0.5,0.4,0.5,2,#0067C0FF;0.5,0.25,0.4,0.75,2,#FFFFFF80"
-		and roles == ["status", "button", "link", "slider", "text-input", "group", "region", "heading", "progress", "disclosure", "generic"]
+		and roles == ["status", "button", "link", "slider", "text-input", "group", "region", "heading", "progress", "disclosure", "label", "generic"]
 		and actions == "click,focus,set-value,increment,decrement"
 		and axes == ["y", "x", "both"]
 		and captures == ["none", "on-press"]
@@ -1050,15 +1057,15 @@ expect {
 					on_a11y = local.set_value(|s, _| s)
 					Primitive.box(
 						{
-							layout: Engine.const({ dir: Column, gap: 8.0, pad: Primitive.edges_all(12.0) }),
+							layout: Engine.const({ dir: Column, gap: 8.0, pad: Primitive.edges_all(12.0), layout_margin: { top: 5.0, right: 0.0, bottom: 0.0, left: -11.0 } }),
 							paint: Engine.const({
 								fill: Color(SystemFacts.rgb(255, 255, 255)),
 								border_color: Color(SystemFacts.rgb(220, 220, 220)),
 								border_width: Uniform(1.0),
 								radius: 6.0,
-								transitions: [{ prop: "fill", duration_ms: 120, ease: EaseOut }],
+								transitions: [{ prop: "fill", duration_ms: 83, ease: EaseOut }],
 							}),
-							a11y: Engine.const({ role: Role(Region), name: "Demo" }),
+							a11y: Engine.const({ role: Role(Region), name: "Demo", read_only: Bool.True }),
 							input: {
 								focusable: Engine.const(Bool.True),
 								capture_pointer: CaptureOnPress,
@@ -1066,6 +1073,7 @@ expect {
 								on_key_down: Handle(on_key),
 								on_a11y_action: Handle(on_a11y),
 							},
+							extra_attrs: [Engine.attr("spec-kind", "demo")],
 						},
 						[
 							Primitive.text(Engine.const("Hello"), { style: Engine.const({ font_size: 16.0, font_weight: 600 }) }),

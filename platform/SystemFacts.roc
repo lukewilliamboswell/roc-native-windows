@@ -18,14 +18,16 @@ SystemFacts := {
 	## Active OS color scheme before High Contrast overrides.
 	Scheme : [Light, Dark]
 
-	## Paired Windows system colors active under a High Contrast theme.
+	## Paired Windows system colors (`GetSysColor` slots) active under a High Contrast theme.
 	ContrastPalette := {
 		window : Rgba,
-		surface : Rgba,
-		text : Rgba,
-		accent : Rgba,
-		disabled : Rgba,
-		border : Rgba,
+		window_text : Rgba,
+		highlight : Rgba,
+		highlight_text : Rgba,
+		button : Rgba,
+		button_text : Rgba,
+		hotlight : Rgba,
+		gray_text : Rgba,
 	}.{
 		is_eq : _
 	}
@@ -49,8 +51,8 @@ SystemFacts := {
 	## Percent-unescaping error for a wire text field.
 	UnescapeError : [TruncatedEscape, InvalidEscapeHex(HexError), NulByte, InvalidUtf8]
 
-	## Color slot within a Windows High Contrast palette.
-	PaletteSlot : [Window, Surface, Text, Accent, Disabled, Border]
+	## Color slot within a Windows High Contrast palette (`GetSysColor` order).
+	PaletteSlot : [Window, WindowText, Highlight, HighlightText, Button, ButtonText, Hotlight, GrayText]
 
 	## High Contrast wire field decoding error.
 	HighContrastError : [InvalidFormat(Str), WrongColorCount(U64), InvalidColor(PaletteSlot, RgbaError)]
@@ -86,23 +88,23 @@ SystemFacts := {
 		Ok(Rgba.{ r, g, b, a })
 	}
 
-	## Default Windows 11 Light system facts.
+	## Default Windows 11 Light system facts (base system accent `#0078D4FF`).
 	default_light : SystemFacts
 	default_light = SystemFacts.{
 		scheme: Light,
 		high_contrast: Off,
-		accent: Rgba.{ r: 0x00, g: 0x67, b: 0xC0, a: 0xFF },
+		accent: Rgba.{ r: 0x00, g: 0x78, b: 0xD4, a: 0xFF },
 		dpi_scale: 1.0,
 		reduced_motion: Bool.False,
 		ui_font: "Segoe UI Variable Text",
 	}
 
-	## Default Windows 11 Dark system facts.
+	## Default Windows 11 Dark system facts (base system accent `#0078D4FF`).
 	default_dark : SystemFacts
 	default_dark = SystemFacts.{
 		scheme: Dark,
 		high_contrast: Off,
-		accent: Rgba.{ r: 0x60, g: 0xCD, b: 0xFF, a: 0xFF },
+		accent: Rgba.{ r: 0x00, g: 0x78, b: 0xD4, a: 0xFF },
 		dpi_scale: 1.0,
 		reduced_motion: Bool.False,
 		ui_font: "Segoe UI Variable Text",
@@ -119,7 +121,7 @@ SystemFacts := {
 		hc_word = match facts.high_contrast {
 			Off => "off"
 			HighContrast(palette) =>
-				"on:${format_rgba(palette.window)},${format_rgba(palette.surface)},${format_rgba(palette.text)},${format_rgba(palette.accent)},${format_rgba(palette.disabled)},${format_rgba(palette.border)}"
+				"on:${format_rgba(palette.window)},${format_rgba(palette.window_text)},${format_rgba(palette.highlight)},${format_rgba(palette.highlight_text)},${format_rgba(palette.button)},${format_rgba(palette.button_text)},${format_rgba(palette.hotlight)},${format_rgba(palette.gray_text)}"
 		}
 		accent_word = format_rgba(facts.accent)
 		dpi_word = facts.dpi_scale.to_str()
@@ -172,14 +174,29 @@ decode_high_contrast = |part| {
 	body = part.drop_prefix("on:")
 	colors = body.split_on(",")
 	match colors {
-		[win_s, surf_s, text_s, acc_s, dis_s, bdr_s] => {
+		[win_s, win_text_s, hi_s, hi_text_s, btn_s, btn_text_s, hot_s, gray_s] => {
 			window = SystemFacts.parse_rgba(win_s) ? |err| InvalidColor(Window, err)
-			surface = SystemFacts.parse_rgba(surf_s) ? |err| InvalidColor(Surface, err)
-			text = SystemFacts.parse_rgba(text_s) ? |err| InvalidColor(Text, err)
-			accent = SystemFacts.parse_rgba(acc_s) ? |err| InvalidColor(Accent, err)
-			disabled = SystemFacts.parse_rgba(dis_s) ? |err| InvalidColor(Disabled, err)
-			border = SystemFacts.parse_rgba(bdr_s) ? |err| InvalidColor(Border, err)
-			Ok(HighContrast(SystemFacts.ContrastPalette.{ window, surface, text, accent, disabled, border }))
+			window_text = SystemFacts.parse_rgba(win_text_s) ? |err| InvalidColor(WindowText, err)
+			highlight = SystemFacts.parse_rgba(hi_s) ? |err| InvalidColor(Highlight, err)
+			highlight_text = SystemFacts.parse_rgba(hi_text_s) ? |err| InvalidColor(HighlightText, err)
+			button = SystemFacts.parse_rgba(btn_s) ? |err| InvalidColor(Button, err)
+			button_text = SystemFacts.parse_rgba(btn_text_s) ? |err| InvalidColor(ButtonText, err)
+			hotlight = SystemFacts.parse_rgba(hot_s) ? |err| InvalidColor(Hotlight, err)
+			gray_text = SystemFacts.parse_rgba(gray_s) ? |err| InvalidColor(GrayText, err)
+			Ok(
+				HighContrast(
+					SystemFacts.ContrastPalette.{
+						window,
+						window_text,
+						highlight,
+						highlight_text,
+						button,
+						button_text,
+						hotlight,
+						gray_text,
+					},
+				),
+			)
 		}
 		_ => Err(WrongColorCount(colors.len()))
 	}
@@ -262,47 +279,86 @@ unescape_field = |text| {
 	Str.from_utf8($out).map_err(|_| InvalidUtf8)
 }
 
-## Default light and dark system facts round-trip cleanly through encode and decode.
+## Default light and dark system facts round-trip cleanly through encode and decode with base accent #0078D4FF.
 expect {
 	light_encoded = SystemFacts.encode(SystemFacts.default_light)
 	dark_encoded = SystemFacts.encode(SystemFacts.default_dark)
 	SystemFacts.decode(light_encoded) == Ok(SystemFacts.default_light)
 		and SystemFacts.decode(dark_encoded) == Ok(SystemFacts.default_dark)
-		and light_encoded == "light;off;#0067C0FF;1;false;Segoe UI Variable Text"
-		and dark_encoded == "dark;off;#60CDFFFF;1;false;Segoe UI Variable Text"
+		and light_encoded == "light;off;#0078D4FF;1;false;Segoe UI Variable Text"
+		and dark_encoded == "dark;off;#0078D4FF;1;false;Segoe UI Variable Text"
 }
 
-## High Contrast palettes, fractional DPI scales, reduced motion, and escaped font names round-trip cleanly.
+## All four Windows 11 High Contrast themes from docs/design/fluent/tokens.json round-trip cleanly.
 expect {
-	hc_palette = SystemFacts.ContrastPalette.{
-		window: SystemFacts.rgb(0, 0, 0),
-		surface: SystemFacts.rgb(0x1E, 0x1E, 0x1E),
-		text: SystemFacts.rgb(255, 255, 255),
-		accent: SystemFacts.rgb(0x1A, 0xEB, 0xFF),
-		disabled: SystemFacts.rgb(0x3F, 0xF2, 0x3F),
-		border: SystemFacts.rgb(255, 255, 255),
+	aquatic = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x20, 0x20, 0x20),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
+		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
+		button: SystemFacts.rgb(0x20, 0x20, 0x20),
+		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
 	}
-	facts = SystemFacts.{
-		scheme: Dark,
-		high_contrast: HighContrast(hc_palette),
-		accent: SystemFacts.rgba(0x12, 0x34, 0x56, 0xEE),
-		dpi_scale: 1.5,
-		reduced_motion: Bool.True,
-		ui_font: "Custom;100% Font",
+	desert = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0xFF, 0xFA, 0xEF),
+		window_text: SystemFacts.rgb(0x3D, 0x3D, 0x3D),
+		highlight: SystemFacts.rgb(0x90, 0x39, 0x09),
+		highlight_text: SystemFacts.rgb(0xFF, 0xF5, 0xE3),
+		button: SystemFacts.rgb(0xFF, 0xFA, 0xEF),
+		button_text: SystemFacts.rgb(0x20, 0x20, 0x20),
+		hotlight: SystemFacts.rgb(0x1C, 0x5E, 0x75),
+		gray_text: SystemFacts.rgb(0x67, 0x67, 0x67),
 	}
-	encoded = SystemFacts.encode(facts)
-	SystemFacts.decode(encoded) == Ok(facts)
+	dusk = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x2D, 0x32, 0x36),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0xAB, 0xCF, 0xF2),
+		highlight_text: SystemFacts.rgb(0x21, 0x2D, 0x3B),
+		button: SystemFacts.rgb(0x2D, 0x32, 0x36),
+		button_text: SystemFacts.rgb(0xB6, 0xF6, 0xF0),
+		hotlight: SystemFacts.rgb(0x70, 0xEB, 0xDE),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	}
+	night_sky = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x00, 0x00, 0x00),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0xD6, 0xB4, 0xFD),
+		highlight_text: SystemFacts.rgb(0x2B, 0x2B, 0x2B),
+		button: SystemFacts.rgb(0x00, 0x00, 0x00),
+		button_text: SystemFacts.rgb(0xFF, 0xEE, 0x32),
+		hotlight: SystemFacts.rgb(0x80, 0x80, 0xFF),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	}
+	round_trip = |scheme, palette, dpi_scale, reduced_motion, ui_font| {
+		facts = SystemFacts.{
+			scheme,
+			high_contrast: HighContrast(palette),
+			accent: SystemFacts.rgba(0x00, 0x78, 0xD4, 0xFF),
+			dpi_scale,
+			reduced_motion,
+			ui_font,
+		}
+		SystemFacts.decode(SystemFacts.encode(facts)) == Ok(facts)
+	}
+	aquatic_wire = SystemFacts.encode({ ..SystemFacts.default_dark, high_contrast: HighContrast(aquatic) })
+	round_trip(Dark, aquatic, 1.0, Bool.False, "Segoe UI Variable Text")
+		and round_trip(Light, desert, 1.25, Bool.False, "Segoe UI Variable Text")
+		and round_trip(Dark, dusk, 1.5, Bool.True, "Custom;100% Font")
+		and round_trip(Dark, night_sky, 2.0, Bool.True, "Segoe UI")
+		and aquatic_wire == "dark;on:#202020FF,#FFFFFFFF,#8EE3F0FF,#263B50FF,#202020FF,#FFFFFFFF,#75E9FCFF,#A6A6A6FF;#0078D4FF;1;false;Segoe UI Variable Text"
 }
 
 ## Lowercase hex colors decode identically to uppercase.
 expect {
-	wire = "light;off;#0067c0ff;1.25;false;Segoe UI Variable Text"
+	wire = "light;off;#0078d4ff;1.25;false;Segoe UI Variable Text"
 	decoded = SystemFacts.decode(wire)
 	decoded == Ok(
 		SystemFacts.{
 			scheme: Light,
 			high_contrast: Off,
-			accent: SystemFacts.rgb(0x00, 0x67, 0xC0),
+			accent: SystemFacts.rgb(0x00, 0x78, 0xD4),
 			dpi_scale: 1.25,
 			reduced_motion: Bool.False,
 			ui_font: "Segoe UI Variable Text",
@@ -310,25 +366,26 @@ expect {
 	)
 }
 
-## Malformed wire payloads are rejected cleanly without panicking.
+## Malformed wire payloads (including legacy 6-color HC payloads) are rejected cleanly without panicking.
 expect {
 	bad = [
 		"",
-		"light;off;#0067C0FF;1;false",
-		"dusk;off;#0067C0FF;1;false;Segoe UI Variable Text",
-		"light;maybe;#0067C0FF;1;false;Segoe UI Variable Text",
-		"light;on:#000000FF,#111111FF;#0067C0FF;1;false;Segoe UI Variable Text",
-		"light;off;#0067C0;1;false;Segoe UI Variable Text",
+		"light;off;#0078D4FF;1;false",
+		"dusk;off;#0078D4FF;1;false;Segoe UI Variable Text",
+		"light;maybe;#0078D4FF;1;false;Segoe UI Variable Text",
+		"light;on:#000000FF,#111111FF;#0078D4FF;1;false;Segoe UI Variable Text",
+		"light;on:#000000FF,#111111FF,#222222FF,#333333FF,#444444FF,#555555FF;#0078D4FF;1;false;Segoe UI Variable Text",
+		"light;off;#0078D4;1;false;Segoe UI Variable Text",
 		"light;off;#ZZZZZZZZ;1;false;Segoe UI Variable Text",
-		"light;off;#0067C0FF;0;false;Segoe UI Variable Text",
-		"light;off;#0067C0FF;-1;false;Segoe UI Variable Text",
-		"light;off;#0067C0FF;nan;false;Segoe UI Variable Text",
-		"light;off;#0067C0FF;inf;false;Segoe UI Variable Text",
-		"light;off;#0067C0FF;abc;false;Segoe UI Variable Text",
-		"light;off;#0067C0FF;1;yes;Segoe UI Variable Text",
-		"light;off;#0067C0FF;1;false;",
-		"light;off;#0067C0FF;1;false;Bad%2",
-		"light;off;#0067C0FF;1;false;Bad%00Font",
+		"light;off;#0078D4FF;0;false;Segoe UI Variable Text",
+		"light;off;#0078D4FF;-1;false;Segoe UI Variable Text",
+		"light;off;#0078D4FF;nan;false;Segoe UI Variable Text",
+		"light;off;#0078D4FF;inf;false;Segoe UI Variable Text",
+		"light;off;#0078D4FF;abc;false;Segoe UI Variable Text",
+		"light;off;#0078D4FF;1;yes;Segoe UI Variable Text",
+		"light;off;#0078D4FF;1;false;",
+		"light;off;#0078D4FF;1;false;Bad%2",
+		"light;off;#0078D4FF;1;false;Bad%00Font",
 	]
 	bad.all(|wire| SystemFacts.decode(wire).is_err())
 }

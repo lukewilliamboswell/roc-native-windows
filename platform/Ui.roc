@@ -2,6 +2,8 @@ import engine.EngineHost
 import Engine exposing [Elem, Handler, HandlerOf, Signal]
 import FileInternal
 import Files
+import FluentControls
+import FluentTokens
 import IconInternal
 import ServiceWire
 
@@ -845,19 +847,20 @@ Ui := [].{
 		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
 	}
 
-	## Show a native progress indicator. Idle keeps its space and hides the indicator.
+	## Show a Fluent 2 progress indicator. Idle keeps its space and hides the indicator.
 	progress_bar : Signal(ctx, Progress), ProgressBarProps(ctx) -> Elem(ctx)
-	progress_bar = |progress, props|
-		Engine.element(
-			"ui-progress-bar",
-			[
-				Engine.attr_s("label", props.label),
-				Engine.attr("height", props.height.to_str()),
-				Engine.attr_s("progress", progress.map(progress_word)),
-				Engine.attr_s("tone", props.tone.map(semantic_tone_word)),
-			],
-			[],
-		)
+	progress_bar = |progress, props| FluentControls.with_system_facts(
+		|facts, facts_attr| FluentControls.progress(
+			progress.lift().map(fluent_progress),
+			{
+				label: props.label.lift(),
+				height: props.height,
+				tone: props.tone.lift(),
+				extra_attrs: [facts_attr],
+			},
+			facts.map(FluentTokens.derive),
+		),
+	)
 
 	## Read-only surfaces stay out of keyboard traversal by default.
 	SurfaceInput(ctx) := [ReadOnly, Interactive(SurfaceInputProps(ctx))]
@@ -955,23 +958,29 @@ Ui := [].{
 
 	## A Fluent 2 dual-handle range slider with an optional inline distribution histogram preview.
 	range_slider : Signal(ctx, RangeValue), RangeSliderProps(ctx) -> Elem(ctx)
-	range_slider = |value, props|
-		Engine.element(
-			"ui-range-slider",
-			[
-				Engine.ref(props.reference),
-				Engine.attr_s("label", props.label),
-				Engine.attr("range-min", props.range.min.to_str()),
-				Engine.attr("range-max", props.range.max.to_str()),
-				Engine.attr("step", props.step.to_str()),
-				Engine.attr_s("low", value.map(|v| v.low.to_str())),
-				Engine.attr_s("high", value.map(|v| v.high.to_str())),
-				Engine.attr_s("bins", props.bins.map(encode_range_bins)),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.on("change", props.on_change.from_payload_by(value, |current, payload| decode_range_value(payload) ?? current)),
-			],
-			[],
-		)
+	range_slider = |value, props| FluentControls.with_system_facts_handler(
+		|facts, on_facts| {
+			raw_value = value.lift().map(|v| { low: v.low, high: v.high })
+			on_change = props.on_change.lift().from_payload_by(
+				Engine.const({}),
+				|_, next| Ui.RangeValue.{ low: next.low, high: next.high },
+			)
+			FluentControls.range_slider(
+				raw_value,
+				{
+					reference: props.reference,
+					label: props.label.lift(),
+					range: props.range,
+					step: props.step,
+					bins: props.bins.lift(),
+					enabled: props.enabled.lift(),
+					on_change,
+					on_system_facts: Handle(on_facts),
+				},
+				facts.map(FluentTokens.derive),
+			)
+		},
+	)
 
 	## A stable native option key and its display label.
 	Choice := { key : Str, label : Str }
@@ -1713,12 +1722,16 @@ Ui := [].{
 
 	## A compact rounded pill badge with semantic coloring.
 	badge : Signal(ctx, Str), BadgeProps(ctx) -> Elem(ctx)
-	badge = |label, props|
-		Engine.element(
-			"ui-badge",
-			[Engine.attr_s("badge-tone", props.tone.map(semantic_tone_word))],
-			[Engine.text_s(label)],
-		)
+	badge = |label, props| FluentControls.with_system_facts(
+		|facts, facts_attr| FluentControls.badge(
+			label.lift(),
+			{
+				tone: props.tone.lift(),
+				extra_attrs: [facts_attr],
+			},
+			facts.map(FluentTokens.derive),
+		),
+	)
 
 	## Severity level of an inline notification banner.
 	InfoBarSeverity : [Informational, Positive, Warning, Critical]
@@ -1737,29 +1750,30 @@ Ui := [].{
 
 	## A Fluent inline notification banner with severity styling, optional action and optional dismiss button.
 	info_bar : InfoBarProps(ctx) -> Elem(ctx)
-	info_bar = |props| {
-		base = [
-			Engine.attr_s("severity", props.severity.map(info_bar_severity_word)),
-			Engine.attr_s("title", props.title),
-			Engine.attr_s("message", props.message),
-		]
-		with_dismiss = match props.dismiss {
-			NonDismissible => base
-			Dismissible(on_dismiss) =>
-				base
-					.append(Engine.attr("dismissible", "true"))
-					.append(Engine.on("dismiss", on_dismiss.from_payload_by(Engine.const({}), |_, _| {})))
-		}
-		attrs = match props.action {
-			NoAction => with_dismiss
-			Action(action) =>
-				with_dismiss
-					.append(Engine.attr("has-action", "true"))
-					.append(Engine.attr_s("action-label", action.label))
-					.append(Engine.on_click(action.on_press))
-		}
-		Engine.element("ui-info-bar", attrs, [])
-	}
+	info_bar = |props| FluentControls.with_system_facts(
+		|facts, facts_attr| {
+			action : FluentControls.InfoBarAction(_)
+			action = match props.action {
+				NoAction => NoAction
+				Action(act) => Action({ label: act.label.lift(), on_press: act.on_press.lift() })
+			}
+			dismiss = match props.dismiss {
+				NonDismissible => NonDismissible
+				Dismissible(on_dismiss) => Dismissible(on_dismiss.lift())
+			}
+			FluentControls.info_bar(
+				{
+					severity: props.severity.lift(),
+					title: props.title.lift(),
+					message: props.message.lift(),
+					dismiss,
+					action,
+					extra_attrs: [facts_attr],
+				},
+				facts.map(FluentTokens.derive),
+			)
+		},
+	)
 
 	## Action, availability and tooltip of an accessible hyperlink.
 	LinkProps(ctx) := {
@@ -1770,16 +1784,18 @@ Ui := [].{
 
 	## A keyboard-focusable accessible hyperlink button.
 	link : Signal(ctx, Str), LinkProps(ctx) -> Elem(ctx)
-	link = |label, props|
-		Engine.element(
-			"ui-link",
-			[
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.attr_s("tooltip", props.tooltip),
-				Engine.on_click(props.on_press),
-			],
-			[Engine.text_s(label)],
-		)
+	link = |label, props| FluentControls.with_system_facts_handler(
+		|facts, on_facts| FluentControls.link(
+			label.lift(),
+			{
+				on_press: props.on_press.lift(),
+				enabled: props.enabled.lift(),
+				tooltip: props.tooltip.lift(),
+				on_system_facts: Handle(on_facts),
+			},
+			facts.map(FluentTokens.derive),
+		),
+	)
 
 	## Header, expansion state and toggle handler of a collapsible accordion card.
 	ExpanderProps(ctx) := {
@@ -1792,18 +1808,27 @@ Ui := [].{
 
 	## A Fluent Windows 11 settings accordion card whose header toggles its body.
 	expander : ExpanderProps(ctx), Elem(ctx) -> Elem(ctx)
-	expander = |props, body|
-		Engine.element(
-			"ui-expander",
-			[
-				Engine.attr_s("title", props.title),
-				Engine.attr_s("subtitle", props.subtitle),
-				Engine.attr_s("expanded", props.expanded.map(bool_word)),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.on_checked(props.on_toggle),
-			],
-			[Engine.when(props.expanded, || body, || Engine.text_s(Engine.const("")))],
+	expander = |props, body| {
+		header = FluentControls.with_system_facts_handler(
+			|facts, on_facts| FluentControls.expander_header(
+				{
+					title: props.title.lift(),
+					subtitle: props.subtitle.lift(),
+					expanded: props.expanded.lift(),
+					on_toggle: props.on_toggle.lift(),
+					enabled: props.enabled.lift(),
+					on_system_facts: Handle(on_facts),
+				},
+				facts.map(FluentTokens.derive),
+			),
 		)
+		body_section = Engine.when(
+			props.expanded,
+			|| Ui.panel({ surface: Inset, border: Subtle, padding: 16, width: Fill, radius: 4 }, body),
+			|| Engine.text_s(Engine.const("")),
+		)
+		Ui.vstack({ spacing: 0, padding: 0, align: Stretch }, [header, body_section])
+	}
 
 	## Configuration for a Fluent search input with clear button and submit handler.
 	SearchBoxProps(ctx) := {
@@ -2461,6 +2486,13 @@ grid_paste_from_payload = |payload| match payload.split_on("\u(0000)") {
 		Ok({ first_row: row, columns: columns.take_first(actual_width), rows: values })
 	}
 	_ => Err(Malformed)
+}
+
+fluent_progress : Ui.Progress -> FluentControls.Progress
+fluent_progress = |state| match state {
+	Idle => Idle
+	Indeterminate => Indeterminate
+	Determinate(counts) => Determinate(counts)
 }
 
 progress_word : Ui.Progress -> Str
