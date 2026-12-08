@@ -41,10 +41,13 @@ pub enum Feature {
     ImageCodecs = 6,
     Taskbar = 7,
     Workers = 8,
+    /// Run other programs (`Win.Cmd`). It carries no grant: with it the app,
+    /// and every dependency it has, may run any program (D16).
+    Cmd = 24,
 }
 
 impl Feature {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
@@ -53,6 +56,7 @@ impl Feature {
         Self::ImageCodecs,
         Self::Taskbar,
         Self::Workers,
+        Self::Cmd,
     ];
 
     /// The name after `Win.Features.` in the app's `native` list.
@@ -66,6 +70,7 @@ impl Feature {
             Self::ImageCodecs => "image_codecs",
             Self::Taskbar => "taskbar",
             Self::Workers => "workers",
+            Self::Cmd => "cmd",
         }
     }
 }
@@ -390,7 +395,8 @@ mod tests {
     #[test]
     fn feature_numbers_and_names_are_stable() {
         let numbers: Vec<u8> = Feature::ALL.iter().map(|feature| *feature as u8).collect();
-        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 24]);
+        assert_eq!(Feature::Cmd.to_string(), "Win.Features.cmd");
         assert_eq!(
             Feature::ImageCodecs.to_string(),
             "Win.Features.image_codecs"
