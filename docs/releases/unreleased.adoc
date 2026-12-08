@@ -55,9 +55,8 @@ state and send it to a later task, which carries on mid-conversation,
 TLS session included. It moves with each send. Dropping its last copy
 closes it.
 * In a spec TCP is simulated: no real socket opens unless the spec names
-`tcp` in `live-effects`. A granted endpoint answers `Unavailable(160)`
-for now; serving the spec's `tcp-fixture` transcripts to `Win.Tcp` is
-still to come.
+`tcp` in `live-effects`. A `tcp-fixture` scripts what an endpoint
+says, and a granted endpoint with no fixture answers `Unavailable(160)`.
 * An app that does not use `Win.Tcp` links none of its code: no Winsock,
 SChannel or CryptoAPI import.
 
