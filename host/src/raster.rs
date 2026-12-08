@@ -259,8 +259,7 @@ thread_local! {
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_image_codecs() -> u8 {
-    register_codecs();
-    0
+    crate::grants::register(host_policy::grants::Feature::ImageCodecs, register_codecs)
 }
 
 #[cfg(windows)]

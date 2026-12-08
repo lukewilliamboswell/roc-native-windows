@@ -29,6 +29,8 @@ mod display_preferences;
 mod drop_target;
 #[cfg(windows)]
 mod effects;
+#[cfg(windows)]
+mod grants;
 #[cfg(any(test, windows))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod layout;

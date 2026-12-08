@@ -72,8 +72,9 @@ pub(crate) mod native {
 
     #[unsafe(no_mangle)]
     extern "C" fn roc_windows_register_taskbar() -> u8 {
-        PLAYER.set(Some(Taskbar::reconcile));
-        0
+        crate::grants::register(host_policy::grants::Feature::Taskbar, || {
+            PLAYER.set(Some(Taskbar::reconcile));
+        })
     }
 
     pub(crate) struct Taskbar {

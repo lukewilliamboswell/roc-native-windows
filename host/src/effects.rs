@@ -18,6 +18,7 @@ mod system;
 mod worker_coordinator;
 mod workers;
 
+use host_policy::grants::Feature;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -180,6 +181,10 @@ thread_local! {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_files() -> u8 {
+    crate::grants::register(Feature::Files, install_files)
+}
+
+fn install_files() {
     FILES.set(Some(FileOperations {
         open: pickers::open,
         folder: pickers::folder,
@@ -235,24 +240,27 @@ extern "C" fn roc_windows_register_files() -> u8 {
         take_drop: crate::win32::paths_from_drop,
         accept_drops: DragAcceptFiles,
     }));
-    0
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_workers() -> u8 {
-    WORKER_RUN.set(Some(workers::make_request_body));
-    0
+    crate::grants::register(Feature::Workers, || {
+        WORKER_RUN.set(Some(workers::make_request_body));
+    })
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_clipboard() -> u8 {
+    crate::grants::register(Feature::Clipboard, install_clipboard)
+}
+
+fn install_clipboard() {
     COPY_TEXT.set(Some(|owner, text| clipboard::write(owner, text).is_some()));
-    0
 }
 
 #[cfg(test)]
 fn register_files_for_test() {
-    roc_windows_register_files();
+    install_files();
 }
 
 #[cfg(test)]
@@ -272,7 +280,7 @@ pub(crate) fn require_file_operations() -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn register_files_for_tests() {
-    roc_windows_register_files();
+    install_files();
 }
 
 pub(crate) enum ModalDialog {
@@ -2898,7 +2906,7 @@ mod tests {
 
     #[test]
     fn raw_clipboard_denial_leaves_a_native_copy_and_its_fixture_available() {
-        roc_windows_register_clipboard();
+        install_clipboard();
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
         effects.spec = Some(SpecState::new(SpecOptions {
@@ -2989,7 +2997,7 @@ mod tests {
             (tag, handles, body)
         }
 
-        roc_windows_register_files();
+        install_files();
         let root = Scratch(std::env::temp_dir().join(format!(
             "roc-effects-folders-{}-{}",
             std::process::id(),
@@ -3154,7 +3162,7 @@ mod tests {
 
         // A listing whose handle is not a held folder is Unavailable, not an
         // empty answer.
-        roc_windows_register_files();
+        install_files();
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
         let mut request = Vec::new();
@@ -3222,7 +3230,7 @@ mod tests {
         assert_eq!(folder_answer, service_answer(true, 80, 0, &[]));
 
         // Registered FILES feature queues modal dialogs in live mode.
-        roc_windows_register_files();
+        install_files();
         let mut reader = Reader::new(&payload);
         let Some(ModalDialog::OpenAsk {
             id: 12,
@@ -3501,7 +3509,7 @@ offset 100 60",
     // app read as Unavailable, the same as a failed native read.
     #[test]
     fn file_task_the_host_could_not_run_answers_refused() {
-        roc_windows_register_files();
+        install_files();
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
         effects.spec = Some(SpecState::new(spec_options(1)));
@@ -3573,7 +3581,7 @@ offset 100 60",
 
     #[test]
     fn dropping_undelivered_files_event_reclaims_handle_table_entries() {
-        roc_windows_register_files();
+        install_files();
         let root = std::env::temp_dir().join(format!(
             "roc-effects-drop-event-{}-{}",
             std::process::id(),

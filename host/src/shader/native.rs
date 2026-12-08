@@ -56,6 +56,10 @@ pub(crate) trait BackdropBake {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_direct3d() -> u8 {
+    crate::grants::register(host_policy::grants::Feature::Direct3d, install)
+}
+
+fn install() {
     crate::raster::register_codecs();
     BACKEND.set(Some(Backend {
         attach: |hwnd| Ok(Box::new(NativeShaderView::attach(hwnd)?)),
@@ -69,14 +73,13 @@ extern "C" fn roc_windows_register_direct3d() -> u8 {
             drop(RENDERER.with_borrow_mut(Option::take));
         },
     }));
-    0
 }
 
 /// Register the Direct3D backend on this test thread, as
-/// `Win.Features.direct3d!` does for an app.
+/// `Win.Features.direct3d` does for an app.
 #[cfg(test)]
 pub(crate) fn register_for_tests() {
-    roc_windows_register_direct3d();
+    install();
 }
 
 pub(crate) fn attach(hwnd: HWND) -> Result<Box<dyn ShaderView>> {
@@ -840,7 +843,7 @@ mod tests {
     // its request.
     #[test]
     fn a_backdrop_is_pending_only_for_a_new_size_or_new_inputs() {
-        roc_windows_register_direct3d();
+        install();
         shutdown();
         let assets = Path::new("assets");
         let light = Inputs::backdrop(assets, "glow.cso", "hue=0.5", false, 1.0);
@@ -873,7 +876,7 @@ mod tests {
     #[test]
     fn ready_tracks_unsubmitted_changes_until_poll_or_drop() {
         crate::window::register_test_class();
-        roc_windows_register_direct3d();
+        install();
         configure(false);
         shutdown();
         assert!(ready());
@@ -901,7 +904,7 @@ mod tests {
     #[test]
     fn transient_texture_toggle_back_to_committed_clears_stale_status() {
         crate::window::register_test_class();
-        roc_windows_register_direct3d();
+        install();
         shutdown();
 
         let window = crate::window::create_window("shader-toggle").unwrap();
@@ -948,7 +951,7 @@ mod tests {
     #[test]
     fn invalid_size_clears_sent_so_returning_to_prior_size_resubmits() {
         crate::window::register_test_class();
-        roc_windows_register_direct3d();
+        install();
         shutdown();
 
         let window = crate::window::create_window("shader-size").unwrap();

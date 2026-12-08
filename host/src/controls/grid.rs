@@ -320,14 +320,17 @@ thread_local! {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_grid() -> u8 {
-    FACTORY.set(Some(|| Box::new(Grid::default())));
-    0
+    crate::grants::register(host_policy::grants::Feature::Grid, install)
 }
 
-/// Enable data grids on this thread, as `Win.Features.grid!` does.
+fn install() {
+    FACTORY.set(Some(|| Box::new(Grid::default())));
+}
+
+/// Enable data grids on this thread, as `Win.Features.grid` does.
 #[cfg(test)]
 pub(crate) fn enable_for_tests() {
-    roc_windows_register_grid();
+    install();
 }
 
 pub(crate) fn mount() -> Result<Box<dyn MountedGrid>> {

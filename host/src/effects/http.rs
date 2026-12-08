@@ -31,8 +31,9 @@ thread_local! {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_http() -> u8 {
-    TRANSPORT.set(Some(Request::run));
-    0
+    crate::grants::register(host_policy::grants::Feature::Http, || {
+        TRANSPORT.set(Some(Request::run));
+    })
 }
 
 pub(super) fn transport() -> Option<Transport> {
@@ -614,6 +615,18 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn registering_http_from_a_worker_thread_is_refused_and_changes_nothing() {
+        let (code, transport) = thread::spawn(|| {
+            crate::abi::register_thread_role(crate::abi::ThreadRole::Worker);
+            (roc_windows_register_http(), transport().is_some())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(code, crate::grants::WRONG_CONTEXT);
+        assert!(!transport);
+    }
 
     /// Accept the next connection, failing after 5 seconds instead of
     /// hanging when the request never arrives.

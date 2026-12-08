@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn effects_dispatch_round_trips_all_six_folder_write_kinds() {
         use crate::Event;
-        use crate::effects::{Effects, roc_windows_register_files};
+        use crate::effects::{Effects, register_files_for_tests};
         use crate::wire::Declarations;
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
@@ -1140,7 +1140,7 @@ mod tests {
             (tag, handle_count, &bytes[12..])
         }
 
-        roc_windows_register_files();
+        register_files_for_tests();
         let scratch = Scratch::new("dispatch");
         let (_, root_tokens) = files::folder_selection(Some(scratch.0.clone()));
         let root_token = root_tokens[0];

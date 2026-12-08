@@ -22,3 +22,5 @@ function, so the names lose their `!`. Replace each
 `Win.Features.<name>!` in `native` with `Win.Features.<name>`, for example
 `native = Win.Features.use([Win.Features.direct3d, Win.Features.files])`.
 App code can no longer build a registration of its own or run one.
+* Listing a feature twice in `native` now stops the app at startup with a
+message naming the entry, instead of registering it again.

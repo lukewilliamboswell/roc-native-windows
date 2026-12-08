@@ -144,14 +144,10 @@ impl App {
         let display_settings = DisplaySettings::new();
         let declarations = Declarations::decode(&Engine::declarations()?)?;
         // The startup pass: the app's registrations run here, before any
-        // effect exists and before mount, and a failed one stops startup.
-        let codes = Engine::register();
-        if let Some((entry, code)) = codes.iter().enumerate().find(|(_, code)| **code != 0) {
-            return Err(format!(
-                "Win.Features.use entry {} could not register (code {code})",
-                entry + 1
-            ));
-        }
+        // effect exists and before mount. It seals the grant table for the
+        // life of the process, and a bad or repeated registration stops
+        // startup.
+        crate::grants::startup(Engine::register)?;
         let effects = Effects::new(send, declarations.clone())?;
         let mut app = Self {
             executor: TurnExecutor::default(),

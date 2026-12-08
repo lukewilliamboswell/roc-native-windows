@@ -6,4 +6,5 @@
 //! no thread, reads no clock and owns no global. Reading registrations from
 //! Roc is its shell, in the host crate.
 
+pub mod grants;
 pub mod http;
