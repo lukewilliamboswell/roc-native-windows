@@ -1,6 +1,5 @@
 //! Host-owned handles for the Windows host: a typed heap of resources
-//! released through Roc's reference counting
-//! (`docs/internal/h0-host-owned-handles.md`).
+//! released through Roc's reference counting.
 //!
 //! The crate is a pure core: it has no Win32, starts no thread, reads no
 //! clock and owns no global. Its shell (the reserved address range, the

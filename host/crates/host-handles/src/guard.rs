@@ -8,9 +8,8 @@
 //! same host-call guard that already protects arena frees (`preempt.rs`,
 //! `try_worker_roc_dealloc`): with the depth raised, no clock preemption
 //! lands, and a stop is deferred to the outermost tail, after the retire
-//! has finished. Stage 0b chose this over making the retire one atomic step
-//! that a stop reconciles (`docs/internal/h0-host-owned-handles.md`, point
-//! 3).
+//! has finished. This avoids having to make the retire one atomic step that a
+//! stop reconciles.
 //!
 //! On the page's engine thread there are no fibers, so the guard is the
 //! identity.

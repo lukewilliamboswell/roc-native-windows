@@ -108,6 +108,7 @@ impl DeadlineHeap {
                 due.push(entry);
             }
         }
+        self.drop_cancelled_top();
         due
     }
 
@@ -192,5 +193,22 @@ mod tests {
         }
         assert_eq!(heap.len(), 1);
         assert_eq!(heap.pop_due(at(u64::MAX)), vec![Due::Timer(0)]);
+    }
+
+    #[test]
+    fn pop_due_drops_cancelled_entries_exposed_at_the_top() {
+        let mut heap = DeadlineHeap::new();
+        heap.push(at(10), token(1, 1));
+        heap.push(at(20), token(2, 1));
+        heap.push(at(30), token(3, 1));
+        // Cancelling a non-top entry leaves it lazily in the heap.
+        heap.cancel(token(2, 1));
+        assert_eq!(heap.next(), Some(at(10)));
+        // Popping the entry before it must also clear the now-exposed
+        // cancelled top so `next()` reports the next live deadline.
+        assert_eq!(heap.pop_due(at(15)), vec![token(1, 1)]);
+        assert_eq!(heap.next(), Some(at(30)));
+        assert_eq!(heap.len(), 1);
+        assert_eq!(heap.held(), 1);
     }
 }
