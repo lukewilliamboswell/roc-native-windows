@@ -155,7 +155,7 @@ still makes progress. The bind turns of newly mounted images share one
 sync, like queued answers do, so mounting R images costs a fixed number
 of syncs and O(R) bridge work.
 
-[#local-storage]
+[#storage-thread]
 === Local storage and Save As
 
 Local storage writes and removals run on one background thread. A read
