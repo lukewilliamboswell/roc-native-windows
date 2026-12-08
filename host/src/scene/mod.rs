@@ -7,6 +7,7 @@ pub(crate) mod compositor;
 pub(crate) mod fonts;
 pub(crate) mod icu;
 pub(crate) mod ime;
+pub(crate) mod input;
 pub(crate) mod popup;
 pub(crate) mod system_facts;
 
@@ -35,8 +36,9 @@ use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12, VK_HOME,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, IDC_ARROW, IDC_HAND,
@@ -44,10 +46,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
     WM_CHAR, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
     WM_EXITSIZEMOVE, WM_GETDLGCODE, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -239,6 +242,8 @@ pub(crate) struct SceneHost {
     allow_dcomp: bool,
     opaque_backdrop: Option<[u8; 3]>,
     tracking_mouse: bool,
+    /// Fractional wheel / touchpad scroll carried between messages.
+    wheel: input::WheelAccumulator,
     anim_timer_active: bool,
     start_instant: Instant,
     extended_fonts_loaded: bool,
@@ -276,6 +281,7 @@ impl SceneHost {
             allow_dcomp,
             opaque_backdrop: None,
             tracking_mouse: false,
+            wheel: input::WheelAccumulator::default(),
             anim_timer_active: false,
             start_instant: Instant::now(),
             extended_fonts_loaded: false,
@@ -835,7 +841,10 @@ impl SceneHost {
     ) -> (bool, Option<QueuedEvents>) {
         self.scene.set_now_ms(self.now_ms());
         match message {
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            // The scene window class has `CS_DBLCLKS`, so the second click
+            // of a pair arrives as `*BUTTONDBLCLK`: treat it as a press.
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK => {
                 // SAFETY: Claim keyboard focus on click so key/IME routing activates.
                 if !self.hwnd.is_null() {
                     unsafe {
@@ -844,8 +853,8 @@ impl SceneHost {
                 }
                 let (x_dip, y_dip) = self.lparam_to_dip(lparam);
                 let button = match message {
-                    WM_LBUTTONDOWN => PointerButton::Primary,
-                    WM_RBUTTONDOWN => PointerButton::Secondary,
+                    WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => PointerButton::Primary,
+                    WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => PointerButton::Secondary,
                     _ => PointerButton::Middle,
                 };
                 self.scene.pointer_down(x_dip, y_dip, button);
@@ -892,6 +901,7 @@ impl SceneHost {
             }
             WM_MOUSELEAVE => {
                 self.tracking_mouse = false;
+                self.wheel.reset();
                 self.scene.pointer_leave();
                 self.collect_scene_events();
                 let _ = self.present_if_dirty();
@@ -904,7 +914,7 @@ impl SceneHost {
                 (false, None)
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                let delta_raw = ((wparam >> 16) as i16) as f32;
+                let delta_raw = (wparam >> 16) as i16;
                 let mut pt = POINT {
                     x: (lparam & 0xFFFF) as i16 as i32,
                     y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
@@ -916,13 +926,18 @@ impl SceneHost {
                 let scale = self.scale();
                 let x_dip = pt.x as f32 / scale;
                 let y_dip = pt.y as f32 / scale;
-                let step = -(delta_raw / 120.0) * 48.0;
-                let (dx, dy) = if message == WM_MOUSEWHEEL {
-                    (0.0, step)
-                } else {
-                    (-step, 0.0)
+                let mods = current_modifiers();
+                let (axis, amount) =
+                    input::wheel_axis(message == WM_MOUSEHWHEEL, delta_raw, mods.shift);
+                let step = self.wheel.push(axis, amount, scale);
+                if step == 0.0 {
+                    return (true, None);
+                }
+                let (dx, dy) = match axis {
+                    input::WheelAxis::X => (step, 0.0),
+                    input::WheelAxis::Y => (0.0, step),
                 };
-                self.scene.scroll(x_dip, y_dip, dx, dy);
+                self.scene.wheel(x_dip, y_dip, dx, dy, mods);
                 self.collect_scene_events();
                 let _ = self.present_if_dirty();
                 let a11y = self.a11y.sync(&mut self.scene, &self.title);
@@ -985,6 +1000,16 @@ impl SceneHost {
                     return (true, a11y);
                 }
                 (false, None)
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                let Some(key) = vk_to_key(wparam as u16) else {
+                    return (false, None);
+                };
+                self.scene.key_up(key, current_modifiers());
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                // `WM_SYSKEYUP` still reaches `DefWindowProc` for Alt and F10.
+                (message == WM_KEYUP, None)
             }
             WM_CHAR => {
                 let code = wparam as u32;
@@ -1249,6 +1274,13 @@ impl SceneHost {
                         payload: if focused { "true" } else { "false" }.to_owned(),
                     });
                 }
+                SceneEvent::KeyUp { node, key, mods } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "key-up",
+                        payload: format_key_payload(&key, mods),
+                    });
+                }
                 SceneEvent::KeyDown { node, key, mods } => {
                     self.pending_wire_events.push(SceneWireEvent {
                         node: node.0 as WireKey,
@@ -1353,6 +1385,7 @@ impl SceneHost {
             | SceneEvent::HoverChange { node, .. }
             | SceneEvent::FocusChange { node, .. }
             | SceneEvent::KeyDown { node, .. }
+            | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
             | SceneEvent::Scroll { node, .. }
             | SceneEvent::A11yAction { node, .. } => *node,
@@ -1599,6 +1632,9 @@ fn vk_to_key(vk: u16) -> Option<SceneKey> {
         VK_END => Some(SceneKey::End),
         VK_PRIOR => Some(SceneKey::PageUp),
         VK_NEXT => Some(SceneKey::PageDown),
+        VK_OEM_PLUS | VK_ADD => Some(SceneKey::Character("+".to_owned())),
+        VK_OEM_MINUS | VK_SUBTRACT => Some(SceneKey::Character("-".to_owned())),
+        VK_F1..=VK_F12 => Some(SceneKey::Named(format!("F{}", vk - VK_F1 + 1))),
         // ASCII letters (`A`..=`Z`) and digits (`0`..=`9`) for shortcuts like Ctrl+A.
         0x30..=0x39 => Some(SceneKey::Character(((vk as u8) as char).to_string())),
         0x41..=0x5A => Some(SceneKey::Character(

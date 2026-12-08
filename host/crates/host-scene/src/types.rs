@@ -614,6 +614,11 @@ pub enum SceneEvent {
         key: Key,
         mods: Modifiers,
     },
+    KeyUp {
+        node: NodeId,
+        key: Key,
+        mods: Modifiers,
+    },
     TextInput {
         node: NodeId,
         text: String,

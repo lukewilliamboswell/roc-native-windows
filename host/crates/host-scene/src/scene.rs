@@ -2295,6 +2295,31 @@ impl Scene {
         });
     }
 
+    /// Dispatch a key release to the focused node (`key-up`). Releases have
+    /// no built-in behaviour; they let apps end key-held interactions.
+    pub fn key_up(&mut self, key: Key, mods: Modifiers) {
+        if !self.input_open() {
+            return;
+        }
+        let Some(focused) = self.focused else {
+            return;
+        };
+        if !self.is_live_in_tree(focused)
+            || !self
+                .nodes
+                .get(&focused)
+                .is_some_and(SceneNode::is_focus_eligible)
+        {
+            self.reconcile_input_state();
+            return;
+        }
+        self.events.push(SceneEvent::KeyUp {
+            node: focused,
+            key,
+            mods,
+        });
+    }
+
     /// Dispatch committed character/text input (e.g. `WM_CHAR`) to the focused text edit.
     pub fn text_input(&mut self, text: &str) {
         if !self.input_open() || text.is_empty() {
@@ -2544,7 +2569,15 @@ impl Scene {
         ))
     }
 
-    /// Dispatch a wheel / trackpad scroll delta at logical DIP point `(x_dip, y_dip)`.
+    /// Dispatch a normalized wheel / touchpad scroll of `(dx_dip, dy_dip)` at
+    /// logical DIP point `(x_dip, y_dip)`. The shell has already applied
+    /// `Shift` to swap axes.
+    pub fn wheel(&mut self, x_dip: f32, y_dip: f32, dx_dip: f32, dy_dip: f32, _mods: Modifiers) {
+        self.scroll(x_dip, y_dip, dx_dip, dy_dip);
+    }
+
+    /// Scroll the nearest `prim-scroll` ancestor of the node under the
+    /// pointer by `(delta_x, delta_y)` DIPs.
     pub fn scroll(&mut self, x_dip: f32, y_dip: f32, delta_x: f32, delta_y: f32) {
         if !self.input_open() {
             return;

@@ -2853,10 +2853,13 @@ pub(crate) unsafe extern "system" fn window_proc(
                 return 0;
             }
             WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
             | WM_LBUTTONUP
             | WM_RBUTTONDOWN
+            | WM_RBUTTONDBLCLK
             | WM_RBUTTONUP
             | WM_MBUTTONDOWN
+            | WM_MBUTTONDBLCLK
             | WM_MBUTTONUP
             | WM_MOUSEMOVE
             | WM_MOUSELEAVE
@@ -2865,6 +2868,8 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_CAPTURECHANGED
             | WM_KEYDOWN
             | WM_SYSKEYDOWN
+            | WM_KEYUP
+            | WM_SYSKEYUP
             | WM_CHAR
             | WM_IME_STARTCOMPOSITION
             | WM_IME_COMPOSITION

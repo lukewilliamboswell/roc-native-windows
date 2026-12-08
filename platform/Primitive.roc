@@ -347,6 +347,7 @@ Primitive := [].{
 		on_hover_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_key_up : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
 		on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(A11yActionEvent, A11yActionDecodeError)))] ?? NoHandler,
 	}
 
@@ -1161,9 +1162,13 @@ input_attrs = |input| {
 		NoHandler => with_focus
 		Handle(handler) => with_focus.append(Engine.on("key-down", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_key(p))))
 	}
-	match input.on_a11y_action {
+	with_key_up = match input.on_key_up {
 		NoHandler => with_key
-		Handle(handler) => with_key.append(Engine.on("a11y-action", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_a11y_action(p))))
+		Handle(handler) => with_key.append(Engine.on("key-up", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_key(p))))
+	}
+	match input.on_a11y_action {
+		NoHandler => with_key_up
+		Handle(handler) => with_key_up.append(Engine.on("a11y-action", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_a11y_action(p))))
 	}
 }
 
@@ -1411,6 +1416,7 @@ expect {
 								capture_pointer: CaptureOnPress,
 								on_pointer_down: Handle(on_ptr),
 								on_key_down: Handle(on_key),
+								on_key_up: Handle(on_key),
 								on_a11y_action: Handle(on_a11y),
 							},
 							extra_attrs: [Engine.attr("spec-kind", "demo")],

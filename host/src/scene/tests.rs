@@ -1696,3 +1696,53 @@ fn compositor_rasterizes_only_damaged_pixels_after_the_first_frame() {
     assert!(raster > 0 && raster <= 24 * 24, "{partial}");
     assert!(!scene.damage().is_dirty());
 }
+
+#[test]
+fn double_clicks_and_key_releases_reach_the_scene() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_OEM_PLUS};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
+
+    let mut host = SceneHost::new(null_mut(), false, "Input");
+    let button = NodeId(2);
+    {
+        let s = host.scene_mut();
+        let root = NodeId(1);
+        s.create_node(root, NodeKind::Box);
+        s.set_attr(root, "layout-w", "200");
+        s.set_attr(root, "layout-h", "100");
+        s.create_node(button, NodeKind::Box);
+        s.set_attr(button, "layout-w", "120");
+        s.set_attr(button, "layout-h", "36");
+        s.set_attr(button, "focusable", "true");
+        s.set_children(root, &[button]);
+        s.set_root(Some(root));
+        s.layout(200.0, 100.0, 1.0);
+    }
+    let at = (10 | (10 << 16)) as LPARAM;
+    host.handle_message(WM_LBUTTONDOWN, 1, at);
+    host.handle_message(WM_LBUTTONUP, 0, at);
+    // The second press of a double click arrives as `WM_LBUTTONDBLCLK`.
+    host.handle_message(WM_LBUTTONDBLCLK, 1, at);
+    host.handle_message(WM_LBUTTONUP, 0, at);
+    let clicks = host
+        .drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "click")
+        .count();
+    assert_eq!(clicks, 2);
+
+    assert_eq!(host.scene().focused(), Some(button));
+    let (handled, _) = host.handle_message(WM_KEYUP, usize::from(VK_F5), 0);
+    assert!(handled);
+    host.handle_message(WM_KEYUP, usize::from(VK_OEM_PLUS), 0);
+    let ups: Vec<String> = host
+        .drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "key-up")
+        // Modifiers come from the live keyboard state; check the key only.
+        .filter_map(|e| e.payload.split_once('|').map(|(key, _)| key.to_owned()))
+        .collect();
+    assert_eq!(ups, ["F5", "+"]);
+}
