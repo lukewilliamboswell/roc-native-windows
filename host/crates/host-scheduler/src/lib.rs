@@ -16,6 +16,10 @@
 //! - [`reap`]: the reaper, which tears a stopped job down off the UI thread
 //!   and off the job's worker thread.
 //!
+//! [`stream`] is a streaming task's delivery queue: the bounded buffer of
+//! updates a job emitted and the page has not read, and the producer's wait
+//! when it is full. Its model is `models/stream_delivery.qnt`.
+//!
 //! The types here are the contract only. The model is
 //! `models/worker_scheduler.qnt`; its action names are the names of this
 //! crate's public transitions.
@@ -23,6 +27,9 @@
 pub mod directive;
 pub mod reap;
 pub mod scheduler;
+pub mod stream;
+#[cfg(test)]
+mod stream_model;
 #[cfg(test)]
 mod wait_model;
 
