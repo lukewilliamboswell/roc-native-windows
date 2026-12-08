@@ -5,5 +5,11 @@ edition = "2024"
 publish = false
 description = "Worker admission, waiting and eviction for the Windows host: a pure core with no Win32"
 
+# `test-support` exposes the scheduler's test-only queries (invariant checks,
+# per-job lookups) to the host crate's own tests. Only the host's
+# dev-dependency turns it on; nothing that ships builds it.
+[features]
+test-support = []
+
 [dev-dependencies]
 proptest = { workspace = true }

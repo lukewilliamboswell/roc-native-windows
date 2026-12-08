@@ -143,7 +143,7 @@ impl CoordInner {
         live.attempt_gen = attempt_gen;
         live.started_at = work::ticks();
         live.reserved_bytes = admitted.ask;
-        live.wait = admitted.wait;
+        live.wait = admitted.wait.into();
         live.hit_own_limit = false;
         live.attempt = AttemptState::Dispatching {
             attempt_gen,
@@ -689,7 +689,7 @@ fn handle_attempt_complete(
 
         inner.update_gauges();
         if observe::on() {
-            budget_row = Some(inner.scheduler.capacity().to_observe_record(ended));
+            budget_row = Some(scheduler::observe_record(inner.scheduler.capacity(), ended));
         }
     }
 
@@ -1086,9 +1086,10 @@ impl WorkerCoordinator {
             let cap = self.capacity();
             if self.last_observed_budget != Some(cap) {
                 self.last_observed_budget = Some(cap);
-                observe::emit(observe::Record::WorkerBudget(
-                    cap.to_observe_record(work::ticks()),
-                ));
+                observe::emit(observe::Record::WorkerBudget(scheduler::observe_record(
+                    cap,
+                    work::ticks(),
+                )));
             }
         }
 

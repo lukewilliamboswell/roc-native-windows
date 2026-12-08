@@ -314,6 +314,7 @@ dependencies = [
  "host-handles",
  "host-net",
  "host-policy",
+ "host-scheduler",
  "host-spec-io",
  "proptest",
  "windows",

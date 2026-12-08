@@ -1,10 +1,11 @@
 //! Worker job scheduling for the Windows host.
 //!
-//! This crate will hold admission, the active, waiting and ready jobs,
-//! re-admission, eviction and fairness. It is a pure core: it has no Win32,
-//! starts no thread, reads no clock and owns no global. Its shell (the
-//! low-memory notification and the observatory adapter) is in the host crate.
-//! Workstream W moves `scheduler.rs` here unchanged first, then redesigns it.
+//! This crate holds admission, memory, eviction and slices ([`scheduler`],
+//! moved here unchanged from the host crate's `effects/scheduler.rs`), and
+//! will hold the active, waiting and ready jobs, re-admission and fairness.
+//! It is a pure core: it has no Win32, starts no thread, reads no clock and
+//! owns no global. Its shell (the low-memory notification and the
+//! observatory adapter) is in the host crate's `effects/scheduler.rs`.
 //!
 //! Stage 0b fixed the seams this crate shares with the rest of the host
 //! (`docs/internal/w0-workers-that-wait.md`, "The four interfaces"):
@@ -20,6 +21,7 @@
 
 pub mod directive;
 pub mod reap;
+pub mod scheduler;
 
 /// A worker request, by the engine's effect id. A request outlives its
 /// attempts: an unmarked job that is evicted runs again under the same id.
