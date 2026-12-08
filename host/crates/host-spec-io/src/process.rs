@@ -30,7 +30,7 @@
 
 use crate::bytes::preview;
 use crate::codes::{Mismatch, SimFailure, Unit};
-use crate::fixture::{ArgsRule, Line, ProcEvent, ProcessFixture, RunScript, StartOutcome};
+use crate::fixture::{ArgsRule, Line, ProcEvent, ProcessFixture, RunScript, SimArg, StartOutcome};
 use host_cmd::{Consumer, Pipes, Stderr, Stream, Taken};
 use host_net::io::IoFailure;
 use std::collections::BTreeMap;
@@ -61,7 +61,9 @@ impl std::fmt::Display for Program {
 #[derive(Clone, Copy, Debug)]
 pub struct Launch<'a> {
     pub program: &'a Program,
-    pub args: &'a [String],
+    /// Packaged and held files by alias and name, which every machine
+    /// agrees on, not by their real paths.
+    pub args: &'a [SimArg],
     pub stderr: Stderr,
     /// `spawn!` streams; `output!` collects.
     pub consumer: Consumer,
@@ -170,11 +172,11 @@ impl Programs {
     }
 }
 
-fn args_differ(expected: &[String], got: &[String]) -> Option<String> {
+fn args_differ(expected: &[SimArg], got: &[SimArg]) -> Option<String> {
     for (i, (want, have)) in expected.iter().zip(got).enumerate() {
         if want != have {
             return Some(format!(
-                "argument {} is {have:?}; the fixture expects {want:?}",
+                "argument {} is {have}; the fixture expects {want}",
                 i + 1
             ));
         }
@@ -637,7 +639,7 @@ mod tests {
         stderr: Stderr,
         capacity: usize,
     ) -> Result<SimProcess, LaunchFailure> {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<SimArg> = args.iter().map(|&s| s.into()).collect();
         p.launch(
             &Granted,
             Launch {
@@ -705,6 +707,34 @@ mod tests {
         );
         assert!(spawn(&mut p, &["x"], Stderr::Pipe, 8).is_err());
         assert!(spawn(&mut p, &["anything"], Stderr::Pipe, 8).is_ok());
+    }
+
+    #[test]
+    fn packaged_and_held_files_are_matched_by_alias_and_name() {
+        let mut p = programs("process\narg text \"-File\"\narg asset \"script\"\nexit 0");
+        let launch = |p: &mut Programs, args: &[SimArg]| {
+            p.launch(
+                &Granted,
+                Launch {
+                    program: &Program::Named("tool".into()),
+                    args,
+                    stderr: Stderr::Pipe,
+                    consumer: Consumer::Stream { capacity: 8 },
+                },
+                0,
+            )
+        };
+        let LaunchFailure::Sim(SimFailure::Mismatch(m)) =
+            launch(&mut p, &["-File".into(), SimArg::File("script".into())]).unwrap_err()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            m.detail,
+            "argument 2 is (file \"script\"); the fixture expects (asset \"script\")"
+        );
+        let mut p = programs("process\narg text \"-File\"\narg asset \"script\"\nexit 0");
+        assert!(launch(&mut p, &["-File".into(), SimArg::Asset("script".into())]).is_ok());
     }
 
     #[test]

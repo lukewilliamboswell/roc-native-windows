@@ -4,7 +4,7 @@
 //! its limit exactly, and process fixtures survive a write and a read.
 
 use host_cmd::{Consumer, Stderr, Stream};
-use host_spec_io::fixture::{ArgsRule, Line, ProcEvent, ProcessFixture, RunScript};
+use host_spec_io::fixture::{ArgsRule, Line, ProcEvent, ProcessFixture, RunScript, SimArg};
 use host_spec_io::process::{
     CmdAdmitted, Exit, Launch, Output, ProcAnswer, Program, Programs, SimProcess, Until,
 };
@@ -209,7 +209,12 @@ proptest! {
             runs: runs.iter().map(|(steps, code, args)| {
                 let mut r = run(steps, *code);
                 r.line = 0;
-                r.args = ArgsRule::Exactly(args.clone());
+                // Text, packaged and held arguments, by the index's remainder.
+                r.args = ArgsRule::Exactly(args.iter().enumerate().map(|(i, a)| match i % 3 {
+                    0 => SimArg::Text(a.clone()),
+                    1 => SimArg::Asset(a.clone()),
+                    _ => SimArg::File(a.clone()),
+                }).collect());
                 r
             }).collect(),
         };

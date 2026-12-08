@@ -24,7 +24,8 @@
 //! the run that recorded them.
 
 use crate::fixture::{
-    ConnectOutcome, ConnectionScript, JobInputs, Line, NetEvent, ProcEvent, RunScript, TlsOutcome,
+    ArgsRule, ConnectOutcome, ConnectionScript, JobInputs, Line, NetEvent, ProcEvent, RunScript,
+    SimArg, StartOutcome, TlsOutcome,
 };
 use host_net::io::EndKind;
 
@@ -152,10 +153,18 @@ pub struct RunRecorder {
 
 impl RunRecorder {
     /// A run started with these arguments.
-    pub fn new(args: &[String]) -> Self {
+    pub fn new(args: &[SimArg]) -> Self {
         let mut script = RunScript::new(0);
-        script.args = crate::fixture::ArgsRule::Exactly(args.to_vec());
+        script.args = ArgsRule::Exactly(args.to_vec());
         RunRecorder { script }
+    }
+
+    /// A launch with these arguments that failed to start.
+    pub fn failed(args: &[SimArg], start: StartOutcome) -> RunScript {
+        let mut script = RunScript::new(0);
+        script.args = ArgsRule::Exactly(args.to_vec());
+        script.start = start;
+        script
     }
 
     fn push(&mut self, event: ProcEvent) {
@@ -297,7 +306,10 @@ mod tests {
         run.stdin(b"b");
         run.stdin_closed();
         let fixture = ProcessFixture {
-            runs: vec![run.exit(2)],
+            runs: vec![
+                run.exit(2),
+                RunRecorder::failed(&[SimArg::Asset("x".into())], StartOutcome::NotFound),
+            ],
         };
         let mut again = ProcessFixture::parse(&fixture.to_text()).unwrap();
         again.forget_lines();

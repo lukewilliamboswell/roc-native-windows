@@ -47,6 +47,8 @@
 //! start ok                   # optional: ok (default), not-found, too-many,
 //!                            #   unavailable <code>
 //! arg text "--verbose"       # optional: the arguments must be exactly these
+//! arg asset "script"         #   (`arg_asset`, by catalog alias)
+//! arg file "notes.txt"       #   (`arg_file`, by the file's name)
 //! no-args                    #   or exactly none; with neither, any arguments
 //! stdout text "line 1\n"     # the child writes to stdout
 //! stderr text "warn\n"       # ... or to stderr
@@ -551,11 +553,53 @@ pub enum StartOutcome {
     Unavailable(u32),
 }
 
+/// One argument as the app gave it, in the form a fixture can name on any
+/// machine: a packaged file by its catalog alias and a held file by its
+/// name, not by the real paths the child would get.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SimArg {
+    /// `args`: exactly this text. `arg text "..."`.
+    Text(String),
+    /// `arg_asset`: a packaged file, by catalog alias. `arg asset "..."`.
+    Asset(String),
+    /// `arg_file`: a file the job holds, by its name (the last part of its
+    /// path). `arg file "..."`.
+    File(String),
+}
+
+impl SimArg {
+    fn to_fact(&self) -> String {
+        let (kind, value) = match self {
+            SimArg::Text(text) => return format!("arg {}", bytes::encode_text(text.as_bytes())),
+            SimArg::Asset(alias) => ("asset", alias),
+            SimArg::File(name) => ("file", name),
+        };
+        let quoted = bytes::encode_text(value.as_bytes());
+        format!("arg {kind} {}", &quoted["text ".len()..])
+    }
+}
+
+impl From<&str> for SimArg {
+    fn from(text: &str) -> Self {
+        SimArg::Text(text.to_owned())
+    }
+}
+
+impl fmt::Display for SimArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SimArg::Text(text) => write!(f, "{text:?}"),
+            SimArg::Asset(alias) => write!(f, "(asset {alias:?})"),
+            SimArg::File(name) => write!(f, "(file {name:?})"),
+        }
+    }
+}
+
 /// Which arguments a run accepts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArgsRule {
     Any,
-    Exactly(Vec<String>),
+    Exactly(Vec<SimArg>),
 }
 
 /// One step of a run's script.
@@ -738,7 +782,8 @@ impl ProcessFixture {
                 ArgsRule::Exactly(list) if list.is_empty() => out.push_str("no-args\n"),
                 ArgsRule::Exactly(list) => {
                     for arg in list {
-                        out.push_str(&format!("arg {}\n", bytes::encode_text(arg.as_bytes())));
+                        out.push_str(&arg.to_fact());
+                        out.push('\n');
                     }
                 }
             }
@@ -758,12 +803,25 @@ impl ProcessFixture {
     }
 }
 
-fn arg_text(line: usize, field: &str) -> Result<String, FixtureError> {
-    if !field.starts_with("text") {
-        return problem(line, "write an argument as text \"...\"");
-    }
-    String::from_utf8(byte_field(line, field)?)
-        .or_else(|_| problem(line, "an argument is UTF-8 text"))
+fn arg_text(line: usize, field: &str) -> Result<SimArg, FixtureError> {
+    let (kind, rest) = split(field);
+    let quoted = match kind {
+        "text" => field.to_owned(),
+        "asset" | "file" if rest.starts_with('"') => format!("text {rest}"),
+        _ => {
+            return problem(
+                line,
+                "write an argument as text \"...\", asset \"alias\" or file \"name\"",
+            );
+        }
+    };
+    let text = String::from_utf8(byte_field(line, &quoted)?)
+        .or_else(|_| problem(line, "an argument is UTF-8 text"))?;
+    Ok(match kind {
+        "text" => SimArg::Text(text),
+        "asset" => SimArg::Asset(text),
+        _ => SimArg::File(text),
+    })
 }
 
 // --------------------------------------------------------- job-inputs ----
@@ -943,6 +1001,8 @@ connect refused after 30
 process
 arg text "--name"
 arg text "a b"
+arg asset "script"
+arg file "notes.txt"
 stdout text "one\n"
 wait 100
 stderr hex ff
@@ -956,7 +1016,12 @@ start not-found
         let f = ProcessFixture::parse(text).unwrap();
         assert_eq!(
             f.runs[0].args,
-            ArgsRule::Exactly(vec!["--name".into(), "a b".into()])
+            ArgsRule::Exactly(vec![
+                "--name".into(),
+                "a b".into(),
+                SimArg::Asset("script".into()),
+                SimArg::File("notes.txt".into()),
+            ])
         );
         assert!(f.runs[0].reads_input());
         assert_eq!(f.runs[0].events.last().unwrap().event, ProcEvent::Exit(3));
@@ -976,6 +1041,8 @@ start not-found
         assert!(bad("no-args\narg text \"a\"").contains("not both"));
         assert!(bad("stdout text \"a\"\narg text \"a\"").contains("before the run's output"));
         assert!(bad("arg hex 00").contains("as text"));
+        assert!(bad("arg asset script").contains("asset \"alias\""));
+        assert!(bad("arg path \"a\"").contains("file \"name\""));
         assert!(bad("stdin-closed\nstdin text \"a\"").contains("no input follows"));
         assert!(bad("exit nine").contains("exit code"));
     }

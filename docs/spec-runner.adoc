@@ -389,7 +389,10 @@ start not-found
 
 Each `process` block serves the next launch, in order. With `arg` lines
 the app must pass exactly those arguments. `no-args` requires none, and
-with neither, any arguments are accepted. `start` may be `not-found`,
+with neither, any arguments are accepted. `arg text "..."` is an argument
+from `args`. `arg asset "alias"` is an `arg_asset`, by its catalog alias,
+and `arg file "name"` is an `arg_file`, by the file's name. The real paths
+differ from machine to machine, so a fixture names them this way. `start` may be `not-found`,
 `too-many` or `unavailable CODE`.
 
 `stdout` and `stderr` write output, and `wait` pauses the child in
