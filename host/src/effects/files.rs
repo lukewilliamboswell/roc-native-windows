@@ -373,16 +373,35 @@ pub(super) fn resolve(token: u64) -> Result<Entry> {
 
 /// Mint a job's own handle for `owner`, an attempt. At a cap,
 /// `Err(pending)`: whether retired slots on their way to the reaper will
-/// make room for it, so the job may wait (H7).
+/// make room for it, so the job may wait (H7). Coordinates with `RESERVED`
+/// so workers cannot steal slots promised to page mints or folder writes.
 pub(super) fn mint_job(owner: Owner) -> std::result::Result<Token, bool> {
-    TABLE
+    mint_job_in(&TABLE, &RESERVED, handle_limit(), owner)
+}
+
+fn mint_job_in(
+    table: &KindTable<FileRes>,
+    reserved_lock: &Mutex<usize>,
+    limit: usize,
+    owner: Owner,
+) -> std::result::Result<Token, bool> {
+    let reserved = reserved_lock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let counts = table.counts();
+    if (counts.resources as usize).saturating_add(*reserved) >= limit {
+        return Err(counts.retired > 0);
+    }
+    table
         .mint(owner, FileRes::Job)
         .map_err(|Refused::AtCap { pending, .. }| pending)
 }
 
 /// Whether `owner` may take `adding` more file handles now.
 pub(super) fn has_room(owner: Owner, adding: usize) -> bool {
-    u32::try_from(adding).is_ok_and(|adding| TABLE.has_room(owner, adding))
+    let reserved = reserved();
+    adding <= room(*reserved)
+        && u32::try_from(adding).is_ok_and(|adding| TABLE.has_room(owner, adding))
 }
 
 pub(super) struct Selection {
@@ -450,13 +469,20 @@ pub(super) fn reserve_handle() -> Option<HandleReservation> {
 }
 
 impl HandleReservation {
-    pub(super) fn mint(mut self, entry: Entry, record: &mut Vec<u8>) -> u64 {
+    pub(super) fn mint(mut self, entry: Entry, record: &mut Vec<u8>) -> Option<u64> {
         let mut reserved = reserved();
         debug_assert!(self.active && *reserved > 0);
         self.active = false;
         *reserved -= 1;
+        let start_len = record.len();
         entry.encode(record);
-        mint_page(entry)
+        match mint_page(entry) {
+            Some(token) => Some(token),
+            None => {
+                record.truncate(start_len);
+                None
+            }
+        }
     }
 }
 
@@ -493,27 +519,49 @@ pub(super) fn selection_record(selection: Selection) -> Option<(Vec<u8>, Vec<u64
     Some((record, handles))
 }
 
-/// Mint `entry` as a page file. The caller holds `RESERVED` and has seen
-/// room for it: page files leave the table only through the reaper, so
-/// the room cannot shrink meanwhile.
-fn mint_page(entry: Entry) -> u64 {
-    match TABLE.mint(Owner::Page, FileRes::File(entry)) {
-        Ok(token) => token.0,
-        Err(Refused::AtCap { .. }) => unreachable!("page file minted past checked room"),
-    }
+/// Mint `entry` as a page file, returning `None` if the table is at its cap.
+fn mint_page_in(table: &KindTable<FileRes>, entry: Entry) -> Option<u64> {
+    table
+        .mint(Owner::Page, FileRes::File(entry))
+        .ok()
+        .map(|token| token.0)
 }
 
-pub(super) fn mint_entries(entries: Vec<Entry>, record: &mut Vec<u8>) -> Option<Vec<u64>> {
-    let reserved = reserved();
-    if entries.len() > room(*reserved) {
+fn mint_page(entry: Entry) -> Option<u64> {
+    mint_page_in(&TABLE, entry)
+}
+
+fn mint_entries_in(
+    table: &KindTable<FileRes>,
+    reserved_lock: &Mutex<usize>,
+    limit: usize,
+    entries: Vec<Entry>,
+    record: &mut Vec<u8>,
+) -> Option<Vec<u64>> {
+    let reserved = reserved_lock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let open = table.counts().resources as usize;
+    if entries.len() > limit.saturating_sub(open + *reserved) {
         return None;
     }
+    let start_len = record.len();
     let mut handles = Vec::with_capacity(entries.len());
     for entry in entries {
         entry.encode(record);
-        handles.push(mint_page(entry));
+        let Some(token) = mint_page_in(table, entry) else {
+            record.truncate(start_len);
+            drop(reserved);
+            discard_entries(handles);
+            return None;
+        };
+        handles.push(token);
     }
     Some(handles)
+}
+
+pub(super) fn mint_entries(entries: Vec<Entry>, record: &mut Vec<u8>) -> Option<Vec<u64>> {
+    mint_entries_in(&TABLE, &RESERVED, handle_limit(), entries, record)
 }
 
 pub(super) fn folder_selection(path: Option<PathBuf>) -> (Vec<u8>, Vec<u64>) {
@@ -886,5 +934,48 @@ mod tests {
         let directory = TestDirectory::new();
         assert!(Entry::new(directory.0.clone()).is_err());
         assert!(Entry::open_picked(&directory.0).is_err());
+    }
+
+    #[test]
+    fn mint_page_and_mint_job_coordinate_without_panicking_at_cap() {
+        use host_handles::memory::NoMemory;
+        use host_handles::slot::{AttemptKey, RequestKey};
+
+        let table = Arc::new(KindTable::new(
+            KindSpec {
+                kind: Kind(251),
+                global_cap: 3,
+                per_owner_cap: 3,
+                sharing: Sharing::Shared,
+                resource_byte_cap: 0,
+            },
+            Arc::new(NoMemory),
+        ));
+        let reserved = Arc::new(Mutex::new(0usize));
+        let entry = Entry::temporary("a.txt", "text/plain", b"hi").unwrap();
+        let owner = Owner::Attempt(AttemptKey {
+            request: RequestKey(1),
+            generation: 1,
+        });
+
+        // Reserve 1 slot out of 3: workers can only take 2, never the reserved slot.
+        *reserved.lock().unwrap() = 1;
+        assert!(mint_job_in(&table, &reserved, 3, owner).is_ok());
+        assert!(mint_job_in(&table, &reserved, 3, owner).is_ok());
+        assert_eq!(mint_job_in(&table, &reserved, 3, owner), Err(false));
+
+        // Releasing the reservation lets the page take its promised slot cleanly.
+        *reserved.lock().unwrap() = 0;
+        let mut record = Vec::new();
+        let minted = mint_entries_in(&table, &reserved, 3, vec![entry.clone()], &mut record);
+        assert_eq!(minted.as_ref().map(Vec::len), Some(1));
+        assert!(!record.is_empty());
+
+        // Even if `limit` exceeds the table's actual `global_cap`, hitting
+        // `Refused::AtCap` returns `None` and rolls back `record` instead of panicking.
+        let mut rolled_back = b"prefix".to_vec();
+        let refused = mint_entries_in(&table, &reserved, 10, vec![entry], &mut rolled_back);
+        assert!(refused.is_none());
+        assert_eq!(rolled_back, b"prefix");
     }
 }

@@ -1148,9 +1148,15 @@ impl Effects {
                         reservation,
                     } => {
                         let mut body = Vec::new();
-                        let token = reservation.mint(entry, &mut body);
-                        let record = service_answer(true, tag, 1, &body);
-                        let _ = self.send_files(EFFECT_NODE, id, record, vec![token]);
+                        if let Some(token) = reservation.mint(entry, &mut body) {
+                            let record = service_answer(true, tag, 1, &body);
+                            let _ = self.send_files(EFFECT_NODE, id, record, vec![token]);
+                        } else {
+                            self.answer(
+                                id,
+                                folder_write::error(tag + 1, folder_write::WriteError::Unavailable),
+                            );
+                        }
                     }
                 }
             }
@@ -1208,17 +1214,14 @@ impl Effects {
         let mut body = (answered.len() as u32).to_le_bytes().to_vec();
         // Retires every handle so far if the answer cannot be delivered.
         let mut tokens = FileHandles(Vec::with_capacity(answered.len()));
-        let mut rest = answered.into_iter();
-        while let Some(item) = rest.next() {
+        for item in answered {
             match item {
-                workers::Answered::Handle(token) => tokens.0.push(token),
+                workers::Answered::Handle(handle) => tokens.0.push(handle.into_token()),
                 workers::Answered::File(entry) => {
                     let Some(minted) = files::mint_entries(vec![entry], &mut body) else {
-                        tokens.0.extend(rest.filter_map(|item| match item {
-                            workers::Answered::Handle(token) => Some(token),
-                            workers::Answered::File(_) => None,
-                        }));
                         drop(tokens);
+                        // Any remaining `Answered::Handle` items in `answered` are
+                        // retired automatically when the iterator drops here.
                         self.answer(id, service_answer(true, 11, 0, &[2]));
                         return;
                     };
