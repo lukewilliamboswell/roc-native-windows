@@ -3,7 +3,6 @@ use super::{APP, App};
 use crate::surface_input::{
     self, CAPTURE, Packet, PacketPayload, Phase, Queue, Target, ZoneSample, native,
 };
-use crate::view::Control;
 use crate::wire::Key;
 use crate::{Event, Result};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -354,31 +353,23 @@ impl App {
     }
 
     pub(super) fn spec_key(&mut self, key: Key, name: &str) -> Result<()> {
-        let &(code, _) = KEYS
+        let &(_, _) = KEYS
             .iter()
             .find(|(_, key_name)| *key_name == name)
             .ok_or("unsupported navigation key")?;
-        let hwnd = self
-            .input_handle(key)
-            .ok_or("key input needs a mounted control")?;
-        let surface = self.surface.active()?;
-        let kind = surface.kind(key);
-        if kind == Control::Slider {
-            if surface.spec_disabled(&self.tree, key)? {
+        if matches!(
+            &self.tree.node(key).kind,
+            crate::wire::Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+        ) {
+            if self.surface.active()?.spec_disabled(&self.tree, key)? {
                 return Err("control is disabled".into());
             }
-            // SAFETY: The live slider handles standard keyboard messages.
-            unsafe {
-                SendMessageW(hwnd, WM_KEYDOWN, usize::from(code), 1);
-                SendMessageW(
-                    hwnd,
-                    WM_KEYUP,
-                    usize::from(code),
-                    (1 | (3u32 << 30)) as isize,
-                );
-            }
-            return self.slider_changed(hwnd);
+            let target = crate::view::spec_scene_key_target(&self.tree, key).unwrap_or(key);
+            return self.deliver_control_event(target, "key-down", format!("{name}|"));
         }
+        let _hwnd = self
+            .input_handle(key)
+            .ok_or("key input needs a mounted control")?;
         if self.input_target(key, Phase::KeyDown).is_none()
             && self.input_target(key, Phase::KeyUp).is_none()
         {

@@ -1048,7 +1048,7 @@ fn subtree_revisions_follow_changes_below_a_node() {
     let mut build = Commands::new();
     build
         .element(1, 0, 0, "ui-list-view")
-        .element(2, 0, 0, "ui-slider");
+        .element(2, 0, 0, "ui-text-field");
     for row in 0..10 {
         build
             .element(10 + row, 1, 0, "ui-list-row")

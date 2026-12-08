@@ -658,8 +658,9 @@ mod tests {
                 .element(10, 3, 0, "ui-vstack")
                 .element(11, 10, 0, "ui-button")
                 .text(12, 11, 0, "Primary")
-                .element(13, 10, 0, "ui-divider")
-                .attr(13, "orientation", Some("horizontal"))
+                .element(13, 10, 0, "prim-box")
+                .attr(13, "spec-kind", Some("divider"))
+                .attr(13, "height", Some("1"))
                 .element(20, 3, 0, "ui-grid")
                 .attr(20, "columns", Some("fixed:2"))
                 .element(21, 20, 0, "ui-panel")
@@ -768,7 +769,7 @@ mod tests {
                 .element(20, 3, 0, "ui-vstack")
                 .element(21, 20, 0, "ui-button")
                 .text(22, 21, 0, "Secondary action")
-                .element(24, 20, 0, "ui-checkbox")
+                .element(24, 20, 0, "ui-text")
                 .text(25, 24, 0, "Secondary option");
         });
         host.resync();

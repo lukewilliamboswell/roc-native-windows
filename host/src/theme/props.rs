@@ -55,28 +55,16 @@ pub(crate) fn clear_props(hwnd: HWND) {
     TREE_GLYPHS.with(|map| {
         map.borrow_mut().remove(&key);
     });
-    CHECK_COLORS.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
     FIELD_STATES.with(|map| {
         map.borrow_mut().remove(&key);
     });
     MENU_CHEVRONS.with(|set| {
         set.borrow_mut().remove(&key);
     });
-    ICON_BUTTONS.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
-    SWITCHES.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
     SELECTIONS.with(|map| {
         map.borrow_mut().remove(&key);
     });
     BUTTONS.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
-    RANGES.with(|map| {
         map.borrow_mut().remove(&key);
     });
     // SAFETY: RemovePropW tolerates absent properties on live HWNDs.
@@ -185,17 +173,6 @@ pub(super) fn inherited_colors(hwnd: HWND) -> Option<Colors> {
     colors(hwnd).or_else(|| colors(unsafe { GetParent(hwnd) }))
 }
 
-/// The accent fill and outline a toggle switch paints with, plus how it
-/// lays out. Contrast themes take system colors at paint time.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Switch {
-    pub(super) on: COLORREF,
-    pub(super) off: COLORREF,
-    pub(super) high_contrast: bool,
-    pub(super) rtl: bool,
-    pub(super) square: bool,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ButtonConfig {
     button: Option<ButtonPalette>,
@@ -204,44 +181,10 @@ struct ButtonConfig {
 }
 
 thread_local! {
-    static SWITCHES: std::cell::RefCell<std::collections::HashMap<usize, Switch>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
     static SELECTIONS: std::cell::RefCell<std::collections::HashMap<usize, Selection>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     static BUTTONS: std::cell::RefCell<std::collections::HashMap<usize, ButtonConfig>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    static RANGES: std::cell::RefCell<std::collections::HashMap<usize, RangeColors>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Mark a check box as a toggle switch and record its colors for the
-/// background it sits on.
-pub(crate) fn set_switch(hwnd: HWND, palette: &Palette, background: COLORREF) {
-    let colors = palette.switch(background);
-    let next = Switch {
-        on: colors.on,
-        off: colors.off,
-        high_contrast: palette.high_contrast(),
-        rtl: palette.rtl(),
-        square: palette.square_corners(),
-    };
-    let changed = SWITCHES.with(|map| {
-        let mut map = map.borrow_mut();
-        if map.get(&(hwnd as usize)) == Some(&next) {
-            false
-        } else {
-            map.insert(hwnd as usize, next);
-            true
-        }
-    });
-    if changed {
-        motion::cleanup(hwnd);
-        crate::native::invalidate(hwnd, false);
-    }
-}
-
-pub(super) fn switch_colors(hwnd: HWND) -> Option<Switch> {
-    SWITCHES.with(|map| map.borrow().get(&(hwnd as usize)).copied())
 }
 
 /// The control classes the painters treat differently.
@@ -253,7 +196,6 @@ pub(super) enum Class {
     ListBox,
     ListView,
     TreeView,
-    Trackbar,
     Toolbar,
     Status,
     Tab,
@@ -294,7 +236,6 @@ fn classify(hwnd: HWND) -> Class {
         ("ListBox", Class::ListBox),
         ("SysListView32", Class::ListView),
         ("SysTreeView32", Class::TreeView),
-        ("msctls_trackbar32", Class::Trackbar),
         ("ToolbarWindow32", Class::Toolbar),
         (STATUS_CLASS, Class::Status),
         (TAB_CLASS, Class::Tab),
@@ -416,39 +357,6 @@ pub(super) fn disabled_face(hwnd: HWND) -> Option<(ButtonFace, bool)> {
         let config = map.borrow().get(&(hwnd as usize)).copied()?;
         config.disabled.map(|face| (face, config.rtl))
     })
-}
-
-/// Paint a slider or progress bar with these colors, or natively.
-pub(crate) fn set_range(hwnd: HWND, range: Option<RangeColors>) {
-    let changed = RANGES.with(|map| {
-        let mut map = map.borrow_mut();
-        match range {
-            Some(colors) if map.get(&(hwnd as usize)) == Some(&colors) => false,
-            Some(colors) => {
-                map.insert(hwnd as usize, colors);
-                true
-            }
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    // SAFETY: The HWND is live on this thread.
-    unsafe {
-        if changed && GetCapture() != hwnd && class_of(hwnd) == Class::Trackbar {
-            // A trackbar repaints from its last rendering, and its cached
-            // background brush, until its enabled state is reapplied.
-            crate::native::send_repaint(
-                hwnd,
-                WM_ENABLE,
-                usize::from(IsWindowEnabled(hwnd) != 0),
-                0,
-            );
-        }
-    }
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn range(hwnd: HWND) -> Option<RangeColors> {
-    RANGES.with(|map| map.borrow().get(&(hwnd as usize)).copied())
 }
 
 /// Paint a list view's column header with these colors, or natively.
@@ -1025,71 +933,8 @@ struct FieldState {
 }
 
 thread_local! {
-    static CHECK_COLORS: std::cell::RefCell<std::collections::HashMap<usize, (CheckColors, bool)>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
     static FIELD_STATES: std::cell::RefCell<std::collections::HashMap<usize, FieldState>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Record Fluent checkbox/radio colors for `hwnd`, or `None` for High Contrast native drawing.
-pub(crate) fn set_check(hwnd: HWND, colors: Option<CheckColors>, rtl: bool) {
-    if hwnd.is_null() {
-        return;
-    }
-    let (changed, accent_only) = CHECK_COLORS.with(|map| {
-        let mut map = map.borrow_mut();
-        match colors {
-            Some(next) => {
-                let prev = map.insert(hwnd as usize, (next, rtl));
-                match prev {
-                    Some((old, old_rtl)) if old == next && old_rtl == rtl => (false, false),
-                    Some((old, old_rtl))
-                        if old_rtl == rtl
-                            && old.field == next.field
-                            && old.field_hover == next.field_hover
-                            && old.field_pressed == next.field_pressed
-                            && old.border == next.border
-                            && old.border_hover == next.border_hover
-                            && old.text == next.text
-                            && old.focus == next.focus =>
-                    {
-                        (true, true)
-                    }
-                    _ => (true, false),
-                }
-            }
-            None => (map.remove(&(hwnd as usize)).is_some(), false),
-        }
-    });
-    if !changed {
-        return;
-    }
-    if accent_only {
-        // An unchecked checkbox or unselected radio shows no accent pixels,
-        // so a pure accent-hue change does not need to repaint it.
-        // SAFETY: `hwnd` is a live Button control on this thread.
-        let checked = unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) } as u32 != BST_UNCHECKED;
-        if !checked {
-            return;
-        }
-    }
-    repaint_if(hwnd, true);
-}
-
-pub(super) fn check_colors(hwnd: HWND) -> Option<(CheckColors, bool)> {
-    if hwnd.is_null() {
-        return None;
-    }
-    let found = CHECK_COLORS.with(|map| map.borrow().get(&(hwnd as usize)).copied());
-    found.or_else(|| {
-        // SAFETY: GetParent only reads the window hierarchy.
-        let parent = unsafe { GetParent(hwnd) };
-        if parent.is_null() {
-            None
-        } else {
-            CHECK_COLORS.with(|map| map.borrow().get(&(parent as usize)).copied())
-        }
-    })
 }
 
 /// Record Fluent field colors for an edit, combo box, list box, or tree view.
@@ -1297,30 +1142,9 @@ pub(super) fn leave_field_hovered_item(hwnd: HWND) -> Option<isize> {
     })
 }
 
-/// Vector glyph for compact Fluent icon buttons (dismiss/clear).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IconGlyph {
-    Close,
-}
-
-/// Visual configuration for compact Fluent icon buttons (`×` dismiss/clear).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct IconButtonConfig {
-    pub(crate) glyph: IconGlyph,
-    pub(crate) background: COLORREF,
-    pub(crate) hover: COLORREF,
-    pub(crate) pressed: COLORREF,
-    pub(crate) foreground: COLORREF,
-    pub(crate) disabled: COLORREF,
-    pub(crate) high_contrast: bool,
-    pub(crate) square: bool,
-}
-
 thread_local! {
     static MENU_CHEVRONS: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
-    static ICON_BUTTONS: std::cell::RefCell<std::collections::HashMap<usize, IconButtonConfig>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Mark a push button as a `Ui.menu_button` so it renders a trailing downward chevron.
@@ -1341,25 +1165,6 @@ pub(crate) fn set_menu_chevron(hwnd: HWND, enabled: bool) {
 
 pub(super) fn has_menu_chevron(hwnd: HWND) -> bool {
     MENU_CHEVRONS.with(|set| set.borrow().contains(&(hwnd as usize)))
-}
-
-/// Set compact icon button configuration (dismiss / clear `×` buttons).
-pub(crate) fn set_icon_button(hwnd: HWND, config: Option<IconButtonConfig>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let changed = ICON_BUTTONS.with(|map| {
-        let mut map = map.borrow_mut();
-        match config {
-            Some(config) => map.insert(hwnd as usize, config) != Some(config),
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn icon_button(hwnd: HWND) -> Option<IconButtonConfig> {
-    ICON_BUTTONS.with(|map| map.borrow().get(&(hwnd as usize)).copied())
 }
 
 #[cfg(test)]

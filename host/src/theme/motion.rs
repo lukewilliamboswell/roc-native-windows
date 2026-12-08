@@ -19,7 +19,6 @@ pub(crate) const DURATION_MS: u64 = 120;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Value {
-    Scalar(f32),
     Span(f32, f32),
     Color(COLORREF),
 }
@@ -52,7 +51,6 @@ impl Track {
         }
         let progress = ease_out_cubic(elapsed as f32 / DURATION_MS as f32);
         let value = match (self.from, self.to) {
-            (Value::Scalar(a), Value::Scalar(b)) => Value::Scalar(a + (b - a) * progress),
             (Value::Span(al, ar), Value::Span(bl, br)) => {
                 Value::Span(al + (bl - al) * progress, ar + (br - ar) * progress)
             }
@@ -119,14 +117,6 @@ pub(crate) fn enabled(high_contrast: bool) -> bool {
     let result = ok == 0 || allowed != 0;
     CACHED_SPI.set(Some(result));
     result
-}
-
-/// Animate a scalar (`0.0..=1.0`, e.g., toggle switch progress).
-pub(crate) fn scalar(hwnd: HWND, target: f32, high_contrast: bool) -> f32 {
-    match step(hwnd, Value::Scalar(target), high_contrast) {
-        Value::Scalar(value) => value,
-        _ => target,
-    }
 }
 
 /// Animate a horizontal span `(left, right)` (e.g., underline tab indicator).

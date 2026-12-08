@@ -483,47 +483,6 @@ impl Surface {
                     );
                     view.combo_position = Some(placement);
                 }
-            } else if let Some(search) = &view.search_box {
-                let dip = |value| scale(self.dpi, value);
-                let rtl = self.palette.rtl();
-                let lead_inset = dip(28);
-                let clear_sz = dip(22).min((control_height - dip(6)).max(dip(16)));
-                let clear_pad = dip(4);
-                let trail_inset = clear_sz + clear_pad * 2;
-                let edit_h = (control_height - dip(10)).max(dip(16)).min(control_height);
-                let edit_y = control_y + (control_height - edit_h) / 2;
-                let edit_w = (item.width - lead_inset - trail_inset).max(1);
-                let edit_x = if rtl {
-                    item.x + trail_inset
-                } else {
-                    item.x + lead_inset
-                };
-                let clear_x = if rtl {
-                    item.x + clear_pad
-                } else {
-                    item.x + item.width - clear_pad - clear_sz
-                };
-                let clear_y = control_y + (control_height - clear_sz) / 2;
-                batch.position_visible(
-                    view.handle,
-                    after,
-                    [edit_x, edit_y, edit_w, edit_h],
-                    visible,
-                );
-                after = view.handle;
-                batch.position_visible(
-                    search.clear,
-                    after,
-                    [clear_x, clear_y, clear_sz, clear_sz],
-                    visible && search.clear_visible(),
-                );
-                after = search.clear;
-                batch.position_visible(
-                    search.frame,
-                    after,
-                    [item.x, control_y, item.width, control_height],
-                    visible,
-                );
             } else {
                 // A grid's in-place editor paints over the grid, so it sits
                 // just above it in the sibling order and in the chain.
@@ -570,10 +529,6 @@ impl Surface {
                     item.content_width
                 };
                 sp.set_extent(extent, self.dpi);
-            }
-            if view.kind == Control::RadioGroup {
-                view.choices
-                    .arrange(item.width, item.detail_height, scale(self.dpi, 12));
             }
             if let Some(editor) = &view.civil_edit {
                 if let Some(annotation) = &mut view.native_name {
@@ -627,8 +582,6 @@ impl Surface {
                 status
             } else if let Some(editor) = &view.civil_edit {
                 editor.note
-            } else if let Some(search) = &view.search_box {
-                search.frame
             } else {
                 view.handle
             };
@@ -827,27 +780,16 @@ impl Source for Nodes<'_> {
             Control::Text => Natural::Text {
                 ellipsize: view.props.ellipsize,
             },
-            Control::Divider => Natural::Divider {
-                vertical: node.attr("orientation") == Some("vertical"),
-            },
             Control::Button | Control::FileButton | Control::FolderButton => Natural::Button {
                 icon: view.button_icon.width(self.dpi),
             },
             Control::MenuButton => Natural::MenuButton,
-            Control::Checkbox | Control::AggregateCheckbox => Natural::Checkbox,
-            Control::ToggleSwitch => Natural::Toggle,
-            Control::Edit
-            | Control::SearchBox
-            | Control::DatePicker
-            | Control::TimePicker
-            | Control::ComboBox => Natural::Field,
-            Control::Slider => Natural::Slider,
+            Control::Edit | Control::DatePicker | Control::TimePicker | Control::ComboBox => {
+                Natural::Field
+            }
             Control::ListBox => Natural::ListBox {
                 rows: number(node, "visible-rows", 6),
                 height: HeightSpec::parse(node.attr("height")),
-            },
-            Control::RadioGroup => Natural::Radio {
-                choices: view.choices.count() as i32,
             },
             Control::TextArea => Natural::TextArea {
                 rows: number(node, "rows", 5),
@@ -905,7 +847,6 @@ impl Source for Nodes<'_> {
             | Control::FileDropTarget => Natural::Container,
         };
         let detail = match (view.kind, &view.grid) {
-            (Control::RadioGroup, _) => Detail::Radio,
             (Control::DataGrid, Some(grid)) => Detail::Grid(grid.status_text()),
             _ => Detail::None,
         };

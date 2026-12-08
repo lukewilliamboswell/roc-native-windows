@@ -133,13 +133,13 @@ fn choices(c: &mut Commands, ids: &mut Ids, tag: &str, n: usize) -> (u32, Vec<u3
     (id, choices)
 }
 
-/// Mount a slider and whatever `build` adds below it, and sync once more.
+/// Mount a sibling text field and whatever `build` adds below it, and sync once more.
 fn mount(build: impl FnOnce(&mut Commands, &mut Ids)) -> TestHost {
     crate::controls::grid::enable_for_tests();
     let mut ids = Ids(100);
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack")
-            .element(SLIDER, STACK, 0, "ui-slider")
+            .element(SLIDER, STACK, 0, "ui-text-field")
             .attr(SLIDER, "label", Some("Hue"))
             .attr(SLIDER, "value", Some("10"));
         build(c, &mut ids);
@@ -566,82 +566,6 @@ fn one_tree_icon_reads_one_node_and_edits_one_item() {
     }
 }
 
-/// A radio group with `n` radios, each with an `enabled` attribute.
-fn radios(c: &mut Commands, ids: &mut Ids, n: usize) -> (u32, Vec<u32>) {
-    let id = ids.next();
-    c.element(id, STACK, 0, "ui-radio-group")
-        .attr(id, "label", Some("Mode"))
-        .attr(id, "selected", Some("k0"));
-    let radios = (0..n)
-        .map(|index| {
-            let node = ids.next();
-            c.element(node, id, 0, "ui-choice")
-                .attr(node, "key", Some(&format!("k{index}")))
-                .attr(node, "label", Some(&format!("Radio {index}")))
-                .attr(node, "enabled", Some("true"));
-            node
-        })
-        .collect();
-    (id, radios)
-}
-
-/// The radio buttons of a mounted group, in order.
-fn native_radios(host: &TestHost, group: u32) -> Vec<HWND> {
-    let key = host.tree.key(group).unwrap();
-    host.surface().radio_handles(key)
-}
-
-// A radio's label or availability touches that radio alone: one
-// SetWindowText or one EnableWindow, and no other window.
-#[test]
-fn one_radio_change_touches_one_radio() {
-    let mut group = (0, Vec::new());
-    let mut host = mount(|c, ids| group = radios(c, ids, 6));
-    let handles = native_radios(&host, group.0);
-    for (attr, value, op) in [
-        ("label", "Renamed", Op::SetText),
-        ("enabled", "false", Op::EnableWindow),
-        ("enabled", "true", Op::EnableWindow),
-    ] {
-        let work = host.apply(|c| {
-            c.attr(group.1[3], attr, Some(value));
-        });
-        let touched = host.touched(op);
-        assert_eq!(
-            touched,
-            BTreeSet::from([handles[3] as usize]),
-            "{attr}={value}\n{work}"
-        );
-        for other in [Op::SetText, Op::EnableWindow, Op::RepaintMessage] {
-            if other != op {
-                assert!(host.touched(other).is_empty(), "{attr}: {other:?}\n{work}");
-            }
-        }
-        work.at_most(&[(Op::ChoiceRead, 1), (Op::CollectionScan, 0)]);
-    }
-    // SAFETY: Plain queries of live radios.
-    let label = unsafe {
-        let mut buffer = [0u16; 32];
-        let n = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
-            handles[3],
-            buffer.as_mut_ptr(),
-            32,
-        );
-        String::from_utf16_lossy(&buffer[..n as usize])
-    };
-    assert_eq!(label, "Renamed");
-}
-
-#[test]
-fn radio_keys_stay_static() {
-    let mut group = (0, Vec::new());
-    let mut host = mount(|c, ids| group = radios(c, ids, 3));
-    let mut batch = Commands::default();
-    batch.attr(group.1[1], "key", Some("other"));
-    let error = host.try_apply(&batch).err().unwrap();
-    assert!(error.contains("radio keys are static"), "{error}");
-}
-
 // The sort arrow lives on the header: a change writes one or two
 // header items and reads, inserts or rewrites no row.
 #[test]
@@ -693,109 +617,6 @@ fn sort_change_touches_only_the_header() {
                 "{tag} {sort}"
             );
             assert_eq!(native_sort(header as HWND, 3), expected, "{tag} {sort}");
-        }
-    }
-}
-
-/// Each radio's label, whether it is enabled and whether it is checked.
-fn native_radio_states(host: &TestHost, group: u32) -> Vec<(String, bool, bool)> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    native_radios(host, group)
-        .into_iter()
-        .map(|radio| {
-            let mut buffer = [0u16; 64];
-            // SAFETY: Plain queries of a live radio, within the buffer.
-            unsafe {
-                let n = GetWindowTextW(radio, buffer.as_mut_ptr(), 64);
-                (
-                    String::from_utf16_lossy(&buffer[..n as usize]),
-                    IsWindowEnabled(radio) != 0,
-                    SendMessageW(radio, BM_GETCHECK, 0, 0) == 1,
-                )
-            }
-        })
-        .collect()
-}
-
-// Radio labels and availability, the group's availability and the
-// selection, changed in random batches, leave the same radios as a
-// fresh mount, and each batch reads only the radios it touched.
-#[test]
-fn random_radio_changes_match_a_fresh_mount() {
-    let labels = ["Light", "Dark", "", "Été", "Use Windows setting"];
-    let mut random = Random::new(0x2545_F491_4F6C_DD1D);
-    let n = 5;
-    let mut group = (0, Vec::new());
-    let mut host = mount(|c, ids| group = radios(c, ids, n));
-    let mut state: Vec<(String, bool)> = (0..n).map(|i| (format!("Radio {i}"), true)).collect();
-    let (mut group_enabled, mut selected) = (true, 0);
-    for step in 0..200 {
-        let mut touched = BTreeSet::new();
-        let work = host.apply(|c| {
-            for _ in 0..1 + random.below(3) {
-                let at = random.below(n);
-                match random.below(5) {
-                    0 => {
-                        state[at].1 = !state[at].1;
-                        let value = if state[at].1 { "true" } else { "false" };
-                        c.attr(group.1[at], "enabled", Some(value));
-                        touched.insert(at);
-                    }
-                    1 => {
-                        group_enabled = !group_enabled;
-                        let value = if group_enabled { "true" } else { "false" };
-                        c.attr(group.0, "enabled", Some(value));
-                    }
-                    2 => {
-                        selected = at;
-                        c.attr(group.0, "selected", Some(&format!("k{at}")));
-                    }
-                    _ => {
-                        state[at].0 = labels[random.below(labels.len())].to_owned();
-                        c.attr(group.1[at], "label", Some(&state[at].0));
-                        touched.insert(at);
-                    }
-                }
-            }
-        });
-        assert!(
-            work.get(Op::ChoiceRead) <= touched.len() as u64,
-            "step {step}: {work}"
-        );
-        let expected: Vec<_> = state
-            .iter()
-            .enumerate()
-            .map(|(index, (label, enabled))| {
-                (label.clone(), *enabled && group_enabled, index == selected)
-            })
-            .collect();
-        let native = native_radio_states(&host, group.0);
-        assert_eq!(native, expected, "step {step}");
-        if step % 20 == 0 {
-            let mut fresh_group = 0;
-            let fresh = mount(|c, ids| {
-                let (id, nodes) = radios(c, ids, n);
-                for (node, (label, enabled)) in nodes.iter().zip(&state) {
-                    c.attr(*node, "label", Some(label)).attr(
-                        *node,
-                        "enabled",
-                        Some(if *enabled { "true" } else { "false" }),
-                    );
-                }
-                c.attr(
-                    id,
-                    "enabled",
-                    Some(if group_enabled { "true" } else { "false" }),
-                )
-                .attr(id, "selected", Some(&format!("k{selected}")));
-                fresh_group = id;
-            });
-            assert_eq!(
-                native_radio_states(&fresh, fresh_group),
-                native,
-                "step {step}"
-            );
         }
     }
 }

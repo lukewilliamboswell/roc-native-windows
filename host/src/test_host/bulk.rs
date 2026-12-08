@@ -578,8 +578,8 @@ fn tab_content(c: &mut Commands, tab: u32) {
             .element(id + 3, id, 0, "ui-text-field")
             .attr(id + 3, "label", Some(&format!("Value {row}")))
             .attr(id + 3, "value", Some(&format!("{tab}-{row}")))
-            .element(id + 4, id, 0, "ui-checkbox")
-            .attr(id + 4, "title", Some("Enabled"))
+            .element(id + 4, id, 0, "ui-text-field")
+            .attr(id + 4, "value", Some("Enabled"))
             .element(id + 5, id, 0, "ui-button")
             .text(id + 6, id + 5, 0, &format!("Apply {row}"));
     }

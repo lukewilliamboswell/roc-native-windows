@@ -362,30 +362,25 @@ fn height_spec(rng: &mut Rng) -> HeightSpec {
 }
 
 fn leaf(rng: &mut Rng) -> Shape {
-    let natural = match rng.below(15) {
+    let natural = match rng.below(11) {
         0 | 1 => Natural::Text {
             ellipsize: rng.chance(20),
         },
         2 | 3 => Natural::Button {
             icon: if rng.chance(30) { 24 } else { 0 },
         },
-        4 => Natural::Checkbox,
-        5 => Natural::Toggle,
-        6 => Natural::Field,
-        7 => Natural::Slider,
-        8 => Natural::ListBox {
+        4 => Natural::MenuButton,
+        5 => Natural::Field,
+        6 => Natural::ListBox {
             rows: rng.range(0, 25),
             height: height_spec(rng),
         },
-        9 => Natural::Radio {
-            choices: rng.range(0, 5),
-        },
-        10 => Natural::TextArea {
+        7 => Natural::TextArea {
             rows: rng.range(0, 8),
             height: height_spec(rng),
         },
-        11 => Natural::Toolbar,
-        12 => {
+        8 => Natural::Toolbar,
+        9 => {
             if rng.chance(50) {
                 Natural::Report {
                     rows: rng.range(0, 12),
@@ -398,16 +393,12 @@ fn leaf(rng: &mut Rng) -> Shape {
                 }
             }
         }
-        14 => Natural::Divider {
-            vertical: rng.chance(50),
-        },
         _ => Natural::Fixed {
             width: rng.chance(70).then(|| rng.range(0, 300)),
             height: rng.range(0, 200),
         },
     };
     let detail = match natural {
-        Natural::Radio { .. } => Detail::Radio,
         Natural::Report { .. } if rng.chance(50) => Detail::Grid(sentence(rng)),
         _ => Detail::None,
     };
@@ -1048,8 +1039,8 @@ fn a_caption_or_font_change_remeasures_only_that_text() {
 
 #[test]
 fn shrinking_reduces_a_planted_failure() {
-    // A planted bug: report a failure whenever the tree has a toggle under
-    // a row. The shrinker must cut a big tree down to the row and toggle.
+    // A planted bug: report a failure whenever the tree has a menu button under
+    // a row. The shrinker must cut a big tree down to the row and menu button.
     let mut rng = Rng::new(3);
     let specs = loop {
         let specs = generate(&mut rng);
@@ -1077,7 +1068,7 @@ fn planted(specs: &[Spec]) -> bool {
                 matches!(
                     tree.shapes[child],
                     Shape::Leaf {
-                        natural: Natural::Toggle,
+                        natural: Natural::MenuButton,
                         ..
                     }
                 )
@@ -2173,106 +2164,6 @@ fn weighted_flex_splits_rows_and_columns_proportionally() {
     let right = placements.iter().find(|p| p.key == 4).unwrap();
     assert_eq!((left.x, left.width), (0, 400));
     assert_eq!((right.x, right.width), (408, 200));
-}
-
-#[test]
-fn divider_horizontal_fills_width_and_vertical_stretches_to_row_height() {
-    let specs = vec![
-        Spec {
-            key: 0,
-            parent: None,
-            shape: Shape::Stack {
-                row: false,
-                padding: Edges::uniform(0),
-                spacing: 8,
-                stack_below: 0,
-                align: Align::Start,
-                justify: Justify::Start,
-            },
-        },
-        Spec {
-            key: 1,
-            parent: Some(0),
-            shape: Shape::Leaf {
-                natural: Natural::Divider { vertical: false },
-                caption: String::new(),
-                label: None,
-                detail: Detail::None,
-                civil: None,
-                flex: false,
-                font: Font(1),
-            },
-        },
-        Spec {
-            key: 2,
-            parent: Some(0),
-            shape: Shape::Stack {
-                row: true,
-                padding: Edges::uniform(0),
-                spacing: 8,
-                stack_below: 0,
-                align: Align::Start,
-                justify: Justify::Start,
-            },
-        },
-        Spec {
-            key: 3,
-            parent: Some(2),
-            shape: Shape::Leaf {
-                natural: Natural::Fixed {
-                    width: Some(60),
-                    height: 44,
-                },
-                caption: String::new(),
-                label: None,
-                detail: Detail::None,
-                civil: None,
-                flex: false,
-                font: Font(1),
-            },
-        },
-        Spec {
-            key: 4,
-            parent: Some(2),
-            shape: Shape::Leaf {
-                natural: Natural::Divider { vertical: true },
-                caption: String::new(),
-                label: None,
-                detail: Detail::None,
-                civil: None,
-                flex: false,
-                font: Font(1),
-            },
-        },
-        Spec {
-            key: 5,
-            parent: Some(2),
-            shape: Shape::Leaf {
-                natural: Natural::Fixed {
-                    width: Some(60),
-                    height: 20,
-                },
-                caption: String::new(),
-                label: None,
-                detail: Detail::None,
-                civil: None,
-                flex: false,
-                font: Font(1),
-            },
-        },
-    ];
-    let tree = Tree::build(&specs);
-    let (_, placements, _, _) = optimised(
-        &tree,
-        Case {
-            width: 300,
-            dpi: 96,
-        },
-    );
-    let hdiv = placements.iter().find(|p| p.key == 1).unwrap();
-    let vdiv = placements.iter().find(|p| p.key == 4).unwrap();
-    assert_eq!((hdiv.width, hdiv.height), (300, 1));
-    assert_eq!((vdiv.width, vdiv.height), (1, 44));
 }
 
 #[test]

@@ -5,7 +5,7 @@ use super::*;
 const LIGHT: &str = "light;0,120,215;system;system";
 const LIGHT_HUE: &str = "light;0,200,56;system;system";
 
-/// A column of `n` texts, buttons and checkboxes, in that rotation,
+/// A column of `n` texts, buttons and text fields, in that rotation,
 /// with wire ids from 10.
 fn column(c: &mut Commands, n: u32) {
     c.element(3, CONTENT, 0, "ui-vstack");
@@ -15,8 +15,8 @@ fn column(c: &mut Commands, n: u32) {
             0 => c.element(id, 3, 0, "ui-text").text(id + 1, id, 0, "Row"),
             1 => c.element(id, 3, 0, "ui-button").text(id + 1, id, 0, "Act"),
             _ => c
-                .element(id, 3, 0, "ui-checkbox")
-                .attr(id, "title", Some("Pick")),
+                .element(id, 3, 0, "ui-text-field")
+                .attr(id, "value", Some("Pick")),
         };
     }
 }
@@ -92,26 +92,25 @@ fn unchanged_resync_measures_nothing() {
 
 // (b) One attribute on one leaf touches only that control.
 #[test]
-fn one_checkbox_change_touches_one_control() {
+fn one_field_change_touches_one_control() {
     let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
     host.resync();
-    // Row 2 is the first checkbox, at wire id 14.
+    // Row 2 is the first text field, at wire id 14.
     let work = host.apply(|c| {
-        c.attr(14, "checked", Some("true"));
+        c.attr(14, "value", Some("Picked"));
     });
     work.at_most(&[
-        (Op::RepaintMessage, 1),
+        (Op::SetText, 1),
         (Op::SetWindowPos, 0),
         (Op::Invalidate, 0),
         (Op::InvalidateErase, 0),
         (Op::Redraw, 0),
-        (Op::SetText, 0),
         (Op::DwmSet, 0),
         (Op::SetProp, 0),
         (Op::CreateBrush, 0),
     ]);
-    let checkbox = host.handle(14) as usize;
-    assert_eq!(host.touched(Op::RepaintMessage), BTreeSet::from([checkbox]));
+    let field = host.handle(14) as usize;
+    assert_eq!(host.touched(Op::SetText), BTreeSet::from([field]));
 }
 
 #[test]
@@ -143,8 +142,9 @@ fn one_text_change_touches_one_control() {
 fn hue_change_invalidates_only_accent_controls() {
     let mut host = TestHost::mount(LIGHT, |c| {
         column(c, 30);
-        c.element(200, 3, 0, "ui-slider")
-            .attr(200, "label", Some("Hue"))
+        c.element(200, 3, 0, "ui-text")
+            .attr(200, "text-tone", Some("accent"))
+            .text(201, 200, 0, "Hue")
             .element(202, 3, 0, "ui-button")
             .attr(202, "emphasis", Some("accent"))
             .text(203, 202, 0, "Save");
@@ -338,8 +338,8 @@ fn rows(c: &mut Commands, n: u32) {
             .text(row + 2, row + 1, 0, "Item")
             .element(row + 3, row, 0, "ui-button")
             .text(row + 4, row + 3, 0, "Open")
-            .element(row + 5, row, 0, "ui-checkbox")
-            .attr(row + 5, "title", Some("Pick"));
+            .element(row + 5, row, 0, "ui-icon")
+            .attr(row + 5, "glyph", Some("check"));
     }
 }
 
@@ -444,8 +444,8 @@ fn remounted_panels_style_each_node_once() {
                 .element(panel + 1, panel, 0, "ui-hstack")
                 .element(panel + 2, panel + 1, 0, "ui-text")
                 .text(panel + 3, panel + 2, 0, "Item")
-                .element(panel + 4, panel + 1, 0, "ui-checkbox")
-                .attr(panel + 4, "title", Some("Keep"));
+                .element(panel + 4, panel + 1, 0, "ui-text-field")
+                .attr(panel + 4, "value", Some("Keep"));
         }
     };
     for n in [32, 64] {
@@ -523,8 +523,8 @@ fn sections(c: &mut Commands, inserted: bool) {
         .text(33, 32, 0, "One")
         .element(34, 31, 0, "ui-button")
         .text(35, 34, 0, "Two")
-        .element(40, 3, 0, "ui-checkbox")
-        .attr(40, "title", Some("Last"));
+        .element(40, 3, 0, "ui-text-field")
+        .attr(40, "value", Some("Last"));
     if inserted {
         inserted_sections(c);
     }
@@ -710,33 +710,28 @@ fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
             .attr(14, "emphasis", Some("subtle"))
             .attr(14, "command-icon", Some("reading-list.ico"))
             .text(15, 14, 0, "Choose & Scan")
-            .element(16, 3, 0, "ui-checkbox")
-            .attr(16, "title", Some("Trim & Normalize"))
-            .element(17, 3, 0, "ui-toggle-switch")
-            .attr(17, "title", Some("Auto & Live"))
-            .element(18, 3, 0, "ui-aggregate-checkbox")
-            .attr(18, "title", Some("Select & All"))
+            .element(16, 3, 0, "prim-box")
+            .attr(16, "spec-kind", Some("checkbox"))
+            .attr(16, "a11y-name", Some("Trim & Normalize"))
+            .element(17, 3, 0, "prim-box")
+            .attr(17, "spec-kind", Some("toggle-switch"))
+            .attr(17, "a11y-name", Some("Auto & Live"))
             .element(19, 3, 0, "ui-file-drop-target")
             .attr(19, "label", Some("Drop & Load"))
-            .element(20, 3, 0, "ui-radio-group")
-            .attr(20, "label", Some("Mode & Style"))
-            .attr(20, "selected", Some("a"))
-            .element(21, 20, 0, "ui-choice")
-            .attr(21, "key", Some("a"))
-            .attr(21, "label", Some("Fast & Simple"));
+            .element(20, 3, 0, "prim-box")
+            .attr(20, "spec-kind", Some("radio-group"))
+            .attr(20, "a11y-name", Some("Mode & Style"))
+            .attr(20, "spec-selected", Some("a"))
+            .element(21, 20, 0, "prim-box")
+            .attr(21, "spec-choice-key", Some("a"))
+            .attr(21, "a11y-name", Some("Fast & Simple"));
     });
 
     // Native BUTTON window text escapes `&` to `&&` so Win32/UIA render literal `&`.
     assert_eq!(window_text(host.handle(10)), "Formats && Leading Zeroes");
     assert_eq!(window_text(host.handle(12)), "Open && Inspect");
     assert_eq!(window_text(host.handle(14)), "Choose && Scan");
-    assert_eq!(window_text(host.handle(16)), "Trim && Normalize");
-    assert_eq!(window_text(host.handle(17)), "Auto && Live");
-    assert_eq!(window_text(host.handle(18)), "Select && All");
     assert_eq!(window_text(host.handle(19)), "Drop && Load");
-    assert_eq!(window_text(host.handle(20)), "Mode && Style");
-    let radio = host.surface().radio_handles(host.tree.key(20).unwrap())[0];
-    assert_eq!(window_text(radio), "Fast && Simple");
 
     // Spec helpers return the unescaped Roc captions.
     for (id, kind, expected) in [
@@ -745,7 +740,6 @@ fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
         (14, "folder-button", "Choose & Scan"),
         (16, "checkbox", "Trim & Normalize"),
         (17, "toggle-switch", "Auto & Live"),
-        (18, "aggregate-checkbox", "Select & All"),
         (19, "file-drop-target", "Drop & Load"),
         (20, "radio-group", "Mode & Style"),
     ] {
@@ -754,7 +748,9 @@ fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
             host.surface().spec_label(&host.tree, key, kind).as_deref(),
             Some(expected)
         );
-        assert_eq!(host.surface().spec_text(&host.tree, key).unwrap(), expected);
+        if matches!(id, 10 | 12 | 14 | 19) {
+            assert_eq!(host.surface().spec_text(&host.tree, key).unwrap(), expected);
+        }
     }
 
     // FileButton and FolderButton attach command icons and respect enabled state.
@@ -826,8 +822,6 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
             .element(16, 3, 0, "ui-text-field")
             .attr(16, "label", Some("Name"))
             .attr(16, "value", Some("Ada"))
-            .element(17, 3, 0, "ui-checkbox")
-            .attr(17, "title", Some("Enabled"))
             .element(18, 3, 0, "ui-list-box")
             .attr(18, "label", Some("List"))
             .attr(18, "selected", Some("k1"))
@@ -840,12 +834,6 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
             .element(21, 20, 0, "ui-choice")
             .attr(21, "key", Some("c1"))
             .attr(21, "label", Some("Alpha"))
-            .element(22, 3, 0, "ui-radio-group")
-            .attr(22, "label", Some("Choice"))
-            .attr(22, "selected", Some("r1"))
-            .element(23, 22, 0, "ui-choice")
-            .attr(23, "key", Some("r1"))
-            .attr(23, "label", Some("First"))
             .element(24, 3, 0, "ui-toolbar")
             .attr(24, "label", Some("Actions"))
             .element(25, 24, 0, "ui-toolbar-button")
@@ -879,15 +867,13 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
         c.attr(WINDOW, "appearance", Some(packaged));
     });
 
-    for id in [10, 12, 14, 16, 17, 18, 20, 22, 24, 30, 32] {
+    for id in [10, 12, 14, 16, 18, 20, 24, 30, 32] {
         assert_eq!(
             face_of(host.handle(id)),
             "IBM Plex Sans",
             "control {id} should use the app packaged font"
         );
     }
-    let radio = host.surface().radio_handles(host.tree.key(22).unwrap())[0];
-    assert_eq!(face_of(radio), "IBM Plex Sans");
     assert_eq!(face_of(host.handle(34)), "Consolas");
     assert_eq!(face_of(host.handle(36)), "IBM Plex Mono");
 
@@ -1219,9 +1205,11 @@ fn mounting_styled_text_icons_and_panels_avoids_redundant_set_font() {
     let work = host.apply(|c| {
         c.element(20, 10, 0, "ui-panel")
             .attr(20, "surface", Some("elevated"))
-            .element(21, 10, 0, "ui-divider")
-            .element(23, 10, 0, "ui-slider")
-            .attr(23, "value", Some("25"))
+            .element(21, 10, 0, "prim-box")
+            .attr(21, "spec-kind", Some("divider"))
+            .element(23, 10, 0, "prim-box")
+            .attr(23, "spec-kind", Some("slider"))
+            .attr(23, "a11y-value", Some("25"))
             .element(30, 10, 0, "ui-text")
             .attr(30, "text-style", Some("heading"))
             .text(31, 30, 0, "Heading")

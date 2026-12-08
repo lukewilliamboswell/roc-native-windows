@@ -293,17 +293,11 @@ pub(crate) enum Natural {
     },
     /// A dropdown menu button with trailing chevron.
     MenuButton,
-    Checkbox,
-    Toggle,
     /// Edits, combo boxes and civil pickers fill the width.
     Field,
-    Slider,
     ListBox {
         rows: i32,
         height: HeightSpec,
-    },
-    Radio {
-        choices: i32,
     },
     TextArea {
         rows: i32,
@@ -318,14 +312,10 @@ pub(crate) enum Natural {
         rows: i32,
         height: HeightSpec,
     },
-    /// Images and shader views. `width: None` fills the available width.
+    /// Images, shader views, and embedded scenes. `width: None` fills the available width.
     Fixed {
         width: Option<i32>,
         height: i32,
-    },
-    /// A subtle 1px hairline separator.
-    Divider {
-        vertical: bool,
     },
     /// A container with nothing to contain, such as tabs without a page.
     Container,
@@ -379,15 +369,13 @@ impl Align {
 struct Stretch {
     /// Stretch width to `max_width` (from a column with `Align::Stretch` or a grid/split/flex cell).
     width: bool,
-    /// Stretch panel / drop-target / vertical-divider height to at least this height.
+    /// Stretch panel / drop-target height to at least this height.
     min_height: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Detail {
     None,
-    /// A radio group's rows.
-    Radio,
     /// A data grid's status line.
     Grid(String),
 }
@@ -1234,25 +1222,19 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let (size, own) = match &item {
             Item::Leaf(_) | Item::Skip | Item::Spacer => {
                 let measured = self.measured(key, max_width, avail_height);
-                let (size, own) = if let Item::Leaf(leaf) = &item {
+                let (size, own) = if let Item::Leaf(_) = &item {
                     let parts = measured.parts;
                     let width = if stretch.width {
                         max_width
                     } else {
                         measured.size.width
                     };
-                    let height = if matches!(leaf.natural, Natural::Divider { vertical: true }) {
-                        measured.size.height.max(stretch.min_height)
-                    } else {
-                        measured.size.height
-                    };
+                    let height = measured.size.height;
                     let size = Size {
                         width,
                         height,
                         rigid: measured.size.rigid && !stretch.width,
-                        height_rigid: measured.size.height_rigid
-                            && !(matches!(leaf.natural, Natural::Divider { vertical: true })
-                                && stretch.min_height > measured.size.height),
+                        height_rigid: measured.size.height_rigid,
                     };
                     let placement = Placement {
                         key,
@@ -2654,21 +2636,11 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let raw_room = inner - spacing.saturating_mul((count - 1).max(0));
         // Place fixed-size controls before distributing the leftover
         // width to flex controls and flexible spacers.
-        let mut has_vdivider = false;
         let mut has_vfill = false;
         let mut kinds: Vec<RowKind> = children
             .iter()
             .map(|&(_, child)| {
                 let item = self.source.item(child);
-                if matches!(
-                    item,
-                    Item::Leaf(Leaf {
-                        natural: Natural::Divider { vertical: true },
-                        ..
-                    })
-                ) {
-                    has_vdivider = true;
-                }
                 if avail_height.is_some() && self.wants_vfill_in_row(child) {
                     has_vfill = true;
                 }
@@ -2803,8 +2775,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         #[cfg(test)]
         let mut rects = Vec::new();
         let fast_single_pass = align == Align::Start
-            && (justify == Justify::Start || total_flex_count > 0 || children.is_empty())
-            && !has_vdivider;
+            && (justify == Justify::Start || total_flex_count > 0 || children.is_empty());
         if fast_single_pass {
             for (((&(index, child), preferred), kind), flex_w) in
                 children.iter().zip(preferred).zip(kinds).zip(flex_widths)
@@ -2931,29 +2902,14 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     entries.into_iter().enumerate()
                 {
                     let cx = x + padding.left + cursor_x;
-                    let is_vdiv = matches!(
-                        self.source.item(child),
-                        Item::Leaf(Leaf {
-                            natural: Natural::Divider { vertical: true },
-                            ..
-                        })
-                    );
-                    let cy = if is_vdiv {
-                        y + padding.top
-                    } else {
-                        match align {
-                            Align::Start | Align::Stretch => y + padding.top,
-                            Align::Center => y + padding.top + (height - child_height).max(0) / 2,
-                            Align::End => y + padding.top + (height - child_height).max(0),
-                        }
+                    let cy = match align {
+                        Align::Start | Align::Stretch => y + padding.top,
+                        Align::Center => y + padding.top + (height - child_height).max(0) / 2,
+                        Align::End => y + padding.top + (height - child_height).max(0),
                     };
                     let stretch = Stretch {
                         width: matches!(kind, RowKind::ControlFlex { wrapper: true, .. }),
-                        min_height: if align == Align::Stretch || is_vdiv {
-                            height
-                        } else {
-                            0
-                        },
+                        min_height: if align == Align::Stretch { height } else { 0 },
                     };
                     let link = Link {
                         parent: Some(key),
@@ -3301,9 +3257,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             avail_height.map(|_| self.label_height(key, font, label, max_width));
         let detail_height = match &leaf.detail {
             Detail::None => 0,
-            Detail::Radio => self
-                .dip(24)
-                .max(self.measure.line_height(font) + self.dip(6)),
             Detail::Grid(status) => grid_status_height(
                 self.measure,
                 TextId::new(key, Slot::Status),
@@ -3405,18 +3358,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 single_line(m),
                 true,
             ),
-            Natural::Checkbox => (
-                m.text_width(caption, font, leaf.caption) + dip(26),
-                single_line(m),
-                true,
-            ),
-            Natural::Toggle => (
-                switch_width(dpi, m.text_width(caption, font, leaf.caption)),
-                single_line(m),
-                true,
-            ),
             Natural::Field => (max_width, single_line(m), false),
-            Natural::Slider => (max_width, dip(34), false),
             Natural::ListBox { rows, height } => {
                 let h = match height {
                     HeightSpec::Auto => {
@@ -3436,9 +3378,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     }
                 };
                 (max_width, h, false)
-            }
-            Natural::Radio { choices } => {
-                (max_width, detail_height * (choices + 1) + dip(8), false)
             }
             Natural::TextArea { rows, height } => {
                 let h = match height {
@@ -3495,8 +3434,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 width: None,
                 height,
             } => (max_width, dip(height).max(1), false),
-            Natural::Divider { vertical: false } => (max_width, 1, false),
-            Natural::Divider { vertical: true } => (1, dip(16).max(1), true),
             Natural::Container => unreachable!("containers lay out their content separately"),
         };
         (
@@ -3676,13 +3613,6 @@ pub(crate) fn grid_status_height<M: Measure>(
     dpi: u32,
 ) -> i32 {
     (measure.wrap_height(id, font, status, width) + scale(dpi, 4)).max(scale(dpi, 22))
-}
-
-/// The natural width of a toggle switch whose label measures `text`
-/// pixels, with room for the focus rectangle past the label.
-pub(crate) fn switch_width(dpi: u32, text: i32) -> i32 {
-    let dip = |value| scale(dpi, value);
-    dip(40) + if text > 0 { dip(8) + text + dip(2) } else { 0 }
 }
 
 /// Measurements kept across layouts, one entry per node text, so an

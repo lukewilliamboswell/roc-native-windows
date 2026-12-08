@@ -178,7 +178,6 @@ impl Surface {
             let self_paints_shader = matches!(
                 view.kind,
                 Control::Panel
-                    | Control::Divider
                     | Control::Text
                     | Control::Icon
                     | Control::Image
@@ -186,13 +185,8 @@ impl Surface {
                     | Control::MenuButton
                     | Control::FileButton
                     | Control::FolderButton
-                    | Control::ToggleSwitch
-                    | Control::Checkbox
-                    | Control::AggregateCheckbox
-                    | Control::RadioGroup
                     | Control::Tabs
                     | Control::Toolbar
-                    | Control::Slider
                     | Control::FileDropTarget
             );
             theme::ground::set_outer_bg(view.handle, outer_background, self_paints_shader);
@@ -224,8 +218,6 @@ impl Surface {
                 background = panel.background;
                 view.surface_color = Some(background);
                 view.paint(panel)?;
-            } else if view.kind == Control::Divider {
-                view.paint(self.palette.divider(background))?;
             } else if view.kind == Control::SplitPane {
                 if let Some(split) = &view.split_pane {
                     split.set_colors(self.palette.splitter(background));
@@ -274,13 +266,6 @@ impl Surface {
             let colors = (fill, self.palette.foreground_on(fill), self.palette.dark());
             let brush = self.brushes.get(fill);
             let chrome_brush = self.brushes.get(background);
-            if let Some(search) = &mut view.search_box {
-                let search_colors = self.palette.search_box(background);
-                theme::ground::set_outer_bg(view.handle, search_colors.fill, false);
-                theme::ground::set_outer_bg(search.frame, outer_background, true);
-                theme::ground::set_outer_bg(search.clear, search_colors.fill, false);
-                search.style(&self.palette, search_colors, brush);
-            }
             apply_colors(
                 view,
                 colors,
@@ -290,9 +275,6 @@ impl Surface {
                 self.palette.high_contrast(),
                 self.palette.rtl(),
             );
-            if view.kind == Control::ToggleSwitch {
-                theme::set_switch(view.handle, &self.palette, background);
-            }
             self.decorate(tree, key, fill, background);
         }
         Ok(background)
@@ -318,16 +300,6 @@ impl Surface {
                     (!palette.high_contrast()).then(|| palette.header(fill)),
                     palette.rtl(),
                 );
-            }
-            Control::Checkbox | Control::AggregateCheckbox => {
-                theme::set_check(view.handle, palette.check(background), palette.rtl());
-            }
-            Control::RadioGroup => {
-                let check = palette.check(background);
-                theme::set_check(view.handle, check, palette.rtl());
-                for &radio in view.choices.radios() {
-                    theme::set_check(radio, check, palette.rtl());
-                }
             }
             Control::Edit | Control::TextArea | Control::DatePicker | Control::TimePicker => {
                 theme::set_field_colors(view.handle, palette.field_colors(background, fill));
@@ -367,14 +339,6 @@ impl Surface {
                     palette.button(background, view.props.emphasis, view.props.window_default);
                 let disabled = palette.disabled_button(background);
                 theme::set_button(view.handle, button, disabled, palette.rtl());
-            }
-            Control::Slider => {
-                let range = if self.cards.contains_fill(background) {
-                    palette.shader_range(background, CellTone::Accent)
-                } else {
-                    palette.range(background)
-                };
-                theme::set_range(view.handle, range);
             }
             Control::Tabs => {
                 let segmented = node.attr("tab-style") == Some("segmented");
@@ -709,15 +673,7 @@ impl Surface {
                     }
                     continue;
                 };
-                if !existed
-                    || matches!(
-                        view.kind,
-                        Control::RadioGroup
-                            | Control::SearchBox
-                            | Control::DatePicker
-                            | Control::TimePicker
-                    )
-                {
+                if !existed || matches!(view.kind, Control::DatePicker | Control::TimePicker) {
                     may_have_new_hwnds = true;
                 }
                 default_button |= view.props.window_default;
@@ -954,12 +910,6 @@ impl Surface {
                 if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     self.handles.remove(&(button as usize));
                 }
-                if let Some(search) = &view.search_box {
-                    self.handles.remove(&(search.clear as usize));
-                }
-                for &radio in view.choices.radios() {
-                    self.radio_handles.remove(&(radio as usize));
-                }
                 self.poll_views.remove(key);
                 self.grid_views.remove(key);
                 self.combo_views.remove(key);
@@ -979,12 +929,6 @@ impl Surface {
                 self.handles.remove(&(view.handle as usize));
                 if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     self.handles.remove(&(button as usize));
-                }
-                if let Some(search) = &view.search_box {
-                    self.handles.remove(&(search.clear as usize));
-                }
-                for &radio in view.choices.radios() {
-                    self.radio_handles.remove(&(radio as usize));
                 }
                 self.poll_views.remove(&key);
                 self.grid_views.remove(&key);
@@ -1253,9 +1197,6 @@ impl Surface {
                     {
                         self.handles.insert(button as usize, key);
                     }
-                    if let Some(search) = &view.search_box {
-                        self.handles.insert(search.clear as usize, key);
-                    }
                     if view.civil_edit.is_some() || view.shader.is_some() {
                         self.poll_views.insert(key);
                     }
@@ -1269,23 +1210,17 @@ impl Surface {
                     created = true;
                 }
                 let caption = match kind {
-                    Control::Panel
-                    | Control::Divider
-                    | Control::ScrollView
-                    | Control::SplitPane
-                    | Control::Scene => String::new(),
-                    Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
-                        node.attr("title").unwrap_or("").into()
+                    Control::Panel | Control::ScrollView | Control::SplitPane | Control::Scene => {
+                        String::new()
                     }
                     Control::MenuButton => node
                         .attr("title")
                         .map(str::to_owned)
                         .unwrap_or_else(|| tree.caption(key)),
-                    Control::Edit | Control::SearchBox => node.attr("value").unwrap_or("").into(),
-                    Control::RadioGroup
-                    | Control::Tabs
-                    | Control::TreeView
-                    | Control::FileDropTarget => node.attr("label").unwrap_or("").into(),
+                    Control::Edit => node.attr("value").unwrap_or("").into(),
+                    Control::Tabs | Control::TreeView | Control::FileDropTarget => {
+                        node.attr("label").unwrap_or("").into()
+                    }
                     Control::TextArea => canonical_lines(node.attr("value").unwrap_or("")),
                     Control::Image | Control::Icon | Control::ShaderView | Control::Toolbar => {
                         node.attr("label").unwrap_or("").into()
@@ -1351,15 +1286,6 @@ impl Surface {
                         hide_label: node.attr("label-visibility") == Some("accessible-only"),
                         placeholder: node.attr("placeholder").unwrap_or("").into(),
                         enabled: node.attr("enabled").is_none_or(enabled_flag),
-                        check_state: if kind == Control::AggregateCheckbox {
-                            match node.attr("check-state") {
-                                Some("true") => BST_CHECKED,
-                                Some("mixed") => BST_INDETERMINATE,
-                                _ => BST_UNCHECKED,
-                            }
-                        } else {
-                            u32::from(node.attr("checked").is_some_and(enabled_flag))
-                        },
                         window_default: node.attr("window-default").is_some_and(enabled_flag),
                         emphasis: ButtonEmphasis::parse(node.attr("emphasis")),
                         command_icon: node.attr("command-icon").unwrap_or("").into(),
@@ -1410,9 +1336,6 @@ impl Surface {
                 if !view.input_attached && (keys || node.attr("pointer-zone").is_some()) {
                     surface_input::attach(view.handle, keys)?;
                     view.input_attached = true;
-                }
-                if kind == Control::Slider && !is_dirty {
-                    view.slider.sync(view.handle, node)?;
                 }
                 if let (Some(shader), Some(inputs)) = (&mut view.shader, shader_inputs) {
                     shader.set_inputs(inputs);
@@ -1483,12 +1406,7 @@ impl Surface {
                         },
                     )?;
                 } else if kind.is_choice() {
-                    if kind == Control::RadioGroup {
-                        for &radio in view.choices.radios() {
-                            self.radio_handles.remove(&(radio as usize));
-                        }
-                    }
-                    let result = view.choices.sync(
+                    view.choices.sync(
                         crate::controls::choice::ChoiceContext {
                             hwnd: view.handle,
                             font: self.font,
@@ -1500,13 +1418,7 @@ impl Surface {
                         tree,
                         key,
                         delta,
-                    );
-                    if kind == Control::RadioGroup {
-                        for &radio in view.choices.radios() {
-                            self.radio_handles.insert(radio as usize, key);
-                        }
-                    }
-                    result?;
+                    )?;
                 } else if let Some(toolbar) = &mut view.toolbar {
                     toolbar.sync(
                         view.handle,
@@ -1647,9 +1559,6 @@ pub(super) fn apply_colors(
     // Light is the native default, so a light first style changes no theme.
     if themed.unwrap_or(false) != dark {
         theme::control(view.handle, view.kind.theme(), dark);
-        for &radio in view.choices.radios() {
-            theme::control(radio, ControlTheme::Explorer, dark);
-        }
         if let Some(chooser) = chooser {
             theme::control(chooser, ControlTheme::Explorer, dark);
         }
@@ -1671,33 +1580,17 @@ pub(super) fn apply_colors(
             }
         }
     }
-    // SAFETY: The list or tree is live; colors are plain COLORREF values.
-    unsafe {
-        match view.kind {
-            Control::ListView | Control::DataGrid => {
-                native::send_repaint(view.handle, LVM_SETBKCOLOR, 0, fill as isize);
-                native::send_repaint(view.handle, LVM_SETTEXTBKCOLOR, 0, fill as isize);
-                native::send_repaint(view.handle, LVM_SETTEXTCOLOR, 0, text as isize);
-            }
-            Control::TreeView => {
-                native::send_repaint(view.handle, TVM_SETBKCOLOR, 0, fill as isize);
-                native::send_repaint(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
-            }
-            _ => {}
+    match view.kind {
+        Control::ListView | Control::DataGrid => {
+            native::send_repaint(view.handle, LVM_SETBKCOLOR, 0, fill as isize);
+            native::send_repaint(view.handle, LVM_SETTEXTBKCOLOR, 0, fill as isize);
+            native::send_repaint(view.handle, LVM_SETTEXTCOLOR, 0, text as isize);
         }
-        if view.kind == Control::Slider {
-            // Trackbars keep the background brush they last asked for until
-            // their enabled state is reapplied.
-            native::send_repaint(
-                view.handle,
-                WM_ENABLE,
-                usize::from(IsWindowEnabled(view.handle) != 0),
-                0,
-            );
+        Control::TreeView => {
+            native::send_repaint(view.handle, TVM_SETBKCOLOR, 0, fill as isize);
+            native::send_repaint(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
         }
-        native::invalidate(view.handle, true);
-        for &radio in view.choices.radios() {
-            native::invalidate(radio, true);
-        }
+        _ => {}
     }
+    native::invalidate(view.handle, true);
 }

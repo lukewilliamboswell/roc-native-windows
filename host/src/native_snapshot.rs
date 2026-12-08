@@ -34,15 +34,12 @@ use windows_sys::Win32::UI::Controls::{
     TVIF_TEXT, TVIS_EXPANDED, TVITEMW, TVM_GETCOUNT, TVM_GETITEMW, TVM_GETNEXTITEM,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BS_TYPEMASK, CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN,
-    ES_MULTILINE, ES_PASSWORD, ES_READONLY, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetClassNameW,
-    GetParent, GetScrollInfo, GetWindow, GetWindowLongPtrW, GetWindowRect, LB_GETCOUNT,
-    LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, SB_VERT, SCROLLINFO, SIF_POS, SendMessageW,
-    WM_GETFONT, WS_DISABLED, WS_TABSTOP, WS_VISIBLE,
+    BS_TYPEMASK, CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, ES_MULTILINE,
+    ES_PASSWORD, ES_READONLY, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetClassNameW, GetParent,
+    GetScrollInfo, GetWindow, GetWindowLongPtrW, GetWindowRect, LB_GETCOUNT, LB_GETCURSEL,
+    LB_GETTEXT, LB_GETTEXTLEN, SB_VERT, SCROLLINFO, SIF_POS, SendMessageW, WM_GETFONT, WS_DISABLED,
+    WS_TABSTOP, WS_VISIBLE,
 };
-
-/// TBM_GETPOS, which windows-sys does not export.
-const TBM_GETPOS: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FontSpec {
@@ -307,32 +304,15 @@ fn read_tree_parts(hwnd: HWND) -> Vec<String> {
 }
 
 /// Control-specific projected parts (list-view headers & rows, combo/list/tab
-/// items, tree hierarchy & caret, or a radio group's individual radios).
-fn parts(surface: &Surface, key: Key, hwnd: HWND, class: &str) -> Vec<String> {
+/// items, or tree hierarchy & caret).
+fn parts(hwnd: HWND, class: &str) -> Vec<String> {
     match class {
         "SysListView32" => read_list_view_parts(hwnd),
         "ComboBox" => read_choice_items(hwnd, CB_GETCOUNT, CB_GETLBTEXTLEN, CB_GETLBTEXT),
         "ListBox" => read_choice_items(hwnd, LB_GETCOUNT, LB_GETTEXTLEN, LB_GETTEXT),
         "SysTabControl32" => read_tab_items(hwnd),
         "SysTreeView32" => read_tree_parts(hwnd),
-        _ => surface
-            .radio_handles(key)
-            .into_iter()
-            .map(|radio| {
-                // SAFETY: Plain queries of a live radio.
-                let (style, check) = unsafe {
-                    (
-                        GetWindowLongPtrW(radio, GWL_STYLE) as u32,
-                        SendMessageW(radio, BM_GETCHECK, 0, 0),
-                    )
-                };
-                format!(
-                    "{}|{}|{check}",
-                    window_text(radio),
-                    style & WS_DISABLED == 0
-                )
-            })
-            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -396,8 +376,6 @@ impl NativeSnapshot {
             let text = (class != "Edit" || !editing).then(|| window_text(hwnd));
             // SAFETY: Every message below only reads the control's state.
             let state = match class.as_str() {
-                "Button" => Some(unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) }),
-                "msctls_trackbar32" => Some(unsafe { SendMessageW(hwnd, TBM_GETPOS, 0, 0) }),
                 "ComboBox" => Some(unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0) }),
                 "ListBox" => Some(unsafe { SendMessageW(hwnd, LB_GETCURSEL, 0, 0) }),
                 "SysTabControl32" => Some(unsafe { SendMessageW(hwnd, TCM_GETCURSEL, 0, 0) }),
@@ -406,7 +384,7 @@ impl NativeSnapshot {
             };
             let flags = meaningful_flags(&class, style);
             let font = font_spec(hwnd);
-            let parts = parts(surface, key, hwnd, &class);
+            let parts = parts(hwnd, &class);
             snapshot.views.insert(
                 key,
                 ViewState {
@@ -505,15 +483,13 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_detects_font_slider_choice_and_tree_differences() {
+    fn snapshot_detects_font_field_choice_and_tree_differences() {
         let mut a = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-vstack")
                 .element(10, 3, 0, "ui-text")
                 .text(11, 10, 0, "Heading")
-                .element(20, 3, 0, "ui-slider")
-                .attr(20, "min", Some("0"))
-                .attr(20, "max", Some("10"))
-                .attr(20, "value", Some("2"))
+                .element(20, 3, 0, "ui-text-field")
+                .attr(20, "value", Some("draft"))
                 .element(30, 3, 0, "ui-combo-box")
                 .attr(30, "selected", Some("k0"))
                 .element(31, 30, 0, "ui-choice")
@@ -546,15 +522,15 @@ mod tests {
             "expected font mismatch on ui-text: {font_diff:?}"
         );
 
-        // Slider value change must be detected via TBM_GETPOS.
-        let before_slider = take(&a);
+        // Text-field value change must be detected.
+        let before_field = take(&a);
         a.apply(|c| {
-            c.attr(20, "value", Some("8"));
+            c.attr(20, "value", Some("updated"));
         });
-        let slider_diff = before_slider.differences(&take(&a), &a.tree);
+        let field_diff = before_field.differences(&take(&a), &a.tree);
         assert!(
-            slider_diff.iter().any(|line| line.contains("ui-slider")),
-            "expected slider mismatch: {slider_diff:?}"
+            field_diff.iter().any(|line| line.contains("ui-text-field")),
+            "expected text-field mismatch: {field_diff:?}"
         );
 
         // ComboBox item label & selection change must be detected.
