@@ -388,22 +388,19 @@ fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
             }
         }
         ShapeKind::Path => {
-            if node.shape_props.path.is_empty() {
-                return;
-            }
-            if let Ok(path) = BezPath::from_svg(&node.shape_props.path) {
+            if let Some(path) = node.shape_path.as_ref() {
                 let path_transform = transform * Affine::translate((rect.x0, rect.y0));
                 ctx.set_transform(path_transform);
                 if let Some(c) = fill {
                     ctx.set_paint(c);
-                    ctx.fill_path(&path);
+                    ctx.fill_path(path);
                 }
                 if let Some(sc) = stroke_color
                     && stroke_width > 0.0
                 {
                     ctx.set_paint(sc);
                     ctx.set_stroke(Stroke::new(f64::from(stroke_width)));
-                    ctx.stroke_path(&path);
+                    ctx.stroke_path(path);
                 }
             }
         }

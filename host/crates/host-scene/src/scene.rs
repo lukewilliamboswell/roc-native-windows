@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use kurbo::{Point, Rect, RoundedRect, Shape};
+use kurbo::{BezPath, Point, Rect, RoundedRect, Shape};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Layout, LayoutContext,
     StyleProperty,
@@ -56,6 +56,15 @@ pub struct SceneNode {
     pub abs_rect: Rect,
     /// Cached Parley layout for `NodeKind::Text`.
     pub(crate) cached_text_layout: Option<Layout<ColorBrush>>,
+    /// `shape-path` parsed once when the attribute changes (never per paint).
+    /// `None` when the path is empty or not valid SVG path data.
+    pub shape_path: Option<BezPath>,
+    /// Bumped whenever the node's visual content changes (paint, shape,
+    /// text, style) without regard to where it is drawn.
+    pub content_rev: u64,
+    /// Bumped whenever the node's placement changes (layout rect or
+    /// transform) without changing its content.
+    pub transform_rev: u64,
 }
 
 impl SceneNode {
@@ -85,6 +94,9 @@ impl SceneNode {
             local_rect: Rect::ZERO,
             abs_rect: Rect::ZERO,
             cached_text_layout: None,
+            shape_path: None,
+            content_rev: 0,
+            transform_rev: 0,
         }
     }
 
@@ -470,7 +482,11 @@ impl Scene {
 
     /// Set the root node of the scene tree.
     pub fn set_root(&mut self, root: Option<NodeId>) {
-        self.root = root.filter(|id| self.nodes.contains_key(id));
+        let root = root.filter(|id| self.nodes.contains_key(id));
+        if root == self.root {
+            return;
+        }
+        self.root = root;
         self.reconcile_input_state();
         self.layout_dirty = true;
         self.damage.mark_full();
@@ -541,11 +557,32 @@ impl Scene {
         if !self.nodes.contains_key(&parent) {
             return;
         }
+        // Deduplicate, skip missing nodes and cycles.
+        let mut seen = HashSet::with_capacity(children.len());
+        let new_children: Vec<NodeId> = children
+            .iter()
+            .copied()
+            .filter(|&child_id| {
+                child_id != parent
+                    && self.nodes.contains_key(&child_id)
+                    && seen.insert(child_id)
+                    && !self.is_ancestor_of(child_id, parent)
+            })
+            .collect();
         let old_children = self
             .nodes
             .get(&parent)
             .map(|n| n.children.clone())
             .unwrap_or_default();
+        // An unchanged child list is the common case on every wire sync: it
+        // must not dirty layout or damage the whole frame.
+        if new_children == old_children
+            && new_children
+                .iter()
+                .all(|c| self.nodes.get(c).is_some_and(|n| n.parent == Some(parent)))
+        {
+            return;
+        }
 
         for old_child in old_children {
             if let Some(child) = self.nodes.get_mut(&old_child)
@@ -554,18 +591,7 @@ impl Scene {
                 child.parent = None;
             }
         }
-
-        // Deduplicate, skip missing nodes and direct self-cycles.
-        let mut seen = HashSet::with_capacity(children.len());
-        let mut new_children = Vec::with_capacity(children.len());
-        for &child_id in children {
-            if child_id == parent
-                || !self.nodes.contains_key(&child_id)
-                || !seen.insert(child_id)
-                || self.is_ancestor_of(child_id, parent)
-            {
-                continue;
-            }
+        for &child_id in &new_children {
             // Detach from any previous parent.
             if let Some(prev_parent) = self.nodes.get(&child_id).and_then(|c| c.parent)
                 && prev_parent != parent
@@ -576,7 +602,6 @@ impl Scene {
             if let Some(child) = self.nodes.get_mut(&child_id) {
                 child.parent = Some(parent);
             }
-            new_children.push(child_id);
         }
 
         if let Some(p) = self.nodes.get_mut(&parent) {
@@ -598,6 +623,7 @@ impl Scene {
                 if node.text_content != text {
                     node.text_content = text.to_owned();
                     node.cached_text_layout = None;
+                    node.content_rev += 1;
                     let bounds = node.damage_bounds();
                     self.layout_dirty = true;
                     self.damage.mark_rect(bounds);
@@ -608,6 +634,7 @@ impl Scene {
                 if let Some(edit) = node.text_edit.as_mut()
                     && edit.sync_controlled_value(text, &mut self.font_cx, &mut self.layout_cx)
                 {
+                    node.content_rev += 1;
                     let bounds = node.damage_bounds();
                     self.damage.mark_rect(bounds);
                 }
@@ -1042,6 +1069,7 @@ impl Scene {
             "shape-path" => {
                 if node.shape_props.path != value {
                     node.shape_props.path = value.to_owned();
+                    node.shape_path = parse_shape_path(value);
                     visual_changed = true;
                 }
             }
@@ -1178,6 +1206,9 @@ impl Scene {
             _ => {}
         }
 
+        if visual_changed {
+            node.content_rev += 1;
+        }
         let new_bounds = node.damage_bounds();
         if layout_changed {
             self.layout_dirty = true;
@@ -1408,7 +1439,15 @@ impl Scene {
                 return;
             };
             node.local_rect = local;
-            node.abs_rect = abs;
+            if node.abs_rect != abs {
+                // A node moved or resized by layout repaints where it was
+                // and where it is now (damage-clipped rendering relies on it).
+                let old_bounds = node.damage_bounds();
+                node.abs_rect = abs;
+                node.transform_rev += 1;
+                self.damage.mark_rect(old_bounds);
+                self.damage.mark_rect(node.damage_bounds());
+            }
             (
                 node.kind,
                 node.children.clone(),
@@ -2402,6 +2441,7 @@ impl Scene {
                 any_active = true;
             }
             if changed {
+                node.content_rev += 1;
                 damaged_rects.push(prev_bounds);
                 damaged_rects.push(node.damage_bounds());
                 if had_color && node.kind == NodeKind::Text {
@@ -2588,6 +2628,7 @@ impl Scene {
                 node.abs_rect.x1 + dx,
                 node.abs_rect.y1 + dy,
             );
+            node.transform_rev += 1;
             node.children.clone()
         };
         for cid in children {
@@ -2671,6 +2712,14 @@ fn measure_scene_node(
         }
     };
     taffy::LayoutOutput::from_outer_size(size)
+}
+
+/// Parse `shape-path` SVG path data once; empty or invalid data draws nothing.
+fn parse_shape_path(value: &str) -> Option<BezPath> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    BezPath::from_svg(value).ok()
 }
 
 fn unscale_point(pt: Point, rect: Rect, scale: f32) -> Point {
