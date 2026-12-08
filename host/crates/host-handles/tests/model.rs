@@ -823,3 +823,37 @@ fn ten_thousand_opens_and_drops_stay_under_the_cap() {
     }
     assert_eq!(w.destroyed.lock().unwrap().len(), 10_000);
 }
+
+/// A refused open names the cap that refused it: the owner's while the
+/// kind has room, the kind's global cap once that is reached.
+#[test]
+fn a_refused_open_names_the_cap_that_refused_it() {
+    let table = KindTable::new(
+        KindSpec {
+            kind: KIND,
+            global_cap: 3,
+            per_owner_cap: 2,
+            sharing: Sharing::Exclusive,
+            resource_byte_cap: 0,
+        },
+        Arc::new(NoMemory),
+    );
+    let destroyed = Arc::new(Mutex::new(Vec::new()));
+    let probe = |id| Probe {
+        id,
+        destroyed: destroyed.clone(),
+    };
+    let limit = |result: Result<Token, Refused<Probe>>| match result {
+        Err(Refused::AtCap { limit, .. }) => limit,
+        Ok(_) => panic!("the open is at a cap"),
+    };
+    assert!(table.mint(attempt(1), probe(1)).is_ok());
+    assert!(table.mint(attempt(1), probe(2)).is_ok());
+    assert_eq!(
+        limit(table.mint(attempt(1), probe(3))),
+        2,
+        "the owner's cap"
+    );
+    assert!(table.mint(attempt(2), probe(4)).is_ok());
+    assert_eq!(limit(table.mint(attempt(3), probe(5))), 3, "the global cap");
+}

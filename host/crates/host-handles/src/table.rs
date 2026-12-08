@@ -27,6 +27,9 @@ pub enum Refused<T> {
         /// owner's own for its per-owner cap. A dropped box its owner has
         /// yet to publish does not count: nothing promises it will be.
         pending: bool,
+        /// The cap that refused: the kind's global cap when that is
+        /// reached, otherwise the owner's.
+        limit: u32,
         /// The resource that found no slot.
         resource: T,
     },
@@ -210,14 +213,21 @@ impl<T: Destroy + Send + 'static> KindTable<T> {
     pub fn mint(&self, owner: Owner, resource: T) -> Result<Token, Refused<T>> {
         let mut meta = self.lock();
         if self.capped(&meta, owner, 1) {
+            let limit = if meta.count.saturating_add(1) > self.spec.global_cap {
+                self.spec.global_cap
+            } else {
+                self.spec.per_owner_cap
+            };
             return Err(Refused::AtCap {
                 pending: self.pending_for(&meta, owner, 1),
+                limit,
                 resource,
             });
         }
         let Some(index) = self.take_slot(&mut meta) else {
             return Err(Refused::AtCap {
                 pending: false,
+                limit: self.spec.global_cap,
                 resource,
             });
         };

@@ -321,9 +321,8 @@ pub(crate) fn mint(opening: &Opening, sim: Option<Box<SimConnection>>) -> Result
             record: opening.record.clone(),
         }),
     });
-    workers::mint_for_job(&TABLE, ConnRes(conn)).map_err(|Refused::AtCap { .. }| {
-        Failure::TooManyConnections(u64::from(PER_OWNER_CAP.min(GLOBAL_CAP)))
-    })
+    workers::mint_for_job(&TABLE, ConnRes(conn))
+        .map_err(|Refused::AtCap { limit, .. }| Failure::TooManyConnections(u64::from(limit)))
 }
 
 /// The connection's `io_timeout`.
