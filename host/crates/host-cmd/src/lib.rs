@@ -1,14 +1,17 @@
 //! Running other programs from the Windows host.
 //!
 //! This crate holds command-line quoting, the batch-file rule, the two
-//! bounded pipe buffers and the `stderr` setting. It is a pure core: it has
+//! bounded pipe buffers and the `stderr` setting, the decoder for a launch
+//! as the platform sends it, and the merged environment block. It is a pure core: it has
 //! no Win32, starts no thread, reads no clock and owns no global. Its shell
 //! (`CreateProcessW`, the handle list, pipes and job objects) is in the host
 //! crate. Nothing here starts a process.
 
+pub mod env;
 pub mod pipes;
 pub mod program;
 pub mod quote;
+pub mod request;
 
 pub use pipes::{Consumer, Pipes, Stderr, StderrTarget, Stream, Taken};
 pub use program::{ProgramRefusal, check_program, search_name};

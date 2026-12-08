@@ -281,6 +281,31 @@ impl Pipes {
         }
     }
 
+    /// Whether [`Pipes::take`] on `stream` would answer something other than
+    /// [`Taken::Wait`]: what the shell checks, without taking, before it
+    /// parks a job that reads.
+    pub fn readable(&self, stream: Stream) -> bool {
+        let Some(buffer) = self.buffer(stream) else {
+            return true;
+        };
+        if buffer.status == Status::Overflowed {
+            return true;
+        }
+        if matches!(self.consumer, Consumer::Collect { .. }) {
+            return self.all_settled();
+        }
+        !buffer.bytes.is_empty() || buffer.status != Status::Open
+    }
+
+    /// Whether a collected stream passed its limit. The shell then ends the
+    /// child at once: `output!` fails whatever the other stream does.
+    pub fn overflowed(&self) -> bool {
+        [Some(&self.out), self.err.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|b| b.status == Status::Overflowed)
+    }
+
     /// Every piped stream has stopped producing: ended, failed or overflowed.
     pub fn all_settled(&self) -> bool {
         [Some(&self.out), self.err.as_ref()]
@@ -379,7 +404,9 @@ mod tests {
         p.on_end(Stream::Stdout).unwrap();
         assert_eq!(p.take(Stream::Stdout, 8), Taken::Wait, "stderr is open");
         p.next_read(Stream::Stderr).unwrap();
+        assert!(!p.overflowed());
         p.on_read(Stream::Stderr, b"wxyz").unwrap();
+        assert!(p.overflowed() && p.readable(Stream::Stderr));
         assert_eq!(p.take(Stream::Stderr, 8), Taken::TooLarge { limit: 3 });
         assert_eq!(p.next_read(Stream::Stderr), None);
         assert!(p.all_settled());

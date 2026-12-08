@@ -154,7 +154,15 @@ impl Sim {
 
     fn take(&mut self, pipe: usize, max: usize) -> bool {
         let stream = STREAMS[pipe];
-        let progressed = match self.pipes.take(stream, max) {
+        let readable = self.pipes.readable(stream);
+        let taken = self.pipes.take(stream, max);
+        // `readable` is what the shell checks before it parks a reader: it
+        // must agree with `take` exactly, or a job parks with data waiting
+        // (when max > 0) or spins.
+        if max > 0 {
+            assert_eq!(readable, taken != Taken::Wait, "{taken:?}");
+        }
+        let progressed = match taken {
             Taken::Bytes(b) => {
                 assert!(!b.is_empty() && b.len() <= max);
                 self.taken[pipe].extend(b);
