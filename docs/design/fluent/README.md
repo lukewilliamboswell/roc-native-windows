@@ -1,6 +1,6 @@
 # Fluent design specs
 
-The reference for how our custom-drawn controls should look and behave on Windows 11. Contributors and agents should read these before changing the Fluent tokens in `platform/FluentTokens.roc`, the controls in `platform/FluentControls.roc`, the scene engine in `host/crates/host-scene/`, or its Win32 shell in `host/src/scene/`, and should write expect checks against the numbers here.
+The reference for how our custom-drawn controls should look and behave on Windows 11. Contributors and agents should read these before changing the Fluent tokens in `platform/FluentTokens.roc`, the pure-Roc control modules (`platform/FluentControls.roc`, `platform/FluentPickers.roc`, `platform/FluentCollections.roc`, `platform/FluentDataGrid.roc`, `platform/FluentLayout.roc`, `platform/FluentOverlays.roc`), the scene engine in `host/crates/host-scene/`, or its Win32 shell in `host/src/scene/`, and should write expect checks against the numbers here.
 
 ## Files
 

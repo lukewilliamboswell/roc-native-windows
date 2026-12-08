@@ -19,7 +19,7 @@
  *   the focused item moves focus to the collapsed item; removing the
  *   selected node clears the selection; disabled tree ignores input; UIA
  *   `ExpandCollapseState` Expanded / Collapsed / LeafNode),
- * - the pure-Roc Fluent collection controls in `platform/FluentControls.roc`,
+ * - the pure-Roc Fluent collection controls in `platform/FluentCollections.roc`,
  *   which keep this state in Roc and render the viewport slice as `prim-box`
  *   rows inside a `prim-scroll`, and `host-a11y` (`A11yTree`), which exposes
  *   the rendered rows to UIA through `accesskit_windows`.

@@ -468,10 +468,13 @@ without the one below it.
 * `platform/Primitive.roc` holds the platform-private builders and wire
   codecs for `prim-box`, `prim-text`, `prim-shape`, `prim-scroll` and
   `prim-text-edit`: layout, paint, text, input and `a11y-*` attributes.
-* `platform/FluentControls.roc` composes the controls from primitives
-  and tokens, one per spec in `docs/design/fluent/`. A control's look in
-  each state, its keyboard handling and its accessibility attributes are
-  pure Roc. `Ui` exposes them.
+* `platform/FluentControls.roc`, `platform/FluentPickers.roc`,
+  `platform/FluentCollections.roc`, `platform/FluentDataGrid.roc`,
+  `platform/FluentLayout.roc` and `platform/FluentOverlays.roc` compose
+  the controls from primitives and tokens, one per spec in
+  `docs/design/fluent/`. A control's look in each state, its keyboard
+  handling and its accessibility attributes are pure Roc. `Ui` exposes
+  them.
 
 The host sends the facts as the `roc-system-facts` event when the
 theme, contrast, accent, DPI, motion setting or font changes, so a

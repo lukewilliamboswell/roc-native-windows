@@ -34,11 +34,13 @@ moved, as before.
 == Fluent 2 controls built from primitives
 
 * `Ui` controls are being rebuilt as Fluent 2 controls written in Roc
-(`platform/FluentControls.roc`) and drawn by the platform, in place of
-Win32 common controls. Each is composed from five primitive elements:
-`prim-box`, `prim-text`, `prim-shape`, `prim-scroll` and
-`prim-text-edit`. See "Composable UI Primitives" in the architecture
-guide.
+(`platform/FluentControls.roc`, `platform/FluentPickers.roc`,
+`platform/FluentCollections.roc`, `platform/FluentDataGrid.roc`,
+`platform/FluentLayout.roc` and `platform/FluentOverlays.roc`) and drawn
+by the platform, in place of Win32 common controls. Each is composed from
+five primitive elements: `prim-box`, `prim-text`, `prim-shape`,
+`prim-scroll` and `prim-text-edit`. See "Composable UI Primitives" in the
+architecture guide.
 * Their look follows the specs in `docs/design/fluent/`, whose colours,
 sizes, timings, keys and UIA properties were read from WinUI 3's own
 theme resources, templates and automation peers.
