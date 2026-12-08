@@ -423,6 +423,7 @@ and `host-cmd` take bytes and values and return decisions.
 | `host_reactor.qnt` | `host-reactor` | `tests/latch_model.rs` | `loom_tests` in `latch.rs`
 | `host_handles.qnt` | `host-handles` | `tests/model.rs` | `tests/loom.rs`
 | `scene_input.qnt` | `host-scene` | `tests/scene_input_model.rs` | none
+| `scene_canvas.qnt` | `host-scene` | `tests/scene_canvas_model.rs` | none
 | none | `host-a11y` | `tests/a11y_tests.rs` | none
 | none | `host-net` | `tests/budget.rs`, `tests/conn.rs`, `tests/io.rs`, and in `tls.rs` | none
 | none | `host-cmd` | `tests/quoting.rs`, `tests/batch.rs`, `tests/pipes.rs` | none

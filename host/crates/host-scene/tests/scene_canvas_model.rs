@@ -1,0 +1,482 @@
+//! Property-test mirror of `models/scene_canvas.qnt` for the parts of the
+//! model `host-scene` implements: prepared buffers per `(layer, slot,
+//! revision)`, mark visibility and removal, restyling, and mark hover,
+//! press and click. Each action drives the real `Scene` under the model's
+//! action name; after each step the emitted `mark-*` events must equal the
+//! model's, and `invBufferRevisionsMonotonic`, `invHoverPairing` and
+//! `invPickConsistency` must hold.
+//!
+//! The model's viewport, inertia, layer-cache and mark-focus actions
+//! describe later work and are not mirrored here.
+//!
+//! Concrete layout: a 400x100 DIP canvas shows world `0..4 x 0..1`, so model
+//! position `p` is DIP `(100 p + 50, 50)`. Marks 1 and 2 belong to layer 1
+//! and cover world `1..2` and `2..4`; mark 3 belongs to layer 2 (drawn on
+//! top) and covers `2..3`, matching the model's `cover`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use host_scene::buffer::slot;
+use host_scene::{
+    MarkEventKind, NodeId, NodeKind, PointerButton, PreparedBuffer, Scene, SceneEvent,
+    prepare_layer_buffer,
+};
+use proptest::prelude::*;
+
+const CANVAS: NodeId = NodeId(1);
+const LAYERS: [u64; 2] = [1, 2];
+const MARKS: [u32; 3] = [1, 2, 3];
+
+fn layer_node(layer: u64) -> NodeId {
+    NodeId(10 + layer)
+}
+
+fn mark_layer(mark: u32) -> u64 {
+    if mark == 3 { 2 } else { 1 }
+}
+
+/// World x-extent of a mark.
+fn mark_span(mark: u32) -> (f32, f32) {
+    match mark {
+        1 => (1.0, 2.0),
+        2 => (2.0, 4.0),
+        _ => (2.0, 3.0),
+    }
+}
+
+/// Topmost mark first at world position `w` (the model's `cover`).
+fn cover(w: u8) -> &'static [u32] {
+    match w {
+        1 => &[1],
+        2 => &[3, 2],
+        3 => &[2],
+        _ => &[],
+    }
+}
+
+/// Minimal `RGEO` v1 encoder: one closed rectangle per mark, raw `f32`.
+fn rgeo(marks: &[u32]) -> Vec<u8> {
+    let n = marks.len() as u32;
+    let mut out = Vec::new();
+    out.extend(b"RGEO");
+    out.extend([1, 0, 1, 0]);
+    out.extend(1.0f64.to_le_bytes());
+    out.extend(1.0f64.to_le_bytes());
+    out.extend(0.0f64.to_le_bytes());
+    out.extend(0.0f64.to_le_bytes());
+    for v in [n, n * 5, n * 4, 0, 0] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(0.0f32.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(n.to_le_bytes());
+    for (i, &m) in marks.iter().enumerate() {
+        let i = i as u32;
+        let (x0, x1) = mark_span(m);
+        for v in [m, i * 5, 5, i * 4] {
+            out.extend(v.to_le_bytes());
+        }
+        for v in [x0, 0.0, x1, 1.0] {
+            out.extend(v.to_le_bytes());
+        }
+    }
+    for _ in marks {
+        out.extend([0, 1, 1, 1, 4]);
+    }
+    for &m in marks {
+        let (x0, x1) = mark_span(m);
+        for (x, y) in [(x0, 0.0), (x1, 0.0), (x1, 1.0), (x0, 1.0)] {
+            out.extend(f32::to_le_bytes(x));
+            out.extend(f32::to_le_bytes(y));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+enum Action {
+    AttachBuffer { layer: u64, slot: u16, rev: u32 },
+    RemoveLayer(u64),
+    SetVisible(u32, bool),
+    RemoveMark(u32),
+    Restyle,
+    PointerMove(u8),
+    PointerLeave,
+    PointerDown(u8),
+    PointerUp(u8),
+}
+
+fn action() -> impl Strategy<Value = Action> {
+    prop_oneof![
+        (
+            1u64..=2,
+            prop_oneof![Just(slot::GEOMETRY), Just(slot::FILL)],
+            1u32..=4
+        )
+            .prop_map(|(layer, slot, rev)| Action::AttachBuffer { layer, slot, rev }),
+        (1u64..=2).prop_map(Action::RemoveLayer),
+        (1u32..=3, any::<bool>()).prop_map(|(m, v)| Action::SetVisible(m, v)),
+        (1u32..=3).prop_map(Action::RemoveMark),
+        Just(Action::Restyle),
+        (0u8..4).prop_map(Action::PointerMove),
+        Just(Action::PointerLeave),
+        (0u8..4).prop_map(Action::PointerDown),
+        (0u8..4).prop_map(Action::PointerUp),
+    ]
+}
+
+/// The model's state, restricted to the mirrored variables.
+#[derive(Default)]
+struct Model {
+    layer_dead: BTreeMap<u64, bool>,
+    last_rev: BTreeMap<(u64, u16), u32>,
+    mark_dead: BTreeMap<u32, bool>,
+    mark_hidden: BTreeMap<u32, bool>,
+    hovered: Option<u32>,
+    pressed: Option<Option<u32>>,
+}
+
+impl Model {
+    fn layer_live(&self, l: u64) -> bool {
+        !self.layer_dead.get(&l).copied().unwrap_or(false)
+    }
+
+    fn mark_live(&self, m: u32) -> bool {
+        !self.mark_dead.get(&m).copied().unwrap_or(false)
+    }
+
+    fn shown(&self, m: u32) -> bool {
+        let l = mark_layer(m);
+        self.layer_live(l)
+            && self
+                .last_rev
+                .get(&(l, slot::GEOMETRY))
+                .copied()
+                .unwrap_or(0)
+                > 0
+            && self.mark_live(m)
+            && !self.mark_hidden.get(&m).copied().unwrap_or(false)
+    }
+
+    fn pick_at(&self, pos: u8) -> Option<u32> {
+        cover(pos).iter().copied().find(|&m| self.shown(m))
+    }
+
+    /// `reconcileInputAfterTreeChange`: leave a hovered mark no longer shown.
+    fn reconcile(&mut self, events: &mut Vec<(MarkEventKind, u32)>) {
+        if let Some(h) = self.hovered
+            && !self.shown(h)
+        {
+            events.push((MarkEventKind::Leave, h));
+            self.hovered = None;
+        }
+    }
+
+    fn hover(&mut self, next: Option<u32>, events: &mut Vec<(MarkEventKind, u32)>) {
+        if self.hovered != next {
+            if let Some(old) = self.hovered {
+                events.push((MarkEventKind::Leave, old));
+            }
+            if let Some(new) = next {
+                events.push((MarkEventKind::Enter, new));
+            }
+            self.hovered = next;
+        }
+    }
+}
+
+struct Harness {
+    scene: Scene,
+    model: Model,
+    /// Open hover per the emitted events (`invHoverPairing` ghost).
+    open: Option<u32>,
+    /// Restyles so far (each picks a fresh stroke colour).
+    restyles: u32,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let mut scene = Scene::new();
+        scene.create_node(CANVAS, NodeKind::Canvas);
+        scene.set_attr(CANVAS, "layout-w", "400");
+        scene.set_attr(CANVAS, "layout-h", "100");
+        scene.set_attr(CANVAS, "canvas-world", "0,0,4,1");
+        scene.set_attr(CANVAS, "canvas-fit", "fill");
+        let layers: Vec<NodeId> = LAYERS.iter().map(|&l| layer_node(l)).collect();
+        for &id in &layers {
+            scene.create_node(id, NodeKind::Layer);
+            scene.set_attr(id, "layer-kind", "shapes");
+            scene.set_attr(id, "layer-key", &format!("L{}", id.0));
+            scene.set_attr(id, "layer-fill", "#336699FF");
+            scene.set_attr(id, "layer-pick", "fill");
+        }
+        scene.set_children(CANVAS, &layers);
+        scene.set_root(Some(CANVAS));
+        scene.layout(400.0, 100.0, 1.0);
+        scene.drain_events();
+        Self {
+            scene,
+            model: Model::default(),
+            open: None,
+            restyles: 0,
+        }
+    }
+
+    fn live_marks_of(&self, layer: u64) -> Vec<u32> {
+        MARKS
+            .iter()
+            .copied()
+            .filter(|&m| mark_layer(m) == layer && self.model.mark_live(m))
+            .collect()
+    }
+
+    fn attach_geometry(&mut self, layer: u64) {
+        let bytes = rgeo(&self.live_marks_of(layer));
+        let buffer = Arc::new(prepare_layer_buffer(slot::GEOMETRY, &bytes).expect("valid RGEO"));
+        assert_eq!(
+            self.scene
+                .attach_buffer(layer_node(layer), slot::GEOMETRY, Some(buffer)),
+            Ok(())
+        );
+    }
+
+    fn sync_visibility(&mut self, layer: u64) {
+        // Removed marks stay listed, so removal is seen through the geometry.
+        let visible: Vec<String> = MARKS
+            .into_iter()
+            .filter(|&m| mark_layer(m) == layer)
+            .filter(|m| !self.model.mark_hidden.get(m).copied().unwrap_or(false))
+            .map(|m| m.to_string())
+            .collect();
+        // An empty list would mean "all": name an id no mark has instead.
+        let value = if visible.is_empty() {
+            u32::MAX.to_string()
+        } else {
+            visible.join(",")
+        };
+        self.scene
+            .set_attr(layer_node(layer), "layer-visible", &value);
+    }
+
+    fn dip(pos: u8) -> (f32, f32) {
+        (f32::from(pos) * 100.0 + 50.0, 50.0)
+    }
+
+    /// Run one action; returns the model's expected mark events, or `None`
+    /// when the action's precondition fails (skipped).
+    fn step(&mut self, action: &Action) -> Option<Vec<(MarkEventKind, u32)>> {
+        let mut expected = Vec::new();
+        match *action {
+            Action::AttachBuffer {
+                layer,
+                slot: s,
+                rev,
+            } => {
+                let prev = self.model.last_rev.get(&(layer, s)).copied().unwrap_or(0);
+                let apply = self.model.layer_live(layer) && rev > prev;
+                // Stale revisions are dropped before they reach the scene
+                // (`BufferBridge` orders by arrival).
+                if apply {
+                    let before = self.scene.node(CANVAS).unwrap().content_rev;
+                    self.model.last_rev.insert((layer, s), rev);
+                    if s == slot::GEOMETRY {
+                        self.attach_geometry(layer);
+                    } else {
+                        let n = self.live_marks_of(layer).len();
+                        let colors: Arc<[u32]> =
+                            (0..n as u32).map(|i| 0x1020_30FF + rev + i).collect();
+                        let buffer = Arc::new(PreparedBuffer::Colors(colors));
+                        assert_eq!(
+                            self.scene.attach_buffer(layer_node(layer), s, Some(buffer)),
+                            Ok(())
+                        );
+                    }
+                    let after = self.scene.node(CANVAS).unwrap().content_rev;
+                    assert!(after > before, "an applied buffer bumps content_rev");
+                }
+                self.model.reconcile(&mut expected);
+            }
+            Action::RemoveLayer(layer) => {
+                if !self.model.layer_live(layer) {
+                    return None;
+                }
+                self.model.layer_dead.insert(layer, true);
+                self.model.last_rev.retain(|(l, _), _| *l != layer);
+                self.scene.remove_node(layer_node(layer));
+                self.model.reconcile(&mut expected);
+            }
+            Action::SetVisible(mark, visible) => {
+                let hidden = self.model.mark_hidden.get(&mark).copied().unwrap_or(false);
+                if !self.model.mark_live(mark)
+                    || !self.model.layer_live(mark_layer(mark))
+                    || hidden != visible
+                {
+                    return None;
+                }
+                self.model.mark_hidden.insert(mark, !visible);
+                self.sync_visibility(mark_layer(mark));
+                self.model.reconcile(&mut expected);
+            }
+            Action::RemoveMark(mark) => {
+                let layer = mark_layer(mark);
+                if !self.model.mark_live(mark) || !self.model.layer_live(layer) {
+                    return None;
+                }
+                self.model.mark_dead.insert(mark, true);
+                if self
+                    .model
+                    .last_rev
+                    .get(&(layer, slot::GEOMETRY))
+                    .is_some_and(|&r| r > 0)
+                {
+                    self.attach_geometry(layer);
+                }
+                self.model.reconcile(&mut expected);
+            }
+            Action::Restyle => {
+                let before = self.scene.node(CANVAS).unwrap().content_rev;
+                self.restyles += 1;
+                let stroke = format!("#{:06X}FF", self.restyles);
+                for l in LAYERS {
+                    if self.model.layer_live(l) {
+                        self.scene.set_attr(layer_node(l), "layer-stroke", &stroke);
+                    }
+                }
+                let live = LAYERS.iter().any(|&l| self.model.layer_live(l));
+                let after = self.scene.node(CANVAS).unwrap().content_rev;
+                assert!(!live || after > before, "restyle bumps content_rev");
+            }
+            Action::PointerMove(pos) => {
+                let (x, y) = Self::dip(pos);
+                self.scene.pointer_move(x, y, PointerButton::None);
+                let picked = self.model.pick_at(pos);
+                self.model.hover(picked, &mut expected);
+            }
+            Action::PointerLeave => {
+                self.scene.pointer_leave();
+                self.model.hover(None, &mut expected);
+            }
+            Action::PointerDown(pos) => {
+                if self.model.pressed.is_some() {
+                    return None;
+                }
+                let (x, y) = Self::dip(pos);
+                self.scene.pointer_down(x, y, PointerButton::Primary);
+                let picked = self.model.pick_at(pos);
+                if let Some(m) = picked {
+                    expected.push((MarkEventKind::Press, m));
+                }
+                self.model.pressed = Some(picked);
+            }
+            Action::PointerUp(pos) => {
+                let pressed = self.model.pressed.take()?;
+                let (x, y) = Self::dip(pos);
+                self.scene.pointer_up(x, y, PointerButton::Primary);
+                let picked = self.model.pick_at(pos);
+                if let Some(m) = picked
+                    && pressed == Some(m)
+                {
+                    expected.push((MarkEventKind::Click, m));
+                }
+            }
+        }
+        Some(expected)
+    }
+}
+
+fn emitted(events: Vec<SceneEvent>) -> Vec<(MarkEventKind, u32)> {
+    events
+        .into_iter()
+        .filter_map(|e| match e {
+            SceneEvent::Mark {
+                node,
+                kind,
+                mark_id,
+                ..
+            } => {
+                assert_eq!(node, CANVAS, "mark events target the canvas");
+                Some((kind, mark_id))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn scene_canvas_matches_the_model(actions in proptest::collection::vec(action(), 1..40)) {
+        let mut h = Harness::new();
+        for action in &actions {
+            let Some(expected) = h.step(action) else {
+                continue;
+            };
+            let got = emitted(h.scene.drain_events());
+            // Mark events (hover, press, click) equal the model's: picks are
+            // made at the event itself (`invPickConsistency`).
+            prop_assert_eq!(&got, &expected, "after {:?}", action);
+            // `invHoverPairing`: enter and leave strictly alternate.
+            for (kind, mark) in &got {
+                match kind {
+                    MarkEventKind::Enter => {
+                        prop_assert_eq!(h.open, None);
+                        h.open = Some(*mark);
+                    }
+                    MarkEventKind::Leave => {
+                        prop_assert_eq!(h.open, Some(*mark));
+                        h.open = None;
+                    }
+                    _ => {}
+                }
+            }
+            prop_assert_eq!(h.open, h.model.hovered);
+            if let Some(m) = h.model.hovered {
+                prop_assert!(h.model.shown(m));
+            }
+            // `invBufferRevisionsMonotonic`: a removed layer holds no revisions.
+            for l in LAYERS {
+                if !h.model.layer_live(l) {
+                    prop_assert!(h.model.last_rev.keys().all(|(layer, _)| *layer != l));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn remove_layer_while_hovered_leaves_test() {
+    // The model's `removeLayerWhileHoveredLeaveTest`.
+    let mut h = Harness::new();
+    h.step(&Action::AttachBuffer {
+        layer: 2,
+        slot: slot::GEOMETRY,
+        rev: 1,
+    });
+    h.step(&Action::PointerMove(2));
+    assert_eq!(emitted(h.scene.drain_events()), [(MarkEventKind::Enter, 3)]);
+    h.step(&Action::RemoveLayer(2));
+    assert_eq!(emitted(h.scene.drain_events()), [(MarkEventKind::Leave, 3)]);
+}
+
+#[test]
+fn stale_hover_press_repicks_test() {
+    // The model's `staleHoverPressRepicksTest`: hover mark 2, then mark 3
+    // appears on top without a move; the press picks mark 3.
+    let mut h = Harness::new();
+    h.step(&Action::AttachBuffer {
+        layer: 1,
+        slot: slot::GEOMETRY,
+        rev: 1,
+    });
+    h.step(&Action::PointerMove(2));
+    assert_eq!(emitted(h.scene.drain_events()), [(MarkEventKind::Enter, 2)]);
+    h.step(&Action::AttachBuffer {
+        layer: 2,
+        slot: slot::GEOMETRY,
+        rev: 1,
+    });
+    h.step(&Action::PointerDown(2));
+    assert_eq!(emitted(h.scene.drain_events()), [(MarkEventKind::Press, 3)]);
+}
