@@ -277,9 +277,15 @@ impl Scene {
 
     /// Register raw TTF/OTF font bytes into the scene's `FontContext`.
     pub fn register_font_data(&mut self, data: Vec<u8>) {
+        self.register_font_arc(Arc::new(data));
+    }
+
+    /// Register shared TTF/OTF/TTC font bytes into the scene's `FontContext`
+    /// without copying the underlying buffer.
+    pub fn register_font_arc(&mut self, data: Arc<Vec<u8>>) {
         self.font_cx
             .collection
-            .register_fonts(parley::fontique::Blob::new(Arc::new(data)), None);
+            .register_fonts(parley::fontique::Blob::new(data), None);
         self.layout_dirty = true;
         self.damage.mark_full();
     }
@@ -1184,6 +1190,29 @@ impl Scene {
         let mut taffy: TaffyTree<Option<NodeId>> = TaffyTree::new();
         let mut id_map: HashMap<NodeId, taffy::NodeId> = HashMap::new();
         let root_taffy = self.build_taffy_subtree(&mut taffy, &mut id_map, root_id, false, false);
+        if let Ok(mut root_style) = taffy.style(root_taffy).cloned() {
+            use taffy::MaybeResolve;
+            let mut changed = false;
+            if let Some(w) = root_style
+                .size
+                .width
+                .maybe_resolve(Some(viewport_w.max(0.0)), |_, _| 0.0)
+            {
+                root_style.size.width = taffy::style_helpers::length(w);
+                changed = true;
+            }
+            if let Some(h) = root_style
+                .size
+                .height
+                .maybe_resolve(Some(viewport_h.max(0.0)), |_, _| 0.0)
+            {
+                root_style.size.height = taffy::style_helpers::length(h);
+                changed = true;
+            }
+            if changed {
+                let _ = taffy.set_style(root_taffy, root_style);
+            }
+        }
 
         // Ensure root fills viewport when its width/height are auto.
         let has_fonts = self.font_cx.collection.family_names().next().is_some();
@@ -1197,7 +1226,7 @@ impl Scene {
                 width: AvailableSpace::Definite(viewport_w.max(0.0)),
                 height: AvailableSpace::Definite(viewport_h.max(0.0)),
             },
-            |inputs, _taffy_id, node_ctx, _style| {
+            |inputs, _taffy_id, node_ctx, style| {
                 let Some(scene_id) = node_ctx.and_then(|opt| *opt) else {
                     return taffy::LayoutOutput::from_outer_size(Size::ZERO);
                 };
@@ -1218,10 +1247,29 @@ impl Scene {
                         inputs.known_dimensions,
                         inputs.available_space,
                     ),
-                    _ => Size {
-                        width: inputs.known_dimensions.width.unwrap_or(0.0),
-                        height: inputs.known_dimensions.height.unwrap_or(0.0),
-                    },
+                    _ => {
+                        use taffy::MaybeResolve;
+                        let avail_w = match inputs.available_space.width {
+                            AvailableSpace::Definite(w) => Some(w),
+                            _ => None,
+                        };
+                        let avail_h = match inputs.available_space.height {
+                            AvailableSpace::Definite(h) => Some(h),
+                            _ => None,
+                        };
+                        Size {
+                            width: inputs
+                                .known_dimensions
+                                .width
+                                .or_else(|| style.size.width.maybe_resolve(avail_w, |_, _| 0.0))
+                                .unwrap_or(0.0),
+                            height: inputs
+                                .known_dimensions
+                                .height
+                                .or_else(|| style.size.height.maybe_resolve(avail_h, |_, _| 0.0))
+                                .unwrap_or(0.0),
+                        }
+                    }
                 };
                 taffy::LayoutOutput::from_outer_size(size)
             },
@@ -2015,6 +2063,62 @@ impl Scene {
                 self.damage.mark_rect(bounds);
             }
         }
+    }
+
+    /// True if any `prim-text-edit` node currently has an active IME composition session.
+    #[must_use]
+    pub fn is_ime_composing(&self) -> bool {
+        let target = self.ime_node.or(self.focused);
+        target
+            .and_then(|id| self.nodes.get(&id))
+            .and_then(|n| n.text_edit.as_ref())
+            .is_some_and(TextEditState::is_composing)
+    }
+
+    /// Return the viewport-relative logical DIP rectangle `(x0, y0, x1, y1)` of
+    /// the active IME / focused `prim-text-edit` caret or composition area.
+    pub fn ime_caret_rect_dip(&mut self) -> Option<(f32, f32, f32, f32)> {
+        let target = self.ime_node.or(self.focused)?;
+        let (abs_rect, pad, font_size) = {
+            let node = self.nodes.get(&target)?;
+            if node.kind != NodeKind::TextEdit {
+                return None;
+            }
+            (
+                node.abs_rect,
+                node.layout_props.pad,
+                node.text_edit_props.font_size,
+            )
+        };
+        let origin_x = abs_rect.x0 as f32 + pad.left;
+        let origin_y = abs_rect.y0 as f32 + pad.top;
+        let mut edit_opt = self.nodes.get_mut(&target).and_then(|n| n.text_edit.take());
+        let local_rect = if let Some(mut edit) = edit_opt.take() {
+            let bb = if edit.is_composing() {
+                let area = edit.ime_cursor_area(&mut self.font_cx, &mut self.layout_cx);
+                if area.width() > 0.0 || area.height() > 0.0 {
+                    Some(area)
+                } else {
+                    edit.cursor_geometry(1.5, &mut self.font_cx, &mut self.layout_cx)
+                }
+            } else {
+                edit.cursor_geometry(1.5, &mut self.font_cx, &mut self.layout_cx)
+            };
+            if let Some(node) = self.nodes.get_mut(&target) {
+                node.text_edit = Some(edit);
+            }
+            bb.map(|b| (b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32))
+        } else {
+            None
+        };
+        let (lx0, ly0, lx1, ly1) =
+            local_rect.unwrap_or((0.0, 0.0, 2.0, (font_size * 1.25).max(12.0)));
+        Some((
+            origin_x + lx0,
+            origin_y + ly0,
+            origin_x + lx1.max(lx0 + 1.5),
+            origin_y + ly1.max(ly0 + (font_size * 1.2).max(12.0)),
+        ))
     }
 
     /// Dispatch a wheel / trackpad scroll delta at logical DIP point `(x_dip, y_dip)`.
