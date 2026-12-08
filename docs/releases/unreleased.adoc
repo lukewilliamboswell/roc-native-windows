@@ -107,6 +107,12 @@ is now built but off by default until it has been tested on ARM64
 hardware. To try it, set `ROC_WINDOWS_ARM64_PREEMPT=1` in the app's
 environment; the host checks at startup that it works and otherwise stays
 cooperative.
+* A worker task that opens a file builder (`mint!`) while it already
+holds 256 handles, with some it dropped still being closed, now waits
+until one has closed and then opens, instead of getting a handle that
+`open!` refuses with `TooManyHandles`. The wait does not hold its worker
+thread, and like every wait it means the job is not run again from the
+start. With nothing being closed, the open is refused as before.
 
 == Breaking: native features in `native`
 

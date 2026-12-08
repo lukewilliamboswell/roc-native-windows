@@ -20,7 +20,7 @@ use host_handles::heap::Heap;
 use host_handles::memory::{
     CommitFailed, RESERVATION_BYTES, SLOT_BYTES, SlotMemory, locate, slot_offset,
 };
-use host_handles::reap::{CapWake, NoCapWaiters, ReaperSignal};
+use host_handles::reap::{CapWake, ReaperSignal};
 use host_handles::table::Counts;
 use host_handles::token::{Kind, Token};
 use std::ffi::c_void;
@@ -112,10 +112,12 @@ static SHELL: LazyLock<Shell> = LazyLock::new(|| {
     Shell { heap, memory }
 });
 
-/// The reaper's handle step: drain the retire stack, running destructors.
-/// Called on the reaper thread (`preempt::reaper`) each time it wakes.
+/// The reaper's handle step: drain the retire stack, running destructors,
+/// and wake the jobs waiting at the caps of the kinds that freed slots
+/// (H7, `waits::CapWaiters`). Called on the reaper thread
+/// (`preempt::reaper`) each time it wakes.
 pub(crate) fn reap_retired() {
-    drain(heap(), &NoCapWaiters);
+    drain(heap(), &super::waits::CapWaiters);
 }
 
 fn drain(heap: &Heap, waiters: &dyn CapWake) {
@@ -263,14 +265,28 @@ pub(crate) mod probe {
     pub(crate) const KIND: Kind = Kind(2);
 
     /// A probe: its destructor adds one to `destroyed`, and may sleep to
-    /// stand for a destructor that blocks.
+    /// stand for a destructor that blocks, or hold the reaper until a test
+    /// lets it go.
     pub(crate) struct Probe {
         pub(crate) destroyed: Arc<AtomicUsize>,
         pub(crate) linger: std::time::Duration,
+        pub(crate) hold: Option<Arc<Hold>>,
+    }
+
+    /// Holds the reaper inside a probe's destructor: the destructor sets
+    /// `started`, then waits for the test to release `gate`.
+    #[derive(Default)]
+    pub(crate) struct Hold {
+        pub(crate) started: std::sync::atomic::AtomicBool,
+        pub(crate) gate: std::sync::Mutex<()>,
     }
 
     impl Destroy for Probe {
         fn destroy(self: Box<Self>) {
+            if let Some(hold) = &self.hold {
+                hold.started.store(true, Ordering::Release);
+                drop(hold.gate.lock());
+            }
             std::thread::sleep(self.linger);
             self.destroyed.fetch_add(1, Ordering::AcqRel);
         }
@@ -313,6 +329,7 @@ mod tests {
                 probe::Probe {
                     destroyed: destroyed.clone(),
                     linger,
+                    hold: None,
                 },
             )
             .ok()

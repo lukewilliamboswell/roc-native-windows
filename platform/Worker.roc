@@ -65,7 +65,9 @@ import engine.WireCodec
 ## host stops jobs that can run again first. While a job waits it holds no
 ## worker thread and no admission slot, only the memory it has used (tens of
 ## KiB for a small job), and up to 10,000 jobs may wait at once. A job is
-## never stopped for memory while it waits.
+## never stopped for memory while it waits. `Files.build!` in a job that holds
+## all the handles it may, with some it dropped still closing, waits for one
+## to close, and is such a wait.
 ## A crash in a job is `Lost(AppCrash)`; exceeding
 ## `memory_limit`, or the OS refusing memory, is `Lost(OutOfMemory)`.
 ## A job that is stopped, times out or fails leaves nothing the page can see:

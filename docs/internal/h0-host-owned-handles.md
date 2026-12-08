@@ -419,9 +419,30 @@ model and its property test agree on the version here.
   `WorkFault`'s `HandleUnavailable` (24) and `ExclusiveInPreparation` (25)
   were already decoded.
 
-The reaper is a stand-in thread in the host crate
-(`host/src/effects/handles.rs`) behind `ReaperSignal` and a new `CapWake`
-hook for H7; W's reaper replaces it.
+The reaper is W's (`preempt.rs`): its handle thread drains the retire
+stack behind `ReaperSignal`, and calls the `CapWake` hook for each kind
+that freed slots.
+
+- **Waiting at a cap (H7, point 7) is built.** "Retirements pending" is
+  made exact: retired slots, on the retire stack or being destroyed, and
+  for a per-owner cap the owner's own (`KindTable`'s `Refused::AtCap`
+  `pending`, the model's `pendingFor`). Another owner's retirement frees
+  no room under a per-owner cap, and a dropped box its owner has yet to
+  publish may never be published (an answer moves it; the page's batch
+  may stay open), so neither may hold a job waiting. An open that names
+  no handle (`mint!`) publishes the attempt's own drops first, so they
+  count. At the cap with retirements pending, `roc_task_mint` calls
+  `waits::wait_for_slot`: it registers on the wait primitive (marking
+  the run, D7), lists the job under the kind in `waits::CAP_WAITERS`,
+  checks the cap again (a free between the refused open and the listing
+  would otherwise be lost; if room is there the job fires its own latch
+  and resumes at once), and parks. The reaper's `CapWake`
+  (`waits::CapWaiters`) wakes every waiter of a kind after a free, as
+  the model's `reaperDestroy` does; each opens again and waits again if
+  it is still capped. A stopped waiter's entry is dropped at the next
+  free of its kind, which is sure to come. With nothing pending, in a
+  preparation, or on the page, the open is refused as before
+  (`TooManyHandles` on `open!`).
 
 ## 9. New questions for the owner
 

@@ -371,9 +371,13 @@ pub(super) fn resolve(token: u64) -> Result<Entry> {
         .ok_or_else(|| format!("unknown file handle {token}"))
 }
 
-/// Mint a job's own handle for `owner`, an attempt. `None` at a cap.
-pub(super) fn mint_job(owner: Owner) -> Option<Token> {
-    TABLE.mint(owner, FileRes::Job).ok()
+/// Mint a job's own handle for `owner`, an attempt. At a cap,
+/// `Err(pending)`: whether retired slots on their way to the reaper will
+/// make room for it, so the job may wait (H7).
+pub(super) fn mint_job(owner: Owner) -> std::result::Result<Token, bool> {
+    TABLE
+        .mint(owner, FileRes::Job)
+        .map_err(|Refused::AtCap { pending, .. }| pending)
 }
 
 /// Whether `owner` may take `adding` more file handles now.

@@ -17,15 +17,14 @@ pub trait ReaperSignal: Send + Sync {
 }
 
 /// The hook the reaper calls after freeing slots of a kind, so a job that
-/// waits at that kind's cap can try again (H7, through
-/// `host_reactor::wait::Waker`). Until H7 lands the host passes
-/// [`NoCapWaiters`].
+/// waits at that kind's cap can try again (H7, through the wait
+/// primitive's latch). The host's is `waits::CapWaiters`.
 pub trait CapWake: Send + Sync {
     /// Slots of `kind` were freed.
     fn freed(&self, kind: crate::token::Kind);
 }
 
-/// No job waits at a cap yet (H7 is not built).
+/// A reaper with no jobs that wait at a cap, for tests of the heap alone.
 #[derive(Debug, Default)]
 pub struct NoCapWaiters;
 

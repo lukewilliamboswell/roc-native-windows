@@ -896,6 +896,7 @@ mod tests {
                     handles::probe::Probe {
                         destroyed: Default::default(),
                         linger: std::time::Duration::ZERO,
+                        hold: None,
                     },
                 )
                 .ok()

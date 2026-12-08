@@ -2,13 +2,20 @@
 //! fiber instead of blocking its worker thread
 //! (`docs/internal/w0-workers-that-wait.md`). `System.sleep!` is the
 //! proving effect: it registers a deadline with the reactor and parks.
+//! An open at a handle kind's cap waits here too, for the reaper to free
+//! a slot (H7, [`wait_for_slot`]).
 
-use super::preempt::{self, StopCause, WaitRegister};
+use super::preempt::{self, GateHook, StopCause, WaitRegister};
 use super::reactor;
 use super::workers::job_effect;
 use crate::abi::RocList;
+use host_handles::reap::CapWake;
+use host_handles::token::Kind;
 use host_policy::context::{Effect, WrongContext};
-use host_reactor::wait::{AttemptKey, WaitToken};
+use host_reactor::latch::{Fire, Latch};
+use host_reactor::wait::{AttemptKey, FireCause, WaitToken, WakeCause};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Park the active worker job until `deadline`. On a thread that runs no
@@ -33,6 +40,81 @@ pub(crate) fn sleep_until(deadline: Instant) -> Result<(), WaitRegister> {
     // the switch (Rule R2).
     let _ = preempt::wait_park(seq);
     Ok(())
+}
+
+/// A job parked at a handle kind's cap: what the reaper needs to wake it.
+struct CapWaiter {
+    seq: u32,
+    job_id: u64,
+    latch: Arc<Latch>,
+    sink: Arc<dyn GateHook>,
+}
+
+/// The jobs waiting at each kind's cap, by kind number. A waiter stays
+/// listed until the next free of its kind, which wakes every waiter of
+/// that kind (`models/host_handles.qnt`, `reaperDestroy`); one that was
+/// stopped meanwhile finds its latch already fired, and its entry goes.
+/// A job only waits while a retired slot of the kind is on its way to the
+/// reaper, so that free comes and the list stays short.
+static CAP_WAITERS: LazyLock<Mutex<HashMap<u8, Vec<CapWaiter>>>> = LazyLock::new(Mutex::default);
+
+fn cap_waiters() -> std::sync::MutexGuard<'static, HashMap<u8, Vec<CapWaiter>>> {
+    CAP_WAITERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The reaper's hook (`host_handles::reap::CapWake`): slots of a kind were
+/// freed, so wake every job waiting at its cap. Each one opens again, and
+/// waits again if it is still at the cap. Runs on the handle reaper
+/// thread; never blocks, and calls no scheduler code under its lock.
+pub(crate) struct CapWaiters;
+
+impl CapWake for CapWaiters {
+    fn freed(&self, kind: Kind) {
+        let woken = cap_waiters().remove(&kind.0).unwrap_or_default();
+        for waiter in woken {
+            let fired = waiter
+                .latch
+                .fire(waiter.seq, FireCause::Wake(WakeCause::Ready));
+            if let Fire::Delivered { was_parked: true } = fired {
+                waiter.sink.woken(waiter.job_id);
+            }
+        }
+    }
+}
+
+/// Park the active worker job until the reaper frees a slot of `kind`
+/// (H7): its open was refused at a cap with retired slots on their way to
+/// the reaper. `still_capped` repeats the cap check after the job is
+/// listed, so a free between the refused open and the listing is not
+/// lost: if the room is already there, the job wakes itself and resumes at
+/// once. Marks the run (D7), as every wait does. Refused off a worker
+/// fiber and in a preparation, which cannot wait. Call inside a host call
+/// with no owned value on the frame; a stop while parked never returns.
+pub(crate) fn wait_for_slot(
+    kind: Kind,
+    still_capped: impl FnOnce() -> bool,
+) -> Result<WakeCause, WaitRegister> {
+    let registration = preempt::wait_register()?;
+    let seq = registration.seq;
+    let latch = Arc::clone(&registration.latch);
+    cap_waiters().entry(kind.0).or_default().push(CapWaiter {
+        seq,
+        job_id: registration.job_id,
+        latch: registration.latch,
+        sink: registration.sink,
+    });
+    if !still_capped() {
+        let _ = latch.fire(seq, FireCause::Wake(WakeCause::Ready));
+    }
+    drop(latch);
+    // Nothing owned lives across the switch (Rule R2).
+    Ok(preempt::wait_park(seq))
+}
+
+/// Jobs listed as waiting at `kind`'s cap, stale entries included.
+#[cfg(test)]
+pub(crate) fn cap_waiting(kind: Kind) -> usize {
+    cap_waiters().get(&kind.0).map_or(0, Vec::len)
 }
 
 /// The longest sleep `System.sleep!` asks for, in milliseconds (about 49.7

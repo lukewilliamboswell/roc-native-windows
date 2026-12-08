@@ -236,7 +236,8 @@ FileInternal := [].{
 	## - `Unreadable`: the file being copied changed or went away
 	##   (`Files.build!`, `append_file!`);
 	## - `TooManyHandles`: the job holds as many handles as it may, its
-	##   input files included (`Files.build!`);
+	##   input files included, and none it dropped is still closing; while
+	##   one is, `Files.build!` waits for it instead (`Files.build!`);
 	## - `Unwritable`: the finished file could not be written (`finish!`).
 	BuildError : [TooLarge(BuildLimit), Unreadable, TooManyHandles({ limit : U64 }), Unwritable(WriteProblem)]
 

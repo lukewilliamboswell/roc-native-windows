@@ -4,6 +4,7 @@ use super::handles;
 use super::preempt::{self, JobBody, StopCause};
 #[cfg(test)]
 use super::preempt::{BudgetGate, JobOutcome, WorkerPool};
+use super::waits;
 use super::{MAX_TIMEOUT, Result};
 use crate::abi::{
     RocBox, RocList, roc_engine_ask, roc_engine_forget, roc_engine_prepare, roc_engine_work,
@@ -397,10 +398,16 @@ impl JobRun {
 
     /// Mint a handle of this attempt holding `resource`. `None` at a cap.
     fn mint(&mut self, resource: Resource) -> Option<u64> {
+        self.open(resource).ok()
+    }
+
+    /// Mint a handle of this attempt holding `resource`. At a cap,
+    /// `Err(pending)`: whether the reaper will free room for it.
+    fn open(&mut self, resource: Resource) -> std::result::Result<u64, bool> {
         let token = files::mint_job(self.owner)?;
         self.ledger.minted(token.slot_ref());
         self.handles.insert(token.0, resource);
-        Some(token.0)
+        Ok(token.0)
     }
 
     /// Mint a handle for each of `files`, or none of them: at a cap the
@@ -818,7 +825,7 @@ extern "C" fn roc_task_mint() -> RocBox {
         // nothing: every effect on it is refused, `open!` because the job
         // holds too many.
         let minted = if job_file_context().is_ok() {
-            with_job_run(|run| run.mint(Resource::Empty))
+            open_or_wait()
         } else {
             None
         };
@@ -833,6 +840,33 @@ extern "C" fn roc_task_mint() -> RocBox {
             }
         }
     })
+}
+
+/// `mint!`'s handle for the active attempt. At the attempt's cap, or the
+/// kind's, with retired slots on their way to the reaper that make room,
+/// the job waits for the reaper to free one and opens again (H7); with
+/// none on their way, off a worker fiber, or in a preparation (which
+/// cannot wait), `None`.
+fn open_or_wait() -> Option<u64> {
+    loop {
+        let opened = with_job_run(|run| {
+            // `mint!` names no handle, so nothing can still need the
+            // attempt's dropped boxes: publish them first, so they count
+            // as retirements and the reaper can free them.
+            run.publish();
+            run.open(Resource::Empty)
+        });
+        match opened {
+            Ok(token) => return Some(token),
+            Err(false) => return None,
+            Err(true) => {
+                let owner = with_job_run(|run| run.owner);
+                waits::wait_for_slot(files::KIND, || !files::has_room(owner, 1)).ok()?;
+                // The wait gave back unspent credit: reserve the box again.
+                preempt::gate_reserve(reserve_bytes_for_handles(1));
+            }
+        }
+    }
 }
 
 /// Why a builder effect did nothing. `open!`, `append!`, `append_file!`
@@ -1761,6 +1795,7 @@ mod tests {
                 handles::probe::Probe {
                     destroyed: destroyed.clone(),
                     linger: Duration::ZERO,
+                    hold: None,
                 },
             )
             .ok()
@@ -2595,5 +2630,109 @@ mod tests {
     #[test]
     fn a_worker_task_may_call_job_file_effects_but_not_register() {
         in_job(Context::Task, answers_in);
+    }
+
+    /// A gate that grants every request and resumes a woken job at once,
+    /// as the coordinator does for a job that waited in its slot.
+    struct ResumeGate {
+        pool: OnceLock<std::sync::Weak<WorkerPool>>,
+    }
+
+    impl preempt::GateHook for ResumeGate {
+        fn request(&self, _job_id: u64, bytes: usize) -> preempt::GateDecision {
+            preempt::GateDecision::Granted(bytes.max(arena::CREDIT_QUANTUM))
+        }
+
+        fn woken(&self, job_id: u64) {
+            if let Some(pool) = self.pool.get().and_then(std::sync::Weak::upgrade) {
+                let _ = pool.resume_waiting(job_id);
+            }
+        }
+    }
+
+    fn resuming_pool() -> (Arc<Region>, Arc<WorkerPool>, Arc<ResumeGate>) {
+        let (region, pool) = worker_test_pool();
+        let pool = Arc::new(pool);
+        let gate = Arc::new(ResumeGate {
+            pool: OnceLock::new(),
+        });
+        let _ = gate.pool.set(Arc::downgrade(&pool));
+        (region, pool, gate)
+    }
+
+    /// The token in a handle box.
+    fn token_of(boxed: RocBox) -> u64 {
+        // SAFETY: A live handle box holding its token.
+        unsafe { boxed.cast::<u64>().read() }
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// H7: a job at its cap with a retirement on its way to the reaper
+    /// waits for the reaper to free the slot, and its open then succeeds.
+    #[test]
+    fn at_a_cap_with_retirements_pending_an_open_waits_and_then_succeeds() {
+        let (_region, pool, gate) = resuming_pool();
+        // Hold the reaper in a probe's destructor, so the slot the job
+        // retires stays on the retire stack until the test lets it go.
+        let hold = Arc::new(handles::probe::Hold::default());
+        let held = hold.gate.lock().unwrap();
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let blocker = handles::probe::TABLE
+            .mint(
+                Owner::Page,
+                handles::probe::Probe {
+                    destroyed: destroyed.clone(),
+                    linger: Duration::ZERO,
+                    hold: Some(Arc::clone(&hold)),
+                },
+            )
+            .ok()
+            .expect("room for a probe");
+        handles::heap().retire_owned(blocker.slot_ref(), Owner::Page);
+        wait_until("the reaper holds", || hold.started.load(Ordering::Acquire));
+
+        let at_cap = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(Mutex::new(None::<u64>));
+        let (at_cap_job, opened_job) = (Arc::clone(&at_cap), Arc::clone(&opened));
+        let job = pool.submit(
+            JobRun::for_request(70),
+            FnBody(move || {
+                preempt::enter_roc();
+                let boxes: Vec<RocBox> = (0..MAX_JOB_FILES).map(|_| roc_task_mint()).collect();
+                assert!(boxes.iter().all(|&b| token_of(b) != 0), "under the cap");
+                // Roc drops one handle: the next open publishes it, and the
+                // job is at its cap with its own retirement pending.
+                // SAFETY: The box holds one reference, which Roc drops.
+                unsafe { free_box(boxes[0]) };
+                at_cap_job.store(true, Ordering::Release);
+                let again = token_of(roc_task_mint());
+                *opened_job.lock().unwrap() = Some(again);
+            }),
+            None,
+            gate,
+        );
+        wait_until("the job waits at its cap", || {
+            at_cap.load(Ordering::Acquire)
+                && pool.job_phase(job.id()) == Some(preempt::JobPhase::Waiting)
+        });
+        assert!(waits::cap_waiting(files::KIND) >= 1);
+        assert_eq!(*opened.lock().unwrap(), None, "the open waited");
+        drop(held);
+        let stats = job
+            .wait_timeout(Duration::from_secs(10))
+            .expect("the job ends");
+        assert_eq!(stats.outcome, Some(JobOutcome::Ok));
+        let token = opened.lock().unwrap().expect("the job opened again");
+        assert_ne!(token, 0, "the open after the wait succeeds");
+        wait_until("the blocker is destroyed", || {
+            destroyed.load(Ordering::Acquire) == 1
+        });
     }
 }
