@@ -10,7 +10,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		native : Features.Config
 	}
-	exposes [Clipboard, Engine, Files, Layout, System, Ui, Win, Wire, Worker]
+	exposes [Clipboard, Cmd, Engine, Files, Layout, System, Ui, Win, Wire, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.9.0/engine-89c4j6jKR5nMdnByvNgPPwJN8QZZJx22PJq2TpicHTcf.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -26,6 +26,14 @@ platform ""
 		"roc_engine_work": work_for_host!,
 	}
 	hosted {
+		"roc_cmd_close_input": CmdHost.close_input!,
+		"roc_cmd_kill": CmdHost.kill!,
+		"roc_cmd_mint": CmdHost.mint!,
+		"roc_cmd_output": CmdHost.output!,
+		"roc_cmd_read": CmdHost.read!,
+		"roc_cmd_spawn": CmdHost.spawn!,
+		"roc_cmd_wait": CmdHost.wait!,
+		"roc_cmd_write": CmdHost.write!,
 		"roc_job_clock_monotonic": JobInputHost.monotonic!,
 		"roc_job_clock_now": JobInputHost.now!,
 		"roc_job_random_bytes": JobInputHost.random!,
@@ -38,6 +46,7 @@ platform ""
 		"roc_task_size": Hosted.size!,
 		"roc_wait_sleep": WaitHost.sleep!,
 		"roc_windows_register_clipboard": FeatureHost.clipboard!,
+		"roc_windows_register_cmd": FeatureHost.cmd!,
 		"roc_windows_register_direct3d": FeatureHost.direct3d!,
 		"roc_windows_register_files": FeatureHost.files!,
 		"roc_windows_register_grid": FeatureHost.grid!,
@@ -54,6 +63,8 @@ platform ""
 
 import engine.EngineHost
 import Clipboard
+import Cmd
+import CmdHost
 import Effects
 import Engine
 import FeatureHost

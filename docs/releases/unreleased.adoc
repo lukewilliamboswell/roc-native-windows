@@ -52,6 +52,24 @@ next 15.6 ms tick of the system timer. A worker preparation and the page get `Wr
 that has slept is never re-run from the start; stopped for memory, it
 answers `Lost(Interrupted)`.
 
+== Run other programs
+
+* `Win.Cmd` runs other programs from worker tasks. Register
+`Win.Features.cmd` to use it. Without the registration every call
+answers `NotPermitted`, no process starts, and the app does not contain
+the code that starts one. With it, the app and every package it depends
+on can run any program. Build a command with `Win.Cmd.new` (a path, or a
+name found on the app's startup `PATH`, trying `.exe`) or `Win.Cmd.asset`
+(a packaged program). Then add `args`, `arg_asset`, `arg_file`, `cwd`,
+`env` and `stderr`. Run it to its end with `output!`, or start it with
+`spawn!` and read its `stdout`, `stdout_lines` and `stderr` streams.
+A `Process` also has `write!`, `close_input!`, `wait!` and `kill!`.
+* Arguments reach the program exactly as given. Batch files are refused
+(`BatchFile`). A program ends when its `Process` is dropped, when its job
+ends, and when the app closes, together with every program it started.
+See "Run other programs" in the app guide, which also explains when a
+program that is read through only one stream can stall.
+
 == Simulated connections and processes in specs
 
 * Specs accept `(tcp-fixture "host" PORT "path")`,

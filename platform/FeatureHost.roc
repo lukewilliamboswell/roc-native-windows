@@ -37,6 +37,7 @@ FeatureHost := [].{
 	## pass (`docs/internal/allocations.adoc`). The host names the entry when
 	## it stops startup.
 	clipboard! : () => U8
+	cmd! : () => U8
 	direct3d! : () => U8
 	files! : () => U8
 	grid! : () => U8

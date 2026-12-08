@@ -55,4 +55,12 @@ Features := [].{
 	## Enable editable data grids and their UI Automation providers.
 	grid : Registration
 	grid = FeatureHost.registration(FeatureHost.grid!)
+
+	## Run other programs from worker tasks (`Win.Cmd`). It carries no
+	## grant: with it the app may run any program, with any arguments, as
+	## the user running the app, and so may every package the app depends
+	## on. Without it no `Cmd` call starts a process, and the executable
+	## does not contain the code that could.
+	cmd : Registration
+	cmd = FeatureHost.registration(FeatureHost.cmd!)
 }

@@ -6,9 +6,9 @@ import pf.Ui
 import pf.Win
 import pf.Worker
 
-main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration()])
+main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration(), run.registration()])
 
-native = Win.Features.use([Win.Features.workers])
+native = Win.Features.use([Win.Features.workers, Win.Features.cmd])
 
 ## A job that reads its clocks and random bytes, which a spec makes
 ## deterministic: its own random stream or a `job-inputs` fixture, and
@@ -46,6 +46,40 @@ nap = Worker.task({
 	),
 })
 
+## A job that runs programs: `cmd.exe` to its end with `output!`, then
+## again with `spawn!`, reading its output line by line. In a spec without
+## `(live-effects cmd)` the first answers that no fixture simulates it.
+run : Worker.Task({}, Str, Worker.Never)
+run = Worker.task({
+	name: "roc-native-windows.test/native-input/run",
+	run!: |{}| {
+		ran = match Win.Cmd.new("cmd.exe").args(["/d", "/c", "echo ran& exit 7"]).output!() {
+			Ok({ exit_code, stdout, stderr: _ }) => "Exited ${exit_code.to_str()} saying ${Str.from_utf8_lossy(stdout).trim()}"
+			Err(problem) => return Ok(Str.inspect(problem))
+		}
+		lines = match Win.Cmd.new("cmd.exe").args(["/d", "/c", "echo one& echo two"]).spawn!() {
+			Ok(process) => {
+				read = drain!(process.stdout_lines(), [])
+				waited = match process.wait!() {
+					Ok(code) => code.to_str()
+					Err(problem) => Str.inspect(problem)
+				}
+				"lines ${Str.join_with(read, ", ")}; waited ${waited}"
+			}
+			Err(problem) => Str.inspect(problem)
+		}
+		Ok("${ran}; ${lines}")
+	},
+})
+
+drain! : Stream(Try(Str, _)), List(Str) => List(Str)
+drain! = |stream, read| match Stream.next!(stream) {
+	Done => read
+	Skip({ rest }) => drain!(rest, read)
+	One({ item: Ok(line), rest }) => drain!(rest, read.append(line))
+	One({ item: Err(problem), rest: _ }) => read.append(Str.inspect(problem))
+}
+
 count : Worker.Task({}, Str, Worker.Never)
 count = Worker.task({
 	name: "roc-native-windows.test/native-input/count",
@@ -70,6 +104,7 @@ store = Engine.store(
 		drawing: Engine.cell(Bool.False),
 		napping: Engine.cell(Bool.False),
 		counting: Engine.cell(Bool.False),
+		commanding: Engine.cell(Bool.False),
 	}.Engine.Cells,
 )
 
@@ -109,6 +144,12 @@ view = || {
 					count,
 					cells.counting.signal().map(|on| if (on) Run({}) else Skip),
 					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not counted")),
+				),
+				Ui.button("Run", { on_press: Engine.handle(|_| [cells.commanding.set(Bool.True)]) }),
+				Worker.resource_when(
+					run,
+					cells.commanding.signal().map(|on| if (on) Run({}) else Skip),
+					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not run")),
 				),
 				Ui.button("Open modal", { on_press: Engine.handle(|_| [cells.open.set(Bool.True)]) }),
 				Engine.each(cells.row.signal().map(|row| [row]), U64.to_str, |_| pointer_view()),

@@ -313,6 +313,7 @@ package and build commands.
 |===
 | Registration | Use it for
 | `Win.Features.clipboard` | Copy buttons that write plain text.
+| `Win.Features.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.
 | `Win.Features.direct3d` | Shader views and their image textures. Includes image codecs.
 | `Win.Features.files` | Native file and folder pickers, drops, file operations, and folder listings.
 | `Win.Features.grid` | Editable data grids with their accessibility provider.
@@ -510,6 +511,182 @@ facts, timestamps, and bytes stay in the app until it chooses to share
 them. Clipboard export is a separate user action.
 
 [#packaged-assets]
+[#run-programs]
+== Run other programs
+
+A worker task can run other programs with `Win.Cmd`. Register
+`Win.Features.cmd` in `native` first:
+
+[source,roc]
+----
+native = Win.Features.use([Win.Features.workers, Win.Features.cmd])
+----
+
+=== What the grant means
+
+The `cmd` registration carries no list and sets no limits. With it, the
+app can run any program, with any arguments, as the user running the app.
+The platform does not confine it. Every package the app depends on can do
+the same, so review your dependencies as you would code that runs
+programs itself.
+
+Without the registration, every `Cmd` call answers `NotPermitted` and no
+process starts. The executable also leaves out the code that starts
+processes, so an app that does not use `Cmd` cannot run a program through
+the platform.
+
+Calls run only in a worker task. A worker preparation and the page get
+`WrongContext`. A job that started a program is never re-run from the
+start.
+
+=== Build a command
+
+Start a command from a program, then add arguments and settings:
+
+* `Win.Cmd.new(program)` runs a program on the machine. Give a full path,
+  or a name that the platform looks for in the folders on the `PATH` the
+  app started with. It tries the name as written, then with `.exe` added.
+* `Win.Cmd.asset(name)` runs a program packaged with the app, by its name
+  in `assets.json` (<<declare-packaged-assets>>).
+* `args(list)` adds arguments, and `arg_asset(name)` adds the real path of
+  a packaged file. Each argument reaches the program exactly as written.
+  The platform quotes it, and no shell reads it.
+* `arg_file(file)` adds the path of a file the task holds, such as one the
+  user picked. A path gives the program the whole file by name. A file a
+  task built with `Files.build!` has no path of its own, and a slice of a
+  file is not the whole file. The run answers `FileArgument` for either.
+* `cwd(folder)` sets the folder the program starts in.
+* `env(name, value)` sets one variable on top of the environment the app
+  started with. The program keeps the rest, including `PATH` and
+  `SystemRoot`.
+* `stderr(Pipe | Discard | MergeStdout)` says what happens to the
+  program's error output. The default, `Pipe`, keeps it separate.
+
+The platform refuses to run a batch file (`.bat` or `.cmd`) and answers
+`BatchFile`. `cmd.exe` parses a batch file's arguments by its own rules,
+and ordinary quoting cannot pass every argument through it safely. If
+you need a batch file, run `cmd.exe` yourself with arguments you trust.
+Never pass text from a user, a file or the network to a shell (`cmd.exe`,
+or PowerShell's `-Command`). A shell reads that text as commands.
+
+=== Run a program to its end
+
+`output!` runs the program and answers its exit code, standard output and
+error output:
+
+[source,roc]
+----
+match Win.Cmd.new("git").args(["status", "--short"]).cwd(folder).output!() {
+	Ok({ exit_code: 0, stdout, stderr: _ }) => Ok(Str.from_utf8_lossy(stdout))
+	Ok({ exit_code, stdout: _, stderr }) => Err(Failed(exit_code, Str.from_utf8_lossy(stderr)))
+	Err(problem) => Err(CouldNotRun(problem))
+}
+----
+
+The program's input is empty. Each stream can hold up to 16 MiB. If the
+program writes more, the platform ends it and the run answers `TooLarge`.
+`output!` answers once the program has exited and both of its streams
+have closed. If the program starts a child that keeps the streams open,
+`output!` waits for that child too.
+
+=== Start a program and talk to it
+
+`spawn!` starts the program and answers a `Process`. Use it to read
+output as it arrives, write to the program's input, or stop it:
+
+* `stdout(process)`, `stdout_lines(process)` and `stderr(process)` are
+  streams of the program's output. They end when the program closes the
+  stream, normally when it exits.
+* `write!(process, bytes)` writes to the program's input, and
+  `close_input!` closes it.
+* `wait!` answers the exit code once the program exits. Programs it
+  started may still be running.
+* `kill!` ends the program and every program it started.
+
+Dropping the last copy of a `Process` ends the program and everything it
+started. So does the end of the job that holds it, however the job ends.
+Closing the app ends every program it started.
+
+*A program can stall if you read only one of its streams.* The platform
+reads both output streams into a 1 MiB buffer each, whether or not the
+task reads them. When a buffer is full, the program waits until the task
+reads it. Suppose a task reads only `stdout`, and the program writes more
+than 1 MiB of error output. Then the program waits for the task to read
+the error output, and the task waits for more standard output. Neither
+moves. Give such a program `stderr(Discard)` or `stderr(MergeStdout)`.
+`output!` reads both streams and cannot stall this way. A task stuck in a
+stall still stops promptly when it is stopped, and its program ends.
+
+=== Three common uses
+
+A tool that ships with the app. Declare it in `assets.json`, for example
+`"converter": "tools/converter.exe"`, then read its output as it arrives:
+
+[source,roc]
+----
+convert! = |input| {
+	process = Win.Cmd.asset("converter").arg_file(input).stderr(MergeStdout).spawn!()?
+	Ok(process.stdout_lines().map(|line| parse_progress(line)))
+}
+----
+
+A script that ships with the app. Declare it in `assets.json`, for
+example `"report": "scripts/report.ps1"`, and give it to Windows
+PowerShell:
+
+[source,roc]
+----
+Win.Cmd.new("powershell.exe")
+	.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+	.arg_asset("report")
+	.args(["-Month", month])
+	.output!()
+----
+
+Use `-File`, never `-Command`. `-Command` reads its arguments as
+PowerShell code, so an argument could run commands. `-ExecutionPolicy
+Bypass` applies to that one PowerShell process only. It changes no
+setting on the machine. A machine-wide group policy may still override
+it. The platform has not verified that.
+
+Every supported Windows version includes Windows PowerShell 5.1
+(`powershell.exe`) and `cmd.exe`. Do not assume PowerShell 7 (`pwsh.exe`),
+Python or any other interpreter is installed.
+
+A program on the machine, run on a file the user chose:
+
+[source,roc]
+----
+Win.Cmd.new("notepad.exe").arg_file(chosen).spawn!()
+----
+
+=== Errors
+
+A run that fails answers a `RunError`:
+
+* `NotPermitted`: the app did not register `Win.Features.cmd`.
+* `WrongContext`: the call was not made in a worker task.
+* `NotFound`: there is no such program or packaged file.
+* `BatchFile`: the program is a batch file.
+* `InvalidProgram`, `InvalidArgument({ index })`,
+  `FileArgument({ index })` and `InvalidSetting`: Windows cannot accept
+  the program name, the argument at `index`, or the `cwd` or `env`
+  value.
+* `TooManyProcesses({ limit })`: the app already runs 1,024 programs, or
+  the job runs 64.
+* `TooLarge({ limit })`: `output!` collected more than `limit` bytes from
+  one stream.
+* `Unavailable(code)`: Windows refused, with its error code.
+
+A `Process` call that fails answers an `IoError`: `Closed` when the
+process was sent away or its input is closed, `WrongContext`, or
+`Unavailable(code)`.
+
+In a spec, no program runs unless the spec's `setup` has
+`(live-effects cmd)`. Without it, a run answers `Unavailable` until
+process fixtures are connected.
+
+[#declare-packaged-assets]
 == Declare packaged assets
 
 Keep packaged files under `assets/`. Put an optional `assets.json` next

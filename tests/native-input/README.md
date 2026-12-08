@@ -8,7 +8,9 @@ job-input fixtures, and that a worker task's random bytes and clocks
 answer what its `job-inputs` fixture pins. A fourth shows a task's own
 random stream and the spec's virtual time without a fixture. A fifth runs
 a sleeping task and another on one worker thread and checks that the
-second answers while the first sleeps.
+second answers while the first sleeps. A sixth runs `cmd.exe` from a
+task with `Win.Cmd`, to its end and then line by line, with
+`(live-effects cmd)`, and checks that without it a run is unavailable.
 
 From the repository root, prepare the host with `blueprint run bundle`. Then
 run the fixture from its app directory on a Windows desktop.
