@@ -431,10 +431,11 @@ FluentCollections := [].{
 	list_view : ListViewProps(ctx), List(Elem(ctx)), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	list_view = |props, rows, tokens| {
 		header = list_header_bar(props.columns, props.sort, props.on_sort, props.enabled, tokens, [])
+		role = if (props.columns.len() > 1) Table else ListBox
 		Primitive.box(
 			{
 				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
-				a11y: collection_a11y(props.label, props.enabled),
+				a11y: collection_a11y(role, props.label, props.enabled),
 				extra_attrs: list_view_root_attrs(props)
 					.concat(FluentCollections.live_list_view_theme_attrs(tokens))
 					.concat(props.extra_attrs),
@@ -465,10 +466,11 @@ FluentCollections := [].{
 				[facts_attr],
 			),
 		)
+		role = if (props.columns.len() > 1) Table else ListBox
 		Primitive.box(
 			{
 				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
-				a11y: collection_a11y(props.label, props.enabled),
+				a11y: collection_a11y(role, props.label, props.enabled),
 				extra_attrs: list_view_root_attrs(props)
 					.concat(FluentCollections.list_view_theme_attrs(FluentTokens.default_light))
 					.concat(props.extra_attrs),
@@ -485,7 +487,7 @@ FluentCollections := [].{
 		Primitive.box(
 			{
 				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
-				a11y: collection_a11y(props.label, props.enabled),
+				a11y: collection_a11y(Tree, props.label, props.enabled),
 				extra_attrs: tree_view_root_attrs(props)
 					.concat(FluentCollections.live_tree_view_theme_attrs(tokens))
 					.concat(props.extra_attrs),
@@ -507,7 +509,7 @@ FluentCollections := [].{
 		Primitive.box(
 			{
 				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
-				a11y: collection_a11y(props.label, props.enabled),
+				a11y: collection_a11y(Tree, props.label, props.enabled),
 				extra_attrs: tree_view_root_attrs(props)
 					.concat(FluentCollections.tree_view_theme_attrs(FluentTokens.default_light))
 					.concat(props.extra_attrs),
@@ -1062,9 +1064,9 @@ escape_field = |text| {
 
 # --- View helpers ---
 
-collection_a11y : Signal(ctx, Str), Signal(ctx, Bool) -> Signal(ctx, Primitive.A11y)
-collection_a11y = |label, enabled| { label, enabled }.Engine.Signal.map(
-	|{ label: name, enabled: on }| Primitive.A11y.{ name, disabled: !on },
+collection_a11y : Primitive.Role, Signal(ctx, Str), Signal(ctx, Bool) -> Signal(ctx, Primitive.A11y)
+collection_a11y = |role, label, enabled| { label, enabled }.Engine.Signal.map(
+	|{ label: name, enabled: on }| Primitive.A11y.{ role: Role(role), name, disabled: !on },
 )
 
 collection_theme_carrier : Attr(ctx), List(Attr(ctx)) -> Elem(ctx)
@@ -1079,7 +1081,6 @@ collection_theme_carrier = |facts_attr, theme_attrs|
 
 list_view_root_attrs : FluentCollections.ListViewProps(ctx) -> List(Attr(ctx))
 list_view_root_attrs = |props| {
-	role = if (props.columns.len() > 1) "table" else "list-box"
 	activate = match props.on_activate {
 		Ignore => []
 		Handle(handler) => [Engine.on("activate", handler)]
@@ -1090,7 +1091,6 @@ list_view_root_attrs = |props| {
 	}
 	[
 		Engine.attr("spec-kind", "list-view"),
-		Engine.attr("a11y-role", role),
 		Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
 		Engine.attr("lv-columns", FluentCollections.encode_columns(props.columns)),
 		Engine.attr_s("lv-sort", props.sort.map(FluentCollections.sort_word)),
@@ -1106,7 +1106,6 @@ list_view_root_attrs = |props| {
 tree_view_root_attrs : FluentCollections.TreeViewProps(ctx) -> List(Attr(ctx))
 tree_view_root_attrs = |props| [
 	Engine.attr("spec-kind", "tree-view"),
-	Engine.attr("a11y-role", "tree"),
 	Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
 	Engine.attr("height", FluentControls.control_height_word(props.height)),
 	Engine.attr("visible-rows", props.visible_rows.to_str()),
@@ -1182,6 +1181,7 @@ static_header_cell = |column, edge, sort, enabled, theme| {
 	)
 	a11y = { enabled, sort }.Engine.Signal.map(
 		|{ enabled: on, sort: s }| Primitive.A11y.{
+			role: Role(ColumnHeader),
 			name: column.heading,
 			description: FluentCollections.header_sort_status(column.key, s),
 			disabled: !on,
@@ -1244,6 +1244,7 @@ sortable_header_cell = |column, edge, sort, on_sort, theme| Engine.state(
 		)
 		a11y = sort_l.map(
 			|s| Primitive.A11y.{
+				role: Role(ColumnHeader),
 				name: column.heading,
 				description: FluentCollections.header_sort_status(column.key, s),
 				actions: [Click],
@@ -1272,7 +1273,6 @@ sortable_header_cell = |column, edge, sort, on_sort, theme| Engine.state(
 header_cell_attrs : FluentCollections.Column -> List(Attr(ctx))
 header_cell_attrs = |column| [
 	Engine.attr("spec-kind", "list-view-column-header"),
-	Engine.attr("a11y-role", "column-header"),
 	Engine.attr("list-key", column.key),
 ]
 

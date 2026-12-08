@@ -2351,53 +2351,7 @@ impl Scene {
 
     /// Set the scroll offset of a `NodeKind::Scroll` node, clamping to its content bounds.
     pub fn set_scroll_offset(&mut self, scroll_id: NodeId, target_x: f32, target_y: f32) {
-        let Some(node) = self.nodes.get_mut(&scroll_id) else {
-            return;
-        };
-        if node.kind != NodeKind::Scroll {
-            return;
-        }
-        let view_w = node.abs_rect.width() as f32;
-        let view_h = node.abs_rect.height() as f32;
-        let max_x = (node.content_w - view_w).max(0.0);
-        let max_y = (node.content_h - view_h).max(0.0);
-
-        let next_x = match node.scroll_props.axis {
-            ScrollAxis::X | ScrollAxis::Both => target_x.clamp(0.0, max_x),
-            ScrollAxis::Y => node.scroll_x,
-        };
-        let next_y = match node.scroll_props.axis {
-            ScrollAxis::Y | ScrollAxis::Both => target_y.clamp(0.0, max_y),
-            ScrollAxis::X => node.scroll_y,
-        };
-
-        if (next_x - node.scroll_x).abs() <= f32::EPSILON
-            && (next_y - node.scroll_y).abs() <= f32::EPSILON
-        {
-            return;
-        }
-        let dx = next_x - node.scroll_x;
-        let dy = next_y - node.scroll_y;
-        node.scroll_x = next_x;
-        node.scroll_y = next_y;
-        let content_w = node.content_w;
-        let content_h = node.content_h;
-        let bounds = node.damage_bounds();
-        let children = node.children.clone();
-
-        for cid in children {
-            self.offset_subtree_rects(cid, -f64::from(dx), -f64::from(dy));
-        }
-        self.damage.mark_rect(bounds);
-        self.events.push(SceneEvent::Scroll {
-            node: scroll_id,
-            x: next_x,
-            y: next_y,
-            view_w,
-            view_h,
-            content_w,
-            content_h,
-        });
+        self.scroll_to(scroll_id, target_x, target_y);
     }
 
     /// Enqueue an accessibility action event (called after `host-a11y` translates

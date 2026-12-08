@@ -1320,11 +1320,14 @@ impl SceneHost {
                     });
                 }
                 SceneEvent::A11yAction { node, payload } => {
-                    // `platform/Primitive.roc::decode_a11y_action` accepts only
-                    // `click`, `increment`, `decrement`, and `set-value:<f64>`.
+                    // `platform/Primitive.roc::decode_a11y_action` accepts
+                    // `click`, `increment`, `decrement`, `expand`, `collapse`,
+                    // and `set-value:<f64>`.
                     let valid_wire_action = payload == "click"
                         || payload == "increment"
                         || payload == "decrement"
+                        || payload == "expand"
+                        || payload == "collapse"
                         || payload.starts_with("set-value:");
                     if valid_wire_action && !is_effectively_disabled(&self.scene, node) {
                         self.pending_wire_events.push(SceneWireEvent {
@@ -1625,8 +1628,9 @@ fn apply_cursor(cursor: CursorKind) {
 fn default_attr_value(key: &str) -> &'static str {
     match key {
         "layout-dir" => "column",
-        "layout-gap" | "layout-pad" | "layout-margin" | "layout-grow" | "border-width"
-        | "radius" | "stroke-width" => "0",
+        "layout-gap" | "layout-pad" | "layout-margin" | "layout-grow" | "layout-stack-below"
+        | "border-width" | "radius" | "stroke-width" => "0",
+        "layout-wrap" => "nowrap",
         "layout-align" => "stretch",
         "layout-justify" => "start",
         "layout-shrink" | "opacity" | "scale" => "1",

@@ -994,7 +994,7 @@ lift_sort_handler = |handler| match handler {
 grid_root : FluentDataGrid.DataGridProps(ctx), List(Elem(ctx)), Signal(ctx, DataGridTokens) -> Elem(ctx)
 grid_root = |props, children, tokens| {
 	a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
-		|{ label: name, enabled }| Primitive.A11y.{ name, disabled: !enabled },
+		|{ label: name, enabled }| Primitive.A11y.{ role: Role(Table), name, disabled: !enabled },
 	)
 	edit = match props.on_edit {
 		Ignore => []
@@ -1018,7 +1018,6 @@ grid_root = |props, children, tokens| {
 			a11y,
 			extra_attrs: [
 				Engine.attr("spec-kind", "data-grid"),
-				Engine.attr("a11y-role", "table"),
 				Engine.attr("dg-columns", FluentDataGrid.encode_columns(props.columns)),
 				Engine.attr("height", FluentControls.control_height_word(props.height)),
 				Engine.attr("visible-rows", props.visible_rows.to_str()),
@@ -1142,6 +1141,7 @@ header_cell_view = |column, is_last, sort, enabled, on_sort, tokens| Engine.stat
 		)
 		a11y = { sort: sort_l, enabled: enabled_l }.Engine.Signal.map(
 			|{ sort: current, enabled: on }| Primitive.A11y.{
+				role: Role(ColumnHeader),
 				name: column.heading,
 				description: sort_description(current, column.key),
 				disabled: !on,
@@ -1164,7 +1164,6 @@ header_cell_view = |column, is_last, sort, enabled, on_sort, tokens| Engine.stat
 				},
 				extra_attrs: [
 					Engine.attr("spec-kind", "grid-column-header"),
-					Engine.attr("a11y-role", "column-header"),
 					Engine.attr("list-key", column.key),
 				],
 			},

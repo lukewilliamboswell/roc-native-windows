@@ -700,6 +700,8 @@ FluentControls := [].{
 				|{ expanded, enabled }, ev|
 					match ev {
 						Ok(Click) if enabled => !expanded
+						Ok(Expand) if enabled => Bool.True
+						Ok(Collapse) if enabled => Bool.False
 						_ => expanded
 					},
 			)
@@ -2939,7 +2941,7 @@ FluentControls := [].{
 				clamped = rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
 				Ok(apply_thumb_value(base, thumb, clamped, domain))
 			}
-			Click => Err(Ignored)
+			Click | Expand | Collapse => Err(Ignored)
 		}
 	}
 
@@ -3123,7 +3125,7 @@ FluentControls := [].{
 				rounded = val.round_to_i64_try() ?? base
 				Ok(rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
 			}
-			Click => Err(Ignored)
+			Click | Expand | Collapse => Err(Ignored)
 		}
 	}
 

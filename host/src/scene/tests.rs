@@ -1579,3 +1579,83 @@ fn choice_wire_projection_handles_theme_child_validation_and_large_combo() {
         }]
     );
 }
+
+#[test]
+fn scene_host_delivers_expand_and_collapse_a11y_actions_on_wire() {
+    use accesskit::{Action, ActionRequest};
+    use host_a11y::{A11yTree, SceneAction, scene_to_a11y_id};
+
+    let mut host = SceneHost::new(null_mut(), false, "Expand/Collapse");
+    let tree_item = NodeId(42);
+    let disabled_item = NodeId(43);
+    {
+        let s = host.scene_mut();
+        let root = NodeId(1);
+        s.create_node(root, NodeKind::Box);
+        s.set_attr(root, "a11y-role", "tree");
+
+        s.create_node(tree_item, NodeKind::Box);
+        s.set_attr(tree_item, "a11y-role", "tree-item");
+        s.set_attr(tree_item, "a11y-name", "Documents");
+        s.set_attr(tree_item, "a11y-expanded", "false");
+
+        s.create_node(disabled_item, NodeKind::Box);
+        s.set_attr(disabled_item, "a11y-role", "tree-item");
+        s.set_attr(disabled_item, "a11y-name", "Locked");
+        s.set_attr(disabled_item, "a11y-expanded", "false");
+        s.set_attr(disabled_item, "a11y-disabled", "true");
+
+        s.set_children(root, &[tree_item, disabled_item]);
+        s.set_root(Some(root));
+        s.layout(300.0, 200.0, 1.0);
+    }
+
+    let mut a11y = A11yTree::new();
+    let _ = a11y.build_initial_update(host.scene_mut(), "Expand/Collapse");
+
+    let expand_req = ActionRequest {
+        action: Action::Expand,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: scene_to_a11y_id(tree_item),
+        data: None,
+    };
+    let expand_action = a11y
+        .translate_action(&expand_req)
+        .expect("translate Expand");
+    assert_eq!(expand_action, SceneAction::Expand { node: tree_item });
+    a11y.apply_action(host.scene_mut(), &expand_action);
+
+    let collapse_req = ActionRequest {
+        action: Action::Collapse,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: scene_to_a11y_id(tree_item),
+        data: None,
+    };
+    let collapse_action = a11y
+        .translate_action(&collapse_req)
+        .expect("translate Collapse");
+    assert_eq!(collapse_action, SceneAction::Collapse { node: tree_item });
+    a11y.apply_action(host.scene_mut(), &collapse_action);
+
+    // Disabled node must suppress expand/collapse wire delivery.
+    let disabled_expand = SceneAction::Expand {
+        node: disabled_item,
+    };
+    a11y.apply_action(host.scene_mut(), &disabled_expand);
+
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![
+            SceneWireEvent {
+                node: 42,
+                event: "a11y-action",
+                payload: "expand".to_owned(),
+            },
+            SceneWireEvent {
+                node: 42,
+                event: "a11y-action",
+                payload: "collapse".to_owned(),
+            },
+        ]
+    );
+}

@@ -52,6 +52,8 @@ Primitive := [].{
 		max_h : Dim ?? Auto,
 		pos : Position ?? Relative,
 		inset : Insets ?? Insets.{ top: Auto, right: Auto, bottom: Auto, left: Auto },
+		wrap : Bool ?? Bool.False,
+		stack_below : F32 ?? 0.0,
 	}.{
 		is_eq : _
 	}
@@ -165,6 +167,18 @@ Primitive := [].{
 		ListBox,
 		ListBoxOption,
 		Toolbar,
+		Table,
+		Grid,
+		Row,
+		Cell,
+		ColumnHeader,
+		Tree,
+		TreeItem,
+		Menu,
+		MenuItem,
+		Dialog,
+		Tooltip,
+		Splitter,
 	]
 
 	## Live-region announcement politeness (`a11y-live`).
@@ -233,8 +247,8 @@ Primitive := [].{
 		is_eq : _
 	}
 
-	## Decoded `a11y-action` payload (`click` | `increment` | `decrement` | `set-value:<f64>`).
-	A11yActionEvent : [Click, Increment, Decrement, SetValue(F64)]
+	## Decoded `a11y-action` payload (`click` | `increment` | `decrement` | `expand` | `collapse` | `set-value:<f64>`).
+	A11yActionEvent : [Click, Increment, Decrement, SetValue(F64), Expand, Collapse]
 
 	## Decoded `scroll` payload (`x,y,view_w,view_h,content_w,content_h`).
 	ScrollEvent := {
@@ -588,6 +602,18 @@ Primitive := [].{
 		ListBox => "list-box"
 		ListBoxOption => "list-box-option"
 		Toolbar => "toolbar"
+		Table => "table"
+		Grid => "grid"
+		Row => "row"
+		Cell => "cell"
+		ColumnHeader => "column-header"
+		Tree => "tree"
+		TreeItem => "tree-item"
+		Menu => "menu"
+		MenuItem => "menu-item"
+		Dialog => "dialog"
+		Tooltip => "tooltip"
+		Splitter => "splitter"
 	}
 
 	encode_live : Live -> Str
@@ -661,7 +687,7 @@ Primitive := [].{
 		Ok(KeyEvent.{ key, mods })
 	}
 
-	## Decode `click` | `increment` | `decrement` | `set-value:<f64>` into an [A11yActionEvent].
+	## Decode `click` | `increment` | `decrement` | `expand` | `collapse` | `set-value:<f64>` into an [A11yActionEvent].
 	decode_a11y_action : Str -> Try(A11yActionEvent, A11yActionDecodeError)
 	decode_a11y_action = |payload|
 		if payload == "click" {
@@ -670,6 +696,10 @@ Primitive := [].{
 			Ok(Increment)
 		} else if payload == "decrement" {
 			Ok(Decrement)
+		} else if payload == "expand" {
+			Ok(Expand)
+		} else if payload == "collapse" {
+			Ok(Collapse)
 		} else if payload.starts_with("set-value:") {
 			raw = payload.drop_prefix("set-value:")
 			val = parse_finite_f64(raw) ? |err| InvalidSetValue(err)
@@ -776,6 +806,8 @@ layout_attrs = |sig| [
 	Engine.attr_presence("layout-max-h", sig.map(|l| optional_dim(l.max_h))),
 	Engine.attr_presence("layout-pos", sig.map(|l| if (l.pos == Absolute) Present("absolute") else Absent)),
 	Engine.attr_presence("layout-inset", sig.map(|l| if (has_any_inset(l.inset)) Present(Primitive.encode_insets(l.inset)) else Absent)),
+	Engine.attr_presence("layout-wrap", sig.map(|l| if (l.wrap) Present("wrap") else Absent)),
+	Engine.attr_presence("layout-stack-below", sig.map(|l| if (l.stack_below > 0.0) Present(l.stack_below.to_str()) else Absent)),
 ]
 
 paint_attrs : Signal(ctx, Primitive.Paint) -> List(Attr(ctx))
@@ -1061,6 +1093,18 @@ expect {
 		ListBox,
 		ListBoxOption,
 		Toolbar,
+		Table,
+		Grid,
+		Row,
+		Cell,
+		ColumnHeader,
+		Tree,
+		TreeItem,
+		Menu,
+		MenuItem,
+		Dialog,
+		Tooltip,
+		Splitter,
 	].map(Primitive.encode_role)
 	actions = Primitive.encode_a11y_actions([Click, Focus, SetValue, Increment, Decrement])
 	axes = [Y, X, Both].map(Primitive.encode_scroll_axis)
@@ -1091,6 +1135,18 @@ expect {
 			"list-box",
 			"list-box-option",
 			"toolbar",
+			"table",
+			"grid",
+			"row",
+			"cell",
+			"column-header",
+			"tree",
+			"tree-item",
+			"menu",
+			"menu-item",
+			"dialog",
+			"tooltip",
+			"splitter",
 		]
 		and actions == "click,focus,set-value,increment,decrement"
 		and axes == ["y", "x", "both"]
@@ -1132,15 +1188,33 @@ expect {
 		Primitive.decode_a11y_action("click"),
 		Primitive.decode_a11y_action("increment"),
 		Primitive.decode_a11y_action("decrement"),
+		Primitive.decode_a11y_action("expand"),
+		Primitive.decode_a11y_action("collapse"),
 		Primitive.decode_a11y_action("set-value:42.5"),
 	]
 	a11y_bad = ["", "focus", "set-value:", "set-value:nan", "unknown"]
 	scroll_ok = Primitive.decode_scroll("0,120.5,800,600,800,2400")
 	scroll_bad = ["", "0,120,800,600,800", "0,abc,800,600,800,2400"]
-	a11y_ok == [Ok(Click), Ok(Increment), Ok(Decrement), Ok(SetValue(42.5))]
+	a11y_ok == [Ok(Click), Ok(Increment), Ok(Decrement), Ok(Expand), Ok(Collapse), Ok(SetValue(42.5))]
 		and a11y_bad.all(|p| Primitive.decode_a11y_action(p).is_err())
 		and scroll_ok == Ok(Primitive.ScrollEvent.{ x: 0.0, y: 120.5, view_w: 800.0, view_h: 600.0, content_w: 800.0, content_h: 2400.0 })
 		and scroll_bad.all(|p| Primitive.decode_scroll(p).is_err())
+}
+
+## Layout defaults and Wave 3/4 `wrap` + `stack_below` fields preserve zero defaults and mount cleanly.
+expect {
+	defaults = Primitive.Layout.{}
+	responsive = Primitive.Layout.{ dir: Row, wrap: Bool.True, stack_below: 640.0 }
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Primitive.box({ layout: Engine.const(responsive) }, []),
+		),
+	)
+	defaults.wrap == Bool.False
+		and defaults.stack_below == 0.0
+		and responsive.wrap == Bool.True
+		and responsive.stack_below == 640.0
+		and bytes > 0
 }
 
 ## All five primitive builders compose, type-check, and mount cleanly in an Engine program.

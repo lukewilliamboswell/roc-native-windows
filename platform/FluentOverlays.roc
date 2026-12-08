@@ -248,11 +248,10 @@ FluentOverlays := [].{
 				paint: { open: props.open, tokens }.Engine.Signal.map(
 					|{ open, tokens: t }| surface_paint(open, t.menu.fill, t.menu.border, t.menu.border_width, 8.0, Bool.False),
 				),
-				a11y: props.label.map(|name| Primitive.A11y.{ name }),
+				a11y: props.label.map(|name| Primitive.A11y.{ role: Role(Menu), name }),
 				extra_attrs: overlay_root_attrs(Menu, props.open, props.placement, tokens)
 					.concat([
 						Engine.attr("spec-kind", "menu"),
-						Engine.attr("a11y-role", "menu"),
 						Engine.on("overlay-dismiss", dismiss),
 					]),
 			},
@@ -394,11 +393,10 @@ FluentOverlays := [].{
 						radius: 4.0,
 					},
 				),
-				a11y: props.text.map(|name| Primitive.A11y.{ name }),
+				a11y: props.text.map(|name| Primitive.A11y.{ role: Role(Tooltip), name }),
 				extra_attrs: overlay_root_attrs(Tooltip, open, props.placement, tokens)
 					.concat([
 						Engine.attr("spec-kind", "tooltip"),
-						Engine.attr("a11y-role", "tooltip"),
 						Engine.attr("tooltip-trigger", trigger),
 						Engine.attr("tooltip-delay-ms", props.show_delay_ms.to_str()),
 						Engine.attr("tooltip-reshow-ms", props.reshow_delay_ms.to_str()),
@@ -505,11 +503,10 @@ FluentOverlays := [].{
 				paint: { open: props.open, tokens }.Engine.Signal.map(
 					|{ open, tokens: t }| surface_paint(open, t.dialog.fill, t.dialog.border, t.dialog.border_width, 8.0, Bool.True),
 				),
-				a11y: props.title.map(|name| Primitive.A11y.{ name }),
+				a11y: props.title.map(|name| Primitive.A11y.{ role: Role(Dialog), name }),
 				extra_attrs: overlay_root_attrs(Dialog, props.open, Center, tokens)
 					.concat([
 						Engine.attr("spec-kind", "dialog"),
-						Engine.attr("a11y-role", "dialog"),
 						Engine.attr("a11y-modal", "true"),
 						Engine.attr_s("overlay-smoke", tokens.map(|t| FluentTokens.format_rgba(t.dialog.smoke))),
 						Engine.on("overlay-dismiss", close),
@@ -1410,6 +1407,7 @@ menu_item_box = |site, row, dismiss| {
 	)
 	a11y = { label: row.label, enabled: row.enabled, checked, sub_open }.Engine.Signal.map(
 		|{ label, enabled, checked: is_checked, sub_open: open }| Primitive.A11y.{
+			role: Role(MenuItem),
 			name: label,
 			disabled: !enabled,
 			checked: match row.checked {
@@ -1548,7 +1546,6 @@ menu_item_box = |site, row, dismiss| {
 				on_key_down: Handle(on_key),
 			},
 			reference: item_ref(reference, path),
-			extra_attrs: [Engine.attr("a11y-role", "menu-item")],
 		},
 		check_slot.concat(icon_slot).concat([label_elem]).concat(trailing).concat(submenu_elems),
 	)
@@ -1562,11 +1559,10 @@ submenu_overlay = |reference, local, path, items, label, open, dismiss, tokens| 
 		paint: { open, tokens }.Engine.Signal.map(
 			|{ open: is_open, tokens: t }| surface_paint(is_open, t.menu.fill, t.menu.border, t.menu.border_width, 8.0, Bool.False),
 		),
-		a11y: label.map(|name| Primitive.A11y.{ name }),
+		a11y: label.map(|name| Primitive.A11y.{ role: Role(Menu), name }),
 		extra_attrs: overlay_root_attrs(Menu, open, RightStart, tokens)
 			.concat([
 				Engine.attr("spec-kind", "menu"),
-				Engine.attr("a11y-role", "menu"),
 				Engine.on("overlay-dismiss", local.set_value(|nav, _| nav_close_sub(nav, path))),
 			]),
 	},

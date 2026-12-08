@@ -240,10 +240,7 @@ FluentLayout := [].{
 	## Lay out children horizontally, or vertically below a configured width in DIP.
 	hstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
 	hstack = |props, children| Primitive.box(
-		{
-			layout: Engine.const(FluentLayout.stack_layout(Row, props)),
-			extra_attrs: if (props.stack_below > 0) [Engine.attr("stack-below", props.stack_below.to_str())] else [],
-		},
+		{ layout: Engine.const(FluentLayout.stack_layout(Row, props)) },
 		children,
 	)
 
@@ -268,10 +265,10 @@ FluentLayout := [].{
 					gap: props.spacing_x.to_f32(),
 					pad: FluentLayout.padding_dips(props.padding),
 					align: Start,
+					wrap: Bool.True,
 				},
 			),
 			extra_attrs: [
-				Engine.attr("layout-wrap", "wrap"),
 				Engine.attr("layout-row-gap", props.spacing_y.to_str()),
 			],
 		},
@@ -478,6 +475,7 @@ FluentLayout := [].{
 			End => End
 			SpaceBetween => Between
 		},
+		stack_below: if (dir == Row) props.stack_below.to_f32() else 0.0,
 	}
 
 	## Map panel sizing and padding onto a `prim-box` column layout.
@@ -767,7 +765,7 @@ FluentLayout := [].{
 			Increment => { ..value, offset: value.offset + step }
 			Decrement => { ..value, offset: value.offset - step }
 			SetValue(dip) => { ..value, ratio: 0.0, offset: dip }
-			Click => return Err(Ignored)
+			Click | Expand | Collapse => return Err(Ignored)
 		}
 		Ok(FluentLayout.clamp_split_value(target, min_first, min_second))
 	}
@@ -1236,9 +1234,7 @@ splitter_view = |args| Engine.state(
 		)
 		a11y = { value: value_l, label: label_l, enabled: enabled_l }.Engine.Signal.map(
 			|{ value, label, enabled }| Primitive.A11y.{
-				# TODO(follow-up: Primitive.Role.Splitter): `split-pane.md` §4 asks for a UIA
-				# `Thumb` with `RangeValue`; `Slider` is the closest role `Primitive` offers.
-				role: Role(Slider),
+				role: Role(Splitter),
 				name: label,
 				disabled: !enabled,
 				value_now: match FluentLayout.split_first_length(value) {
