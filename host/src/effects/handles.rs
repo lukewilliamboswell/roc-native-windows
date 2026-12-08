@@ -10,10 +10,9 @@
 //! owner publishes the drop; the reaper runs the destructor and frees the
 //! slot.
 //!
-//! The reaper here is a minimal stand-in behind the shared seam
-//! (`host_handles::reap::ReaperSignal`, `CapWake`): one thread that drains
-//! the retire stack. Workstream W's reaper, which also tears down claimed
-//! jobs (`host_scheduler::reap::Reaper`), replaces it at integration.
+//! The reaper is workstream W's (`preempt.rs`): one thread that tears down
+//! stopped attempts and drains the retire stack, woken through the shared
+//! seam (`host_handles::reap::ReaperSignal`).
 
 use crate::abi::RocBox;
 use host_handles::guard::{DeallocGuard, Dropped};
@@ -26,8 +25,7 @@ use host_handles::table::Counts;
 use host_handles::token::{Kind, Token};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
-use std::thread::Thread;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
@@ -94,13 +92,11 @@ impl SlotMemory for Reservation {
 }
 
 /// Wakes the reaper thread. `unpark` never blocks and takes no lock.
-struct Wake(OnceLock<Thread>);
+struct Wake;
 
 impl ReaperSignal for Wake {
     fn notify(&self) {
-        if let Some(thread) = self.0.get() {
-            thread.unpark();
-        }
+        super::preempt::wake_reaper();
     }
 }
 
@@ -111,31 +107,22 @@ struct Shell {
 
 static SHELL: LazyLock<Shell> = LazyLock::new(|| {
     let memory = Arc::new(Reservation::reserve());
-    let wake = Arc::new(Wake(OnceLock::new()));
-    let heap = Arc::new(Heap::new(wake.clone()));
+    let heap = Arc::new(Heap::new(Arc::new(Wake)));
     BASE.store(memory.base, Ordering::Release);
-    let reaper = Arc::clone(&heap);
-    let thread = std::thread::Builder::new()
-        .name("roc-handle-reaper".into())
-        .spawn(move || reap_forever(&reaper, &NoCapWaiters))
-        .expect("start the handle reaper");
-    let _ = wake.0.set(thread.thread().clone());
     Shell { heap, memory }
 });
 
-/// The reaper stand-in: drain the retire stack, running destructors, then
-/// sleep until a retire stack goes from empty to non-empty. Never touches
-/// a job's arena or fiber; that is W's reaper's work.
-fn reap_forever(heap: &Heap, waiters: &dyn CapWake) {
-    crate::observe::name_thread("handle-reaper");
-    loop {
-        while heap.has_retirements() {
-            for kind in heap.reap() {
-                waiters.freed(kind);
-            }
+/// The reaper's handle step: drain the retire stack, running destructors.
+/// Called on the reaper thread (`preempt::reaper`) each time it wakes.
+pub(crate) fn reap_retired() {
+    drain(heap(), &NoCapWaiters);
+}
+
+fn drain(heap: &Heap, waiters: &dyn CapWake) {
+    while heap.has_retirements() {
+        for kind in heap.reap() {
+            waiters.freed(kind);
         }
-        // A wake between the check and the park is kept by the park token.
-        std::thread::park();
     }
 }
 

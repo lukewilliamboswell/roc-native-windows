@@ -3564,13 +3564,16 @@ struct ReapJob {
 unsafe impl Send for ReapJob {}
 
 struct Reaper {
-    tx: Mutex<std::sync::mpsc::Sender<ReapJob>>,
+    tx: std::sync::mpsc::Sender<ReapJob>,
+    /// The reaper's handle half: its own thread, so a slow destructor
+    /// never delays an attempt's teardown, nor the reverse.
+    handles: std::thread::Thread,
 }
 
 impl Reaper {
     fn send(&self, job: ReapJob) {
-        let tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
-        tx.send(job)
+        self.tx
+            .send(job)
             .expect("the reaper thread runs for the process");
     }
 }
@@ -3578,7 +3581,11 @@ impl Reaper {
 static REAPER: OnceLock<Reaper> = OnceLock::new();
 static REAPER_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
 
-/// The process's reaper thread, started on first use.
+/// The process's reaper, started on first use: one thread tears down
+/// stopped attempts (their run parts, fibers and completions, which drops
+/// their handle ledgers and so retires their handles), and a second runs
+/// the destructors of retired host-owned handles (`host_handles::reap`).
+/// Each sleeps until its kind of work arrives.
 fn reaper() -> &'static Reaper {
     REAPER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<ReapJob>();
@@ -3586,13 +3593,36 @@ fn reaper() -> &'static Reaper {
             .name("roc-reaper".into())
             .spawn(move || {
                 let _ = REAPER_THREAD.set(std::thread::current().id());
+                crate::observe::name_thread("reaper");
                 for job in rx {
                     reap(job);
                 }
             })
             .expect("spawn the reaper thread");
-        Reaper { tx: Mutex::new(tx) }
+        let handles = std::thread::Builder::new()
+            .name("roc-handle-reaper".into())
+            .spawn(|| {
+                crate::observe::name_thread("handle-reaper");
+                loop {
+                    super::handles::reap_retired();
+                    // A wake between the drain and the park is kept by the
+                    // park token.
+                    std::thread::park();
+                }
+            })
+            .expect("spawn the handle reaper thread");
+        Reaper {
+            tx,
+            handles: handles.thread().clone(),
+        }
     })
+}
+
+/// Wake the reaper: a retire stack went from empty to non-empty
+/// (`host_handles::reap::ReaperSignal::notify`). Never blocks, takes no
+/// lock once the reaper has started.
+pub(crate) fn wake_reaper() {
+    reaper().handles.unpark();
 }
 
 /// The reaper thread's id, once it has started.
