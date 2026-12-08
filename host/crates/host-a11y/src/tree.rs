@@ -8,6 +8,7 @@ use accesskit::{
 };
 use host_scene::{
     A11yChecked, A11yLive, A11yRole, A11ySort, InputMode, NodeId, NodeKind, Scene, SceneEvent,
+    SceneNode,
 };
 
 use crate::bridge::ParleyAccessBridge;
@@ -145,7 +146,7 @@ impl A11yTree {
 
         let mut active_text_edits = Vec::new();
         if let Some(root_id) = scene.root()
-            && scene.node(root_id).is_some_and(|n| !n.a11y.hidden)
+            && scene.node(root_id).is_some_and(is_exposed)
         {
             window_node.set_children(vec![scene_to_a11y_id(root_id)]);
             self.build_subtree(
@@ -252,12 +253,15 @@ impl A11yTree {
             return;
         };
 
-        let role = resolve_role(
+        let role = match resolve_role(
             kind,
             a11y.role,
             text_edit_props.input_mode,
             text_edit_props.multiline,
-        );
+        ) {
+            Role::Image if kind == NodeKind::Canvas && focus_eligible => Role::GraphicsDocument,
+            role => role,
+        };
         let mut ak_node = Node::new(role);
 
         // AccessKit bounds live in the space of the nearest transformed
@@ -291,6 +295,8 @@ impl A11yTree {
         }
         if let Some(role_description) = a11y.role_description.as_deref() {
             ak_node.set_role_description(role_description);
+        } else if kind == NodeKind::Layer {
+            ak_node.set_role_description("layer");
         }
         match a11y.live {
             A11yLive::Off => {}
@@ -454,7 +460,7 @@ impl A11yTree {
             let exposed: Vec<NodeId> = children
                 .iter()
                 .copied()
-                .filter(|&cid| scene.node(cid).is_some_and(|n| !n.a11y.hidden))
+                .filter(|&cid| scene.node(cid).is_some_and(is_exposed))
                 .collect();
             if !exposed.is_empty() {
                 ak_node.set_children(
@@ -626,11 +632,19 @@ impl A11yTree {
     }
 }
 
+/// Whether a scene node appears in the AccessKit tree: decorative
+/// (`a11y-hidden`) subtrees and unlabelled canvas layers are left out.
+fn is_exposed(node: &SceneNode) -> bool {
+    !node.a11y.hidden
+        && (node.kind != NodeKind::Layer
+            || node.a11y.name.as_deref().is_some_and(|n| !n.is_empty()))
+}
+
 fn collect_a11y_ids(scene: &Scene, node_id: NodeId, out: &mut HashMap<String, AkNodeId>) {
     let Some(node) = scene.node(node_id) else {
         return;
     };
-    if node.a11y.hidden {
+    if !is_exposed(node) {
         return;
     }
     if let Some(ref a11y_id) = node.a11y.id {
@@ -710,6 +724,10 @@ fn resolve_role(
             NodeKind::TextEdit => text_input_role(input_mode, multiline),
             NodeKind::Scroll => Role::ScrollView,
             NodeKind::Box | NodeKind::Shape => Role::GenericContainer,
+            // A read-only canvas is a picture; an interactive one (focusable,
+            // see `build_subtree`) is promoted to a graphics document.
+            NodeKind::Canvas => Role::Image,
+            NodeKind::Layer => Role::GraphicsObject,
         },
     }
 }

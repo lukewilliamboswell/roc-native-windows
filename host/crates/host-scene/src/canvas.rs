@@ -1,0 +1,1288 @@
+//! `prim-canvas` world spaces and `prim-layer` columnar mark layers.
+//!
+//! A canvas maps a world rectangle into its content box through one
+//! [`CanvasTransform`], which painting, picking, event projection and damage
+//! all share, so what is drawn and what is hit can never drift apart. Each
+//! layer draws `N` marks of one kind (`shapes`, `rects` or `lines`) from
+//! columns given as constant attributes, short per-mark attribute lists, or
+//! binary buffer slots ([`crate::buffer`]). A column whose length disagrees
+//! with the layer is refused (never indexed out of bounds).
+
+use std::sync::Arc;
+
+use kurbo::{Affine, BezPath, ParamCurveNearest, Point, Rect, Shape, Stroke};
+use peniko::{Color, Fill};
+use vello_cpu::RenderContext;
+
+use crate::attrs::{
+    parse_color, parse_fill_rule, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
+    parse_stroke_scaling,
+};
+use crate::buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, slot};
+use crate::geometry::PreparedGeometry;
+use crate::types::{FillRule, StrokeCap, StrokeJoin, StrokeScaling};
+
+/// Pick radius around the pointer in DIPs for a mouse.
+pub const MOUSE_PICK_RADIUS_DIP: f64 = 3.0;
+
+/// Below this many marks a layer is scanned linearly instead of indexed.
+const LINEAR_SCAN_MARKS: usize = 64;
+
+/// How `canvas-world` maps into the content box (`canvas-fit`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasFit {
+    /// Uniform scale showing the whole world rect, centred.
+    #[default]
+    Contain,
+    /// Uniform scale filling the box, centred, cropping the world rect.
+    Cover,
+    /// Independent x and y scales filling the box exactly.
+    Fill,
+    /// One world unit per DIP from the top-left corner.
+    None,
+}
+
+/// Direction of world +Y (`canvas-y`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum YAxis {
+    /// +Y points down, like the screen.
+    #[default]
+    Down,
+    /// +Y points up, like charts and maps.
+    Up,
+}
+
+/// Committed viewport relative to the fitted rest view (`canvas-viewport`).
+///
+/// A world point `p` is drawn where the rest view draws `p * scale + (tx, ty)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub tx: f64,
+    pub ty: f64,
+    pub scale: f64,
+}
+
+impl Viewport {
+    /// The rest view.
+    pub const REST: Self = Self {
+        tx: 0.0,
+        ty: 0.0,
+        scale: 1.0,
+    };
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self::REST
+    }
+}
+
+/// `prim-canvas` attributes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasProps {
+    pub world: Rect,
+    pub fit: CanvasFit,
+    pub y_axis: YAxis,
+    pub viewport: Viewport,
+}
+
+impl Default for CanvasProps {
+    fn default() -> Self {
+        Self {
+            world: Rect::new(0.0, 0.0, 1.0, 1.0),
+            fit: CanvasFit::Contain,
+            y_axis: YAxis::Down,
+            viewport: Viewport::REST,
+        }
+    }
+}
+
+impl CanvasProps {
+    /// Apply one `canvas-*` attribute. Returns `Some(changed)` when `key`
+    /// is a canvas attribute; invalid values reset it to its default.
+    pub fn set_attr(&mut self, key: &str, value: &str) -> Option<bool> {
+        let before = self.clone();
+        match key {
+            "canvas-world" => {
+                self.world = parse_world_rect(value).unwrap_or(Self::default().world);
+            }
+            "canvas-fit" => {
+                self.fit = match value.trim() {
+                    "cover" => CanvasFit::Cover,
+                    "fill" => CanvasFit::Fill,
+                    "none" => CanvasFit::None,
+                    _ => CanvasFit::Contain,
+                };
+            }
+            "canvas-y" => {
+                self.y_axis = if value.trim() == "up" {
+                    YAxis::Up
+                } else {
+                    YAxis::Down
+                };
+            }
+            "canvas-viewport" => {
+                self.viewport = parse_viewport(value).unwrap_or(Viewport::REST);
+            }
+            // Accepted now, acted on by interactive viewports and the layer
+            // cache.
+            "canvas-interaction" | "canvas-cache" | "canvas-a11y-threshold" => {}
+            _ => return None,
+        }
+        Some(*self != before)
+    }
+}
+
+fn parse_floats<const N: usize>(value: &str) -> Option<[f64; N]> {
+    let mut out = [0.0; N];
+    let mut parts = value.split(',');
+    for slot in &mut out {
+        let v: f64 = parts.next()?.trim().parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        *slot = v;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// Parse `x,y,w,h` with `w > 0` and `h > 0`.
+#[must_use]
+pub fn parse_world_rect(value: &str) -> Option<Rect> {
+    let [x, y, w, h] = parse_floats::<4>(value)?;
+    (w > 0.0 && h > 0.0).then(|| Rect::new(x, y, x + w, y + h))
+}
+
+/// Parse `tx,ty,scale` with `scale > 0`.
+#[must_use]
+pub fn parse_viewport(value: &str) -> Option<Viewport> {
+    let [tx, ty, scale] = parse_floats::<3>(value)?;
+    (scale > 0.0).then_some(Viewport { tx, ty, scale })
+}
+
+/// The single world-to-device mapping shared by paint, pick, events and
+/// damage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasTransform {
+    /// World units to the canvas's layout space (DIPs).
+    pub world_to_dip: Affine,
+    /// Inverse of `world_to_dip` (identity when singular).
+    pub dip_to_world: Affine,
+    /// World units spanned by one DIP (geometric mean of the two axes).
+    pub world_units_per_dip: f64,
+}
+
+impl CanvasTransform {
+    /// `translate(content.origin) * fit * viewport * y_axis`.
+    #[must_use]
+    pub fn compute(content: Rect, props: &CanvasProps) -> Self {
+        let world = props.world;
+        let (ww, wh) = (
+            world.width().max(f64::EPSILON),
+            world.height().max(f64::EPSILON),
+        );
+        let (cw, ch) = (content.width().max(0.0), content.height().max(0.0));
+        let (sx, sy) = match props.fit {
+            CanvasFit::Fill => (cw / ww, ch / wh),
+            CanvasFit::Contain => {
+                let s = (cw / ww).min(ch / wh);
+                (s, s)
+            }
+            CanvasFit::Cover => {
+                let s = (cw / ww).max(ch / wh);
+                (s, s)
+            }
+            CanvasFit::None => (1.0, 1.0),
+        };
+        let offset = if props.fit == CanvasFit::None {
+            (0.0, 0.0)
+        } else {
+            ((cw - ww * sx) / 2.0, (ch - wh * sy) / 2.0)
+        };
+        let fit = Affine::translate(offset)
+            * Affine::scale_non_uniform(sx, sy)
+            * Affine::translate((-world.x0, -world.y0));
+        let viewport = Affine::translate((props.viewport.tx, props.viewport.ty))
+            * Affine::scale(props.viewport.scale);
+        let y_axis = match props.y_axis {
+            YAxis::Down => Affine::IDENTITY,
+            YAxis::Up => Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, world.y0 + world.y1]),
+        };
+        let world_to_dip = Affine::translate((content.x0, content.y0)) * fit * viewport * y_axis;
+        let det = world_to_dip.determinant().abs();
+        let (dip_to_world, world_units_per_dip) = if det > 1e-24 && det.is_finite() {
+            (world_to_dip.inverse(), 1.0 / det.sqrt())
+        } else {
+            (Affine::IDENTITY, 1.0)
+        };
+        Self {
+            world_to_dip,
+            dip_to_world,
+            world_units_per_dip,
+        }
+    }
+}
+
+/// Mark kind drawn by a layer (`layer-kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerKind {
+    /// One mark per geometry feature (slot 0).
+    Shapes,
+    /// One rectangle per `x`, `y`, `w`, `h` entry.
+    Rects,
+    /// One polyline per `runs` entry over the `x`, `y` vertices.
+    Lines,
+}
+
+/// Coordinate space of a layer (`layer-space`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayerSpace {
+    /// Follows the canvas world transform.
+    #[default]
+    World,
+    /// DIPs from the content box's top-left, ignoring the viewport.
+    Screen,
+}
+
+/// Which painted parts of a mark take the pointer (`layer-pick`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayerPick {
+    #[default]
+    None,
+    Fill,
+    Stroke,
+    Bounds,
+    VisiblePainted,
+}
+
+/// A column given as one value for every mark or one value per mark.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Column<T> {
+    #[default]
+    Unset,
+    Same(T),
+    PerMark(Arc<[T]>),
+}
+
+impl<T: Copy> Column<T> {
+    /// Value for mark `i` if the column is set and long enough.
+    fn get(&self, i: usize) -> Option<T> {
+        match self {
+            Self::Unset => None,
+            Self::Same(v) => Some(*v),
+            Self::PerMark(values) => values.get(i).copied(),
+        }
+    }
+
+    fn per_mark_len(&self) -> Option<usize> {
+        match self {
+            Self::PerMark(values) => Some(values.len()),
+            _ => None,
+        }
+    }
+}
+
+/// Visible marks (`layer-visible`, slot 11).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Visibility {
+    #[default]
+    All,
+    /// Mark ids that stay visible.
+    Ids(Arc<[u32]>),
+    /// LSB-first bitset by mark index.
+    Bits(Arc<[u8]>),
+}
+
+/// `prim-layer` state: attribute columns, constant style and buffer slots.
+#[derive(Clone, Debug, Default)]
+pub struct LayerProps {
+    pub key: String,
+    pub kind: Option<LayerKind>,
+    pub fill: Column<u32>,
+    pub stroke: Column<u32>,
+    pub x: Column<f32>,
+    pub y: Column<f32>,
+    pub w: Column<f32>,
+    pub h: Column<f32>,
+    pub opacity: Column<f32>,
+    pub runs: Option<Arc<[u32]>>,
+    pub ids: Option<Arc<[u32]>>,
+    pub order: Option<Arc<[u32]>>,
+    pub visible: Visibility,
+    pub labels: Option<Arc<[String]>>,
+    pub stroke_width: f64,
+    pub stroke_scaling: StrokeScaling,
+    pub stroke_join: StrokeJoin,
+    pub stroke_cap: StrokeCap,
+    pub stroke_dash: Vec<f64>,
+    pub stroke_dash_offset: f64,
+    pub fill_rule: FillRule,
+    pub rect_radius: f64,
+    pub space: LayerSpace,
+    pub pick: LayerPick,
+    pub hover_fill: Option<u32>,
+    pub hover_stroke: Option<u32>,
+    /// Buffer slots (service kind `121`); a slot overrides its attribute.
+    pub slots: [Option<Arc<PreparedBuffer>>; MAX_LAYER_SLOT as usize + 1],
+}
+
+impl LayerProps {
+    /// Fresh layer state with the documented defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            stroke_width: 1.0,
+            stroke_scaling: StrokeScaling::Screen,
+            stroke_join: StrokeJoin::Miter,
+            stroke_cap: StrokeCap::Butt,
+            ..Self::default()
+        }
+    }
+
+    /// Apply one `layer-*` attribute. Returns `Some(changed)` when `key` is a
+    /// layer attribute; invalid values reset it to its default.
+    pub fn set_attr(&mut self, key: &str, value: &str) -> Option<bool> {
+        let defaults = Self::new();
+        let v = value.trim();
+        macro_rules! set {
+            ($field:ident, $value:expr) => {{
+                let next = $value;
+                let changed = self.$field != next;
+                self.$field = next;
+                changed
+            }};
+        }
+        let changed = match key {
+            "layer-key" => set!(key, v.to_owned()),
+            "layer-kind" => set!(
+                kind,
+                match v {
+                    "shapes" => Some(LayerKind::Shapes),
+                    "rects" => Some(LayerKind::Rects),
+                    "lines" => Some(LayerKind::Lines),
+                    _ => None,
+                }
+            ),
+            "layer-fill" => set!(fill, parse_color_column(v)),
+            "layer-stroke" => set!(stroke, parse_color_column(v)),
+            // Positions are always per mark (or per vertex): one number is a
+            // one-element list, never a constant.
+            "layer-x" => set!(x, as_per_mark(parse_float_column(v))),
+            "layer-y" => set!(y, as_per_mark(parse_float_column(v))),
+            "layer-w" => set!(w, parse_float_column(v)),
+            "layer-h" => set!(h, parse_float_column(v)),
+            "layer-opacity" => set!(opacity, parse_float_column(v)),
+            "layer-runs" => set!(runs, parse_u32_list(v)),
+            "layer-ids" => set!(ids, parse_u32_list(v)),
+            "layer-order" => set!(
+                order,
+                if v.is_empty() || v == "natural" {
+                    None
+                } else {
+                    parse_u32_list(v)
+                }
+            ),
+            "layer-visible" => set!(
+                visible,
+                if v.is_empty() || v == "all" {
+                    Visibility::All
+                } else {
+                    parse_u32_list(v).map_or(Visibility::All, Visibility::Ids)
+                }
+            ),
+            "layer-a11y-labels" | "layer-text" => set!(
+                labels,
+                (!value.is_empty()).then(|| value.split('\n').map(str::to_owned).collect())
+            ),
+            "layer-stroke-width" => set!(
+                stroke_width,
+                v.parse::<f64>()
+                    .ok()
+                    .filter(|w| w.is_finite() && *w >= 0.0)
+                    .unwrap_or(defaults.stroke_width)
+            ),
+            "layer-stroke-scaling" => set!(
+                stroke_scaling,
+                parse_stroke_scaling(v).unwrap_or(defaults.stroke_scaling)
+            ),
+            "layer-stroke-join" => {
+                set!(
+                    stroke_join,
+                    parse_stroke_join(v).unwrap_or(defaults.stroke_join)
+                )
+            }
+            "layer-stroke-cap" => {
+                set!(
+                    stroke_cap,
+                    parse_stroke_cap(v).unwrap_or(defaults.stroke_cap)
+                )
+            }
+            "layer-stroke-dash" => {
+                let (dash, offset) = parse_stroke_dash(v).unwrap_or_default();
+                let a = set!(stroke_dash, dash);
+                let b = set!(stroke_dash_offset, offset);
+                a || b
+            }
+            "layer-fill-rule" => set!(fill_rule, parse_fill_rule(v).unwrap_or_default()),
+            "layer-rect-radius" => set!(
+                rect_radius,
+                v.parse::<f64>()
+                    .ok()
+                    .filter(|r| r.is_finite() && *r >= 0.0)
+                    .unwrap_or(0.0)
+            ),
+            "layer-space" => set!(
+                space,
+                if v == "screen" {
+                    LayerSpace::Screen
+                } else {
+                    LayerSpace::World
+                }
+            ),
+            "layer-pick" => set!(
+                pick,
+                match v {
+                    "fill" => LayerPick::Fill,
+                    "stroke" => LayerPick::Stroke,
+                    "bounds" => LayerPick::Bounds,
+                    "visible-painted" => LayerPick::VisiblePainted,
+                    _ => LayerPick::None,
+                }
+            ),
+            "layer-hover-fill" => set!(hover_fill, parse_color(v).map(pack_color)),
+            "layer-hover-stroke" => set!(hover_stroke, parse_color(v).map(pack_color)),
+            _ => return None,
+        };
+        Some(changed)
+    }
+
+    /// Attach (`Some`) or clear (`None`) a prepared buffer slot.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownSlot` past slot 14 and `InvalidBytes` when the buffer's type
+    /// does not belong in `slot`.
+    pub fn attach(
+        &mut self,
+        slot_id: u16,
+        buffer: Option<Arc<PreparedBuffer>>,
+    ) -> Result<bool, BufferErrorCode> {
+        let index = usize::from(slot_id);
+        if slot_id > MAX_LAYER_SLOT {
+            return Err(BufferErrorCode::UnknownSlot);
+        }
+        if let Some(b) = buffer.as_deref() {
+            let fits = matches!(
+                (slot_id, b),
+                (slot::GEOMETRY, PreparedBuffer::Geometry(_))
+                    | (slot::FILL | slot::STROKE, PreparedBuffer::Colors(_))
+                    | (
+                        slot::RUNS | slot::ORDER | slot::IDS,
+                        PreparedBuffer::Indices(_)
+                    )
+                    | (slot::VISIBLE, PreparedBuffer::Bits(_))
+                    | (slot::LABELS, PreparedBuffer::Strings(_))
+                    | (
+                        slot::X
+                            | slot::Y
+                            | slot::W
+                            | slot::H
+                            | slot::SIZE
+                            | slot::ROTATION
+                            | slot::OPACITY,
+                        PreparedBuffer::Floats(_)
+                    )
+            );
+            if !fits {
+                return Err(BufferErrorCode::InvalidBytes);
+            }
+        }
+        let changed = match (&self.slots[index], &buffer) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        self.slots[index] = buffer;
+        Ok(changed)
+    }
+
+    fn slot(&self, slot_id: u16) -> Option<&PreparedBuffer> {
+        self.slots.get(usize::from(slot_id))?.as_deref()
+    }
+
+    /// The prepared geometry (slot 0) of a `shapes` layer.
+    #[must_use]
+    pub fn geometry(&self) -> Option<&Arc<PreparedGeometry>> {
+        match self.slot(slot::GEOMETRY)? {
+            PreparedBuffer::Geometry(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    fn float_column(&self, slot_id: u16, attr: &Column<f32>) -> Column<f32> {
+        match self.slot(slot_id) {
+            Some(PreparedBuffer::Floats(v)) => Column::PerMark(Arc::clone(v)),
+            _ => attr.clone(),
+        }
+    }
+
+    fn color_column(&self, slot_id: u16, attr: &Column<u32>) -> Column<u32> {
+        match self.slot(slot_id) {
+            Some(PreparedBuffer::Colors(v)) => Column::PerMark(Arc::clone(v)),
+            _ => attr.clone(),
+        }
+    }
+
+    fn index_list(&self, slot_id: u16, attr: Option<&Arc<[u32]>>) -> Option<Arc<[u32]>> {
+        match self.slot(slot_id) {
+            Some(PreparedBuffer::Indices(v)) => Some(Arc::clone(v)),
+            _ => attr.cloned(),
+        }
+    }
+
+    /// Resolve attributes and slots into the columns painting and picking
+    /// use, refusing any column whose length disagrees with the mark count.
+    #[must_use]
+    pub fn resolve(&self) -> ResolvedLayer {
+        let mut mismatched = Vec::new();
+        let x = self.float_column(slot::X, &self.x);
+        let y = self.float_column(slot::Y, &self.y);
+        let runs = self.index_list(slot::RUNS, self.runs.as_ref());
+        let geometry = self.geometry().cloned();
+        let count = match self.kind {
+            Some(LayerKind::Shapes) => geometry.as_ref().map_or(0, |g| g.feature_count()),
+            Some(LayerKind::Rects) => x.per_mark_len().unwrap_or(0),
+            Some(LayerKind::Lines) => runs.as_ref().map_or(0, |r| r.len()),
+            None => 0,
+        };
+        // Columns are checked against the natural count `n`; a missing or
+        // mismatched geometric column then hides the whole layer.
+        let mut drawable = true;
+        match self.kind {
+            Some(LayerKind::Rects) => {
+                drawable &=
+                    check(&mut mismatched, slot::Y, y.per_mark_len(), count) && y != Column::Unset;
+            }
+            Some(LayerKind::Lines) => {
+                let verts = x.per_mark_len().unwrap_or(0);
+                let runs_ok = runs.as_ref().is_none_or(|r| {
+                    r.windows(2).all(|p| p[0] <= p[1])
+                        && r.last().is_none_or(|&e| e as usize <= verts)
+                });
+                if !runs_ok {
+                    mismatched.push(slot::RUNS);
+                }
+                drawable &= check(&mut mismatched, slot::Y, y.per_mark_len(), verts) && runs_ok;
+            }
+            _ => {}
+        }
+        let w = sized(
+            &mut mismatched,
+            slot::W,
+            self.float_column(slot::W, &self.w),
+            count,
+        );
+        let h = sized(
+            &mut mismatched,
+            slot::H,
+            self.float_column(slot::H, &self.h),
+            count,
+        );
+        if self.kind == Some(LayerKind::Rects) {
+            drawable &= w != Column::Unset && h != Column::Unset;
+        }
+        let opacity = sized(
+            &mut mismatched,
+            slot::OPACITY,
+            self.float_column(slot::OPACITY, &self.opacity),
+            count,
+        );
+        let fill = sized(
+            &mut mismatched,
+            slot::FILL,
+            self.color_column(slot::FILL, &self.fill),
+            count,
+        );
+        let stroke = sized(
+            &mut mismatched,
+            slot::STROKE,
+            self.color_column(slot::STROKE, &self.stroke),
+            count,
+        );
+        let ids = self
+            .index_list(slot::IDS, self.ids.as_ref())
+            .filter(|ids| check(&mut mismatched, slot::IDS, Some(ids.len()), count));
+        let order = self
+            .index_list(slot::ORDER, self.order.as_ref())
+            .filter(|order| {
+                let mut seen = vec![false; count];
+                let ok = order.len() <= count
+                    && order.iter().all(|&i| {
+                        let fresh = seen.get(i as usize).is_some_and(|s| !s);
+                        if fresh {
+                            seen[i as usize] = true;
+                        }
+                        fresh
+                    });
+                if !ok {
+                    mismatched.push(slot::ORDER);
+                }
+                ok
+            });
+        let visible = match self.slot(slot::VISIBLE) {
+            Some(PreparedBuffer::Bits(bits)) => {
+                if bits.len() == count.div_ceil(8) {
+                    Visibility::Bits(Arc::clone(bits))
+                } else {
+                    mismatched.push(slot::VISIBLE);
+                    Visibility::All
+                }
+            }
+            _ => self.visible.clone(),
+        };
+        let labels = match self.slot(slot::LABELS) {
+            Some(PreparedBuffer::Strings(s)) => Some(Arc::clone(s)),
+            _ => self.labels.clone(),
+        };
+        ResolvedLayer {
+            kind: self.kind,
+            count: if drawable { count } else { 0 },
+            geometry,
+            x,
+            y,
+            w,
+            h,
+            runs,
+            fill,
+            stroke,
+            opacity,
+            ids,
+            order,
+            visible,
+            labels,
+            mismatched,
+        }
+    }
+
+    fn stroke_style(&self, width: f64) -> Stroke {
+        let join = match self.stroke_join {
+            StrokeJoin::Miter => kurbo::Join::Miter,
+            StrokeJoin::Round => kurbo::Join::Round,
+            StrokeJoin::Bevel => kurbo::Join::Bevel,
+        };
+        let cap = match self.stroke_cap {
+            StrokeCap::Butt => kurbo::Cap::Butt,
+            StrokeCap::Round => kurbo::Cap::Round,
+            StrokeCap::Square => kurbo::Cap::Square,
+        };
+        let stroke = Stroke::new(width).with_join(join).with_caps(cap);
+        if self.stroke_dash.is_empty() {
+            stroke
+        } else {
+            stroke.with_dashes(self.stroke_dash_offset, self.stroke_dash.iter().copied())
+        }
+    }
+}
+
+/// Whether a per-mark column of length `len` fits `want` marks; records
+/// `slot` as mismatched when it does not.
+fn check(mismatched: &mut Vec<u16>, slot: u16, len: Option<usize>, want: usize) -> bool {
+    let ok = len.is_none_or(|l| l == want);
+    if !ok {
+        mismatched.push(slot);
+    }
+    ok
+}
+
+/// `col` when it fits `count` marks, else `Unset` (recorded as mismatched).
+fn sized<T: Copy>(mismatched: &mut Vec<u16>, slot: u16, col: Column<T>, count: usize) -> Column<T> {
+    if check(mismatched, slot, col.per_mark_len(), count) {
+        col
+    } else {
+        Column::Unset
+    }
+}
+
+/// Columns of one layer resolved for a paint or pick pass.
+#[derive(Clone, Debug)]
+pub struct ResolvedLayer {
+    pub kind: Option<LayerKind>,
+    /// Mark count `N` (0 when a required column is missing or mismatched).
+    pub count: usize,
+    pub geometry: Option<Arc<PreparedGeometry>>,
+    pub x: Column<f32>,
+    pub y: Column<f32>,
+    pub w: Column<f32>,
+    pub h: Column<f32>,
+    pub runs: Option<Arc<[u32]>>,
+    pub fill: Column<u32>,
+    pub stroke: Column<u32>,
+    pub opacity: Column<f32>,
+    pub ids: Option<Arc<[u32]>>,
+    pub order: Option<Arc<[u32]>>,
+    pub visible: Visibility,
+    pub labels: Option<Arc<[String]>>,
+    /// Slots refused because their length disagrees with `count`.
+    pub mismatched: Vec<u16>,
+}
+
+impl ResolvedLayer {
+    /// Stable id of mark `i`: the `ids` column, else the feature id, else `i`.
+    #[must_use]
+    pub fn mark_id(&self, i: usize) -> u32 {
+        if let Some(id) = self.ids.as_ref().and_then(|ids| ids.get(i)) {
+            return *id;
+        }
+        if let Some(f) = self.geometry.as_ref().and_then(|g| g.features().get(i)) {
+            return f.id;
+        }
+        u32::try_from(i).unwrap_or(u32::MAX)
+    }
+
+    /// Index of the mark with `id`.
+    #[must_use]
+    pub fn index_of(&self, id: u32) -> Option<usize> {
+        (0..self.count).find(|&i| self.mark_id(i) == id)
+    }
+
+    /// Whether mark `i` is shown.
+    #[must_use]
+    pub fn is_visible(&self, i: usize) -> bool {
+        match &self.visible {
+            Visibility::All => true,
+            Visibility::Ids(ids) => ids.contains(&self.mark_id(i)),
+            Visibility::Bits(bits) => bits.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0),
+        }
+    }
+
+    /// Mark indices in draw order (back to front), visible marks only.
+    #[must_use]
+    pub fn draw_order(&self) -> Vec<usize> {
+        let indices: Vec<usize> = match &self.order {
+            Some(order) => order.iter().map(|&i| i as usize).collect(),
+            None => (0..self.count).collect(),
+        };
+        indices
+            .into_iter()
+            .filter(|&i| self.is_visible(i))
+            .collect()
+    }
+
+    /// World-space outline of mark `i` (`None` for empty or invalid marks).
+    #[must_use]
+    pub fn mark_path(&self, i: usize, rect_radius: f64) -> Option<BezPath> {
+        match self.kind? {
+            LayerKind::Shapes => Some(self.geometry.as_ref()?.features().get(i)?.path.clone()),
+            LayerKind::Rects => {
+                let rect = self.mark_rect(i)?;
+                Some(if rect_radius > 0.0 {
+                    rect.to_rounded_rect(rect_radius).to_path(0.1)
+                } else {
+                    rect.to_path(0.1)
+                })
+            }
+            LayerKind::Lines => {
+                let runs = self.runs.as_ref()?;
+                let end = *runs.get(i)? as usize;
+                let start = if i == 0 {
+                    0
+                } else {
+                    *runs.get(i - 1)? as usize
+                };
+                let mut path = BezPath::new();
+                for v in start..end {
+                    let p = Point::new(f64::from(self.x.get(v)?), f64::from(self.y.get(v)?));
+                    if v == start {
+                        path.move_to(p);
+                    } else {
+                        path.line_to(p);
+                    }
+                }
+                (end > start).then_some(path)
+            }
+        }
+    }
+
+    /// World rectangle of a `rects` mark (negative sizes are empty).
+    fn mark_rect(&self, i: usize) -> Option<Rect> {
+        let x = f64::from(self.x.get(i)?);
+        let y = f64::from(self.y.get(i)?);
+        let w = f64::from(self.w.get(i)?.max(0.0));
+        let h = f64::from(self.h.get(i)?.max(0.0));
+        Some(Rect::new(x, y, x + w, y + h))
+    }
+
+    /// World bounds of mark `i`, for culling and `bounds` picking.
+    #[must_use]
+    pub fn mark_bounds(&self, i: usize) -> Option<Rect> {
+        match self.kind? {
+            LayerKind::Shapes => Some(self.geometry.as_ref()?.features().get(i)?.bbox),
+            LayerKind::Rects => self.mark_rect(i),
+            LayerKind::Lines => self.mark_path(i, 0.0).map(|p| p.bounding_box()),
+        }
+    }
+
+    fn color(col: &Column<u32>, i: usize) -> Option<Color> {
+        col.get(i).filter(|&c| c != 0).map(unpack_color)
+    }
+}
+
+/// Pack a colour as `0xRRGGBBAA`.
+#[must_use]
+pub fn pack_color(color: Color) -> u32 {
+    let [r, g, b, a] = color.to_rgba8().to_u8_array();
+    u32::from_be_bytes([r, g, b, a])
+}
+
+/// Unpack `0xRRGGBBAA`.
+#[must_use]
+pub fn unpack_color(packed: u32) -> Color {
+    let [r, g, b, a] = packed.to_be_bytes();
+    Color::from_rgba8(r, g, b, a)
+}
+
+fn parse_color_column(value: &str) -> Column<u32> {
+    if value.is_empty() {
+        return Column::Unset;
+    }
+    if value.contains(';') {
+        // An unparsable entry is "no colour" for that mark.
+        Column::PerMark(
+            value
+                .split(';')
+                .map(|c| parse_color(c).map_or(0, pack_color))
+                .collect(),
+        )
+    } else {
+        parse_color(value).map_or(Column::Unset, |c| Column::Same(pack_color(c)))
+    }
+}
+
+fn parse_float_column(value: &str) -> Column<f32> {
+    if value.is_empty() {
+        return Column::Unset;
+    }
+    let parsed: Option<Vec<f32>> = value
+        .split(',')
+        .map(|v| v.trim().parse::<f32>().ok().filter(|f| f.is_finite()))
+        .collect();
+    match parsed {
+        Some(values) if values.len() == 1 && !value.contains(',') => Column::Same(values[0]),
+        Some(values) => Column::PerMark(values.into()),
+        None => Column::Unset,
+    }
+}
+
+fn as_per_mark<T: Copy>(column: Column<T>) -> Column<T> {
+    match column {
+        Column::Same(v) => Column::PerMark(Arc::from([v])),
+        other => other,
+    }
+}
+
+fn parse_u32_list(value: &str) -> Option<Arc<[u32]>> {
+    if value.is_empty() {
+        return Some(Arc::from([]));
+    }
+    value
+        .split(',')
+        .map(|v| v.trim().parse::<u32>().ok())
+        .collect::<Option<Vec<u32>>>()
+        .map(Into::into)
+}
+
+/// A layer as painted: its props, resolved columns and hovered mark.
+pub struct LayerPaint<'a> {
+    pub props: &'a LayerProps,
+    pub resolved: &'a ResolvedLayer,
+    pub hovered: Option<usize>,
+}
+
+/// Paint one layer. `canvas_to_device` maps the canvas's layout space (DIPs)
+/// to device pixels; `cull_dip` is the visible part of the content box in
+/// that space; `dpi` scales screen-sized strokes.
+pub fn paint_layer(
+    ctx: &mut RenderContext,
+    layer: &LayerPaint<'_>,
+    transform: &CanvasTransform,
+    content: Rect,
+    canvas_to_device: Affine,
+    cull_dip: Rect,
+    dpi: f64,
+) {
+    let props = layer.props;
+    let resolved = layer.resolved;
+    if resolved.count == 0 {
+        return;
+    }
+    let (to_device, cull_world) = match props.space {
+        LayerSpace::World => (
+            canvas_to_device * transform.world_to_dip,
+            transform.dip_to_world.transform_rect_bbox(cull_dip),
+        ),
+        LayerSpace::Screen => (
+            canvas_to_device * Affine::translate((content.x0, content.y0)),
+            cull_dip - content.origin().to_vec2(),
+        ),
+    };
+    let candidates: Vec<usize> = match (&resolved.geometry, resolved.kind) {
+        (Some(g), Some(LayerKind::Shapes))
+            if resolved.order.is_none() && resolved.count > LINEAR_SCAN_MARKS =>
+        {
+            let mut hits = Vec::new();
+            g.query(cull_world, &mut hits);
+            hits.into_iter()
+                .map(|i| i as usize)
+                .filter(|&i| resolved.is_visible(i))
+                .collect()
+        }
+        _ => resolved.draw_order(),
+    };
+    for i in candidates {
+        let Some(bounds) = resolved.mark_bounds(i) else {
+            continue;
+        };
+        // Strokes reach past the outline; pad generously before culling.
+        let pad = props.stroke_width * transform.world_units_per_dip.max(1.0) + 1.0;
+        if !bounds.inflate(pad, pad).overlaps(cull_world) {
+            continue;
+        }
+        let Some(path) = resolved.mark_path(i, props.rect_radius) else {
+            continue;
+        };
+        let hovered = layer.hovered == Some(i);
+        let fill = hovered
+            .then_some(props.hover_fill)
+            .flatten()
+            .map(unpack_color)
+            .or_else(|| ResolvedLayer::color(&resolved.fill, i));
+        let stroke = hovered
+            .then_some(props.hover_stroke)
+            .flatten()
+            .map(unpack_color)
+            .or_else(|| ResolvedLayer::color(&resolved.stroke, i));
+        let opacity = resolved.opacity.get(i).map_or(1.0, |o| o.clamp(0.0, 1.0));
+        if opacity <= 0.0 {
+            continue;
+        }
+        let fill = fill.map(|c| c.multiply_alpha(opacity));
+        let stroke = stroke.map(|c| c.multiply_alpha(opacity));
+        if let Some(c) = fill
+            && resolved.kind != Some(LayerKind::Lines)
+        {
+            ctx.set_transform(to_device);
+            ctx.set_paint(c);
+            if props.fill_rule == FillRule::EvenOdd {
+                ctx.set_fill_rule(Fill::EvenOdd);
+            }
+            ctx.fill_path(&path);
+            ctx.set_fill_rule(Fill::NonZero);
+        }
+        if let Some(c) = stroke
+            && props.stroke_width > 0.0
+        {
+            ctx.set_paint(c);
+            match props.stroke_scaling {
+                StrokeScaling::World => {
+                    ctx.set_transform(to_device);
+                    ctx.set_stroke(props.stroke_style(props.stroke_width));
+                    ctx.stroke_path(&path);
+                }
+                StrokeScaling::Screen => {
+                    ctx.set_transform(Affine::IDENTITY);
+                    ctx.set_stroke(props.stroke_style(props.stroke_width * dpi));
+                    ctx.stroke_path(&(to_device * path));
+                }
+            }
+        }
+    }
+}
+
+/// A picked mark.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarkHit {
+    /// Mark index in the layer.
+    pub index: usize,
+    /// Stable mark id.
+    pub id: u32,
+    /// Pointer in world units (or layer DIPs for screen layers).
+    pub world: Point,
+}
+
+/// Pick the front-most mark of `layer` under `pt_dip` (canvas layout space),
+/// within `radius_dip`. Returns `None` for unpickable layers.
+#[must_use]
+pub fn pick_layer(
+    props: &LayerProps,
+    resolved: &ResolvedLayer,
+    transform: &CanvasTransform,
+    content: Rect,
+    pt_dip: Point,
+    radius_dip: f64,
+) -> Option<MarkHit> {
+    if props.pick == LayerPick::None || resolved.count == 0 {
+        return None;
+    }
+    let (pt, units_per_dip) = match props.space {
+        LayerSpace::World => (
+            transform.dip_to_world * pt_dip,
+            transform.world_units_per_dip,
+        ),
+        LayerSpace::Screen => (pt_dip - content.origin().to_vec2(), 1.0),
+    };
+    let radius = radius_dip * units_per_dip;
+    let half_stroke = match props.stroke_scaling {
+        StrokeScaling::World => props.stroke_width / 2.0,
+        StrokeScaling::Screen => props.stroke_width / 2.0 * units_per_dip,
+    };
+    let probe = Rect::from_center_size(pt, (2.0 * radius, 2.0 * radius));
+    let order = resolved.draw_order();
+    let candidates: Vec<usize> = match (&resolved.geometry, resolved.kind) {
+        (Some(g), Some(LayerKind::Shapes)) if resolved.count > LINEAR_SCAN_MARKS => {
+            let mut hits = Vec::new();
+            g.query(probe.inflate(half_stroke, half_stroke), &mut hits);
+            // Front-most first: reverse draw order restricted to hits.
+            let set: std::collections::HashSet<usize> =
+                hits.into_iter().map(|i| i as usize).collect();
+            order
+                .into_iter()
+                .rev()
+                .filter(|i| set.contains(i))
+                .collect()
+        }
+        _ => order.into_iter().rev().collect(),
+    };
+    for i in candidates {
+        let Some(bounds) = resolved.mark_bounds(i) else {
+            continue;
+        };
+        let reach = radius.max(half_stroke);
+        if !bounds.inflate(reach, reach).contains(pt) {
+            continue;
+        }
+        let has_fill = ResolvedLayer::color(&resolved.fill, i).is_some()
+            && resolved.kind != Some(LayerKind::Lines);
+        let has_stroke =
+            ResolvedLayer::color(&resolved.stroke, i).is_some() && props.stroke_width > 0.0;
+        let hit = match props.pick {
+            LayerPick::None => false,
+            LayerPick::Bounds => true,
+            LayerPick::Fill => fill_contains(resolved, props, i, pt, radius),
+            LayerPick::Stroke => stroke_near(resolved, props, i, pt, radius.max(half_stroke)),
+            LayerPick::VisiblePainted => {
+                (has_fill && fill_contains(resolved, props, i, pt, radius))
+                    || (has_stroke && stroke_near(resolved, props, i, pt, radius.max(half_stroke)))
+            }
+        };
+        if hit {
+            return Some(MarkHit {
+                index: i,
+                id: resolved.mark_id(i),
+                world: pt,
+            });
+        }
+    }
+    None
+}
+
+fn fill_contains(
+    resolved: &ResolvedLayer,
+    props: &LayerProps,
+    i: usize,
+    pt: Point,
+    radius: f64,
+) -> bool {
+    if resolved.kind == Some(LayerKind::Rects) {
+        // Analytic: expanded by the pick radius so thin bars stay hittable.
+        return resolved
+            .mark_rect(i)
+            .is_some_and(|r| r.inflate(radius, radius).contains(pt));
+    }
+    if resolved.kind == Some(LayerKind::Lines) {
+        return stroke_near(resolved, props, i, pt, radius);
+    }
+    let Some(path) = resolved.mark_path(i, props.rect_radius) else {
+        return false;
+    };
+    let winding = path.winding(pt);
+    match props.fill_rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding % 2 != 0,
+    }
+}
+
+fn stroke_near(
+    resolved: &ResolvedLayer,
+    props: &LayerProps,
+    i: usize,
+    pt: Point,
+    reach: f64,
+) -> bool {
+    let Some(path) = resolved.mark_path(i, props.rect_radius) else {
+        return false;
+    };
+    let reach_sq = reach * reach;
+    path.segments()
+        .any(|seg| seg.nearest(pt, 1e-6).distance_sq <= reach_sq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rects(x: &str, y: &str, w: &str, h: &str) -> LayerProps {
+        let mut layer = LayerProps::new();
+        for (k, v) in [
+            ("layer-kind", "rects"),
+            ("layer-x", x),
+            ("layer-y", y),
+            ("layer-w", w),
+            ("layer-h", h),
+            ("layer-fill", "#FF0000FF"),
+            ("layer-pick", "fill"),
+        ] {
+            layer.set_attr(k, v);
+        }
+        layer
+    }
+
+    #[test]
+    fn contain_fit_centres_the_world_and_up_flips_y() {
+        let props = CanvasProps {
+            world: Rect::new(0.0, 0.0, 10.0, 10.0),
+            y_axis: YAxis::Up,
+            ..CanvasProps::default()
+        };
+        let t = CanvasTransform::compute(Rect::new(100.0, 50.0, 300.0, 150.0), &props);
+        // 100 DIPs high: 10 DIPs per unit, centred horizontally (50 DIP margin).
+        let origin = t.world_to_dip * Point::new(0.0, 0.0);
+        assert!(
+            (origin - Point::new(150.0, 150.0)).hypot() < 1e-9,
+            "{origin:?}"
+        );
+        let top_right = t.world_to_dip * Point::new(10.0, 10.0);
+        assert!((top_right - Point::new(250.0, 50.0)).hypot() < 1e-9);
+        assert!((t.world_units_per_dip - 0.1).abs() < 1e-12);
+        let back = t.dip_to_world * top_right;
+        assert!((back - Point::new(10.0, 10.0)).hypot() < 1e-9);
+    }
+
+    #[test]
+    fn viewport_scales_and_translates_the_rest_view() {
+        let props = CanvasProps {
+            world: Rect::new(0.0, 0.0, 100.0, 100.0),
+            fit: CanvasFit::Fill,
+            viewport: Viewport {
+                tx: 5.0,
+                ty: 0.0,
+                scale: 2.0,
+            },
+            ..CanvasProps::default()
+        };
+        let t = CanvasTransform::compute(Rect::new(0.0, 0.0, 100.0, 100.0), &props);
+        assert!((t.world_to_dip * Point::new(10.0, 10.0) - Point::new(25.0, 20.0)).hypot() < 1e-9);
+        assert!((t.world_units_per_dip - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mismatched_columns_are_refused_not_indexed() {
+        let layer = rects("0,10,20", "0,0", "5", "5");
+        let r = layer.resolve();
+        assert_eq!(r.count, 0, "y has 2 entries for 3 marks");
+        assert_eq!(r.mismatched, vec![slot::Y]);
+
+        let mut layer = rects("0,10", "0,0", "5", "5");
+        layer.set_attr("layer-fill", "#FF0000FF;#00FF00FF;#0000FFFF");
+        let r = layer.resolve();
+        assert_eq!(r.count, 2);
+        assert_eq!(r.fill, Column::Unset);
+        assert_eq!(r.mismatched, vec![slot::FILL]);
+    }
+
+    #[test]
+    fn buffer_slots_override_attributes_and_check_types() {
+        let mut layer = rects("0", "0", "1", "1");
+        let xs = Arc::new(PreparedBuffer::Floats(Arc::from([0.0f32, 2.0])));
+        assert_eq!(layer.attach(slot::X, Some(Arc::clone(&xs))), Ok(true));
+        assert_eq!(layer.attach(slot::X, Some(xs)), Ok(false));
+        layer.set_attr("layer-y", "0,0");
+        assert_eq!(layer.resolve().count, 2);
+        let colors = Arc::new(PreparedBuffer::Colors(Arc::from([1u32])));
+        assert_eq!(
+            layer.attach(slot::X, Some(colors)),
+            Err(BufferErrorCode::InvalidBytes)
+        );
+        assert_eq!(layer.attach(15, None), Err(BufferErrorCode::UnknownSlot));
+        // Detaching falls back to the one-element `layer-x`, which the
+        // two-element `layer-y` no longer matches.
+        assert_eq!(layer.attach(slot::X, None), Ok(true));
+        let resolved = layer.resolve();
+        assert_eq!(resolved.mismatched, [slot::Y]);
+        layer.set_attr("layer-y", "0");
+        assert_eq!(layer.resolve().count, 1);
+    }
+
+    #[test]
+    fn picking_walks_front_to_back_and_honours_order_and_visibility() {
+        let mut layer = rects("0,5", "0,0", "10", "10");
+        layer.set_attr("layer-ids", "70,71");
+        let props = CanvasProps {
+            world: Rect::new(0.0, 0.0, 20.0, 20.0),
+            fit: CanvasFit::Fill,
+            ..CanvasProps::default()
+        };
+        let content = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let t = CanvasTransform::compute(content, &props);
+        let pick = |layer: &LayerProps, x: f64| {
+            pick_layer(
+                layer,
+                &layer.resolve(),
+                &t,
+                content,
+                Point::new(x, 5.0),
+                0.0,
+            )
+            .map(|h| h.id)
+        };
+        assert_eq!(pick(&layer, 7.0), Some(71), "the later mark is on top");
+        layer.set_attr("layer-order", "1,0");
+        assert_eq!(pick(&layer, 7.0), Some(70), "order puts mark 0 on top");
+        layer.set_attr("layer-visible", "71");
+        assert_eq!(pick(&layer, 7.0), Some(71));
+        assert_eq!(pick(&layer, 2.0), None, "hidden marks are not picked");
+        layer.set_attr("layer-pick", "none");
+        assert_eq!(pick(&layer, 7.0), None);
+    }
+
+    #[test]
+    fn lines_pick_near_their_stroke() {
+        let mut layer = LayerProps::new();
+        for (k, v) in [
+            ("layer-kind", "lines"),
+            ("layer-x", "0,10,10"),
+            ("layer-y", "0,0,10"),
+            ("layer-runs", "3"),
+            ("layer-stroke", "#000000FF"),
+            ("layer-stroke-width", "2"),
+            ("layer-pick", "stroke"),
+        ] {
+            layer.set_attr(k, v);
+        }
+        let props = CanvasProps {
+            world: Rect::new(0.0, 0.0, 10.0, 10.0),
+            fit: CanvasFit::Fill,
+            ..CanvasProps::default()
+        };
+        let content = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let t = CanvasTransform::compute(content, &props);
+        let r = layer.resolve();
+        assert_eq!(r.count, 1);
+        let at = |x, y| pick_layer(&layer, &r, &t, content, Point::new(x, y), 0.0).is_some();
+        assert!(at(5.0, 0.9));
+        assert!(!at(5.0, 1.5));
+        assert!(at(9.5, 5.0));
+        // Runs that overrun the vertices are refused.
+        layer.set_attr("layer-runs", "4");
+        assert_eq!(layer.resolve().count, 0);
+    }
+}

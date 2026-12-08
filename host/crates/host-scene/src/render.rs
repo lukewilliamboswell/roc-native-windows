@@ -10,6 +10,7 @@ use peniko::{Color, Fill, Gradient};
 use vello_cpu::{Glyph, Pixmap, RasterizerSettings, RenderContext, Resources};
 
 use crate::attrs::TextProps;
+use crate::canvas::{LayerPaint, paint_layer};
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
 use crate::types::{
     ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, FillRule, NodeId,
@@ -415,7 +416,9 @@ fn paint_subtree(
         ctx.push_clip_layer(&clip_path);
     }
 
-    if kind != NodeKind::Text && kind != NodeKind::TextEdit {
+    if kind == NodeKind::Canvas {
+        paint_canvas_layers(ctx, scene, node_id, node_transform, cull);
+    } else if kind != NodeKind::Text && kind != NodeKind::TextEdit {
         for cid in children {
             paint_subtree(ctx, resources, scene, cid, node_transform, cull);
         }
@@ -427,6 +430,78 @@ fn paint_subtree(
     if pushed_opacity {
         ctx.pop_layer();
     }
+}
+
+/// Paint the layers of canvas `canvas_id` clipped to its content box.
+/// `transform` maps the canvas's layout space (DIPs) to device pixels.
+fn paint_canvas_layers(
+    ctx: &mut RenderContext,
+    scene: &mut Scene,
+    canvas_id: NodeId,
+    transform: Affine,
+    cull: Option<Rect>,
+) {
+    let dpi = f64::from(scene.scale());
+    let Some(canvas) = scene.nodes.get(&canvas_id) else {
+        return;
+    };
+    let content = canvas.content_rect();
+    let radius = canvas.effective_radius();
+    let canvas_transform = canvas.canvas_transform();
+    let layers = canvas.children.clone();
+    // The part of the content box this pass can touch, in layout space.
+    let world_affine = canvas.world_affine();
+    let cull_dip = match cull {
+        Some(c) if world_affine.determinant().abs() > 1e-12 => world_affine
+            .inverse()
+            .transform_rect_bbox(c)
+            .intersect(content),
+        _ => content,
+    };
+    if cull_dip.width() <= 0.0 || cull_dip.height() <= 0.0 {
+        return;
+    }
+    ctx.set_transform(transform);
+    ctx.push_clip_layer(&rounded_rect_path(content, radius));
+    for layer in layers {
+        let Some(resolved) = scene.resolved_layer(layer) else {
+            continue;
+        };
+        let hovered = scene
+            .hovered_mark(layer)
+            .and_then(|id| resolved.index_of(id));
+        let Some(node) = scene.nodes.get(&layer) else {
+            continue;
+        };
+        let Some(props) = node.layer_props.as_deref() else {
+            continue;
+        };
+        let opacity = node.effective_opacity();
+        if opacity <= 0.0 {
+            continue;
+        }
+        if opacity < 1.0 {
+            ctx.push_opacity_layer(opacity);
+        }
+        let paint = LayerPaint {
+            props,
+            resolved: &resolved,
+            hovered,
+        };
+        paint_layer(
+            ctx,
+            &paint,
+            &canvas_transform,
+            content,
+            transform,
+            cull_dip,
+            dpi,
+        );
+        if opacity < 1.0 {
+            ctx.pop_layer();
+        }
+    }
+    ctx.pop_layer();
 }
 
 fn paint_node_self(
@@ -442,7 +517,9 @@ fn paint_node_self(
     let dpi = f64::from(scene.scale());
 
     match kind {
-        NodeKind::Box | NodeKind::Scroll => {
+        // Layers are painted by their canvas, inside its clip.
+        NodeKind::Layer => {}
+        NodeKind::Box | NodeKind::Scroll | NodeKind::Canvas => {
             if let Some(node) = scene.nodes.get(&node_id) {
                 paint_box_chrome(ctx, node, transform);
             }

@@ -123,9 +123,8 @@ impl Control {
             "ui-time-picker" => Self::TimePicker,
             "ui-data-grid" => Self::DataGrid,
             "ui-tree-view" => Self::TreeView,
-            "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit" => {
-                Self::Scene
-            }
+            "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit"
+            | "prim-canvas" | "prim-layer" => Self::Scene,
             _ => return Err(format!("unsupported native control {tag}")),
         };
         Ok(Some(control))

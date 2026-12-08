@@ -21,12 +21,17 @@ use crate::attrs::{
     parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
     parse_transitions, resolve_font_stack,
 };
+use crate::buffer::{BufferErrorCode, PreparedBuffer};
+use crate::canvas::{
+    CanvasProps, CanvasTransform, LayerProps, MOUSE_PICK_RADIUS_DIP, MarkHit, ResolvedLayer,
+    pick_layer,
+};
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
     A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, FillRule,
-    InputMode, Key, LayoutDir, Modifiers, NodeId, NodeKind, PickMode, PointerButton, SceneEvent,
-    ScrollAxis, ShapeKind, TextAlign, TextWrap, Transform2D,
+    InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode, PointerButton,
+    PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign, TextWrap, Transform2D,
 };
 
 /// One retained node in a `Scene`.
@@ -71,6 +76,14 @@ pub struct SceneNode {
     /// a `transform` or `scale`), mapping this node's layout space to the
     /// viewport in DIPs.
     pub parent_affine: Affine,
+    /// World space of a `prim-canvas`.
+    pub canvas_props: CanvasProps,
+    /// Columns, style and buffer slots of a `prim-layer`.
+    pub layer_props: Option<Box<LayerProps>>,
+    /// `layer_props` resolved for painting and picking, rebuilt on change.
+    pub(crate) layer_resolved: Option<Arc<ResolvedLayer>>,
+    /// Layer slots already reported as mismatched (`buffer-error`).
+    reported_mismatch: Vec<u16>,
 }
 
 impl SceneNode {
@@ -104,7 +117,31 @@ impl SceneNode {
             content_rev: 0,
             transform_rev: 0,
             parent_affine: Affine::IDENTITY,
+            canvas_props: CanvasProps::default(),
+            layer_props: (kind == NodeKind::Layer).then(|| Box::new(LayerProps::new())),
+            layer_resolved: None,
+            reported_mismatch: Vec::new(),
         }
+    }
+
+    /// Content box of a box-like node: the layout rect inside border and
+    /// padding.
+    #[must_use]
+    pub fn content_rect(&self) -> Rect {
+        let pad = self.layout_props.pad;
+        let border = self.paint_props.border_width;
+        let r = self.abs_rect;
+        let x0 = r.x0 + f64::from(pad.left + border.left);
+        let y0 = r.y0 + f64::from(pad.top + border.top);
+        let x1 = (r.x1 - f64::from(pad.right + border.right)).max(x0);
+        let y1 = (r.y1 - f64::from(pad.bottom + border.bottom)).max(y0);
+        Rect::new(x0, y0, x1, y1)
+    }
+
+    /// World mapping of a `prim-canvas` (layout space, DIPs).
+    #[must_use]
+    pub fn canvas_transform(&self) -> CanvasTransform {
+        CanvasTransform::compute(self.content_rect(), &self.canvas_props)
     }
 
     /// Effective fill color (including any active `fill` transition).
@@ -299,6 +336,12 @@ struct PendingMove {
     button: PointerButton,
 }
 
+impl MarkRef {
+    fn same_mark(&self, other: &Self) -> bool {
+        self.canvas == other.canvas && self.layer == other.layer && self.id == other.id
+    }
+}
+
 /// Pure retained UI scene graph with layout, hit-testing, input routing,
 /// transitions, text editing, and CPU rasterization.
 pub struct Scene {
@@ -325,6 +368,25 @@ pub struct Scene {
     /// Scroll nodes whose offset `scroll_to` set while layout was stale; their
     /// `SceneEvent::Scroll` is emitted once the next `layout` clamps them.
     pending_scroll_events: Vec<NodeId>,
+    /// The one hovered canvas mark (`mark-enter` .. `mark-leave`).
+    mark_hover: Option<MarkRef>,
+    /// The mark under the last press, matched again on release.
+    mark_press: Option<(MarkRef, PointerButton)>,
+    /// Modifiers held during the current pointer input.
+    input_mods: Modifiers,
+    /// Device of the current pointer input.
+    pointer_kind: PointerKind,
+}
+
+/// A mark of one layer of one canvas, as reported in mark events.
+#[derive(Clone, Debug, PartialEq)]
+struct MarkRef {
+    canvas: NodeId,
+    layer: NodeId,
+    layer_key: String,
+    id: u32,
+    world: Point,
+    dip: (f32, f32),
 }
 
 impl Default for Scene {
@@ -366,6 +428,10 @@ impl Scene {
             now_ms: 0,
             damage: DamageTracker::default(),
             pending_scroll_events: Vec::new(),
+            mark_hover: None,
+            mark_press: None,
+            input_mods: Modifiers::default(),
+            pointer_kind: PointerKind::Mouse,
         }
     }
 
@@ -608,6 +674,7 @@ impl Scene {
         if self.pending_move.as_ref().is_some_and(|m| m.node == id) {
             self.pending_move = None;
         }
+        self.validate_mark_hover();
         self.layout_dirty = true;
         self.damage.mark_full();
     }
@@ -733,6 +800,34 @@ impl Scene {
             // A11y metadata does not alter geometry, only semantic tree.
             if input_policy_changed {
                 self.reconcile_input_state();
+            }
+            return;
+        }
+
+        if node.kind == NodeKind::Canvas
+            && let Some(changed) = node.canvas_props.set_attr(key, value)
+        {
+            if changed {
+                if key == "canvas-viewport" {
+                    node.transform_rev += 1;
+                } else {
+                    node.content_rev += 1;
+                }
+                self.damage.mark_rect(old_bounds);
+                self.validate_mark_hover();
+            }
+            return;
+        }
+        if let Some(layer) = node.layer_props.as_mut()
+            && let Some(changed) = layer.set_attr(key, value)
+        {
+            if changed {
+                node.layer_resolved = None;
+                node.content_rev += 1;
+                let parent = node.parent;
+                self.damage.mark_rect(old_bounds);
+                self.touch_canvas(parent);
+                self.validate_mark_hover();
             }
             return;
         }
@@ -1584,7 +1679,7 @@ impl Scene {
         if node.children.is_empty()
             || matches!(
                 node.kind,
-                NodeKind::Text | NodeKind::TextEdit | NodeKind::Shape
+                NodeKind::Text | NodeKind::TextEdit | NodeKind::Shape | NodeKind::Canvas
             )
         {
             let tid = taffy
@@ -1659,7 +1754,19 @@ impl Scene {
             )
         };
 
-        if kind == NodeKind::Scroll {
+        if kind == NodeKind::Canvas {
+            // Layers are not laid out: they share the canvas's box and space.
+            for cid in children {
+                if let Some(layer) = self.nodes.get_mut(&cid)
+                    && (layer.abs_rect != abs || layer.parent_affine != world)
+                {
+                    layer.local_rect = Rect::from_origin_size(Point::ZERO, abs.size());
+                    layer.abs_rect = abs;
+                    layer.parent_affine = world;
+                    layer.transform_rev += 1;
+                }
+            }
+        } else if kind == NodeKind::Scroll {
             // Measure natural content bounds from immediate children before clamping scroll.
             let mut max_right = 0.0_f32;
             let mut max_bottom = 0.0_f32;
@@ -1885,6 +1992,11 @@ impl Scene {
         if clips && !inside_box {
             return None;
         }
+        if node.kind == NodeKind::Canvas {
+            // Marks are picked separately (`pick_mark`); the canvas itself is
+            // the hit node.
+            return (inside_box && node.input_props.pick != PickMode::None).then_some(node_id);
+        }
         // Children are painted in order, so reverse order is front-to-back.
         for &child_id in node.children.iter().rev() {
             if let Some(hit) = self.hit_test_node(child_id, local_pt) {
@@ -2072,6 +2184,12 @@ impl Scene {
             y_dip,
             button,
         });
+        // Re-picked at the press itself, never taken from hover state.
+        self.mark_press = self.pick_mark(hit, x_dip, y_dip).map(|mark| {
+            self.events
+                .push(self.mark_event(MarkEventKind::Press, &mark, button));
+            (mark, button)
+        });
     }
 
     /// Dispatch a pointer move at logical DIP coordinates `(x_dip, y_dip)`.
@@ -2084,6 +2202,8 @@ impl Scene {
         }
         let hit = self.hit_test(x_dip, y_dip);
         self.update_hover(hit);
+        let mark = hit.and_then(|h| self.pick_mark(h, x_dip, y_dip));
+        self.set_mark_hover(mark);
 
         let target = if let Some(cap) = self.captured {
             if self.is_capture_eligible(cap) {
@@ -2151,6 +2271,8 @@ impl Scene {
         let hit = self.hit_test(x_dip, y_dip);
         let was_captured = self.captured.take();
         let was_pressed = self.pressed.take();
+        let pressed_mark = self.mark_press.take();
+        let released_mark = hit.and_then(|h| self.pick_mark(h, x_dip, y_dip));
 
         let target = was_captured.or(hit);
         if let Some(target) = target
@@ -2182,6 +2304,20 @@ impl Scene {
                 }
             }
         }
+        // A mark is clicked when the release lands on the pressed mark.
+        if let (Some((pressed, pressed_button)), Some(released)) = (pressed_mark, released_mark)
+            && pressed_button == button
+            && pressed.same_mark(&released)
+        {
+            let kind = match button {
+                PointerButton::Primary => Some(MarkEventKind::Click),
+                PointerButton::Secondary => Some(MarkEventKind::Context),
+                PointerButton::Middle | PointerButton::None => None,
+            };
+            if let Some(kind) = kind {
+                self.events.push(self.mark_event(kind, &released, button));
+            }
+        }
     }
 
     /// Cancel any active pointer capture (e.g. `WM_CAPTURECHANGED`, deactivation,
@@ -2199,6 +2335,215 @@ impl Scene {
     /// Clear hover when the pointer leaves the window client area.
     pub fn pointer_leave(&mut self) {
         self.update_hover(None);
+        self.set_mark_hover(None);
+    }
+
+    // -------------------------------------------------------------------------
+    // Canvas Marks & Buffers
+    // -------------------------------------------------------------------------
+
+    /// Modifiers held during the pointer input that follows (reported in
+    /// mark events).
+    pub fn set_input_modifiers(&mut self, mods: Modifiers) {
+        self.input_mods = mods;
+    }
+
+    /// Device of the pointer input that follows (sets the pick radius).
+    pub fn set_pointer_kind(&mut self, kind: PointerKind) {
+        self.pointer_kind = kind;
+    }
+
+    /// Attach (`Some`) or clear (`None`) a prepared buffer on a layer slot.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` when `layer` is not a `prim-layer`, otherwise the
+    /// slot's error (see [`LayerProps::attach`]). Unknown nodes are ignored.
+    pub fn attach_buffer(
+        &mut self,
+        layer: NodeId,
+        slot: u16,
+        buffer: Option<Arc<PreparedBuffer>>,
+    ) -> Result<(), BufferErrorCode> {
+        let Some(node) = self.nodes.get_mut(&layer) else {
+            return Ok(());
+        };
+        let Some(props) = node.layer_props.as_mut() else {
+            return Err(BufferErrorCode::Unsupported);
+        };
+        if props.attach(slot, buffer)? {
+            node.layer_resolved = None;
+            node.content_rev += 1;
+            let parent = node.parent;
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+            self.touch_canvas(parent);
+            self.validate_mark_hover();
+        }
+        Ok(())
+    }
+
+    /// Resolved columns of `layer`, cached until its attributes or buffers
+    /// change. Newly refused columns are reported once as `BufferError`.
+    pub fn resolved_layer(&mut self, layer: NodeId) -> Option<Arc<ResolvedLayer>> {
+        let node = self.nodes.get_mut(&layer)?;
+        if let Some(resolved) = &node.layer_resolved {
+            return Some(Arc::clone(resolved));
+        }
+        let resolved = Arc::new(node.layer_props.as_ref()?.resolve());
+        for &slot in &resolved.mismatched {
+            if !node.reported_mismatch.contains(&slot) {
+                self.events.push(SceneEvent::BufferError {
+                    node: layer,
+                    slot,
+                    code: BufferErrorCode::InvalidBytes,
+                });
+            }
+        }
+        node.reported_mismatch.clone_from(&resolved.mismatched);
+        node.layer_resolved = Some(Arc::clone(&resolved));
+        Some(resolved)
+    }
+
+    /// Id of the hovered mark of `layer`, if any.
+    #[must_use]
+    pub fn hovered_mark(&self, layer: NodeId) -> Option<u32> {
+        self.mark_hover
+            .as_ref()
+            .filter(|m| m.layer == layer)
+            .map(|m| m.id)
+    }
+
+    /// Bump the canvas `parent`'s content and repaint it.
+    fn touch_canvas(&mut self, parent: Option<NodeId>) {
+        if let Some(canvas) = parent.and_then(|p| self.nodes.get_mut(&p))
+            && canvas.kind == NodeKind::Canvas
+        {
+            canvas.content_rev += 1;
+            let bounds = canvas.damage_bounds();
+            self.damage.mark_rect(bounds);
+        }
+    }
+
+    /// Front-most pickable mark of canvas `node` under the pointer.
+    fn pick_mark(&mut self, node: NodeId, x_dip: f32, y_dip: f32) -> Option<MarkRef> {
+        let canvas = self.nodes.get(&node)?;
+        if canvas.kind != NodeKind::Canvas || !canvas.is_enabled() {
+            return None;
+        }
+        let pt = untransform_point(
+            Point::new(f64::from(x_dip), f64::from(y_dip)),
+            canvas.world_affine(),
+        )?;
+        let content = canvas.content_rect();
+        if !content.contains(pt) {
+            return None;
+        }
+        let transform = canvas.canvas_transform();
+        let layers = canvas.children.clone();
+        let radius = match self.pointer_kind {
+            PointerKind::Mouse => MOUSE_PICK_RADIUS_DIP,
+            PointerKind::Pen => 6.0,
+            PointerKind::Touch => 20.0,
+        };
+        for layer in layers.into_iter().rev() {
+            let Some(resolved) = self.resolved_layer(layer) else {
+                continue;
+            };
+            let Some(props) = self.nodes.get(&layer).and_then(|n| n.layer_props.as_ref()) else {
+                continue;
+            };
+            if let Some(MarkHit { id, world, .. }) =
+                pick_layer(props, &resolved, &transform, content, pt, radius)
+            {
+                return Some(MarkRef {
+                    canvas: node,
+                    layer,
+                    layer_key: props.key.clone(),
+                    id,
+                    world,
+                    dip: (x_dip, y_dip),
+                });
+            }
+        }
+        None
+    }
+
+    fn mark_event(&self, kind: MarkEventKind, mark: &MarkRef, button: PointerButton) -> SceneEvent {
+        SceneEvent::Mark {
+            node: mark.canvas,
+            kind,
+            layer_key: mark.layer_key.clone(),
+            mark_id: mark.id,
+            world_x: mark.world.x,
+            world_y: mark.world.y,
+            x_dip: mark.dip.0,
+            y_dip: mark.dip.1,
+            button,
+            mods: self.input_mods,
+            pointer: self.pointer_kind,
+        }
+    }
+
+    /// Move mark hover, keeping `mark-enter` / `mark-leave` strictly paired.
+    fn set_mark_hover(&mut self, next: Option<MarkRef>) {
+        let same = match (&self.mark_hover, &next) {
+            (Some(a), Some(b)) => a.same_mark(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            if next.is_some() {
+                self.mark_hover = next;
+            }
+            return;
+        }
+        if let Some(old) = self.mark_hover.take() {
+            self.events
+                .push(self.mark_event(MarkEventKind::Leave, &old, PointerButton::None));
+            self.repaint_hover_style(&old);
+        }
+        if let Some(new) = next {
+            self.events
+                .push(self.mark_event(MarkEventKind::Enter, &new, PointerButton::None));
+            self.repaint_hover_style(&new);
+            self.mark_hover = Some(new);
+        }
+    }
+
+    fn repaint_hover_style(&mut self, mark: &MarkRef) {
+        let styled = self
+            .nodes
+            .get(&mark.layer)
+            .and_then(|n| n.layer_props.as_ref())
+            .is_some_and(|p| p.hover_fill.is_some() || p.hover_stroke.is_some());
+        if styled {
+            self.touch_canvas(Some(mark.canvas));
+        }
+    }
+
+    /// Leave the hovered mark when its canvas, layer or mark is gone or
+    /// hidden, so a `mark-enter` is always followed by a `mark-leave`.
+    fn validate_mark_hover(&mut self) {
+        let Some(mark) = self.mark_hover.clone() else {
+            return;
+        };
+        let attached = self.is_live_in_tree(mark.canvas)
+            && self
+                .nodes
+                .get(&mark.layer)
+                .is_some_and(|l| l.parent == Some(mark.canvas))
+            && self
+                .nodes
+                .get(&mark.canvas)
+                .is_some_and(|c| c.kind == NodeKind::Canvas && c.children.contains(&mark.layer));
+        let shown = attached
+            && self
+                .resolved_layer(mark.layer)
+                .is_some_and(|r| r.index_of(mark.id).is_some_and(|i| r.is_visible(i)));
+        if !shown {
+            self.set_mark_hover(None);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2757,6 +3102,7 @@ impl Scene {
     }
 
     fn reconcile_input_state(&mut self) {
+        self.validate_mark_hover();
         if let Some(cap) = self.captured
             && !self.is_capture_eligible(cap)
         {

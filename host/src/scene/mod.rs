@@ -840,6 +840,8 @@ impl SceneHost {
         lparam: LPARAM,
     ) -> (bool, Option<QueuedEvents>) {
         self.scene.set_now_ms(self.now_ms());
+        // Mark events report the modifiers held during the pointer input.
+        self.scene.set_input_modifiers(current_modifiers());
         match message {
             // The scene window class has `CS_DBLCLKS`, so the second click
             // of a pair arrives as `*BUTTONDBLCLK`: treat it as a press.
@@ -1351,6 +1353,39 @@ impl SceneHost {
                         payload: format!("{x},{y},{view_w},{view_h},{content_w},{content_h}"),
                     });
                 }
+                SceneEvent::Mark {
+                    node,
+                    kind,
+                    layer_key,
+                    mark_id,
+                    world_x,
+                    world_y,
+                    x_dip,
+                    y_dip,
+                    button,
+                    mods,
+                    pointer,
+                } => {
+                    if !is_effectively_disabled(&self.scene, node) {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: kind.event_name(),
+                            payload: format!(
+                                "{layer_key}|{mark_id}|{world_x}|{world_y}|{x_dip}|{y_dip}|{}|{}|{}",
+                                pointer_button_code(button),
+                                format_mods(mods),
+                                pointer.word(),
+                            ),
+                        });
+                    }
+                }
+                SceneEvent::BufferError { node, slot, code } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "buffer-error",
+                        payload: format!("{slot}:{}", code.word()),
+                    });
+                }
                 SceneEvent::A11yAction { node, payload } => {
                     // `platform/Primitive.roc::decode_a11y_action` accepts
                     // `click`, `increment`, `decrement`, `expand`, `collapse`,
@@ -1388,7 +1423,9 @@ impl SceneHost {
             | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
             | SceneEvent::Scroll { node, .. }
-            | SceneEvent::A11yAction { node, .. } => *node,
+            | SceneEvent::A11yAction { node, .. }
+            | SceneEvent::Mark { node, .. }
+            | SceneEvent::BufferError { node, .. } => *node,
         };
         if !is_synth_choice_node(node) {
             return false;
@@ -1547,12 +1584,35 @@ fn format_pointer_payload(
     y_dip: f32,
     button: PointerButton,
 ) -> String {
-    let btn: u8 = match button {
+    let btn = pointer_button_code(button);
+    format!("{x_frac},{y_frac},{x_dip},{y_dip},{btn}")
+}
+
+/// Wire code of a pointer button (`0` primary, `1` middle, `2` secondary).
+const fn pointer_button_code(button: PointerButton) -> u8 {
+    match button {
         PointerButton::None | PointerButton::Primary => 0,
         PointerButton::Middle => 1,
         PointerButton::Secondary => 2,
-    };
-    format!("{x_frac},{y_frac},{x_dip},{y_dip},{btn}")
+    }
+}
+
+/// Comma-separated held modifiers (`ctrl,alt,shift,meta` order).
+fn format_mods(mods: Modifiers) -> String {
+    let mut mod_parts = Vec::with_capacity(4);
+    if mods.ctrl {
+        mod_parts.push("ctrl");
+    }
+    if mods.alt {
+        mod_parts.push("alt");
+    }
+    if mods.shift {
+        mod_parts.push("shift");
+    }
+    if mods.meta {
+        mod_parts.push("meta");
+    }
+    mod_parts.join(",")
 }
 
 fn format_key_payload(key: &SceneKey, mods: Modifiers) -> String {
@@ -1573,20 +1633,7 @@ fn format_key_payload(key: &SceneKey, mods: Modifiers) -> String {
         SceneKey::PageDown => "PageDown",
         SceneKey::Character(s) | SceneKey::Named(s) => s.as_str(),
     };
-    let mut mod_parts = Vec::with_capacity(4);
-    if mods.ctrl {
-        mod_parts.push("ctrl");
-    }
-    if mods.alt {
-        mod_parts.push("alt");
-    }
-    if mods.shift {
-        mod_parts.push("shift");
-    }
-    if mods.meta {
-        mod_parts.push("meta");
-    }
-    format!("{key_str}|{}", mod_parts.join(","))
+    format!("{key_str}|{}", format_mods(mods))
 }
 
 fn current_modifiers() -> Modifiers {

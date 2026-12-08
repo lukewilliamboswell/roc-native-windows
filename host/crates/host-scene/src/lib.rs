@@ -4,6 +4,8 @@
 //! Zero `windows` or `windows-sys` dependencies: runs identically on every host OS.
 
 pub mod attrs;
+pub mod buffer;
+pub mod canvas;
 pub mod geometry;
 pub mod render;
 pub mod scene;
@@ -17,6 +19,11 @@ pub use attrs::{
     TextEditProps, TextProps, parse_color, parse_elevation_border, parse_fill_rule, parse_pick,
     parse_shadows, parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling,
     parse_transform, resolve_font_stack,
+};
+pub use buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, prepare_layer_buffer};
+pub use canvas::{
+    CanvasFit, CanvasProps, CanvasTransform, Column, LayerKind, LayerPick, LayerProps, LayerSpace,
+    ResolvedLayer, Viewport, Visibility, YAxis,
 };
 pub use geometry::{GeometryError, PreparedFeature, PreparedGeometry, PreparedLod};
 pub use render::{
@@ -35,7 +42,7 @@ pub use transition::{
 pub use types::{
     A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, ColorBrush,
     CursorKind, DamageTracker, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping,
-    ElevationStop, FillRule, InputMode, Key, LayoutDir, Modifiers, NodeId, NodeKind, PickMode,
-    PointerButton, SceneEvent, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, StrokeCap, StrokeJoin,
-    StrokeScaling, TextAlign, TextWrap, Transform2D,
+    ElevationStop, FillRule, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind,
+    PickMode, PointerButton, PointerKind, SceneEvent, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind,
+    StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
 };

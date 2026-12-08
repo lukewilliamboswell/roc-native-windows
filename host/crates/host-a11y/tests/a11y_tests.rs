@@ -1046,3 +1046,46 @@ fn hidden_subtrees_are_omitted_and_graphics_roles_map() {
             .any(|(id, _)| *id == scene_to_a11y_id(inner))
     );
 }
+
+#[test]
+fn canvases_are_images_or_graphics_documents_and_only_labelled_layers_show() {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+    scene.set_attr(root, "layout-w", "300");
+    scene.set_attr(root, "layout-h", "100");
+    scene.set_attr(root, "layout-dir", "row");
+    let picture = NodeId(2);
+    let chart = NodeId(3);
+    for (id, name) in [(picture, "Logo"), (chart, "Sales")] {
+        scene.create_node(id, NodeKind::Canvas);
+        scene.set_attr(id, "layout-w", "100");
+        scene.set_attr(id, "layout-h", "100");
+        scene.set_attr(id, "a11y-name", name);
+    }
+    scene.set_attr(chart, "focusable", "true");
+    let unlabelled = NodeId(4);
+    let series = NodeId(5);
+    for id in [unlabelled, series] {
+        scene.create_node(id, NodeKind::Layer);
+        scene.set_attr(id, "layer-kind", "rects");
+    }
+    scene.set_attr(series, "a11y-name", "Revenue");
+    scene.set_children(chart, &[unlabelled, series]);
+    scene.set_children(root, &[picture, chart]);
+    scene.set_root(Some(root));
+    scene.layout(300.0, 100.0, 1.0);
+    let mut tree = A11yTree::new();
+    let _initial = tree.build_initial_update(&mut scene, "Test Window");
+
+    assert_eq!(ak_node(&tree, picture).role(), Role::Image);
+    assert_eq!(ak_node(&tree, chart).role(), Role::GraphicsDocument);
+    assert_eq!(ak_node(&tree, series).role(), Role::GraphicsObject);
+    assert_eq!(ak_node(&tree, series).role_description(), Some("layer"));
+    assert!(tree.emitted_node(scene_to_a11y_id(unlabelled)).is_none());
+    assert_eq!(
+        ak_node(&tree, chart).children(),
+        [scene_to_a11y_id(series)],
+        "unlabelled layers are not exposed"
+    );
+}

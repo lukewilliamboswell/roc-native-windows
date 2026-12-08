@@ -38,6 +38,10 @@ pub enum NodeKind {
     Scroll,
     /// `prim-text-edit`
     TextEdit,
+    /// `prim-canvas`: a world coordinate space drawn by its layers.
+    Canvas,
+    /// `prim-layer`: columnar marks inside a `prim-canvas`.
+    Layer,
 }
 
 impl NodeKind {
@@ -50,6 +54,8 @@ impl NodeKind {
             "prim-shape" => Some(Self::Shape),
             "prim-scroll" => Some(Self::Scroll),
             "prim-text-edit" => Some(Self::TextEdit),
+            "prim-canvas" => Some(Self::Canvas),
+            "prim-layer" => Some(Self::Layer),
             _ => None,
         }
     }
@@ -63,6 +69,8 @@ impl NodeKind {
             Self::Shape => "prim-shape",
             Self::Scroll => "prim-scroll",
             Self::TextEdit => "prim-text-edit",
+            Self::Canvas => "prim-canvas",
+            Self::Layer => "prim-layer",
         }
     }
 }
@@ -75,6 +83,53 @@ pub enum PointerButton {
     Primary,
     Secondary,
     Middle,
+}
+
+/// Device that produced a pointer event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerKind {
+    #[default]
+    Mouse,
+    Pen,
+    Touch,
+}
+
+impl PointerKind {
+    /// Wire word (`mouse`, `pen`, `touch`).
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Mouse => "mouse",
+            Self::Pen => "pen",
+            Self::Touch => "touch",
+        }
+    }
+}
+
+/// What happened to a canvas mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MarkEventKind {
+    Enter,
+    Leave,
+    Press,
+    Click,
+    Context,
+    Focus,
+}
+
+impl MarkEventKind {
+    /// Wire event name (`mark-enter`, ...).
+    #[must_use]
+    pub const fn event_name(self) -> &'static str {
+        match self {
+            Self::Enter => "mark-enter",
+            Self::Leave => "mark-leave",
+            Self::Press => "mark-press",
+            Self::Click => "mark-click",
+            Self::Context => "mark-context",
+            Self::Focus => "mark-focus",
+        }
+    }
 }
 
 /// Keyboard modifier state.
@@ -635,6 +690,28 @@ pub enum SceneEvent {
     A11yAction {
         node: NodeId,
         payload: String,
+    },
+    /// A pointer interaction with a mark of one of the canvas's layers.
+    Mark {
+        /// The `prim-canvas`.
+        node: NodeId,
+        kind: MarkEventKind,
+        layer_key: String,
+        mark_id: u32,
+        world_x: f64,
+        world_y: f64,
+        x_dip: f32,
+        y_dip: f32,
+        button: PointerButton,
+        mods: Modifiers,
+        pointer: PointerKind,
+    },
+    /// A layer column was refused (`buffer-error`, payload `<slot>:<word>`).
+    BufferError {
+        /// The `prim-layer`.
+        node: NodeId,
+        slot: u16,
+        code: crate::buffer::BufferErrorCode,
     },
 }
 

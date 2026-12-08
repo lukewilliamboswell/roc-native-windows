@@ -12,6 +12,7 @@ enum Kind {
     Box,
     Path,
     Text,
+    Canvas,
 }
 
 #[derive(Clone, Debug)]
@@ -39,7 +40,12 @@ enum Mutation {
 
 fn child_strategy() -> impl Strategy<Value = Child> {
     (
-        prop_oneof![Just(Kind::Box), Just(Kind::Path), Just(Kind::Text)],
+        prop_oneof![
+            Just(Kind::Box),
+            Just(Kind::Path),
+            Just(Kind::Text),
+            Just(Kind::Canvas)
+        ],
         (0u8..150, 0u8..110, 4u8..60, 4u8..50),
         any::<u32>(),
         0u8..12,
@@ -89,6 +95,7 @@ fn build(children: &[Child]) -> (Scene, Vec<NodeId>) {
             Kind::Box => NodeKind::Box,
             Kind::Path => NodeKind::Shape,
             Kind::Text => NodeKind::Text,
+            Kind::Canvas => NodeKind::Canvas,
         };
         scene.create_node(id, kind);
         scene.set_attr(id, "layout-pos", "absolute");
@@ -113,6 +120,27 @@ fn build(children: &[Child]) -> (Scene, Vec<NodeId>) {
                 scene.set_attr(id, "text-wrap", "nowrap");
                 scene.set_text(id, "Overflowing label text");
             }
+            Kind::Canvas => {
+                // Marks overflow the world rect; the canvas clips them.
+                scene.set_attr(id, "canvas-world", "0,0,10,10");
+                scene.set_attr(id, "canvas-y", "up");
+                let layer = layer_of(id);
+                scene.create_node(layer, NodeKind::Layer);
+                for (k, v) in [
+                    ("layer-kind", "rects"),
+                    ("layer-x", "-2,4,8"),
+                    ("layer-y", "0,3,-1"),
+                    ("layer-w", "5"),
+                    ("layer-h", "6,12,4"),
+                    ("layer-stroke", "#000000C0"),
+                    ("layer-stroke-width", "1.5"),
+                    ("layer-rect-radius", "0.5"),
+                ] {
+                    scene.set_attr(layer, k, v);
+                }
+                scene.set_attr(layer, "layer-fill", &color(child.color));
+                scene.set_children(id, &[layer]);
+            }
         }
         ids.push(id);
     }
@@ -121,9 +149,20 @@ fn build(children: &[Child]) -> (Scene, Vec<NodeId>) {
     (scene, ids)
 }
 
+/// The layer of a canvas child.
+fn layer_of(canvas: NodeId) -> NodeId {
+    NodeId(canvas.0 + 1000)
+}
+
 fn apply(scene: &mut Scene, ids: &[NodeId], mutation: &Mutation) {
     match mutation {
-        Mutation::Fill(i, c) => scene.set_attr(ids[*i], "fill", &color(*c)),
+        Mutation::Fill(i, c) => {
+            scene.set_attr(ids[*i], "fill", &color(*c));
+            let layer = layer_of(ids[*i]);
+            if scene.node(layer).is_some() {
+                scene.set_attr(layer, "layer-fill", &color(c.rotate_left(8)));
+            }
+        }
         Mutation::Move(i, x, y) => scene.set_attr(ids[*i], "layout-inset", &format!("{y},,,{x}")),
         Mutation::Rotate(i, r) => scene.set_attr(ids[*i], "transform", &format!("rotate({r})")),
         Mutation::Opacity(i, o) => {
