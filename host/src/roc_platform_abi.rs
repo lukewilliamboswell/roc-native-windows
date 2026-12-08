@@ -1816,6 +1816,9 @@ unsafe extern "C" {
     /// Entrypoint: prepare_for_host!
     pub fn roc_engine_prepare(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> *mut WorkerRuntimeKept;
 
+    /// Entrypoint: register_for_host!
+    pub fn roc_engine_register() -> RocListWith<u8, false>;
+
     /// Entrypoint: version_for_host
     pub fn roc_engine_version() -> u32;
 
@@ -1860,6 +1863,19 @@ const _: () = assert!(core::mem::align_of::<RocOwned<*mut WorkerRuntimeKept, Roc
 /// The raw entrypoint and its arguments must satisfy the generated host ABI.
 pub unsafe fn roc_engine_prepare_owned(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> RocOwned<*mut WorkerRuntimeKept, RocBoxRelease<WorkerRuntimeKept, WorkerRuntimeKeptRelease>> {
     let value = unsafe { roc_engine_prepare(arg0, arg1) };
+    unsafe { RocOwned::from_raw(value) }
+}
+
+const _: () = assert!(core::mem::size_of::<RocOwned<RocListWith<u8, false>, RocListSpineRelease>>() == core::mem::size_of::<RocListWith<u8, false>>(), "roc_engine_register owned result size mismatch");
+const _: () = assert!(core::mem::align_of::<RocOwned<RocListWith<u8, false>, RocListSpineRelease>>() == core::mem::align_of::<RocListWith<u8, false>>(), "roc_engine_register owned result alignment mismatch");
+
+/// Owning wrapper for `roc_engine_register`. The returned value is recursively
+/// released on Drop with no runtime descriptor or extra storage.
+///
+/// # Safety
+/// The raw entrypoint and its arguments must satisfy the generated host ABI.
+pub unsafe fn roc_engine_register_owned() -> RocOwned<RocListWith<u8, false>, RocListSpineRelease> {
+    let value = unsafe { roc_engine_register() };
     unsafe { RocOwned::from_raw(value) }
 }
 

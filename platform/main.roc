@@ -21,6 +21,7 @@ platform ""
 		"roc_engine_init": init_for_host!,
 		"roc_engine_keys": keys_for_host,
 		"roc_engine_prepare": prepare_for_host!,
+		"roc_engine_register": register_for_host!,
 		"roc_engine_version": version_for_host,
 		"roc_engine_work": work_for_host!,
 	}
@@ -83,10 +84,15 @@ version_for_host = || (ProgramCore.driver(main)).version
 keys_for_host : () -> List(U8)
 keys_for_host = || ((ProgramCore.driver(main)).keys)()
 
+## The startup pass: run the app's `native` registrations in list order and
+## answer each one's result byte. The host calls this once, on the window
+## thread, before any other Roc code runs and before it mounts the app.
+register_for_host! : () => List(U8)
+register_for_host! = || FeatureHost.run_all!(native)
+
 ## Mount with the boot bytes the host read for those declarations.
 init_for_host! : List(U8) => Step
 init_for_host! = |boot| {
-	_ = FeatureHost.run_all!(native)
 	(state, cmds, work) = ((ProgramCore.driver(main)).init)(boot)
 	{ cmds, state: Box.box(state), work }
 }

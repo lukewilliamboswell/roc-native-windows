@@ -143,6 +143,15 @@ impl App {
         let title = app_name();
         let display_settings = DisplaySettings::new();
         let declarations = Declarations::decode(&Engine::declarations()?)?;
+        // The startup pass: the app's registrations run here, before any
+        // effect exists and before mount, and a failed one stops startup.
+        let codes = Engine::register();
+        if let Some((entry, code)) = codes.iter().enumerate().find(|(_, code)| **code != 0) {
+            return Err(format!(
+                "Win.Features.use entry {} could not register (code {code})",
+                entry + 1
+            ));
+        }
         let effects = Effects::new(send, declarations.clone())?;
         let mut app = Self {
             executor: TurnExecutor::default(),
@@ -197,8 +206,8 @@ impl App {
             declarations.boot(&facts, |session, key| app.effects.boot_value(session, key))?;
         let _tick = recording::tick(crate::observe::TickKind::Deliver);
         let turn = recording::turn(None, false);
-        // Mount stays on the window thread: hosted registration functions set
-        // window-thread state (§4.10).
+        // Mount stays on the window thread, where the startup pass set the
+        // registered features' window-thread state (§4.10).
         let output = {
             let _span = crate::work::span(crate::work::Span::Turn);
             crate::work::count(crate::work::Op::RocTurn);

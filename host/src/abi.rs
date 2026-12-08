@@ -367,6 +367,19 @@ impl Engine {
         }
     }
 
+    /// The startup pass: run the app's `native` registrations, in list
+    /// order, and answer the byte each returned.
+    pub(crate) fn register() -> Vec<u8> {
+        // SAFETY: The provided function takes no arguments. The window
+        // thread calls it once, before mount, and we release the list.
+        unsafe {
+            let list = glue::roc_engine_register();
+            let codes = list.bytes().to_vec();
+            list.release_bytes();
+            codes
+        }
+    }
+
     pub(crate) fn mount(&mut self, boot: &[u8]) -> Vec<u8> {
         assert!(self.0.is_none());
         // SAFETY: The boot payload is an owned Roc allocation, transferred
