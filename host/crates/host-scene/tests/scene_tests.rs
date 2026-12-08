@@ -2,8 +2,8 @@
 
 use host_scene::{
     ColorBrush, CursorKind, DefaultWordBreaker, Easing, ElevationAnchor, ElevationMapping, Key,
-    Modifiers, NodeId, NodeKind, PointerButton, Scene, SceneEvent, WordBreaker, parse_color,
-    parse_elevation_border, resolve_font_stack,
+    Modifiers, NodeId, NodeKind, PointerButton, Scene, SceneEvent, ShadowLayer, WordBreaker,
+    parse_color, parse_elevation_border, parse_shadows, resolve_font_stack,
 };
 use peniko::Color;
 
@@ -296,6 +296,42 @@ fn elevation_border_wire_values_parse() {
     assert_eq!(parse_elevation_border("control-sepia"), None);
 }
 
+#[test]
+fn shadow_wire_values_parse() {
+    let dialog = parse_shadows("dialog-light");
+    assert_eq!(
+        dialog,
+        vec![
+            ShadowLayer {
+                offset_x: 0.0,
+                offset_y: 2.0,
+                blur: 21.0,
+                color: Color::from_rgba8(0, 0, 0, 0x26),
+            },
+            ShadowLayer {
+                offset_x: 0.0,
+                offset_y: 32.0,
+                blur: 64.0,
+                color: Color::from_rgba8(0, 0, 0, 0x30),
+            },
+        ]
+    );
+    assert_eq!(dialog[1].std_dev(), 32.0);
+    let mixed = parse_shadows("1,-2,3,#11223344; flyout-dark ;bogus;1,2,#000000FF");
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[0].offset_y, -2.0);
+    assert_eq!(mixed[0].color, Color::from_rgba8(0x11, 0x22, 0x33, 0x44));
+    assert_eq!(mixed[1].offset_y, 8.0);
+    assert_eq!(mixed[1].blur, 16.0);
+    assert_eq!(mixed[1].color, Color::from_rgba8(0, 0, 0, 0x42));
+    assert!(parse_shadows("none").is_empty());
+    assert!(parse_shadows("").is_empty());
+    for preset in ["card-rest", "card-hover", "tooltip", "flyout", "dialog"] {
+        assert!(!parse_shadows(&format!("{preset}-light")).is_empty());
+        assert!(!parse_shadows(&format!("{preset}-dark")).is_empty());
+    }
+}
+
 /// Render a 40x24 DIP border box carrying `attrs` into a 48x32 frame, twice,
 /// asserting the two renders are bit-identical.
 fn render_box(attrs: &[(&str, &str)]) -> Vec<u8> {
@@ -432,6 +468,95 @@ fn elevation_borders_render_fluent_gradients() {
     assert_eq!(top[0], 0, "gradient replaces stroke-color");
     assert_near(top[3], 0x0F, "circle top");
     assert_near(bottom[3], 0x29, "circle bottom");
+}
+
+#[test]
+fn drop_shadows_render_soft_falloff_outside_the_node() {
+    let shadow_frame = |preset: &str, fill: Option<&str>| -> Vec<u8> {
+        let mut scene = Scene::new();
+        let root = make_box(&mut scene, 1, "200", "200");
+        scene.set_attr(root, "layout-dir", "stack");
+        let card = make_box(&mut scene, 2, "80", "40");
+        scene.set_attr(card, "layout-pos", "absolute");
+        scene.set_attr(card, "layout-inset", "60,,,60");
+        scene.set_attr(card, "radius", "8");
+        // `clip` clips the card's children, never its own shadow.
+        scene.set_attr(card, "clip", "true");
+        scene.set_attr(card, "paint-shadow", preset);
+        if let Some(fill) = fill {
+            scene.set_attr(card, "fill", fill);
+        }
+        let content = make_box(&mut scene, 3, "10", "10");
+        scene.set_children(card, &[content]);
+        scene.set_children(root, &[card]);
+        scene.set_root(Some(root));
+        scene.layout(200.0, 200.0, 1.0);
+        let first = scene.render_rgba(200, 200);
+        let second = scene.render_rgba(200, 200);
+        assert_eq!(
+            first.pixels, second.pixels,
+            "{preset} must be deterministic"
+        );
+        first.pixels
+    };
+    // Card spans x 60..140, y 60..100.
+    // Compare rows `d` DIPs below the bottom edge and above the top edge.
+    for (preset, d) in [
+        ("card-rest-light", 0),
+        ("flyout-dark", 2),
+        ("dialog-light", 10),
+    ] {
+        let pixels = shadow_frame(preset, Some("#FFFFFFFF"));
+        let below = px(&pixels, 200, 100, 100 + d);
+        let above = px(&pixels, 200, 100, 59 - d);
+        assert!(below[3] > 0, "{preset}: shadow below the card");
+        assert_eq!(below[..3], [0, 0, 0], "{preset}: shadow is black");
+        assert!(
+            below[3] > above[3],
+            "{preset}: offset pushes the shadow down"
+        );
+        assert_eq!(px(&pixels, 200, 100, 80), [255; 4], "{preset}: fill on top");
+        assert_eq!(px(&pixels, 200, 0, 0), [0; 4], "{preset}: falloff ends");
+        assert!(
+            distinct_alphas(&pixels) > 4,
+            "{preset}: soft gradient falloff"
+        );
+    }
+
+    // Translucent cards do not show their own shadow through the fill.
+    let hollow = shadow_frame("flyout-dark", None);
+    assert_eq!(px(&hollow, 200, 100, 80), [0; 4]);
+    assert!(px(&hollow, 200, 100, 102)[3] > 0);
+    let flyout = shadow_frame("flyout-dark", Some("#FFFFFFFF"));
+    assert_eq!(px(&hollow, 200, 100, 102), px(&flyout, 200, 100, 102));
+
+    // A zero-blur explicit layer is a hard, offset copy of the shape.
+    let hard = shadow_frame("4,4,0,#FF0000FF", None);
+    assert_eq!(px(&hard, 200, 142, 80), [255, 0, 0, 255]);
+    assert_eq!(px(&hard, 200, 146, 80), [0; 4]);
+    assert_eq!(px(&hard, 200, 100, 80), [0; 4]);
+}
+
+#[test]
+fn shadow_changes_damage_the_shadow_extent() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "400", "400");
+    scene.set_attr(root, "layout-dir", "stack");
+    let card = make_box(&mut scene, 2, "80", "40");
+    scene.set_attr(card, "layout-pos", "absolute");
+    scene.set_attr(card, "layout-inset", "100,,,100");
+    scene.set_children(root, &[card]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 400.0, 1.0);
+    scene.clear_damage();
+
+    scene.set_attr(card, "paint-shadow", "flyout-light");
+    let viewport = kurbo::Rect::new(0.0, 0.0, 400.0, 400.0);
+    let damage = scene.damage().bounds(viewport).expect("shadow damages");
+    // flyout: y offset 8, sigma 8, so the shadow reaches 140 + 8 + 24 = 172.
+    assert!(damage.y1 >= 172.0, "{damage:?}");
+    assert!(damage.x0 <= 100.0 - 24.0, "{damage:?}");
+    assert!(!damage.contains(kurbo::Point::new(10.0, 10.0)));
 }
 
 #[test]

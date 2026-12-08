@@ -275,6 +275,33 @@ pub struct ElevationBorder {
     pub stops: [ElevationStop; 2],
 }
 
+/// One drop-shadow layer (`paint-shadow` wire attr), painted behind the
+/// node's border box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowLayer {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    /// Figma blur radius in DIPs (`2 * sigma` of the Gaussian).
+    pub blur: f32,
+    pub color: Color,
+}
+
+impl ShadowLayer {
+    /// Gaussian standard deviation (`sigma`) in DIPs.
+    #[must_use]
+    pub fn std_dev(self) -> f32 {
+        (self.blur * 0.5).max(0.0)
+    }
+
+    /// Distance beyond the offset border box that this layer can paint into.
+    #[must_use]
+    pub fn extent(self) -> f32 {
+        // `vello_cpu` cuts the Gaussian off at 2.5 sigma; 3 sigma keeps damage
+        // rects conservative.
+        self.std_dev() * 3.0
+    }
+}
+
 /// Accessibility role (`a11y-role` wire attr).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum A11yRole {

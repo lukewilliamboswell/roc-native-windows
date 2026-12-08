@@ -11,7 +11,7 @@ use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
     A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, CapturePolicy, CursorKind, EdgeWidths,
     ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, InputMode, LayoutDir,
-    ScrollAxis, ShapeBar, ShapeKind, TextAlign, TextWrap,
+    ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -164,6 +164,9 @@ pub struct PaintProps {
     /// Fluent 2 gradient border painted instead of `border_color`
     /// (`paint-elevation-border`).
     pub elevation_border: Option<ElevationBorder>,
+    /// Drop-shadow layers painted behind the node, bottom-most first
+    /// (`paint-shadow`).
+    pub shadows: Vec<ShadowLayer>,
 }
 
 impl Default for PaintProps {
@@ -178,6 +181,7 @@ impl Default for PaintProps {
             clip: false,
             cursor: CursorKind::Default,
             elevation_border: None,
+            shadows: Vec::new(),
         }
     }
 }
@@ -603,6 +607,86 @@ pub fn parse_elevation_border(value: &str) -> Option<ElevationBorder> {
         }
     };
     Some(preset)
+}
+
+const fn shadow(offset_y: f32, blur: f32, rgba: u32) -> ShadowLayer {
+    ShadowLayer {
+        offset_x: 0.0,
+        offset_y,
+        blur,
+        color: rgba_hex(rgba),
+    }
+}
+
+/// Fluent 2 shadow presets from `docs/design/fluent/tokens.json` `shadow`.
+fn shadow_preset(name: &str) -> Option<&'static [ShadowLayer]> {
+    const CARD_REST_LIGHT: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_000A)];
+    const CARD_HOVER_LIGHT: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_001A)];
+    const TOOLTIP_LIGHT: [ShadowLayer; 1] = [shadow(4.0, 8.0, 0x0000_0024)];
+    const FLYOUT_LIGHT: [ShadowLayer; 1] = [shadow(8.0, 16.0, 0x0000_0024)];
+    const DIALOG_LIGHT: [ShadowLayer; 2] = [
+        shadow(2.0, 21.0, 0x0000_0026),
+        shadow(32.0, 64.0, 0x0000_0030),
+    ];
+    const CARD_REST_DARK: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_0021)];
+    const CARD_HOVER_DARK: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_0042)];
+    const TOOLTIP_DARK: [ShadowLayer; 1] = [shadow(4.0, 8.0, 0x0000_0042)];
+    const FLYOUT_DARK: [ShadowLayer; 1] = [shadow(8.0, 16.0, 0x0000_0042)];
+    const DIALOG_DARK: [ShadowLayer; 2] = [
+        shadow(2.0, 21.0, 0x0000_005E),
+        shadow(32.0, 64.0, 0x0000_005E),
+    ];
+    let layers: &'static [ShadowLayer] = match name {
+        "card-rest-light" => &CARD_REST_LIGHT,
+        "card-hover-light" => &CARD_HOVER_LIGHT,
+        "tooltip-light" => &TOOLTIP_LIGHT,
+        "flyout-light" => &FLYOUT_LIGHT,
+        "dialog-light" => &DIALOG_LIGHT,
+        "card-rest-dark" => &CARD_REST_DARK,
+        "card-hover-dark" => &CARD_HOVER_DARK,
+        "tooltip-dark" => &TOOLTIP_DARK,
+        "flyout-dark" => &FLYOUT_DARK,
+        "dialog-dark" => &DIALOG_DARK,
+        _ => return None,
+    };
+    Some(layers)
+}
+
+/// Parse `paint-shadow`: semicolon-separated entries, each either a Fluent 2
+/// preset name (`card-rest-light`, `card-hover-light`, `tooltip-light`,
+/// `flyout-light`, `dialog-light`, or the `-dark` variants) or an explicit
+/// `x,y,blur,#RRGGBBAA` layer. Malformed entries are skipped; `none` or empty
+/// yields no shadow.
+#[must_use]
+pub fn parse_shadows(value: &str) -> Vec<ShadowLayer> {
+    let mut layers = Vec::new();
+    for entry in value.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() || entry == "none" {
+            continue;
+        }
+        if let Some(preset) = shadow_preset(entry) {
+            layers.extend_from_slice(preset);
+            continue;
+        }
+        let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
+        if let [x, y, blur, color] = parts.as_slice()
+            && let (Some(offset_x), Some(offset_y), Some(blur), Some(color)) = (
+                parse_f32(x),
+                parse_f32(y),
+                parse_f32(blur),
+                parse_color(color),
+            )
+        {
+            layers.push(ShadowLayer {
+                offset_x,
+                offset_y,
+                blur: blur.max(0.0),
+                color,
+            });
+        }
+    }
+    layers
 }
 
 /// Parse `a11y-role`.

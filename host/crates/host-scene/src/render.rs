@@ -13,7 +13,7 @@ use crate::attrs::TextProps;
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
 use crate::types::{
     ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, NodeId, NodeKind,
-    ShapeKind, TextAlign, TextWrap,
+    ShadowLayer, ShapeKind, TextAlign, TextWrap,
 };
 
 /// Rendered premultiplied pixel buffer.
@@ -255,6 +255,10 @@ fn paint_node_self(
 fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
     let rect = node.abs_rect;
     let radius = node.effective_radius();
+
+    for layer in &node.paint_props.shadows {
+        paint_shadow(ctx, rect, radius, *layer, transform);
+    }
 
     if let Some(fill) = node.effective_fill() {
         ctx.set_transform(transform);
@@ -508,6 +512,49 @@ fn paint_text_edit(
     }
 
     ctx.pop_layer();
+}
+
+/// Below this Gaussian sigma (DIPs) a shadow is painted as a sharp,
+/// anti-aliased rounded rect instead of a blurred one.
+const MIN_SHADOW_STD_DEV: f32 = 0.05;
+
+/// Paint one drop-shadow layer behind the border box `rect`.
+///
+/// Like CSS `box-shadow` and Figma drop shadows, the shadow is painted only
+/// outside the node's own rounded border box, so translucent fills do not
+/// darken; the node's `clip` does not apply (it clips children only).
+fn paint_shadow(
+    ctx: &mut RenderContext,
+    rect: Rect,
+    radius: f32,
+    layer: ShadowLayer,
+    transform: Affine,
+) {
+    if layer.color.components[3] <= 0.0 {
+        return;
+    }
+    let shadow_rect = rect + kurbo::Vec2::new(f64::from(layer.offset_x), f64::from(layer.offset_y));
+    let std_dev = layer.std_dev();
+    let reach = f64::from(layer.extent()) + 1.0;
+
+    // Even-odd fill of (shadow reach + node) minus the node's own shape.
+    let mut region = shadow_rect.inflate(reach, reach).union(rect).to_path(0.1);
+    region.extend(rounded_rect_path(rect, radius));
+
+    ctx.set_transform(transform);
+    ctx.set_paint(layer.color);
+    ctx.set_fill_rule(Fill::EvenOdd);
+    if std_dev < MIN_SHADOW_STD_DEV {
+        // An unblurred shadow is the offset rounded rect itself; a near-zero
+        // sigma blurred rect would be aliased, so clip a plain anti-aliased fill.
+        ctx.push_clip_layer(&region);
+        ctx.set_fill_rule(Fill::NonZero);
+        ctx.fill_path(&rounded_rect_path(shadow_rect, radius));
+        ctx.pop_layer();
+    } else {
+        ctx.fill_blurred_rounded_rect_in(&region, &shadow_rect, radius, std_dev, false);
+    }
+    ctx.set_fill_rule(Fill::NonZero);
 }
 
 /// Paint a Fluent 2 elevation border: the border ring of `rect` (`bw` wide)

@@ -17,7 +17,7 @@ use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
     apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
     parse_elevation_border, parse_f32, parse_inset, parse_justify, parse_length_pct_auto,
-    parse_shape_bars, parse_signed_edges, parse_transitions, resolve_font_stack,
+    parse_shadows, parse_shape_bars, parse_signed_edges, parse_transitions, resolve_font_stack,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
@@ -201,7 +201,18 @@ impl SceneNode {
                 .max_side()
                 .max(self.shape_props.stroke_width),
         ) + 2.0;
-        r.inflate(pad, pad)
+        let mut bounds = r.inflate(pad, pad);
+        // Drop shadows paint outside the node; they scale with the node.
+        let shadow_scale = f64::from(scale.max(1.0));
+        for layer in &self.paint_props.shadows {
+            let extent = f64::from(layer.extent()) * shadow_scale + 2.0;
+            let shadow = r + kurbo::Vec2::new(
+                f64::from(layer.offset_x) * shadow_scale,
+                f64::from(layer.offset_y) * shadow_scale,
+            );
+            bounds = bounds.union(shadow.inflate(extent, extent));
+        }
+        bounds
     }
 }
 
@@ -886,6 +897,13 @@ impl Scene {
                 let elevation = parse_elevation_border(value);
                 if node.paint_props.elevation_border != elevation {
                     node.paint_props.elevation_border = elevation;
+                    visual_changed = true;
+                }
+            }
+            "paint-shadow" => {
+                let shadows = parse_shadows(value);
+                if node.paint_props.shadows != shadows {
+                    node.paint_props.shadows = shadows;
                     visual_changed = true;
                 }
             }
