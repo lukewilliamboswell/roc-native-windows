@@ -3682,7 +3682,6 @@ fn reap(job: ReapJob) {
     if let Some(cb) = on_complete {
         cb(final_stats);
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -4754,7 +4753,9 @@ mod tests {
         }
         let cancel_took = t0.elapsed();
         for handle in &handles {
-            let stats = handle.wait_timeout(Duration::from_secs(5)).expect("stopped");
+            let stats = handle
+                .wait_timeout(Duration::from_secs(5))
+                .expect("stopped");
             assert_eq!(stats.outcome, Some(JobOutcome::Cancelled));
         }
         let reaper = reaper_thread_id().expect("the reaper ran");
@@ -4763,8 +4764,14 @@ mod tests {
         assert_eq!(torn.len(), 50);
         assert!(torn.iter().all(|&id| id == reaper && id != me));
         assert!(fibers_before >= 50);
-        assert!(pool.live_fiber_count() <= fibers_before - 50, "fibers not deleted");
-        assert!(cancel_took < Duration::from_millis(50), "cancel took {cancel_took:?}");
+        assert!(
+            pool.live_fiber_count() <= fibers_before - 50,
+            "fibers not deleted"
+        );
+        assert!(
+            cancel_took < Duration::from_millis(50),
+            "cancel took {cancel_took:?}"
+        );
     }
 
     #[test]
