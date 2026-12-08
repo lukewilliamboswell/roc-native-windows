@@ -375,7 +375,7 @@ pub(crate) fn install(io: SpecIo) -> Result<()> {
 }
 
 /// Runs `f` on the spec's simulation, if this process runs a spec. The
-/// job-side clocks and random (N5) and `Cmd` call it; T2's TCP wiring
+/// job-side clocks and random (N5) and `Cmd` call it; T2's TCP half
 /// will.
 pub(crate) fn with<R>(f: impl FnOnce(&mut SpecIo) -> R) -> Option<R> {
     let io = SPEC_IO.get()?;

@@ -67,7 +67,7 @@ the due waiters outside the list's lock. `None` is a wait only a stop
 ends. Under real clocks (`demo`, `(live-effects time)`),
 `spec::io::real_instant` turns a virtual deadline into a reactor
 deadline instead. `spec::io::simulation_now` is the time the simulator
-is asked at. N's TCP wiring uses the same three calls.
+is asked at. T2's TCP half (not built) will use the same three calls.
 
 `await-work` (`Effects::work_settled`) returns when the work is done or
 when every admitted job is parked on the simulation

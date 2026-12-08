@@ -277,8 +277,9 @@ The native caps on timestamps and entropy also apply under simulation.
 == Simulate connections and processes
 
 NOTE: Process fixtures and `job-inputs` take effect now. The runner
-reads and checks connection fixtures today; they take effect once the
-`Tcp` module lands.
+reads and checks connection fixtures today. A simulated `Win.Tcp`,
+which would play them, is not connected yet: a granted connection in a
+spec without `(live-effects tcp)` answers `Unavailable(160)`.
 
 A spec opens no real socket and starts no real process. A worker job's
 `Tcp` connections and `Cmd` processes are served from fixtures you
@@ -486,7 +487,7 @@ runs until it is killed. The time between output is not recorded: add
 `wait` lines by hand to pace a replay. Comments are not kept, so add
 them again after recording over a commented fixture.
 
-A recorder for connection fixtures will follow the `Tcp` module. It will
+A recorder for connection fixtures will follow the simulated `Tcp`. It will
 record only loopback endpoints unless you name another host. Record
 against the test containers, and keep only their seeded test accounts in
 a fixture. A fixture holds everything that crossed the wire, passwords
