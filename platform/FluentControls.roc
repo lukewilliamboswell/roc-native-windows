@@ -55,6 +55,39 @@ FluentControls := [].{
 		enabled : Signal(ctx, Bool),
 	}
 
+	## Visibility of a control's header label (`Visible` or `AccessibleOnly`).
+	LabelVisibility : [Visible, AccessibleOnly]
+
+	## Visual style for a Fluent tab strip (`tabs.md`).
+	TabStyle : [Underline, Segmented]
+
+	## Optional pill badge shown beside a tab's label.
+	TabBadge : [NoBadge, Badge(Str)]
+
+	## One tab item for `FluentControls.tab_strip`.
+	TabItem(ctx) : {
+		key : Str,
+		label : Signal(ctx, Str),
+		badge : Signal(ctx, TabBadge),
+		icon : Signal(ctx, IconInternal.CommandIcon),
+	}
+
+	## One command button inside `FluentControls.toolbar`.
+	ToolbarButtonItem(ctx) : {
+		key : Str,
+		title : Signal(ctx, Str),
+		on_press : HandlerOf(ctx, Engine.Click),
+		enabled : Signal(ctx, Bool),
+		icon : Signal(ctx, IconInternal.CommandIcon),
+		tooltip : Signal(ctx, Str),
+	}
+
+	## One item inside `FluentControls.toolbar`.
+	ToolbarItem(ctx) : [ToolbarCommand(ToolbarButtonItem(ctx)), ToolbarSeparator]
+
+	## Selected option key for `list_box` and `combo_box`.
+	Selection : [NoSelection, Selected(Str)]
+
 	## Resolved visual state for interactive controls.
 	ControlVisualState : [Rest, Hover, Pressed, Disabled]
 
@@ -227,6 +260,42 @@ FluentControls := [].{
 	## Props for `FluentControls.divider`.
 	DividerProps(ctx) := {
 		orientation : DividerOrientation ?? Horizontal,
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.tab_strip`.
+	TabStripProps(ctx) := {
+		label : Signal(ctx, Str),
+		selected : Signal(ctx, Str),
+		on_select : HandlerOf(ctx, Str),
+		style : TabStyle ?? Underline,
+		label_visibility : LabelVisibility ?? Visible,
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.toolbar`.
+	ToolbarProps(ctx) := {
+		label : Signal(ctx, Str),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.list_box` and `FluentControls.hosted_list_box`.
+	ListBoxProps(ctx) := {
+		label : Signal(ctx, Str),
+		selected : Signal(ctx, Selection),
+		on_select : HandlerOf(ctx, Selection),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		visible_rows : U32 ?? 6,
+		height : ControlHeight ?? AutoRows,
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.combo_box` and `FluentControls.hosted_combo_box`.
+	ComboBoxProps(ctx) := {
+		label : Signal(ctx, Str),
+		selected : Signal(ctx, Selection),
+		on_select : HandlerOf(ctx, Selection),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
@@ -2450,6 +2519,273 @@ FluentControls := [].{
 		)
 	}
 
+	## Pure-Roc Fluent 2 tab strip (`tabs.md`) supporting `Underline` (SelectorBar
+	## accent indicator) and `Segmented` (raised pill in `controlAlt.secondary` track),
+	## optional 16 DIP Fluent glyph icon, optional count badge pill, wrapping arrow +
+	## Home/End keyboard navigation, and `Role::TabList` + `Role::Tab`.
+	tab_strip : TabStripProps(ctx), List(TabItem(ctx)), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	tab_strip = |props, items, tokens| {
+		tab_keys = fresh_map(items, |item| item.key)
+		header_nodes = match props.label_visibility {
+			AccessibleOnly => []
+			Visible => {
+				has_label = props.label.map(|s| !s.is_empty())
+				[
+					Engine.when(
+						has_label,
+						|| Primitive.text(
+							props.label,
+							{
+								layout: Engine.const(
+									Primitive.Layout.{
+										layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 },
+									},
+								),
+								style: tokens.map(|t| text_paint_from_preset(t.typography.body, t.tab.header, Start, Wrap)),
+							},
+						),
+						|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+					),
+				]
+			}
+		}
+		tab_nodes = fresh_map(
+			items,
+			|item| tab_item_view(
+				item,
+				props.selected,
+				props.on_select,
+				props.style,
+				tab_keys,
+				tokens,
+			),
+		)
+		(row_layout, row_paint) = match props.style {
+			Underline => (
+				Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						gap: 0.0,
+						pad: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 4.0, left: 0.0 },
+						align: Center,
+					},
+				),
+				Engine.const(Primitive.Paint.{}),
+			)
+			Segmented => (
+				Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						gap: 2.0,
+						pad: Primitive.edges_all(3.0),
+						align: Center,
+					},
+				),
+				tokens.map(
+					|t| Primitive.Paint.{
+						fill: Color(t.tab.track_fill),
+						border_color: Color(t.tab.track_border),
+						border_width: Uniform(1.0),
+						radius: 6.0,
+					},
+				),
+			)
+		}
+		tab_row = Primitive.box(
+			{
+				layout: row_layout,
+				paint: row_paint,
+			},
+			tab_nodes,
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 0.0, align: Start, w: Pct(100.0) }),
+				a11y: props.label.map(|name| Primitive.A11y.{ role: Role(TabList), name }),
+				extra_attrs: [Engine.attr("spec-kind", "tabs-strip")].concat(props.extra_attrs),
+			},
+			header_nodes.append(tab_row),
+		)
+	}
+
+	## Pure-Roc Fluent 2 horizontal command toolbar (`toolbar.md`) with subtle
+	## buttons (`Role::Button`), 16 DIP Fluent glyphs, 1x20 hairline dividers,
+	## and `Role::Toolbar`.
+	toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	toolbar = |props, items, tokens| {
+		children = fresh_map(
+			items,
+			|item| match item {
+				ToolbarCommand(btn) => toolbar_button_view(btn, tokens)
+				ToolbarSeparator => Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								layout_margin: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 0.0, left: 4.0 },
+								w: Px(1.0),
+								min_w: Px(1.0),
+								h: Px(20.0),
+								shrink: 0.0,
+							},
+						),
+						paint: tokens.map(|t| Primitive.Paint.{ fill: Color(t.divider), radius: 0.5 }),
+					},
+					[],
+				)
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						gap: 4.0,
+						pad: Primitive.edges_all(4.0),
+						align: Center,
+						min_h: Px(40.0),
+					},
+				),
+				a11y: props.label.map(|name| Primitive.A11y.{ role: Role(Toolbar), name }),
+				extra_attrs: [Engine.attr("spec-kind", "toolbar")].concat(props.extra_attrs),
+			},
+			children,
+		)
+	}
+
+	## Pure-Roc Fluent 2 ListBox (`list-view.md`) hosting O(1) incremental
+	## `"ui-choice"` child nodes and passing resolved [FluentTokens] wire colors.
+	list_box : ListBoxProps(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	list_box = |props, choices, tokens| {
+		a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
+			|{ label: name, enabled }| Primitive.A11y.{
+				role: Role(ListBox),
+				name,
+				disabled: !enabled,
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "list-box"),
+					Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+					Engine.attr("visible-rows", props.visible_rows.to_str()),
+					Engine.attr("height", FluentControls.control_height_word(props.height)),
+					Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
+				]
+					.concat(list_box_theme_attrs(tokens))
+					.concat(props.extra_attrs),
+			},
+			[choices],
+		)
+	}
+
+	## Self-hosted Fluent 2 ListBox for `Ui.list_box`. Keeps `choices : Elem(ctx)`
+	## directly under the `prim-box` while carrying live `roc-system-facts` tokens
+	## via a zero-sized `spec-kind="choice-theme"` child.
+	hosted_list_box : ListBoxProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_list_box = |props, choices| {
+		theme_carrier = FluentControls.with_system_facts(
+			|facts, facts_attr| Primitive.box(
+				{
+					layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }),
+					extra_attrs: [Engine.attr("spec-kind", "choice-theme"), facts_attr]
+						.concat(list_box_theme_attrs(facts.map(FluentTokens.derive))),
+				},
+				[],
+			),
+		)
+		a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
+			|{ label: name, enabled }| Primitive.A11y.{
+				role: Role(ListBox),
+				name,
+				disabled: !enabled,
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "list-box"),
+					Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+					Engine.attr("visible-rows", props.visible_rows.to_str()),
+					Engine.attr("height", FluentControls.control_height_word(props.height)),
+					Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
+				]
+					.concat(list_box_theme_attrs(Engine.const(FluentTokens.default_light)))
+					.concat(props.extra_attrs),
+			},
+			[theme_carrier, choices],
+		)
+	}
+
+	## Pure-Roc Fluent 2 ComboBox (`combo-box.md`) hosting O(1) incremental
+	## `"ui-choice"` child nodes and passing resolved [FluentTokens] wire colors.
+	combo_box : ComboBoxProps(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	combo_box = |props, choices, tokens| {
+		a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
+			|{ label: name, enabled }| Primitive.A11y.{
+				role: Role(ComboBox),
+				name,
+				disabled: !enabled,
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "combo-box"),
+					Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+					Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
+				]
+					.concat(combo_box_theme_attrs(tokens))
+					.concat(props.extra_attrs),
+			},
+			[choices],
+		)
+	}
+
+	## Self-hosted Fluent 2 ComboBox for `Ui.combo_box`. Keeps `choices : Elem(ctx)`
+	## directly under the `prim-box` while carrying live `roc-system-facts` tokens
+	## via a zero-sized `spec-kind="choice-theme"` child.
+	hosted_combo_box : ComboBoxProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_combo_box = |props, choices| {
+		theme_carrier = FluentControls.with_system_facts(
+			|facts, facts_attr| Primitive.box(
+				{
+					layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }),
+					extra_attrs: [Engine.attr("spec-kind", "choice-theme"), facts_attr]
+						.concat(combo_box_theme_attrs(facts.map(FluentTokens.derive))),
+				},
+				[],
+			),
+		)
+		a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
+			|{ label: name, enabled }| Primitive.A11y.{
+				role: Role(ComboBox),
+				name,
+				disabled: !enabled,
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "combo-box"),
+					Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+					Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
+				]
+					.concat(combo_box_theme_attrs(Engine.const(FluentTokens.default_light)))
+					.concat(props.extra_attrs),
+			},
+			[theme_carrier, choices],
+		)
+	}
+
 	# --- Pure helpers (exported for unit testing) ---
 
 	## Resolve visual interaction state with precedence Disabled > Pressed > Hover > Rest.
@@ -2861,6 +3197,56 @@ FluentControls := [].{
 				Critical => tokens.progress.critical
 			}
 		}
+
+	## Encode a `Selection` to its wire string (`""` for `NoSelection`, key for `Selected(key)`).
+	selection_word : Selection -> Str
+	selection_word = |selection| match selection {
+		NoSelection => ""
+		Selected(key) => key
+	}
+
+	## Decode a wire key string into a `Selection` (`""` -> `NoSelection`, else `Selected(key)`).
+	selection_from_key : Str -> Selection
+	selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
+
+	## Step tab strip selection with wrapping (`ArrowLeft`/`ArrowRight`) and `Home`/`End` jumps.
+	step_tab_selection : List(Str), Str, Primitive.KeyEvent -> Try(Str, [Ignored])
+	step_tab_selection = |keys, selected, key_ev| {
+		if key_ev.mods.alt or key_ev.mods.meta {
+			return Err(Ignored)
+		}
+		count = keys.len()
+		if count == 0 {
+			return Err(Ignored)
+		}
+		var $current_idx = Missing
+		var $i = 0.U64
+		for key in keys {
+			if key == selected {
+				$current_idx = At($i)
+			}
+			$i = $i + 1
+		}
+		next_idx = match key_ev.key {
+			"ArrowRight" =>
+				match $current_idx {
+					At(idx) => (idx + 1) % count
+					Missing => 0
+				}
+			"ArrowLeft" =>
+				match $current_idx {
+					At(idx) => if (idx == 0) count - 1 else idx - 1
+					Missing => count - 1
+				}
+			"Home" => 0
+			"End" => count - 1
+			_ => return Err(Ignored)
+		}
+		match keys.get(next_idx) {
+			Ok(key) => Ok(key)
+			Err(_) => Err(Ignored)
+		}
+	}
 }
 
 hex_to_u32 : Str -> Try(U32, [InvalidHex])
@@ -4081,6 +4467,473 @@ slugify_id = |text| {
 	raw.drop_suffix("-")
 }
 
+bool_word : Bool -> Str
+bool_word = |value| if (value) "true" else "false"
+
+list_box_theme_attrs : Signal(ctx, FluentTokens.Tokens) -> List(Attr(ctx))
+list_box_theme_attrs = |tokens| [
+	Engine.attr_s("choice-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.list_bg))),
+	Engine.attr_s("choice-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.list_border))),
+	Engine.attr_s("choice-hover-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.hover_fill))),
+	Engine.attr_s("choice-pressed-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.pressed_fill))),
+	Engine.attr_s("choice-selected-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_fill))),
+	Engine.attr_s("choice-selected-hover-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_hover_fill))),
+	Engine.attr_s("choice-pill-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.pill))),
+	Engine.attr_s("choice-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.text))),
+	Engine.attr_s("choice-selected-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_text))),
+	Engine.attr_s("choice-disabled-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.disabled_text))),
+	Engine.attr_s("choice-hc", tokens.map(|t| bool_word(t.high_contrast))),
+	Engine.attr_s("choice-font-family", tokens.map(|t| t.typography.body.font_family)),
+	Engine.attr_s("choice-label-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.label))),
+]
+
+combo_box_theme_attrs : Signal(ctx, FluentTokens.Tokens) -> List(Attr(ctx))
+combo_box_theme_attrs = |tokens| [
+	Engine.attr_s("choice-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_bg))),
+	Engine.attr_s("choice-hover-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_hover_bg))),
+	Engine.attr_s("choice-pressed-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_pressed_bg))),
+	Engine.attr_s("choice-disabled-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_disabled_bg))),
+	Engine.attr_s("choice-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_border))),
+	Engine.attr_s("choice-hover-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_hover_border))),
+	Engine.attr_s("choice-focus-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_focus_border))),
+	Engine.attr_s("choice-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.text))),
+	Engine.attr_s("choice-disabled-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.disabled_text))),
+	Engine.attr_s("choice-chevron-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.chevron))),
+	Engine.attr_s("choice-popup-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.popup_bg))),
+	Engine.attr_s("choice-popup-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.popup_border))),
+	Engine.attr_s("choice-hover-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.hover_fill))),
+	Engine.attr_s("choice-pressed-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.pressed_fill))),
+	Engine.attr_s("choice-selected-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_fill))),
+	Engine.attr_s("choice-selected-hover-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_hover_fill))),
+	Engine.attr_s("choice-pill-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.pill))),
+	Engine.attr_s("choice-selected-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_text))),
+	Engine.attr_s("choice-hc", tokens.map(|t| bool_word(t.high_contrast))),
+	Engine.attr_s("choice-font-family", tokens.map(|t| t.typography.body.font_family)),
+	Engine.attr_s("choice-label-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.label))),
+]
+
+tab_item_view : FluentControls.TabItem(ctx), Signal(ctx, Str), HandlerOf(ctx, Str), FluentControls.TabStyle, List(Str), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.state(
+	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+	|local| {
+		label_l = item.label.lift()
+		badge_l = item.badge.lift()
+		icon_l = item.icon.lift()
+		selected_l = selected.lift()
+		tokens_l = tokens.lift()
+		on_select_l = on_select.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered, pressed: if (hovered) s.pressed else Bool.False })
+		on_focus = local.set_value(|s, focused| { ..s, focused, pressed: if (focused) s.pressed else Bool.False })
+		on_down = local.set_value(
+			|s, ev| match ev {
+				Ok(ptr) if ptr.button == 0 => { ..s, pressed: Bool.True }
+				_ => s
+			},
+		)
+		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+		is_selected = selected_l.map(|sel| sel == item.key)
+		on_click_raw = on_select_l.from_payload_by(Engine.const({}), |_, _| item.key)
+		on_key = on_select_l.from_payload_by(
+			selected_l,
+			|cur, ev| match ev {
+				Ok(key_ev) =>
+					if is_activation_key(key_ev.key) {
+						item.key
+					} else {
+						FluentControls.step_tab_selection(tab_keys, cur, key_ev) ?? cur
+					}
+				_ => cur
+			},
+		)
+		on_a11y = on_select_l.from_payload_by(
+			selected_l,
+			|cur, ev| match ev {
+				Ok(Click) => item.key
+				_ => cur
+			},
+		)
+
+		glyph_text = icon_l.map(
+			|ic| match ic {
+				IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+				_ => ""
+			},
+		)
+		has_glyph = glyph_text.map(|s| !s.is_empty())
+		badge_text = badge_l.map(
+			|b| match b {
+				NoBadge => ""
+				Badge(text) => text
+			},
+		)
+		has_badge = badge_text.map(|s| !s.is_empty())
+
+		visual = { local: local.signal(), selected: is_selected, tokens: tokens_l }.Engine.Signal
+		tab_text_color = |s, sel, t| match style {
+			Segmented =>
+				if sel {
+					t.tab.pill_text
+				} else if s.pressed {
+					t.tab.pressed_text
+				} else if s.hovered {
+					t.tab.hover_text
+				} else {
+					t.tab.text
+				}
+			Underline =>
+				if sel {
+					if s.pressed {
+						t.tab.selected_pressed_text
+					} else if s.hovered {
+						t.tab.selected_hover_text
+					} else {
+						t.tab.selected_text
+					}
+				} else if s.pressed {
+					t.tab.pressed_text
+				} else if s.hovered {
+					t.tab.hover_text
+				} else {
+					t.tab.text
+				}
+		}
+		item_paint = visual.map(
+			|{ local: s, selected: sel, tokens: t }| match style {
+				Segmented => {
+					fill = if sel {
+						Color(t.tab.pill_fill)
+					} else if s.pressed {
+						if (t.tab.pressed_fill.a > 0) Color(t.tab.pressed_fill) else NoFill
+					} else if s.hovered {
+						if (t.tab.hover_fill.a > 0) Color(t.tab.hover_fill) else NoFill
+					} else {
+						NoFill
+					}
+					border_color = if s.focused {
+						Color(t.focus_outer)
+					} else if sel {
+						Color(t.tab.pill_border)
+					} else {
+						NoBorder
+					}
+					Primitive.Paint.{
+						fill,
+						border_color,
+						border_width: Uniform(if (s.focused) 2.0 else if (sel) 1.0 else 0.0),
+						radius: 4.0,
+						cursor: Pointer,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+					}
+				}
+				Underline => {
+					fill = if s.pressed {
+						if (t.tab.pressed_fill.a > 0) Color(t.tab.pressed_fill) else NoFill
+					} else if s.hovered {
+						if (t.tab.hover_fill.a > 0) Color(t.tab.hover_fill) else NoFill
+					} else {
+						NoFill
+					}
+					Primitive.Paint.{
+						fill,
+						border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+						border_width: Uniform(if (s.focused) 2.0 else 0.0),
+						radius: 4.0,
+						cursor: Pointer,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+					}
+				}
+			},
+		)
+		label_style = visual.map(
+			|{ local: s, selected: sel, tokens: t }|
+				text_paint_from_preset(t.typography.body, tab_text_color(s, sel, t), Center, NoWrap),
+		)
+		icon_style = visual.map(
+			|{ local: s, selected: sel, tokens: t }| Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 16.0,
+				font_weight: 400,
+				color: tab_text_color(s, sel, t),
+				align: Center,
+				wrap: NoWrap,
+			},
+		)
+		badge_paint = { selected: is_selected, tokens: tokens_l }.Engine.Signal.map(
+			|{ selected: sel, tokens: t }| {
+				bt = if (sel) t.badge.accent else t.badge.secondary
+				Primitive.Paint.{ fill: Color(bt.fill), radius: 999.0 }
+			},
+		)
+		badge_text_style = { selected: is_selected, tokens: tokens_l }.Engine.Signal.map(
+			|{ selected: sel, tokens: t }| {
+				bt = if (sel) t.badge.accent else t.badge.secondary
+				text_paint_from_preset(t.typography.badge, bt.text, Center, NoWrap)
+			},
+		)
+		icon_elem = Engine.when(
+			has_glyph,
+			|| Primitive.text(glyph_text, { layout: Engine.const(Primitive.Layout.{ shrink: 0.0 }), style: icon_style }),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		badge_elem = Engine.when(
+			has_badge,
+			|| Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Row,
+							pad: Primitive.Edges.{ top: 0.0, right: 5.0, bottom: 1.0, left: 5.0 },
+							align: Center,
+							justify: Center,
+							min_w: Px(16.0),
+							min_h: Px(16.0),
+							shrink: 0.0,
+						},
+					),
+					paint: badge_paint,
+				},
+				[Primitive.text(badge_text, { style: badge_text_style })],
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		content_pad = match style {
+			Underline => Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 }
+			Segmented => Primitive.Edges.{ top: 6.0, right: 12.0, bottom: 6.0, left: 12.0 }
+		}
+		content_row = Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						gap: 8.0,
+						pad: content_pad,
+						align: Center,
+						justify: Center,
+					},
+				),
+			},
+			[
+				icon_elem,
+				Primitive.text(label_l, { style: label_style }),
+				badge_elem,
+			],
+		)
+		indicator_nodes = match style {
+			Segmented => []
+			Underline => [
+				Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								pos: Absolute,
+								inset: Primitive.Insets.{ bottom: Px(0.0), right: Px(12.0), left: Px(12.0) },
+								h: Px(3.0),
+							},
+						),
+						paint: { selected: is_selected, tokens: tokens_l }.Engine.Signal.map(
+							|{ selected: sel, tokens: t }| Primitive.Paint.{
+								fill: if (sel) Color(t.tab.indicator) else NoFill,
+								radius: 1.5,
+								opacity: if (sel) 1.0 else 0.0,
+								transitions: motion_transitions(t.reduced_motion, [{ prop: "opacity", duration_ms: FluentTokens.control_fast_ms, ease: EaseOut }]),
+							},
+						),
+					},
+					[],
+				),
+			]
+		}
+		asset_icon_attr = Engine.attr_presence(
+			"command-icon",
+			icon_l.map(
+				|ic| match ic {
+					IconAsset(path) if !path.is_empty() => Present(path)
+					_ => Absent
+				},
+			),
+		)
+		a11y = { label: label_l, selected: is_selected }.Engine.Signal.map(
+			|{ label: name, selected: sel }| Primitive.A11y.{
+				role: Role(Tab),
+				name,
+				selected: Selected(sel),
+				actions: [Click, Focus],
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						align: Stretch,
+						justify: Center,
+						min_h: Px(if (style == Underline) 40.0 else 32.0),
+					},
+				),
+				paint: item_paint,
+				a11y,
+				input: {
+					focusable: Engine.const(Bool.True),
+					capture_pointer: CaptureOnPress,
+					on_click: OnClickRaw(on_click_raw),
+					on_hover_change: Handle(on_hover),
+					on_focus_change: Handle(on_focus),
+					on_pointer_down: Handle(on_down),
+					on_pointer_up: Handle(on_up),
+					on_key_down: Handle(on_key),
+					on_a11y_action: Handle(on_a11y),
+				},
+				extra_attrs: [
+					Engine.attr("spec-choice-key", item.key),
+					asset_icon_attr,
+				],
+			},
+			[content_row].concat(indicator_nodes),
+		)
+	},
+)
+
+toolbar_button_view : FluentControls.ToolbarButtonItem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+toolbar_button_view = |btn, tokens| Engine.state(
+	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+	|local| {
+		title_l = btn.title.lift()
+		enabled_l = btn.enabled.lift()
+		icon_l = btn.icon.lift()
+		tooltip_l = btn.tooltip.lift()
+		tokens_l = tokens.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered, pressed: if (hovered) s.pressed else Bool.False })
+		on_focus = local.set_value(|s, focused| { ..s, focused, pressed: if (focused) s.pressed else Bool.False })
+		on_down = local.set_value(
+			|s, ev| match ev {
+				Ok(ptr) if ptr.button == 0 => { ..s, pressed: Bool.True }
+				_ => s
+			},
+		)
+		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+		glyph_text = icon_l.map(
+			|ic| match ic {
+				IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+				_ => ""
+			},
+		)
+		has_glyph = glyph_text.map(|s| !s.is_empty())
+		has_title = title_l.map(|s| !s.is_empty())
+
+		visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
+		paint = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				st = variant_state_tokens(t.toolbar_button, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				Primitive.Paint.{
+					fill: if (st.fill.a > 0) Color(st.fill) else NoFill,
+					border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+					border_width: Uniform(if (s.focused) 2.0 else 0.0),
+					radius: 4.0,
+					clip: Bool.True,
+					cursor: if (en) Pointer else Default,
+					transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+				}
+			},
+		)
+		layout = { has_glyph, has_title }.Engine.Signal.map(
+			|{ has_glyph: g, has_title: t }|
+				if g and !t {
+					Primitive.Layout.{
+						dir: Row,
+						gap: 0.0,
+						pad: Primitive.edges_all(7.0),
+						align: Center,
+						justify: Center,
+						min_w: Px(32.0),
+						min_h: Px(32.0),
+					}
+				} else {
+					Primitive.Layout.{
+						dir: Row,
+						gap: if (g and t) 8.0 else 0.0,
+						pad: Primitive.Edges.{ top: 5.0, right: 10.0, bottom: 6.0, left: 10.0 },
+						align: Center,
+						justify: Center,
+						min_h: Px(32.0),
+					}
+				},
+		)
+		text_style = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				st = variant_state_tokens(t.toolbar_button, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				text_paint_from_preset(t.typography.body, st.text, Center, Ellipsis)
+			},
+		)
+		icon_style = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				st = variant_state_tokens(t.toolbar_button, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				Primitive.TextPaint.{
+					font_family: "Segoe Fluent Icons",
+					font_size: 16.0,
+					font_weight: 400,
+					color: st.text,
+					align: Center,
+					wrap: NoWrap,
+				}
+			},
+		)
+		a11y = { title: title_l, enabled: enabled_l, tooltip: tooltip_l }.Engine.Signal.map(
+			|{ title: name, enabled: en, tooltip: desc }| Primitive.A11y.{
+				role: Role(Button),
+				name: if (name.is_empty()) desc else name,
+				description: desc,
+				disabled: !en,
+				actions: if (en) [Click, Focus] else [],
+			},
+		)
+		asset_icon_attr = Engine.attr_presence(
+			"command-icon",
+			icon_l.map(
+				|ic| match ic {
+					IconAsset(path) if !path.is_empty() => Present(path)
+					_ => Absent
+				},
+			),
+		)
+		icon_elem = Engine.when(
+			has_glyph,
+			|| Primitive.text(glyph_text, { layout: Engine.const(Primitive.Layout.{ shrink: 0.0 }), style: icon_style }),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		label_elem = Engine.when(
+			has_title,
+			|| Primitive.text(title_l, { style: text_style }),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		Primitive.box(
+			{
+				layout,
+				paint,
+				a11y,
+				input: {
+					focusable: enabled_l,
+					capture_pointer: CaptureOnPress,
+					on_click: OnClick(btn.on_press.lift()),
+					on_hover_change: Handle(on_hover),
+					on_focus_change: Handle(on_focus),
+					on_pointer_down: Handle(on_down),
+					on_pointer_up: Handle(on_up),
+				},
+				extra_attrs: [
+					Engine.attr("spec-kind", "toolbar-button"),
+					Engine.attr("command-key", btn.key),
+					asset_icon_attr,
+				],
+			},
+			[icon_elem, label_elem],
+		)
+	},
+)
+
 ## Range slider domain normalization, step snapping, and fraction mapping clamp cleanly.
 expect {
 	d = FluentControls.normalize_range({ min: 0, max: 100 }, 5)
@@ -4444,6 +5297,76 @@ expect {
 								tokens,
 							),
 							FluentControls.link(Engine.const("Learn more"), { on_press: on_press }, tokens),
+							FluentControls.tab_strip(
+								{
+									label: Engine.const("Views"),
+									selected: local.signal().map(|s| s.choice),
+									on_select: on_choice,
+									style: Underline,
+								},
+								[
+									{ key: "a", label: Engine.const("Overview"), badge: Engine.const(Badge("3")), icon: Engine.const(IconGlyph(Home)) },
+									{ key: "b", label: Engine.const("Details"), badge: Engine.const(NoBadge), icon: Engine.const(NoIcon) },
+								],
+								tokens,
+							),
+							FluentControls.tab_strip(
+								{
+									label: Engine.const("Mode"),
+									selected: local.signal().map(|s| s.choice),
+									on_select: on_choice,
+									style: Segmented,
+									label_visibility: AccessibleOnly,
+								},
+								[
+									{ key: "a", label: Engine.const("List"), badge: Engine.const(NoBadge), icon: Engine.const(NoIcon) },
+									{ key: "b", label: Engine.const("Grid"), badge: Engine.const(NoBadge), icon: Engine.const(NoIcon) },
+								],
+								tokens,
+							),
+							FluentControls.toolbar(
+								{ label: Engine.const("Actions") },
+								[
+									ToolbarCommand({
+										key: "add",
+										title: Engine.const("Add"),
+										on_press,
+										enabled: Engine.const(Bool.True),
+										icon: Engine.const(IconGlyph(Add)),
+										tooltip: Engine.const("Add item"),
+									}),
+									ToolbarSeparator,
+									ToolbarCommand({
+										key: "del",
+										title: Engine.const("Delete"),
+										on_press,
+										enabled: Engine.const(Bool.False),
+										icon: Engine.const(IconGlyph(Delete)),
+										tooltip: Engine.const("Delete item"),
+									}),
+								],
+								tokens,
+							),
+							FluentControls.list_box(
+								{
+									label: Engine.const("Files"),
+									selected: Engine.const(Selected("a")),
+									on_select: local.set_value(|s, _| s),
+									visible_rows: 5,
+									height: AutoRows,
+								},
+								Engine.element("ui-choice", [Engine.attr("key", "a"), Engine.attr("label", "Alpha")], []),
+								tokens,
+							),
+							FluentControls.combo_box(
+								{
+									label: Engine.const("Filter"),
+									selected: Engine.const(NoSelection),
+									on_select: local.set_value(|s, _| s),
+								},
+								Engine.element("ui-choice", [Engine.attr("key", "all"), Engine.attr("label", "All")], []),
+								tokens,
+							),
 						],
 					)
 				},
@@ -4484,4 +5407,25 @@ expect {
 		and FluentControls.icon_tone_color(hc, Primary) == aquatic.window_text
 		and FluentControls.icon_tone_color(hc, Critical) == aquatic.window_text
 		and FluentControls.icon_tone_color(hc, Accent) == aquatic.hotlight
+}
+
+## Wave 2C pure helpers handle tab wrapping/Home/End keyboard stepping and selection wire encoding.
+expect {
+	key = |k| Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} }
+	alt_right = Primitive.KeyEvent.{ key: "ArrowRight", mods: Primitive.KeyMods.{ alt: Bool.True } }
+	tabs = ["recent", "shared", "favorites"]
+	FluentControls.step_tab_selection(tabs, "recent", key("ArrowRight")) == Ok("shared")
+		and FluentControls.step_tab_selection(tabs, "favorites", key("ArrowRight")) == Ok("recent")
+		and FluentControls.step_tab_selection(tabs, "recent", key("ArrowLeft")) == Ok("favorites")
+		and FluentControls.step_tab_selection(tabs, "shared", key("Home")) == Ok("recent")
+		and FluentControls.step_tab_selection(tabs, "recent", key("End")) == Ok("favorites")
+		and FluentControls.step_tab_selection(tabs, "missing", key("ArrowRight")) == Ok("recent")
+		and FluentControls.step_tab_selection(tabs, "missing", key("ArrowLeft")) == Ok("favorites")
+		and FluentControls.step_tab_selection(tabs, "recent", alt_right) == Err(Ignored)
+		and FluentControls.step_tab_selection([], "recent", key("ArrowRight")) == Err(Ignored)
+		and FluentControls.step_tab_selection(tabs, "recent", key("Tab")) == Err(Ignored)
+		and FluentControls.selection_word(NoSelection) == ""
+		and FluentControls.selection_word(Selected("alpha")) == "alpha"
+		and FluentControls.selection_from_key("") == NoSelection
+		and FluentControls.selection_from_key("alpha") == Selected("alpha")
 }

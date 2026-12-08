@@ -577,40 +577,48 @@ Ui := [].{
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
-	ToolbarItem(ctx) := [ToolbarCommand(Elem(ctx)), ToolbarSeparator]
+	ToolbarItem(ctx) := [ToolbarCommand(FluentControls.ToolbarButtonItem(ctx)), ToolbarSeparator]
 
 	## A text-bearing command inside a toolbar.
 	toolbar_button : Signal(ctx, Str), ToolbarButtonProps(ctx) -> ToolbarItem(ctx)
-	toolbar_button = |title, props| ToolbarCommand(
-		Engine.element(
-			"ui-toolbar-button",
-			[
-				Engine.attr("command-key", props.key),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
-				Engine.attr_s("tooltip", props.tooltip),
-				Engine.on_click(props.on_press),
-			],
-			[Engine.text_s(title)],
-		),
-	)
+	toolbar_button = |title, props| ToolbarCommand({
+		key: props.key,
+		title,
+		on_press: props.on_press,
+		enabled: props.enabled,
+		icon: props.icon,
+		tooltip: props.tooltip,
+	})
 
 	## A divider between command groups.
 	toolbar_separator : () -> ToolbarItem(ctx)
 	toolbar_separator = || ToolbarSeparator
 
-	## A native command group that wraps as its width changes.
+	## A Fluent 2 command toolbar.
 	toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)) -> Elem(ctx)
-	toolbar = |props, items| {
-		children = fresh_map(
-			items,
-			|item| match item {
-				ToolbarCommand(command) => command
-				ToolbarSeparator => Engine.element("ui-toolbar-separator", [], [])
+	toolbar = |props, items| FluentControls.with_system_facts(
+		|facts, facts_attr| FluentControls.toolbar(
+			{
+				label: props.label.lift(),
+				extra_attrs: [facts_attr],
 			},
-		)
-		Engine.element("ui-toolbar", [Engine.attr_s("label", props.label)], children)
-	}
+			fresh_map(
+				items,
+				|item| match item {
+					ToolbarCommand(btn) => ToolbarCommand({
+						key: btn.key,
+						title: btn.title.lift(),
+						on_press: btn.on_press.lift(),
+						enabled: btn.enabled.lift(),
+						icon: btn.icon.lift(),
+						tooltip: btn.tooltip.lift(),
+					})
+					ToolbarSeparator => ToolbarSeparator
+				},
+			),
+			facts.map(FluentTokens.derive),
+		),
+	)
 
 	## A text field sends the current value after each edit.
 	TextFieldProps(ctx) := {
@@ -1041,11 +1049,18 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 	}
 
-	## Select one of a short list of options with a native dropdown. The
+	## Select one of a short list of options with a Fluent 2 dropdown. The
 	## options are its children: `options`, `options_s`, or `option` rows.
 	combo_box : ComboBoxProps(ctx), Elem(ctx) -> Elem(ctx)
-	combo_box = |props, choices|
-		choice_control("ui-combo-box", props.label, choices, props.selected, props.on_select, props.enabled, 1, AutoRows)
+	combo_box = |props, choices| FluentControls.hosted_combo_box(
+		{
+			label: props.label,
+			selected: props.selected.map(fluent_selection),
+			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
+			enabled: props.enabled,
+		},
+		choices,
+	)
 
 	ListBoxProps(ctx) := {
 		label : Signal(ctx, Str),
@@ -1056,10 +1071,19 @@ Ui := [].{
 		height : ControlHeight ?? AutoRows,
 	}
 
-	## Select one option from a visible scrollable list of child options.
+	## Select one option from a visible scrollable Fluent 2 list of child options.
 	list_box : ListBoxProps(ctx), Elem(ctx) -> Elem(ctx)
-	list_box = |props, choices|
-		choice_control("ui-list-box", props.label, choices, props.selected, props.on_select, props.enabled, props.visible_rows, props.height)
+	list_box = |props, choices| FluentControls.hosted_list_box(
+		{
+			label: props.label,
+			selected: props.selected.map(fluent_selection),
+			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
+			enabled: props.enabled,
+			visible_rows: props.visible_rows,
+			height: props.height,
+		},
+		choices,
+	)
 
 	## One radio button: a key fixed for the group's lifetime, and a label
 	## and availability that can change.
@@ -1259,31 +1283,44 @@ Ui := [].{
 
 	## Use the selected key to mount the active page, for example with Engine.switch.
 	tabs : TabsProps(ctx), List(Tab(ctx)), Elem(ctx) -> Elem(ctx)
-	tabs = |props, items, page|
-		Engine.element(
-			"ui-tabs",
-			[
-				Engine.attr_s("label", props.label),
-				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
-				Engine.attr("tab-style", tab_style_word(props.style)),
-				Engine.attr_s("selected", props.selected),
-				Engine.on("change", props.on_select),
-			],
-			fresh_map(
-				items,
-				|item| Engine.element(
-					"ui-choice",
-					[
-						Engine.attr("key", item.key),
-						Engine.attr_s("label", item.label),
-						Engine.attr_s("badge", item.badge.map(tab_badge_word)),
-						Engine.attr_s("command-icon", item.icon.map(command_icon_path)),
-					],
-					[],
+	tabs = |props, items, page| {
+		strip = FluentControls.with_system_facts(
+			|facts, facts_attr| FluentControls.tab_strip(
+				{
+					label: props.label.lift(),
+					selected: props.selected.lift(),
+					on_select: props.on_select.lift(),
+					style: props.style,
+					label_visibility: props.label_visibility,
+					extra_attrs: [facts_attr],
+				},
+				fresh_map(
+					items,
+					|item| {
+						key: item.key,
+						label: item.label.lift(),
+						badge: item.badge.lift(),
+						icon: item.icon.lift(),
+					},
 				),
-			)
-				.append(Engine.element("ui-tab-panel", [], [page])),
+				facts.map(FluentTokens.derive),
+			),
 		)
+		Engine.element(
+			"ui-vstack",
+			[
+				Engine.attr("spacing", "0"),
+				Engine.attr("padding", "0"),
+				Engine.attr("stack-below", "0"),
+				Engine.attr("align", "stretch"),
+				Engine.attr("justify", "start"),
+				Engine.attr("spec-kind", "tabs"),
+				Engine.attr_s("spec-label", props.label),
+				Engine.attr_s("spec-selected", props.selected),
+			],
+			[strip, page],
+		)
+	}
 
 	## Visual style for a file drop target.
 	DropTargetStyle : [DropZone, Borderless]
@@ -2175,20 +2212,17 @@ selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
 fresh_map : List(item), (item -> out) -> List(out)
 fresh_map = |items, make| items.fold(List.with_capacity(items.len()), |built, item| built.append(make(item)))
 
-choice_control : Engine.Tag, Signal(ctx, Str), Elem(ctx), Signal(ctx, Ui.Selection), HandlerOf(ctx, Ui.Selection), Signal(ctx, Bool), U32, Ui.ControlHeight -> Elem(ctx)
-choice_control = |tag, label, choices, selected, on_select, enabled, rows, height|
-	Engine.element(
-		tag,
-		[
-			Engine.attr_s("label", label),
-			Engine.attr("visible-rows", rows.to_str()),
-			Engine.attr("height", control_height_word(height)),
-			Engine.attr_s("enabled", enabled.map(bool_word)),
-			Engine.attr_s("selected", selected.map(selection_key)),
-			Engine.on("change", on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
-		],
-		[choices],
-	)
+fluent_selection : Ui.Selection -> FluentControls.Selection
+fluent_selection = |selection| match selection {
+	NoSelection => NoSelection
+	Selected(key) => Selected(key)
+}
+
+ui_selection : FluentControls.Selection -> Ui.Selection
+ui_selection = |selection| match selection {
+	NoSelection => NoSelection
+	Selected(key) => Selected(key)
+}
 
 ## A nested tree literal as flat nodes, each branch before its children.
 ## A tree node element; `icon` is the command icon's wire value.

@@ -143,7 +143,29 @@ Primitive := [].{
 	TextEditMode : [Plain, Password]
 
 	## Accessibility role (`a11y-role`).
-	Role : [Status, Button, Link, CheckBox, Radio, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Label, Generic, Image]
+	Role : [
+		Status,
+		Button,
+		Link,
+		CheckBox,
+		Radio,
+		Slider,
+		TextInput,
+		Group,
+		Region,
+		Heading,
+		Progress,
+		Disclosure,
+		Label,
+		Generic,
+		Image,
+		TabList,
+		Tab,
+		ComboBox,
+		ListBox,
+		ListBoxOption,
+		Toolbar,
+	]
 
 	## Live-region announcement politeness (`a11y-live`).
 	Live : [Off, Polite, Assertive]
@@ -164,6 +186,7 @@ Primitive := [].{
 		disabled : Bool ?? Bool.False,
 		expanded : [Unset, Expanded(Bool)] ?? Unset,
 		checked : [Unset, Checked(CheckedState)] ?? Unset,
+		selected : [NotSelectable, Selected(Bool)] ?? NotSelectable,
 		invalid : Bool ?? Bool.False,
 		read_only : Bool ?? Bool.False,
 		value_now : [Unset, Val(F64)] ?? Unset,
@@ -559,6 +582,12 @@ Primitive := [].{
 		Label => "label"
 		Generic => "generic"
 		Image => "image"
+		TabList => "tab-list"
+		Tab => "tab"
+		ComboBox => "combo-box"
+		ListBox => "list-box"
+		ListBoxOption => "list-box-option"
+		Toolbar => "toolbar"
 	}
 
 	encode_live : Live -> Str
@@ -880,6 +909,15 @@ a11y_attrs = |sig| [
 			},
 		),
 	),
+	Engine.attr_presence(
+		"a11y-selected",
+		sig.map(
+			|a| match a.selected {
+				NotSelectable => Absent
+				Selected(sel) => Present(bool_word(sel))
+			},
+		),
+	),
 	Engine.attr_presence("a11y-invalid", sig.map(|a| if (a.invalid) Present("true") else Absent)),
 	Engine.attr_presence("a11y-read-only", sig.map(|a| if (a.read_only) Present("true") else Absent)),
 	Engine.attr_presence(
@@ -1001,7 +1039,29 @@ expect {
 		{ x: 0.0, y: 0.5, w: 0.4, h: 0.5, r: 2.0, color: SystemFacts.rgb(0, 103, 192) },
 		{ x: 0.5, y: 0.25, w: 0.4, h: 0.75, r: 2.0, color: SystemFacts.rgba(255, 255, 255, 128) },
 	])
-	roles = [Status, Button, Link, CheckBox, Radio, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Label, Generic, Image].map(Primitive.encode_role)
+	roles = [
+		Status,
+		Button,
+		Link,
+		CheckBox,
+		Radio,
+		Slider,
+		TextInput,
+		Group,
+		Region,
+		Heading,
+		Progress,
+		Disclosure,
+		Label,
+		Generic,
+		Image,
+		TabList,
+		Tab,
+		ComboBox,
+		ListBox,
+		ListBoxOption,
+		Toolbar,
+	].map(Primitive.encode_role)
 	actions = Primitive.encode_a11y_actions([Click, Focus, SetValue, Increment, Decrement])
 	axes = [Y, X, Both].map(Primitive.encode_scroll_axis)
 	captures = [NoCapture, CaptureOnPress].map(Primitive.encode_capture)
@@ -1009,7 +1069,29 @@ expect {
 		and cursors == ["default", "pointer", "text", "ew-resize", "ns-resize"]
 		and transitions == "fill:120:ease-out,scale:100:ease-out"
 		and bars == "0,0.5,0.4,0.5,2,#0067C0FF;0.5,0.25,0.4,0.75,2,#FFFFFF80"
-		and roles == ["status", "button", "link", "checkbox", "radio", "slider", "text-input", "group", "region", "heading", "progress", "disclosure", "label", "generic", "image"]
+		and roles == [
+			"status",
+			"button",
+			"link",
+			"checkbox",
+			"radio",
+			"slider",
+			"text-input",
+			"group",
+			"region",
+			"heading",
+			"progress",
+			"disclosure",
+			"label",
+			"generic",
+			"image",
+			"tab-list",
+			"tab",
+			"combo-box",
+			"list-box",
+			"list-box-option",
+			"toolbar",
+		]
 		and actions == "click,focus,set-value,increment,decrement"
 		and axes == ["y", "x", "both"]
 		and captures == ["none", "on-press"]
@@ -1084,7 +1166,7 @@ expect {
 								radius: 6.0,
 								transitions: [{ prop: "fill", duration_ms: 83, ease: EaseOut }],
 							}),
-							a11y: Engine.const({ role: Role(Region), name: "Demo", read_only: Bool.True }),
+							a11y: Engine.const({ role: Role(Tab), name: "Demo", selected: Selected(Bool.True), read_only: Bool.True }),
 							input: {
 								focusable: Engine.const(Bool.True),
 								capture_pointer: CaptureOnPress,

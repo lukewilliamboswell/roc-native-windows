@@ -398,6 +398,52 @@ FluentTokens := [].{
 		header_disabled : Rgba,
 	}
 
+	## Resolved Fluent 2 tab strip tokens (`tabs.md` SelectorBar + Segmented track).
+	TabTokens : {
+		text : Rgba,
+		hover_text : Rgba,
+		pressed_text : Rgba,
+		selected_text : Rgba,
+		selected_hover_text : Rgba,
+		selected_pressed_text : Rgba,
+		disabled_text : Rgba,
+		hover_fill : Rgba,
+		pressed_fill : Rgba,
+		indicator : Rgba,
+		disabled_indicator : Rgba,
+		track_fill : Rgba,
+		track_border : Rgba,
+		pill_fill : Rgba,
+		pill_border : Rgba,
+		pill_text : Rgba,
+		header : Rgba,
+	}
+
+	## Resolved Fluent 2 ListBox and ComboBox tokens (`list-view.md`, `combo-box.md`).
+	ChoiceListTokens : {
+		list_bg : Rgba,
+		list_border : Rgba,
+		combo_bg : Rgba,
+		combo_hover_bg : Rgba,
+		combo_pressed_bg : Rgba,
+		combo_disabled_bg : Rgba,
+		combo_border : Rgba,
+		combo_hover_border : Rgba,
+		combo_focus_border : Rgba,
+		chevron : Rgba,
+		popup_bg : Rgba,
+		popup_border : Rgba,
+		hover_fill : Rgba,
+		pressed_fill : Rgba,
+		selected_fill : Rgba,
+		selected_hover_fill : Rgba,
+		pill : Rgba,
+		text : Rgba,
+		selected_text : Rgba,
+		disabled_text : Rgba,
+		label : Rgba,
+	}
+
 	## Complete Fluent 2 design token set derived from [SystemFacts].
 	Tokens : {
 		dark : Bool,
@@ -421,10 +467,13 @@ FluentTokens := [].{
 		info_bar : InfoBarTokens,
 		button : ButtonTokens,
 		inline_button : ButtonVariantTokens,
+		toolbar_button : ButtonVariantTokens,
 		field : FieldTokens,
 		checkbox : CheckBoxTokens,
 		toggle_switch : ToggleSwitchTokens,
 		radio : RadioTokens,
+		tab : TabTokens,
+		choice_list : ChoiceListTokens,
 		slider : SliderTokens,
 		expander : ExpanderTokens,
 		link : LinkTokens,
@@ -663,6 +712,54 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 	badge_sev : FluentTokens.BadgeToneTokens
 	badge_sev = { fill: hc.window_text, text: badge_sev_text }
 
+	# Tabs HC (`tabs.md` §4): transparent fill, buttonText rest, grayText hover/pressed/disabled, highlight indicator; segmented track button/buttonText + highlight pill.
+	hc_tab : FluentTokens.TabTokens
+	hc_tab = {
+		text: hc.button_text,
+		hover_text: hc.gray_text,
+		pressed_text: hc.gray_text,
+		selected_text: hc.button_text,
+		selected_hover_text: hc.gray_text,
+		selected_pressed_text: hc.gray_text,
+		disabled_text: hc.gray_text,
+		hover_fill: transparent,
+		pressed_fill: transparent,
+		indicator: hc.highlight,
+		disabled_indicator: hc.gray_text,
+		track_fill: hc.button,
+		track_border: hc.button_text,
+		pill_fill: hc.highlight,
+		pill_border: hc.highlight,
+		pill_text: hc.highlight_text,
+		header: hc.window_text,
+	}
+
+	# ListBox & ComboBox HC (`list-view.md` §4, `combo-box.md` §4): solid button/window surfaces, buttonText/highlight borders, highlight/highlightText selection.
+	hc_choice_list : FluentTokens.ChoiceListTokens
+	hc_choice_list = {
+		list_bg: hc.window,
+		list_border: hc.button_text,
+		combo_bg: hc.button,
+		combo_hover_bg: hc.window,
+		combo_pressed_bg: hc.button,
+		combo_disabled_bg: hc.button,
+		combo_border: hc.button_text,
+		combo_hover_border: hc.highlight,
+		combo_focus_border: hc.highlight,
+		chevron: hc.button_text,
+		popup_bg: hc.button,
+		popup_border: hc.button_text,
+		hover_fill: hc.highlight,
+		pressed_fill: hc.highlight,
+		selected_fill: hc.highlight,
+		selected_hover_fill: hc.highlight,
+		pill: hc.highlight_text,
+		text: hc.button_text,
+		selected_text: hc.highlight_text,
+		disabled_text: hc.gray_text,
+		label: hc.window_text,
+	}
+
 	{
 		dark: FluentTokens.luminance(hc.window) < 0.2,
 		high_contrast: Bool.True,
@@ -696,6 +793,8 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			critical: acc_btn,
 		},
 		inline_button: hc_inline_btn,
+		# Toolbar AppBarButton HC (`toolbar.md` §4): rest transparent/buttonText, hover & pressed highlight/highlightText, disabled grayText.
+		toolbar_button: hc_info_close,
 		field: {
 			rest: field_rest,
 			hover: field_hover,
@@ -708,6 +807,8 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		checkbox: hc_checkbox,
 		toggle_switch: hc_toggle_switch,
 		radio: hc_radio,
+		tab: hc_tab,
+		choice_list: hc_choice_list,
 		# Slider HC (`range-slider.md` §4): 2 DIP buttonText rail, highlight track, buttonText outer/rest thumb, highlight hover, hotlight pressed.
 		slider: {
 			track: hc.button_text,
@@ -819,6 +920,8 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 	stroke_control_strong_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x28) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x37)
 	stroke_card_default = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x19) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
 	stroke_divider_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x15) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
+	stroke_surface_flyout = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x33) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
+	acrylic_default_fallback = if (dark) SystemFacts.rgb(0x2C, 0x2C, 0x2C) else SystemFacts.rgb(0xF9, 0xF9, 0xF9)
 	focus_outer = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xFF) else SystemFacts.rgba(0x00, 0x00, 0x00, 0xE4)
 	focus_inner = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0xB3) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3)
 
@@ -1047,6 +1150,54 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		header_disabled: text_disabled,
 	}
 
+	# Tab strip tokens (`tabs.md` §2 SelectorBar + Segmented track).
+	tab : FluentTokens.TabTokens
+	tab = {
+		text: text_primary,
+		hover_text: text_secondary,
+		pressed_text: text_tertiary,
+		selected_text: text_primary,
+		selected_hover_text: text_secondary,
+		selected_pressed_text: text_secondary,
+		disabled_text: text_disabled,
+		hover_fill: subtle_secondary,
+		pressed_fill: subtle_tertiary,
+		indicator: accent_default,
+		disabled_indicator: accent_disabled,
+		track_fill: control_alt_secondary,
+		track_border: stroke_control_default,
+		pill_fill: control_default,
+		pill_border: stroke_control_default,
+		pill_text: text_primary,
+		header: text_primary,
+	}
+
+	# ListBox & ComboBox tokens (`list-view.md` §2, `combo-box.md` §2, `tokens.json`).
+	choice_list : FluentTokens.ChoiceListTokens
+	choice_list = {
+		list_bg: card_default,
+		list_border: stroke_control_default,
+		combo_bg: control_default,
+		combo_hover_bg: control_secondary,
+		combo_pressed_bg: control_tertiary,
+		combo_disabled_bg: control_disabled,
+		combo_border: stroke_control_default,
+		combo_hover_border: stroke_control_secondary,
+		combo_focus_border: focus_outer,
+		chevron: text_secondary,
+		popup_bg: acrylic_default_fallback,
+		popup_border: stroke_surface_flyout,
+		hover_fill: subtle_secondary,
+		pressed_fill: subtle_tertiary,
+		selected_fill: subtle_secondary,
+		selected_hover_fill: subtle_tertiary,
+		pill: accent_default,
+		text: text_primary,
+		selected_text: text_primary,
+		disabled_text: text_disabled,
+		label: text_primary,
+	}
+
 	# Slider tokens (`range-slider.md` §2).
 	slider : FluentTokens.SliderTokens
 	slider = {
@@ -1150,10 +1301,13 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		info_bar,
 		button,
 		inline_button,
+		toolbar_button: subtle_btn,
 		field,
 		checkbox,
 		toggle_switch,
 		radio,
+		tab,
+		choice_list,
 		slider,
 		expander,
 		link,
@@ -1255,6 +1409,20 @@ expect {
 		and fmt(l.radio.checked.rest.dot_fill) == "#FFFFFFFF"
 		and fmt(l.inline_button.hover.fill) == "#00000009"
 		and fmt(l.inline_button.pressed.text) == "#00000072"
+		and fmt(l.toolbar_button.hover.fill) == "#00000009"
+		and fmt(l.toolbar_button.pressed.fill) == "#00000006"
+		and fmt(l.tab.indicator) == "#005FB8FF"
+		and fmt(l.tab.hover_fill) == "#00000009"
+		and fmt(l.tab.pressed_fill) == "#00000006"
+		and fmt(l.tab.track_fill) == "#00000006"
+		and fmt(l.tab.pill_fill) == "#FFFFFFB3"
+		and fmt(l.choice_list.list_bg) == "#FFFFFFB3"
+		and fmt(l.choice_list.combo_bg) == "#FFFFFFB3"
+		and fmt(l.choice_list.combo_hover_bg) == "#F9F9F980"
+		and fmt(l.choice_list.combo_pressed_bg) == "#F9F9F94D"
+		and fmt(l.choice_list.popup_bg) == "#F9F9F9FF"
+		and fmt(l.choice_list.popup_border) == "#0000000F"
+		and fmt(l.choice_list.pill) == "#005FB8FF"
 }
 
 ## Exact #RRGGBBAA Dark tokens match docs/design/fluent/tokens.json 1:1.
@@ -1323,6 +1491,20 @@ expect {
 		and fmt(d.radio.checked.rest.dot_fill) == "#000000FF"
 		and fmt(d.inline_button.hover.fill) == "#FFFFFF0F"
 		and fmt(d.inline_button.pressed.text) == "#FFFFFF87"
+		and fmt(d.toolbar_button.hover.fill) == "#FFFFFF0F"
+		and fmt(d.toolbar_button.pressed.fill) == "#FFFFFF0A"
+		and fmt(d.tab.indicator) == "#60CDFFFF"
+		and fmt(d.tab.hover_fill) == "#FFFFFF0F"
+		and fmt(d.tab.pressed_fill) == "#FFFFFF0A"
+		and fmt(d.tab.track_fill) == "#00000019"
+		and fmt(d.tab.pill_fill) == "#FFFFFF0F"
+		and fmt(d.choice_list.list_bg) == "#FFFFFF0D"
+		and fmt(d.choice_list.combo_bg) == "#FFFFFF0F"
+		and fmt(d.choice_list.combo_hover_bg) == "#FFFFFF15"
+		and fmt(d.choice_list.combo_pressed_bg) == "#FFFFFF08"
+		and fmt(d.choice_list.popup_bg) == "#2C2C2CFF"
+		and fmt(d.choice_list.popup_border) == "#00000033"
+		and fmt(d.choice_list.pill) == "#60CDFFFF"
 }
 
 ## Light, Dark, and adversarial custom-accent tokens satisfy WCAG AA contrast invariants via composited contrast_on.
@@ -1480,6 +1662,33 @@ expect {
 		and t.inline_button.hover.text == aquatic.highlight
 		and t.inline_button.pressed.fill == aquatic.highlight
 		and t.inline_button.pressed.text == aquatic.highlight_text
+		and t.toolbar_button.rest.text == aquatic.button_text
+		and t.toolbar_button.hover.fill == aquatic.highlight
+		and t.toolbar_button.hover.text == aquatic.highlight_text
+		and t.toolbar_button.pressed.fill == aquatic.highlight
+		and t.toolbar_button.pressed.text == aquatic.highlight_text
+		and t.toolbar_button.disabled.text == aquatic.gray_text
+		and t.tab.text == aquatic.button_text
+		and t.tab.hover_text == aquatic.gray_text
+		and t.tab.indicator == aquatic.highlight
+		and t.tab.disabled_indicator == aquatic.gray_text
+		and t.tab.track_fill == aquatic.button
+		and t.tab.pill_fill == aquatic.highlight
+		and t.tab.pill_text == aquatic.highlight_text
+		and t.choice_list.list_bg == aquatic.window
+		and t.choice_list.list_border == aquatic.button_text
+		and t.choice_list.combo_bg == aquatic.button
+		and t.choice_list.combo_hover_bg == aquatic.window
+		and t.choice_list.combo_border == aquatic.button_text
+		and t.choice_list.combo_hover_border == aquatic.highlight
+		and t.choice_list.combo_focus_border == aquatic.highlight
+		and t.choice_list.popup_bg == aquatic.button
+		and t.choice_list.popup_border == aquatic.button_text
+		and t.choice_list.hover_fill == aquatic.highlight
+		and t.choice_list.selected_fill == aquatic.highlight
+		and t.choice_list.selected_text == aquatic.highlight_text
+		and t.choice_list.pill == aquatic.highlight_text
+		and t.choice_list.disabled_text == aquatic.gray_text
 }
 
 ## Motion durations and typography presets match docs/design/fluent/tokens.json.
