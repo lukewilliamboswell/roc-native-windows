@@ -11,11 +11,11 @@
  * host-side live preview, clamping, inertia and reconciliation, the
  * world-layer raster cache, and keyboard / UIA mark focus.
  *
- * The buffer, visibility, hover and pick actions describe `Scene` as built
- * and are mirrored by the property test. The viewport, inertia, cache and
- * mark-focus actions (named after their planned `Scene` entry points,
- * `viewport_gesture`, `step_inertia`, `commit_viewport`, `focus_mark`,
- * `key_nav`) specify the interactive canvas ahead of its implementation.
+ * The buffer, visibility, hover and pick actions describe `Scene`, and the
+ * viewport actions `ViewportState` (`viewport.rs`), as built; the property
+ * test mirrors them. The mark-focus actions (named after their planned
+ * entry points) and the cache actions specify the canvas ahead of its
+ * implementation.
  *
  * Abstractions:
  * - Only the horizontal pan `tx` is modelled; `ty` is symmetric.
@@ -187,13 +187,13 @@ module scene_canvas {
   // 2. State Variables (grounded in `host_scene::Scene` canvas state)
   // =========================================================================
 
-  // --- Buffers, layers and marks (`Canvas::layers`, `BufferBridge` delivery) ---
+  // --- Buffers, layers and marks (`prim-layer` children, `BufferBridge` delivery) ---
 
-  /// Whether each `prim-layer` is mounted (`Canvas::layers` membership); a
+  /// Whether each `prim-layer` is mounted (a child of the canvas); a
   /// removed layer never comes back (a re-added layer takes a fresh `WireKey`).
   var layerLive: int -> bool
 
-  /// Last applied revision per `(layer, slot)` (`LayerState::slot_revisions`).
+  /// Last applied revision per `(layer, slot)` (in the order `BufferBridge` delivers them).
   var lastRev: (int, int) -> int
 
   /// Mark membership after `remove_mark` (`ids` / geometry feature removal).
@@ -249,7 +249,7 @@ module scene_canvas {
 
   // --- World-layer raster cache (`LayerCache`) ---
 
-  /// Canvas size class and DPI class (`Scene::resize`).
+  /// Canvas size class and DPI class (`Scene::layout`).
   var surface: { size: int, dpi: int }
 
   /// The cached world-layer `Pixmap` key (`Canvas::layer_cache`).
@@ -369,7 +369,7 @@ module scene_canvas {
     MARK_ORDER.select(m => shown.contains(m))
 
   /// Focus after the focused mark may have been hidden or removed
-  /// (`CanvasInput::reconcile_focus`): keep it, else the next shown mark,
+  /// (`Scene::validate_mark_focus`): keep it, else the next shown mark,
   /// else the previous one, else the canvas container.
   pure def refocus(cur: MarkOpt, shown: Set[int]): MarkOpt =
     match cur {
@@ -821,7 +821,7 @@ module scene_canvas {
     lastViewportEvent' = event,
   }
 
-  /// `Scene::viewport_gesture(ViewportGesture { phase, dx, dscale, .. })`.
+  /// `Scene::viewport_gesture(canvas, ViewportGesture::Continuous { phase, delta, scale_factor, .. })`.
   /// `Update` moves the live preview by bounded deltas and clamps it; `End`
   /// starts an inertia coast when momentum is allowed, else settles.
   action viewportGesture(phase: GesturePhase, dTx: int, dLevel: int): bool = all {
@@ -860,7 +860,7 @@ module scene_canvas {
     keepCache,
   }
 
-  /// `Scene::step_inertia(now_ms)` (driven from `step_transitions`): the coast
+  /// `ViewportState::step(now_ms)` (driven by `Scene::step_transitions`): the coast
   /// moves the preview by the decaying velocity; at rest it emits `end`.
   action stepInertia: bool = all {
     gesture == Coasting,
@@ -903,7 +903,7 @@ module scene_canvas {
     }
   }
 
-  /// `Scene::commit_viewport(v)` (Roc sets `canvas-viewport` in a sync).
+  /// `ViewportState::commit(v)` (Roc sets `canvas-viewport` in a sync).
   /// While the host owns the preview, a commit echoing an emitted preview only
   /// updates the committed value; any other commit is an explicit app jump.
   /// After `end` / `cancel`, any commit settles the preview on it.
@@ -946,7 +946,7 @@ module scene_canvas {
     }
   }
 
-  /// `Scene::sync()`: a wire sync that does not change `canvas-viewport`.
+  /// `Scene::sync_completed()`: a wire sync that did not change `canvas-viewport`.
   /// After `end` / `cancel`, the `RECONCILE_SYNCS`-th such sync reconciles the
   /// preview to the committed viewport.
   action sync: bool = all {
@@ -967,7 +967,7 @@ module scene_canvas {
 
   // --- 4d. World-layer raster cache --------------------------------------------
 
-  /// `Scene::paint` for a canvas with `canvas-cache: auto`: composite the
+  /// Painting a canvas with `canvas-cache: auto`: composite the
   /// cached world-layer `Pixmap` when usable (`Op::LayerCacheHit`), otherwise
   /// re-rasterize and refresh the key (`Op::LayerCacheMiss`).
   action paint: bool = all {
@@ -986,7 +986,7 @@ module scene_canvas {
     }
   }
 
-  /// `Scene::resize(width, height, dpi_scale)` (layout size or DPI change).
+  /// `Scene::layout(width, height, dpi_scale)` (layout size or DPI change).
   action resize(sizeClass: int, dpi: int): bool = all {
     sizeClass.in(SIZES),
     dpi.in(DPIS),

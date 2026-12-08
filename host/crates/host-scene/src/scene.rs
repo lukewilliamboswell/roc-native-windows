@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use kurbo::{Affine, BezPath, Point, Rect, RoundedRect, Shape};
+use kurbo::{Affine, BezPath, Point, Rect, RoundedRect, Shape, Vec2};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Layout, LayoutContext,
     StyleProperty,
@@ -32,6 +32,10 @@ use crate::types::{
     A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, FillRule,
     InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode, PointerButton,
     PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign, TextWrap, Transform2D,
+};
+use crate::viewport::{
+    GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, Motion, ViewportChange, ViewportFrame,
+    ViewportGesture, ViewportPhase, ViewportState, WHEEL_ZOOM_PER_NOTCH, WheelMode,
 };
 
 /// One retained node in a `Scene`.
@@ -84,6 +88,8 @@ pub struct SceneNode {
     pub(crate) layer_resolved: Option<Arc<ResolvedLayer>>,
     /// Layer slots already reported as mismatched (`buffer-error`).
     reported_mismatch: Vec<u16>,
+    /// Committed and live viewport of a `prim-canvas`.
+    pub(crate) viewport: Option<Box<ViewportState>>,
 }
 
 impl SceneNode {
@@ -121,6 +127,7 @@ impl SceneNode {
             layer_props: (kind == NodeKind::Layer).then(|| Box::new(LayerProps::new())),
             layer_resolved: None,
             reported_mismatch: Vec::new(),
+            viewport: (kind == NodeKind::Canvas).then(Box::default),
         }
     }
 
@@ -141,7 +148,31 @@ impl SceneNode {
     /// World mapping of a `prim-canvas` (layout space, DIPs).
     #[must_use]
     pub fn canvas_transform(&self) -> CanvasTransform {
-        CanvasTransform::compute(self.content_rect(), &self.canvas_props)
+        CanvasTransform::compute_at(
+            self.content_rect(),
+            &self.canvas_props,
+            self.live_viewport(),
+        )
+    }
+
+    /// Viewport drawn now: the live preview of a `prim-canvas`.
+    #[must_use]
+    pub fn live_viewport(&self) -> crate::canvas::Viewport {
+        self.viewport
+            .as_ref()
+            .map_or(self.canvas_props.viewport, |v| v.preview)
+    }
+
+    /// Gesture geometry of a `prim-canvas`.
+    #[must_use]
+    pub fn viewport_frame(&self) -> ViewportFrame {
+        CanvasTransform::frame(self.content_rect(), &self.canvas_props)
+    }
+
+    /// The viewport state machine of a `prim-canvas`.
+    #[must_use]
+    pub fn viewport_state(&self) -> Option<&ViewportState> {
+        self.viewport.as_deref()
     }
 
     /// Effective fill color (including any active `fill` transition).
@@ -292,7 +323,7 @@ impl SceneNode {
             && self.shape_props.kind == ShapeKind::Path
             && let Some(path) = self.shape_path.as_ref()
         {
-            let path_box = path.bounding_box() + kurbo::Vec2::new(r.x0, r.y0);
+            let path_box = path.bounding_box() + Vec2::new(r.x0, r.y0);
             if path_box.is_finite() {
                 paint_rect = paint_rect.union(path_box);
             }
@@ -313,7 +344,7 @@ impl SceneNode {
         // Drop shadows paint outside the node.
         for layer in &self.paint_props.shadows {
             let extent = f64::from(layer.extent()) + 2.0;
-            let shadow = r + kurbo::Vec2::new(f64::from(layer.offset_x), f64::from(layer.offset_y));
+            let shadow = r + Vec2::new(f64::from(layer.offset_x), f64::from(layer.offset_y));
             bounds = bounds.union(shadow.inflate(extent, extent));
         }
         let affine = self.world_affine();
@@ -376,6 +407,12 @@ pub struct Scene {
     input_mods: Modifiers,
     /// Device of the current pointer input.
     pointer_kind: PointerKind,
+    /// OS reduced motion: no inertia, no animated viewport jumps.
+    reduced_motion: bool,
+    /// A pointer drag panning a canvas, with the last pointer point.
+    pan_drag: Option<(NodeId, Point)>,
+    /// Canvases whose `canvas-viewport` changed in the current wire sync.
+    viewport_commits: Vec<NodeId>,
 }
 
 /// A mark of one layer of one canvas, as reported in mark events.
@@ -432,6 +469,9 @@ impl Scene {
             mark_press: None,
             input_mods: Modifiers::default(),
             pointer_kind: PointerKind::Mouse,
+            reduced_motion: false,
+            pan_drag: None,
+            viewport_commits: Vec::new(),
         }
     }
 
@@ -562,7 +602,9 @@ impl Scene {
     /// True if any node currently has an active property transition.
     #[must_use]
     pub fn has_active_transitions(&self) -> bool {
-        self.nodes.values().any(|n| n.transitions.has_active())
+        self.nodes.values().any(|n| {
+            n.transitions.has_active() || n.viewport.as_ref().is_some_and(|v| v.needs_step())
+        })
     }
 
     /// Set whether the host top-level window is active.
@@ -645,6 +687,10 @@ impl Scene {
         if self.root == Some(id) {
             self.root = None;
         }
+        if self.pan_drag.is_some_and(|(canvas, _)| canvas == id) {
+            self.pan_drag = None;
+        }
+        self.viewport_commits.retain(|&c| c != id);
         if self.captured == Some(id) {
             self.flush_pending_move();
             self.captured = None;
@@ -809,11 +855,20 @@ impl Scene {
         {
             if changed {
                 if key == "canvas-viewport" {
-                    node.transform_rev += 1;
+                    self.viewport_commits.push(id);
+                    let v = node.canvas_props.viewport;
+                    self.with_viewport(id, |state, policy, motion, frame, now, out| {
+                        state.commit(v, policy, motion, frame, now, out)
+                    });
                 } else {
                     node.content_rev += 1;
+                    self.damage.mark_rect(old_bounds);
+                    self.with_viewport(id, |state, policy, _, frame, _, _| {
+                        let before = state.preview;
+                        state.reclamp(policy, frame);
+                        before != state.preview
+                    });
                 }
-                self.damage.mark_rect(old_bounds);
                 self.validate_mark_hover();
             }
             return;
@@ -2190,6 +2245,22 @@ impl Scene {
                 .push(self.mark_event(MarkEventKind::Press, &mark, button));
             (mark, button)
         });
+        // A primary press on a pannable canvas's background (or on a mark
+        // that does not pick) starts a drag pan.
+        if button == PointerButton::Primary
+            && self.mark_press.is_none()
+            && let Some(canvas) = self.find_ancestor(hit, |n| n.kind == NodeKind::Canvas)
+            && self
+                .nodes
+                .get(&canvas)
+                .is_some_and(|n| n.is_enabled() && n.canvas_props.interaction.pan)
+        {
+            if self.captured.is_none() {
+                self.captured = Some(canvas);
+            }
+            self.pan_drag = Some((canvas, Point::new(f64::from(x_dip), f64::from(y_dip))));
+            self.pan_drag_step(ViewportPhase::Begin, x_dip, y_dip);
+        }
     }
 
     /// Dispatch a pointer move at logical DIP coordinates `(x_dip, y_dip)`.
@@ -2199,6 +2270,9 @@ impl Scene {
     pub fn pointer_move(&mut self, x_dip: f32, y_dip: f32, button: PointerButton) {
         if !self.input_open() {
             return;
+        }
+        if self.pan_drag.is_some() {
+            self.pan_drag_step(ViewportPhase::Update, x_dip, y_dip);
         }
         let hit = self.hit_test(x_dip, y_dip);
         self.update_hover(hit);
@@ -2267,6 +2341,9 @@ impl Scene {
         }
         // Flush any coalesced move BEFORE terminal PointerUp so order is strictly preserved.
         self.flush_pending_move();
+        if button == PointerButton::Primary && self.pan_drag.is_some() {
+            self.pan_drag_step(ViewportPhase::End, x_dip, y_dip);
+        }
 
         let hit = self.hit_test(x_dip, y_dip);
         let was_captured = self.captured.take();
@@ -2326,6 +2403,9 @@ impl Scene {
     /// Emits `SceneEvent::PointerCancel` at most once per captured press.
     pub fn cancel_capture(&mut self) {
         self.flush_pending_move();
+        if let Some((_, last)) = self.pan_drag {
+            self.pan_drag_step(ViewportPhase::Cancel, last.x as f32, last.y as f32);
+        }
         self.pressed = None;
         if let Some(cap) = self.captured.take() {
             self.events.push(SceneEvent::PointerCancel { node: cap });
@@ -2423,6 +2503,232 @@ impl Scene {
             let bounds = canvas.damage_bounds();
             self.damage.mark_rect(bounds);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Canvas Viewports
+    // -------------------------------------------------------------------------
+
+    /// Set the OS reduced-motion preference: it disables inertia and
+    /// animated viewport jumps, and ends any coast at once.
+    pub fn set_reduced_motion(&mut self, on: bool) {
+        self.reduced_motion = on;
+        let canvases: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|n| n.viewport.is_some())
+            .map(|n| n.id)
+            .collect();
+        for id in canvases {
+            self.with_viewport(id, |state, _, _, _, _, out| {
+                state.set_reduced_motion(on, out);
+                false
+            });
+        }
+    }
+
+    /// The `prim-canvas` under `(x_dip, y_dip)`, if any.
+    #[must_use]
+    pub fn canvas_at(&self, x_dip: f32, y_dip: f32) -> Option<NodeId> {
+        let hit = self.hit_test(x_dip, y_dip)?;
+        self.find_ancestor(hit, |n| n.kind == NodeKind::Canvas)
+    }
+
+    /// Feed one normalized gesture to canvas `node`'s viewport. Returns
+    /// whether its live preview moved.
+    pub fn viewport_gesture(&mut self, node: NodeId, gesture: ViewportGesture) -> bool {
+        if !self.input_open()
+            || !self.is_live_in_tree(node)
+            || !self.nodes.get(&node).is_some_and(SceneNode::is_enabled)
+        {
+            return false;
+        }
+        self.with_viewport(node, |state, policy, motion, frame, now, out| {
+            state.gesture(gesture, policy, motion, frame, now, out)
+        })
+    }
+
+    /// A wire sync finished: canvases left waiting for a commit after
+    /// `end` / `cancel` count it and reconcile after two.
+    pub fn sync_completed(&mut self) {
+        let committed = std::mem::take(&mut self.viewport_commits);
+        let canvases: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|n| n.viewport.is_some() && !committed.contains(&n.id))
+            .map(|n| n.id)
+            .collect();
+        for id in canvases {
+            self.with_viewport(id, |state, policy, motion, frame, now, _| {
+                state.sync(policy, motion, frame, now)
+            });
+        }
+    }
+
+    /// Run `f` on canvas `id`'s viewport, then report its changes and, when
+    /// the preview moved, repaint the canvas.
+    fn with_viewport(
+        &mut self,
+        id: NodeId,
+        f: impl FnOnce(
+            &mut ViewportState,
+            &crate::viewport::Interaction,
+            Motion,
+            &ViewportFrame,
+            u64,
+            &mut Vec<ViewportChange>,
+        ) -> bool,
+    ) -> bool {
+        let now = self.now_ms;
+        let reduced = self.reduced_motion;
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return false;
+        };
+        let frame = node.viewport_frame();
+        let policy = node.canvas_props.interaction;
+        let motion = Motion {
+            transition: node
+                .transitions
+                .spec_for(TransitionProp::Viewport)
+                .map(|s| (s.duration_ms, s.easing)),
+            reduced,
+        };
+        let Some(state) = node.viewport.as_mut() else {
+            return false;
+        };
+        let mut out = Vec::new();
+        let moved = f(state, &policy, motion, &frame, now, &mut out);
+        if moved {
+            node.transform_rev += 1;
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+        }
+        for change in out {
+            self.events
+                .push(SceneEvent::ViewportChange { node: id, change });
+        }
+        moved
+    }
+
+    /// Gesture source of the current pointer device.
+    const fn pointer_source(&self) -> GestureSource {
+        match self.pointer_kind {
+            PointerKind::Touch => GestureSource::Touch,
+            PointerKind::Mouse | PointerKind::Pen => GestureSource::Pointer,
+        }
+    }
+
+    fn pan_drag_step(&mut self, phase: ViewportPhase, x_dip: f32, y_dip: f32) {
+        let Some((canvas, last)) = self.pan_drag else {
+            return;
+        };
+        let at = Point::new(f64::from(x_dip), f64::from(y_dip));
+        self.pan_drag =
+            matches!(phase, ViewportPhase::Begin | ViewportPhase::Update).then_some((canvas, at));
+        let source = self.pointer_source();
+        self.viewport_gesture(
+            canvas,
+            ViewportGesture::Continuous {
+                phase,
+                anchor: at,
+                delta: at - last,
+                scale_factor: 1.0,
+                source,
+                momentum: false,
+            },
+        );
+    }
+
+    /// The wheel over a canvas zooms or pans it when its policy says so.
+    fn canvas_wheel(&mut self, x_dip: f32, y_dip: f32, dx: f32, dy: f32, mods: Modifiers) -> bool {
+        let Some(canvas) = self.canvas_at(x_dip, y_dip) else {
+            return false;
+        };
+        let Some(policy) = self.nodes.get(&canvas).map(|n| n.canvas_props.interaction) else {
+            return false;
+        };
+        let zoom = match policy.wheel {
+            WheelMode::Zoom => true,
+            WheelMode::CtrlZoom => mods.ctrl,
+            WheelMode::Scroll => false,
+        };
+        let gesture = if zoom && policy.zooms() {
+            // A notch scrolls 48 DIPs; away from the user (negative) zooms in.
+            let notches = -f64::from(dy) / 48.0;
+            ViewportGesture::DiscreteZoom {
+                anchor: Point::new(f64::from(x_dip), f64::from(y_dip)),
+                factor: (notches * WHEEL_ZOOM_PER_NOTCH).exp(),
+                source: GestureSource::Wheel,
+            }
+        } else if policy.wheel == WheelMode::Scroll && policy.pan {
+            ViewportGesture::DiscretePan {
+                delta: Vec2::new(-f64::from(dx), -f64::from(dy)),
+                source: GestureSource::Wheel,
+            }
+        } else {
+            return false;
+        };
+        self.viewport_gesture(canvas, gesture);
+        true
+    }
+
+    /// Keyboard zoom and pan on a focused interactive canvas.
+    fn canvas_key(&mut self, canvas: NodeId, key: &Key, mods: Modifiers) -> bool {
+        let Some(node) = self.nodes.get(&canvas) else {
+            return false;
+        };
+        if node.kind != NodeKind::Canvas || !node.canvas_props.interaction.interactive() {
+            return false;
+        }
+        let center = node.content_rect().center();
+        let source = GestureSource::Keyboard;
+        let gesture = match key {
+            Key::Character(c) if c == "+" || c == "=" => ViewportGesture::DiscreteZoom {
+                anchor: center,
+                factor: KEY_ZOOM_STEP,
+                source,
+            },
+            Key::Character(c) if c == "-" => ViewportGesture::DiscreteZoom {
+                anchor: center,
+                factor: 1.0 / KEY_ZOOM_STEP,
+                source,
+            },
+            Key::Character(c) if c == "0" => ViewportGesture::Reset { source },
+            Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown if mods.ctrl => {
+                let d = match key {
+                    Key::ArrowLeft => Vec2::new(KEY_PAN_DIP, 0.0),
+                    Key::ArrowRight => Vec2::new(-KEY_PAN_DIP, 0.0),
+                    Key::ArrowUp => Vec2::new(0.0, KEY_PAN_DIP),
+                    _ => Vec2::new(0.0, -KEY_PAN_DIP),
+                };
+                ViewportGesture::DiscretePan { delta: d, source }
+            }
+            _ => return false,
+        };
+        self.viewport_gesture(canvas, gesture);
+        true
+    }
+
+    /// Step coasts, animations and pending updates of every canvas viewport.
+    fn step_viewports(&mut self) -> bool {
+        let canvases: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|n| n.viewport.as_ref().is_some_and(|v| v.needs_step()))
+            .map(|n| n.id)
+            .collect();
+        let mut active = false;
+        for id in canvases {
+            self.with_viewport(id, |state, policy, motion, frame, now, out| {
+                state.step(policy, motion, frame, now, out)
+            });
+            active |= self
+                .nodes
+                .get(&id)
+                .and_then(|n| n.viewport.as_ref())
+                .is_some_and(|v| v.needs_step());
+        }
+        active
     }
 
     /// Front-most pickable mark of canvas `node` under the pointer.
@@ -2574,6 +2880,9 @@ impl Scene {
                 .is_some_and(SceneNode::is_focus_eligible)
         {
             self.reconcile_input_state();
+            return;
+        }
+        if self.canvas_key(focused, &key, mods) {
             return;
         }
 
@@ -2947,7 +3256,12 @@ impl Scene {
     /// Dispatch a normalized wheel / touchpad scroll of `(dx_dip, dy_dip)` at
     /// logical DIP point `(x_dip, y_dip)`. The shell has already applied
     /// `Shift` to swap axes.
-    pub fn wheel(&mut self, x_dip: f32, y_dip: f32, dx_dip: f32, dy_dip: f32, _mods: Modifiers) {
+    /// Over an interactive `prim-canvas` the wheel zooms (`wheel:zoom`, or
+    /// `Ctrl` with `wheel:ctrl-zoom`) or pans (`wheel:scroll`) it instead.
+    pub fn wheel(&mut self, x_dip: f32, y_dip: f32, dx_dip: f32, dy_dip: f32, mods: Modifiers) {
+        if self.input_open() && self.canvas_wheel(x_dip, y_dip, dx_dip, dy_dip, mods) {
+            return;
+        }
         self.scroll(x_dip, y_dip, dx_dip, dy_dip);
     }
 
@@ -3005,7 +3319,7 @@ impl Scene {
     /// schedule another animation tick).
     pub fn step_transitions(&mut self, now_ms: u64) -> bool {
         self.now_ms = now_ms;
-        let mut any_active = false;
+        let mut any_active = self.step_viewports();
         let mut damaged_rects = Vec::new();
         let mut refresh_text_ids = Vec::new();
         // Animated transforms move whole subtrees: damage before and after.
@@ -3144,7 +3458,9 @@ impl Scene {
         self.input_open()
             && self.is_live_in_tree(id)
             && self.nodes.get(&id).is_some_and(|n| {
-                n.is_enabled() && n.input_props.capture_pointer == CapturePolicy::OnPress
+                n.is_enabled()
+                    && (n.input_props.capture_pointer == CapturePolicy::OnPress
+                        || self.pan_drag.is_some_and(|(canvas, _)| canvas == id))
             })
     }
 

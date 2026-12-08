@@ -1746,3 +1746,66 @@ fn double_clicks_and_key_releases_reach_the_scene() {
         .collect();
     assert_eq!(ups, ["F5", "+"]);
 }
+
+/// A pannable 200x100 canvas with a labelled layer holding mark 4.
+fn canvas_host() -> (SceneHost, NodeId) {
+    let mut host = SceneHost::new(null_mut(), false, "Canvas");
+    let canvas = NodeId(1);
+    let bars = NodeId(2);
+    let s = host.scene_mut();
+    s.create_node(canvas, NodeKind::Canvas);
+    for (k, v) in [
+        ("layout-w", "200"),
+        ("layout-h", "100"),
+        ("canvas-world", "0,0,200,100"),
+        ("canvas-interaction", "pan"),
+    ] {
+        s.set_attr(canvas, k, v);
+    }
+    s.create_node(bars, NodeKind::Layer);
+    for (k, v) in [
+        ("layer-key", "q"),
+        ("layer-kind", "rects"),
+        ("layer-x", "150"),
+        ("layer-y", "0"),
+        ("layer-w", "20"),
+        ("layer-h", "100"),
+        ("layer-ids", "4"),
+        ("layer-a11y-labels", "Q4"),
+        ("a11y-name", "Revenue"),
+    ] {
+        s.set_attr(bars, k, v);
+    }
+    s.set_children(canvas, &[bars]);
+    s.set_root(Some(canvas));
+    s.layout(200.0, 100.0, 1.0);
+    (host, bars)
+}
+
+#[test]
+fn canvas_drags_report_viewport_changes_on_the_wire() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER,
+    };
+
+    let (mut host, _) = canvas_host();
+    let at = |x: isize| (x | (50 << 16)) as LPARAM;
+    host.handle_message(WM_LBUTTONDOWN, 1, at(10));
+    host.handle_message(WM_MOUSEMOVE, 1, at(40));
+    host.handle_message(WM_TIMER, super::SCENE_ANIM_TIMER, 0);
+    host.handle_message(WM_LBUTTONUP, 0, at(40));
+    let changes: Vec<String> = host
+        .drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "viewport-change" && e.node == 1)
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(
+        changes.first().map(String::as_str),
+        Some("begin,0,0,1,pointer,false")
+    );
+    assert_eq!(
+        changes.last().map(String::as_str),
+        Some("end,30,0,1,pointer,false")
+    );
+}

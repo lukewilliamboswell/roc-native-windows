@@ -16,6 +16,9 @@ pub enum TransitionProp {
     BorderWidth,
     /// The decomposed node `transform` (translate, rotate, scale).
     Transform,
+    /// A `prim-canvas` app jump: pan linearly, zoom in log space
+    /// ([`crate::viewport`]); never an active property animation.
+    Viewport,
 }
 
 impl TransitionProp {
@@ -31,6 +34,7 @@ impl TransitionProp {
             "radius" => Some(Self::Radius),
             "border-width" => Some(Self::BorderWidth),
             "transform" => Some(Self::Transform),
+            "viewport" => Some(Self::Viewport),
             _ => None,
         }
     }

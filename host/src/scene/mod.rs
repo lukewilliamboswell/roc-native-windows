@@ -44,9 +44,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
-    SetCursor, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CHAR, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
-    WM_EXITSIZEMOVE, WM_GETDLGCODE, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    SPI_GETCLIENTAREAANIMATION, SetCursor, SetTimer, SystemParametersInfoW, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_DPICHANGED,
+    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
+    WM_GETDLGCODE, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
@@ -358,6 +359,8 @@ impl SceneHost {
     ) -> Result<Option<QueuedEvents>> {
         let now_ms = self.now_ms();
         self.scene.set_now_ms(now_ms);
+        // Canvas inertia and animated viewport jumps follow the OS setting.
+        self.scene.set_reduced_motion(!client_area_animation());
 
         let mut live_ids = HashSet::new();
         self.sync_wire_node(tree, root_key, &mut live_ids)?;
@@ -391,6 +394,8 @@ impl SceneHost {
         } else {
             self.scene.set_root(None);
         }
+        // Canvases waiting for Roc to commit a gesture count this sync.
+        self.scene.sync_completed();
 
         self.collect_scene_events();
         self.sync_animation_timer();
@@ -1387,6 +1392,22 @@ impl SceneHost {
                         payload: format!("{slot}:{}", code.word()),
                     });
                 }
+                SceneEvent::ViewportChange { node, change } => {
+                    let v = change.viewport;
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "viewport-change",
+                        payload: format!(
+                            "{},{},{},{},{},{}",
+                            change.phase.word(),
+                            v.tx,
+                            v.ty,
+                            v.scale,
+                            change.source.word(),
+                            change.momentum
+                        ),
+                    });
+                }
                 SceneEvent::A11yAction { node, payload } => {
                     // `platform/Primitive.roc::decode_a11y_action` accepts
                     // `click`, `increment`, `decrement`, `expand`, `collapse`,
@@ -1426,7 +1447,8 @@ impl SceneHost {
             | SceneEvent::Scroll { node, .. }
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
-            | SceneEvent::BufferError { node, .. } => *node,
+            | SceneEvent::BufferError { node, .. }
+            | SceneEvent::ViewportChange { node, .. } => *node,
         };
         if !is_synth_choice_node(node) {
             return false;
@@ -1662,6 +1684,21 @@ fn wparam_to_button(wparam: WPARAM) -> PointerButton {
     } else {
         PointerButton::None
     }
+}
+
+/// `SPI_GETCLIENTAREAANIMATION`: whether the OS allows UI animation.
+fn client_area_animation() -> bool {
+    let mut animations = 1i32;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animations as *mut i32).cast(),
+            0,
+        )
+    };
+    animations != 0
 }
 
 fn vk_to_key(vk: u16) -> Option<SceneKey> {

@@ -13,6 +13,7 @@ pub mod spatial;
 pub mod text_edit;
 pub mod transition;
 pub mod types;
+pub mod viewport;
 
 pub use attrs::{
     DEFAULT_FONT_FAMILY, InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps,
@@ -45,4 +46,8 @@ pub use types::{
     ElevationStop, FillRule, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind,
     PickMode, PointerButton, PointerKind, SceneEvent, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind,
     StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
+};
+pub use viewport::{
+    GestureSource, GestureState, Interaction, ViewportChange, ViewportFrame, ViewportGesture,
+    ViewportPhase, ViewportState, WheelMode,
 };

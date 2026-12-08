@@ -713,6 +713,12 @@ pub enum SceneEvent {
         slot: u16,
         code: crate::buffer::BufferErrorCode,
     },
+    /// The live viewport of a `prim-canvas` moved (`viewport-change`,
+    /// payload `<phase>,<tx>,<ty>,<scale>,<source>,<momentum>`).
+    ViewportChange {
+        node: NodeId,
+        change: crate::viewport::ViewportChange,
+    },
 }
 
 /// Tracks dirty screen regions (in logical DIPs) since the last rasterization.

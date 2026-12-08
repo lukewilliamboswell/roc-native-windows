@@ -21,6 +21,7 @@ use crate::attrs::{
 use crate::buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, slot};
 use crate::geometry::PreparedGeometry;
 use crate::types::{FillRule, StrokeCap, StrokeJoin, StrokeScaling};
+use crate::viewport::{Interaction, ViewportFrame};
 
 /// Pick radius around the pointer in DIPs for a mouse.
 pub const MOUSE_PICK_RADIUS_DIP: f64 = 3.0;
@@ -83,8 +84,20 @@ pub struct CanvasProps {
     pub world: Rect,
     pub fit: CanvasFit,
     pub y_axis: YAxis,
+    /// The committed viewport; the drawn one is the scene's live preview.
     pub viewport: Viewport,
+    pub interaction: Interaction,
+    /// `canvas-cache: auto` (the default) caches the world layers' raster.
+    pub cache: bool,
+    /// Most `GraphicsSymbol` children exposed per labelled layer.
+    pub a11y_threshold: usize,
 }
+
+/// Default `canvas-a11y-threshold`.
+pub const A11Y_THRESHOLD_DEFAULT: usize = 500;
+
+/// Largest `canvas-a11y-threshold`.
+pub const A11Y_THRESHOLD_MAX: usize = 2000;
 
 impl Default for CanvasProps {
     fn default() -> Self {
@@ -93,6 +106,9 @@ impl Default for CanvasProps {
             fit: CanvasFit::Contain,
             y_axis: YAxis::Down,
             viewport: Viewport::REST,
+            interaction: Interaction::NONE,
+            cache: true,
+            a11y_threshold: A11Y_THRESHOLD_DEFAULT,
         }
     }
 }
@@ -124,9 +140,14 @@ impl CanvasProps {
             "canvas-viewport" => {
                 self.viewport = parse_viewport(value).unwrap_or(Viewport::REST);
             }
-            // Accepted now, acted on by interactive viewports and the layer
-            // cache.
-            "canvas-interaction" | "canvas-cache" | "canvas-a11y-threshold" => {}
+            "canvas-interaction" => self.interaction = Interaction::parse(value),
+            "canvas-cache" => self.cache = value.trim() != "off",
+            "canvas-a11y-threshold" => {
+                self.a11y_threshold = value
+                    .trim()
+                    .parse::<usize>()
+                    .map_or(A11Y_THRESHOLD_DEFAULT, |n| n.min(A11Y_THRESHOLD_MAX));
+            }
             _ => return None,
         }
         Some(*self != before)
@@ -173,9 +194,16 @@ pub struct CanvasTransform {
 }
 
 impl CanvasTransform {
-    /// `translate(content.origin) * fit * viewport * y_axis`.
+    /// `translate(content.origin) * fit * viewport * y_axis` at the
+    /// committed viewport.
     #[must_use]
     pub fn compute(content: Rect, props: &CanvasProps) -> Self {
+        Self::compute_at(content, props, props.viewport)
+    }
+
+    /// The rest view's mapping into DIPs: `translate(content.origin) * fit`.
+    #[must_use]
+    pub fn rest_to_dip(content: Rect, props: &CanvasProps) -> Affine {
         let world = props.world;
         let (ww, wh) = (
             world.width().max(f64::EPSILON),
@@ -199,16 +227,33 @@ impl CanvasTransform {
         } else {
             ((cw - ww * sx) / 2.0, (ch - wh * sy) / 2.0)
         };
-        let fit = Affine::translate(offset)
+        Affine::translate((content.x0, content.y0))
+            * Affine::translate(offset)
             * Affine::scale_non_uniform(sx, sy)
-            * Affine::translate((-world.x0, -world.y0));
-        let viewport = Affine::translate((props.viewport.tx, props.viewport.ty))
-            * Affine::scale(props.viewport.scale);
+            * Affine::translate((-world.x0, -world.y0))
+    }
+
+    /// Gesture geometry of a canvas.
+    #[must_use]
+    pub fn frame(content: Rect, props: &CanvasProps) -> ViewportFrame {
+        ViewportFrame {
+            rest_to_dip: Self::rest_to_dip(content, props),
+            world: props.world,
+            content,
+        }
+    }
+
+    /// The mapping at `viewport` (the live preview while a gesture runs).
+    #[must_use]
+    pub fn compute_at(content: Rect, props: &CanvasProps, viewport: Viewport) -> Self {
+        let world = props.world;
+        let viewport =
+            Affine::translate((viewport.tx, viewport.ty)) * Affine::scale(viewport.scale);
         let y_axis = match props.y_axis {
             YAxis::Down => Affine::IDENTITY,
             YAxis::Up => Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, world.y0 + world.y1]),
         };
-        let world_to_dip = Affine::translate((content.x0, content.y0)) * fit * viewport * y_axis;
+        let world_to_dip = Self::rest_to_dip(content, props) * viewport * y_axis;
         let det = world_to_dip.determinant().abs();
         let (dip_to_world, world_units_per_dip) = if det > 1e-24 && det.is_finite() {
             (world_to_dip.inverse(), 1.0 / det.sqrt())

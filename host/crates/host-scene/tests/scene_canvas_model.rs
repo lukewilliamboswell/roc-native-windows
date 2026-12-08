@@ -6,8 +6,9 @@
 //! model's, and `invBufferRevisionsMonotonic`, `invHoverPairing` and
 //! `invPickConsistency` must hold.
 //!
-//! The model's viewport, inertia, layer-cache and mark-focus actions
-//! describe later work and are not mirrored here.
+//! The viewport actions drive `ViewportState` (module `viewport` below).
+//! The model's layer-cache and mark-focus actions describe later work and
+//! are not mirrored here.
 //!
 //! Concrete layout: a 400x100 DIP canvas shows world `0..4 x 0..1`, so model
 //! position `p` is DIP `(100 p + 50, 50)`. Marks 1 and 2 belong to layer 1
@@ -479,4 +480,170 @@ fn stale_hover_press_repicks_test() {
     });
     h.step(&Action::PointerDown(2));
     assert_eq!(emitted(h.scene.drain_events()), [(MarkEventKind::Press, 3)]);
+}
+
+// ---------------------------------------------------------------------------
+// Viewport (model section 4c): `viewportGesture`, `stepInertia`,
+// `setReducedMotion`, `commitViewport` and `sync` drive `ViewportState`;
+// `invViewportPreviewReconciles` and `invViewportClamped` must hold.
+// ---------------------------------------------------------------------------
+
+mod viewport {
+    use host_scene::viewport::{
+        GestureState, Interaction, Motion, ViewportFrame, ViewportGesture, ViewportPhase,
+        ViewportState, clamp_viewport, same_viewport,
+    };
+    use host_scene::{GestureSource, Viewport};
+    use kurbo::{Affine, Point, Rect, Vec2};
+    use proptest::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum Action {
+        Gesture(ViewportPhase, i8, i8),
+        StepInertia(u16),
+        SetReducedMotion(bool),
+        Commit(i8, i8),
+        CommitEcho(usize),
+        Sync,
+    }
+
+    fn phase() -> impl Strategy<Value = ViewportPhase> {
+        prop_oneof![
+            Just(ViewportPhase::Begin),
+            Just(ViewportPhase::Update),
+            Just(ViewportPhase::End),
+            Just(ViewportPhase::Cancel),
+        ]
+    }
+
+    fn action() -> impl Strategy<Value = Action> {
+        prop_oneof![
+            4 => (phase(), -2i8..=2, -1i8..=1).prop_map(|(p, t, l)| Action::Gesture(p, t, l)),
+            2 => (1u16..400).prop_map(Action::StepInertia),
+            1 => any::<bool>().prop_map(Action::SetReducedMotion),
+            1 => (-3i8..=3, -1i8..=5).prop_map(|(t, l)| Action::Commit(t, l)),
+            1 => (0usize..8).prop_map(Action::CommitEcho),
+            2 => Just(Action::Sync),
+        ]
+    }
+
+    /// The model's `level`: `scale = 2^((level - 2) / 2)`.
+    fn scale(level: i8) -> f64 {
+        2f64.powf((f64::from(level) - 2.0) / 2.0)
+    }
+
+    fn frame() -> ViewportFrame {
+        ViewportFrame {
+            rest_to_dip: Affine::scale(2.0),
+            world: Rect::new(0.0, 0.0, 50.0, 50.0),
+            content: Rect::new(0.0, 0.0, 100.0, 100.0),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn viewport_matches_the_model(
+            clamp in any::<bool>(),
+            inertia in any::<bool>(),
+            reduced0 in any::<bool>(),
+            actions in proptest::collection::vec(action(), 1..60),
+        ) {
+            let mut tokens = vec!["pan", "zoom:0.5..2"];
+            if clamp {
+                tokens.push("bounds:clamp");
+            }
+            if inertia {
+                tokens.push("inertia");
+            }
+            let policy = Interaction::parse(&tokens.join(";"));
+            let f = frame();
+            let mut reduced = reduced0;
+            let mut s = ViewportState::default();
+            let mut now = 0u64;
+            let mut out = Vec::new();
+            for action in &actions {
+                let motion = Motion { transition: None, reduced };
+                now += 10;
+                match *action {
+                    Action::Gesture(phase, dtx, dlevel) => {
+                        let (dtx, dlevel) = if phase == ViewportPhase::Update {
+                            (dtx, dlevel)
+                        } else {
+                            (0, 0)
+                        };
+                        s.gesture(
+                            ViewportGesture::Continuous {
+                                phase,
+                                anchor: Point::new(50.0, 50.0),
+                                delta: Vec2::new(f64::from(dtx) * 4.0, 0.0),
+                                scale_factor: 2f64.powf(f64::from(dlevel) / 2.0),
+                                source: GestureSource::Touch,
+                                momentum: false,
+                            },
+                            &policy,
+                            motion,
+                            &f,
+                            now,
+                            &mut out,
+                        );
+                    }
+                    Action::StepInertia(dt) => {
+                        now += u64::from(dt);
+                        s.step(&policy, motion, &f, now, &mut out);
+                    }
+                    Action::SetReducedMotion(on) => {
+                        reduced = on;
+                        s.set_reduced_motion(on, &mut out);
+                    }
+                    Action::Commit(tx, level) => {
+                        let live = s.gesture.is_live();
+                        let before = s.preview;
+                        let v = Viewport { tx: f64::from(tx), ty: 0.0, scale: scale(level) };
+                        let echo = s.emitted().iter().any(|e| same_viewport(*e, v));
+                        s.commit(v, &policy, motion, &f, now, &mut out);
+                        // An echoed commit never moves a live preview.
+                        if echo && live {
+                            prop_assert_eq!(s.preview, before);
+                        }
+                    }
+                    Action::CommitEcho(i) => {
+                        let emitted = s.emitted().to_vec();
+                        if let Some(&v) = emitted.get(i % emitted.len().max(1)) {
+                            let live = s.gesture.is_live();
+                            let before = s.preview;
+                            s.commit(v, &policy, motion, &f, now, &mut out);
+                            if live {
+                                prop_assert_eq!(s.preview, before);
+                            }
+                        }
+                    }
+                    Action::Sync => {
+                        s.sync(&policy, motion, &f, now);
+                    }
+                }
+                // invViewportPreviewReconciles
+                match s.gesture {
+                    GestureState::Settling { syncs } => prop_assert!(syncs < 2),
+                    GestureState::Idle => {
+                        prop_assert!(same_viewport(
+                            s.preview,
+                            clamp_viewport(s.committed, &policy, &f)
+                        ));
+                        prop_assert!(s.emitted().is_empty());
+                    }
+                    GestureState::Coasting { .. } => {
+                        prop_assert!(policy.inertia && !reduced);
+                    }
+                    GestureState::Active { .. } | GestureState::Animating { .. } => {}
+                }
+                // invViewportClamped
+                prop_assert!(s.preview.scale >= 0.5 - 1e-9 && s.preview.scale <= 2.0 + 1e-9);
+                if clamp {
+                    prop_assert!(same_viewport(s.preview, clamp_viewport(s.preview, &policy, &f)));
+                }
+            }
+        }
+    }
 }
