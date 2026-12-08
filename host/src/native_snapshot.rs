@@ -29,16 +29,14 @@ use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{GetObjectW, HFONT, HGDIOBJ, LOGFONTW, MapWindowPoints};
 use windows_sys::Win32::UI::Controls::{
     HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMCOUNT, HDM_GETITEMW, LVIF_TEXT,
-    LVITEMW, LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, TCIF_TEXT, TCITEMW, TCM_GETCURSEL,
-    TCM_GETITEMCOUNT, TCM_GETITEMW, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_ROOT, TVIF_STATE,
-    TVIF_TEXT, TVIS_EXPANDED, TVITEMW, TVM_GETCOUNT, TVM_GETITEMW, TVM_GETNEXTITEM,
+    LVITEMW, LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, TVGN_CARET, TVGN_CHILD, TVGN_NEXT,
+    TVGN_ROOT, TVIF_STATE, TVIF_TEXT, TVIS_EXPANDED, TVITEMW, TVM_GETCOUNT, TVM_GETITEMW,
+    TVM_GETNEXTITEM,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BS_TYPEMASK, CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, ES_MULTILINE,
-    ES_PASSWORD, ES_READONLY, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetClassNameW, GetParent,
-    GetScrollInfo, GetWindow, GetWindowLongPtrW, GetWindowRect, LB_GETCOUNT, LB_GETCURSEL,
-    LB_GETTEXT, LB_GETTEXTLEN, SB_VERT, SCROLLINFO, SIF_POS, SendMessageW, WM_GETFONT, WS_DISABLED,
-    WS_TABSTOP, WS_VISIBLE,
+    BS_TYPEMASK, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GW_CHILD, GW_HWNDNEXT, GWL_STYLE,
+    GetClassNameW, GetParent, GetScrollInfo, GetWindow, GetWindowLongPtrW, GetWindowRect, SB_VERT,
+    SCROLLINFO, SIF_POS, SendMessageW, WM_GETFONT, WS_DISABLED, WS_TABSTOP, WS_VISIBLE,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,50 +159,6 @@ pub(crate) fn geometry(window: HWND) -> String {
     )
 }
 
-fn read_choice_items(hwnd: HWND, count_msg: u32, len_msg: u32, text_msg: u32) -> Vec<String> {
-    // SAFETY: Plain read-only queries against a live ComboBox or ListBox.
-    unsafe {
-        let count = SendMessageW(hwnd, count_msg, 0, 0).max(0) as usize;
-        (0..count)
-            .map(|index| {
-                let len = SendMessageW(hwnd, len_msg, index, 0);
-                if len <= 0 {
-                    return String::new();
-                }
-                let mut buffer = vec![0u16; len as usize + 1];
-                let copied = SendMessageW(hwnd, text_msg, index, buffer.as_mut_ptr() as isize);
-                let actual = copied.clamp(0, len) as usize;
-                String::from_utf16_lossy(&buffer[..actual])
-            })
-            .collect()
-    }
-}
-
-fn read_tab_items(hwnd: HWND) -> Vec<String> {
-    // SAFETY: Plain read-only queries against a live TabControl.
-    unsafe {
-        let count = SendMessageW(hwnd, TCM_GETITEMCOUNT, 0, 0).max(0) as usize;
-        (0..count)
-            .map(|index| {
-                let mut buffer = [0u16; 256];
-                let mut item = TCITEMW {
-                    mask: TCIF_TEXT,
-                    pszText: buffer.as_mut_ptr(),
-                    cchTextMax: buffer.len() as i32,
-                    ..TCITEMW::default()
-                };
-                SendMessageW(hwnd, TCM_GETITEMW, index, &mut item as *mut _ as isize);
-                let len = buffer
-                    .iter()
-                    .position(|&unit| unit == 0)
-                    .unwrap_or(buffer.len());
-                // Without the filler that makes room for a badge.
-                String::from_utf16_lossy(crate::theme::tab_item_label(&buffer[..len]))
-            })
-            .collect()
-    }
-}
-
 fn read_list_view_parts(hwnd: HWND) -> Vec<String> {
     // SAFETY: Plain read-only queries against a live SysListView32 and its header.
     unsafe {
@@ -303,14 +257,11 @@ fn read_tree_parts(hwnd: HWND) -> Vec<String> {
     out
 }
 
-/// Control-specific projected parts (list-view headers & rows, combo/list/tab
-/// items, or tree hierarchy & caret).
+/// Control-specific projected parts (list-view headers & rows, or tree
+/// hierarchy & caret).
 fn parts(hwnd: HWND, class: &str) -> Vec<String> {
     match class {
         "SysListView32" => read_list_view_parts(hwnd),
-        "ComboBox" => read_choice_items(hwnd, CB_GETCOUNT, CB_GETLBTEXTLEN, CB_GETLBTEXT),
-        "ListBox" => read_choice_items(hwnd, LB_GETCOUNT, LB_GETTEXTLEN, LB_GETTEXT),
-        "SysTabControl32" => read_tab_items(hwnd),
         "SysTreeView32" => read_tree_parts(hwnd),
         _ => Vec::new(),
     }
@@ -376,9 +327,6 @@ impl NativeSnapshot {
             let text = (class != "Edit" || !editing).then(|| window_text(hwnd));
             // SAFETY: Every message below only reads the control's state.
             let state = match class.as_str() {
-                "ComboBox" => Some(unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0) }),
-                "ListBox" => Some(unsafe { SendMessageW(hwnd, LB_GETCURSEL, 0, 0) }),
-                "SysTabControl32" => Some(unsafe { SendMessageW(hwnd, TCM_GETCURSEL, 0, 0) }),
                 "SysTreeView32" => Some(unsafe { SendMessageW(hwnd, TVM_GETCOUNT, 0, 0) }),
                 _ => None,
             };
@@ -483,21 +431,13 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_detects_font_field_choice_and_tree_differences() {
+    fn snapshot_detects_font_field_and_tree_differences() {
         let mut a = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-vstack")
                 .element(10, 3, 0, "ui-text")
                 .text(11, 10, 0, "Heading")
                 .element(20, 3, 0, "ui-date-picker")
                 .attr(20, "value", Some("2026-01-15"))
-                .element(30, 3, 0, "ui-combo-box")
-                .attr(30, "selected", Some("k0"))
-                .element(31, 30, 0, "ui-choice")
-                .attr(31, "key", Some("k0"))
-                .attr(31, "label", Some("One"))
-                .element(32, 30, 0, "ui-choice")
-                .attr(32, "key", Some("k1"))
-                .attr(32, "label", Some("Two"))
                 .element(40, 3, 0, "ui-tree-view")
                 .attr(40, "label", Some("Files"))
                 .element(41, 40, 0, "ui-tree-node")
@@ -535,18 +475,6 @@ mod tests {
             "expected date-picker mismatch: {field_diff:?}"
         );
 
-        // ComboBox item label & selection change must be detected.
-        let before_combo = take(&a);
-        a.apply(|c| {
-            c.attr(32, "label", Some("Second"))
-                .attr(30, "selected", Some("k1"));
-        });
-        let combo_diff = before_combo.differences(&take(&a), &a.tree);
-        assert!(
-            combo_diff.iter().any(|line| line.contains("ui-combo-box")),
-            "expected combo mismatch: {combo_diff:?}"
-        );
-
         // TreeView expansion change must be detected.
         let before_tree = take(&a);
         a.apply(|c| {
@@ -560,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_detects_list_view_cells_tabs_and_style_flags() {
+    fn snapshot_detects_list_view_cells_and_style_flags() {
         let mut a = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-vstack")
                 .element(10, 3, 0, "ui-file-button")
@@ -574,16 +502,7 @@ mod tests {
                 .attr(23, "list-key", Some("r0"))
                 .element(24, 23, 0, "ui-list-cell")
                 .attr(24, "list-key", Some("c0"))
-                .text(25, 24, 0, "Alpha")
-                .element(30, 3, 0, "ui-tabs")
-                .attr(30, "selected", Some("t0"))
-                .element(31, 30, 0, "ui-choice")
-                .attr(31, "key", Some("t0"))
-                .attr(31, "label", Some("General"))
-                .element(32, 30, 0, "ui-choice")
-                .attr(32, "key", Some("t1"))
-                .attr(32, "label", Some("Advanced"))
-                .element(33, 30, 0, "ui-tab-panel");
+                .text(25, 24, 0, "Alpha");
         });
 
         let before_btn = take(&a);
@@ -604,16 +523,6 @@ mod tests {
         assert!(
             cell_diff.iter().any(|line| line.contains("ui-list-view")),
             "expected list-view cell mismatch: {cell_diff:?}"
-        );
-
-        let before_tabs = take(&a);
-        a.apply(|c| {
-            c.attr(30, "selected", Some("t1"));
-        });
-        let tabs_diff = before_tabs.differences(&take(&a), &a.tree);
-        assert!(
-            tabs_diff.iter().any(|line| line.contains("ui-tabs")),
-            "expected tab selection mismatch: {tabs_diff:?}"
         );
     }
 }

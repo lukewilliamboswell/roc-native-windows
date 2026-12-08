@@ -2,10 +2,12 @@
 //! shell wrapping the pure `host-scene` and `host-a11y` crates.
 
 pub(crate) mod a11y;
+pub(crate) mod choice;
 pub(crate) mod compositor;
 pub(crate) mod fonts;
 pub(crate) mod icu;
 pub(crate) mod ime;
+pub(crate) mod popup;
 pub(crate) mod system_facts;
 
 #[cfg(test)]
@@ -50,6 +52,9 @@ use crate::win32::{SCENE_A11Y_ACTION, last_error};
 use crate::wire::{Key as WireKey, Kind as WireKind, Tree as WireTree};
 
 use self::a11y::{A11yShell, DeferredGetObject};
+use self::choice::{
+    ChoiceKind, ChoicePalette, ChoiceTarget, ChoiceWidget, OpenComboPopup, is_synth_choice_node,
+};
 use self::compositor::Compositor;
 use self::icu::IcuWordBreaker;
 
@@ -115,10 +120,62 @@ impl Drop for SceneHandle {
     fn drop(&mut self) {
         if let Ok(mut host) = self.inner.try_borrow_mut() {
             host.stop_animation_timer();
+            host.close_combo_popup(false);
         }
         SCENE_HOSTS.with(|map| {
             map.borrow_mut().remove(&(self.hwnd as usize));
         });
+    }
+}
+
+/// Enqueue a wire event onto `owner_hwnd`'s `SceneHost` and notify its
+/// top-level owner window via `SCENE_CHILD_EVENTS` (used by `ScenePopup`
+/// dropdowns to forward `"select"` events back into Roc).
+pub(crate) fn enqueue_external_wire_event(owner_hwnd: HWND, event: SceneWireEvent) {
+    if let Some(host) = lookup_host(owner_hwnd)
+        && let Ok(mut h) = host.try_borrow_mut()
+    {
+        h.pending_wire_events.push(event);
+    }
+    if !owner_hwnd.is_null() {
+        // SAFETY: Walk to the top-level window owning `owner_hwnd` and post `SCENE_CHILD_EVENTS`.
+        unsafe {
+            let mut root = owner_hwnd;
+            loop {
+                let up = GetParent(root);
+                if up.is_null() {
+                    break;
+                }
+                root = up;
+            }
+            PostMessageW(root, SCENE_CHILD_EVENTS, owner_hwnd as usize, 0);
+        }
+    }
+}
+
+/// Called by a `ScenePopup` dismiss callback to clear the owning `combo-box`'s
+/// open popup state and update `a11y-expanded="false"`.
+pub(crate) fn on_combo_popup_dismissed(owner_hwnd: HWND, owner_node: NodeId) {
+    let a11y_events = lookup_host(owner_hwnd).and_then(|host| {
+        let Ok(mut h) = host.try_borrow_mut() else {
+            return None;
+        };
+        if h.open_combo_popup
+            .as_ref()
+            .is_some_and(|p| p.owner_node == owner_node)
+        {
+            h.open_combo_popup = None;
+        }
+        let SceneHost { choices, scene, .. } = &mut *h;
+        if let Some(widget) = choices.get_mut(&owner_node) {
+            widget.popup_open = false;
+            widget.refresh_combo_header_visual(scene);
+        }
+        let _ = h.present_if_dirty();
+        h.sync_a11y()
+    });
+    if let Some(events) = a11y_events {
+        events.raise();
     }
 }
 
@@ -175,6 +232,7 @@ pub(crate) struct SceneHost {
     a11y: A11yShell,
     title: String,
     dpi: u32,
+    allow_dcomp: bool,
     opaque_backdrop: Option<[u8; 3]>,
     tracking_mouse: bool,
     anim_timer_active: bool,
@@ -182,6 +240,9 @@ pub(crate) struct SceneHost {
     extended_fonts_loaded: bool,
     synced_nodes: HashMap<NodeId, NodeKind>,
     synced_attrs: HashMap<NodeId, BTreeMap<String, String>>,
+    choices: HashMap<NodeId, ChoiceWidget>,
+    choice_targets: HashMap<NodeId, ChoiceTarget>,
+    open_combo_popup: Option<OpenComboPopup>,
     pending_wire_events: Vec<SceneWireEvent>,
     pending_hwnd_focus: bool,
 }
@@ -208,6 +269,7 @@ impl SceneHost {
             a11y: A11yShell::new(hwnd),
             title: title.into(),
             dpi,
+            allow_dcomp,
             opaque_backdrop: None,
             tracking_mouse: false,
             anim_timer_active: false,
@@ -215,6 +277,9 @@ impl SceneHost {
             extended_fonts_loaded: false,
             synced_nodes: HashMap::new(),
             synced_attrs: HashMap::new(),
+            choices: HashMap::new(),
+            choice_targets: HashMap::new(),
+            open_combo_popup: None,
             pending_wire_events: Vec::new(),
             pending_hwnd_focus: false,
         }
@@ -279,12 +344,12 @@ impl SceneHost {
         &mut self,
         tree: &WireTree,
         root_key: WireKey,
-    ) -> Option<QueuedEvents> {
+    ) -> Result<Option<QueuedEvents>> {
         let now_ms = self.now_ms();
         self.scene.set_now_ms(now_ms);
 
         let mut live_ids = HashSet::new();
-        self.sync_wire_node(tree, root_key, &mut live_ids);
+        self.sync_wire_node(tree, root_key, &mut live_ids)?;
 
         // Remove stale nodes that disappeared from the wire subtree.
         let stale: Vec<NodeId> = self
@@ -294,6 +359,16 @@ impl SceneHost {
             .filter(|id| !live_ids.contains(id))
             .collect();
         for id in stale {
+            if let Some(mut widget) = self.choices.remove(&id) {
+                if self
+                    .open_combo_popup
+                    .as_ref()
+                    .is_some_and(|p| p.owner_node == id)
+                {
+                    self.close_combo_popup(false);
+                }
+                widget.remove_from_scene(&mut self.scene, &mut self.choice_targets);
+            }
             self.scene.remove_node(id);
             self.synced_nodes.remove(&id);
             self.synced_attrs.remove(&id);
@@ -309,7 +384,7 @@ impl SceneHost {
         self.collect_scene_events();
         self.sync_animation_timer();
         self.layout_to_client();
-        self.a11y.sync(&mut self.scene, &self.title)
+        Ok(self.a11y.sync(&mut self.scene, &self.title))
     }
 
     fn sync_wire_node(
@@ -317,23 +392,102 @@ impl SceneHost {
         tree: &WireTree,
         key: WireKey,
         live_ids: &mut HashSet<NodeId>,
-    ) -> Option<NodeId> {
+    ) -> Result<Option<NodeId>> {
         if !tree.contains(key) {
-            return None;
+            return Ok(None);
         }
         let node = tree.node(key);
         let WireKind::Element(tag) = &node.kind else {
-            return None;
+            return Ok(None);
         };
-        let kind = NodeKind::from_tag(tag)?;
+        let Some(kind) = NodeKind::from_tag(tag) else {
+            return Ok(None);
+        };
         let id = NodeId(key as u64);
         live_ids.insert(id);
 
         let needs_create = self.synced_nodes.get(&id) != Some(&kind);
         if needs_create {
+            if let Some(mut prev_choice) = self.choices.remove(&id) {
+                if self
+                    .open_combo_popup
+                    .as_ref()
+                    .is_some_and(|p| p.owner_node == id)
+                {
+                    self.close_combo_popup(false);
+                }
+                prev_choice.remove_from_scene(&mut self.scene, &mut self.choice_targets);
+            }
             self.scene.create_node(id, kind);
             self.synced_nodes.insert(id, kind);
             self.synced_attrs.insert(id, BTreeMap::new());
+        }
+
+        // Scene-backed `combo-box` and `list-box` project `"ui-choice"` children directly.
+        if kind == NodeKind::Box
+            && let Some(choice_kind) = ChoiceKind::from_spec_kind(node.attr("spec-kind"))
+        {
+            let mut widget = match self.choices.remove(&id) {
+                Some(mut existing) if existing.kind == choice_kind => {
+                    existing.owner_wire_key = key;
+                    existing
+                }
+                Some(mut mismatched) => {
+                    if self
+                        .open_combo_popup
+                        .as_ref()
+                        .is_some_and(|p| p.owner_node == id)
+                    {
+                        self.close_combo_popup(false);
+                    }
+                    mismatched.remove_from_scene(&mut self.scene, &mut self.choice_targets);
+                    ChoiceWidget::new(key, choice_kind, ChoicePalette::from_wire(node, None))
+                }
+                None => ChoiceWidget::new(key, choice_kind, ChoicePalette::from_wire(node, None)),
+            };
+
+            let sync_res = widget.sync_from_wire(tree, &mut self.scene, &mut self.choice_targets);
+            if sync_res.is_ok() {
+                self.ensure_fonts_for_text(&widget.visible_label);
+                self.ensure_fonts_for_text(widget.selected_label());
+                if widget.kind == ChoiceKind::ListBox {
+                    for opt in &widget.options {
+                        self.ensure_fonts_for_text(&opt.label);
+                    }
+                }
+                if self
+                    .open_combo_popup
+                    .as_ref()
+                    .is_some_and(|p| p.owner_node == id)
+                {
+                    if widget.disabled || widget.options.is_empty() {
+                        self.close_combo_popup(false);
+                        widget.popup_open = false;
+                        widget.refresh_combo_header_visual(&mut self.scene);
+                    } else {
+                        let scale = self.scale();
+                        let hwnd = self.hwnd;
+                        if let Some(popup) = self.open_combo_popup.as_mut() {
+                            popup.refresh(hwnd, &self.scene, scale, &widget);
+                        }
+                    }
+                }
+            }
+            self.choices.insert(id, widget);
+            sync_res?;
+            return Ok(Some(id));
+        }
+
+        // If this node used to be a projected choice widget and changed spec-kind, clean up.
+        if let Some(mut old_widget) = self.choices.remove(&id) {
+            if self
+                .open_combo_popup
+                .as_ref()
+                .is_some_and(|p| p.owner_node == id)
+            {
+                self.close_combo_popup(false);
+            }
+            old_widget.remove_from_scene(&mut self.scene, &mut self.choice_targets);
         }
 
         // Apply attribute additions/updates and reset any removed attributes.
@@ -381,14 +535,73 @@ impl SceneHost {
         } else if kind != NodeKind::TextEdit {
             let mut child_ids = Vec::new();
             for &child_key in &node.children {
-                if let Some(child_id) = self.sync_wire_node(tree, child_key, live_ids) {
+                if let Some(child_id) = self.sync_wire_node(tree, child_key, live_ids)? {
                     child_ids.push(child_id);
                 }
             }
             self.scene.set_children(id, &child_ids);
         }
 
-        Some(id)
+        Ok(Some(id))
+    }
+
+    /// Close any open `combo-box` dropdown popup owned by this `SceneHost`.
+    pub(crate) fn close_combo_popup(&mut self, restore_owner_focus: bool) {
+        if let Some(mut popup) = self.open_combo_popup.take() {
+            let owner_node = popup.owner_node;
+            popup.close(restore_owner_focus);
+            if let Some(widget) = self.choices.get_mut(&owner_node) {
+                widget.popup_open = false;
+                widget.refresh_combo_header_visual(&mut self.scene);
+            }
+        }
+    }
+
+    fn toggle_combo_popup(&mut self, owner: NodeId) {
+        if self
+            .open_combo_popup
+            .as_ref()
+            .is_some_and(|p| p.owner_node == owner)
+        {
+            self.close_combo_popup(true);
+            return;
+        }
+        self.close_combo_popup(false);
+        let scale = self.scale();
+        let allow_dcomp = self.allow_dcomp;
+        let Some(widget) = self.choices.get(&owner) else {
+            return;
+        };
+        if widget.kind != ChoiceKind::ComboBox || widget.disabled || widget.options.is_empty() {
+            return;
+        }
+        if let Ok(popup) = OpenComboPopup::open(self.hwnd, &self.scene, scale, widget, allow_dcomp)
+        {
+            self.open_combo_popup = Some(popup);
+            if let Some(widget) = self.choices.get_mut(&owner) {
+                widget.popup_open = true;
+                widget.refresh_combo_header_visual(&mut self.scene);
+            }
+        }
+    }
+
+    fn resolve_choice_target(&self, mut id: NodeId) -> Option<ChoiceTarget> {
+        if !is_synth_choice_node(id) {
+            return None;
+        }
+        let mut depth = 0usize;
+        while depth < 16 {
+            if let Some(&target) = self.choice_targets.get(&id) {
+                return Some(target);
+            }
+            let parent = self.scene.node(id)?.parent?;
+            if !is_synth_choice_node(parent) {
+                return None;
+            }
+            id = parent;
+            depth += 1;
+        }
+        None
     }
 
     /// Measure intrinsic size of the scene root in logical DIPs (for embedded
@@ -521,7 +734,11 @@ impl SceneHost {
     /// Focus `target` if it is focus-eligible, otherwise focus the first
     /// focus-eligible node in the scene (used by `Engine.ref(...)` `Focus`).
     pub(crate) fn focus_node_or_first(&mut self, target: NodeId) -> Option<QueuedEvents> {
-        if !self.scene.set_focus(Some(target)) {
+        let effective = self
+            .choices
+            .get(&target)
+            .map_or(target, |widget| widget.control_node_id());
+        if !self.scene.set_focus(Some(effective)) {
             let _ = self.scene.focus_next();
         }
         self.collect_scene_events();
@@ -573,7 +790,13 @@ impl SceneHost {
         }
         if matches!(
             node.a11y.role,
-            Some(A11yRole::Button | A11yRole::Link | A11yRole::Disclosure)
+            Some(
+                A11yRole::Button
+                    | A11yRole::Link
+                    | A11yRole::Disclosure
+                    | A11yRole::ComboBox
+                    | A11yRole::Tab
+            )
         ) {
             return true;
         }
@@ -941,11 +1164,14 @@ impl SceneHost {
     }
 
     /// Translate raw `SceneEvent`s from `self.scene` into wire events matching
-    /// `platform/Primitive.roc`, honoring disabled click suppression and
-    /// Enter/Space click synthesis on `button` / `link` roles.
+    /// `platform/Primitive.roc`, honoring disabled click suppression, projected
+    /// `combo-box`/`list-box` interaction, and Enter/Space click synthesis.
     fn collect_scene_events(&mut self) {
         let raw_events = self.scene.drain_events();
         for ev in raw_events {
+            if self.handle_choice_scene_event(&ev) {
+                continue;
+            }
             match ev {
                 SceneEvent::Click { node } => {
                     if !is_effectively_disabled(&self.scene, node) {
@@ -1026,8 +1252,8 @@ impl SceneHost {
                         payload: format_key_payload(&key, mods),
                     });
                     // Platform Primitive contract:
-                    // - Enter or Space (unmodified) on an enabled `button`, `link`, or
-                    //   `disclosure` synthesizes `click`.
+                    // - Enter or Space (unmodified) on an enabled `button`, `link`, `tab`,
+                    //   or `disclosure` synthesizes `click`.
                     // - Space (unmodified) on an enabled `checkbox`, `switch`, or `radio`
                     //   synthesizes `click` (required by Windows UIA / ToggleSwitch Space
                     //   interaction).
@@ -1038,7 +1264,12 @@ impl SceneHost {
                         && self.scene.node(node).is_some_and(|n| match key {
                             SceneKey::Enter => matches!(
                                 n.a11y.role,
-                                Some(A11yRole::Button | A11yRole::Link | A11yRole::Disclosure)
+                                Some(
+                                    A11yRole::Button
+                                        | A11yRole::Link
+                                        | A11yRole::Disclosure
+                                        | A11yRole::Tab
+                                )
                             ),
                             SceneKey::Space => matches!(
                                 n.a11y.role,
@@ -1046,6 +1277,7 @@ impl SceneHost {
                                     A11yRole::Button
                                         | A11yRole::Link
                                         | A11yRole::Disclosure
+                                        | A11yRole::Tab
                                         | A11yRole::CheckBox
                                         | A11yRole::Switch
                                         | A11yRole::Radio
@@ -1100,6 +1332,153 @@ impl SceneHost {
                 }
             }
         }
+    }
+
+    /// Intercept events originating from synthetic projected `combo-box` /
+    /// `list-box` nodes so synthetic `NodeId`s never leak onto the wire.
+    fn handle_choice_scene_event(&mut self, ev: &SceneEvent) -> bool {
+        let node = match ev {
+            SceneEvent::Click { node }
+            | SceneEvent::PointerDown { node, .. }
+            | SceneEvent::PointerMove { node, .. }
+            | SceneEvent::PointerUp { node, .. }
+            | SceneEvent::PointerCancel { node }
+            | SceneEvent::HoverChange { node, .. }
+            | SceneEvent::FocusChange { node, .. }
+            | SceneEvent::KeyDown { node, .. }
+            | SceneEvent::TextInput { node, .. }
+            | SceneEvent::Scroll { node, .. }
+            | SceneEvent::A11yAction { node, .. } => *node,
+        };
+        if !is_synth_choice_node(node) {
+            return false;
+        }
+        let Some(target) = self.resolve_choice_target(node) else {
+            return true;
+        };
+
+        match ev {
+            SceneEvent::Click { .. } => match target {
+                ChoiceTarget::ComboHeader { owner } => {
+                    if let Some(widget) = self.choices.get(&owner)
+                        && !widget.disabled
+                    {
+                        let ctrl = widget.control_node_id();
+                        let _ = self.scene.set_focus(Some(ctrl));
+                        self.toggle_combo_popup(owner);
+                    }
+                }
+                ChoiceTarget::ListRow { owner, index } => {
+                    let action = self.choices.get(&owner).and_then(|widget| {
+                        if widget.disabled {
+                            return None;
+                        }
+                        let ctrl = widget.control_node_id();
+                        let opt = widget.options.get(index)?;
+                        let emit = (opt.key != widget.selected_key)
+                            .then(|| (widget.owner_wire_key, opt.key.clone()));
+                        Some((ctrl, emit))
+                    });
+                    if let Some((ctrl, emit)) = action {
+                        let _ = self.scene.set_focus(Some(ctrl));
+                        if let Some((wire_key, chosen)) = emit {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: wire_key,
+                                event: "select",
+                                payload: chosen,
+                            });
+                        }
+                    }
+                }
+                ChoiceTarget::ListScroll { .. } => {}
+            },
+            SceneEvent::HoverChange { hovered, .. } => match target {
+                ChoiceTarget::ComboHeader { owner } => {
+                    if let Some(widget) = self.choices.get_mut(&owner)
+                        && widget.hovered_header != *hovered
+                    {
+                        widget.hovered_header = *hovered;
+                        widget.refresh_combo_header_visual(&mut self.scene);
+                    }
+                }
+                ChoiceTarget::ListRow { owner, index } => {
+                    if let Some(widget) = self.choices.get_mut(&owner) {
+                        let prev = widget.hovered_row;
+                        if *hovered {
+                            widget.hovered_row = Some(index);
+                        } else if widget.hovered_row == Some(index) {
+                            widget.hovered_row = None;
+                        }
+                        if prev != widget.hovered_row {
+                            if let Some(p) = prev {
+                                widget.update_listbox_row_visual(&mut self.scene, p);
+                            }
+                            if let Some(n) = widget.hovered_row {
+                                widget.update_listbox_row_visual(&mut self.scene, n);
+                            }
+                        }
+                    }
+                }
+                ChoiceTarget::ListScroll { .. } => {}
+            },
+            SceneEvent::FocusChange { focused, .. } => match target {
+                ChoiceTarget::ComboHeader { owner } => {
+                    if let Some(widget) = self.choices.get_mut(&owner)
+                        && widget.focused != *focused
+                    {
+                        widget.focused = *focused;
+                        widget.refresh_combo_header_visual(&mut self.scene);
+                    }
+                }
+                ChoiceTarget::ListScroll { owner } => {
+                    if let Some(widget) = self.choices.get_mut(&owner)
+                        && widget.focused != *focused
+                    {
+                        widget.focused = *focused;
+                        widget.refresh_listbox_focus_visual(&mut self.scene);
+                    }
+                }
+                ChoiceTarget::ListRow { .. } => {}
+            },
+            SceneEvent::KeyDown { key, mods, .. } => match target {
+                ChoiceTarget::ComboHeader { owner } => {
+                    let open_key = (matches!(key, SceneKey::Space | SceneKey::Enter)
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !mods.meta)
+                        || (*key == SceneKey::ArrowDown && mods.alt && !mods.ctrl && !mods.meta);
+                    if open_key {
+                        self.toggle_combo_popup(owner);
+                    } else if let Some(widget) = self.choices.get(&owner)
+                        && let Some((_, next_key)) = widget.step_selection(key, *mods)
+                    {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: widget.owner_wire_key,
+                            event: "select",
+                            payload: next_key,
+                        });
+                    }
+                }
+                ChoiceTarget::ListScroll { owner } | ChoiceTarget::ListRow { owner, .. } => {
+                    let step = self.choices.get(&owner).and_then(|w| {
+                        w.step_selection(key, *mods)
+                            .map(|(i, k)| (w.owner_wire_key, i, k))
+                    });
+                    if let Some((wire_key, next_idx, next_key)) = step {
+                        if let Some(widget) = self.choices.get(&owner) {
+                            widget.ensure_listbox_row_visible(&mut self.scene, next_idx);
+                        }
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: wire_key,
+                            event: "select",
+                            payload: next_key,
+                        });
+                    }
+                }
+            },
+            _ => {}
+        }
+        true
     }
 }
 
@@ -1257,6 +1636,7 @@ fn default_attr_value(key: &str) -> &'static str {
         "cursor" => "default",
         "capture-pointer" => "none",
         "a11y-live" => "off",
+        "a11y-selected" => "",
         "text-align" => "start",
         "text-wrap" => "wrap",
         "scroll-axis" => "y",

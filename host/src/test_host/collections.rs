@@ -111,28 +111,6 @@ fn tree(c: &mut Commands, ids: &mut Ids, branches: usize) -> (u32, Vec<u32>) {
     (id, nodes)
 }
 
-/// An option list or tab strip with `n` choices. Returns the choice ids.
-fn choices(c: &mut Commands, ids: &mut Ids, tag: &str, n: usize) -> (u32, Vec<u32>) {
-    let id = ids.next();
-    c.element(id, STACK, 0, tag)
-        .attr(id, "label", Some("Pick"))
-        .attr(id, "selected", Some("k0"));
-    let choices = (0..n)
-        .map(|index| {
-            let node = ids.next();
-            c.element(node, id, 0, "ui-choice")
-                .attr(node, "key", Some(&format!("k{index}")))
-                .attr(node, "label", Some(&format!("Option {index}")));
-            node
-        })
-        .collect();
-    if tag == "ui-tabs" {
-        let panel = ids.next();
-        c.element(panel, id, 0, "ui-tab-panel");
-    }
-    (id, choices)
-}
-
 /// Mount a sibling text field and whatever `build` adds below it, and sync once more.
 fn mount(build: impl FnOnce(&mut Commands, &mut Ids)) -> TestHost {
     crate::controls::grid::enable_for_tests();
@@ -191,9 +169,6 @@ fn unrelated_change_does_no_collection_work() {
         list = report(c, ids, "ui-list-view", 1000, 3);
         report(c, ids, "ui-data-grid", 100, 4);
         tree(c, ids, 200);
-        choices(c, ids, "ui-combo-box", 50);
-        choices(c, ids, "ui-list-box", 50);
-        choices(c, ids, "ui-tabs", 5);
     });
     let work = host.apply(|c| {
         c.attr(SLIDER, "value", Some("2026-01-11"));
@@ -383,68 +358,6 @@ fn inserting_one_row_inserts_one_row() {
     ]);
 }
 
-// observatory: a bulk option change turns redraw off and on once, and
-// a small one leaves it alone.
-#[test]
-fn bulk_option_edits_suspend_redraw_once() {
-    let mut options = (0, Vec::new());
-    let mut host = mount(|c, ids| options = choices(c, ids, "ui-combo-box", 40));
-    host.apply(|c| {
-        for (index, &node) in options.1.iter().enumerate() {
-            c.attr(node, "label", Some(&format!("Renamed {index}")));
-        }
-    });
-    assert_eq!(messages_to(&host, Op::SetRedraw, options.0), 2);
-    host.apply(|c| {
-        c.attr(options.1[3], "label", Some("Once more"));
-    });
-    assert_eq!(messages_to(&host, Op::SetRedraw, options.0), 0);
-}
-
-// data-7: moving the first option to the end deleted and re-inserted
-// every option. Measured with 100: choice-insert=99 choice-delete=99.
-// Budget: one move.
-#[test]
-fn rotating_options_moves_one_option() {
-    for tag in ["ui-list-box", "ui-combo-box"] {
-        let mut options = (0, Vec::new());
-        let mut host = mount(|c, ids| options = choices(c, ids, tag, 100));
-        let work = host.apply(|c| {
-            c.move_before(options.1[0], 0);
-        });
-        work.at_most(&[(Op::ChoiceInsert, 1), (Op::ChoiceDelete, 1)]);
-    }
-}
-
-#[test]
-fn renaming_one_option_replaces_one_option() {
-    for tag in ["ui-list-box", "ui-combo-box"] {
-        let mut options = (0, Vec::new());
-        let mut host = mount(|c, ids| options = choices(c, ids, tag, 100));
-        let work = host.apply(|c| {
-            c.attr(options.1[40], "label", Some("Renamed"));
-        });
-        work.at_most(&[(Op::ChoiceInsert, 1), (Op::ChoiceDelete, 1)]);
-    }
-}
-
-// data-7: one tab label change cleared and rebuilt the strip.
-// Measured with 6 tabs: choice-delete=1 (all) choice-insert=6. Budget:
-// one TCM_SETITEM.
-#[test]
-fn renaming_one_tab_sets_one_tab() {
-    let mut tabs = (0, Vec::new());
-    let mut host = mount(|c, ids| tabs = choices(c, ids, "ui-tabs", 6));
-    let work = host.apply(|c| {
-        c.attr(tabs.1[3], "label", Some("Renamed *"));
-    });
-    work.at_most(&[
-        (Op::ChoiceSet, 1),
-        (Op::ChoiceInsert, 0),
-        (Op::ChoiceDelete, 0),
-    ]);
-}
-
 // data-8: expanding one branch queried every branch's native state.
 // Measured with 100 branches: tree-query=102. Budget: that branch
 // before and after TVM_EXPAND, and the caret.
@@ -456,25 +369,6 @@ fn expanding_one_branch_queries_one_branch() {
         c.attr(branches.1[50], "expanded", Some("true"));
     });
     work.at_most(&[(Op::TreeQuery, 3), (Op::TreeEdit, 1)]);
-}
-
-// Per-row sync made one option's label cost one read. Budget: one
-// option read, replaced in place, for a list of 400.
-#[test]
-fn one_option_label_reads_one_option() {
-    for tag in ["ui-list-box", "ui-combo-box"] {
-        let mut options = (0, Vec::new());
-        let mut host = mount(|c, ids| options = choices(c, ids, tag, 400));
-        let work = host.apply(|c| {
-            c.attr(options.1[200], "label", Some("Relabelled"));
-        });
-        work.at_most(&[
-            (Op::ChoiceRead, 1),
-            (Op::ChoiceInsert, 1),
-            (Op::ChoiceDelete, 1),
-            (Op::CollectionScan, 0),
-        ]);
-    }
 }
 
 // One tree label reads one node and renames one item. Budget: one
@@ -968,143 +862,6 @@ fn random_list_changes_match_a_fresh_mount() {
     assert!(steps == 150 && saved > 0);
 }
 
-/// The labels and selected index a native option list or tab strip holds.
-fn native_choices(hwnd: HWND, tag: &str) -> (Vec<String>, isize) {
-    use windows_sys::Win32::UI::Controls::{
-        TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    // SAFETY: The control is live on this thread and writes within the
-    // buffers it is given.
-    unsafe {
-        let (count, cursel) = match tag {
-            "ui-list-box" => (LB_GETCOUNT, LB_GETCURSEL),
-            "ui-combo-box" => (CB_GETCOUNT, CB_GETCURSEL),
-            _ => (TCM_GETITEMCOUNT, TCM_GETCURSEL),
-        };
-        let labels = (0..SendMessageW(hwnd, count, 0, 0) as usize)
-            .map(|index| {
-                let mut buffer = [0u16; 128];
-                let length = match tag {
-                    "ui-list-box" => {
-                        SendMessageW(hwnd, LB_GETTEXT, index, buffer.as_mut_ptr() as isize)
-                    }
-                    "ui-combo-box" => {
-                        SendMessageW(hwnd, CB_GETLBTEXT, index, buffer.as_mut_ptr() as isize)
-                    }
-                    _ => {
-                        let mut item = TCITEMW {
-                            mask: TCIF_TEXT,
-                            pszText: buffer.as_mut_ptr(),
-                            cchTextMax: buffer.len() as i32,
-                            ..TCITEMW::default()
-                        };
-                        SendMessageW(hwnd, TCM_GETITEMW, index, &mut item as *mut _ as isize);
-                        buffer.iter().position(|&unit| unit == 0).unwrap() as isize
-                    }
-                };
-                String::from_utf16_lossy(&buffer[..length.max(0) as usize])
-            })
-            .collect();
-        (labels, SendMessageW(hwnd, cursel, 0, 0))
-    }
-}
-
-// The native model test for data-7: random option lists and tab
-// strips synced one after another hold the same labels and selection
-// as a fresh mount, with no more messages than clearing and inserting.
-#[test]
-fn random_choice_changes_match_a_fresh_mount() {
-    let labels = ["Alpha", "Beta", "", "Été", "Option"];
-    for tag in ["ui-list-box", "ui-combo-box", "ui-tabs"] {
-        let mut random = Random::new(0xA076_1D64_78BD_642F);
-        let mut owner = (0, Vec::new());
-        let mut ids = Ids::default();
-        let mut host = mount(|c, more| {
-            owner = choices(c, more, tag, 1);
-            ids = Ids(more.0 + 100_000);
-        });
-        let hwnd = host.handle(owner.0);
-        let mut mounted = owner.1.clone();
-        let mut old_len = 1;
-        for step in 0..120 {
-            let mut keys: Vec<usize> = (0..12).filter(|_| random.below(3) != 0).collect();
-            for index in (1..keys.len()).rev() {
-                keys.swap(index, random.below(index + 1));
-            }
-            if keys.is_empty() {
-                keys.push(0);
-            }
-            let options: Vec<_> = keys
-                .iter()
-                .map(|key| (format!("k{key}"), labels[random.below(labels.len())]))
-                .collect();
-            let selected = if tag == "ui-tabs" || random.below(3) != 0 {
-                Some(options[random.below(options.len())].0.clone())
-            } else {
-                None
-            };
-            let build = |c: &mut Commands, ids: &mut Ids, parent: u32| {
-                options
-                    .iter()
-                    .map(|(key, label)| {
-                        let node = ids.next();
-                        c.element(node, parent, 0, "ui-choice")
-                            .attr(node, "key", Some(key))
-                            .attr(node, "label", Some(label));
-                        node
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let work = host.apply(|c| {
-                for &node in &mounted {
-                    c.remove(node);
-                }
-                mounted = build(c, &mut ids, owner.0);
-                c.attr(owner.0, "selected", selected.as_deref());
-            });
-            let expected: Vec<String> = options
-                .iter()
-                .map(|(_, label)| (*label).to_owned())
-                .collect();
-            let selection = selected
-                .as_ref()
-                .and_then(|key| options.iter().position(|(option, _)| option == key))
-                .map_or(-1, |index| index as isize);
-            let native = native_choices(hwnd, tag);
-            assert_eq!(native, (expected, selection), "{tag} step {step}");
-            let rebuild = u64::from(old_len > 0) + options.len() as u64;
-            let messages =
-                work.get(Op::ChoiceInsert) + work.get(Op::ChoiceDelete) + work.get(Op::ChoiceSet);
-            assert!(
-                messages <= rebuild,
-                "{tag} step {step}: {messages} > {rebuild}\n{work}"
-            );
-            old_len = options.len();
-            if step % 20 == 0 {
-                let mut fresh_owner = 0;
-                let fresh = mount(|c, more| {
-                    let id = more.next();
-                    c.element(id, STACK, 0, tag)
-                        .attr(id, "label", Some("Pick"))
-                        .attr(id, "selected", selected.as_deref());
-                    build(c, more, id);
-                    if tag == "ui-tabs" {
-                        let panel = more.next();
-                        c.element(panel, id, 0, "ui-tab-panel");
-                    }
-                    fresh_owner = id;
-                });
-                assert_eq!(
-                    native_choices(fresh.handle(fresh_owner), tag),
-                    native,
-                    "{tag} step {step}"
-                );
-            }
-        }
-    }
-}
-
 /// One native tree item: its depth, label, and expansion if a branch.
 type NativeTreeItem = (usize, String, Option<bool>);
 
@@ -1401,7 +1158,6 @@ fn one_cell_change_does_constant_collection_work() {
 fn structural_edits_scan_only_what_changed() {
     #[derive(Clone, Copy, Debug)]
     enum Shape {
-        Options,
         Tree,
         Rows,
     }
@@ -1411,7 +1167,6 @@ fn structural_edits_scan_only_what_changed() {
         let mut ids = Ids::default();
         let mut host = mount(|c, more| {
             match shape {
-                Shape::Options => (owner, items) = choices(c, more, "ui-list-box", n),
                 Shape::Tree => (owner, items) = tree(c, more, n / 2),
                 Shape::Rows => {
                     let list = report(c, more, "ui-list-view", n, 2);
@@ -1426,11 +1181,6 @@ fn structural_edits_scan_only_what_changed() {
             .apply(|c| {
                 let node = ids.next();
                 match shape {
-                    Shape::Options => {
-                        c.element(node, owner, items[n / 2], "ui-choice")
-                            .attr(node, "key", Some("new"))
-                            .attr(node, "label", Some("New"));
-                    }
                     Shape::Tree => {
                         c.element(node, owner, items[n / 4], "ui-tree-node")
                             .attr(node, "key", Some("new"))
@@ -1449,7 +1199,7 @@ fn structural_edits_scan_only_what_changed() {
         // A removal elsewhere: a leaf, so the tree keeps its shape.
         let doomed = match shape {
             Shape::Tree => items[n / 8] + 1,
-            _ => items[n / 4],
+            Shape::Rows => items[n / 4],
         };
         total += host
             .apply(|c| {
@@ -1460,7 +1210,7 @@ fn structural_edits_scan_only_what_changed() {
         // branch before the leaf of the branch above it.
         let (moved, before) = match shape {
             Shape::Tree => (items[n / 4], items[n / 4 - 1] + 1),
-            _ => (items[3 * n / 4], items[n / 8]),
+            Shape::Rows => (items[3 * n / 4], items[n / 8]),
         };
         total += host
             .apply(|c| {
@@ -1469,7 +1219,7 @@ fn structural_edits_scan_only_what_changed() {
             .get(Op::CollectionScan);
         total
     };
-    for shape in [Shape::Options, Shape::Tree, Shape::Rows] {
+    for shape in [Shape::Tree, Shape::Rows] {
         let points = crate::oracle::scale::assert_scales(
             &format!("{shape:?}: one insert, removal and move: collection-scan"),
             400,
@@ -1887,121 +1637,6 @@ fn random_tree_edits_match_a_fresh_mount() {
             "step {step}"
         );
         assert_eq!(native.0.len(), nodes.len(), "step {step}");
-    }
-}
-
-// data-7: batches that relabel and rekey options in place, and
-// insert, remove and move a few, leave the same native options and
-// selection as a fresh mount, reading only the options they touch.
-#[test]
-fn random_option_edits_match_a_fresh_mount() {
-    let labels = ["Alpha", "Beta", "", "Été", "Option"];
-    for tag in ["ui-list-box", "ui-combo-box", "ui-tabs"] {
-        let mut random = Random::new(0x1B87_3593_9E37_79B9);
-        let mut owner = (0, Vec::new());
-        let mut ids = Ids::default();
-        let mut host = mount(|c, more| {
-            owner = choices(c, more, tag, 8);
-            ids = Ids(more.0 + 100_000);
-        });
-        let hwnd = host.handle(owner.0);
-        // (element, key, label), as `choices` mounted them.
-        let mut options: Vec<(u32, String, String)> = (owner.1.iter().enumerate())
-            .map(|(index, &id)| (id, format!("k{index}"), format!("Option {index}")))
-            .collect();
-        let mut next_key = 100;
-        let mut selected = Some("k0".to_owned());
-        for step in 0..200 {
-            let mut in_place = true;
-            let work = host.apply(|c| {
-                for _ in 0..1 + random.below(3) {
-                    let at = random.below(options.len());
-                    match random.below(7) {
-                        0 => {
-                            next_key += 1;
-                            let id = ids.next();
-                            let key = format!("k{next_key}");
-                            let label = labels[random.below(labels.len())];
-                            let before = options[at].0;
-                            c.element(id, owner.0, before, "ui-choice")
-                                .attr(id, "key", Some(&key))
-                                .attr(id, "label", Some(label));
-                            options.insert(at, (id, key, label.to_owned()));
-                            in_place = false;
-                        }
-                        1 if options.len() > 1 => {
-                            c.remove(options.remove(at).0);
-                            in_place = false;
-                        }
-                        2 => {
-                            let option = options.remove(at);
-                            let to = random.below(options.len() + 1);
-                            c.move_before(option.0, options.get(to).map_or(0, |o| o.0));
-                            options.insert(to, option);
-                            in_place = false;
-                        }
-                        3 => {
-                            next_key += 1;
-                            options[at].1 = format!("k{next_key}");
-                            c.attr(options[at].0, "key", Some(&options[at].1));
-                        }
-                        4 => {
-                            selected = Some(options[random.below(options.len())].1.clone());
-                            c.attr(owner.0, "selected", selected.as_deref());
-                        }
-                        _ => {
-                            options[at].2 = labels[random.below(labels.len())].to_owned();
-                            c.attr(options[at].0, "label", Some(&options[at].2));
-                        }
-                    }
-                }
-                // A tab strip needs a selected key from its tabs.
-                if tag == "ui-tabs"
-                    && !selected
-                        .as_ref()
-                        .is_some_and(|key| options.iter().any(|o| o.1 == *key))
-                {
-                    selected = Some(options[0].1.clone());
-                    c.attr(owner.0, "selected", selected.as_deref());
-                }
-            });
-            if in_place {
-                assert!(work.get(Op::ChoiceRead) <= 3, "{tag} step {step}: {work}");
-                assert_eq!(work.get(Op::CollectionScan), 0, "{tag} step {step}");
-            }
-            let expected: Vec<String> = options.iter().map(|o| o.2.clone()).collect();
-            let selection = selected
-                .as_ref()
-                .and_then(|key| options.iter().position(|o| o.1 == *key))
-                .map_or(-1, |index| index as isize);
-            let native = native_choices(hwnd, tag);
-            assert_eq!(native, (expected, selection), "{tag} step {step}");
-            if step % 20 == 0 {
-                let mut fresh_owner = 0;
-                let fresh = mount(|c, more| {
-                    let id = more.next();
-                    c.element(id, STACK, 0, tag)
-                        .attr(id, "label", Some("Pick"))
-                        .attr(id, "selected", selected.as_deref());
-                    for (_, key, label) in &options {
-                        let node = more.next();
-                        c.element(node, id, 0, "ui-choice")
-                            .attr(node, "key", Some(key.as_str()))
-                            .attr(node, "label", Some(label.as_str()));
-                    }
-                    if tag == "ui-tabs" {
-                        let panel = more.next();
-                        c.element(panel, id, 0, "ui-tab-panel");
-                    }
-                    fresh_owner = id;
-                });
-                assert_eq!(
-                    native_choices(fresh.handle(fresh_owner), tag),
-                    native,
-                    "{tag} step {step}"
-                );
-            }
-        }
     }
 }
 

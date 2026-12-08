@@ -482,11 +482,6 @@ impl TreeProjection {
         Ok(())
     }
 
-    /// Make every branch's native expansion and the caret match the model.
-    pub(crate) fn restore(&self, hwnd: HWND) -> Result<()> {
-        self.restore_where(hwnd, |_| true)
-    }
-
     /// Reconcile the caret and at most one touched branch after a user
     /// selection or expand event, avoiding an O(B) scan of every branch.
     pub(crate) fn restore_branch(&self, hwnd: HWND, branch: Option<&str>) -> Result<()> {

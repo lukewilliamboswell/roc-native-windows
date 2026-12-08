@@ -55,20 +55,8 @@ impl Measure for Fake {
         self.line_height_uncounted(font)
     }
 
-    fn tab_page(&mut self, key: Key, width: i32, _height: i32) -> (i32, i32, i32) {
-        (2, 20 + (key % 5) as i32, (width - 2).max(2))
-    }
-
-    fn list_row_height(&mut self, key: Key) -> Option<i32> {
-        (!key.is_multiple_of(3)).then_some(14 + (key % 4) as i32)
-    }
-
     fn tree_row_height(&mut self, key: Key) -> i32 {
         10 + (key % 9) as i32
-    }
-
-    fn toolbar_height(&mut self, _key: Key, width: i32, dpi: u32) -> i32 {
-        scale(dpi, 28) + if width < 300 { scale(dpi, 28) } else { 0 }
     }
 
     fn report_height(&mut self, _key: Key, rows: i32, dpi: u32) -> i32 {
@@ -132,9 +120,6 @@ enum Shape {
     DropTarget {
         borderless: bool,
         show_label: bool,
-    },
-    Tabs {
-        label: Option<String>,
     },
     Leaf {
         natural: Natural,
@@ -288,14 +273,6 @@ impl Source for Tree {
                 show_label,
                 children,
             },
-            Shape::Tabs { label } => match children.first() {
-                Some(&panel) => Item::Tabs {
-                    font: Font(0),
-                    label: label.as_deref().map(Cow::Borrowed),
-                    panel,
-                },
-                None => Item::Skip,
-            },
             Shape::Leaf {
                 natural,
                 caption,
@@ -362,7 +339,7 @@ fn height_spec(rng: &mut Rng) -> HeightSpec {
 }
 
 fn leaf(rng: &mut Rng) -> Shape {
-    let natural = match rng.below(11) {
+    let natural = match rng.below(9) {
         0 | 1 => Natural::Text {
             ellipsize: rng.chance(20),
         },
@@ -371,17 +348,12 @@ fn leaf(rng: &mut Rng) -> Shape {
         },
         4 => Natural::MenuButton,
         5 => Natural::Field,
-        6 => Natural::ListBox {
-            rows: rng.range(0, 25),
-            height: height_spec(rng),
-        },
-        7 => Natural::Scene {
+        6 => Natural::Scene {
             width: rng.chance(50).then(|| rng.range(40, 300)),
             height: rng.range(24, 160),
             height_spec: height_spec(rng),
         },
-        8 => Natural::Toolbar,
-        9 => {
+        7 => {
             if rng.chance(50) {
                 Natural::Report {
                     rows: rng.range(0, 12),
@@ -481,23 +453,12 @@ fn grow(
         | Shape::Wrap { .. }
         | Shape::Grid { .. } => rng.range(0, 5),
         Shape::Panel { .. } | Shape::Flex { .. } => rng.range(0, 2),
-        Shape::Tabs { .. } => 1,
         Shape::SplitPane { .. } => 2,
         _ => 0,
     };
-    let tabs = matches!(shape, Shape::Tabs { .. });
     specs.push(Spec { key, parent, shape });
     for _ in 0..fanout {
-        let child = if tabs {
-            Shape::Stack {
-                row: false,
-                padding: Edges::uniform(0),
-                spacing: 0,
-                stack_below: 0,
-                align: Align::Start,
-                justify: Justify::Start,
-            }
-        } else if depth >= 5 {
+        let child = if depth >= 5 {
             leaf(rng)
         } else {
             match rng.below(25) {
@@ -553,10 +514,7 @@ fn grow(
                         0
                     },
                 },
-                11 => Shape::Tabs {
-                    label: rng.chance(40).then(|| sentence(rng)),
-                },
-                12 => Shape::DropTarget {
+                11 | 12 => Shape::DropTarget {
                     borderless: rng.chance(40),
                     show_label: rng.chance(60),
                 },
@@ -2655,7 +2613,14 @@ fn a_column_shares_its_height_around_a_child_that_cannot_shrink() {
         Spec {
             key: 8,
             parent: Some(7),
-            shape: Shape::Tabs { label: None },
+            shape: Shape::Panel {
+                padding: Edges::uniform(0),
+                width: SizeSpec::Fill,
+                min_width: 0,
+                max_width: 0,
+                height: SizeSpec::Fixed(18),
+                min_height: 0,
+            },
         },
         stack(
             9,

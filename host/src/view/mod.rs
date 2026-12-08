@@ -8,10 +8,10 @@ pub(crate) use focus::{DefaultButtonTarget, canonical_lines, composing};
 use focus::{edit_subclass, sort_by_preorder};
 #[cfg(test)]
 use layout_bridge::Hdc;
-use layout_bridge::tab_panel;
 pub(crate) use layout_bridge::{far_origin, forget_far, position};
 pub(crate) use spec::{
     spec_radio_choice_target, spec_scene_click_target, spec_scene_key_target, spec_scene_text_edit,
+    spec_tabs_choice_target,
 };
 
 use crate::Result;
@@ -20,7 +20,6 @@ use crate::backdrop::{Backdrop, Material};
 use crate::civil::calendar::native::Origin as CalendarOrigin;
 use crate::civil::edit::{CivilEdit, Commit as CivilCommit};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
-use crate::controls::choice::Choices;
 use crate::controls::collection::Delta;
 use crate::controls::command_icon::ButtonIcon;
 use crate::controls::grid::{self, MountedGrid};
@@ -30,7 +29,6 @@ use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::Progress;
 use crate::controls::scroll_view::{self, ScrollView};
 use crate::controls::split_pane::SplitPane;
-use crate::controls::toolbar::Toolbar;
 use crate::controls::tooltip::TooltipHost;
 use crate::controls::tree_view::{TreeIntent, TreeProjection};
 use crate::display_preferences::DisplayPreferences;
@@ -66,13 +64,11 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
-    CCM_SETUNICODEFORMAT, CCS_NODIVIDER, CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETSEL,
-    GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TB_AUTOSIZE, TB_GETTOOLTIPS,
-    TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_TOOLTIPS, TBSTYLE_WRAPABLE, TCM_ADJUSTRECT,
-    TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR,
-    TVS_DISABLEDRAGDROP, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT,
-    TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
+    CCM_SETUNICODEFORMAT, EM_SETSEL, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP,
+    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -94,14 +90,10 @@ pub(crate) enum Control {
     FolderButton,
     Image,
     ShaderView,
-    ComboBox,
-    ListBox,
     ListView,
     DatePicker,
     TimePicker,
     DataGrid,
-    Tabs,
-    Toolbar,
     TreeView,
     /// Embedded `prim-*` composable UI scene subtree (`SceneHost` on a child HWND).
     Scene,
@@ -111,8 +103,8 @@ impl Control {
     fn from_tag(tag: &str) -> Result<Option<Self>> {
         let control = match tag {
             "" | "ui-vstack" | "ui-hstack" | "ui-spacer" | "ui-flex" | "ui-wrap" | "ui-grid"
-            | "ui-window-content" | "ui-dialog-content" | "ui-tab-panel" | "ui-image-raster"
-            | "ui-context-menu" | "ui-menu-item" | "ui-menu-separator" => {
+            | "ui-window-content" | "ui-dialog-content" | "ui-image-raster" | "ui-context-menu"
+            | "ui-menu-item" | "ui-menu-separator" => {
                 return Ok(None);
             }
             "ui-window" => return Err("Ui.window must be the single outermost element".into()),
@@ -126,14 +118,10 @@ impl Control {
             "ui-folder-button" => Self::FolderButton,
             "ui-asset-image" | "ui-image" => Self::Image,
             "ui-shader-view" => Self::ShaderView,
-            "ui-combo-box" => Self::ComboBox,
-            "ui-list-box" => Self::ListBox,
             "ui-list-view" => Self::ListView,
             "ui-date-picker" => Self::DatePicker,
             "ui-time-picker" => Self::TimePicker,
             "ui-data-grid" => Self::DataGrid,
-            "ui-tabs" => Self::Tabs,
-            "ui-toolbar" => Self::Toolbar,
             "ui-tree-view" => Self::TreeView,
             "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit" => {
                 Self::Scene
@@ -157,17 +145,9 @@ impl Control {
         )
     }
 
-    pub(crate) fn is_choice(self) -> bool {
-        matches!(self, Self::ComboBox | Self::ListBox | Self::Tabs)
-    }
-
-    /// Whether this control projects rows, options, items, or commands from its subtree.
+    /// Whether this control projects rows or items from its subtree.
     pub(super) fn is_collection(self) -> bool {
-        self.is_choice()
-            || matches!(
-                self,
-                Self::TreeView | Self::Toolbar | Self::DataGrid | Self::ListView
-            )
+        matches!(self, Self::TreeView | Self::DataGrid | Self::ListView)
     }
 
     /// Whether changes inside this control's subtree are reconciled by the control itself
@@ -178,15 +158,14 @@ impl Control {
 
     /// Whether incremental sync routes subtree `Delta`s to this control.
     pub(super) fn accepts_delta(self) -> bool {
-        self.is_collection() && self != Self::Toolbar
+        self.is_collection()
     }
 
     fn theme(self) -> ControlTheme {
         match self {
-            Self::DatePicker | Self::TimePicker | Self::ComboBox => ControlTheme::Field,
+            Self::DatePicker | Self::TimePicker => ControlTheme::Field,
             // The explorer class also darkens the scroll view's scrollbar.
             Self::ScrollView
-            | Self::ListBox
             | Self::MenuButton
             | Self::FileButton
             | Self::FolderButton
@@ -199,11 +178,7 @@ impl Control {
 
     /// Controls filled like an input field rather than their container.
     fn is_field(self) -> bool {
-        self.is_edit()
-            || matches!(
-                self,
-                Self::ComboBox | Self::ListBox | Self::ListView | Self::DataGrid | Self::TreeView
-            )
+        self.is_edit() || matches!(self, Self::ListView | Self::DataGrid | Self::TreeView)
     }
 
     fn is_edit(self) -> bool {
@@ -221,26 +196,12 @@ impl Control {
     fn separate_label(self) -> bool {
         matches!(
             self,
-            Self::ListView
-                | Self::DataGrid
-                | Self::Tabs
-                | Self::TreeView
-                | Self::ListBox
-                | Self::ComboBox
-                | Self::DatePicker
-                | Self::TimePicker
+            Self::ListView | Self::DataGrid | Self::TreeView | Self::DatePicker | Self::TimePicker
         )
     }
 
     fn class(self) -> (u32, PCWSTR, u32) {
         match self {
-            Self::Toolbar => (
-                0,
-                TOOLBARCLASSNAMEW,
-                WS_TABSTOP
-                    | (CCS_NODIVIDER | CCS_NOPARENTALIGN | CCS_NORESIZE) as u32
-                    | (TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_WRAPABLE | TBSTYLE_TOOLTIPS),
-            ),
             Self::Text => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
             Self::Panel | Self::ScrollView | Self::SplitPane => (0, w!("STATIC"), 0),
             Self::MenuButton | Self::FileButton | Self::FolderButton => {
@@ -253,30 +214,11 @@ impl Control {
                 WS_TABSTOP | ES_AUTOHSCROLL as u32,
             ),
             Self::Image | Self::ShaderView => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
-            Self::ComboBox => (
-                0,
-                w!("COMBOBOX"),
-                WS_TABSTOP
-                    | WS_VSCROLL
-                    | (CBS_DROPDOWNLIST
-                        | CBS_NOINTEGRALHEIGHT
-                        | CBS_OWNERDRAWFIXED
-                        | CBS_HASSTRINGS) as u32,
-            ),
-            Self::ListBox => (
-                WS_EX_CLIENTEDGE,
-                w!("LISTBOX"),
-                WS_TABSTOP
-                    | WS_VSCROLL
-                    | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS)
-                        as u32,
-            ),
             Self::ListView | Self::DataGrid => (
                 WS_EX_CLIENTEDGE,
                 w!("SysListView32"),
                 WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
             ),
-            Self::Tabs => (0, WC_TABCONTROLW, WS_TABSTOP | WS_CLIPSIBLINGS),
             Self::TreeView => (
                 WS_EX_CLIENTEDGE,
                 WC_TREEVIEWW,
@@ -311,14 +253,10 @@ struct View {
     scene: Option<crate::scene::SceneHandle>,
     scroll_view: Option<ScrollView>,
     split_pane: Option<SplitPane>,
-    choices: Choices,
     tree: TreeProjection,
-    tab_owner: Option<Key>,
-    combo_position: Option<(HWND, i32, i32, i32, i32)>,
     list_view: Option<ListView>,
     grid: Option<Box<dyn MountedGrid>>,
     input_attached: bool,
-    toolbar: Option<Toolbar>,
     button_icon: ButtonIcon,
     /// The (fill, text, dark) colors last applied to the native control.
     colors: Option<(u32, u32, bool)>,
@@ -500,9 +438,6 @@ impl View {
                 )
             }
         };
-        if matches!(kind, Control::ListBox | Control::ComboBox) {
-            theme::owner_draw_heights(handle, font, kind == Control::ComboBox);
-        }
         if kind == Control::TreeView {
             // SAFETY: Configure wide notifications before inserting any items.
             unsafe { SendMessageW(handle, CCM_SETUNICODEFORMAT, 1, 0) };
@@ -526,10 +461,6 @@ impl View {
         } else {
             None
         };
-        let toolbar = (kind == Control::Toolbar).then(|| {
-            Toolbar::initialize(handle);
-            Toolbar::default()
-        });
         let mount_parts = || -> Result<_> {
             let picture = (kind == Control::Image)
                 .then(|| Picture::new(handle))
@@ -567,14 +498,10 @@ impl View {
             scene,
             scroll_view,
             split_pane,
-            choices: Choices::default(),
             tree: TreeProjection::default(),
-            tab_owner: None,
-            combo_position: None,
             list_view,
             input_attached: false,
             grid,
-            toolbar,
             button_icon: ButtonIcon::default(),
             colors: None,
             chrome: (null_mut(), 0),
@@ -585,7 +512,7 @@ impl View {
             collection_synced: None,
             tail: null_mut(),
         };
-        if kind.is_field() || matches!(kind, Control::FileDropTarget | Control::Tabs) {
+        if kind.is_field() || kind == Control::FileDropTarget {
             theme::attach_painter(handle);
         }
         if let Some(mode) = kind.civil() {
@@ -618,7 +545,6 @@ impl View {
             }
         }
         self.parent = parent;
-        self.combo_position = None;
     }
 
     /// Hide the control and the windows that go with it: collect the
@@ -653,13 +579,6 @@ impl View {
             civil.font(font);
         }
         native::set_font(self.handle, font, false);
-        if self.kind == Control::Toolbar {
-            // SAFETY: The toolbar HWND is live on this thread.
-            unsafe { SendMessageW(self.handle, TB_AUTOSIZE, 0, 0) };
-        }
-        if matches!(self.kind, Control::ListBox | Control::ComboBox) {
-            theme::owner_draw_heights(self.handle, font, self.kind == Control::ComboBox);
-        }
         if self.kind == Control::TreeView {
             set_tree_row_height(self.handle, font);
         }
@@ -727,10 +646,7 @@ impl View {
         desired: Props,
         native_dirty: bool,
     ) -> Result<()> {
-        if self.civil_edit.is_none()
-            && !matches!(self.kind, Control::ListBox | Control::ComboBox)
-            && self.props.caption != desired.caption
-        {
+        if self.civil_edit.is_none() && self.props.caption != desired.caption {
             if self.kind.is_button_class() {
                 set_text(self.handle, &escape_mnemonic(&desired.caption));
             } else {
@@ -896,8 +812,6 @@ pub(crate) struct Surface {
     poll_views: BTreeSet<Key>,
     /// Mounted data-grid views, for O(G) automation/scroll/keyboard dispatch.
     grid_views: BTreeSet<Key>,
-    /// Mounted combo-box views, for O(C) scroll tracking.
-    combo_views: BTreeSet<Key>,
     /// Mounted buttons marked `window-default`, for O(1) lookup and uniqueness checks.
     default_buttons: BTreeSet<Key>,
     /// Lightweight per-window native tooltip host.
@@ -980,7 +894,6 @@ impl Surface {
             handles: BTreeMap::new(),
             poll_views: BTreeSet::new(),
             grid_views: BTreeSet::new(),
-            combo_views: BTreeSet::new(),
             default_buttons: BTreeSet::new(),
             tooltips,
             ole_drop: None,
@@ -1077,17 +990,6 @@ impl Surface {
     pub(crate) fn key(&self, handle: HWND) -> Option<Key> {
         let addr = handle as usize;
         self.handles.get(&addr).copied()
-    }
-
-    pub(crate) fn choice_event(
-        &mut self,
-        key: Key,
-        child: HWND,
-        notification: u32,
-    ) -> Option<String> {
-        let view = self.views.get_mut(&key)?;
-        view.choices
-            .changed(view.handle, view.kind, child, notification)
     }
 
     /// The column a list view or data grid shows a sort arrow on, and
@@ -1224,23 +1126,6 @@ impl Surface {
 
     pub(crate) fn kind(&self, key: Key) -> Control {
         self.views[&key].kind
-    }
-
-    pub(crate) fn toolbar(&self, handle: HWND) -> Option<&Toolbar> {
-        let key = self.key(handle)?;
-        self.views.get(&key)?.toolbar.as_ref()
-    }
-
-    pub(crate) fn toolbar_command(&self, node: Key) -> Option<(HWND, u16)> {
-        self.views
-            .values()
-            .find_map(|view| Some((view.handle, view.toolbar.as_ref()?.id(node)?)))
-    }
-
-    pub(crate) fn toolbar_tooltip(&self, command_id: u16) -> Option<&str> {
-        self.views
-            .values()
-            .find_map(|view| view.toolbar.as_ref()?.tooltip(command_id))
     }
 
     /// Compute the screen anchor directly beneath a `Ui.menu_button` and whether
@@ -1538,18 +1423,6 @@ impl Surface {
         Ok(())
     }
 
-    pub(crate) fn restore_controlled_value(&mut self, key: Key) -> Result<()> {
-        let Some(view) = self.views.get_mut(&key) else {
-            return Ok(());
-        };
-        match view.kind {
-            kind if kind.is_choice() => view.choices.restore(view.handle, kind),
-            Control::TreeView => view.tree.restore(view.handle)?,
-            _ => {}
-        }
-        Ok(())
-    }
-
     pub(crate) fn calendar_origin(
         &self,
         button: HWND,
@@ -1812,7 +1685,7 @@ impl Surface {
             .as_ref()
             .map_or_else(|| fonts.get(FontRole::Body), AppFonts::body);
         let icon_16 = fonts.icon(16);
-        for (&key, view) in &mut self.views {
+        for view in self.views.values_mut() {
             if view.kind == Control::Text {
                 let caption = view.props.caption.clone();
                 view.rebuild_text_font(
@@ -1828,9 +1701,6 @@ impl Surface {
             if let Some(grid) = &view.grid {
                 grid.font(font);
             }
-            if let Some(toolbar) = &mut view.toolbar {
-                toolbar.sync(view.handle, tree, key, &self.assets, dpi, icon_16)?;
-            }
             if view.kind.is_push_button() {
                 view.button_icon.sync(
                     view.handle,
@@ -1839,10 +1709,6 @@ impl Surface {
                     dpi,
                     icon_16,
                 );
-            }
-            if view.kind == Control::Tabs {
-                view.choices
-                    .sync_tab_metrics(view.handle, &self.assets, dpi, icon_16);
             }
             if view.kind == Control::TreeView {
                 view.tree.refresh_icons(
@@ -1952,7 +1818,6 @@ impl Surface {
         self.handles.clear();
         self.poll_views.clear();
         self.grid_views.clear();
-        self.combo_views.clear();
         self.default_buttons.clear();
         self.status = None;
     }

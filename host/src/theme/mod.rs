@@ -9,7 +9,7 @@
 use crate::controls::list_view::{CellStyle, TableStyles};
 use crate::style::native::{
     ButtonFace, ButtonPalette, Canvas, DropTargetColors, FieldColors, HeaderColors, ListColors,
-    Palette, Selection, TabColors, buffered, draw_tabular_text,
+    Palette, Selection, buffered, draw_tabular_text,
 };
 use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,17 +45,13 @@ mod props;
 mod uxtheme;
 
 pub(crate) use brushes::Brushes;
-pub(crate) use paint::{
-    attach_header, attach_painter, ctl_color, custom_draw, draw_item, erase, owner_draw_heights,
-    tab_badge_fillers, tab_item_label, tab_item_text,
-};
+pub(crate) use paint::{attach_header, attach_painter, ctl_color, custom_draw, erase};
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
-    DropTargetConfig, TabStyleConfig, clear_props, set_button, set_button_glyph, set_colors,
-    set_drop_target, set_drop_target_active, set_field_colors, set_field_invalid, set_header,
-    set_list_colors, set_list_styles, set_list_tabular, set_menu_chevron, set_selection,
-    set_tab_badges, set_tab_glyphs, set_tab_style, set_toolbar_glyphs, set_tree_glyphs,
+    DropTargetConfig, clear_props, set_button, set_button_glyph, set_colors, set_drop_target,
+    set_drop_target_active, set_field_colors, set_field_invalid, set_header, set_list_colors,
+    set_list_styles, set_list_tabular, set_menu_chevron, set_selection, set_tree_glyphs,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
 
@@ -170,108 +166,6 @@ mod tests {
                 None
             );
 
-            // Toolbar custom draw: light mode draws hover/pressed pills & separators.
-            let toolbar = crate::win32::child(
-                window.0,
-                null_mut(),
-                0,
-                TOOLBARCLASSNAMEW,
-                WS_VISIBLE
-                    | (CCS_NODIVIDER | CCS_NOPARENTALIGN | CCS_NORESIZE) as u32
-                    | (TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_WRAPABLE),
-            )
-            .unwrap();
-            crate::controls::toolbar::Toolbar::initialize(toolbar);
-            let text = wide("Open & Run");
-            let mut btn = TBBUTTON {
-                iBitmap: I_IMAGENONE,
-                idCommand: 10,
-                fsState: TBSTATE_ENABLED as u8,
-                fsStyle: (BTNS_BUTTON | BTNS_AUTOSIZE | BTNS_SHOWTEXT | BTNS_NOPREFIX) as u8,
-                iString: text.as_ptr() as isize,
-                ..TBBUTTON::default()
-            };
-            SendMessageW(
-                toolbar,
-                TB_INSERTBUTTONW,
-                0,
-                (&mut btn as *mut TBBUTTON) as LPARAM,
-            );
-            let mut sep = TBBUTTON {
-                iBitmap: 0,
-                idCommand: 11,
-                fsState: 0,
-                fsStyle: BTNS_SEP as u8,
-                iString: -1,
-                ..TBBUTTON::default()
-            };
-            SendMessageW(
-                toolbar,
-                TB_INSERTBUTTONW,
-                1,
-                (&mut sep as *mut TBBUTTON) as LPARAM,
-            );
-
-            set_colors(toolbar, brush, bg, fg, false, false, false, false);
-            let mut tb_pre = NMCUSTOMDRAW::default();
-            tb_pre.hdr.hwndFrom = toolbar;
-            tb_pre.hdr.code = NM_CUSTOMDRAW;
-            tb_pre.dwDrawStage = CDDS_PREPAINT;
-            tb_pre.hdc = dc;
-            tb_pre.rc = rect;
-            assert_eq!(
-                custom_draw(std::ptr::from_mut(&mut tb_pre) as LPARAM),
-                Some(CDRF_NOTIFYITEMDRAW as LRESULT)
-            );
-
-            // Hot toolbar button paints rounded pill fill distinct from rest background.
-            let mut tb_hot = NMCUSTOMDRAW::default();
-            tb_hot.hdr.hwndFrom = toolbar;
-            tb_hot.hdr.code = NM_CUSTOMDRAW;
-            tb_hot.dwDrawStage = CDDS_ITEMPREPAINT;
-            tb_hot.dwItemSpec = 10;
-            tb_hot.uItemState = CDIS_HOT;
-            tb_hot.hdc = dc;
-            tb_hot.rc = RECT {
-                left: 0,
-                top: 0,
-                right: 90,
-                bottom: 28,
-            };
-            assert_eq!(
-                custom_draw(std::ptr::from_mut(&mut tb_hot) as LPARAM),
-                Some(CDRF_SKIPDEFAULT as LRESULT)
-            );
-            assert_eq!(GetPixel(dc, 0, 0), bg);
-            assert_ne!(GetPixel(dc, 6, 3), bg);
-
-            // Separator paints centered 1px vertical divider.
-            let mut tb_sep = NMCUSTOMDRAW::default();
-            tb_sep.hdr.hwndFrom = toolbar;
-            tb_sep.hdr.code = NM_CUSTOMDRAW;
-            tb_sep.dwDrawStage = CDDS_ITEMPREPAINT;
-            tb_sep.dwItemSpec = 11;
-            tb_sep.hdc = dc;
-            tb_sep.rc = RECT {
-                left: 90,
-                top: 0,
-                right: 98,
-                bottom: 28,
-            };
-            assert_eq!(
-                custom_draw(std::ptr::from_mut(&mut tb_sep) as LPARAM),
-                Some(CDRF_SKIPDEFAULT as LRESULT)
-            );
-            assert_eq!(GetPixel(dc, 94, 0), bg);
-            assert_ne!(GetPixel(dc, 94, 14), bg);
-
-            // High Contrast toolbar returns CDRF_DODEFAULT (native).
-            set_colors(toolbar, brush, bg, fg, false, false, true, false);
-            assert_eq!(
-                custom_draw(std::ptr::from_mut(&mut tb_pre) as LPARAM),
-                Some(CDRF_DODEFAULT as LRESULT)
-            );
-
             SelectObject(dc, previous);
             crate::native::delete_object(bitmap);
             DeleteDC(dc);
@@ -323,370 +217,6 @@ mod tests {
             DeleteDC(memory);
             ReleaseDC(null_mut(), screen);
             (width, height, pixels, work)
-        }
-    }
-
-    #[test]
-    fn fluent_tabs_paint_underline_segmented_hover_and_badges_without_gdi_leaks() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        const ACCENT_RGB: u32 = 0x00d7_7800; // RGB(0, 120, 215) in COLORREF
-        for appearance in [
-            "light;0,120,215;system;system",
-            "dark;0,120,215;system;system",
-        ] {
-            let mut host = TestHost::mount(appearance, |c| {
-                c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-tabs")
-                    .attr(10, "label", Some("Sections"))
-                    .attr(10, "tab-style", Some("underline"))
-                    .attr(10, "selected", Some("t0"))
-                    .element(11, 10, 0, "ui-choice")
-                    .attr(11, "key", Some("t0"))
-                    .attr(11, "label", Some("Files"))
-                    .attr(11, "badge", Some("12"))
-                    .element(12, 10, 0, "ui-choice")
-                    .attr(12, "key", Some("t1"))
-                    .attr(12, "label", Some("Settings"))
-                    .element(13, 10, 0, "ui-tab-panel");
-            });
-            let tab_key = host.tree.key(10).unwrap();
-            let hwnd = host.surface().spec_handle(tab_key).unwrap();
-            let config = props::tab_style(hwnd).expect("fluent tab config in non-HC");
-            assert!(!config.segmented);
-
-            // Native TCITEMW holds the clean label (then only filler that makes
-            // room for the badge), never the badge text.
-            let mut buf = [0u16; 64];
-            let mut item = TCITEMW {
-                mask: TCIF_TEXT,
-                pszText: buf.as_mut_ptr(),
-                cchTextMax: buf.len() as i32,
-                ..TCITEMW::default()
-            };
-            // SAFETY: Live tab control on this thread.
-            unsafe { SendMessageW(hwnd, TCM_GETITEMW, 0, (&mut item as *mut TCITEMW) as LPARAM) };
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            assert_eq!(
-                String::from_utf16_lossy(tab_item_label(&buf[..len])),
-                "Files"
-            );
-
-            // Underline paint includes the accent indicator bar and badge fill, with zero GDI allocations.
-            let (width, height, underline_pixels, work) = capture_control(hwnd);
-            assert!(width > 40 && height > 20);
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(
-                underline_pixels.contains(&config.colors.accent)
-                    || underline_pixels.contains(&ACCENT_RGB),
-                "expected underline accent indicator pixels for {appearance}"
-            );
-            assert!(
-                underline_pixels.contains(&config.colors.active_badge_fill),
-                "expected active badge pill pixels for {appearance}"
-            );
-
-            // Hovering the second tab updates hover state and changes painted pixels; leaving clears it.
-            let mut second_rect = RECT::default();
-            // SAFETY: Live tab control on this thread.
-            unsafe {
-                assert_ne!(
-                    SendMessageW(
-                        hwnd,
-                        TCM_GETITEMRECT,
-                        1,
-                        (&mut second_rect as *mut RECT) as LPARAM,
-                    ),
-                    0
-                );
-                let mx = (second_rect.left + second_rect.right) / 2;
-                let my = (second_rect.top + second_rect.bottom) / 2;
-                let lp = ((my as u32 & 0xffff) << 16) | (mx as u32 & 0xffff);
-                SendMessageW(hwnd, WM_MOUSEMOVE, 0, lp as LPARAM);
-            }
-            assert_eq!(props::tab_hover(hwnd), 1);
-            let (_, _, hovered_pixels, _) = capture_control(hwnd);
-            assert_ne!(
-                hovered_pixels, underline_pixels,
-                "hover highlight should change rendered tab strip pixels"
-            );
-            // SAFETY: Live tab control on this thread.
-            unsafe { SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0) };
-            assert_eq!(props::tab_hover(hwnd), -1);
-
-            // Switching to segmented style paints the segmented tray and elevated active pill.
-            host.apply(|c| {
-                c.attr(10, "tab-style", Some("segmented"));
-            });
-            let seg_config = props::tab_style(hwnd).expect("segmented config");
-            assert!(seg_config.segmented);
-            let (_, _, segmented_pixels, work) = capture_control(hwnd);
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert_ne!(
-                segmented_pixels, underline_pixels,
-                "segmented style must differ visually from underline style"
-            );
-            assert!(
-                segmented_pixels.contains(&seg_config.colors.active_fill),
-                "expected segmented elevated active pill fill for {appearance}"
-            );
-        }
-    }
-
-    #[test]
-    fn fluent_tab_items_make_room_for_badges_without_ellipsizing_labels() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        // Every label paints at its full width, and its badge fits inside the
-        // item beside it.
-        let assert_unclipped = |hwnd: HWND, case: &str| {
-            // SAFETY: Live tab control on this thread.
-            let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
-            let inset = crate::layout::scale(dpi, paint::TAB_CONTENT_INSET);
-            let tabs = paint::fluent_tab_layout(hwnd);
-            assert_eq!(tabs.len(), 3, "{case}");
-            for (index, (rect, label_w, label, badge)) in tabs.into_iter().enumerate() {
-                assert!(label_w > 0, "{case}: tab {index} label measured");
-                assert_eq!(
-                    label.right - label.left,
-                    label_w,
-                    "{case}: tab {index} label ellipsized in a {}px item",
-                    rect.right - rect.left
-                );
-                if let Some(badge) = badge {
-                    assert!(
-                        badge.left >= label.right && badge.right <= rect.right - inset,
-                        "{case}: tab {index} badge {}..{} must follow label ..{} inside ..{}",
-                        badge.left,
-                        badge.right,
-                        label.right,
-                        rect.right - inset
-                    );
-                }
-            }
-        };
-        let item_width = |hwnd: HWND, index: usize| {
-            let mut rect = RECT::default();
-            // SAFETY: Live tab control on this thread.
-            unsafe {
-                SendMessageW(
-                    hwnd,
-                    TCM_GETITEMRECT,
-                    index,
-                    (&mut rect as *mut RECT) as LPARAM,
-                )
-            };
-            rect.right - rect.left
-        };
-
-        for style in ["underline", "segmented"] {
-            let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
-                c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-tabs")
-                    .attr(10, "label", Some("Sections"))
-                    .attr(10, "tab-style", Some(style))
-                    .attr(10, "selected", Some("t0"))
-                    .element(11, 10, 0, "ui-choice")
-                    .attr(11, "key", Some("t0"))
-                    .attr(11, "label", Some("Files & Templates"))
-                    .attr(11, "badge", Some("3"))
-                    .element(12, 10, 0, "ui-choice")
-                    .attr(12, "key", Some("t1"))
-                    .attr(12, "label", Some("Clean up"))
-                    .attr(12, "badge", Some("38"))
-                    .element(14, 10, 0, "ui-choice")
-                    .attr(14, "key", Some("t2"))
-                    .attr(14, "label", Some("Settings"))
-                    .element(13, 10, 0, "ui-tab-panel");
-            });
-            let hwnd = host
-                .surface()
-                .spec_handle(host.tree.key(10).unwrap())
-                .unwrap();
-            assert_unclipped(hwnd, &format!("{style} initial badges"));
-
-            // A wider badge widens only its own tab; the others keep their
-            // widths, so the room never pushes later tabs off the strip.
-            let before = item_width(hwnd, 0);
-            let others = (item_width(hwnd, 1), item_width(hwnd, 2));
-            host.apply(|c| {
-                c.attr(11, "badge", Some("38 new"));
-            });
-            assert_unclipped(hwnd, &format!("{style} wider badge"));
-            assert!(
-                item_width(hwnd, 0) > before,
-                "{style}: a wider badge must widen its tab"
-            );
-            assert_eq!(
-                (item_width(hwnd, 1), item_width(hwnd, 2)),
-                others,
-                "{style}: other tabs keep their widths"
-            );
-
-            // Dropping every badge gives the room back; a tab that never had
-            // a badge kept its plain width (label plus base padding) all along.
-            host.apply(|c| {
-                c.attr(11, "badge", None).attr(12, "badge", None);
-            });
-            assert_unclipped(hwnd, &format!("{style} no badges"));
-            assert!(
-                item_width(hwnd, 0) < before && item_width(hwnd, 1) < others.0,
-                "{style}: removing badges must narrow their tabs"
-            );
-            assert_eq!(
-                item_width(hwnd, 2),
-                others.1,
-                "{style}: a tab without a badge never widens"
-            );
-
-            // Badges that arrive after the strip was laid out (counts that
-            // load later) re-measure it too.
-            host.apply(|c| {
-                c.attr(11, "badge", Some("3")).attr(12, "badge", Some("38"));
-            });
-            assert_unclipped(hwnd, &format!("{style} late badges"));
-        }
-    }
-
-    #[test]
-    fn tab_items_expose_plain_names_and_badges_to_assistive_technology() {
-        use crate::test_host::{CONTENT, TestHost};
-        use windows::Win32::System::Variant::VARIANT;
-        use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
-        use windows::core::Interface;
-
-        let _apartment = crate::accessibility::enter_apartment().unwrap();
-        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
-            c.element(3, CONTENT, 0, "ui-vstack")
-                .element(10, 3, 0, "ui-tabs")
-                .attr(10, "label", Some("Sample pages"))
-                .attr(10, "selected", Some("recent"))
-                .element(11, 10, 0, "ui-choice")
-                .attr(11, "key", Some("recent"))
-                .attr(11, "label", Some("Recent"))
-                .element(12, 10, 0, "ui-choice")
-                .attr(12, "key", Some("components"))
-                .attr(12, "label", Some("Components & parts"))
-                .attr(12, "badge", Some("New"))
-                .element(13, 10, 0, "ui-tab-panel");
-        });
-        let hwnd = host
-            .surface()
-            .spec_handle(host.tree.key(10).unwrap())
-            .unwrap();
-        // The native item text carries filler that makes room for the badge.
-        assert_eq!(paint::fluent_tab_layout(hwnd).len(), 2);
-        let accessible = || -> IAccessible {
-            let mut object: *mut std::ffi::c_void = null_mut();
-            // SAFETY: Live tab control on this thread; oleacc returns an
-            // owned IAccessible reference in `object`.
-            unsafe {
-                AccessibleObjectFromWindow(
-                    windows::Win32::Foundation::HWND(hwnd),
-                    OBJID_CLIENT as u32,
-                    &IAccessible::IID,
-                    &mut object,
-                )
-                .unwrap();
-                IAccessible::from_raw(object)
-            }
-        };
-        let read = |child: i32| {
-            let accessible = accessible();
-            let child = VARIANT::from(child);
-            // SAFETY: Plain MSAA property reads on this thread.
-            unsafe {
-                (
-                    accessible.get_accName(&child).unwrap().to_string(),
-                    accessible
-                        .get_accDescription(&child)
-                        .map(|text| text.to_string())
-                        .unwrap_or_default(),
-                )
-            }
-        };
-        assert_eq!(read(1), ("Recent".to_owned(), String::new()));
-        assert_eq!(read(2), ("Components & parts".to_owned(), "New".to_owned()));
-
-        // Badge and label changes follow; a removed badge leaves no description.
-        host.apply(|c| {
-            c.attr(12, "badge", None)
-                .attr(12, "label", Some("Components"));
-        });
-        assert_eq!(read(2), ("Components".to_owned(), String::new()));
-    }
-
-    #[test]
-    fn fluent_tab_overflow_scroller_paints_fluent_chevrons_on_the_strip() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        for appearance in [
-            "light;0,120,215;system;system",
-            "dark;0,120,215;system;system",
-        ] {
-            let mut host = TestHost::mount(appearance, |c| {
-                c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-tabs")
-                    .attr(10, "label", Some("Sections"))
-                    .attr(10, "selected", Some("t0"));
-                for i in 0..12u32 {
-                    c.element(20 + i, 10, 0, "ui-choice")
-                        .attr(20 + i, "key", Some(&format!("t{i}")))
-                        .attr(20 + i, "label", Some(&format!("Section number {i}")));
-                }
-                c.element(13, 10, 0, "ui-tab-panel");
-            });
-            host.show();
-            let tab = host
-                .surface()
-                .spec_handle(host.tree.key(10).unwrap())
-                .unwrap();
-            let scroller = paint::tab_scroller_for_test(tab).expect("the strip overflows");
-            let colors = props::colors(tab).unwrap();
-            let config = props::tab_style(tab).unwrap();
-            let chevrons = |pixels: &[u32]| {
-                (
-                    pixels.contains(&config.colors.text),
-                    pixels.iter().filter(|&&p| p == colors.background).count() * 2 > pixels.len(),
-                )
-            };
-
-            // At the start only the right chevron is live (text colour); the
-            // scroller sits on the strip's own background, not button face.
-            let (_, _, pixels, work) = capture_control(scroller);
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert_eq!(chevrons(&pixels), (true, true), "{appearance} at start");
-
-            // Selecting the last tab scrolls it into view.
-            host.apply(|c| {
-                c.attr(10, "selected", Some("t11"));
-            });
-            host.pump();
-            let mut last = RECT::default();
-            let mut client = RECT::default();
-            let mut bounds = RECT::default();
-            // SAFETY: Live tab control and scroller on this thread.
-            unsafe {
-                SendMessageW(tab, TCM_GETITEMRECT, 11, (&mut last as *mut RECT) as LPARAM);
-                GetClientRect(tab, &mut client);
-                GetWindowRect(scroller, &mut bounds);
-                MapWindowPoints(null_mut(), tab, (&mut bounds as *mut RECT).cast(), 2);
-            }
-            assert!(
-                last.left >= client.left && last.right <= bounds.left,
-                "{appearance}: the selected last tab is fully visible beside the scroller"
-            );
-            let (_, _, pixels, _) = capture_control(scroller);
-            assert_eq!(chevrons(&pixels), (true, true), "{appearance} at end");
         }
     }
 
@@ -769,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn vector_glyphs_paint_on_buttons_toolbars_and_tabs_without_gdi_leaks() {
+    fn vector_glyphs_paint_on_buttons_without_gdi_leaks() {
         use crate::style::{Appearance, ButtonEmphasis, native::Fonts};
         use crate::test_host::{CONTENT, TestHost};
 
@@ -778,40 +308,12 @@ mod tests {
                 .element(10, 3, 0, "ui-file-button")
                 .attr(10, "emphasis", Some("critical"))
                 .attr(10, "command-icon", Some("glyph:E74D"))
-                .text(11, 10, 0, "Delete")
-                .element(20, 3, 0, "ui-toolbar")
-                .attr(20, "label", Some("Actions"))
-                .element(21, 20, 0, "ui-toolbar-button")
-                .attr(21, "command-key", Some("save"))
-                .attr(21, "command-icon", Some("glyph:E74E"))
-                .text(22, 21, 0, "Save")
-                .element(30, 3, 0, "ui-tabs")
-                .attr(30, "label", Some("Views"))
-                .attr(30, "tab-style", Some("underline"))
-                .attr(30, "selected", Some("home"))
-                .element(31, 30, 0, "ui-choice")
-                .attr(31, "key", Some("home"))
-                .attr(31, "label", Some("Home"))
-                .attr(31, "command-icon", Some("glyph:E80F"))
-                .element(32, 30, 0, "ui-choice")
-                .attr(32, "key", Some("settings"))
-                .attr(32, "label", Some("Settings"))
-                .attr(32, "command-icon", Some("glyph:E713"))
-                .element(33, 30, 0, "ui-tab-panel");
+                .text(11, 10, 0, "Delete");
         });
 
         let btn_hwnd = host.handle(10);
-        let tb_hwnd = host.handle(20);
-        let tab_hwnd = host.handle(30);
 
-        // Tab with vector glyph paints with zero GDI allocations.
-        let (_, _, _, work) = capture_control(tab_hwnd);
-        work.at_most(&[
-            (crate::work::Op::CreateBrush, 0),
-            (crate::work::Op::DeleteObject, 0),
-        ]);
-
-        // Push button (Critical + Disabled + High Contrast) and toolbar button custom draw with 0 GDI leaks.
+        // Push button (Critical + Disabled + High Contrast) custom draw with 0 GDI leaks.
         let appearance = Appearance::parse("light;0,120,215;system;system").unwrap();
         let palette = Palette::new(&appearance, host.window());
         let fonts = Fonts::new(96, 1.0).unwrap();
@@ -850,23 +352,12 @@ mod tests {
                     );
                 }
 
-                // Restore Critical button palette and paint toolbar item.
+                // Restore Critical button palette.
                 set_button(
                     btn_hwnd,
                     palette.button(0x00ff_ffff, ButtonEmphasis::Critical, false),
                     palette.disabled_button(0x00ff_ffff),
                     false,
-                );
-                let mut tb = NMCUSTOMDRAW::default();
-                tb.hdr.hwndFrom = tb_hwnd;
-                tb.hdr.code = NM_CUSTOMDRAW;
-                tb.dwDrawStage = CDDS_ITEMPREPAINT;
-                tb.dwItemSpec = 1;
-                tb.hdc = dc;
-                tb.rc = rect;
-                assert_eq!(
-                    custom_draw(std::ptr::from_mut(&mut tb) as LPARAM),
-                    Some(CDRF_SKIPDEFAULT as LRESULT)
                 );
             });
             work.at_most(&[
@@ -1028,131 +519,6 @@ mod tests {
             // SAFETY: Live edit control on this thread.
             unsafe { SendMessageW(edit, WM_MOUSELEAVE, 0, 0) };
             assert!(!props::field_hovered(edit));
-        }
-    }
-
-    #[test]
-    fn fluent_combo_box_and_list_box_paint_pills_chevron_hover_and_zero_gdi_leaks() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        for appearance in [
-            "light;0,120,215;system;system",
-            "dark;0,120,215;system;system",
-        ] {
-            let host = TestHost::mount(appearance, |c| {
-                c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-combo-box")
-                    .attr(10, "label", Some("Role"))
-                    .attr(10, "selected", Some("a"))
-                    .element(11, 10, 0, "ui-choice")
-                    .attr(11, "key", Some("a"))
-                    .attr(11, "label", Some("Admin"))
-                    .element(12, 10, 0, "ui-choice")
-                    .attr(12, "key", Some("b"))
-                    .attr(12, "label", Some("Editor"))
-                    .element(20, 3, 0, "ui-list-box")
-                    .attr(20, "label", Some("Items"))
-                    .attr(20, "selected", Some("x"))
-                    .element(21, 20, 0, "ui-choice")
-                    .attr(21, "key", Some("x"))
-                    .attr(21, "label", Some("First"))
-                    .element(22, 20, 0, "ui-choice")
-                    .attr(22, "key", Some("y"))
-                    .attr(22, "label", Some("Second"));
-            });
-            let combo = host.handle(10);
-            let listbox = host.handle(20);
-            let combo_fc = props::field_colors(combo).expect("combo field colors");
-            let list_fc = props::field_colors(listbox).expect("list box field colors");
-
-            // Generous Fluent row padding on ListBox.
-            // SAFETY: Live ListBox on this thread.
-            let row_h = unsafe { SendMessageW(listbox, LB_GETITEMHEIGHT, 0, 0) };
-            assert!(
-                row_h >= 24,
-                "expected Fluent padded row height, got {row_h}"
-            );
-
-            // Closed ComboBox paints rounded fill + border + chevron with zero GDI leaks.
-            let (_, _, combo_rest, work) = capture_control(combo);
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(combo_rest.contains(&combo_fc.fill));
-            assert!(combo_rest.contains(&combo_fc.border));
-
-            // Hovering ComboBox changes rendered pixels.
-            // SAFETY: Live ComboBox on this thread.
-            unsafe { SendMessageW(combo, WM_MOUSEMOVE, 0, 0) };
-            let (_, _, combo_hover, _) = capture_control(combo);
-            assert_ne!(combo_rest, combo_hover);
-            // SAFETY: Live ComboBox on this thread.
-            unsafe { SendMessageW(combo, WM_MOUSELEAVE, 0, 0) };
-
-            // ComboBox dropdown row draw_item paints rounded selection pill + accent bar.
-            let row_rect = RECT {
-                left: 0,
-                top: 0,
-                right: 180,
-                bottom: 28,
-            };
-            let (combo_row_pixels, work) = capture_dib(180, 28, |dc| {
-                let mut item = DRAWITEMSTRUCT {
-                    CtlType: ODT_COMBOBOX,
-                    hwndItem: combo,
-                    itemID: 0,
-                    itemState: ODS_SELECTED,
-                    hDC: dc,
-                    rcItem: row_rect,
-                    ..DRAWITEMSTRUCT::default()
-                };
-                assert_eq!(draw_item(std::ptr::from_mut(&mut item) as LPARAM), Some(1));
-            });
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(combo_row_pixels.contains(&combo_fc.selected_fill));
-            assert!(combo_row_pixels.contains(&combo_fc.accent));
-
-            // ListBox hover + selected draw_item paints rounded hover & selection pills.
-            let _ = props::update_field_hovered_item(listbox, Some(1));
-            let (lb_hover_pixels, work) = capture_dib(180, 28, |dc| {
-                let mut item = DRAWITEMSTRUCT {
-                    CtlType: ODT_LISTBOX,
-                    hwndItem: listbox,
-                    itemID: 1,
-                    itemState: 0,
-                    hDC: dc,
-                    rcItem: row_rect,
-                    ..DRAWITEMSTRUCT::default()
-                };
-                assert_eq!(draw_item(std::ptr::from_mut(&mut item) as LPARAM), Some(1));
-            });
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(lb_hover_pixels.contains(&list_fc.hover_row));
-
-            let (lb_sel_pixels, work) = capture_dib(180, 28, |dc| {
-                let mut item = DRAWITEMSTRUCT {
-                    CtlType: ODT_LISTBOX,
-                    hwndItem: listbox,
-                    itemID: 0,
-                    itemState: ODS_SELECTED,
-                    hDC: dc,
-                    rcItem: row_rect,
-                    ..DRAWITEMSTRUCT::default()
-                };
-                assert_eq!(draw_item(std::ptr::from_mut(&mut item) as LPARAM), Some(1));
-            });
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(lb_sel_pixels.contains(&list_fc.accent));
         }
     }
 
@@ -1465,18 +831,18 @@ mod tests {
         motion::set_enabled_for_test(Some(true));
         motion::set_clock_for_test(Some(1000));
 
-        assert_eq!(motion::span(ctrl, 0.0, 10.0, false), (0.0, 10.0));
+        assert_eq!(motion::color(ctrl, 0x0000_0000, false), 0x0000_0000);
         assert!(!motion::is_animating(ctrl));
 
-        let start_val = motion::span(ctrl, 100.0, 110.0, false);
-        assert_eq!(start_val, (0.0, 10.0));
+        let start_val = motion::color(ctrl, 0x00ff_ff00, false);
+        assert_eq!(start_val, 0x0000_0000);
         assert!(motion::is_animating(ctrl));
 
         motion::set_clock_for_test(Some(1060));
-        let (mid_l, mid_r) = motion::span(ctrl, 100.0, 110.0, false);
+        let mid = motion::color(ctrl, 0x00ff_ff00, false);
         assert!(
-            mid_l > 50.0 && mid_l < 100.0 && mid_r > 60.0 && mid_r < 110.0,
-            "expected eased mid value, got ({mid_l}, {mid_r})"
+            mid != 0x0000_0000 && mid != 0x00ff_ff00,
+            "expected eased mid color, got {mid:#08x}"
         );
         assert!(motion::is_animating(ctrl));
 
@@ -1484,16 +850,16 @@ mod tests {
         // SAFETY: Dispatch our motion WM_TIMER to trigger completion auto-kill.
         unsafe { SendMessageW(ctrl, WM_TIMER, motion::MOTION_TIMER_ID, 0) };
         assert!(!motion::is_animating(ctrl));
-        assert_eq!(motion::span(ctrl, 100.0, 110.0, false), (100.0, 110.0));
+        assert_eq!(motion::color(ctrl, 0x00ff_ff00, false), 0x00ff_ff00);
 
         // Spec mode strictly skips animation and snaps immediately.
         crate::set_spec_active(true);
-        assert_eq!(motion::span(ctrl, 0.0, 10.0, false), (0.0, 10.0));
+        assert_eq!(motion::color(ctrl, 0x0010_2030, false), 0x0010_2030);
         assert!(!motion::is_animating(ctrl));
         crate::set_spec_active(false);
 
         // High Contrast strictly skips animation and snaps immediately.
-        assert_eq!(motion::span(ctrl, 100.0, 110.0, true), (100.0, 110.0));
+        assert_eq!(motion::color(ctrl, 0x00ff_ff00, true), 0x00ff_ff00);
         assert!(!motion::is_animating(ctrl));
 
         // SPI_GETCLIENTAREAANIMATION disabled strictly skips animation.
@@ -1504,8 +870,8 @@ mod tests {
         // Destroying the HWND cleans up active animations via WM_NCDESTROY.
         motion::set_enabled_for_test(Some(true));
         motion::set_clock_for_test(Some(2000));
-        let _ = motion::span(ctrl, 10.0, 50.0, false);
-        let _ = motion::span(ctrl, 60.0, 120.0, false);
+        let _ = motion::color(ctrl, 0x0010_2030, false);
+        let _ = motion::color(ctrl, 0x0040_5060, false);
         assert!(motion::is_animating(ctrl));
         assert!(motion::has_entry(ctrl));
         // SAFETY: Destroy the temporary child control on this thread.

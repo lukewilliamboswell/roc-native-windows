@@ -154,15 +154,6 @@ impl Surface {
         };
         native::scroll_children(self.window, 0, delta, &page);
         let moved = settle_far(self.window, delta, self.page_height);
-        for &key in &self.combo_views {
-            if let Some(placed) = self
-                .views
-                .get_mut(&key)
-                .and_then(|view| view.combo_position.as_mut())
-            {
-                placed.2 += delta;
-            }
-        }
         if !self.grid_views.is_empty() {
             let moved: HashSet<usize> = moved.into_iter().map(|hwnd| hwnd as usize).collect();
             for &key in &self.grid_views {
@@ -461,54 +452,30 @@ impl Surface {
             if let Some(shader) = &mut view.shader {
                 shader.set_size(item.width, control_height);
             }
-            if view.kind == Control::ComboBox {
-                let dropdown_height = control_height + scale(self.dpi, 200);
-                let placement = (after, x, control_y, item.width, dropdown_height);
-                // Repositioning an already laid-out combo can close its
-                // dropdown, so only restore its place in the order when
-                // another control moved around it.
-                if view.combo_position == Some(placement) {
-                    batch.order_after(view.handle, after);
-                } else {
-                    // `ComboBox` calls `UpdateWindow` synchronously inside
-                    // `WM_SIZE` when shown or resized; defer until `WM_PAINT`.
-                    native::defer_paint_in_hold(view.handle);
-                    batch.position(
-                        view.handle,
-                        after,
-                        x,
-                        control_y,
-                        item.width,
-                        dropdown_height,
-                    );
-                    view.combo_position = Some(placement);
-                }
-            } else {
-                // A grid's in-place editor paints over the grid, so it sits
-                // just above it in the sibling order and in the chain.
-                if let Some(editor) = view.grid.as_ref().and_then(|grid| grid.editor()) {
-                    batch.order_after(editor, after);
-                    after = editor;
-                }
-                // A list view resized while painting scrolls and repaints
-                // its rows inside the move, and one shown by the move fits
-                // its scroll bars and paints its frame inside it; held, it
-                // paints once after. Its columns are fitted to the client
-                // width it will have, not the one it shows while held.
-                if visible && (view.list_view.is_some() || view.grid.is_some()) {
-                    if !native::shown(view.handle) {
-                        native::hold_redraw_to_show(view.handle);
-                    } else if size_in_parent(view.handle) != (edit_width, control_height) {
-                        native::hold_redraw(view.handle);
-                    }
-                }
-                batch.position_visible(
-                    view.handle,
-                    after,
-                    [x, control_y, edit_width, control_height],
-                    visible,
-                );
+            // A grid's in-place editor paints over the grid, so it sits
+            // just above it in the sibling order and in the chain.
+            if let Some(editor) = view.grid.as_ref().and_then(|grid| grid.editor()) {
+                batch.order_after(editor, after);
+                after = editor;
             }
+            // A list view resized while painting scrolls and repaints
+            // its rows inside the move, and one shown by the move fits
+            // its scroll bars and paints its frame inside it; held, it
+            // paints once after. Its columns are fitted to the client
+            // width it will have, not the one it shows while held.
+            if visible && (view.list_view.is_some() || view.grid.is_some()) {
+                if !native::shown(view.handle) {
+                    native::hold_redraw_to_show(view.handle);
+                } else if size_in_parent(view.handle) != (edit_width, control_height) {
+                    native::hold_redraw(view.handle);
+                }
+            }
+            batch.position_visible(
+                view.handle,
+                after,
+                [x, control_y, edit_width, control_height],
+                visible,
+            );
             if let Some(sv) = &view.scroll_view {
                 batch.flush();
                 let axis = ScrollAxis::parse(node.attr("axis"));
@@ -636,12 +603,6 @@ impl Surface {
     }
 }
 
-pub(super) fn tab_panel(tree: &Tree, node: &Node) -> Option<Key> {
-    node.children.iter().copied().find(
-        |&child| matches!(&tree.node(child).kind, Kind::Element(tag) if tag == "ui-tab-panel"),
-    )
-}
-
 pub(super) fn number(node: &Node, key: &str, fallback: i32) -> i32 {
     node.attr(key)
         .and_then(|text| text.parse().ok())
@@ -694,11 +655,7 @@ impl Source for Nodes<'_> {
         }
         let surface = Font(self.font as usize);
         let Some(view) = self.views.get(&key) else {
-            let default_spacing = if matches!(tag.as_str(), "ui-tab-panel" | "ui-context-menu") {
-                0
-            } else {
-                8
-            };
+            let default_spacing = if tag == "ui-context-menu" { 0 } else { 8 };
             return Item::Stack {
                 row: tag == "ui-hstack",
                 padding: Edges::parse(node.attr("padding"), 0),
@@ -765,15 +722,6 @@ impl Source for Nodes<'_> {
                     children: node.children.as_slice(),
                 };
             }
-            Control::Tabs => {
-                if let Some(panel) = tab_panel(self.tree, node) {
-                    return Item::Tabs {
-                        font: surface,
-                        label: label(),
-                        panel,
-                    };
-                }
-            }
             _ => {}
         }
         let natural = match view.kind {
@@ -784,12 +732,7 @@ impl Source for Nodes<'_> {
                 icon: view.button_icon.width(self.dpi),
             },
             Control::MenuButton => Natural::MenuButton,
-            Control::DatePicker | Control::TimePicker | Control::ComboBox => Natural::Field,
-            Control::ListBox => Natural::ListBox {
-                rows: number(node, "visible-rows", 6),
-                height: HeightSpec::parse(node.attr("height")),
-            },
-            Control::Toolbar => Natural::Toolbar,
+            Control::DatePicker | Control::TimePicker => Natural::Field,
             Control::ListView | Control::DataGrid => Natural::Report {
                 rows: number(node, "visible-rows", 8),
                 height: HeightSpec::parse(node.attr("height")),
@@ -812,17 +755,43 @@ impl Source for Nodes<'_> {
             },
             Control::Scene => {
                 let height_spec = HeightSpec::parse(node.attr("height"));
-                let (w, h) = view
+                let is_list_box = node.attr("spec-kind") == Some("list-box");
+                let list_rows = number(node, "visible-rows", 6).clamp(1, 20);
+                let avail_h = if is_list_box && height_spec == HeightSpec::Auto {
+                    (list_rows * 34 + 64) as f32
+                } else {
+                    480.0
+                };
+                let (w, measured_h) = view
                     .scene
                     .as_ref()
                     .and_then(|s| s.inner().try_borrow_mut().ok())
                     .map_or((128.0, 36.0), |mut host| {
-                        host.measure_preferred_dip(480.0, 480.0)
+                        host.measure_preferred_dip(480.0, avail_h)
                     });
+                let h = if is_list_box && height_spec == HeightSpec::Fill {
+                    let has_label = node.attr("label-visibility") != Some("accessible-only")
+                        && node.attr("choice-show-label") != Some("false")
+                        && node
+                            .attr("choice-label")
+                            .or_else(|| node.attr("label"))
+                            .or_else(|| node.attr("a11y-name"))
+                            .is_some_and(|l| !l.is_empty());
+                    (list_rows * 34 + 10 + if has_label { 24 } else { 0 }) as f32
+                } else {
+                    measured_h
+                };
                 let fill_width = node.attr("layout-w").is_some_and(|v| v == "100%")
                     || matches!(
                         node.attr("spec-kind"),
-                        Some("text-field" | "text-area" | "search-box")
+                        Some(
+                            "text-field"
+                                | "text-area"
+                                | "search-box"
+                                | "list-box"
+                                | "combo-box"
+                                | "toolbar"
+                        )
                     );
                 Natural::Scene {
                     width: (!fill_width).then_some(w.ceil().max(1.0) as i32),
@@ -830,11 +799,9 @@ impl Source for Nodes<'_> {
                     height_spec,
                 }
             }
-            Control::Tabs
-            | Control::Panel
-            | Control::ScrollView
-            | Control::SplitPane
-            | Control::FileDropTarget => Natural::Container,
+            Control::Panel | Control::ScrollView | Control::SplitPane | Control::FileDropTarget => {
+                Natural::Container
+            }
         };
         let detail = match (view.kind, &view.grid) {
             (Control::DataGrid, Some(grid)) => Detail::Grid(grid.status_text()),
@@ -932,41 +899,9 @@ impl Measure for Hdc<'_> {
         line_height(self.dc)
     }
 
-    fn tab_page(&mut self, key: Key, width: i32, height: i32) -> (i32, i32, i32) {
-        let mut page = RECT {
-            right: width,
-            bottom: height,
-            ..RECT::default()
-        };
-        // SAFETY: The tab is live and the native message fills this rectangle.
-        unsafe {
-            SendMessageW(
-                self.views[&key].handle,
-                TCM_ADJUSTRECT,
-                0,
-                &mut page as *mut _ as LPARAM,
-            );
-        }
-        (page.left, page.top, page.right)
-    }
-
-    fn list_row_height(&mut self, key: Key) -> Option<i32> {
-        // SAFETY: The HWND is a live fixed-height native list box.
-        let height = unsafe { SendMessageW(self.views[&key].handle, LB_GETITEMHEIGHT, 0, 0) };
-        i32::try_from(height).ok().filter(|&height| height > 0)
-    }
-
     fn tree_row_height(&mut self, key: Key) -> i32 {
         // SAFETY: This measures a live native tree using the current UI font.
         unsafe { SendMessageW(self.views[&key].handle, TVM_GETITEMHEIGHT, 0, 0) as i32 }
-    }
-
-    fn toolbar_height(&mut self, key: Key, width: i32, dpi: u32) -> i32 {
-        let view = &self.views[&key];
-        view.toolbar
-            .as_ref()
-            .unwrap()
-            .height(view.handle, width, dpi)
     }
 
     fn report_height(&mut self, key: Key, rows: i32, dpi: u32) -> i32 {

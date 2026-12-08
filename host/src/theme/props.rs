@@ -9,7 +9,6 @@ const HEADER_LINE: PCWSTR = w!("RocWindows.HeaderLine");
 pub(super) const CAPTION: PCWSTR = w!("RocWindows.Caption");
 pub(super) const BORDER_CORNERS: PCWSTR = w!("RocWindows.BorderCorners");
 const STATUS_CLASS: &str = "msctls_statusbar32";
-const TAB_CLASS: &str = "SysTabControl32";
 const BUTTON_CLASS: &str = "Button";
 const ALL_PROPS: [PCWSTR; 6] = [BRUSH, COLORS, HEADER, HEADER_LINE, CAPTION, BORDER_CORNERS];
 const RTL_FLAG: usize = 1;
@@ -25,15 +24,6 @@ pub(crate) fn clear_props(hwnd: HWND) {
     TABLE_STATES.with(|states| {
         states.borrow_mut().remove(&key);
     });
-    TAB_STYLES.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
-    TAB_BADGES.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
-    TAB_HOVER.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
     DROP_TARGETS.with(|map| {
         map.borrow_mut().remove(&key);
     });
@@ -43,13 +33,7 @@ pub(crate) fn clear_props(hwnd: HWND) {
     BUTTON_GLYPHS.with(|map| {
         map.borrow_mut().remove(&key);
     });
-    TOOLBAR_GLYPHS.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
     HEADER_INTERACTION.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
-    TAB_GLYPHS.with(|map| {
         map.borrow_mut().remove(&key);
     });
     TREE_GLYPHS.with(|map| {
@@ -192,13 +176,9 @@ thread_local! {
 pub(super) enum Class {
     Button,
     Edit,
-    ComboBox,
-    ListBox,
     ListView,
     TreeView,
-    Toolbar,
     Status,
-    Tab,
     Other,
 }
 
@@ -232,13 +212,9 @@ fn classify(hwnd: HWND) -> Class {
     [
         (BUTTON_CLASS, Class::Button),
         ("Edit", Class::Edit),
-        ("ComboBox", Class::ComboBox),
-        ("ListBox", Class::ListBox),
         ("SysListView32", Class::ListView),
         ("SysTreeView32", Class::TreeView),
-        ("ToolbarWindow32", Class::Toolbar),
         (STATUS_CLASS, Class::Status),
-        (TAB_CLASS, Class::Tab),
     ]
     .into_iter()
     .find(|(known, _)| name.eq_ignore_ascii_case(known))
@@ -630,14 +606,6 @@ pub(super) fn leave_hover(hwnd: HWND) -> Option<usize> {
     })
 }
 
-/// Visual configuration for Fluent custom-painted tab strips.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TabStyleConfig {
-    pub(crate) colors: TabColors,
-    pub(crate) segmented: bool,
-    pub(crate) rtl: bool,
-}
-
 /// Visual configuration for Fluent custom-painted file drop targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DropTargetConfig {
@@ -649,39 +617,17 @@ pub(crate) struct DropTargetConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ToolbarGlyphs {
-    font: usize,
-    glyphs: BTreeMap<u16, char>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct TreeGlyphs {
     font: usize,
     glyphs: BTreeMap<i32, char>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TabGlyphs {
-    font: usize,
-    glyphs: Vec<Option<char>>,
-}
-
 thread_local! {
-    static TAB_STYLES: std::cell::RefCell<std::collections::HashMap<usize, TabStyleConfig>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    static TAB_BADGES: std::cell::RefCell<std::collections::HashMap<usize, Vec<String>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    static TAB_HOVER: std::cell::RefCell<std::collections::HashMap<usize, i32>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
     static DROP_TARGETS: std::cell::RefCell<std::collections::HashMap<usize, DropTargetConfig>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     static DROP_ACTIVE: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
     static BUTTON_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, (char, usize)>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    static TOOLBAR_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, ToolbarGlyphs>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    static TAB_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, TabGlyphs>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     static TREE_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, TreeGlyphs>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -709,41 +655,6 @@ pub(super) fn button_glyph(hwnd: HWND) -> Option<(char, HFONT)> {
             .get(&(hwnd as usize))
             .map(|&(ch, font)| (ch, font as HFONT))
     })
-}
-
-/// Record per-command vector glyphs and cached icon `HFONT` for a toolbar.
-pub(crate) fn set_toolbar_glyphs(hwnd: HWND, glyphs: BTreeMap<u16, char>, font: Option<HFONT>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let next = (!glyphs.is_empty())
-        .then_some(font)
-        .flatten()
-        .map(|font| ToolbarGlyphs {
-            font: font as usize,
-            glyphs,
-        });
-    let changed = TOOLBAR_GLYPHS.with(|map| {
-        let mut map = map.borrow_mut();
-        match next {
-            Some(value) => map.insert(hwnd as usize, value.clone()) != Some(value),
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn toolbar_glyph(hwnd: HWND, command_id: u16) -> Option<(char, HFONT)> {
-    TOOLBAR_GLYPHS.with(|map| {
-        let map = map.borrow();
-        let entry = map.get(&(hwnd as usize))?;
-        let &ch = entry.glyphs.get(&command_id)?;
-        Some((ch, entry.font as HFONT))
-    })
-}
-
-pub(super) fn has_toolbar_glyphs(hwnd: HWND) -> bool {
-    TOOLBAR_GLYPHS.with(|map| map.borrow().contains_key(&(hwnd as usize)))
 }
 
 /// Record the vector glyph each blank image-list slot of a tree view shows,
@@ -780,107 +691,6 @@ pub(super) fn tree_glyph(hwnd: HWND, image: i32) -> Option<(char, HFONT)> {
 
 pub(super) fn has_tree_glyphs(hwnd: HWND) -> bool {
     TREE_GLYPHS.with(|map| map.borrow().contains_key(&(hwnd as usize)))
-}
-
-/// Record per-tab vector glyphs and cached icon `HFONT` for a tab strip.
-pub(crate) fn set_tab_glyphs(hwnd: HWND, glyphs: Vec<Option<char>>, font: Option<HFONT>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let any = glyphs.iter().any(Option::is_some);
-    let next = any.then_some(font).flatten().map(|font| TabGlyphs {
-        font: font as usize,
-        glyphs,
-    });
-    let changed = TAB_GLYPHS.with(|map| {
-        let mut map = map.borrow_mut();
-        match next {
-            Some(value) => map.insert(hwnd as usize, value.clone()) != Some(value),
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn tab_glyph(hwnd: HWND, index: usize) -> Option<(char, HFONT)> {
-    TAB_GLYPHS.with(|map| {
-        let map = map.borrow();
-        let entry = map.get(&(hwnd as usize))?;
-        let ch = entry.glyphs.get(index).copied().flatten()?;
-        Some((ch, entry.font as HFONT))
-    })
-}
-
-pub(super) fn has_tab_glyphs(hwnd: HWND) -> bool {
-    TAB_GLYPHS.with(|map| map.borrow().contains_key(&(hwnd as usize)))
-}
-
-/// Set Fluent tab strip styling for `hwnd`, or `None` to fall back to native painting.
-pub(crate) fn set_tab_style(hwnd: HWND, config: Option<TabStyleConfig>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let changed = TAB_STYLES.with(|map| {
-        let mut map = map.borrow_mut();
-        match config {
-            Some(config) => map.insert(hwnd as usize, config) != Some(config),
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    if changed {
-        motion::cleanup(hwnd);
-    }
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn tab_style(hwnd: HWND) -> Option<TabStyleConfig> {
-    TAB_STYLES.with(|map| map.borrow().get(&(hwnd as usize)).copied())
-}
-
-pub(super) fn has_tab_style(hwnd: HWND) -> bool {
-    TAB_STYLES.with(|map| map.borrow().contains_key(&(hwnd as usize)))
-}
-
-/// Record per-tab badge strings for `hwnd`. Repaints only if badges changed.
-pub(crate) fn set_tab_badges(hwnd: HWND, badges: Vec<String>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let any = badges.iter().any(|badge| !badge.is_empty());
-    let changed = TAB_BADGES.with(|map| {
-        let mut map = map.borrow_mut();
-        if !any {
-            map.remove(&(hwnd as usize)).is_some()
-        } else if map.get(&(hwnd as usize)) == Some(&badges) {
-            false
-        } else {
-            map.insert(hwnd as usize, badges);
-            true
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn with_tab_badges<R>(hwnd: HWND, f: impl FnOnce(&[String]) -> R) -> R {
-    TAB_BADGES.with(|map| {
-        let map = map.borrow();
-        f(map.get(&(hwnd as usize)).map_or(&[], Vec::as_slice))
-    })
-}
-
-pub(super) fn tab_hover(hwnd: HWND) -> i32 {
-    TAB_HOVER.with(|map| map.borrow().get(&(hwnd as usize)).copied().unwrap_or(-1))
-}
-
-pub(super) fn set_tab_hover(hwnd: HWND, index: i32) -> bool {
-    TAB_HOVER.with(|map| {
-        let mut map = map.borrow_mut();
-        if index < 0 {
-            map.remove(&(hwnd as usize)).is_some_and(|old| old >= 0)
-        } else {
-            map.insert(hwnd as usize, index).unwrap_or(-1) != index
-        }
-    })
 }
 
 /// Set Fluent file drop target styling for `hwnd`, or `None` for native painting.
@@ -927,7 +737,6 @@ struct FieldState {
     colors: Option<FieldColors>,
     invalid: bool,
     hovered: bool,
-    pressed: bool,
     tracking_leave: bool,
     hovered_item: Option<isize>,
 }
@@ -979,18 +788,15 @@ pub(crate) fn set_field_colors(hwnd: HWND, colors: Option<FieldColors>) {
         return;
     }
     let class = class_of(hwnd);
-    if accent_only && matches!(class, Class::Edit | Class::ComboBox) {
-        // An unfocused edit or combo box shows no accent pixels.
+    if accent_only && class == Class::Edit {
+        // An unfocused edit shows no accent pixels.
         // SAFETY: GetFocus reads this thread's focus.
         if unsafe { GetFocus() } != hwnd {
             return;
         }
     }
     repaint_if(hwnd, true);
-    if had_previous
-        && (class == Class::Edit
-            || (!accent_only && matches!(class, Class::ListBox | Class::TreeView)))
-    {
+    if had_previous && (class == Class::Edit || (!accent_only && class == Class::TreeView)) {
         crate::native::redraw(hwnd, RDW_FRAME | RDW_INVALIDATE);
     }
 }
@@ -1056,15 +862,6 @@ pub(super) fn field_hovered(hwnd: HWND) -> bool {
     })
 }
 
-pub(super) fn field_pressed(hwnd: HWND) -> bool {
-    FIELD_STATES.with(|states| {
-        states
-            .borrow()
-            .get(&(hwnd as usize))
-            .is_some_and(|state| state.pressed)
-    })
-}
-
 pub(super) fn set_field_hover(hwnd: HWND, hovered: bool) -> (bool, bool) {
     FIELD_STATES.with(|states| {
         let mut states = states.borrow_mut();
@@ -1092,21 +889,6 @@ pub(super) fn leave_field_hover(hwnd: HWND) -> bool {
         };
         state.tracking_leave = false;
         std::mem::replace(&mut state.hovered, false)
-    })
-}
-
-pub(super) fn set_field_pressed(hwnd: HWND, pressed: bool) -> bool {
-    FIELD_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let Some(state) = states.get_mut(&(hwnd as usize)) else {
-            return false;
-        };
-        if state.colors.is_none() {
-            return false;
-        }
-        let changed = state.pressed != pressed;
-        state.pressed = pressed;
-        changed
     })
 }
 

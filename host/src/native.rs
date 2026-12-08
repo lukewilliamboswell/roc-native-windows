@@ -372,14 +372,6 @@ thread_local! {
     /// ends, each with its rectangle in its parent when held, or `None`
     /// for one held hidden to be shown when it resumes.
     static HELD: RefCell<Vec<(HWND, Option<RECT>)>> = const { RefCell::new(Vec::new()) };
-    /// Windows whose paint messages are deferred for the current `RedrawHold`
-    /// without suspending `WM_SETREDRAW` (such as a `ComboBox` that calls
-    /// `UpdateWindow` inside `WM_SIZE`).
-    static DEFERRED_IN_HOLD: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
-    /// Newly created hidden windows whose redraw was disabled (`WM_SETREDRAW(0)`)
-    /// for bulk item insertion; re-enabled inside `defer_paints_during` once
-    /// `arrange` has shown them.
-    static HIDDEN_REDRAW_IN_HOLD: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static HOLDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -411,21 +403,6 @@ impl Drop for RedrawHold {
         if outer {
             for (hwnd, was) in HELD.with(|held| std::mem::take(&mut *held.borrow_mut())) {
                 resume(hwnd, was);
-            }
-            for hwnd in DEFERRED_IN_HOLD.with(|list| std::mem::take(&mut *list.borrow_mut())) {
-                let flags = end_deferral(hwnd);
-                if flags != 0 && on_screen(hwnd) && !COVERED.with(std::cell::Cell::get) {
-                    redraw(hwnd, RDW_INVALIDATE | flags);
-                }
-            }
-            for hwnd in HIDDEN_REDRAW_IN_HOLD.with(|list| std::mem::take(&mut *list.borrow_mut())) {
-                // SAFETY: Destroyed windows read as not a window and are skipped.
-                if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) } != 0
-                    && style_visible(hwnd)
-                {
-                    defer_paints_during(hwnd, || set_redraw(hwnd, true));
-                    invalidate(hwnd, false);
-                }
             }
         }
     }
@@ -469,29 +446,6 @@ pub(crate) fn hold_redraw(hwnd: HWND) -> bool {
     set_redraw(hwnd, false);
     defer_paints(hwnd);
     HELD.with(|held| held.borrow_mut().push((hwnd, Some(was))));
-    true
-}
-
-/// Suppress per-item redraw/recalculation on a hidden control (such as a newly
-/// created `ComboBox` receiving hundreds of `CB_INSERTSTRING` items) during an
-/// active `RedrawHold`, and re-enable `WM_SETREDRAW(true)` cleanly inside
-/// `defer_paints_during` once `arrange` has shown it.
-pub(crate) fn hold_redraw_hidden(hwnd: HWND) -> bool {
-    if HOLDS.with(std::cell::Cell::get) == 0 || style_visible(hwnd) || held(hwnd) {
-        return false;
-    }
-    let fresh = HIDDEN_REDRAW_IN_HOLD.with(|list| {
-        let mut list = list.borrow_mut();
-        if list.contains(&hwnd) {
-            false
-        } else {
-            list.push(hwnd);
-            true
-        }
-    });
-    if fresh {
-        set_redraw(hwnd, false);
-    }
     true
 }
 
@@ -628,27 +582,6 @@ fn end_deferral(held: HWND) -> u32 {
         }
     }
     own
-}
-
-/// Defer synchronous paint messages on `hwnd` until the outermost `RedrawHold`
-/// ends, without toggling `WM_SETREDRAW` or `WS_VISIBLE`. Used for controls
-/// such as `ComboBox` that call `UpdateWindow` synchronously inside `WM_SIZE`.
-pub(crate) fn defer_paint_in_hold(hwnd: HWND) {
-    if hwnd.is_null() || HOLDS.with(std::cell::Cell::get) == 0 || held(hwnd) {
-        return;
-    }
-    let fresh = DEFERRED_IN_HOLD.with(|list| {
-        let mut list = list.borrow_mut();
-        if list.contains(&hwnd) {
-            false
-        } else {
-            list.push(hwnd);
-            true
-        }
-    });
-    if fresh {
-        defer_paints(hwnd);
-    }
 }
 
 /// Defer synchronous `WM_PAINT`, `WM_ERASEBKGND`, and `WM_NCPAINT` sent to

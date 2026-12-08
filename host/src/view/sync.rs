@@ -15,8 +15,8 @@ pub(super) enum StatusChange {
 #[derive(Clone, Copy)]
 enum ParentTarget {
     Skip,
-    Owned(Key, Option<Key>),
-    Open(Option<Key>),
+    Owned(Key),
+    Open,
 }
 
 #[derive(Default)]
@@ -29,8 +29,6 @@ struct TargetCache {
 pub(super) enum Below {
     /// Every child is synced as a node of the content.
     Children,
-    /// Only a tab strip's page is, owned by the strip.
-    Page(Key),
     /// The node reads its own subtree, such as a list's rows.
     Nothing,
 }
@@ -108,12 +106,6 @@ impl Surface {
                 styled.insert(key);
             }
             let kind = self.views[&key].kind;
-            if kind == Control::Tabs {
-                if let Some(page) = layout_bridge::tab_panel(tree, node) {
-                    self.style_node(tree, page, background, styled.as_deref_mut())?;
-                }
-                return Ok(());
-            }
             if kind.owns_subtree() {
                 return Ok(());
             }
@@ -183,8 +175,6 @@ impl Surface {
                     | Control::MenuButton
                     | Control::FileButton
                     | Control::FolderButton
-                    | Control::Tabs
-                    | Control::Toolbar
                     | Control::FileDropTarget
             );
             theme::ground::set_outer_bg(view.handle, outer_background, self_paints_shader);
@@ -323,25 +313,10 @@ impl Surface {
                     }
                 }
             }
-            Control::ListBox | Control::ComboBox => {
-                theme::set_selection(view.handle, palette.selection(fill));
-                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
-            }
             Control::MenuButton | Control::FileButton | Control::FolderButton => {
                 let button = palette.button(background, view.props.emphasis, false);
                 let disabled = palette.disabled_button(background);
                 theme::set_button(view.handle, button, disabled, palette.rtl());
-            }
-            Control::Tabs => {
-                let segmented = node.attr("tab-style") == Some("segmented");
-                let config = palette
-                    .tabs(background)
-                    .map(|colors| theme::TabStyleConfig {
-                        colors,
-                        segmented,
-                        rtl: palette.rtl(),
-                    });
-                theme::set_tab_style(view.handle, config);
             }
             Control::FileDropTarget => {
                 let borderless = node.attr("drop-style") == Some("borderless");
@@ -410,7 +385,7 @@ impl Surface {
             let mut host = host.borrow_mut();
             host.set_dpi(self.dpi);
             host.set_backdrop_colorref(background);
-            if let Some(events) = host.sync_wire_tree(tree, self.content) {
+            if let Some(events) = host.sync_wire_tree(tree, self.content)? {
                 self.pending_a11y.push(events);
             }
             host.present()?;
@@ -454,7 +429,7 @@ impl Surface {
         let held = native::RedrawHold::begin();
         {
             let _span = work::span(work::Span::SyncView);
-            self.sync_node(tree, self.content, None, native_dirty)?;
+            self.sync_node(tree, self.content, native_dirty)?;
         }
         {
             let _span = work::span(work::Span::Style);
@@ -574,7 +549,7 @@ impl Surface {
             }
         }
 
-        let mut targets = BTreeMap::new();
+        let mut targets = BTreeSet::new();
         // What changed below each mounted collection, so it reads only the
         // rows those nodes belong to (data-1).
         let mut deltas: BTreeMap<Key, Delta> = BTreeMap::new();
@@ -589,11 +564,10 @@ impl Surface {
             if scopes.get(key).is_some_and(|&id| id != owner) {
                 continue;
             }
-            if let Some((target, tab_owner)) =
-                self.sync_target_cached(tree, *key, &mut target_cache)
+            if let Some(target) = self.sync_target_cached(tree, *key, &mut target_cache)
                 && owns(&target)
             {
-                targets.insert(target, tab_owner);
+                targets.insert(target);
                 if self.views.get(&target).is_some_and(View::is_collection) {
                     let delta = deltas.entry(target).or_default();
                     if restructured {
@@ -610,7 +584,7 @@ impl Surface {
             if scopes.get(key).is_some_and(|&id| id != owner) {
                 continue;
             }
-            if let Some((target, _)) = self.sync_target_cached(tree, *key, &mut target_cache)
+            if let Some(target) = self.sync_target_cached(tree, *key, &mut target_cache)
                 && owns(&target)
                 && let Some(delta) = deltas.get_mut(&target)
             {
@@ -636,10 +610,8 @@ impl Surface {
                     }
                     Some(Control::ShaderView) => {
                         let mut cache = TargetCache::default();
-                        if let Some((target, tab_owner)) =
-                            self.sync_target_cached(tree, at, &mut cache)
-                        {
-                            targets.insert(target, tab_owner);
+                        if let Some(target) = self.sync_target_cached(tree, at, &mut cache) {
+                            targets.insert(target);
                         }
                     }
                     _ => {}
@@ -650,8 +622,8 @@ impl Surface {
         // New controls are created in tree order, as the full walk creates
         // them, since a control that layout never places keeps the
         // z-order it was created in.
-        let mut targets: Vec<(Key, Option<Key>)> = targets.into_iter().collect();
-        if targets.len() > 1 && targets.iter().any(|(key, _)| !self.views.contains_key(key)) {
+        let mut targets: Vec<Key> = targets.into_iter().collect();
+        if targets.len() > 1 && targets.iter().any(|key| !self.views.contains_key(key)) {
             sort_by_preorder(tree, &mut targets);
         }
         let epoch = native::font_epoch();
@@ -662,10 +634,10 @@ impl Surface {
         let held = native::RedrawHold::begin();
         {
             let _span = work::span(work::Span::SyncView);
-            for &(target, tab_owner) in &targets {
+            for &target in &targets {
                 let existed = self.views.contains_key(&target);
                 let (_, collection) =
-                    self.sync_view(tree, target, tab_owner, deltas.get(&target), native_dirty)?;
+                    self.sync_view(tree, target, deltas.get(&target), native_dirty)?;
                 let Some(view) = self.views.get(&target) else {
                     if self.remember_print(tree, target) {
                         moved.push(target);
@@ -679,8 +651,7 @@ impl Surface {
                     pictures.insert(target);
                 }
                 // A collection is measured from its native control (row and
-                // header heights, tab pages, toolbar rows) and places its radio
-                // buttons, so one that read its rows again lays out again.
+                // header heights), so one that read its rows again lays out again.
                 if self.remember_print(tree, target) || collection {
                     moved.push(target);
                 }
@@ -702,7 +673,7 @@ impl Surface {
                 // the targets inside it, such as a remounted panel's children,
                 // need no second visit.
                 let mut styled = HashSet::new();
-                for &(target, _) in &targets {
+                for &target in &targets {
                     if !styled.contains(&target) {
                         self.style_one(tree, target, &mut styled)?;
                     }
@@ -804,14 +775,6 @@ impl Surface {
                     if let Some(grid) = &mut view.grid {
                         grid.report_mut().measure(view.handle, font, self.dpi)?;
                     }
-                    if view.kind == Control::Tabs {
-                        view.choices.sync_tab_metrics(
-                            view.handle,
-                            &self.assets,
-                            self.dpi,
-                            self.fonts.icon(16),
-                        );
-                    }
                 }
                 self.layout_memo.clear();
                 self.text_cache.clear();
@@ -906,7 +869,6 @@ impl Surface {
                 }
                 self.poll_views.remove(key);
                 self.grid_views.remove(key);
-                self.combo_views.remove(key);
                 self.default_buttons.remove(key);
                 false
             }
@@ -926,7 +888,6 @@ impl Surface {
                 }
                 self.poll_views.remove(&key);
                 self.grid_views.remove(&key);
-                self.combo_views.remove(&key);
                 self.default_buttons.remove(&key);
             }
         }
@@ -939,18 +900,11 @@ impl Surface {
         Ok(())
     }
 
-    /// The node whose sync reads `key`, and its tab owner, as the full walk
-    /// from the content root would reach it: a text is read by its parent,
-    /// and a node inside a list, tree, option list, toolbar, grid or shader
-    /// by that control. `None` when the walk never reaches `key`, such as a
-    /// window declaration or a dialog's content. O(depth), memoized across a
-    /// batch so thousands of cells inside one collection resolve in O(1).
-    fn sync_target_cached(
-        &self,
-        tree: &Tree,
-        key: Key,
-        cache: &mut TargetCache,
-    ) -> Option<(Key, Option<Key>)> {
+    /// The node whose sync reads `key`, as the full walk from the content root
+    /// would reach it: a text is read by its parent, and a node inside a list,
+    /// tree, grid, scene, or shader by that control. `None` when the walk never
+    /// reaches `key`, such as a window declaration or a dialog's content.
+    fn sync_target_cached(&self, tree: &Tree, key: Key, cache: &mut TargetCache) -> Option<Key> {
         // Fast path: check cached parent state before walking to content root.
         if key != self.content
             && let Some(parent) = tree.parent(key)
@@ -958,13 +912,13 @@ impl Surface {
         {
             return match parent_state {
                 ParentTarget::Skip => None,
-                ParentTarget::Owned(target, tab_owner) => {
+                ParentTarget::Owned(target) => {
                     if matches!(tree.node(key).kind, Kind::Element(_)) {
                         cache.parents.insert(key, parent_state);
                     }
-                    Some((target, tab_owner))
+                    Some(target)
                 }
-                ParentTarget::Open(tab_owner) => {
+                ParentTarget::Open => {
                     let node = tree.node(key);
                     match &node.kind {
                         Kind::Element(tag) if tag == "ui-dialog" => {
@@ -973,22 +927,16 @@ impl Surface {
                         }
                         Kind::Element(tag) => {
                             match Control::from_tag(tag).ok().flatten() {
-                                Some(Control::Tabs) => {
-                                    // Tabs routes its tab_panel child differently from its choices,
-                                    // so leave it out of `cache.parents` and fall back when queried.
-                                }
                                 Some(kind) if kind.owns_subtree() => {
-                                    cache
-                                        .parents
-                                        .insert(key, ParentTarget::Owned(key, tab_owner));
+                                    cache.parents.insert(key, ParentTarget::Owned(key));
                                 }
                                 _ => {
-                                    cache.parents.insert(key, ParentTarget::Open(tab_owner));
+                                    cache.parents.insert(key, ParentTarget::Open);
                                 }
                             }
-                            Some((key, tab_owner))
+                            Some(key)
                         }
-                        _ => Some((parent, tab_owner)),
+                        _ => Some(parent),
                     }
                 }
             };
@@ -1000,18 +948,13 @@ impl Surface {
             at = tree.parent(at)?;
             cache.path.push(at);
         }
-        let mut tab_owner = None;
-        let mut parent_owner = None;
         let len = cache.path.len();
         for index in (0..len).rev() {
             let at = cache.path[index];
             let node = tree.node(at);
             let Kind::Element(tag) = &node.kind else {
                 // Text and comments sit only below elements.
-                return cache
-                    .path
-                    .get(index + 1)
-                    .map(|&parent| (parent, parent_owner));
+                return cache.path.get(index + 1).copied();
             };
             if tag == "ui-dialog" {
                 cache.parents.insert(at, ParentTarget::Skip);
@@ -1019,37 +962,27 @@ impl Surface {
             }
             if index == 0 {
                 match Control::from_tag(tag).ok().flatten() {
-                    Some(Control::Tabs) => {}
                     Some(kind) if kind.owns_subtree() => {
-                        cache.parents.insert(at, ParentTarget::Owned(at, tab_owner));
+                        cache.parents.insert(at, ParentTarget::Owned(at));
                     }
                     _ => {
-                        cache.parents.insert(at, ParentTarget::Open(tab_owner));
+                        cache.parents.insert(at, ParentTarget::Open);
                     }
                 }
-                return Some((at, tab_owner));
+                return Some(at);
             }
-            let next = cache.path[index - 1];
-            parent_owner = tab_owner;
             match Control::from_tag(tag).ok().flatten() {
-                Some(Control::Tabs) if tab_panel(tree, node) == Some(next) => {
-                    tab_owner = Some(at);
-                }
                 Some(kind) if kind.owns_subtree() => {
-                    if kind != Control::Tabs {
-                        cache.parents.insert(at, ParentTarget::Owned(at, tab_owner));
-                    }
+                    cache.parents.insert(at, ParentTarget::Owned(at));
                     for &desc in &cache.path[..index] {
                         if matches!(tree.node(desc).kind, Kind::Element(_)) {
-                            cache
-                                .parents
-                                .insert(desc, ParentTarget::Owned(at, tab_owner));
+                            cache.parents.insert(desc, ParentTarget::Owned(at));
                         }
                     }
-                    return Some((at, tab_owner));
+                    return Some(at);
                 }
                 _ => {
-                    cache.parents.insert(at, ParentTarget::Open(tab_owner));
+                    cache.parents.insert(at, ParentTarget::Open);
                 }
             }
         }
@@ -1104,21 +1037,16 @@ impl Surface {
         &mut self,
         tree: &Tree,
         key: Key,
-        tab_owner: Option<Key>,
         native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<()> {
-        let (below, _) = self.sync_view(tree, key, tab_owner, None, native_dirty)?;
+        let (below, _) = self.sync_view(tree, key, None, native_dirty)?;
         if matches!(tree.node(key).kind, Kind::Element(_)) {
             self.remember_print(tree, key);
         }
-        match below {
-            Below::Children => {
-                for &child in &tree.node(key).children {
-                    self.sync_node(tree, child, tab_owner, native_dirty)?;
-                }
+        if matches!(below, Below::Children) {
+            for &child in &tree.node(key).children {
+                self.sync_node(tree, child, native_dirty)?;
             }
-            Below::Page(panel) => self.sync_node(tree, panel, Some(key), native_dirty)?,
-            Below::Nothing => {}
         }
         Ok(())
     }
@@ -1148,7 +1076,6 @@ impl Surface {
         &mut self,
         tree: &Tree,
         key: Key,
-        tab_owner: Option<Key>,
         delta: Option<&Delta>,
         native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<(Below, bool)> {
@@ -1193,9 +1120,6 @@ impl Surface {
                     if view.grid.is_some() {
                         self.grid_views.insert(key);
                     }
-                    if kind == Control::ComboBox {
-                        self.combo_views.insert(key);
-                    }
                     slot.insert(view);
                     created = true;
                 }
@@ -1207,12 +1131,10 @@ impl Surface {
                         .attr("title")
                         .map(str::to_owned)
                         .unwrap_or_else(|| tree.caption(key)),
-                    Control::Tabs | Control::TreeView | Control::FileDropTarget => {
-                        node.attr("label").unwrap_or("").into()
-                    }
-                    Control::Image | Control::ShaderView | Control::Toolbar => {
-                        node.attr("label").unwrap_or("").into()
-                    }
+                    Control::TreeView
+                    | Control::FileDropTarget
+                    | Control::Image
+                    | Control::ShaderView => node.attr("label").unwrap_or("").into(),
                     _ => tree.caption(key),
                 };
                 let shader_inputs = (kind == Control::ShaderView).then(|| {
@@ -1220,7 +1142,6 @@ impl Surface {
                 });
                 let view = self.views.get_mut(&key).unwrap();
                 view.reparent(parent);
-                view.tab_owner = tab_owner;
                 if let Some(split) = &view.split_pane {
                     split.sync(
                         node.attr("orientation") == Some("vertical"),
@@ -1327,7 +1248,7 @@ impl Surface {
                         let mut host = scene.borrow_mut();
                         host.set_dpi(self.dpi);
                         host.set_backdrop_colorref(self.palette.background());
-                        if let Some(events) = host.sync_wire_tree(tree, key) {
+                        if let Some(events) = host.sync_wire_tree(tree, key)? {
                             self.pending_a11y.push(events);
                         }
                         let _ = host.present();
@@ -1343,14 +1264,9 @@ impl Surface {
                 if !kind.is_collection() {
                     return Ok((Below::Children, false));
                 }
-                let below = if kind == Control::Tabs {
-                    Below::Page(tab_panel(tree, node).ok_or("tab strip is missing its page")?)
-                } else {
-                    Below::Nothing
-                };
-                if is_dirty && kind != Control::Toolbar {
+                if is_dirty {
                     view.collection_synced = None;
-                    return Ok((below, false));
+                    return Ok((Below::Nothing, false));
                 }
                 let stamp = (
                     node.subtree_revision(),
@@ -1359,7 +1275,7 @@ impl Surface {
                     view.props.enabled,
                 );
                 if view.collection_synced == Some(stamp) {
-                    return Ok((below, false));
+                    return Ok((Below::Nothing, false));
                 }
                 // A delta holds every change since the last sync, so it
                 // serves only a collection that synced before.
@@ -1376,29 +1292,6 @@ impl Surface {
                             dpi: self.dpi,
                             icon_font: self.fonts.icon(16),
                         },
-                    )?;
-                } else if kind.is_choice() {
-                    view.choices.sync(
-                        crate::controls::choice::ChoiceContext {
-                            hwnd: view.handle,
-                            font: self.font,
-                            icon_font: self.fonts.icon(16),
-                            kind,
-                            assets: &self.assets,
-                            dpi: self.dpi,
-                        },
-                        tree,
-                        key,
-                        delta,
-                    )?;
-                } else if let Some(toolbar) = &mut view.toolbar {
-                    toolbar.sync(
-                        view.handle,
-                        tree,
-                        key,
-                        &self.assets,
-                        self.dpi,
-                        self.fonts.icon(16),
                     )?;
                 } else if let Some(grid) = &mut view.grid {
                     grid.sync(
@@ -1417,7 +1310,7 @@ impl Surface {
                     report.sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
                 }
                 view.collection_synced = Some(stamp);
-                return Ok((below, true));
+                return Ok((Below::Nothing, true));
             }
             return Ok((Below::Children, false));
         }
@@ -1538,21 +1431,6 @@ pub(super) fn apply_colors(
             rtl,
         );
     }
-    let mut combo = COMBOBOXINFO {
-        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
-        ..COMBOBOXINFO::default()
-    };
-    // SAFETY: The combo box is live and the info struct is writable.
-    let combo = (view.kind == Control::ComboBox
-        && unsafe { GetComboBoxInfo(view.handle, &mut combo) } != 0)
-        .then_some(combo);
-    if let Some(combo) = &combo {
-        for inner in [combo.hwndItem, combo.hwndList] {
-            if !inner.is_null() {
-                theme::set_colors(inner, brush, fill, text, dark, true, high_contrast, rtl);
-            }
-        }
-    }
     if view.colors == Some(colors) {
         return;
     }
@@ -1564,22 +1442,12 @@ pub(super) fn apply_colors(
         if let Some(chooser) = chooser {
             theme::control(chooser, ControlTheme::Explorer, dark);
         }
-        if let Some(combo) = &combo {
-            theme::control(combo.hwndList, ControlTheme::Explorer, dark);
-        }
         if matches!(view.kind, Control::ListView | Control::DataGrid) {
             // SAFETY: The report view is live on this thread.
             theme::header(
                 unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND,
                 dark,
             );
-        }
-        if view.kind == Control::Toolbar {
-            // SAFETY: The toolbar is live on this thread.
-            let tip = unsafe { SendMessageW(view.handle, TB_GETTOOLTIPS, 0, 0) } as HWND;
-            if !tip.is_null() {
-                theme::control(tip, ControlTheme::Explorer, dark);
-            }
         }
     }
     match view.kind {

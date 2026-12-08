@@ -1367,24 +1367,6 @@ pub(crate) mod native {
         pub(crate) square: bool,
     }
 
-    /// Colors for modern Fluent underline and segmented tab strips.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct TabColors {
-        pub(crate) accent: COLORREF,
-        pub(crate) surface: COLORREF,
-        pub(crate) hover_fill: COLORREF,
-        pub(crate) active_fill: COLORREF,
-        pub(crate) active_border: COLORREF,
-        pub(crate) line: COLORREF,
-        pub(crate) text: COLORREF,
-        pub(crate) muted_text: COLORREF,
-        pub(crate) badge_fill: COLORREF,
-        pub(crate) badge_text: COLORREF,
-        pub(crate) active_badge_fill: COLORREF,
-        pub(crate) active_badge_text: COLORREF,
-        pub(crate) square: bool,
-    }
-
     /// Colors for an interactive `Ui.split_pane` splitter bar.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct SplitterColors {
@@ -1686,49 +1668,6 @@ pub(crate) mod native {
                 rtl: self.rtl,
                 square: self.square_corners(),
             }
-        }
-
-        /// Fluent tab strip colors in both light and dark schemes; `None`
-        /// under contrast themes so native system painting takes over.
-        pub(crate) fn tabs(&self, background: COLORREF) -> Option<TabColors> {
-            if self.high_contrast {
-                return None;
-            }
-            let accent = self.accent_fill(background);
-            let text = self.foreground_on(background);
-            let muted_text = self.text(background, "secondary", "", false).foreground;
-            let surface = mix(background, self.foreground, if self.dark { 7 } else { 6 });
-            let hover_fill = mix(background, self.foreground, if self.dark { 8 } else { 6 });
-            let active_fill = if self.dark {
-                mix(background, 0x00ff_ffff, 14)
-            } else {
-                0x00ff_ffff
-            };
-            let active_border = mix(
-                active_fill,
-                self.foreground,
-                if self.dark { 18 } else { 14 },
-            );
-            let line = mix(background, self.foreground, if self.dark { 16 } else { 14 });
-            let badge_fill = mix(background, self.foreground, if self.dark { 14 } else { 10 });
-            let badge_text = readable(muted_text, self.foreground, badge_fill, 4.5);
-            let active_badge_fill = mix(background, accent, if self.dark { 26 } else { 16 });
-            let active_badge_text = readable(accent, self.foreground, active_badge_fill, 4.5);
-            Some(TabColors {
-                accent,
-                surface,
-                hover_fill,
-                active_fill,
-                active_border,
-                line,
-                text,
-                muted_text,
-                badge_fill,
-                badge_text,
-                active_badge_fill,
-                active_badge_text,
-                square: self.square_corners(),
-            })
         }
 
         /// Fluent file drop target colors in both light and dark schemes;
@@ -4424,8 +4363,6 @@ pub(crate) mod native {
             assert!(!system_pal.disabled_button(bg).unwrap().square);
             assert!(square_pal.list(field).square);
             assert!(!rounded_pal.list(field).square);
-            assert!(square_pal.tabs(bg).unwrap().square);
-            assert!(!rounded_pal.tabs(bg).unwrap().square);
             assert!(square_pal.field_colors(bg, field).unwrap().square);
             assert!(!rounded_pal.field_colors(bg, field).unwrap().square);
 

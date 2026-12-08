@@ -593,3 +593,42 @@ fn read_only_text_edit_blocks_mutation_but_allows_focus_selection_and_copy() {
         "updated\ntext"
     );
 }
+
+#[test]
+fn wave2c_a11y_roles_and_selected_attribute_parse() {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+
+    let cases = [
+        (2u64, "tab-list", host_scene::A11yRole::TabList, ""),
+        (3, "tab", host_scene::A11yRole::Tab, "true"),
+        (4, "combo-box", host_scene::A11yRole::ComboBox, ""),
+        (5, "list-box", host_scene::A11yRole::ListBox, ""),
+        (
+            6,
+            "list-box-option",
+            host_scene::A11yRole::ListBoxOption,
+            "false",
+        ),
+        (7, "toolbar", host_scene::A11yRole::Toolbar, ""),
+    ];
+    for (raw, role_str, expected_role, sel_str) in cases {
+        let id = NodeId(raw);
+        scene.create_node(id, NodeKind::Box);
+        scene.set_attr(id, "a11y-role", role_str);
+        if !sel_str.is_empty() {
+            scene.set_attr(id, "a11y-selected", sel_str);
+        }
+        let node = scene.node(id).unwrap();
+        assert_eq!(node.a11y.role, Some(expected_role));
+        let expected_sel = match sel_str {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
+        assert_eq!(node.a11y.selected, expected_sel);
+    }
+    scene.set_attr(NodeId(3), "a11y-selected", "");
+    assert_eq!(scene.node(NodeId(3)).unwrap().a11y.selected, None);
+}

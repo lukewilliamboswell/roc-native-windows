@@ -632,21 +632,6 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
             .element(12, 3, 0, "ui-file-button")
             .attr(12, "emphasis", Some("standard"))
             .text(13, 12, 0, "Run")
-            .element(15, 3, 0, "ui-tabs")
-            .attr(15, "label", Some("Views"))
-            .attr(15, "tab-style", Some("underline"))
-            .attr(15, "selected", Some("a"))
-            .element(16, 15, 0, "ui-choice")
-            .attr(16, "key", Some("a"))
-            .attr(16, "label", Some("One"))
-            .element(17, 15, 0, "ui-choice")
-            .attr(17, "key", Some("b"))
-            .attr(17, "label", Some("Two"))
-            .element(18, 15, 0, "ui-tab-panel")
-            .element(22, 3, 0, "ui-toolbar")
-            .element(23, 22, 0, "ui-toolbar-button")
-            .attr(23, "command-key", Some("open"))
-            .text(230, 23, 0, "Open")
             .element(29, 3, 0, "ui-file-drop-target")
             .attr(29, "drop-style", Some("borderless"))
             .attr(29, "label", Some("Drop"))
@@ -659,7 +644,7 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
     let (material, key) = ground::current(window).unwrap();
     assert_eq!(material, Material::Shader);
 
-    let interactive_ids = [10, 12, 15, 22, 29];
+    let interactive_ids = [10, 12, 29];
     for id in interactive_ids {
         let hwnd = host.handle(id);
         assert!(
@@ -733,30 +718,6 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
         },
         "Standard button",
     );
-    // Tabs: empty corner padding inside tab 0's item rect hits the tab strip.
-    let tabs_hwnd = host.handle(15);
-    let tabs_rect = placed(&host, 15);
-    let mut tab0 = RECT::default();
-    // SAFETY: Live tab control on this thread.
-    unsafe {
-        assert_ne!(
-            SendMessageW(
-                tabs_hwnd,
-                windows_sys::Win32::UI::Controls::TCM_GETITEMRECT,
-                0,
-                (&mut tab0 as *mut RECT) as LPARAM,
-            ),
-            0
-        );
-    }
-    hit_test(
-        tabs_hwnd,
-        POINT {
-            x: tabs_rect.left + tab0.left + 2,
-            y: tabs_rect.top + tab0.top + 2,
-        },
-        "Tabs item 0 corner padding",
-    );
 
     // Verify rendered pixels show the true baked shader backdrop (not color_key).
     let frame = crate::capture::print_window(window).unwrap();
@@ -781,12 +742,6 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
         pixel(&frame, std_rect.left, std_rect.top),
         backdrop,
         "Standard button outer corner must show the baked shader backdrop"
-    );
-    let tabs_rect = placed(&host, 15);
-    assert_eq!(
-        pixel(&frame, tabs_rect.right - 2, tabs_rect.top + 2),
-        backdrop,
-        "Tabs strip empty area must show the baked shader backdrop"
     );
     let drop_rect = placed(&host, 29);
     assert_eq!(

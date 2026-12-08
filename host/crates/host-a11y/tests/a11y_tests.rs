@@ -561,3 +561,103 @@ fn image_role_read_only_multiline_and_password_text_edit_mapping() {
     );
     assert!(scene.drain_events().is_empty());
 }
+
+#[test]
+fn tab_combo_listbox_and_toolbar_roles_and_selected_state() {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+
+    let tab_list = NodeId(2);
+    scene.create_node(tab_list, NodeKind::Box);
+    scene.set_attr(tab_list, "a11y-role", "tab-list");
+    scene.set_attr(tab_list, "a11y-name", "File details");
+
+    let tab_a = NodeId(3);
+    scene.create_node(tab_a, NodeKind::Box);
+    scene.set_attr(tab_a, "a11y-role", "tab");
+    scene.set_attr(tab_a, "a11y-name", "Preview");
+    scene.set_attr(tab_a, "a11y-selected", "true");
+    scene.set_attr(tab_a, "a11y-actions", "click,focus");
+
+    let tab_b = NodeId(4);
+    scene.create_node(tab_b, NodeKind::Box);
+    scene.set_attr(tab_b, "a11y-role", "tab");
+    scene.set_attr(tab_b, "a11y-name", "Fingerprint");
+    scene.set_attr(tab_b, "a11y-selected", "false");
+    scene.set_attr(tab_b, "a11y-actions", "click,focus");
+    scene.set_children(tab_list, &[tab_a, tab_b]);
+
+    let combo = NodeId(5);
+    scene.create_node(combo, NodeKind::Box);
+    scene.set_attr(combo, "a11y-role", "combo-box");
+    scene.set_attr(combo, "a11y-name", "Theme");
+    scene.set_attr(combo, "a11y-expanded", "false");
+
+    let list_box = NodeId(6);
+    scene.create_node(list_box, NodeKind::Box);
+    scene.set_attr(list_box, "a11y-role", "list-box");
+    scene.set_attr(list_box, "a11y-name", "Picked files");
+
+    let opt_1 = NodeId(7);
+    scene.create_node(opt_1, NodeKind::Box);
+    scene.set_attr(opt_1, "a11y-role", "list-box-option");
+    scene.set_attr(opt_1, "a11y-name", "Report");
+    scene.set_attr(opt_1, "a11y-selected", "true");
+    scene.set_attr(opt_1, "a11y-actions", "click");
+
+    let opt_2 = NodeId(8);
+    scene.create_node(opt_2, NodeKind::Box);
+    scene.set_attr(opt_2, "a11y-role", "list-box-option");
+    scene.set_attr(opt_2, "a11y-name", "Budget");
+    scene.set_attr(opt_2, "a11y-selected", "false");
+    scene.set_attr(opt_2, "a11y-actions", "click");
+    scene.set_children(list_box, &[opt_1, opt_2]);
+
+    let toolbar = NodeId(9);
+    scene.create_node(toolbar, NodeKind::Box);
+    scene.set_attr(toolbar, "a11y-role", "toolbar");
+    scene.set_attr(toolbar, "a11y-name", "Reading list actions");
+
+    scene.set_children(root, &[tab_list, combo, list_box, toolbar]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 240.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Wave2C");
+
+    assert_eq!(
+        tree.emitted_node(scene_to_a11y_id(tab_list))
+            .unwrap()
+            .role(),
+        Role::TabList
+    );
+    let ak_tab_a = tree.emitted_node(scene_to_a11y_id(tab_a)).unwrap();
+    assert_eq!(ak_tab_a.role(), Role::Tab);
+    assert_eq!(ak_tab_a.is_selected(), Some(true));
+    let ak_tab_b = tree.emitted_node(scene_to_a11y_id(tab_b)).unwrap();
+    assert_eq!(ak_tab_b.role(), Role::Tab);
+    assert_eq!(ak_tab_b.is_selected(), Some(false));
+
+    let ak_combo = tree.emitted_node(scene_to_a11y_id(combo)).unwrap();
+    assert_eq!(ak_combo.role(), Role::ComboBox);
+    assert_eq!(ak_combo.is_expanded(), Some(false));
+
+    assert_eq!(
+        tree.emitted_node(scene_to_a11y_id(list_box))
+            .unwrap()
+            .role(),
+        Role::ListBox
+    );
+    let ak_opt_1 = tree.emitted_node(scene_to_a11y_id(opt_1)).unwrap();
+    assert_eq!(ak_opt_1.role(), Role::ListBoxOption);
+    assert_eq!(ak_opt_1.is_selected(), Some(true));
+    let ak_opt_2 = tree.emitted_node(scene_to_a11y_id(opt_2)).unwrap();
+    assert_eq!(ak_opt_2.role(), Role::ListBoxOption);
+    assert_eq!(ak_opt_2.is_selected(), Some(false));
+
+    assert_eq!(
+        tree.emitted_node(scene_to_a11y_id(toolbar)).unwrap().role(),
+        Role::Toolbar
+    );
+}
