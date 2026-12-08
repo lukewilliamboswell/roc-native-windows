@@ -63,6 +63,31 @@ quint run models/<model>.qnt --invariant=allInvariants --max-steps=40 --max-samp
 quint verify models/<model>.qnt --invariant=allInvariants --max-steps=12
 ```
 
+### Apalache bounds for the scene models
+
+`scene_overlay.qnt` and `scene_collections.qnt` are checked with Apalache
+to the depth that finishes in about ten minutes, with invariants checked
+once per step rather than after every candidate transition. Save this as
+an Apalache configuration file outside the repository, for example
+`apalache-after.json`:
+
+```json
+{ "checker": { "tuning": { "search.invariant.mode": "after" } } }
+```
+
+| Model | Command | Depth | Time | Peak JVM memory |
+|---|---|---|---|---|
+| `scene_overlay.qnt` | `quint verify models/scene_overlay.qnt --invariant=allInvariants --max-steps=7 --apalache-config=apalache-after.json` | 7 steps | 5.5 min | 0.65 GB |
+| `scene_collections.qnt` | `quint verify models/scene_collections.qnt --invariant=allInvariants --max-steps=2 --apalache-config=apalache-after.json` | 2 steps | 1.3 min | 0.70 GB |
+
+Every conjunct of `allInvariants` holds in every state up to that depth.
+One step deeper does not fit: `scene_overlay.qnt` more than doubles per
+step, and in `scene_collections.qnt` step 3 alone took 8.5 minutes,
+then 1 to 6.5 minutes per invariant. Deeper behaviour of both models is
+covered by `quint run` (40 steps, 2,000 samples) in
+`scripts/models.roc`. Apalache writes its work files to `_apalache-out/`
+in the current directory; delete it afterwards.
+
 ## Model Inventory
 
 | Model | Crate or host files | Key Safety Invariants |

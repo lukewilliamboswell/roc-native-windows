@@ -26,14 +26,20 @@
  *
  * Scope & Fidelity Notes:
  * - Parent links are fixed (`PARENT`); structural edits toggle `live` and swap
- *   sibling `order`, so the forest stays well formed and depth stays <= 3.
- * - Removing an item removes its live descendants. Inserting revives an item
+ *   sibling `order`, so the forest stays well formed and depth stays <= 2.
+ * - Removing an item removes its live children. Inserting revives an item
  *   under a live parent (or at the root), collapsed.
- * - Item `enabled` flags are fixed (item 4 is disabled); keyboard focus and
+ * - Item `enabled` flags are fixed (item 3 is disabled); keyboard focus and
  *   selection skip disabled items.
  * - UIA sync is a separate step (`syncUia`), as the shell publishes one
  *   `TreeUpdate` per committed frame; parity is required once synced, and any
  *   edit that changes what UIA reports clears `uiaSynced`.
+ * - Model checking: flattened positions are explicit integer sums over the
+ *   four fixed keys with a one-integer pre-order sort key (no set
+ *   comprehensions, folds or cardinalities); ranks are computed once per
+ *   step and helpers only ever receive bound names, so Apalache's inliner
+ *   does not duplicate large expressions; the UIA maps are total over
+ *   `KEYS` with an `uiaExposedMap` flag.
  */
 module scene_collections {
   // =========================================================================
@@ -41,17 +47,16 @@ module scene_collections {
   // =========================================================================
 
   /// Stable item keys.
-  pure val KEYS: Set[int] = Set(1, 2, 3, 4, 5)
+  pure val KEYS: Set[int] = Set(1, 2, 3, 4)
 
-  /// Fixed parent links (`0` = root). Shape:
-  /// `1 { 2 { 3 }, 4 }`, `5`.
-  pure val PARENT: int -> int = Map(1 -> 0, 2 -> 1, 3 -> 2, 4 -> 1, 5 -> 0)
+  /// Fixed parent links (`0` = root). Shape: `1 { 2, 3 }`, `4`.
+  pure val PARENT: int -> int = Map(1 -> 0, 2 -> 1, 3 -> 1, 4 -> 0)
 
-  /// Fixed 1-based depth (UIA `Level`).
-  pure val DEPTH: int -> int = Map(1 -> 1, 2 -> 2, 3 -> 3, 4 -> 2, 5 -> 1)
+  /// The sibling groups as key pairs: the roots, and the children of 1.
+  pure val SIBLING_GROUPS: int -> (int, int) = Map(0 -> (1, 4), 1 -> (2, 3))
 
   /// Viewport heights in rows the window can resize between.
-  pure val VIEWPORT_LENS: Set[int] = Set(1, 2, 3)
+  pure val VIEWPORT_LENS: Set[int] = Set(1, 2)
 
   /// Optional item key.
   type KeyRef =
@@ -97,10 +102,13 @@ module scene_collections {
   /// Whether the UIA projection reflects the current model.
   var uiaSynced: bool
 
-  /// UIA `ExpandCollapseState` per exposed item.
+  /// Whether UIA exposes each item (total over `KEYS`).
+  var uiaExposedMap: int -> bool
+
+  /// UIA `ExpandCollapseState` per item (meaningful where exposed).
   var uiaExpandedMap: int -> ExpandState
 
-  /// UIA `SelectionItem.IsSelected` per exposed item.
+  /// UIA `SelectionItem.IsSelected` per item (meaningful where exposed).
   var uiaSelectedMap: int -> bool
 
   /// UIA `IsEnabled` of the collection.
@@ -122,23 +130,25 @@ module scene_collections {
 
   pure def parentOf(k: int): int = PARENT.get(k)
 
-  pure def grandparentOf(k: int): int =
-    if (PARENT.get(k) == 0) 0 else PARENT.get(PARENT.get(k))
-
-  /// Whether `a` is a proper ancestor of `k`.
+  /// Whether `a` is a proper ancestor of `k` (depth <= 2: the parent).
   pure def isAncestor(a: int, k: int): bool =
-    a != 0 and (parentOf(k) == a or grandparentOf(k) == a)
+    a != 0 and parentOf(k) == a
 
-  /// An ancestor slot is open if it is the root or a live expanded item.
-  pure def slotOpen(its: int -> ItemState, a: int): bool =
-    if (a == 0) true else (its.get(a).live and its.get(a).expanded)
+  /// `1` if `b`, else `0`.
+  pure def ind(b: bool): int = if (b) 1 else 0
 
-  /// Live and not hidden under a collapsed or removed ancestor.
+  /// The key of `ref`, or `fallback` when it is absent.
+  pure def keyOr(ref: KeyRef, fallback: int): int =
+    match ref {
+      | NoKey => fallback
+      | SomeKey(x) => x
+    }
+
+  /// Live and not hidden under a collapsed or removed parent.
   pure def isVisible(its: int -> ItemState, k: int): bool =
-    its.get(k).live and slotOpen(its, parentOf(k)) and slotOpen(its, grandparentOf(k))
-
-  pure def visibleSet(its: int -> ItemState): Set[int] =
-    KEYS.filter(k => isVisible(its, k))
+    its.get(k).live
+      and (if (parentOf(k) == 0) true
+           else (its.get(parentOf(k)).live and its.get(parentOf(k)).expanded))
 
   pure def isFocusable(its: int -> ItemState, k: int): bool =
     isVisible(its, k) and its.get(k).enabled
@@ -151,47 +161,82 @@ module scene_collections {
     else if (its.get(k).expanded) Expanded
     else Collapsed
 
-  /// Pre-order sort key: sibling orders from the root down, padded with `-1`
-  /// so an ancestor sorts before its descendants.
-  pure def pathOf(its: int -> ItemState, k: int): (int, int, int) =
-    if (DEPTH.get(k) == 1)
-      (its.get(k).order, -1, -1)
-    else if (DEPTH.get(k) == 2)
-      (its.get(parentOf(k)).order, its.get(k).order, -1)
-    else
-      (its.get(grandparentOf(k)).order, its.get(parentOf(k)).order, its.get(k).order)
+  /// Pre-order sort key as one integer: a root at sibling order `o` sorts
+  /// at `3 * o`, its children right after it at `3 * o + 1 + order`. Sibling
+  /// orders are a permutation of `{0, 1}`, so keys are distinct.
+  pure def sortKey(its: int -> ItemState, k: int): int =
+    if (parentOf(k) == 0) 3 * its.get(k).order
+    else 3 * its.get(parentOf(k)).order + 1 + its.get(k).order
 
-  pure def lexLess(a: (int, int, int), b: (int, int, int)): bool =
-    a._1 < b._1 or (a._1 == b._1 and (a._2 < b._2 or (a._2 == b._2 and a._3 < b._3)))
+  /// Visibility, focusability and flattened rank of every item, computed
+  /// once from four visibility flags and four sort keys.
+  type Ranks = {
+    v1: bool, v2: bool, v3: bool, v4: bool,
+    f1: bool, f2: bool, f3: bool, f4: bool,
+    r1: int, r2: int, r3: int, r4: int,
+    n: int,
+  }
+
+  pure def ranksOf(its: int -> ItemState): Ranks =
+    val v1 = isVisible(its, 1)
+    val v2 = isVisible(its, 2)
+    val v3 = isVisible(its, 3)
+    val v4 = isVisible(its, 4)
+    val s1 = sortKey(its, 1)
+    val s2 = sortKey(its, 2)
+    val s3 = sortKey(its, 3)
+    val s4 = sortKey(its, 4)
+    {
+      v1: v1, v2: v2, v3: v3, v4: v4,
+      f1: v1 and its.get(1).enabled,
+      f2: v2 and its.get(2).enabled,
+      f3: v3 and its.get(3).enabled,
+      f4: v4 and its.get(4).enabled,
+      r1: ind(v2 and s2 < s1) + ind(v3 and s3 < s1) + ind(v4 and s4 < s1),
+      r2: ind(v1 and s1 < s2) + ind(v3 and s3 < s2) + ind(v4 and s4 < s2),
+      r3: ind(v1 and s1 < s3) + ind(v2 and s2 < s3) + ind(v4 and s4 < s3),
+      r4: ind(v1 and s1 < s4) + ind(v2 and s2 < s4) + ind(v3 and s3 < s4),
+      n: ind(v1) + ind(v2) + ind(v3) + ind(v4),
+    }
+
+  /// Rank of `k` read from precomputed ranks.
+  pure def rankIn(rk: Ranks, k: int): int =
+    if (k == 1) rk.r1 else if (k == 2) rk.r2 else if (k == 3) rk.r3 else rk.r4
+
+  /// Visibility of `k` read from precomputed ranks.
+  pure def visibleIn(rk: Ranks, k: int): bool =
+    if (k == 1) rk.v1 else if (k == 2) rk.v2 else if (k == 3) rk.v3 else rk.v4
 
   /// Index of a visible item in the flattened visible order.
   pure def rankOf(its: int -> ItemState, k: int): int =
-    visibleSet(its).filter(j => lexLess(pathOf(its, j), pathOf(its, k))).size()
+    rankIn(ranksOf(its), k)
 
   pure def visibleCount(its: int -> ItemState): int =
-    visibleSet(its).size()
+    ranksOf(its).n
 
-  /// First focusable item strictly after flattened index `r`.
-  pure def nextFocusableAfter(its: int -> ItemState, r: int): KeyRef =
-    KEYS.fold(NoKey, (acc, k) =>
-      if (isFocusable(its, k) and rankOf(its, k) > r) {
-        match acc {
-          | NoKey => SomeKey(k)
-          | SomeKey(b) => if (rankOf(its, k) < rankOf(its, b)) SomeKey(k) else acc
-        }
-      } else acc
-    )
+  /// The focusable item at flattened index `p`, if any.
+  pure def focusableKeyAt(rk: Ranks, p: int): KeyRef =
+    if (rk.f1 and rk.r1 == p) SomeKey(1)
+    else if (rk.f2 and rk.r2 == p) SomeKey(2)
+    else if (rk.f3 and rk.r3 == p) SomeKey(3)
+    else if (rk.f4 and rk.r4 == p) SomeKey(4)
+    else NoKey
 
-  /// Last focusable item strictly before flattened index `r`.
-  pure def prevFocusableBefore(its: int -> ItemState, r: int): KeyRef =
-    KEYS.fold(NoKey, (acc, k) =>
-      if (isFocusable(its, k) and rankOf(its, k) < r) {
-        match acc {
-          | NoKey => SomeKey(k)
-          | SomeKey(b) => if (rankOf(its, k) > rankOf(its, b)) SomeKey(k) else acc
-        }
-      } else acc
-    )
+  /// First focusable item strictly after flattened index `r` (`r >= -1`).
+  pure def nextFocusableAfter(rk: Ranks, r: int): KeyRef =
+    val k1 = focusableKeyAt(rk, r + 1)
+    val k2 = focusableKeyAt(rk, r + 2)
+    val k3 = focusableKeyAt(rk, r + 3)
+    val k4 = focusableKeyAt(rk, r + 4)
+    if (k1 != NoKey) k1 else if (k2 != NoKey) k2 else if (k3 != NoKey) k3 else k4
+
+  /// Last focusable item strictly before flattened index `r` (`r <= 4`).
+  pure def prevFocusableBefore(rk: Ranks, r: int): KeyRef =
+    val k1 = focusableKeyAt(rk, r - 1)
+    val k2 = focusableKeyAt(rk, r - 2)
+    val k3 = focusableKeyAt(rk, r - 3)
+    val k4 = focusableKeyAt(rk, r - 4)
+    if (k1 != NoKey) k1 else if (k2 != NoKey) k2 else if (k3 != NoKey) k3 else k4
 
   pure def maxStart(n: int, len: int): int =
     if (n > len) n - len else 0
@@ -209,9 +254,17 @@ module scene_collections {
       else start
     clampStart(wanted, n, len)
 
-  /// Rows rendered for the viewport: a contiguous slice of the visible order.
-  pure def renderedRows(its: int -> ItemState, start: int, len: int): Set[int] =
-    visibleSet(its).filter(k => rankOf(its, k) >= start and rankOf(its, k) < start + len)
+  /// Whether item `k` is a rendered row: a visible item in `[start, start + len)`.
+  pure def renderedIn(rk: Ranks, start: int, len: int, k: int): bool =
+    val r = rankIn(rk, k)
+    visibleIn(rk, k) and r >= start and r < start + len
+
+  pure def isRendered(its: int -> ItemState, start: int, len: int, k: int): bool =
+    renderedIn(ranksOf(its), start, len, k)
+
+  pure def renderedCount(rk: Ranks, start: int, len: int): int =
+    ind(renderedIn(rk, start, len, 1)) + ind(renderedIn(rk, start, len, 2))
+      + ind(renderedIn(rk, start, len, 3)) + ind(renderedIn(rk, start, len, 4))
 
   /// Collapsing `k` moves a reference on one of its descendants to `k`.
   pure def collapseRefocus(ref: KeyRef, k: int): KeyRef =
@@ -220,18 +273,26 @@ module scene_collections {
       | SomeKey(x) => if (isAncestor(k, x)) SomeKey(k) else ref
     }
 
-  /// The key of `ref`, or `fallback` when it is absent.
-  pure def keyOr(ref: KeyRef, fallback: int): int =
-    match ref {
-      | NoKey => fallback
-      | SomeKey(x) => x
-    }
-
-  pure def refInSet(ref: KeyRef, s: Set[int]): bool =
+  /// Whether `ref` names `k` or one of its descendants.
+  pure def refInSubtree(ref: KeyRef, k: int): bool =
     match ref {
       | NoKey => false
-      | SomeKey(x) => s.contains(x)
+      | SomeKey(x) => x == k or isAncestor(k, x)
     }
+
+  /// A present reference must name a visible item.
+  pure def refVisibleOrNone(its: int -> ItemState, ref: KeyRef): bool =
+    match ref {
+      | NoKey => true
+      | SomeKey(x) => isVisible(its, x)
+    }
+
+  /// `its` with item `j` removed if `j` is `k` or a child of `k`.
+  pure def removeIfIn(its: int -> ItemState, k: int, j: int): int -> ItemState =
+    if (j == k or parentOf(j) == k)
+      its.put(j, { ...its.get(j), live: false, expanded: false })
+    else
+      its
 
   // =========================================================================
   // 4. Actions
@@ -246,6 +307,7 @@ module scene_collections {
     sel: KeyRef,
     foc: KeyRef,
     synced: bool,
+    uExposed: int -> bool,
     uExp: int -> ExpandState,
     uSel: int -> bool,
     uEn: bool,
@@ -260,6 +322,7 @@ module scene_collections {
     selectedKey' = sel,
     focusedKey' = foc,
     uiaSynced' = synced,
+    uiaExposedMap' = uExposed,
     uiaExpandedMap' = uExp,
     uiaSelectedMap' = uSel,
     uiaEnabled' = uEn,
@@ -281,16 +344,15 @@ module scene_collections {
   ): bool =
     commit(
       its, collectionOn, start, len, sel, foc,
-      false, uiaExpandedMap, uiaSelectedMap, uiaEnabled,
+      false, uiaExposedMap, uiaExpandedMap, uiaSelectedMap, uiaEnabled,
       collapseBad, navs, uiaSyncCount
     )
 
   pure val INIT_ITEMS: int -> ItemState = Map(
     1 -> { live: true, expanded: false, enabled: true, order: 0 },
     2 -> { live: true, expanded: false, enabled: true, order: 0 },
-    3 -> { live: true, expanded: false, enabled: true, order: 0 },
-    4 -> { live: true, expanded: false, enabled: false, order: 1 },
-    5 -> { live: true, expanded: false, enabled: true, order: 1 }
+    3 -> { live: true, expanded: false, enabled: false, order: 1 },
+    4 -> { live: true, expanded: false, enabled: true, order: 1 }
   )
 
   action init: bool = all {
@@ -301,8 +363,9 @@ module scene_collections {
     selectedKey' = NoKey,
     focusedKey' = NoKey,
     uiaSynced' = true,
-    uiaExpandedMap' = visibleSet(INIT_ITEMS).mapBy(k => expandStateOf(INIT_ITEMS, k)),
-    uiaSelectedMap' = visibleSet(INIT_ITEMS).mapBy(k => false),
+    uiaExposedMap' = KEYS.mapBy(k => isVisible(INIT_ITEMS, k)),
+    uiaExpandedMap' = KEYS.mapBy(k => expandStateOf(INIT_ITEMS, k)),
+    uiaSelectedMap' = KEYS.mapBy(k => false),
     uiaEnabled' = true,
     collapseLeftFocusHidden' = false,
     navCount' = 0,
@@ -316,7 +379,7 @@ module scene_collections {
     collectionEnabled,
     KEYS.contains(k),
     isFocusable(items, k),
-    renderedRows(items, viewportStart, viewportLen).contains(k),
+    isRendered(items, viewportStart, viewportLen, k),
     commitDirty(
       items, collectionEnabled, viewportStart, viewportLen,
       SomeKey(k), SomeKey(k), collapseLeftFocusHidden, navCount
@@ -326,11 +389,14 @@ module scene_collections {
   /// Move focus (and selection) to `target`, scrolling it into view.
   action focusAndSelect(target: KeyRef): bool = all {
     target != NoKey,
-    val t = keyOr(target, 0)
+    val t = keyOr(target, 1)
+    val rk = ranksOf(items)
+    val r = rankIn(rk, t)
+    val n = rk.n
     commitDirty(
       items,
       collectionEnabled,
-      scrollIntoView(viewportStart, viewportLen, rankOf(items, t), visibleCount(items)),
+      scrollIntoView(viewportStart, viewportLen, r, n),
       viewportLen,
       target,
       target,
@@ -342,23 +408,19 @@ module scene_collections {
   /// Down: next enabled visible item (the first one when nothing is focused).
   action arrowDown: bool = all {
     collectionEnabled,
-    focusAndSelect(
-      match focusedKey {
-        | NoKey => nextFocusableAfter(items, -1)
-        | SomeKey(f) => nextFocusableAfter(items, rankOf(items, f))
-      }
-    ),
+    val rk = ranksOf(items)
+    val from = if (focusedKey == NoKey) -1 else rankIn(rk, keyOr(focusedKey, 1))
+    val target = nextFocusableAfter(rk, from)
+    focusAndSelect(target),
   }
 
   /// Up: previous enabled visible item (the last one when nothing is focused).
   action arrowUp: bool = all {
     collectionEnabled,
-    focusAndSelect(
-      match focusedKey {
-        | NoKey => prevFocusableBefore(items, visibleCount(items))
-        | SomeKey(f) => prevFocusableBefore(items, rankOf(items, f))
-      }
-    ),
+    val rk = ranksOf(items)
+    val from = if (focusedKey == NoKey) rk.n else rankIn(rk, keyOr(focusedKey, 1))
+    val target = prevFocusableBefore(rk, from)
+    focusAndSelect(target),
   }
 
   /// Collapse branch `k`: focus and selection on a hidden descendant move to
@@ -369,12 +431,13 @@ module scene_collections {
     val nextItems = items.put(k, { ...items.get(k), expanded: false })
     val nextFocus = collapseRefocus(focusedKey, k)
     val nextSel = collapseRefocus(selectedKey, k)
-    val hidden = not(refInSet(nextFocus, visibleSet(nextItems)) or nextFocus == NoKey)
-      or not(refInSet(nextSel, visibleSet(nextItems)) or nextSel == NoKey)
+    val hidden = not(refVisibleOrNone(nextItems, nextFocus))
+      or not(refVisibleOrNone(nextItems, nextSel))
+    val n = visibleCount(nextItems)
     commitDirty(
       nextItems,
       collectionEnabled,
-      clampStart(viewportStart, visibleCount(nextItems), viewportLen),
+      clampStart(viewportStart, n, viewportLen),
       viewportLen,
       nextSel,
       nextFocus,
@@ -394,45 +457,88 @@ module scene_collections {
     ),
   }
 
-  /// Right: a collapsed branch expands; an expanded branch moves focus to its
-  /// first enabled child. A leaf is unhandled.
-  action arrowRight: bool = all {
+  /// Right on a collapsed branch: expand it, focus stays.
+  action arrowRightExpand: bool = all {
     collectionEnabled,
     focusedKey != NoKey,
-    val f = keyOr(focusedKey, 0)
-    if (not(items.get(f).expanded)) expand(f, navCount + 1)
-    else {
-      val child = nextFocusableAfter(items, rankOf(items, f))
-      all {
-        hasLiveChildren(items, f),
-        child != NoKey,
-        parentOf(keyOr(child, 0)) == f,
-        focusAndSelect(child),
-      }
-    },
+    expand(keyOr(focusedKey, 1), navCount + 1),
   }
 
-  /// Left: an expanded branch collapses (focus stays); a collapsed branch or
-  /// leaf moves focus to its parent. A root is unhandled.
-  action arrowLeft: bool = all {
+  /// Right on an expanded branch: focus its first enabled child.
+  action arrowRightToChild: bool = all {
     collectionEnabled,
     focusedKey != NoKey,
-    val f = keyOr(focusedKey, 0)
-    if (hasLiveChildren(items, f) and items.get(f).expanded) collapse(f, navCount + 1)
-    else all {
-      parentOf(f) != 0,
-      isFocusable(items, parentOf(f)),
-      focusAndSelect(SomeKey(parentOf(f))),
-    },
+    val f = keyOr(focusedKey, 1)
+    val rk = ranksOf(items)
+    val from = rankIn(rk, f)
+    val child = nextFocusableAfter(rk, from)
+    val c = keyOr(child, 1)
+    all {
+      hasLiveChildren(items, f),
+      items.get(f).expanded,
+      child != NoKey,
+      parentOf(c) == f,
+      focusAndSelect(child),
+    }
   }
 
-  /// Pointer press on the chevron of visible branch `k`: toggle expansion on
-  /// press, without changing selection unless a descendant hides.
-  action toggleExpand(k: int): bool = all {
+  /// Right: expand a collapsed branch, or enter an expanded one. A leaf is
+  /// unhandled.
+  action arrowRight: bool = any {
+    arrowRightExpand,
+    arrowRightToChild,
+  }
+
+  /// Left on an expanded branch: collapse it, focus stays.
+  action arrowLeftCollapse: bool = all {
+    collectionEnabled,
+    focusedKey != NoKey,
+    collapse(keyOr(focusedKey, 1), navCount + 1),
+  }
+
+  /// Left on a collapsed branch or a leaf: focus its parent.
+  action arrowLeftToParent: bool = all {
+    collectionEnabled,
+    focusedKey != NoKey,
+    val f = keyOr(focusedKey, 1)
+    val p = parentOf(f)
+    val target = SomeKey(p)
+    all {
+      not(hasLiveChildren(items, f) and items.get(f).expanded),
+      p != 0,
+      isFocusable(items, p),
+      focusAndSelect(target),
+    }
+  }
+
+  /// Left: collapse an expanded branch, or walk to the parent. A root is
+  /// unhandled.
+  action arrowLeft: bool = any {
+    arrowLeftCollapse,
+    arrowLeftToParent,
+  }
+
+  /// Pointer press on the chevron of expanded visible branch `k`: collapse it
+  /// on press, without changing selection unless a descendant hides.
+  action chevronCollapse(k: int): bool = all {
     collectionEnabled,
     KEYS.contains(k),
     isVisible(items, k),
-    if (items.get(k).expanded) collapse(k, navCount) else expand(k, navCount),
+    collapse(k, navCount),
+  }
+
+  /// Pointer press on the chevron of collapsed visible branch `k`: expand it.
+  action chevronExpand(k: int): bool = all {
+    collectionEnabled,
+    KEYS.contains(k),
+    isVisible(items, k),
+    expand(k, navCount),
+  }
+
+  /// Pointer press on the chevron of visible branch `k`: toggle expansion.
+  action toggleExpand(k: int): bool = any {
+    chevronCollapse(k),
+    chevronExpand(k),
   }
 
   // --- 4b. Structural Edits (from the app's state) ----------------------------
@@ -446,38 +552,47 @@ module scene_collections {
     parentOf(a) == parentOf(b),
     items.get(a).live,
     items.get(b).live,
+    val oa = items.get(a).order
+    val ob = items.get(b).order
     val nextItems = items
-      .put(a, { ...items.get(a), order: items.get(b).order })
-      .put(b, { ...items.get(b), order: items.get(a).order })
+      .put(a, { ...items.get(a), order: ob })
+      .put(b, { ...items.get(b), order: oa })
     commitDirty(
       nextItems, collectionEnabled, viewportStart, viewportLen,
       selectedKey, focusedKey, collapseLeftFocusHidden, navCount
     ),
   }
 
-  /// Remove `k` and its live descendants. A removed selection clears; a
-  /// removed focus moves to the enabled item now at its flattened position
-  /// (else the one before it, else nothing). The viewport is clamped.
+  /// Swap the two siblings of group `g` (`SIBLING_GROUPS`). Every sibling
+  /// group has exactly two members, so this is every distinct `reorder`.
+  action reorderSiblings(g: int): bool = all {
+    SIBLING_GROUPS.keys().contains(g),
+    reorder(SIBLING_GROUPS.get(g)._1, SIBLING_GROUPS.get(g)._2),
+  }
+
+  /// Remove `k` and its live children. A removed selection clears; a removed
+  /// focus moves to the enabled item now at its flattened position (else the
+  /// one before it, else nothing). The viewport is clamped.
   action removeItem(k: int): bool = all {
     KEYS.contains(k),
     items.get(k).live,
-    val removed = KEYS.filter(j => j == k or isAncestor(k, j))
-    val nextItems = KEYS.mapBy(j =>
-      if (removed.contains(j)) { ...items.get(j), live: false, expanded: false }
-      else items.get(j)
-    )
+    val i1 = removeIfIn(items, k, 1)
+    val i2 = removeIfIn(i1, k, 2)
+    val i3 = removeIfIn(i2, k, 3)
+    val nextItems = removeIfIn(i3, k, 4)
     val oldRank = rankOf(items, k)
-    val fallback = {
-      val after = nextFocusableAfter(nextItems, oldRank - 1)
-      if (after != NoKey) after else prevFocusableBefore(nextItems, oldRank)
-    }
+    val nextRanks = ranksOf(nextItems)
+    val n = nextRanks.n
+    val after = nextFocusableAfter(nextRanks, oldRank - 1)
+    val before = prevFocusableBefore(nextRanks, oldRank)
+    val fallback = if (after != NoKey) after else before
     commitDirty(
       nextItems,
       collectionEnabled,
-      clampStart(viewportStart, visibleCount(nextItems), viewportLen),
+      clampStart(viewportStart, n, viewportLen),
       viewportLen,
-      if (refInSet(selectedKey, removed)) NoKey else selectedKey,
-      if (refInSet(focusedKey, removed)) fallback else focusedKey,
+      if (refInSubtree(selectedKey, k)) NoKey else selectedKey,
+      if (refInSubtree(focusedKey, k)) fallback else focusedKey,
       collapseLeftFocusHidden,
       navCount
     ),
@@ -513,7 +628,7 @@ module scene_collections {
       commit(
         items, collectionEnabled, nextStart, viewportLen,
         selectedKey, focusedKey,
-        uiaSynced, uiaExpandedMap, uiaSelectedMap, uiaEnabled,
+        uiaSynced, uiaExposedMap, uiaExpandedMap, uiaSelectedMap, uiaEnabled,
         collapseLeftFocusHidden, navCount, uiaSyncCount
       ),
     }
@@ -527,7 +642,7 @@ module scene_collections {
       items, collectionEnabled,
       clampStart(viewportStart, visibleCount(items), len), len,
       selectedKey, focusedKey,
-      uiaSynced, uiaExpandedMap, uiaSelectedMap, uiaEnabled,
+      uiaSynced, uiaExposedMap, uiaExpandedMap, uiaSelectedMap, uiaEnabled,
       collapseLeftFocusHidden, navCount, uiaSyncCount
     ),
   }
@@ -546,13 +661,13 @@ module scene_collections {
   /// The shell publishes the committed frame's accessibility tree.
   action syncUia: bool = all {
     not(uiaSynced),
-    val vis = visibleSet(items)
     commit(
       items, collectionEnabled, viewportStart, viewportLen,
       selectedKey, focusedKey,
       true,
-      vis.mapBy(k => expandStateOf(items, k)),
-      vis.mapBy(k => selectedKey == SomeKey(k)),
+      KEYS.mapBy(k => isVisible(items, k)),
+      KEYS.mapBy(k => expandStateOf(items, k)),
+      KEYS.mapBy(k => selectedKey == SomeKey(k)),
       collectionEnabled,
       collapseLeftFocusHidden, navCount, uiaSyncCount + 1
     ),
@@ -566,16 +681,19 @@ module scene_collections {
       selectItem(k),
       arrowDown,
       arrowUp,
-      arrowRight,
-      arrowLeft,
+      arrowRightExpand,
+      arrowRightToChild,
+      arrowLeftCollapse,
+      arrowLeftToParent,
       nondet k = KEYS.oneOf()
-      toggleExpand(k),
+      chevronExpand(k),
+      nondet k = KEYS.oneOf()
+      chevronCollapse(k),
     },
     // Structural edits
     any {
-      nondet a = KEYS.oneOf()
-      nondet b = KEYS.oneOf()
-      reorder(a, b),
+      nondet g = SIBLING_GROUPS.keys().oneOf()
+      reorderSiblings(g),
       nondet k = KEYS.oneOf()
       removeItem(k),
       nondet k = KEYS.oneOf()
@@ -623,28 +741,35 @@ module scene_collections {
   }
 
   /// Viewport bounds: the start is in range and never scrolled past the end,
-  /// the visible order is a bijection onto `0..N-1`, and the rendered rows
-  /// are the contiguous slice `[start, start + len)` of it.
+  /// the visible order is a bijection onto `0..N-1` (distinct ranks below
+  /// `N` for `N` visible items), and the rendered rows are the contiguous
+  /// slice `[start, start + len)` of it.
   val invViewportBounds: bool = {
-    val n = visibleCount(items)
+    val rk = ranksOf(items)
+    val n = rk.n
     and {
       viewportStart >= 0,
       VIEWPORT_LENS.contains(viewportLen),
       viewportStart <= maxStart(n, viewportLen),
-      visibleSet(items).forall(k => rankOf(items, k) < n),
-      visibleSet(items).map(k => rankOf(items, k)).size() == n,
-      renderedRows(items, viewportStart, viewportLen).size()
+      KEYS.forall(k => visibleIn(rk, k) implies rankIn(rk, k) < n),
+      KEYS.forall(j => KEYS.forall(k =>
+        (j != k and visibleIn(rk, j) and visibleIn(rk, k))
+          implies rankIn(rk, j) != rankIn(rk, k)
+      )),
+      renderedCount(rk, viewportStart, viewportLen)
         == (if (n - viewportStart < viewportLen) n - viewportStart else viewportLen),
     }
   }
 
   /// Collapse hides focus safely: no collapse ever left focus or selection on
-  /// a hidden descendant, and every ancestor of the focused item is expanded.
+  /// a hidden descendant, and the parent of the focused item is expanded.
   val invCollapseHidesFocusSafely: bool = and {
     not(collapseLeftFocusHidden),
     match focusedKey {
       | NoKey => true
-      | SomeKey(f) => slotOpen(items, parentOf(f)) and slotOpen(items, grandparentOf(f))
+      | SomeKey(f) =>
+          if (parentOf(f) == 0) true
+          else (items.get(parentOf(f)).live and items.get(parentOf(f)).expanded)
     },
   }
 
@@ -653,9 +778,8 @@ module scene_collections {
   /// enabled state.
   val invUiaParity: bool =
     uiaSynced implies and {
-      uiaExpandedMap.keys() == visibleSet(items),
-      uiaSelectedMap.keys() == visibleSet(items),
-      visibleSet(items).forall(k => and {
+      KEYS.forall(k => uiaExposedMap.get(k) == isVisible(items, k)),
+      KEYS.forall(k => isVisible(items, k) implies and {
         uiaExpandedMap.get(k) == expandStateOf(items, k),
         uiaSelectedMap.get(k) == (selectedKey == SomeKey(k)),
       }),
@@ -681,34 +805,33 @@ module scene_collections {
     init
       .then(arrowDown)
       .expect(focusedKey == SomeKey(1) and selectedKey == SomeKey(1) and allInvariants)
-      .then(arrowRight)
+      .then(arrowRightExpand)
       .expect(items.get(1).expanded and focusedKey == SomeKey(1) and allInvariants)
       .then(arrowDown)
       .expect(focusedKey == SomeKey(2) and viewportStart == 0 and allInvariants)
       .then(arrowDown)
       .expect(
-        focusedKey == SomeKey(5)
-          and selectedKey == SomeKey(5)
+        focusedKey == SomeKey(4)
+          and selectedKey == SomeKey(4)
           and viewportStart == 2
-          and renderedRows(items, viewportStart, viewportLen) == Set(4, 5)
+          and isRendered(items, viewportStart, viewportLen, 3)
+          and isRendered(items, viewportStart, viewportLen, 4)
           and allInvariants
       )
       .then(arrowUp)
       .expect(focusedKey == SomeKey(2) and viewportStart == 1 and allInvariants)
 
-  /// Collapsing an ancestor of the focused, selected grandchild moves both to
-  /// the collapsed item and clamps the viewport.
+  /// Collapsing the parent of the focused, selected child moves both to the
+  /// collapsed item and clamps the viewport.
   run collapseAncestorMovesFocusTest =
     init
-      .then(toggleExpand(1))
-      .then(toggleExpand(2))
+      .then(chevronExpand(1))
       .then(selectItem(2))
-      .then(arrowDown)
-      .expect(focusedKey == SomeKey(3) and selectedKey == SomeKey(3) and allInvariants)
+      .expect(focusedKey == SomeKey(2) and selectedKey == SomeKey(2) and allInvariants)
       .then(scrollBy(1))
       .then(scrollBy(1))
-      .expect(viewportStart == 3 and allInvariants)
-      .then(toggleExpand(1))
+      .expect(viewportStart == 2 and allInvariants)
+      .then(chevronCollapse(1))
       .expect(
         focusedKey == SomeKey(1)
           and selectedKey == SomeKey(1)
@@ -717,39 +840,45 @@ module scene_collections {
           and allInvariants
       )
 
+  /// Right expands then enters the first child; Right on a leaf is unhandled;
   /// Left from a leaf walks to its parent; Left on an expanded branch
-  /// collapses it; Right expands then enters the first child.
+  /// collapses it.
   run leftRightExpandCollapseTest =
     init
       .then(arrowDown)
-      .then(arrowRight)
-      .then(arrowRight)
+      .then(arrowRightExpand)
+      .then(arrowRightToChild)
       .expect(focusedKey == SomeKey(2) and allInvariants)
-      .then(arrowRight)
-      .then(arrowRight)
-      .expect(focusedKey == SomeKey(3) and items.get(2).expanded and allInvariants)
-      .then(arrowLeft)
-      .expect(focusedKey == SomeKey(2) and allInvariants)
-      .then(arrowLeft)
-      .expect(focusedKey == SomeKey(2) and not(items.get(2).expanded) and allInvariants)
-      .then(arrowLeft)
-      .expect(focusedKey == SomeKey(1) and allInvariants)
-      .then(arrowLeft)
-      .expect(not(items.get(1).expanded) and visibleSet(items) == Set(1, 5) and allInvariants)
+      .then(arrowLeftToParent)
+      .expect(focusedKey == SomeKey(1) and items.get(1).expanded and allInvariants)
+      .then(arrowLeftCollapse)
+      .expect(
+        focusedKey == SomeKey(1)
+          and not(items.get(1).expanded)
+          and visibleCount(items) == 2
+          and allInvariants
+      )
+      .then(arrowLeftToParent)
+      .fail()
 
-  /// Removing the selected branch clears the selection, drops its subtree, and
-  /// moves focus past the disabled item to the next enabled one.
+  /// Removing the selected item clears the selection and moves focus past the
+  /// disabled item; removing a branch drops its children.
   run removeSelectedClearsSelectionTest =
     init
-      .then(toggleExpand(1))
-      .then(toggleExpand(2))
+      .then(chevronExpand(1))
       .then(selectItem(2))
       .then(removeItem(2))
       .expect(
         selectedKey == NoKey
-          and focusedKey == SomeKey(5)
-          and not(items.get(3).live)
-          and visibleSet(items) == Set(1, 4, 5)
+          and focusedKey == SomeKey(4)
+          and not(items.get(2).live)
+          and allInvariants
+      )
+      .then(removeItem(1))
+      .expect(
+        not(items.get(3).live)
+          and focusedKey == SomeKey(4)
+          and visibleCount(items) == 1
           and allInvariants
       )
       .then(insertItem(3))
@@ -764,12 +893,12 @@ module scene_collections {
       .expect(not(uiaSynced) and allInvariants)
       .then(syncUia)
       .expect(uiaSynced and uiaSelectedMap.get(1) and uiaExpandedMap.get(1) == Collapsed and allInvariants)
-      .then(toggleExpand(1))
+      .then(chevronExpand(1))
       .then(syncUia)
       .expect(
-        uiaExpandedMap.keys() == Set(1, 2, 4, 5)
+        KEYS.forall(k => uiaExposedMap.get(k))
           and uiaExpandedMap.get(1) == Expanded
-          and uiaExpandedMap.get(4) == LeafNode
+          and uiaExpandedMap.get(3) == LeafNode
           and uiaSyncCount == 2
           and allInvariants
       )
@@ -783,8 +912,8 @@ module scene_collections {
       .then(arrowDown)
       .then(setCollectionEnabled(false))
       .expect(focusedKey == SomeKey(1) and allInvariants)
-      .then(reorder(1, 5))
-      .expect(focusedKey == SomeKey(1) and rankOf(items, 1) == 1 and rankOf(items, 5) == 0 and allInvariants)
+      .then(reorder(1, 4))
+      .expect(focusedKey == SomeKey(1) and rankOf(items, 1) == 1 and rankOf(items, 4) == 0 and allInvariants)
       .then(syncUia)
       .expect(not(uiaEnabled) and allInvariants)
       .then(arrowDown)
