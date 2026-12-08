@@ -910,7 +910,9 @@ security boundary as it is, a brief explanation is enough.
   Windows. Use specs for repeatable policy and result behavior.
 
 Put lasting explanations of hazards, controls, and security limits
-in the relevant manual chapter. Keep API doc comments focused on the
+in the relevant manual chapter. For a feature that grants external
+authority or waits on the outside world, that is its section in
+xref:architecture.adoc#feature-security[Security of each feature]. Keep API doc comments focused on the
 contract callers need at the call site, including authority, defaults,
 and result tags. Link to the manual for the rationale and examples.
 

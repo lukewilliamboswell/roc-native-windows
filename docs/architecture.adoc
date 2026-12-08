@@ -591,6 +591,235 @@ able to handle a denial, ask for a fresh selection, or report a limit by
 matching on the result, without parsing a string. Limit result payloads
 and diagnostics to details the caller is authorized to see.
 
+[#feature-security]
+== Security of each feature
+
+This chapter holds the lasting security discussion of the features that
+wait (xref:contributing.adoc#review-host-authority[Review each
+feature's security model]). For each it says what the author declares,
+what code can then use it, what happens when untrusted data chooses the
+target, and what bounds exhaustion. The numbers come from the host's
+constants, named in each section.
+
+[#security-tcp]
+=== TCP and TLS
+
+*What the author declares.* `Win.Features.tcp({ endpoints })` lists at
+most 64 endpoints, in three forms:
+
+* `Exact(host, port)` exposes one server.
+* `AnyHostOn(port)` exposes every host the machine can reach on one
+  port, loopback and the local network included.
+* `AnyEndpoint` exposes every host on every port the machine can reach.
+
+The startup pass checks the list and seals it. Nothing extends it later.
+
+*What code can use it.* Any code that runs in a worker task, the app's
+dependencies included, can connect to anything the list admits. The
+grant is the app's, not a package's. A `Connection` carries the
+authority to talk to its endpoint, which was checked at connect, so code
+that is handed one can use it.
+
+*Untrusted targets.* A target may come from data the app does not
+control, such as an LDAP referral, a host name in a server's reply or a
+user's input. With `Exact` grants, a target outside the list answers
+`NotPermitted` before any lookup, socket or slot. With `AnyHostOn` or
+`AnyEndpoint`, the data chooses the host. It can point the app at an
+internal service or at `localhost`. A library that follows a referral
+may also send its bind credentials to the new host. TLS then proves that
+the host owns its name, not that the app should trust it with a
+password. An app that follows referrals under a wildcard grant should
+check the referred host against a list of its own first.
+
+*The check is on the name as written.* The host normalises case, a
+trailing dot and IPv6 brackets, then matches the name the task wrote,
+before any lookup (`host_policy::tcp`, model
+`models/tcp_policy.qnt`). Granting `ldap.example.com` does not grant the
+addresses it resolves to, and granting an address does not grant a name.
+`localhost` means only itself and connects to `::1` then `127.0.0.1`
+with no lookup. The check does not look at where DNS sends a granted
+name: whoever controls the name's DNS controls where a plain connection
+goes. TLS is what binds the connection to the name.
+
+*What TLS verifies.* `connect_tls!` and `start_tls!` use SChannel with
+TLS 1.2 or 1.3 only, and refuse a TLS 1.2 renegotiation. The host builds
+the peer's chain with the current user's chain engine, so it trusts what
+the user's Windows certificate store trusts, machine and organisation
+roots included. It checks the chain with the SSL policy: signatures,
+validity dates, the server-auth usage and the name the task connected
+to, which is also the name sent as SNI. An IP address is matched against
+the certificate's IP names. The client sends nothing after the peer's
+certificate until the chain is accepted. `extra_roots` adds at most 64
+self-signed roots, held in memory and never put in a Windows store. They
+are tried only when the system chain fails for want of a root, and the
+same checks apply. There is no switch that turns checking off. The code
+is `host/src/net/tls/validate.rs`, with framing and phases in
+`host-net`.
+
+*What TLS does not verify.* Revocation is read from the local cache only
+and soft-fails: a certificate the cache says is revoked is refused
+(`HandshakeFailed(0x80092010)`), and one whose status is not cached
+passes. There is no certificate pinning and no client certificate. A
+root that the user or their organisation installed, such as an
+inspecting proxy's, is trusted like any other. A plain `connect!`
+verifies nothing. After `start_tls!` the session is verified, but an
+attacker can strip the protocol's own offer of StartTLS before it, so an
+app that requires TLS must refuse to go on without it.
+
+*Hosts that validation may contact.* Validation never fetches a CRL or
+asks an OCSP responder. Windows' chain engine may still make two
+fetches, each bounded by 5 seconds (`URL_RETRIEVAL_TIMEOUT_MS`): a
+missing intermediate certificate from the `caIssuers` URL in the peer's
+certificate, a host the peer's CA chose; and a root not yet on the
+machine from Windows' automatic root update,
+`ctldl.windowsupdate.com`. Neither is in the app's grant. A chain built
+only from `extra_roots` fetches nothing.
+
+*Exhaustion.*
+
+* Connections: 16,384 process-wide and 256 per job attempt or request,
+  counting live ones and ones closing (`GLOBAL_CAP`, `PER_OWNER_CAP` in
+  `host/src/effects/tcp/conn.rs`). Past either, a connect answers
+  `TooManyConnections` at once, before any lookup or socket.
+* Time: `connect_timeout` (default 5 s) covers the lookup, every address
+  and the handshake. `io_timeout` (default 30 s, or `Unlimited`) covers
+  each read and write. A timed-out read leaves the connection usable.
+* Memory: one read answers at most 1 MiB (`READ_LIMIT` in `host-net`).
+  An idle connection holds no receive buffer. Writes go out in 64 KiB
+  chunks copied to the host heap. A TLS record is at most 18 KiB.
+* Threads: a waiting connection holds no worker thread. Certificate
+  validation runs on threads of its own, one per connection in its
+  handshake, reused when idle. A connect that times out stops waiting
+  for the verdict, but that thread stays busy until Windows returns.
+
+See xref:apps.adoc#tcp-endpoints[Grant TCP endpoints] and
+xref:apps.adoc#tcp[Open TCP connections].
+
+[#security-cmd]
+=== Other programs
+
+*What the author declares.* `Win.Features.cmd` and nothing else. It
+carries no list and sets no limit.
+
+*Cmd cannot be confined.* With the registration, the app can run any
+program, with any arguments, with the full rights of the user running
+the app. No platform check stands between a granted app and a program.
+The author owns what the app runs.
+
+*What code can use it.* Any code that runs in a worker task, every
+dependency included, can run anything. Review dependencies as you would
+code that starts programs itself. Without the registration every call
+answers `NotPermitted`, nothing starts, and the executable does not
+contain the code that starts processes (`check_linked_features!` in
+`scripts/build.roc`).
+
+*Untrusted targets.* A program name chosen by untrusted data lets that
+data run anything. Arguments are safer, not safe. Each one reaches the
+program exactly as written, quoted by `host-cmd`, and no shell reads it.
+The program still reads it by its own rules: an argument that starts
+with `-` may be taken as an option. Put `--` before untrusted arguments
+when the program supports it. The platform refuses to run a batch file
+(`BatchFile`), under every spelling Windows would still run as one,
+because `cmd.exe` reads its arguments by other rules
+(`docs/internal/p-cmd-quoting.md`). Never pass untrusted text to
+`cmd.exe` or to PowerShell's `-Command`.
+
+*The name as written.* A name with a path separator is used as a path.
+A bare name is looked up only in the folders of the `PATH` the app
+started with, as written and then with `.exe` added. `PATHEXT` is never
+read, and unlike `CreateProcessW` the app's folder and the current
+folder are not searched. A folder on `PATH` that others can write to can
+still hold a program of the same name, so give a full path, or package
+the program and use `Cmd.asset`, when it matters which file runs. The
+resolved path is the one checked and launched.
+
+*What the child gets.* The user's identity and environment, with the
+`env` changes on top. It inherits no handle but those of its standard
+streams: the launch passes an explicit handle list. Its pipes are named pipes that
+refuse remote clients. Each child runs in a job object nested in the
+app's. Dropping its `Process`, ending its job, or closing the app ends
+it and everything it started (`host/src/effects/cmd/process.rs`).
+
+*Exhaustion.*
+
+* Processes: 1,024 app-wide and 64 per job attempt or request
+  (`APP_CAP`, `JOB_CAP`). Past either, a run answers
+  `TooManyProcesses`.
+* Output: `output!` collects at most 16 MiB per stream (`OUTPUT_LIMIT`
+  in `host/src/effects/cmd.rs`), then ends the program and answers
+  `TooLarge`. A spawned process has a 1 MiB buffer per stream
+  (`host_cmd::pipes`); when it is full the program waits for the task to
+  read.
+* Threads: a job waiting on a program holds no worker thread. A job
+  stopped while its program stalls still stops, and the program ends.
+
+See xref:apps.adoc#run-programs[Run other programs].
+
+[#security-workers]
+=== Workers and streaming tasks
+
+*What the author declares.* `Win.Features.workers`, with each task's
+registration in `with_workers`. Workers carry no external authority of
+their own.
+
+*What code can use it.* A job can use the handles in its input and the
+app's other grants, such as `Tcp` and `Cmd`, which apply to every task.
+A connection or process moves with each send, so one holder uses it at
+a time. A file sent to a job copies access, and a read-only file stays
+read-only in the job. A connection or process cannot be sent to a
+preparation.
+
+*Untrusted input.* A job's input is decoded by the codec the compiler
+derives for the task's input type, so it cannot take a shape the type
+does not allow. A payload nests at most 128 levels and carries at most
+64 handles (`MAX_MESSAGE_HANDLES` in `host/src/effects/workers.rs`). A
+request that carries a handle already moved or closed is refused.
+
+*Exhaustion.*
+
+* Requests: the engine refuses past `max_inflight` requests in flight
+  (32 by default, `ProgramProps`). Each open stream holds one of them
+  until it ends.
+* Jobs: about one and a half per worker thread run at once. Up to 10,000
+  more may queue, with at most 256 MiB of input between them, and up to
+  10,000 may wait (`host-scheduler`). Past those bounds a request answers
+  `Refused`, but never while the queue is empty.
+* Memory: the scheduler admits jobs within the worker memory budget, and
+  waiting jobs hold at most half of it. `memory_limit` bounds one job.
+* Time: `timeout` bounds a job, up to ten minutes, or is `Unlimited`.
+  A cancelled `Finish` job with no timeout is stopped ten minutes after
+  it was asked for.
+* Streams: the host keeps at most eight unread updates or 4 MiB per
+  stream (`host_scheduler::stream`), then the job waits. An update over
+  4 MiB is a contract error in the job.
+* Files: 4,096 open app-wide and 256 per job.
+
+See xref:apps.adoc#streaming-tasks[Stream updates from a worker task]
+and the contract in `platform/Worker.roc`.
+
+[#security-job-inputs]
+=== A job's clocks, random bytes and sleep
+
+*What the author declares.* Nothing. `System.now_ms!`,
+`System.monotonic_ms!`, `System.random_bytes!` and `System.sleep!` read
+the process's own clock and entropy, or wait on a timer, and grant no
+external authority. The caller-context check is their only gate: a
+preparation and the page get `WrongContext`.
+
+*What they change.* A job that reads a clock or random bytes is no
+longer a function of its input alone. Run again, it may answer
+differently. A job that sleeps is marked and never run again
+(<<effects-that-wait>>). In a spec, each job draws from its own
+deterministic stream and reads the spec's virtual time.
+
+*Exhaustion.* One `random_bytes!` call draws at most 65,536 bytes
+(`TooLarge` past it). One sleep lasts at most about 49.7 days
+(`MAX_SLEEP_MS` in `host/src/effects/waits.rs`); the job's `timeout`
+still applies. A sleeping job holds no worker thread and counts toward
+the 10,000 waiting jobs.
+
+See xref:apps.adoc#system-services[Read time and regional settings].
+
 [#redistributable-inputs]
 == What the bundle contains
 
