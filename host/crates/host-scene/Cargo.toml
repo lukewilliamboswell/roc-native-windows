@@ -1,0 +1,19 @@
+[package]
+name = "host-scene"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure retained scene tree, layout, input, transitions, text editing, and CPU rasterizer with no Win32"
+
+[dependencies]
+kurbo = { workspace = true }
+parley = { workspace = true }
+peniko = { workspace = true }
+taffy = { workspace = true }
+vello_cpu = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

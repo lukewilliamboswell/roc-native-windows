@@ -1,0 +1,1087 @@
+//! Text editing state (`parley::PlainEditor` + password masking + IME composing
+//! guard + pluggable `WordBreaker`).
+
+use std::ops::Range;
+
+use kurbo::Rect;
+use parley::{
+    BoundingBox, FontContext, FontFamily, Layout, LayoutContext, PlainEditor, StyleProperty,
+};
+use peniko::Color;
+
+use crate::attrs::{TextEditProps, resolve_font_stack};
+use crate::types::{ColorBrush, InputMode};
+
+/// Default password masking character (`U+2022 BULLET`).
+pub const DEFAULT_PASSWORD_MASK: char = '•';
+
+/// Pluggable word-boundary breaker for Ctrl+Left/Right navigation and a11y
+/// word-start metadata.
+///
+/// `host-scene` ships `DefaultWordBreaker` (pure Rust, zero OS dependencies).
+/// Phase 2 host code on Windows can implement this trait over system `icu.dll`
+/// (`ubrk_open`) without pulling in `parley/complex-scripts` (+2.93 MiB).
+pub trait WordBreaker {
+    /// Return the UTF-8 byte offset of the previous word boundary strictly before
+    /// `byte_index` (or `0` when at the start).
+    fn prev_word_boundary(&self, text: &str, byte_index: usize) -> usize;
+
+    /// Return the UTF-8 byte offset of the next word boundary strictly after
+    /// `byte_index` (or `text.len()` when at the end).
+    fn next_word_boundary(&self, text: &str, byte_index: usize) -> usize;
+
+    /// Return sorted UTF-8 byte offsets of all word starts within `text`.
+    fn word_starts(&self, text: &str) -> Vec<usize> {
+        let mut starts = Vec::new();
+        let mut idx = 0;
+        while idx < text.len() {
+            let next = self.next_word_boundary(text, idx);
+            if next <= idx {
+                break;
+            }
+            let slice = &text[idx..next];
+            if let Some((offset, _)) = slice.char_indices().find(|(_, c)| !c.is_whitespace()) {
+                starts.push(idx + offset);
+            }
+            idx = next;
+        }
+        starts
+    }
+}
+
+/// Pure-Rust UAX #29-inspired word-boundary breaker.
+///
+/// Groups Unicode alphabetic/numeric/underscore word runs (handling internal
+/// apostrophes like `don't`), treats CJK ideographs/kana individually so
+/// navigation stays usable without a 3 MiB segmentation table, groups
+/// punctuation runs, and skips whitespace cleanly.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultWordBreaker;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CharClass {
+    Whitespace,
+    Word,
+    Cjk,
+    Punct,
+}
+
+fn classify_char(ch: char) -> CharClass {
+    if ch.is_whitespace() {
+        CharClass::Whitespace
+    } else if is_cjk_char(ch) {
+        CharClass::Cjk
+    } else if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0x20000..=0x2A6DF // CJK Extension B
+    )
+}
+
+impl WordBreaker for DefaultWordBreaker {
+    fn prev_word_boundary(&self, text: &str, byte_index: usize) -> usize {
+        let clamped = clamp_char_boundary(text, byte_index);
+        if clamped == 0 {
+            return 0;
+        }
+        let prefix = &text[..clamped];
+        let mut iter = prefix.char_indices().rev().peekable();
+
+        // Skip trailing whitespace before the caret.
+        while let Some(&(_, ch)) = iter.peek() {
+            if classify_char(ch) == CharClass::Whitespace {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+
+        let Some((mut boundary, first_ch)) = iter.next() else {
+            return 0;
+        };
+        let target_class = classify_char(first_ch);
+        if target_class == CharClass::Cjk {
+            return boundary;
+        }
+
+        while let Some(&(pos, ch)) = iter.peek() {
+            let cls = classify_char(ch);
+            if cls == target_class {
+                boundary = pos;
+                iter.next();
+            } else if target_class == CharClass::Word && (ch == '\'' || ch == '\u{2019}') {
+                // Keep internal apostrophe (`don't`) joined with preceding word chars.
+                let before = &prefix[..pos];
+                if before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|prev| classify_char(prev) == CharClass::Word)
+                {
+                    boundary = pos;
+                    iter.next();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        boundary
+    }
+
+    fn next_word_boundary(&self, text: &str, byte_index: usize) -> usize {
+        let clamped = clamp_char_boundary(text, byte_index);
+        if clamped >= text.len() {
+            return text.len();
+        }
+        let suffix = &text[clamped..];
+        let mut iter = suffix.char_indices().peekable();
+
+        // Skip leading whitespace from the caret.
+        while let Some(&(_, ch)) = iter.peek() {
+            if classify_char(ch) == CharClass::Whitespace {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+
+        let Some((start_rel, first_ch)) = iter.next() else {
+            return text.len();
+        };
+        let mut end_rel = start_rel + first_ch.len_utf8();
+        let target_class = classify_char(first_ch);
+        if target_class == CharClass::Cjk {
+            return clamped + end_rel;
+        }
+
+        while let Some(&(pos, ch)) = iter.peek() {
+            let cls = classify_char(ch);
+            if cls == target_class {
+                end_rel = pos + ch.len_utf8();
+                iter.next();
+            } else if target_class == CharClass::Word && (ch == '\'' || ch == '\u{2019}') {
+                let after = &suffix[pos + ch.len_utf8()..];
+                if after
+                    .chars()
+                    .next()
+                    .is_some_and(|next| classify_char(next) == CharClass::Word)
+                {
+                    end_rel = pos + ch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        clamped + end_rel
+    }
+}
+
+/// Clamp `idx` down to a valid UTF-8 character boundary within `s`.
+#[must_use]
+pub fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Convert a UTF-16 code-unit offset (e.g. Windows `GCS_CURSORPOS`) into a UTF-8
+/// byte offset inside `utf8_str`.
+#[must_use]
+pub fn utf16_units_to_utf8_byte(utf8_str: &str, utf16_offset: usize) -> usize {
+    let mut units = 0usize;
+    for (byte_idx, ch) in utf8_str.char_indices() {
+        if units >= utf16_offset {
+            return byte_idx;
+        }
+        units += ch.len_utf16();
+    }
+    utf8_str.len()
+}
+
+/// Retained text-editor state for a `prim-text-edit` node.
+///
+/// Unifies plain-text editing (`parley::PlainEditor<ColorBrush>`), password
+/// masking (`InputMode::Password`), and the IME composition guard
+/// (`models/scene_input.qnt`).
+pub struct TextEditState {
+    editor: PlainEditor<ColorBrush>,
+    mode: InputMode,
+    multiline: bool,
+    enabled: bool,
+    mask_char: char,
+    /// Real secret text when `mode == InputMode::Password`.
+    secret: String,
+    /// Character-index `(anchor, focus)` selection mirror for `Password` mode
+    /// (ensures password editing stays exact even in zero-font headless tests).
+    password_sel: (usize, usize),
+    /// Active IME session flag (true from `ime_start_composition` until `ime_end_composition`,
+    /// or while `editor.is_composing()`).
+    ime_active: bool,
+    /// Deferred controlled `value` pushed from Roc while IME composition was active.
+    pending_controlled_value: Option<String>,
+    /// Observer counters (useful for invariants and diagnostics).
+    ime_deferred_count: usize,
+    ime_settled_count: usize,
+    /// Cached styling to avoid redundant editor style rebuilds.
+    font_family: String,
+    font_size: f32,
+    color: Color,
+    width: Option<f32>,
+    scale: f32,
+}
+
+impl std::fmt::Debug for TextEditState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextEditState")
+            .field("mode", &self.mode)
+            .field("multiline", &self.multiline)
+            .field("enabled", &self.enabled)
+            .field("is_composing", &self.is_composing())
+            .field(
+                "has_pending_controlled_value",
+                &self.pending_controlled_value.is_some(),
+            )
+            .field("committed_len", &self.committed_text().len())
+            .finish()
+    }
+}
+
+impl TextEditState {
+    /// Construct a new `TextEditState` from initial `TextEditProps`.
+    #[must_use]
+    pub fn new(props: &TextEditProps) -> Self {
+        let mut editor = PlainEditor::new(props.font_size.max(1.0));
+        apply_editor_styles(
+            &mut editor,
+            &props.font_family,
+            props.font_size,
+            props.color,
+        );
+        let mut state = Self {
+            editor,
+            mode: props.input_mode,
+            multiline: props.multiline,
+            enabled: props.enabled,
+            mask_char: DEFAULT_PASSWORD_MASK,
+            secret: String::new(),
+            password_sel: (0, 0),
+            ime_active: false,
+            pending_controlled_value: None,
+            ime_deferred_count: 0,
+            ime_settled_count: 0,
+            font_family: props.font_family.clone(),
+            font_size: props.font_size,
+            color: props.color,
+            width: None,
+            scale: 1.0,
+        };
+        if !props.value.is_empty() {
+            state.set_value_immediate(&props.value);
+        }
+        state
+    }
+
+    /// Reconcile style and configuration properties from `TextEditProps`
+    /// (excluding controlled `value`, which goes through `sync_controlled_value`).
+    pub fn apply_props(
+        &mut self,
+        props: &TextEditProps,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        self.multiline = props.multiline;
+        self.enabled = props.enabled;
+
+        let style_changed = self.font_family != props.font_family
+            || (self.font_size - props.font_size).abs() > f32::EPSILON
+            || self.color != props.color;
+        if style_changed {
+            self.font_family.clone_from(&props.font_family);
+            self.font_size = props.font_size;
+            self.color = props.color;
+            apply_editor_styles(
+                &mut self.editor,
+                &self.font_family,
+                self.font_size,
+                self.color,
+            );
+        }
+
+        if self.mode != props.input_mode {
+            let current_text = self.committed_text();
+            self.mode = props.input_mode;
+            self.set_value_immediate(&current_text);
+        }
+
+        self.editor.refresh_layout(font_cx, layout_cx);
+    }
+
+    /// Update layout width and DPI scale on the underlying `PlainEditor`.
+    pub fn set_layout_metrics(
+        &mut self,
+        width: Option<f32>,
+        scale: f32,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        let width_changed = self.width != width;
+        let scale_changed = (self.scale - scale).abs() > f32::EPSILON;
+        if width_changed {
+            self.width = width;
+            self.editor.set_width(width);
+        }
+        if scale_changed {
+            self.scale = scale;
+            self.editor.set_scale(scale);
+        }
+        if width_changed || scale_changed {
+            self.editor.refresh_layout(font_cx, layout_cx);
+        }
+    }
+
+    /// Current input mode (`Plain` or `Password`).
+    #[must_use]
+    pub const fn input_mode(&self) -> InputMode {
+        self.mode
+    }
+
+    /// Whether this editor accepts newlines.
+    #[must_use]
+    pub const fn is_multiline(&self) -> bool {
+        self.multiline
+    }
+
+    /// Whether this editor is currently enabled.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// True if an IME composition session or preedit range is active.
+    #[must_use]
+    pub fn is_composing(&self) -> bool {
+        self.ime_active || self.editor.is_composing()
+    }
+
+    /// True if a controlled value sync from Roc is deferred waiting for IME end.
+    #[must_use]
+    pub fn has_pending_controlled_sync(&self) -> bool {
+        self.pending_controlled_value.is_some()
+    }
+
+    /// Number of controlled syncs deferred while IME was composing.
+    #[must_use]
+    pub const fn ime_deferred_count(&self) -> usize {
+        self.ime_deferred_count
+    }
+
+    /// Number of deferred controlled syncs settled on IME commit/end.
+    #[must_use]
+    pub const fn ime_settled_count(&self) -> usize {
+        self.ime_settled_count
+    }
+
+    /// Return the committed text (the real secret in `Password` mode; committed
+    /// text excluding any active IME preedit in `Plain` mode).
+    #[must_use]
+    pub fn committed_text(&self) -> String {
+        match self.mode {
+            InputMode::Plain => self.editor.text().to_string(),
+            InputMode::Password => self.secret.clone(),
+        }
+    }
+
+    /// Return the raw displayed buffer (masked bullets in `Password` mode;
+    /// committed + active preedit in `Plain` mode).
+    #[must_use]
+    pub fn displayed_text(&self) -> &str {
+        self.editor.raw_text()
+    }
+
+    /// Access the underlying `PlainEditor` (read-only).
+    #[must_use]
+    pub fn editor(&self) -> &PlainEditor<ColorBrush> {
+        &self.editor
+    }
+
+    /// Access the underlying `PlainEditor` (mutable, e.g. for `ParleyAccessBridge`).
+    pub fn editor_mut(&mut self) -> &mut PlainEditor<ColorBrush> {
+        &mut self.editor
+    }
+
+    /// Reconcile a controlled `value` attribute from Roc.
+    ///
+    /// **IME composition invariant (`models/scene_input.qnt`):**
+    /// Never overwrites the editor buffer while `is_composing()` is true; instead
+    /// records `pending_controlled_value` and applies it cleanly on
+    /// `ime_end_composition`.
+    ///
+    /// Returns `true` if the editor content changed immediately, `false` if
+    /// deferred or unchanged.
+    pub fn sync_controlled_value(
+        &mut self,
+        value: &str,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> bool {
+        if self.is_composing() {
+            self.pending_controlled_value = Some(value.to_owned());
+            self.ime_deferred_count += 1;
+            return false;
+        }
+        if self.committed_text() == value {
+            return false;
+        }
+        self.set_value_immediate(value);
+        self.editor.refresh_layout(font_cx, layout_cx);
+        true
+    }
+
+    fn set_value_immediate(&mut self, value: &str) {
+        let sanitized = self.sanitize_input(value);
+        match self.mode {
+            InputMode::Plain => {
+                self.secret.clear();
+                self.password_sel = (0, 0);
+                self.editor.set_text(&sanitized);
+            }
+            InputMode::Password => {
+                self.secret = sanitized;
+                let char_len = self.secret.chars().count();
+                self.password_sel = (char_len, char_len);
+                let masked: String = std::iter::repeat_n(self.mask_char, char_len).collect();
+                self.editor.set_text(&masked);
+            }
+        }
+    }
+
+    fn sanitize_input(&self, text: &str) -> String {
+        if self.multiline {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.chars()
+                .filter(|&c| c != '\r' && c != '\n')
+                .collect::<String>()
+        }
+    }
+
+    /// Insert or replace the current selection with user text. Returns `true`
+    /// if text changed.
+    pub fn insert_str(
+        &mut self,
+        text: &str,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> bool {
+        if !self.enabled || text.is_empty() {
+            return false;
+        }
+        let sanitized = self.sanitize_input(text);
+        if sanitized.is_empty() {
+            return false;
+        }
+        match self.mode {
+            InputMode::Plain => {
+                self.editor
+                    .driver(font_cx, layout_cx)
+                    .insert_or_replace_selection(&sanitized);
+            }
+            InputMode::Password => {
+                let sel = self.password_selection_char_range();
+                let start_b = self.secret_char_to_byte(sel.start);
+                let end_b = self.secret_char_to_byte(sel.end);
+                self.secret.replace_range(start_b..end_b, &sanitized);
+                let inserted_chars = sanitized.chars().count();
+                let next_pos = sel.start + inserted_chars;
+                self.password_sel = (next_pos, next_pos);
+                let masked: String =
+                    std::iter::repeat_n(self.mask_char, self.secret.chars().count()).collect();
+                self.editor.set_text(&masked);
+                let byte_pos = next_pos * self.mask_len();
+                self.editor
+                    .driver(font_cx, layout_cx)
+                    .select_byte_range(byte_pos, byte_pos);
+            }
+        }
+        true
+    }
+
+    /// Replace the current selection (including with empty text). Used by
+    /// `Action::ReplaceSelectedText` from accessibility clients.
+    pub fn replace_selected_text(
+        &mut self,
+        text: &str,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let sanitized = self.sanitize_input(text);
+        match self.mode {
+            InputMode::Plain => {
+                self.editor
+                    .driver(font_cx, layout_cx)
+                    .insert_or_replace_selection(&sanitized);
+            }
+            InputMode::Password => {
+                let sel = self.password_selection_char_range();
+                let start_b = self.secret_char_to_byte(sel.start);
+                let end_b = self.secret_char_to_byte(sel.end);
+                self.secret.replace_range(start_b..end_b, &sanitized);
+                let inserted_chars = sanitized.chars().count();
+                let next_pos = sel.start + inserted_chars;
+                self.password_sel = (next_pos, next_pos);
+                let masked: String =
+                    std::iter::repeat_n(self.mask_char, self.secret.chars().count()).collect();
+                self.editor.set_text(&masked);
+                let byte_pos = next_pos * self.mask_len();
+                self.editor
+                    .driver(font_cx, layout_cx)
+                    .select_byte_range(byte_pos, byte_pos);
+            }
+        }
+        true
+    }
+
+    /// Delete one character (or active selection) backward.
+    pub fn backspace(
+        &mut self,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let before = self.committed_text();
+        match self.mode {
+            InputMode::Plain => {
+                self.editor.driver(font_cx, layout_cx).backdelete();
+            }
+            InputMode::Password => {
+                let sel = self.password_selection_char_range();
+                let next_pos = if sel.is_empty() {
+                    if sel.start > 0 {
+                        let start_b = self.secret_char_to_byte(sel.start - 1);
+                        let end_b = self.secret_char_to_byte(sel.start);
+                        self.secret.replace_range(start_b..end_b, "");
+                        sel.start - 1
+                    } else {
+                        0
+                    }
+                } else {
+                    let start_b = self.secret_char_to_byte(sel.start);
+                    let end_b = self.secret_char_to_byte(sel.end);
+                    self.secret.replace_range(start_b..end_b, "");
+                    sel.start
+                };
+                self.password_sel = (next_pos, next_pos);
+                let masked: String =
+                    std::iter::repeat_n(self.mask_char, self.secret.chars().count()).collect();
+                self.editor.set_text(&masked);
+                let byte_pos = next_pos * self.mask_len();
+                self.editor
+                    .driver(font_cx, layout_cx)
+                    .select_byte_range(byte_pos, byte_pos);
+            }
+        }
+        self.committed_text() != before
+    }
+
+    /// Delete one character (or active selection) forward.
+    pub fn delete(
+        &mut self,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let before = self.committed_text();
+        match self.mode {
+            InputMode::Plain => {
+                self.editor.driver(font_cx, layout_cx).delete();
+            }
+            InputMode::Password => {
+                let sel = self.password_selection_char_range();
+                if sel.is_empty() {
+                    let total_chars = self.secret.chars().count();
+                    if sel.start < total_chars {
+                        let start_b = self.secret_char_to_byte(sel.start);
+                        let end_b = self.secret_char_to_byte(sel.start + 1);
+                        self.secret.replace_range(start_b..end_b, "");
+                    }
+                } else {
+                    let start_b = self.secret_char_to_byte(sel.start);
+                    let end_b = self.secret_char_to_byte(sel.end);
+                    self.secret.replace_range(start_b..end_b, "");
+                }
+                self.password_sel = (sel.start, sel.start);
+                let masked: String =
+                    std::iter::repeat_n(self.mask_char, self.secret.chars().count()).collect();
+                self.editor.set_text(&masked);
+                let byte_pos = sel.start * self.mask_len();
+                self.editor
+                    .driver(font_cx, layout_cx)
+                    .select_byte_range(byte_pos, byte_pos);
+            }
+        }
+        self.committed_text() != before
+    }
+
+    /// Move caret left (or extend selection if `extend`).
+    pub fn move_left(
+        &mut self,
+        extend: bool,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        if self.mode == InputMode::Password {
+            let (anchor, focus) = self.password_sel;
+            let next_focus = focus.saturating_sub(1);
+            self.password_sel = if extend {
+                (anchor, next_focus)
+            } else {
+                (next_focus, next_focus)
+            };
+        }
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if extend {
+            drv.select_left();
+        } else {
+            drv.move_left();
+        }
+    }
+
+    /// Move caret right (or extend selection if `extend`).
+    pub fn move_right(
+        &mut self,
+        extend: bool,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        if self.mode == InputMode::Password {
+            let max_chars = self.secret.chars().count();
+            let (anchor, focus) = self.password_sel;
+            let next_focus = (focus + 1).min(max_chars);
+            self.password_sel = if extend {
+                (anchor, next_focus)
+            } else {
+                (next_focus, next_focus)
+            };
+        }
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if extend {
+            drv.select_right();
+        } else {
+            drv.move_right();
+        }
+    }
+
+    /// Move caret left by one word using `breaker`.
+    ///
+    /// In `Password` mode, clamps to the start of the field so word boundaries
+    /// in the secret are never leaked.
+    pub fn move_word_left(
+        &mut self,
+        extend: bool,
+        breaker: &dyn WordBreaker,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        if self.mode == InputMode::Password {
+            let anchor_chars = self.password_sel.0;
+            self.password_sel = if extend { (anchor_chars, 0) } else { (0, 0) };
+            let anchor_bytes = anchor_chars * self.mask_len();
+            let mut drv = self.editor.driver(font_cx, layout_cx);
+            if extend {
+                drv.select_byte_range(anchor_bytes, 0);
+            } else {
+                drv.select_byte_range(0, 0);
+            }
+            return;
+        }
+        let sel = self.editor.raw_selection();
+        let anchor = sel.anchor().index();
+        let focus = sel.focus().index();
+        let target = breaker.prev_word_boundary(self.editor.raw_text(), focus);
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if extend {
+            drv.select_byte_range(anchor, target);
+        } else {
+            drv.select_byte_range(target, target);
+        }
+    }
+
+    /// Move caret right by one word using `breaker`.
+    ///
+    /// In `Password` mode, clamps to the end of the field so word boundaries
+    /// in the secret are never leaked.
+    pub fn move_word_right(
+        &mut self,
+        extend: bool,
+        breaker: &dyn WordBreaker,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        if self.mode == InputMode::Password {
+            let max_chars = self.secret.chars().count();
+            let anchor_chars = self.password_sel.0;
+            self.password_sel = if extend {
+                (anchor_chars, max_chars)
+            } else {
+                (max_chars, max_chars)
+            };
+            let anchor_bytes = anchor_chars * self.mask_len();
+            let end_bytes = max_chars * self.mask_len();
+            let mut drv = self.editor.driver(font_cx, layout_cx);
+            if extend {
+                drv.select_byte_range(anchor_bytes, end_bytes);
+            } else {
+                drv.select_byte_range(end_bytes, end_bytes);
+            }
+            return;
+        }
+        let sel = self.editor.raw_selection();
+        let anchor = sel.anchor().index();
+        let focus = sel.focus().index();
+        let target = breaker.next_word_boundary(self.editor.raw_text(), focus);
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if extend {
+            drv.select_byte_range(anchor, target);
+        } else {
+            drv.select_byte_range(target, target);
+        }
+    }
+
+    /// Move caret up one line (multiline).
+    pub fn move_up(
+        &mut self,
+        extend: bool,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if extend {
+            drv.select_up();
+        } else {
+            drv.move_up();
+        }
+    }
+
+    /// Move caret down one line (multiline).
+    pub fn move_down(
+        &mut self,
+        extend: bool,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if extend {
+            drv.select_down();
+        } else {
+            drv.move_down();
+        }
+    }
+
+    /// Move caret to line start (`Home`).
+    pub fn move_home(
+        &mut self,
+        extend: bool,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if extend {
+            drv.select_to_line_start();
+        } else {
+            drv.move_to_line_start();
+        }
+    }
+
+    /// Move caret to line end (`End`).
+    pub fn move_end(
+        &mut self,
+        extend: bool,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if extend {
+            drv.select_to_line_end();
+        } else {
+            drv.move_to_line_end();
+        }
+    }
+
+    /// Select all text in the editor.
+    pub fn select_all(
+        &mut self,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        if self.mode == InputMode::Password {
+            self.password_sel = (0, self.secret.chars().count());
+        }
+        self.editor.driver(font_cx, layout_cx).select_all();
+    }
+
+    /// Select a UTF-8 byte range inside `displayed_text()`.
+    pub fn select_byte_range(
+        &mut self,
+        anchor: usize,
+        focus: usize,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        let text_len = self.editor.raw_text().len();
+        let a = clamp_char_boundary(self.editor.raw_text(), anchor.min(text_len));
+        let f = clamp_char_boundary(self.editor.raw_text(), focus.min(text_len));
+        if self.mode == InputMode::Password {
+            let max_c = self.secret.chars().count();
+            self.password_sel = (
+                self.masked_byte_to_char_idx(a).min(max_c),
+                self.masked_byte_to_char_idx(f).min(max_c),
+            );
+        }
+        self.editor
+            .driver(font_cx, layout_cx)
+            .select_byte_range(a, f);
+    }
+
+    /// Move caret to a local point inside the editor.
+    pub fn move_to_point(
+        &mut self,
+        x: f32,
+        y: f32,
+        extend: bool,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if extend {
+            drv.extend_selection_to_point(x, y);
+        } else {
+            drv.move_to_point(x, y);
+        }
+    }
+
+    /// Handle `WM_IME_STARTCOMPOSITION`.
+    pub fn ime_start_composition(&mut self) {
+        if self.mode == InputMode::Password || !self.enabled {
+            return;
+        }
+        self.ime_active = true;
+    }
+
+    /// Handle `GCS_COMPSTR` + `GCS_CURSORPOS` during IME composition.
+    ///
+    /// Routes empty preedit strings to `clear_compose()` so `PlainEditorDriver::set_compose`'s
+    /// non-empty assertion is never tripped.
+    pub fn ime_preedit(
+        &mut self,
+        preedit: &str,
+        cursor_bytes: Option<(usize, usize)>,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        if self.mode == InputMode::Password || !self.enabled {
+            return;
+        }
+        self.ime_active = true;
+        let mut drv = self.editor.driver(font_cx, layout_cx);
+        if preedit.is_empty() {
+            drv.clear_compose();
+        } else {
+            let clamped = cursor_bytes.map(|(a, b)| {
+                let a = clamp_char_boundary(preedit, a);
+                let b = clamp_char_boundary(preedit, b);
+                (a.min(b), a.max(b))
+            });
+            drv.set_compose(preedit, clamped);
+        }
+    }
+
+    /// Handle `GCS_RESULTSTR` during IME composition.
+    ///
+    /// Clears any preedit range, inserts the committed text, and drops any stale
+    /// pre-commit deferred controlled value (since user input supersedes it).
+    pub fn ime_commit(
+        &mut self,
+        result: &str,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> String {
+        if self.mode == InputMode::Password || !self.enabled {
+            return self.committed_text();
+        }
+        let sanitized = self.sanitize_input(result);
+        {
+            let mut drv = self.editor.driver(font_cx, layout_cx);
+            drv.clear_compose();
+            if !sanitized.is_empty() {
+                drv.insert_or_replace_selection(&sanitized);
+            }
+        }
+        if self.pending_controlled_value.take().is_some() {
+            self.ime_settled_count += 1;
+        }
+        self.committed_text()
+    }
+
+    /// Handle `WM_IME_ENDCOMPOSITION` (composition finished or cancelled).
+    ///
+    /// Clears any lingering preedit and settles any deferred controlled value so
+    /// deferred Roc updates are never lost (`!imeDroppedPending`).
+    pub fn ime_end_composition(
+        &mut self,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> bool {
+        self.ime_active = false;
+        if self.editor.is_composing() {
+            self.editor.driver(font_cx, layout_cx).clear_compose();
+        }
+        if let Some(pending) = self.pending_controlled_value.take() {
+            self.ime_settled_count += 1;
+            if self.committed_text() != pending {
+                self.set_value_immediate(&pending);
+                self.editor.refresh_layout(font_cx, layout_cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Return the current caret geometry in editor-local coordinates.
+    pub fn cursor_geometry(
+        &mut self,
+        width_px: f32,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> Option<BoundingBox> {
+        self.editor.refresh_layout(font_cx, layout_cx);
+        self.editor.cursor_geometry(width_px)
+    }
+
+    /// Return the IME exclusion rectangle in editor-local coordinates.
+    pub fn ime_cursor_area(
+        &mut self,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> BoundingBox {
+        self.editor.refresh_layout(font_cx, layout_cx);
+        self.editor.ime_cursor_area()
+    }
+
+    /// Return selection highlight rectangles in editor-local coordinates.
+    pub fn selection_rects(
+        &mut self,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> Vec<Rect> {
+        self.editor.refresh_layout(font_cx, layout_cx);
+        self.editor
+            .selection_geometry()
+            .into_iter()
+            .map(|(bb, _)| Rect::new(bb.x0, bb.y0, bb.x1, bb.y1))
+            .collect()
+    }
+
+    /// Return the active IME preedit highlight rectangles, if composing.
+    pub fn compose_rects(
+        &mut self,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> Vec<Rect> {
+        self.editor.refresh_layout(font_cx, layout_cx);
+        if !self.editor.is_composing() {
+            return Vec::new();
+        }
+        let bb = self.editor.ime_cursor_area();
+        if bb.width() > 0.0 && bb.height() > 0.0 {
+            vec![Rect::new(bb.x0, bb.y0, bb.x1, bb.y1)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Return the refreshed `parley::Layout` for painting or accessibility.
+    pub fn layout<'a>(
+        &'a mut self,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> &'a Layout<ColorBrush> {
+        self.editor.layout(font_cx, layout_cx)
+    }
+
+    /// Return the current UTF-8 byte range of the active selection in `displayed_text()`.
+    #[must_use]
+    pub fn selection_byte_range(&self) -> Range<usize> {
+        self.editor.raw_selection().text_range()
+    }
+
+    /// Return the count of selected Unicode scalar values.
+    #[must_use]
+    pub fn selected_char_count(&self) -> usize {
+        let r = self.selection_byte_range();
+        self.editor
+            .raw_text()
+            .get(r)
+            .map_or(0, |s| s.chars().count())
+    }
+
+    fn mask_len(&self) -> usize {
+        self.mask_char.len_utf8()
+    }
+
+    fn masked_byte_to_char_idx(&self, masked_byte: usize) -> usize {
+        masked_byte / self.mask_len()
+    }
+
+    fn secret_char_to_byte(&self, char_idx: usize) -> usize {
+        self.secret
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.secret.len(), |(b, _)| b)
+    }
+
+    fn password_selection_char_range(&self) -> Range<usize> {
+        let max_c = self.secret.chars().count();
+        let (a, f) = self.password_sel;
+        a.min(f).min(max_c)..a.max(f).min(max_c)
+    }
+}
+
+fn apply_editor_styles(
+    editor: &mut PlainEditor<ColorBrush>,
+    font_family: &str,
+    font_size: f32,
+    color: Color,
+) {
+    let stack = resolve_font_stack(font_family, font_size);
+    let styles = editor.edit_styles();
+    styles.insert(StyleProperty::FontFamily(
+        FontFamily::from(stack.as_str()).into_owned(),
+    ));
+    styles.insert(StyleProperty::FontSize(font_size.max(1.0)));
+    styles.insert(StyleProperty::Brush(ColorBrush(color)));
+}

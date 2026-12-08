@@ -1,0 +1,552 @@
+//! Deterministic CPU rasterizer powered by `vello_cpu 0.4.0`.
+//!
+//! Produces premultiplied RGBA8 (`render_rgba`) and premultiplied BGRA8
+//! (`render_bgra_premul`, matching DirectComposition `DXGI_FORMAT_B8G8R8A8_UNORM`
+//! with `DXGI_ALPHA_MODE_PREMULTIPLIED`).
+
+use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, Shape, Stroke};
+use parley::{Layout, PositionedLayoutItem};
+use peniko::Color;
+use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
+
+use crate::attrs::TextProps;
+use crate::scene::{Scene, SceneNode, build_parley_text_layout};
+use crate::types::{ColorBrush, NodeId, NodeKind, ShapeKind, TextAlign, TextWrap};
+
+/// Rendered premultiplied pixel buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied RGBA8 or BGRA8 bytes (`width * height * 4`).
+    pub pixels: Vec<u8>,
+}
+
+/// Reusable `vello_cpu` rasterizer holding cached glyph/paint resources.
+pub struct SceneRenderer {
+    ctx: RenderContext,
+    resources: Resources,
+    pixmap: Pixmap,
+    width: u16,
+    height: u16,
+}
+
+impl SceneRenderer {
+    /// Create a renderer for the given physical pixel dimensions.
+    #[must_use]
+    pub fn new(width: u16, height: u16) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        Self {
+            ctx: RenderContext::new(w, h),
+            resources: Resources::new(),
+            pixmap: Pixmap::new(w, h),
+            width: w,
+            height: h,
+        }
+    }
+
+    fn ensure_size(&mut self, width: u16, height: u16) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width != w || self.height != h {
+            self.ctx = RenderContext::new(w, h);
+            self.pixmap = Pixmap::new(w, h);
+            self.width = w;
+            self.height = h;
+        }
+    }
+
+    /// Rasterize `scene` into premultiplied RGBA8 pixels at `(width_px, height_px)`.
+    pub fn render_rgba(
+        &mut self,
+        scene: &mut Scene,
+        width_px: u16,
+        height_px: u16,
+    ) -> RenderedFrame {
+        self.rasterize(scene, width_px, height_px);
+        RenderedFrame {
+            width: u32::from(self.width),
+            height: u32::from(self.height),
+            pixels: self.pixmap.data_as_u8_slice().to_vec(),
+        }
+    }
+
+    /// Rasterize `scene` into premultiplied BGRA8 pixels ready for DirectComposition
+    /// (`DXGI_FORMAT_B8G8R8A8_UNORM` + `DXGI_ALPHA_MODE_PREMULTIPLIED`).
+    pub fn render_bgra_premul(
+        &mut self,
+        scene: &mut Scene,
+        width_px: u16,
+        height_px: u16,
+    ) -> RenderedFrame {
+        self.rasterize(scene, width_px, height_px);
+        let rgba = self.pixmap.data_as_u8_slice();
+        let mut bgra = vec![0u8; rgba.len()];
+        let (dst_chunks, _) = bgra.as_chunks_mut::<4>();
+        let (src_chunks, _) = rgba.as_chunks::<4>();
+        for (dst, src) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        RenderedFrame {
+            width: u32::from(self.width),
+            height: u32::from(self.height),
+            pixels: bgra,
+        }
+    }
+
+    fn rasterize(&mut self, scene: &mut Scene, width_px: u16, height_px: u16) {
+        self.ensure_size(width_px, height_px);
+        self.ctx.reset();
+        let scale = f64::from(scene.scale());
+        if let Some(root_id) = scene.root() {
+            let root_transform = Affine::scale(scale);
+            paint_subtree(
+                &mut self.ctx,
+                &mut self.resources,
+                scene,
+                root_id,
+                root_transform,
+            );
+        }
+        self.ctx.flush();
+        self.ctx.render(&mut self.pixmap, &mut self.resources);
+    }
+}
+
+impl Scene {
+    /// One-shot deterministic premultiplied RGBA8 rasterization at `(width_px, height_px)`.
+    pub fn render_rgba(&mut self, width_px: u16, height_px: u16) -> RenderedFrame {
+        let mut renderer = SceneRenderer::new(width_px, height_px);
+        renderer.render_rgba(self, width_px, height_px)
+    }
+
+    /// One-shot deterministic premultiplied BGRA8 rasterization at `(width_px, height_px)`.
+    pub fn render_bgra_premul(&mut self, width_px: u16, height_px: u16) -> RenderedFrame {
+        let mut renderer = SceneRenderer::new(width_px, height_px);
+        renderer.render_bgra_premul(self, width_px, height_px)
+    }
+}
+
+fn paint_subtree(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    node_id: NodeId,
+    parent_transform: Affine,
+) {
+    let Some((opacity, scale, rect, radius, clip, kind, children)) =
+        scene.nodes.get(&node_id).map(|n| {
+            (
+                n.effective_opacity(),
+                n.effective_scale(),
+                n.abs_rect,
+                n.effective_radius(),
+                n.paint_props.clip || n.kind == NodeKind::Scroll || n.kind == NodeKind::TextEdit,
+                n.kind,
+                n.children.clone(),
+            )
+        })
+    else {
+        return;
+    };
+
+    if opacity <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+
+    let node_transform = if (scale - 1.0).abs() > f32::EPSILON {
+        let cx = (rect.x0 + rect.x1) * 0.5;
+        let cy = (rect.y0 + rect.y1) * 0.5;
+        parent_transform
+            * Affine::translate((cx, cy))
+            * Affine::scale(f64::from(scale))
+            * Affine::translate((-cx, -cy))
+    } else {
+        parent_transform
+    };
+
+    let pushed_opacity = opacity < 1.0;
+    if pushed_opacity {
+        ctx.push_opacity_layer(opacity);
+    }
+
+    // Paint node's own background / shape / text / text-edit content.
+    paint_node_self(ctx, resources, scene, node_id, node_transform);
+
+    // Clip children if requested or scroll container.
+    let pushed_clip = clip && !children.is_empty();
+    if pushed_clip {
+        ctx.set_transform(node_transform);
+        let clip_path = rounded_rect_path(rect, radius);
+        ctx.push_clip_layer(&clip_path);
+    }
+
+    if kind != NodeKind::Text && kind != NodeKind::TextEdit {
+        for cid in children {
+            paint_subtree(ctx, resources, scene, cid, node_transform);
+        }
+    }
+
+    if pushed_clip {
+        ctx.pop_layer();
+    }
+    if pushed_opacity {
+        ctx.pop_layer();
+    }
+}
+
+fn paint_node_self(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    node_id: NodeId,
+    transform: Affine,
+) {
+    let Some(kind) = scene.nodes.get(&node_id).map(|n| n.kind) else {
+        return;
+    };
+
+    match kind {
+        NodeKind::Box | NodeKind::Scroll => {
+            if let Some(node) = scene.nodes.get(&node_id) {
+                paint_box_chrome(ctx, node, transform);
+            }
+        }
+        NodeKind::Shape => {
+            if let Some(node) = scene.nodes.get(&node_id) {
+                paint_shape(ctx, node, transform);
+            }
+        }
+        NodeKind::Text => {
+            if let Some(node) = scene.nodes.get(&node_id) {
+                paint_box_chrome(ctx, node, transform);
+                let rect = node.abs_rect;
+                let clip_ellipsis = node.text_props.wrap == TextWrap::Ellipsis;
+                let origin = Point::new(
+                    rect.x0 + f64::from(node.layout_props.pad.left),
+                    rect.y0 + f64::from(node.layout_props.pad.top),
+                );
+                if clip_ellipsis {
+                    ctx.set_transform(transform);
+                    let clip_path = rect.to_path(0.1);
+                    ctx.push_clip_layer(&clip_path);
+                }
+                if let Some(layout) = node.cached_text_layout.as_ref() {
+                    draw_text_layout(ctx, resources, layout, transform, origin, true);
+                }
+                if clip_ellipsis {
+                    ctx.pop_layer();
+                }
+            }
+        }
+        NodeKind::TextEdit => {
+            paint_text_edit(ctx, resources, scene, node_id, transform);
+        }
+    }
+}
+
+fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
+    let rect = node.abs_rect;
+    let radius = node.effective_radius();
+
+    if let Some(fill) = node.effective_fill() {
+        ctx.set_transform(transform);
+        ctx.set_paint(fill);
+        if radius <= 0.0 {
+            ctx.fill_rect(&rect);
+        } else {
+            let path = rounded_rect_path(rect, radius);
+            ctx.fill_path(&path);
+        }
+    }
+
+    let bw = node.effective_border_width();
+    if let Some(border_color) = node.effective_border_color()
+        && !bw.is_zero()
+    {
+        ctx.set_transform(transform);
+        ctx.set_paint(border_color);
+        let uniform = (bw.top - bw.right).abs() <= f32::EPSILON
+            && (bw.top - bw.bottom).abs() <= f32::EPSILON
+            && (bw.top - bw.left).abs() <= f32::EPSILON;
+        if uniform {
+            let inset = f64::from(bw.top) * 0.5;
+            let stroke_rect = rect.inset(-inset);
+            if stroke_rect.width() > 0.0 && stroke_rect.height() > 0.0 {
+                ctx.set_stroke(Stroke::new(f64::from(bw.top)));
+                let path = rounded_rect_path(stroke_rect, (radius - bw.top * 0.5).max(0.0));
+                ctx.stroke_path(&path);
+            }
+        } else {
+            // Draw each non-zero edge individually.
+            if bw.top > 0.0 {
+                ctx.fill_rect(&Rect::new(
+                    rect.x0,
+                    rect.y0,
+                    rect.x1,
+                    (rect.y0 + f64::from(bw.top)).min(rect.y1),
+                ));
+            }
+            if bw.bottom > 0.0 {
+                ctx.fill_rect(&Rect::new(
+                    rect.x0,
+                    (rect.y1 - f64::from(bw.bottom)).max(rect.y0),
+                    rect.x1,
+                    rect.y1,
+                ));
+            }
+            if bw.left > 0.0 {
+                ctx.fill_rect(&Rect::new(
+                    rect.x0,
+                    rect.y0,
+                    (rect.x0 + f64::from(bw.left)).min(rect.x1),
+                    rect.y1,
+                ));
+            }
+            if bw.right > 0.0 {
+                ctx.fill_rect(&Rect::new(
+                    (rect.x1 - f64::from(bw.right)).max(rect.x0),
+                    rect.y0,
+                    rect.x1,
+                    rect.y1,
+                ));
+            }
+        }
+    }
+}
+
+fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
+    let rect = node.abs_rect;
+    let fill = node.effective_fill();
+    let stroke_color = node.shape_props.stroke_color;
+    let stroke_width = node.shape_props.stroke_width;
+
+    match node.shape_props.kind {
+        ShapeKind::Circle => {
+            let cx = (rect.x0 + rect.x1) * 0.5;
+            let cy = (rect.y0 + rect.y1) * 0.5;
+            let r = rect.width().min(rect.height()) * 0.5;
+            if r <= 0.0 {
+                return;
+            }
+            let path = Circle::new((cx, cy), r).to_path(0.1);
+            ctx.set_transform(transform);
+            if let Some(c) = fill {
+                ctx.set_paint(c);
+                ctx.fill_path(&path);
+            }
+            if let Some(sc) = stroke_color
+                && stroke_width > 0.0
+            {
+                ctx.set_paint(sc);
+                ctx.set_stroke(Stroke::new(f64::from(stroke_width)));
+                ctx.stroke_path(&path);
+            }
+        }
+        ShapeKind::Bars => {
+            ctx.set_transform(transform);
+            let w = rect.width();
+            let h = rect.height();
+            for bar in &node.shape_props.bars {
+                let bx0 = rect.x0 + f64::from(bar.x) * w;
+                let by0 = rect.y0 + f64::from(bar.y) * h;
+                let bx1 = bx0 + f64::from(bar.w) * w;
+                let by1 = by0 + f64::from(bar.h) * h;
+                let bar_rect = Rect::new(bx0, by0, bx1, by1);
+                if bar_rect.width() <= 0.0 || bar_rect.height() <= 0.0 {
+                    continue;
+                }
+                ctx.set_paint(bar.color);
+                if bar.r <= 0.0 {
+                    ctx.fill_rect(&bar_rect);
+                } else {
+                    let path = rounded_rect_path(bar_rect, bar.r);
+                    ctx.fill_path(&path);
+                }
+            }
+        }
+        ShapeKind::Path => {
+            if node.shape_props.path.is_empty() {
+                return;
+            }
+            if let Ok(path) = BezPath::from_svg(&node.shape_props.path) {
+                let path_transform = transform * Affine::translate((rect.x0, rect.y0));
+                ctx.set_transform(path_transform);
+                if let Some(c) = fill {
+                    ctx.set_paint(c);
+                    ctx.fill_path(&path);
+                }
+                if let Some(sc) = stroke_color
+                    && stroke_width > 0.0
+                {
+                    ctx.set_paint(sc);
+                    ctx.set_stroke(Stroke::new(f64::from(stroke_width)));
+                    ctx.stroke_path(&path);
+                }
+            }
+        }
+    }
+}
+
+fn paint_text_edit(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    node_id: NodeId,
+    transform: Affine,
+) {
+    let is_focused = scene.focused() == Some(node_id);
+    let Some((rect, radius, pad, props)) = scene.nodes.get(&node_id).map(|n| {
+        paint_box_chrome(ctx, n, transform);
+        (
+            n.abs_rect,
+            n.effective_radius(),
+            n.layout_props.pad,
+            n.text_edit_props.clone(),
+        )
+    }) else {
+        return;
+    };
+
+    ctx.set_transform(transform);
+    let clip_path = rounded_rect_path(rect, radius);
+    ctx.push_clip_layer(&clip_path);
+
+    let origin = Point::new(rect.x0 + f64::from(pad.left), rect.y0 + f64::from(pad.top));
+
+    let is_empty = scene
+        .nodes
+        .get(&node_id)
+        .and_then(|n| n.text_edit.as_ref())
+        .is_none_or(|e| e.displayed_text().is_empty());
+
+    if is_empty && !props.placeholder.is_empty() {
+        let placeholder_props = TextProps {
+            font_family: props.font_family.clone(),
+            font_size: props.font_size,
+            font_weight: 400,
+            color: props.placeholder_color,
+            align: TextAlign::Start,
+            wrap: TextWrap::Nowrap,
+        };
+        let layout = build_parley_text_layout(
+            &mut scene.font_cx,
+            &mut scene.layout_cx,
+            &props.placeholder,
+            &placeholder_props,
+            props.placeholder_color,
+            None,
+            1.0,
+        );
+        draw_text_layout(ctx, resources, &layout, transform, origin, true);
+    }
+
+    if let Some(node) = scene.nodes.get_mut(&node_id)
+        && let Some(edit) = node.text_edit.as_mut()
+    {
+        // Selection highlights
+        if is_focused {
+            let sel_rects = edit.selection_rects(&mut scene.font_cx, &mut scene.layout_cx);
+            if !sel_rects.is_empty() {
+                ctx.set_transform(transform * Affine::translate((origin.x, origin.y)));
+                ctx.set_paint(props.selection_color);
+                for sr in sel_rects {
+                    ctx.fill_rect(&sr);
+                }
+            }
+        }
+
+        // Text glyphs
+        if !edit.displayed_text().is_empty() {
+            let layout = edit.layout(&mut scene.font_cx, &mut scene.layout_cx);
+            draw_text_layout(ctx, resources, layout, transform, origin, true);
+        }
+
+        // IME preedit underline
+        if edit.is_composing() {
+            let comp_rects = edit.compose_rects(&mut scene.font_cx, &mut scene.layout_cx);
+            ctx.set_transform(transform * Affine::translate((origin.x, origin.y)));
+            ctx.set_paint(props.color);
+            for cr in comp_rects {
+                let underline = Rect::new(cr.x0, cr.y1 - 1.5, cr.x1, cr.y1);
+                ctx.fill_rect(&underline);
+            }
+        }
+
+        // Caret bar when focused & enabled
+        if is_focused && props.enabled {
+            if let Some(bb) = edit.cursor_geometry(1.5, &mut scene.font_cx, &mut scene.layout_cx) {
+                let caret_rect = Rect::new(bb.x0, bb.y0, bb.x1, bb.y1);
+                ctx.set_transform(transform * Affine::translate((origin.x, origin.y)));
+                ctx.set_paint(props.caret_color);
+                ctx.fill_rect(&caret_rect);
+            } else {
+                let fallback = Rect::new(0.0, 0.0, 1.5, f64::from(props.font_size * 1.25));
+                ctx.set_transform(transform * Affine::translate((origin.x, origin.y)));
+                ctx.set_paint(props.caret_color);
+                ctx.fill_rect(&fallback);
+            }
+        }
+    }
+
+    ctx.pop_layer();
+}
+
+fn rounded_rect_path(rect: Rect, radius: f32) -> BezPath {
+    if radius <= 0.0 {
+        rect.to_path(0.1)
+    } else {
+        let max_r = (rect.width().min(rect.height()) * 0.5).max(0.0);
+        RoundedRect::from_rect(rect, f64::from(radius).min(max_r)).to_path(0.1)
+    }
+}
+
+fn draw_text_layout(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    layout: &Layout<ColorBrush>,
+    parent_transform: Affine,
+    origin: Point,
+    hint: bool,
+) {
+    let base_transform = parent_transform * Affine::translate((origin.x, origin.y));
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            let run = glyph_run.run();
+            let color: Color = glyph_run.style().brush.0;
+            let coords: Vec<i16> = run
+                .normalized_coords()
+                .iter()
+                .map(|c| c.to_bits())
+                .collect();
+
+            ctx.set_transform(base_transform);
+            ctx.set_paint(color);
+
+            let mut builder = ctx
+                .glyph_run(resources, run.font())
+                .font_size(run.font_size())
+                .hint(hint)
+                .normalized_coords(&coords);
+
+            if let Some(skew) = run.synthesis().skew() {
+                builder =
+                    builder.glyph_transform(Affine::skew(f64::from(skew).to_radians().tan(), 0.0));
+            }
+
+            let glyphs = glyph_run.positioned_glyphs().map(|g| Glyph {
+                id: g.id,
+                x: g.x,
+                y: g.y,
+            });
+            let _ = builder.fill_glyphs(glyphs);
+        }
+    }
+}

@@ -1,0 +1,578 @@
+//! Wire attribute parsing and per-primitive property structs.
+
+use peniko::Color;
+use taffy::style::{
+    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage,
+    LengthPercentageAuto, Position, Style,
+};
+use taffy::style_helpers::{auto, length, percent};
+
+use crate::transition::{Easing, TransitionProp, TransitionSpec};
+use crate::types::{
+    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, CapturePolicy, CursorKind, EdgeWidths,
+    InputMode, LayoutDir, ScrollAxis, ShapeBar, ShapeKind, TextAlign, TextWrap,
+};
+
+/// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
+pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI Variable Text";
+
+/// Layout properties parsed from `layout-*` wire attributes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutProps {
+    pub dir: LayoutDir,
+    pub gap: f32,
+    pub pad: EdgeWidths,
+    pub align: AlignItems,
+    pub justify: JustifyContent,
+    pub grow: f32,
+    pub shrink: f32,
+    pub width: Dimension,
+    pub height: Dimension,
+    pub min_width: LengthPercentageAuto,
+    pub min_height: LengthPercentageAuto,
+    pub max_width: LengthPercentageAuto,
+    pub max_height: LengthPercentageAuto,
+    pub pos: Position,
+    pub inset: [LengthPercentageAuto; 4], // top, right, bottom, left
+}
+
+impl Default for LayoutProps {
+    fn default() -> Self {
+        Self {
+            dir: LayoutDir::Column,
+            gap: 0.0,
+            pad: EdgeWidths::default(),
+            align: AlignItems::default(),
+            justify: JustifyContent::default(),
+            grow: 0.0,
+            shrink: 1.0,
+            width: auto(),
+            height: auto(),
+            min_width: auto(),
+            min_height: auto(),
+            max_width: auto(),
+            max_height: auto(),
+            pos: Position::Relative,
+            inset: [auto(), auto(), auto(), auto()],
+        }
+    }
+}
+
+impl LayoutProps {
+    /// Convert these properties into a `taffy::Style`, given whether this node's
+    /// parent is a `LayoutDir::Stack` container and whether this node has borders.
+    #[must_use]
+    pub fn to_taffy_style(
+        &self,
+        parent_is_stack: bool,
+        border: EdgeWidths,
+        clip_overflow: bool,
+    ) -> Style {
+        let (display, flex_direction) = match self.dir {
+            LayoutDir::Row => (Display::Flex, FlexDirection::Row),
+            LayoutDir::Column => (Display::Flex, FlexDirection::Column),
+            LayoutDir::Stack => (Display::Grid, FlexDirection::Column),
+        };
+
+        let mut style = Style {
+            display,
+            flex_direction,
+            gap: taffy::Size {
+                width: length(self.gap),
+                height: length(self.gap),
+            },
+            padding: taffy::Rect {
+                top: LengthPercentage::length(self.pad.top),
+                right: LengthPercentage::length(self.pad.right),
+                bottom: LengthPercentage::length(self.pad.bottom),
+                left: LengthPercentage::length(self.pad.left),
+            },
+            border: taffy::Rect {
+                top: LengthPercentage::length(border.top),
+                right: LengthPercentage::length(border.right),
+                bottom: LengthPercentage::length(border.bottom),
+                left: LengthPercentage::length(border.left),
+            },
+            align_items: self.align,
+            justify_content: self.justify,
+            flex_grow: self.grow,
+            flex_shrink: self.shrink,
+            size: taffy::Size {
+                width: self.width,
+                height: self.height,
+            },
+            min_size: taffy::Size {
+                width: self.min_width,
+                height: self.min_height,
+            },
+            max_size: taffy::Size {
+                width: self.max_width,
+                height: self.max_height,
+            },
+            position: self.pos,
+            inset: taffy::Rect {
+                top: self.inset[0],
+                right: self.inset[1],
+                bottom: self.inset[2],
+                left: self.inset[3],
+            },
+            ..Default::default()
+        };
+
+        if clip_overflow {
+            style.overflow = taffy::Point {
+                x: taffy::Overflow::Hidden,
+                y: taffy::Overflow::Hidden,
+            };
+        }
+
+        if parent_is_stack && self.pos == Position::Relative {
+            style.grid_row = taffy::Line {
+                start: taffy::style_helpers::line(1),
+                end: taffy::style_helpers::line(2),
+            };
+            style.grid_column = taffy::Line {
+                start: taffy::style_helpers::line(1),
+                end: taffy::style_helpers::line(2),
+            };
+        }
+
+        style
+    }
+}
+
+/// Visual paint properties (`prim-box`, `prim-shape`, and containers).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintProps {
+    pub fill: Option<Color>,
+    pub border_color: Option<Color>,
+    pub border_width: EdgeWidths,
+    pub radius: f32,
+    pub opacity: f32,
+    pub scale: f32,
+    pub clip: bool,
+    pub cursor: CursorKind,
+}
+
+impl Default for PaintProps {
+    fn default() -> Self {
+        Self {
+            fill: None,
+            border_color: None,
+            border_width: EdgeWidths::default(),
+            radius: 0.0,
+            opacity: 1.0,
+            scale: 1.0,
+            clip: false,
+            cursor: CursorKind::Default,
+        }
+    }
+}
+
+/// Text styling properties (`prim-text`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextProps {
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub color: Color,
+    pub align: TextAlign,
+    pub wrap: TextWrap,
+}
+
+impl Default for TextProps {
+    fn default() -> Self {
+        Self {
+            font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            font_size: 14.0,
+            font_weight: 400,
+            color: Color::from_rgba8(255, 255, 255, 255),
+            align: TextAlign::Start,
+            wrap: TextWrap::Wrap,
+        }
+    }
+}
+
+/// Vector shape properties (`prim-shape`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapeProps {
+    pub kind: ShapeKind,
+    pub path: String,
+    pub bars: Vec<ShapeBar>,
+    pub stroke_color: Option<Color>,
+    pub stroke_width: f32,
+}
+
+/// Scroll container properties (`prim-scroll`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollProps {
+    pub axis: ScrollAxis,
+}
+
+/// Text-edit primitive properties (`prim-text-edit`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextEditProps {
+    pub value: String,
+    pub placeholder: String,
+    pub input_mode: InputMode,
+    pub multiline: bool,
+    pub enabled: bool,
+    pub font_family: String,
+    pub font_size: f32,
+    pub color: Color,
+    pub placeholder_color: Color,
+    pub selection_color: Color,
+    pub caret_color: Color,
+}
+
+impl Default for TextEditProps {
+    fn default() -> Self {
+        Self {
+            value: String::new(),
+            placeholder: String::new(),
+            input_mode: InputMode::Plain,
+            multiline: false,
+            enabled: true,
+            font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            font_size: 14.0,
+            color: Color::from_rgba8(255, 255, 255, 255),
+            placeholder_color: Color::from_rgba8(255, 255, 255, 138),
+            selection_color: Color::from_rgba8(96, 205, 255, 110),
+            caret_color: Color::from_rgba8(255, 255, 255, 255),
+        }
+    }
+}
+
+/// Input routing properties (`focusable`, `capture-pointer`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputProps {
+    pub focusable: bool,
+    pub capture_pointer: CapturePolicy,
+}
+
+/// Resolve the requested font family to an optical-size Segoe UI Variable stack
+/// matching Windows 11 DirectWrite family names (`Segoe UI Variable Small` /
+/// `Text` / `Display`), with clean fallbacks.
+#[must_use]
+pub fn resolve_font_stack(requested: &str, font_size: f32) -> String {
+    let trimmed = requested.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Segoe UI Variable")
+        || trimmed.eq_ignore_ascii_case("Segoe UI Variable Text")
+    {
+        let optical = if font_size < 12.0 {
+            "Segoe UI Variable Small"
+        } else if font_size >= 20.0 {
+            "Segoe UI Variable Display"
+        } else {
+            "Segoe UI Variable Text"
+        };
+        if optical == "Segoe UI Variable Text" {
+            return "Segoe UI Variable Text, Segoe UI, sans-serif".to_owned();
+        }
+        return format!("{optical}, Segoe UI Variable Text, Segoe UI, sans-serif");
+    }
+    format!("{trimmed}, Segoe UI Variable Text, Segoe UI, sans-serif")
+}
+
+/// Parse `#RRGGBBAA` or `#RRGGBB` hex colors.
+#[must_use]
+pub fn parse_color(value: &str) -> Option<Color> {
+    let s = value.trim();
+    let hex = s.strip_prefix('#')?;
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(Color::from_rgba8(r, g, b, 255))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(Color::from_rgba8(r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+/// Parse a boolean wire attribute (`true` | `false`).
+#[must_use]
+pub fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse a finite `f32`.
+#[must_use]
+pub fn parse_f32(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// Parse a finite `f64`.
+#[must_use]
+pub fn parse_f64(value: &str) -> Option<f64> {
+    value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Parse a layout dimension (`auto` | `<px>` | `<pct>%`).
+#[must_use]
+pub fn parse_dimension(value: &str) -> Option<Dimension> {
+    let s = value.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Some(auto());
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = parse_f32(pct)?;
+        return Some(percent(p / 100.0));
+    }
+    let px = s.strip_suffix("px").unwrap_or(s);
+    Some(length(parse_f32(px)?))
+}
+
+/// Parse a length-percentage-auto inset component (`""` / `auto` / `<px>` / `<pct>%`).
+#[must_use]
+pub fn parse_length_pct_auto(value: &str) -> Option<LengthPercentageAuto> {
+    let s = value.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Some(auto());
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = parse_f32(pct)?;
+        return Some(percent(p / 100.0));
+    }
+    let px = s.strip_suffix("px").unwrap_or(s);
+    Some(length(parse_f32(px)?))
+}
+
+/// Parse `t,r,b,l` (or uniform `a`, or `v,h`) into `EdgeWidths`.
+#[must_use]
+pub fn parse_edges(value: &str) -> Option<EdgeWidths> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [a] => {
+            let v = parse_f32(a)?.max(0.0);
+            Some(EdgeWidths::uniform(v))
+        }
+        [v, h] => {
+            let vert = parse_f32(v)?.max(0.0);
+            let horiz = parse_f32(h)?.max(0.0);
+            Some(EdgeWidths {
+                top: vert,
+                right: horiz,
+                bottom: vert,
+                left: horiz,
+            })
+        }
+        [t, r, b, l] => Some(EdgeWidths {
+            top: parse_f32(t)?.max(0.0),
+            right: parse_f32(r)?.max(0.0),
+            bottom: parse_f32(b)?.max(0.0),
+            left: parse_f32(l)?.max(0.0),
+        }),
+        _ => None,
+    }
+}
+
+/// Parse `layout-inset` (`t,r,b,l`, empty = auto).
+#[must_use]
+pub fn parse_inset(value: &str) -> Option<[LengthPercentageAuto; 4]> {
+    let parts: Vec<&str> = value.split(',').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    Some([
+        parse_length_pct_auto(parts[0])?,
+        parse_length_pct_auto(parts[1])?,
+        parse_length_pct_auto(parts[2])?,
+        parse_length_pct_auto(parts[3])?,
+    ])
+}
+
+/// Parse `layout-align` (`start` | `center` | `end` | `stretch`).
+#[must_use]
+pub fn parse_align(value: &str) -> AlignItems {
+    match value.trim() {
+        "start" => AlignItems::START,
+        "center" => AlignItems::CENTER,
+        "end" => AlignItems::END,
+        "stretch" => AlignItems::STRETCH,
+        _ => AlignItems::default(),
+    }
+}
+
+/// Parse `layout-justify` (`start` | `center` | `end` | `between`).
+#[must_use]
+pub fn parse_justify(value: &str) -> JustifyContent {
+    match value.trim() {
+        "start" => JustifyContent::START,
+        "center" => JustifyContent::CENTER,
+        "end" => JustifyContent::END,
+        "between" => JustifyContent::SPACE_BETWEEN,
+        _ => JustifyContent::default(),
+    }
+}
+
+/// Parse `transition` (`<prop>:<ms>:<ease>,...`).
+#[must_use]
+pub fn parse_transitions(value: &str) -> Vec<TransitionSpec> {
+    let mut specs = Vec::new();
+    for entry in value.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(':');
+        let Some(prop_str) = parts.next() else {
+            continue;
+        };
+        let Some(ms_str) = parts.next() else {
+            continue;
+        };
+        let ease_str = parts.next().unwrap_or("ease-out");
+        let (Some(prop), Ok(duration_ms), Some(easing)) = (
+            TransitionProp::parse(prop_str),
+            ms_str.trim().parse::<u32>(),
+            Easing::parse(ease_str),
+        ) else {
+            continue;
+        };
+        if let Some(existing) = specs
+            .iter_mut()
+            .find(|s: &&mut TransitionSpec| s.prop == prop)
+        {
+            existing.duration_ms = duration_ms;
+            existing.easing = easing;
+        } else {
+            specs.push(TransitionSpec {
+                prop,
+                duration_ms,
+                easing,
+            });
+        }
+    }
+    specs
+}
+
+/// Parse `shape-bars` (semicolon-separated `x,y,w,h,r,#RRGGBBAA`).
+#[must_use]
+pub fn parse_shape_bars(value: &str) -> Vec<ShapeBar> {
+    let mut bars = Vec::new();
+    for entry in value.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.len() != 6 {
+            continue;
+        }
+        if let (Some(x), Some(y), Some(w), Some(h), Some(r), Some(color)) = (
+            parse_f32(parts[0]),
+            parse_f32(parts[1]),
+            parse_f32(parts[2]),
+            parse_f32(parts[3]),
+            parse_f32(parts[4]),
+            parse_color(parts[5]),
+        ) {
+            bars.push(ShapeBar {
+                x,
+                y,
+                w: w.max(0.0),
+                h: h.max(0.0),
+                r: r.max(0.0),
+                color,
+            });
+        }
+    }
+    bars
+}
+
+/// Parse `a11y-role`.
+#[must_use]
+pub fn parse_a11y_role(value: &str) -> Option<A11yRole> {
+    match value.trim() {
+        "status" => Some(A11yRole::Status),
+        "button" => Some(A11yRole::Button),
+        "link" => Some(A11yRole::Link),
+        "slider" => Some(A11yRole::Slider),
+        "text-input" => Some(A11yRole::TextInput),
+        "group" => Some(A11yRole::Group),
+        "region" => Some(A11yRole::Region),
+        "heading" => Some(A11yRole::Heading),
+        "progress" => Some(A11yRole::Progress),
+        "disclosure" => Some(A11yRole::Disclosure),
+        "generic" => Some(A11yRole::Generic),
+        _ => None,
+    }
+}
+
+/// Parse `a11y-live`.
+#[must_use]
+pub fn parse_a11y_live(value: &str) -> Option<A11yLive> {
+    match value.trim() {
+        "off" => Some(A11yLive::Off),
+        "polite" => Some(A11yLive::Polite),
+        "assertive" => Some(A11yLive::Assertive),
+        _ => None,
+    }
+}
+
+/// Parse `a11y-checked`.
+#[must_use]
+pub fn parse_a11y_checked(value: &str) -> Option<A11yChecked> {
+    match value.trim() {
+        "true" => Some(A11yChecked::True),
+        "false" => Some(A11yChecked::False),
+        "mixed" => Some(A11yChecked::Mixed),
+        _ => None,
+    }
+}
+
+/// Parse `a11y-actions` (comma-separated `click,focus,set-value,increment,decrement`).
+#[must_use]
+pub fn parse_a11y_actions(value: &str) -> A11yActions {
+    let mut actions = A11yActions::default();
+    for item in value.split(',') {
+        match item.trim() {
+            "click" => actions.click = true,
+            "focus" => actions.focus = true,
+            "set-value" => actions.set_value = true,
+            "increment" => actions.increment = true,
+            "decrement" => actions.decrement = true,
+            _ => {}
+        }
+    }
+    actions
+}
+
+/// Apply an `a11y-*` attribute to `A11yProps`. Returns `true` if `key` was an `a11y-*` attr.
+pub fn apply_a11y_attr(a11y: &mut A11yProps, key: &str, value: &str) -> bool {
+    let opt_str = |v: &str| (!v.is_empty()).then(|| v.to_owned());
+    match key {
+        "a11y-id" => a11y.id = opt_str(value),
+        "a11y-role" => a11y.role = parse_a11y_role(value),
+        "a11y-name" => a11y.name = opt_str(value),
+        "a11y-description" => a11y.description = opt_str(value),
+        "a11y-live" => a11y.live = parse_a11y_live(value).unwrap_or_default(),
+        "a11y-disabled" => a11y.disabled = parse_bool(value).unwrap_or(false),
+        "a11y-expanded" => a11y.expanded = parse_bool(value),
+        "a11y-checked" => a11y.checked = parse_a11y_checked(value),
+        "a11y-invalid" => a11y.invalid = parse_bool(value).unwrap_or(false),
+        "a11y-value-now" => a11y.value_now = parse_f64(value),
+        "a11y-value-min" => a11y.value_min = parse_f64(value),
+        "a11y-value-max" => a11y.value_max = parse_f64(value),
+        "a11y-value-step" => a11y.value_step = parse_f64(value),
+        "a11y-value-text" => a11y.value_text = opt_str(value),
+        "a11y-labelled-by" => a11y.labelled_by = opt_str(value),
+        "a11y-described-by" => a11y.described_by = opt_str(value),
+        "a11y-actions" => a11y.actions = parse_a11y_actions(value),
+        _ => return false,
+    }
+    true
+}

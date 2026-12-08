@@ -1,0 +1,583 @@
+//! Pure `A11yTree` diff engine and `ActionRequest` -> `SceneAction` translator.
+
+use std::collections::HashMap;
+
+use accesskit::{
+    Action, ActionData, ActionRequest, Invalid, Live, Node, NodeId as AkNodeId, Rect as AkRect,
+    Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+};
+use host_scene::{A11yChecked, A11yLive, A11yRole, InputMode, NodeId, NodeKind, Scene, SceneEvent};
+
+use crate::bridge::ParleyAccessBridge;
+
+/// Reserved `accesskit::NodeId` for the top-level window root.
+pub const WINDOW_NODE_ID: AkNodeId = AkNodeId(1);
+
+/// High-bit tag reserving the top half of the 64-bit `accesskit::NodeId` space
+/// for generated `Role::TextRun` children so they never collide with scene nodes.
+const TEXT_RUN_TAG: u64 = 1 << 63;
+
+/// Convert a `host_scene::NodeId` into its deterministic `accesskit::NodeId`.
+#[must_use]
+pub const fn scene_to_a11y_id(id: NodeId) -> AkNodeId {
+    AkNodeId((id.0.wrapping_add(2)) & !TEXT_RUN_TAG)
+}
+
+/// Convert an `accesskit::NodeId` back to a `host_scene::NodeId`, returning
+/// `None` for the window root or generated `TextRun` nodes.
+#[must_use]
+pub const fn a11y_to_scene_id(id: AkNodeId) -> Option<NodeId> {
+    if id.0 == WINDOW_NODE_ID.0 || id.0 < 2 || (id.0 & TEXT_RUN_TAG) != 0 {
+        None
+    } else {
+        Some(NodeId(id.0 - 2))
+    }
+}
+
+/// Allocate a deterministic `accesskit::NodeId` for the `run_index`-th
+/// `Role::TextRun` child of `owner`.
+#[must_use]
+pub const fn text_run_node_id(owner: NodeId, run_index: u32) -> AkNodeId {
+    AkNodeId(TEXT_RUN_TAG | ((owner.0 & 0xFFFF_FFFF) << 24) | ((run_index as u64) & 0x00FF_FFFF))
+}
+
+/// Scene-level action translated from an incoming `accesskit::ActionRequest`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneAction {
+    Click {
+        node: NodeId,
+    },
+    Focus {
+        node: NodeId,
+    },
+    SetValue {
+        node: NodeId,
+        value: String,
+    },
+    Increment {
+        node: NodeId,
+    },
+    Decrement {
+        node: NodeId,
+    },
+    SetTextSelection {
+        node: NodeId,
+        anchor_byte: usize,
+        focus_byte: usize,
+    },
+    ReplaceSelectedText {
+        node: NodeId,
+        text: String,
+    },
+}
+
+/// Pure retained accessibility tree mirroring a `host_scene::Scene`.
+///
+/// Tracks previously emitted AccessKit nodes so each update emits only changed
+/// or newly created nodes, resolves `a11y-labelled-by` / `a11y-described-by`
+/// cross-references via `a11y-id`, maintains `ParleyAccessBridge` instances per
+/// `prim-text-edit`, and translates incoming `accesskit::ActionRequest`s into
+/// `SceneAction`s.
+#[derive(Clone, Debug, Default)]
+pub struct A11yTree {
+    initialized: bool,
+    prev_nodes: HashMap<AkNodeId, Node>,
+    prev_focus: Option<AkNodeId>,
+    text_bridges: HashMap<NodeId, ParleyAccessBridge>,
+}
+
+impl A11yTree {
+    /// Create a fresh, uninitialized `A11yTree`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build a full initial `TreeUpdate` (including `TreeInfo::new(WINDOW_NODE_ID)`),
+    /// resetting any prior diff snapshot.
+    pub fn build_initial_update(&mut self, scene: &mut Scene, window_title: &str) -> TreeUpdate {
+        self.initialized = false;
+        self.prev_nodes.clear();
+        self.prev_focus = None;
+        self.diff(scene, window_title)
+            .expect("initial update always emits a TreeUpdate")
+    }
+
+    /// Compute a minimal `TreeUpdate` against the previously committed snapshot.
+    ///
+    /// Returns `None` if already initialized and no nodes or focus changed.
+    pub fn diff(&mut self, scene: &mut Scene, window_title: &str) -> Option<TreeUpdate> {
+        let mut current_nodes: HashMap<AkNodeId, Node> = HashMap::new();
+        let mut id_lookup: HashMap<String, AkNodeId> = HashMap::new();
+
+        // Pass 1: collect `a11y-id` -> `accesskit::NodeId` map for live nodes.
+        if let Some(root_id) = scene.root() {
+            collect_a11y_ids(scene, root_id, &mut id_lookup);
+        }
+
+        // Pass 2: build the window root node and all reachable scene nodes.
+        let (vw, vh) = scene.viewport();
+        let mut window_node = Node::new(Role::Window);
+        if !window_title.is_empty() {
+            window_node.set_label(window_title);
+        }
+        window_node.set_bounds(AkRect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: f64::from(vw.max(0.0)),
+            y1: f64::from(vh.max(0.0)),
+        });
+
+        let mut active_text_edits = Vec::new();
+        if let Some(root_id) = scene.root()
+            && scene.node(root_id).is_some()
+        {
+            window_node.set_children(vec![scene_to_a11y_id(root_id)]);
+            self.build_subtree(
+                scene,
+                root_id,
+                &id_lookup,
+                &mut current_nodes,
+                &mut active_text_edits,
+            );
+        }
+        current_nodes.insert(WINDOW_NODE_ID, window_node);
+
+        // Drop stale text bridges for removed `prim-text-edit` nodes.
+        self.text_bridges
+            .retain(|nid, _| active_text_edits.contains(nid));
+
+        let focus_ak = scene
+            .focused()
+            .map(scene_to_a11y_id)
+            .filter(|id| current_nodes.contains_key(id))
+            .unwrap_or(WINDOW_NODE_ID);
+
+        if !self.initialized {
+            let mut nodes: Vec<(AkNodeId, Node)> = current_nodes
+                .iter()
+                .map(|(&id, node)| (id, node.clone()))
+                .collect();
+            nodes.sort_by_key(|(id, _)| id.0);
+            self.prev_nodes = current_nodes;
+            self.prev_focus = Some(focus_ak);
+            self.initialized = true;
+            return Some(TreeUpdate {
+                nodes,
+                tree: Some(TreeInfo::new(WINDOW_NODE_ID)),
+                tree_id: TreeId::ROOT,
+                focus: focus_ak,
+            });
+        }
+
+        // Minimal diff: emit only nodes that are new or changed.
+        let mut changed_nodes: Vec<(AkNodeId, Node)> = Vec::new();
+        for (&id, node) in &current_nodes {
+            if self.prev_nodes.get(&id) != Some(node) {
+                changed_nodes.push((id, node.clone()));
+            }
+        }
+        changed_nodes.sort_by_key(|(id, _)| id.0);
+
+        let focus_changed = self.prev_focus != Some(focus_ak);
+        let removed_any = self
+            .prev_nodes
+            .keys()
+            .any(|id| !current_nodes.contains_key(id));
+
+        if changed_nodes.is_empty() && !focus_changed && !removed_any {
+            return None;
+        }
+
+        self.prev_nodes = current_nodes;
+        self.prev_focus = Some(focus_ak);
+
+        Some(TreeUpdate {
+            nodes: changed_nodes,
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: focus_ak,
+        })
+    }
+
+    fn build_subtree(
+        &mut self,
+        scene: &mut Scene,
+        node_id: NodeId,
+        id_lookup: &HashMap<String, AkNodeId>,
+        out: &mut HashMap<AkNodeId, Node>,
+        active_text_edits: &mut Vec<NodeId>,
+    ) {
+        let Some((
+            kind,
+            children,
+            local_rect,
+            a11y,
+            text_content,
+            text_edit_props,
+            pad,
+            enabled,
+            focus_eligible,
+        )) = scene.node(node_id).map(|n| {
+            (
+                n.kind,
+                n.children.clone(),
+                n.local_rect,
+                n.a11y.clone(),
+                n.text_content.clone(),
+                n.text_edit_props.clone(),
+                n.layout_props.pad,
+                n.is_enabled(),
+                n.is_focus_eligible(),
+            )
+        })
+        else {
+            return;
+        };
+
+        let role = resolve_role(
+            kind,
+            a11y.role,
+            text_edit_props.input_mode,
+            text_edit_props.multiline,
+        );
+        let mut ak_node = Node::new(role);
+
+        // AccessKit child bounds are in the parent's coordinate space.
+        ak_node.set_bounds(AkRect {
+            x0: local_rect.x0,
+            y0: local_rect.y0,
+            x1: local_rect.x1,
+            y1: local_rect.y1,
+        });
+
+        if let Some(name) = a11y.name.as_deref() {
+            ak_node.set_label(name);
+        }
+        if let Some(desc) = a11y.description.as_deref() {
+            ak_node.set_description(desc);
+        }
+        match a11y.live {
+            A11yLive::Off => {}
+            A11yLive::Polite => ak_node.set_live(Live::Polite),
+            A11yLive::Assertive => ak_node.set_live(Live::Assertive),
+        }
+        if !enabled {
+            ak_node.set_disabled();
+        }
+        if let Some(expanded) = a11y.expanded {
+            ak_node.set_expanded(expanded);
+        }
+        if let Some(checked) = a11y.checked {
+            ak_node.set_toggled(match checked {
+                A11yChecked::True => Toggled::True,
+                A11yChecked::False => Toggled::False,
+                A11yChecked::Mixed => Toggled::Mixed,
+            });
+        }
+        if a11y.invalid {
+            ak_node.set_invalid(Invalid::True);
+        }
+        if let Some(v) = a11y.value_now {
+            ak_node.set_numeric_value(v);
+        }
+        if let Some(v) = a11y.value_min {
+            ak_node.set_min_numeric_value(v);
+        }
+        if let Some(v) = a11y.value_max {
+            ak_node.set_max_numeric_value(v);
+        }
+        if let Some(v) = a11y.value_step {
+            ak_node.set_numeric_value_step(v);
+        }
+        if let Some(vt) = a11y.value_text.as_deref() {
+            ak_node.set_value(vt);
+        } else if kind == NodeKind::Text && !text_content.is_empty() {
+            ak_node.set_value(text_content);
+        }
+
+        // Cross-reference resolution via `a11y-id`.
+        if let Some(ref raw) = a11y.labelled_by {
+            let refs = resolve_id_refs(raw, id_lookup);
+            if !refs.is_empty() {
+                ak_node.set_labelled_by(refs);
+            }
+        }
+        if let Some(ref raw) = a11y.described_by {
+            let refs = resolve_id_refs(raw, id_lookup);
+            if !refs.is_empty() {
+                ak_node.set_described_by(refs);
+            }
+        }
+
+        // Actions (explicit wire `a11y-actions` + implicit control actions).
+        if a11y.actions.click {
+            ak_node.add_action(Action::Click);
+        }
+        if a11y.actions.focus || focus_eligible {
+            ak_node.add_action(Action::Focus);
+        }
+        if a11y.actions.set_value {
+            ak_node.add_action(Action::SetValue);
+        }
+        if a11y.actions.increment {
+            ak_node.add_action(Action::Increment);
+        }
+        if a11y.actions.decrement {
+            ak_node.add_action(Action::Decrement);
+        }
+
+        if kind == NodeKind::TextEdit {
+            active_text_edits.push(node_id);
+            if !text_edit_props.placeholder.is_empty() {
+                ak_node.set_placeholder(text_edit_props.placeholder.clone());
+            }
+            if enabled {
+                ak_node.add_action(Action::SetValue);
+                ak_node.add_action(Action::SetTextSelection);
+                ak_node.add_action(Action::ReplaceSelectedText);
+            }
+
+            let mut run_nodes = Vec::new();
+            let bridge = self.text_bridges.entry(node_id).or_default();
+
+            // Temporarily extract `TextEditState` from `SceneNode` so we can pass
+            // `&mut FontContext` + `&mut LayoutContext` without borrow conflicts.
+            let mut edit_opt = scene.node_mut(node_id).and_then(|n| n.text_edit.take());
+            if let Some(mut edit) = edit_opt.take() {
+                // Expose displayed text (masked bullets in password mode) as value too.
+                if a11y.value_text.is_none() {
+                    ak_node.set_value(edit.displayed_text().to_owned());
+                }
+                let (font_cx, layout_cx) = scene.text_contexts_mut();
+                bridge.build_text_runs(
+                    &mut run_nodes,
+                    &mut ak_node,
+                    edit.editor_mut(),
+                    font_cx,
+                    layout_cx,
+                    (f64::from(pad.left), f64::from(pad.top)),
+                    |idx| text_run_node_id(node_id, idx),
+                );
+                if let Some(node) = scene.node_mut(node_id) {
+                    node.text_edit = Some(edit);
+                }
+            }
+
+            for (run_id, run_node) in run_nodes {
+                out.insert(run_id, run_node);
+            }
+        } else if kind != NodeKind::Text {
+            let child_ak_ids: Vec<AkNodeId> = children
+                .iter()
+                .filter(|&&cid| scene.node(cid).is_some())
+                .map(|&cid| scene_to_a11y_id(cid))
+                .collect();
+            if !child_ak_ids.is_empty() {
+                ak_node.set_children(child_ak_ids);
+            }
+            for cid in children {
+                self.build_subtree(scene, cid, id_lookup, out, active_text_edits);
+            }
+        }
+
+        out.insert(scene_to_a11y_id(node_id), ak_node);
+    }
+
+    /// Translate an incoming `accesskit::ActionRequest` into a `SceneAction`.
+    #[must_use]
+    pub fn translate_action(&self, request: &ActionRequest) -> Option<SceneAction> {
+        let node = a11y_to_scene_id(request.target_node)?;
+        match request.action {
+            Action::Click => Some(SceneAction::Click { node }),
+            Action::Focus => Some(SceneAction::Focus { node }),
+            Action::Increment => Some(SceneAction::Increment { node }),
+            Action::Decrement => Some(SceneAction::Decrement { node }),
+            Action::SetValue => {
+                let value = match request.data.as_ref()? {
+                    ActionData::Value(v) => v.to_string(),
+                    ActionData::NumericValue(n) => format_numeric(*n),
+                    _ => return None,
+                };
+                Some(SceneAction::SetValue { node, value })
+            }
+            Action::SetTextSelection => {
+                let ActionData::SetTextSelection(sel) = request.data.as_ref()? else {
+                    return None;
+                };
+                let bridge = self.text_bridges.get(&node)?;
+                let (anchor_byte, focus_byte) = bridge.text_selection_to_bytes(sel)?;
+                Some(SceneAction::SetTextSelection {
+                    node,
+                    anchor_byte,
+                    focus_byte,
+                })
+            }
+            Action::ReplaceSelectedText => {
+                let ActionData::Value(text) = request.data.as_ref()? else {
+                    return None;
+                };
+                Some(SceneAction::ReplaceSelectedText {
+                    node,
+                    text: text.to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Apply a translated `SceneAction` directly onto `scene`, emitting the
+    /// corresponding `SceneEvent`s (`Click`, `FocusChange`, `TextInput`, `A11yAction`).
+    pub fn apply_action(&self, scene: &mut Scene, action: &SceneAction) {
+        match action {
+            SceneAction::Click { node } => {
+                if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_event(SceneEvent::Click { node: *node });
+                    scene.push_a11y_action(*node, "click".to_owned());
+                }
+            }
+            SceneAction::Focus { node } => {
+                if scene.set_focus(Some(*node)) {
+                    scene.push_a11y_action(*node, "focus".to_owned());
+                }
+            }
+            SceneAction::Increment { node } => {
+                if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_a11y_action(*node, "increment".to_owned());
+                }
+            }
+            SceneAction::Decrement { node } => {
+                if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_a11y_action(*node, "decrement".to_owned());
+                }
+            }
+            SceneAction::SetValue { node, value } => {
+                let is_text_edit = scene
+                    .node(*node)
+                    .is_some_and(|n| n.kind == NodeKind::TextEdit && n.is_enabled());
+                if is_text_edit {
+                    scene.set_text(*node, value);
+                    let committed = scene
+                        .node(*node)
+                        .and_then(|n| n.text_edit.as_ref())
+                        .map_or_else(|| value.clone(), |e| e.committed_text());
+                    scene.push_event(SceneEvent::TextInput {
+                        node: *node,
+                        text: committed,
+                    });
+                } else if scene.is_live_in_tree(*node)
+                    && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_a11y_action(*node, format!("set-value:{value}"));
+                }
+            }
+            SceneAction::SetTextSelection {
+                node,
+                anchor_byte,
+                focus_byte,
+            } => {
+                let mut edit_opt = scene.node_mut(*node).and_then(|n| n.text_edit.take());
+                if let Some(mut edit) = edit_opt.take() {
+                    let (font_cx, layout_cx) = scene.text_contexts_mut();
+                    edit.select_byte_range(*anchor_byte, *focus_byte, font_cx, layout_cx);
+                    if let Some(n) = scene.node_mut(*node) {
+                        n.text_edit = Some(edit);
+                    }
+                }
+            }
+            SceneAction::ReplaceSelectedText { node, text } => {
+                let mut edit_opt = scene.node_mut(*node).and_then(|n| n.text_edit.take());
+                let mut committed = None;
+                if let Some(mut edit) = edit_opt.take() {
+                    let (font_cx, layout_cx) = scene.text_contexts_mut();
+                    if edit.replace_selected_text(text, font_cx, layout_cx) {
+                        committed = Some(edit.committed_text());
+                    }
+                    if let Some(n) = scene.node_mut(*node) {
+                        n.text_edit = Some(edit);
+                    }
+                }
+                if let Some(text) = committed {
+                    scene.push_event(SceneEvent::TextInput { node: *node, text });
+                }
+            }
+        }
+    }
+
+    /// Look up the retained `ParleyAccessBridge` for a `prim-text-edit` node.
+    #[must_use]
+    pub fn text_bridge(&self, node: NodeId) -> Option<&ParleyAccessBridge> {
+        self.text_bridges.get(&node)
+    }
+
+    /// Look up the last emitted `accesskit::Node` by its `accesskit::NodeId`.
+    #[must_use]
+    pub fn emitted_node(&self, id: AkNodeId) -> Option<&Node> {
+        self.prev_nodes.get(&id)
+    }
+}
+
+fn collect_a11y_ids(scene: &Scene, node_id: NodeId, out: &mut HashMap<String, AkNodeId>) {
+    let Some(node) = scene.node(node_id) else {
+        return;
+    };
+    if let Some(ref a11y_id) = node.a11y.id {
+        out.insert(a11y_id.clone(), scene_to_a11y_id(node_id));
+    }
+    for &cid in &node.children {
+        collect_a11y_ids(scene, cid, out);
+    }
+}
+
+fn resolve_id_refs(raw: &str, lookup: &HashMap<String, AkNodeId>) -> Vec<AkNodeId> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| lookup.get(tok).copied())
+        .collect()
+}
+
+fn resolve_role(
+    kind: NodeKind,
+    explicit: Option<A11yRole>,
+    input_mode: InputMode,
+    multiline: bool,
+) -> Role {
+    match explicit {
+        Some(A11yRole::Status) => Role::Status,
+        Some(A11yRole::Button) => Role::Button,
+        Some(A11yRole::Link) => Role::Link,
+        Some(A11yRole::Slider) => Role::Slider,
+        Some(A11yRole::TextInput) => text_input_role(input_mode, multiline),
+        Some(A11yRole::Group) => Role::Group,
+        Some(A11yRole::Region) => Role::Region,
+        Some(A11yRole::Heading) => Role::Heading,
+        Some(A11yRole::Progress) => Role::ProgressIndicator,
+        Some(A11yRole::Disclosure) => Role::DisclosureTriangle,
+        Some(A11yRole::Generic) => Role::GenericContainer,
+        None => match kind {
+            NodeKind::Text => Role::Label,
+            NodeKind::TextEdit => text_input_role(input_mode, multiline),
+            NodeKind::Scroll => Role::ScrollView,
+            NodeKind::Box | NodeKind::Shape => Role::GenericContainer,
+        },
+    }
+}
+
+const fn text_input_role(input_mode: InputMode, multiline: bool) -> Role {
+    match input_mode {
+        InputMode::Password => Role::PasswordInput,
+        InputMode::Plain if multiline => Role::MultilineTextInput,
+        InputMode::Plain => Role::TextInput,
+    }
+}
+
+fn format_numeric(n: f64) -> String {
+    if n.fract() == 0.0 && n.is_finite() && n.abs() < (i64::MAX as f64) {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
