@@ -47,7 +47,7 @@ fn add_table_row(c: &mut Commands, grid: bool, row: u32, before: u32) {
 
 fn buttons(c: &mut Commands) {
     for id in BUTTONS {
-        c.element(id, STACK, 0, "ui-button")
+        c.element(id, STACK, 0, "ui-file-button")
             .text(id + 100, id, 0, &format!("Action {id}"));
     }
 }
@@ -217,7 +217,7 @@ fn removal(removed: u32, pixels: bool) {
         for panel in 0..220 {
             let id = PANELS + panel * 4;
             c.element(id, STACK, 0, "ui-panel")
-                .element(id + 1, id, 0, "ui-button")
+                .element(id + 1, id, 0, "ui-file-button")
                 .text(id + 2, id + 1, 0, &format!("Panel {panel}"));
         }
         buttons(c);
@@ -320,7 +320,7 @@ fn clamped_scroll(name: &str, first: u32, pixels: bool) {
         c.element(STACK, CONTENT, 0, "ui-vstack");
         for row in 0..ROWS_LONG {
             let id = LONG + 2 * row;
-            c.element(id, STACK, 0, "ui-button")
+            c.element(id, STACK, 0, "ui-file-button")
                 .text(id + 1, id, 0, &format!("Row {row}"));
         }
     });
@@ -575,12 +575,12 @@ fn tab_content(c: &mut Commands, tab: u32) {
         c.element(id, page, 0, "ui-hstack")
             .element(id + 1, id, 0, "ui-text")
             .text(id + 2, id + 1, 0, &format!("Setting {tab}.{row}"))
-            .element(id + 3, id, 0, "ui-text-field")
+            .element(id + 3, id, 0, "ui-date-picker")
             .attr(id + 3, "label", Some(&format!("Value {row}")))
-            .attr(id + 3, "value", Some(&format!("{tab}-{row}")))
-            .element(id + 4, id, 0, "ui-text-field")
-            .attr(id + 4, "value", Some("Enabled"))
-            .element(id + 5, id, 0, "ui-button")
+            .attr(id + 3, "value", Some("2026-01-15"))
+            .element(id + 4, id, 0, "ui-time-picker")
+            .attr(id + 4, "value", Some("09:30"))
+            .element(id + 5, id, 0, "ui-file-button")
             .text(id + 6, id + 5, 0, &format!("Apply {row}"));
     }
     // A list on the second page, filled in the sync that creates it and
@@ -725,10 +725,10 @@ fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
                 c.element(id, page, 0, "ui-hstack")
                     .element(id + 1, id, 0, "ui-text")
                     .text(id + 2, id + 1, 0, &format!("Field {row}"))
-                    .element(id + 3, id, 0, "ui-text-field")
+                    .element(id + 3, id, 0, "ui-date-picker")
                     .attr(id + 3, "label", Some(&format!("Input {row}")))
-                    .attr(id + 3, "value", Some(&format!("val-{row}")))
-                    .element(id + 4, id, 0, "ui-button")
+                    .attr(id + 3, "value", Some("2026-01-15"))
+                    .element(id + 4, id, 0, "ui-file-button")
                     .text(id + 5, id + 4, 0, &format!("Go {row}"));
             }
             c.element(HEAVY_GRID, page, 0, "ui-data-grid")

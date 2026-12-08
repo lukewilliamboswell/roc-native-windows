@@ -522,3 +522,74 @@ fn negative_layout_margin_centers_thumb_and_parses_a11y_read_only() {
     assert_eq!(progress_node.a11y.value_max, Some(4.0));
     assert_eq!(progress_node.a11y.value_now, Some(1.0));
 }
+
+#[test]
+fn read_only_text_edit_blocks_mutation_but_allows_focus_selection_and_copy() {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    let edit = NodeId(2);
+    scene.create_node(root, NodeKind::Box);
+    scene.create_node(edit, NodeKind::TextEdit);
+    scene.set_attr(edit, "multiline", "true");
+    scene.set_attr(edit, "edit-read-only", "true");
+    scene.set_attr(edit, "edit-value", "line1\nline2");
+    scene.set_children(root, &[edit]);
+    scene.set_root(Some(root));
+    scene.layout(300.0, 120.0, 1.0);
+
+    // Focus must succeed on a read-only enabled editor.
+    assert!(scene.set_focus(Some(edit)));
+    assert_eq!(scene.focused(), Some(edit));
+    let _ = scene.drain_events();
+
+    // Typing, paste, cut, backspace, delete, Enter, and IME must not mutate text.
+    scene.text_input("typed");
+    assert!(!scene.paste_text("pasted"));
+    scene.key_down(Key::Backspace, Modifiers::default());
+    scene.key_down(Key::Delete, Modifiers::default());
+    scene.key_down(Key::Enter, Modifiers::default());
+    scene.ime_start_composition();
+    assert!(!scene.is_ime_composing());
+    scene.ime_commit("ime");
+    let events = scene.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, SceneEvent::TextInput { .. })),
+        "read-only editor must not emit TextInput on user mutations: {events:?}"
+    );
+    assert_eq!(
+        scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .committed_text(),
+        "line1\nline2"
+    );
+
+    // Ctrl+A selection and clipboard copy must succeed, while cut is blocked.
+    scene.key_down(
+        Key::Character("a".to_owned()),
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    assert_eq!(scene.copy_selected_text().as_deref(), Some("line1\nline2"));
+    assert_eq!(scene.cut_selected_text(), None);
+
+    // Controlled updates from Roc still update the buffer.
+    scene.set_attr(edit, "edit-value", "updated\ntext");
+    assert_eq!(
+        scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .committed_text(),
+        "updated\ntext"
+    );
+}

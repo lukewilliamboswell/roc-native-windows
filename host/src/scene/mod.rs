@@ -340,10 +340,29 @@ impl SceneHost {
         let prev_attrs = self.synced_attrs.remove(&id).unwrap_or_default();
         let mut next_attrs = BTreeMap::new();
         for (k, v) in &node.attrs {
-            if k == "value" || k == "placeholder" || k == "a11y-name" || k == "a11y-value-text" {
+            if matches!(
+                k.as_str(),
+                "value"
+                    | "edit-value"
+                    | "placeholder"
+                    | "edit-placeholder"
+                    | "a11y-name"
+                    | "a11y-value-text"
+            ) {
                 self.ensure_fonts_for_text(v);
             }
-            if prev_attrs.get(k) != Some(v) {
+            let controlled_drift = kind == NodeKind::TextEdit
+                && matches!(k.as_str(), "value" | "edit-value")
+                && !self
+                    .pending_wire_events
+                    .iter()
+                    .any(|ev| ev.node == key && ev.event == "input")
+                && self
+                    .scene
+                    .node(id)
+                    .and_then(|n| n.text_edit.as_ref())
+                    .is_some_and(|e| e.committed_text() != *v);
+            if prev_attrs.get(k) != Some(v) || controlled_drift {
                 self.scene.set_attr(id, k, v);
             }
             next_attrs.insert(k.clone(), v.clone());
@@ -510,11 +529,56 @@ impl SceneHost {
         self.a11y.sync(&mut self.scene, &self.title)
     }
 
-    /// Update a `prim-text-edit` node's text directly (used by spec runner `fill`).
-    pub(crate) fn set_text_edit_value(&mut self, target: NodeId, text: &str) {
+    /// Update a `prim-text-edit` node's text directly (used by spec runner `fill` and `ApplyValue`).
+    pub(crate) fn set_text_edit_value(
+        &mut self,
+        target: NodeId,
+        text: &str,
+    ) -> Option<QueuedEvents> {
         self.ensure_fonts_for_text(text);
         self.scene.set_text(target, text);
         let _ = self.present_if_dirty();
+        self.a11y.sync(&mut self.scene, &self.title)
+    }
+
+    /// Read the committed text of a `prim-text-edit` node in this scene.
+    pub(crate) fn text_edit_value(&self, target: NodeId) -> Option<String> {
+        self.scene
+            .node(target)
+            .and_then(|n| n.text_edit.as_ref())
+            .map(host_scene::TextEditState::committed_text)
+    }
+
+    /// Select all text in a `prim-text-edit` node (used by `Engine.ref` select-all).
+    pub(crate) fn select_all_text(&mut self, target: NodeId) -> Option<QueuedEvents> {
+        if self.scene.select_all_text(target) {
+            let _ = self.present_if_dirty();
+            return self.a11y.sync(&mut self.scene, &self.title);
+        }
+        None
+    }
+
+    /// Whether the currently focused node in this scene consumes `VK_RETURN`
+    /// directly (multiline text editor, button/link/disclosure, or explicit
+    /// `key-down` listener such as `search-box`).
+    pub(crate) fn focused_consumes_enter(&self, tree: &WireTree) -> bool {
+        let Some(focused) = self.scene.focused() else {
+            return false;
+        };
+        let Some(node) = self.scene.node(focused) else {
+            return false;
+        };
+        if node.kind == NodeKind::TextEdit && node.text_edit_props.multiline {
+            return true;
+        }
+        if matches!(
+            node.a11y.role,
+            Some(A11yRole::Button | A11yRole::Link | A11yRole::Disclosure)
+        ) {
+            return true;
+        }
+        let wire_key = focused.0 as WireKey;
+        tree.contains(wire_key) && tree.node(wire_key).listens("key-down")
     }
 
     /// Advance active transitions on `WM_TIMER(SCENE_ANIM_TIMER)`.
@@ -648,6 +712,44 @@ impl SceneHost {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let mods = current_modifiers();
                 if let Some(key) = vk_to_key(wparam as u16) {
+                    if mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                        && let SceneKey::Character(ref ch) = key
+                    {
+                        if ch.eq_ignore_ascii_case("c") {
+                            if let Some(selected) = self.scene.copy_selected_text() {
+                                let _ = crate::clipboard::write(self.hwnd, &selected);
+                            }
+                            return (true, None);
+                        }
+                        if ch.eq_ignore_ascii_case("x") {
+                            if let Some(cut) = self.scene.cut_selected_text() {
+                                let _ = crate::clipboard::write(self.hwnd, &cut);
+                                ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                                self.collect_scene_events();
+                                let _ = self.present_if_dirty();
+                                let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                                return (true, a11y);
+                            }
+                            return (true, None);
+                        }
+                        if ch.eq_ignore_ascii_case("v") {
+                            if let crate::clipboard::read::ClipboardText::Text(text) =
+                                crate::clipboard::read::read(self.hwnd)
+                            {
+                                self.ensure_fonts_for_text(&text);
+                                if self.scene.paste_text(&text) {
+                                    ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                                    self.collect_scene_events();
+                                    let _ = self.present_if_dirty();
+                                    let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                                    return (true, a11y);
+                                }
+                            }
+                            return (true, None);
+                        }
+                    }
                     self.scene.key_down(key, mods);
                     ime::update_ime_window_position(self.hwnd, &mut self.scene);
                     self.collect_scene_events();
@@ -1149,16 +1251,16 @@ fn default_attr_value(key: &str) -> &'static str {
         | "layout-max-h" => "auto",
         "layout-pos" => "relative",
         "layout-inset" => ",,,",
-        "clip" | "multiline" | "focusable" | "a11y-disabled" | "a11y-read-only"
-        | "a11y-invalid" => "false",
-        "enabled" => "true",
+        "clip" | "multiline" | "edit-multiline" | "read-only" | "edit-read-only" | "focusable"
+        | "a11y-disabled" | "a11y-read-only" | "a11y-invalid" => "false",
+        "enabled" | "edit-enabled" => "true",
         "cursor" => "default",
         "capture-pointer" => "none",
         "a11y-live" => "off",
         "text-align" => "start",
         "text-wrap" => "wrap",
         "scroll-axis" => "y",
-        "input-mode" => "plain",
+        "input-mode" | "edit-input-mode" => "plain",
         "font-size" => "14",
         "font-weight" => "400",
         _ => "",

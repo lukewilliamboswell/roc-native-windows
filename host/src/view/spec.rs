@@ -50,14 +50,15 @@ fn parse_scene_slider_value(node: &Node) -> Option<i32> {
 }
 
 /// Find the clickable node for a `Control::Scene` root (the root itself if it
-/// listens to `"click"`, otherwise the first enabled descendant that listens
-/// to `"click"`, such as an expander header button).
+/// listens to `"click"` or carries `"host-copy"`, otherwise the first enabled
+/// descendant that listens to `"click"` or carries `"host-copy"`, such as an
+/// expander header button).
 pub(crate) fn spec_scene_click_target(tree: &Tree, key: Key) -> Option<Key> {
     if !tree.contains(key) {
         return None;
     }
     let node = tree.node(key);
-    if node.listens("click") {
+    if node.listens("click") || node.attr("host-copy").is_some() {
         return Some(key);
     }
     for &child in &node.children {
@@ -94,8 +95,8 @@ pub(crate) fn spec_radio_choice_target(tree: &Tree, key: Key, wanted: &str) -> R
 }
 
 /// Find the descendant `prim-text-edit` inside a `Control::Scene` subtree
-/// (e.g. `search-box`).
-pub(crate) fn spec_search_box_edit(tree: &Tree, key: Key) -> Option<Key> {
+/// (e.g. `search-box`, `text-field`, `text-area`).
+pub(crate) fn spec_scene_text_edit(tree: &Tree, key: Key) -> Option<Key> {
     if !tree.contains(key) {
         return None;
     }
@@ -104,7 +105,7 @@ pub(crate) fn spec_search_box_edit(tree: &Tree, key: Key) -> Option<Key> {
         return Some(key);
     }
     for &child in &node.children {
-        if let Some(found) = spec_search_box_edit(tree, child) {
+        if let Some(found) = spec_scene_text_edit(tree, child) {
             return Some(found);
         }
     }
@@ -296,10 +297,22 @@ impl Surface {
                 }
                 if !matches!(
                     node.attr("spec-kind"),
-                    Some("info-bar" | "link" | "expander" | "badge") | None
+                    Some("info-bar" | "link" | "expander" | "badge" | "button") | None
                 ) {
                     return false;
                 }
+            }
+            if matches!(
+                node.attr("spec-kind"),
+                Some("text-field" | "text-area" | "search-box")
+            ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
+                && let Some(edit_name) = tree
+                    .node(edit_key)
+                    .attr("a11y-name")
+                    .filter(|n| !n.is_empty())
+                && edit_name == label
+            {
+                return true;
             }
             let mut texts = Vec::new();
             collect_prim_texts(tree, key, &mut texts);
@@ -384,20 +397,41 @@ impl Surface {
             .ok_or_else(|| "checkbox has no checked state".into())
     }
 
+    fn scene_host_for_key(&self, tree: &Tree, key: Key) -> Option<&crate::scene::SceneHandle> {
+        let mut cursor = Some(key);
+        while let Some(cur) = cursor {
+            if let Some(scene) = self.views.get(&cur).and_then(|v| v.scene.as_ref()) {
+                return Some(scene);
+            }
+            cursor = tree.parent(cur);
+        }
+        self.scene_host.as_ref()
+    }
+
     /// Update a live `prim-text-edit` inside a mounted `Control::Scene` or top-level
-    /// `SceneHost` when the spec runner fills a `search-box`.
-    pub(crate) fn set_scene_text_edit(&self, key: Key, edit_key: Key, text: &str) {
-        if let Some(scene) = self.views.get(&key).and_then(|v| v.scene.as_ref())
+    /// `SceneHost` when the spec runner fills a `search-box`, `text-field`, or `text-area`.
+    pub(crate) fn set_scene_text_edit(&self, tree: &Tree, key: Key, edit_key: Key, text: &str) {
+        if let Some(scene) = self.scene_host_for_key(tree, key)
             && let Ok(mut host) = scene.inner().try_borrow_mut()
         {
-            host.set_text_edit_value(host_scene::NodeId(edit_key as u64), text);
-            return;
+            let _ = host.set_text_edit_value(host_scene::NodeId(edit_key as u64), text);
         }
-        if let Some(host) = &self.scene_host
-            && let Ok(mut host) = host.inner().try_borrow_mut()
+    }
+
+    fn read_scene_text_edit(&self, tree: &Tree, root_key: Key, edit_key: Key) -> String {
+        let target = host_scene::NodeId(edit_key as u64);
+        if let Some(scene) = self.scene_host_for_key(tree, root_key)
+            && let Ok(host) = scene.inner().try_borrow()
+            && let Some(text) = host.text_edit_value(target)
         {
-            host.set_text_edit_value(host_scene::NodeId(edit_key as u64), text);
+            return text;
         }
+        let edit_node = tree.node(edit_key);
+        edit_node
+            .attr("value")
+            .or_else(|| edit_node.attr("edit-value"))
+            .unwrap_or("")
+            .to_owned()
     }
 
     /// Inspect a `Control::Scene` `range-slider`, returning its `(low_key, high_key)`
@@ -448,13 +482,15 @@ impl Surface {
     pub(crate) fn spec_text(&self, tree: &Tree, key: Key) -> Result<String> {
         if is_scene_node(tree, key) {
             let node = tree.node(key);
-            if node.attr("spec-kind") == Some("search-box")
-                && let Some(edit_key) = spec_search_box_edit(tree, key)
+            if matches!(
+                node.attr("spec-kind"),
+                Some("search-box" | "text-field" | "text-area")
+            ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
             {
-                return Ok(tree.node(edit_key).attr("value").unwrap_or("").to_owned());
+                return Ok(self.read_scene_text_edit(tree, key, edit_key));
             }
             if matches!(&node.kind, Kind::Element(tag) if tag == "prim-text-edit") {
-                return Ok(node.attr("value").unwrap_or("").to_owned());
+                return Ok(self.read_scene_text_edit(tree, key, key));
             }
             if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
                 return Ok(name.to_owned());
@@ -481,7 +517,27 @@ impl Surface {
 
     pub(crate) fn spec_disabled(&self, tree: &Tree, key: Key) -> Result<bool> {
         if is_scene_node(tree, key) {
-            return Ok(tree.node(key).attr("a11y-disabled") == Some("true"));
+            let node = tree.node(key);
+            if node.attr("a11y-disabled") == Some("true")
+                || node.attr("enabled") == Some("false")
+                || node.attr("edit-enabled") == Some("false")
+            {
+                return Ok(true);
+            }
+            if matches!(
+                node.attr("spec-kind"),
+                Some("text-field" | "text-area" | "search-box")
+            ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
+            {
+                let edit = tree.node(edit_key);
+                if edit.attr("a11y-disabled") == Some("true")
+                    || edit.attr("enabled") == Some("false")
+                    || edit.attr("edit-enabled") == Some("false")
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         self.spec_disabled_view(key)
     }
@@ -505,14 +561,7 @@ impl Surface {
             .get(&key)
             .filter(|view| view.kind.is_edit())
             .ok_or("fill requires a text, date, or time field")?;
-        if view.kind == Control::TextArea && !view.props.editable {
-            return Err("cannot fill a read-only text area".into());
-        }
-        if view.kind == Control::TextArea {
-            view.write_edit(&canonical_lines(text));
-        } else {
-            view.write_edit(text);
-        }
+        view.write_edit(text);
         Ok(view.handle)
     }
 

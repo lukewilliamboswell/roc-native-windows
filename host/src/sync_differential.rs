@@ -41,9 +41,8 @@ const CONTAINERS: &[&str] = &["ui-vstack", "ui-hstack", "ui-panel"];
 const LEAVES: &[&str] = &[
     "ui-text",
     "ui-status-text",
-    "ui-button",
-    "ui-text-field",
-    "textarea",
+    "ui-file-button",
+    "prim-box",
     "ui-combo-box",
     "ui-list-box",
     "ui-list-view",
@@ -197,7 +196,7 @@ impl Gen {
                     ));
                 }
             }
-            "ui-text" | "ui-status-text" | "ui-button" => {
+            "ui-text" | "ui-status-text" | "ui-file-button" => {
                 let id = self.id();
                 let word = self.word();
                 shape.children.push((id, Child::Text(word)));
@@ -323,12 +322,10 @@ impl Gen {
             ("ui-text" | "ui-status-text", _) => {
                 ("text-style", pick(rng, &["", "title", "caption"]))
             }
-            ("ui-button", 0) => ("emphasis", pick(rng, &["", "accent", "subtle"])),
-            ("ui-text-field" | "textarea" | "ui-combo-box" | "ui-list-box", 1) => {
-                ("label", Some(self.word()))
-            }
-            ("ui-text-field" | "textarea", 0) => ("value", Some(self.word())),
-            ("ui-text-field" | "textarea", 2) => ("placeholder", Some(self.word())),
+            ("ui-file-button", 0) => ("emphasis", pick(rng, &["", "accent", "subtle"])),
+            ("prim-box", 0) => ("a11y-name", Some(self.word())),
+            ("prim-box", 1) => ("a11y-disabled", flag(rng)),
+            ("ui-combo-box" | "ui-list-box", 1) => ("label", Some(self.word())),
             ("ui-combo-box" | "ui-list-box" | "ui-tabs", 0) => {
                 ("selected", pick(rng, &["k0", "k1", "k2"]))
             }
@@ -433,7 +430,7 @@ fn generate(maker: &mut Gen, live: &mut Live) -> Edit {
                     text: maker.word(),
                 };
             }
-            12 if matches!(tag, Some("ui-text" | "ui-status-text" | "ui-button")) => {
+            12 if matches!(tag, Some("ui-text" | "ui-status-text" | "ui-file-button")) => {
                 // Replaces the element's text children with one new text.
                 let children: Vec<u32> = live
                     .iter()
@@ -564,7 +561,7 @@ fn encode(tree: &Tree, edit: &Edit, c: &mut Commands) -> bool {
             let ok = match &tree.node(key).kind {
                 Kind::Text => true,
                 Kind::Element(tag) => {
-                    tag == "ui-text" || tag == "ui-status-text" || tag == "ui-button"
+                    tag == "ui-text" || tag == "ui-status-text" || tag == "ui-file-button"
                 }
                 Kind::Comment => false,
             };

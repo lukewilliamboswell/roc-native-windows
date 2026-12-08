@@ -4,14 +4,14 @@ mod layout_bridge;
 mod spec;
 mod sync;
 
-pub(crate) use focus::composing;
-use focus::{canonical_lines, edit_is_active, edit_subclass, native_lines, sort_by_preorder};
+pub(crate) use focus::{DefaultButtonTarget, canonical_lines, composing};
+use focus::{edit_subclass, sort_by_preorder};
 #[cfg(test)]
 use layout_bridge::Hdc;
 use layout_bridge::tab_panel;
 pub(crate) use layout_bridge::{far_origin, forget_far, position};
 pub(crate) use spec::{
-    spec_radio_choice_target, spec_scene_click_target, spec_scene_key_target, spec_search_box_edit,
+    spec_radio_choice_target, spec_scene_click_target, spec_scene_key_target, spec_scene_text_edit,
 };
 
 use crate::Result;
@@ -22,9 +22,9 @@ use crate::civil::edit::{CivilEdit, Commit as CivilCommit};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
 use crate::controls::choice::Choices;
 use crate::controls::collection::Delta;
-use crate::controls::command_icon::{ButtonIcon, parse_glyph_hex};
+use crate::controls::command_icon::ButtonIcon;
 use crate::controls::grid::{self, MountedGrid};
-use crate::controls::list_view::{CellTone, ListView};
+use crate::controls::list_view::ListView;
 use crate::controls::menu;
 use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::Progress;
@@ -66,13 +66,13 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
-    CCM_SETUNICODEFORMAT, CCS_NODIVIDER, CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO,
-    EM_SETCUEBANNER, EM_SETPASSWORDCHAR, EM_SETREADONLY, EM_SETSEL, GetComboBoxInfo, LVM_GETHEADER,
-    LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVS_REPORT, LVS_SHAREIMAGELISTS,
-    LVS_SHOWSELALWAYS, LVS_SINGLESEL, TB_AUTOSIZE, TB_GETTOOLTIPS, TBSTYLE_FLAT, TBSTYLE_LIST,
-    TBSTYLE_TOOLTIPS, TBSTYLE_WRAPABLE, TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT,
-    TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP, TVS_FULLROWSELECT,
-    TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
+    CCM_SETUNICODEFORMAT, CCS_NODIVIDER, CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETSEL,
+    GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TB_AUTOSIZE, TB_GETTOOLTIPS,
+    TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_TOOLTIPS, TBSTYLE_WRAPABLE, TCM_ADJUSTRECT,
+    TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR,
+    TVS_DISABLEDRAGDROP, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT,
+    TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -85,17 +85,13 @@ use windows_sys::core::{PCWSTR, w};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
     Text,
-    Icon,
     Panel,
     ScrollView,
     SplitPane,
-    Button,
     MenuButton,
     FileButton,
     FileDropTarget,
     FolderButton,
-    Edit,
-    TextArea,
     Image,
     ShaderView,
     ComboBox,
@@ -121,17 +117,13 @@ impl Control {
             }
             "ui-window" => return Err("Ui.window must be the single outermost element".into()),
             "ui-text" | "ui-status-text" => Self::Text,
-            "ui-icon" => Self::Icon,
             "ui-panel" => Self::Panel,
             "ui-scroll-view" => Self::ScrollView,
             "ui-split-pane" => Self::SplitPane,
-            "ui-button" => Self::Button,
             "ui-menu-button" => Self::MenuButton,
             "ui-file-button" => Self::FileButton,
             "ui-file-drop-target" => Self::FileDropTarget,
             "ui-folder-button" => Self::FolderButton,
-            "ui-text-field" => Self::Edit,
-            "textarea" => Self::TextArea,
             "ui-asset-image" | "ui-image" => Self::Image,
             "ui-shader-view" => Self::ShaderView,
             "ui-combo-box" => Self::ComboBox,
@@ -154,18 +146,14 @@ impl Control {
     pub(crate) fn is_push_button(self) -> bool {
         matches!(
             self,
-            Self::Button | Self::MenuButton | Self::FileButton | Self::FolderButton
+            Self::MenuButton | Self::FileButton | Self::FolderButton
         )
     }
 
     pub(crate) fn is_button_class(self) -> bool {
         matches!(
             self,
-            Self::Button
-                | Self::MenuButton
-                | Self::FileButton
-                | Self::FolderButton
-                | Self::FileDropTarget
+            Self::MenuButton | Self::FileButton | Self::FolderButton | Self::FileDropTarget
         )
     }
 
@@ -195,14 +183,10 @@ impl Control {
 
     fn theme(self) -> ControlTheme {
         match self {
-            Self::Edit | Self::DatePicker | Self::TimePicker | Self::ComboBox => {
-                ControlTheme::Field
-            }
-            // The explorer class also darkens the text area's and scroll view's scrollbar.
-            Self::TextArea
-            | Self::ScrollView
+            Self::DatePicker | Self::TimePicker | Self::ComboBox => ControlTheme::Field,
+            // The explorer class also darkens the scroll view's scrollbar.
+            Self::ScrollView
             | Self::ListBox
-            | Self::Button
             | Self::MenuButton
             | Self::FileButton
             | Self::FolderButton
@@ -223,10 +207,7 @@ impl Control {
     }
 
     fn is_edit(self) -> bool {
-        matches!(
-            self,
-            Self::Edit | Self::TextArea | Self::DatePicker | Self::TimePicker
-        )
+        matches!(self, Self::DatePicker | Self::TimePicker)
     }
 
     pub(crate) fn civil(self) -> Option<CivilKind> {
@@ -240,9 +221,7 @@ impl Control {
     fn separate_label(self) -> bool {
         matches!(
             self,
-            Self::Edit
-                | Self::TextArea
-                | Self::ListView
+            Self::ListView
                 | Self::DataGrid
                 | Self::Tabs
                 | Self::TreeView
@@ -262,23 +241,16 @@ impl Control {
                     | (CCS_NODIVIDER | CCS_NOPARENTALIGN | CCS_NORESIZE) as u32
                     | (TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_WRAPABLE | TBSTYLE_TOOLTIPS),
             ),
-            Self::Text | Self::Icon => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
+            Self::Text => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
             Self::Panel | Self::ScrollView | Self::SplitPane => (0, w!("STATIC"), 0),
-            Self::Button | Self::MenuButton | Self::FileButton | Self::FolderButton => {
+            Self::MenuButton | Self::FileButton | Self::FolderButton => {
                 (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
             }
             Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
-            Self::Edit | Self::DatePicker | Self::TimePicker => (
+            Self::DatePicker | Self::TimePicker => (
                 WS_EX_CLIENTEDGE,
                 w!("EDIT"),
                 WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            ),
-            Self::TextArea => (
-                WS_EX_CLIENTEDGE,
-                w!("EDIT"),
-                WS_TABSTOP
-                    | WS_VSCROLL
-                    | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_READONLY) as u32,
             ),
             Self::Image | Self::ShaderView => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
             Self::ComboBox => (
@@ -334,7 +306,6 @@ struct View {
     typeface: Option<Typeface>,
     packaged_font: Option<PackagedFont>,
     label_font: HFONT,
-    force_pending: bool,
     picture: Option<Picture>,
     shader: Option<Box<dyn ShaderView>>,
     scene: Option<crate::scene::SceneHandle>,
@@ -376,17 +347,11 @@ struct Props {
     caption: String,
     label: String,
     hide_label: bool,
-    placeholder: String,
     enabled: bool,
-    window_default: bool,
     emphasis: ButtonEmphasis,
     command_icon: String,
-    editable: bool,
-    password: bool,
-    feedback: String,
     ellipsize: bool,
     tabular: bool,
-    icon_size: u16,
     civil: Option<CivilValue>,
 }
 
@@ -545,15 +510,7 @@ impl View {
         }
         if kind.is_edit() {
             // SAFETY: The new HWND belongs to this thread, with a static callback.
-            if unsafe {
-                SetWindowSubclass(
-                    handle,
-                    Some(edit_subclass),
-                    1,
-                    usize::from(kind != Control::Edit),
-                )
-            } == 0
-            {
+            if unsafe { SetWindowSubclass(handle, Some(edit_subclass), 1, 0) } == 0 {
                 unsafe { DestroyWindow(handle) };
                 return Err("could not track input method composition".into());
             }
@@ -605,7 +562,6 @@ impl View {
                 enabled: true,
                 ..Props::default()
             },
-            force_pending: false,
             picture,
             shader,
             scene,
@@ -771,32 +727,12 @@ impl View {
         desired: Props,
         native_dirty: bool,
     ) -> Result<()> {
-        // Compare the controlled edit value with what's on screen before
-        // writing. Writing the same string can reset the selection and IME.
         if self.civil_edit.is_none()
             && !matches!(self.kind, Control::ListBox | Control::ComboBox)
             && self.props.caption != desired.caption
         {
-            if self.kind == Control::TextArea {
-                if native_dirty || composing(self.handle) {
-                    if !desired.editable || native_dirty {
-                        self.force_pending = true;
-                    }
-                } else if !desired.editable || !edit_is_active(self.handle) {
-                    self.force_pending = false;
-                    self.write_edit(&desired.caption);
-                }
-            } else if self.kind.is_button_class() {
+            if self.kind.is_button_class() {
                 set_text(self.handle, &escape_mnemonic(&desired.caption));
-            } else if self.kind == Control::Edit {
-                if native_dirty || composing(self.handle) {
-                    self.force_pending = true;
-                } else {
-                    self.force_pending = false;
-                    if window_text(self.handle) != desired.caption {
-                        set_text(self.handle, &desired.caption);
-                    }
-                }
             } else {
                 set_text(self.handle, &desired.caption);
             }
@@ -825,18 +761,9 @@ impl View {
             }
         }
 
-        // SAFETY: WM_ENABLE, BM_SETCHECK and EM_SETCUEBANNER operate on this
-        // view's live window on its creating thread. The string is retained
-        // until the synchronous cue-banner message returns.
+        // SAFETY: WM_ENABLE and style updates operate on this view's live window
+        // on its creating thread.
         unsafe {
-            if self.kind == Control::TextArea && self.props.editable != desired.editable {
-                SendMessageW(
-                    self.handle,
-                    EM_SETREADONLY,
-                    usize::from(!desired.editable),
-                    0,
-                );
-            }
             if self.kind == Control::Text && self.props.ellipsize != desired.ellipsize {
                 let style = GetWindowLongPtrW(self.handle, GWL_STYLE) as u32;
                 let ellipsis = if desired.ellipsize { SS_ENDELLIPSIS } else { 0 };
@@ -853,37 +780,6 @@ impl View {
                     native::enable(chooser, desired.enabled);
                 }
             }
-            if self.kind == Control::Button && self.props.window_default != desired.window_default {
-                let style = if desired.window_default {
-                    BS_DEFPUSHBUTTON
-                } else {
-                    BS_PUSHBUTTON
-                };
-                native::send_repaint(self.handle, BM_SETSTYLE, style as usize, 1);
-            }
-            if self.kind == Control::Edit && self.props.placeholder != desired.placeholder {
-                let placeholder = wide(&desired.placeholder);
-                SendMessageW(
-                    self.handle,
-                    EM_SETCUEBANNER,
-                    0,
-                    placeholder.as_ptr() as isize,
-                );
-            }
-            if self.kind == Control::Edit && self.props.password != desired.password {
-                let style = GetWindowLongPtrW(self.handle, GWL_STYLE) as u32;
-                let next_style = if desired.password {
-                    style | ES_PASSWORD as u32
-                } else {
-                    style & !(ES_PASSWORD as u32)
-                };
-                if next_style != style {
-                    SetWindowLongPtrW(self.handle, GWL_STYLE, next_style as isize);
-                }
-                let mask: usize = if desired.password { 0x25CF } else { 0 };
-                SendMessageW(self.handle, EM_SETPASSWORDCHAR, mask, 0);
-                native::invalidate(self.handle, true);
-            }
         }
         if !native_dirty && let (Some(editor), Some(value)) = (&mut self.civil_edit, desired.civil)
         {
@@ -895,39 +791,20 @@ impl View {
                 self.label,
                 self.civil_edit.as_ref().map(|editor| editor.note),
             );
-            if matches!(self.kind, Control::Edit | Control::TextArea)
-                && self.props.feedback != desired.feedback
-            {
-                annotation.help(&desired.feedback);
-            }
-        }
-        if matches!(self.kind, Control::Edit | Control::TextArea)
-            && self.props.feedback != desired.feedback
-        {
-            theme::set_field_invalid(self.handle, !desired.feedback.is_empty());
         }
         self.props = desired;
         Ok(())
     }
 
     fn read_edit(&self) -> String {
-        let text = window_text(self.handle);
-        if self.kind == Control::TextArea {
-            canonical_lines(&text)
-        } else {
-            text
-        }
+        window_text(self.handle)
     }
 
     fn write_edit(&self, value: &str) {
         if self.read_edit() == value {
             return;
         }
-        if self.kind == Control::TextArea {
-            set_text(self.handle, &native_lines(value));
-        } else {
-            set_text(self.handle, value);
-        }
+        set_text(self.handle, value);
     }
 }
 
@@ -1349,11 +1226,6 @@ impl Surface {
         self.views[&key].kind
     }
 
-    pub(crate) fn input(&self, key: Key) -> String {
-        let view = &self.views[&key];
-        view.read_edit()
-    }
-
     pub(crate) fn toolbar(&self, handle: HWND) -> Option<&Toolbar> {
         let key = self.key(handle)?;
         self.views.get(&key)?.toolbar.as_ref()
@@ -1671,18 +1543,6 @@ impl Surface {
             return Ok(());
         };
         match view.kind {
-            Control::Edit => {
-                if composing(view.handle) {
-                    view.force_pending = true;
-                } else {
-                    view.force_pending = false;
-                    view.write_edit(&view.props.caption);
-                }
-            }
-            Control::TextArea if !edit_is_active(view.handle) => {
-                view.force_pending = false;
-                view.write_edit(&view.props.caption);
-            }
             kind if kind.is_choice() => view.choices.restore(view.handle, kind),
             Control::TreeView => view.tree.restore(view.handle)?,
             _ => {}
@@ -1774,10 +1634,55 @@ impl Surface {
         if !self.views.contains_key(&key) {
             // `Engine.ref(...)` may target a descendant inside a `Control::Scene`
             // or a full-window `self.scene_host`.
+            if op == 4 && !native_dirty {
+                if let Some(edit_key) = spec_scene_text_edit(tree, key) {
+                    let desired = tree
+                        .node(edit_key)
+                        .attr("value")
+                        .or_else(|| tree.node(edit_key).attr("edit-value"))
+                        .unwrap_or("");
+                    if let Some(host) = &self.scene_host {
+                        let mut h = host.borrow_mut();
+                        if let Some(events) =
+                            h.set_text_edit_value(host_scene::NodeId(edit_key as u64), desired)
+                        {
+                            self.pending_a11y.push(events);
+                        }
+                        return Ok(());
+                    }
+                    let mut ancestor = tree.parent(key);
+                    while let Some(parent_key) = ancestor {
+                        if let Some(view) = self.views.get(&parent_key)
+                            && view.kind == Control::Scene
+                        {
+                            if let Some(scene) = &view.scene {
+                                let mut h = scene.borrow_mut();
+                                if let Some(events) = h.set_text_edit_value(
+                                    host_scene::NodeId(edit_key as u64),
+                                    desired,
+                                ) {
+                                    self.pending_a11y.push(events);
+                                }
+                            }
+                            return Ok(());
+                        }
+                        ancestor = tree.parent(parent_key);
+                    }
+                }
+                return Ok(());
+            }
             if matches!(op, 1 | 3 | 5) && active && !focus_changed {
+                let edit_key = (op == 3 && !native_dirty)
+                    .then(|| spec_scene_text_edit(tree, key))
+                    .flatten();
                 if let Some(host) = &self.scene_host {
                     let mut h = host.borrow_mut();
                     if let Some(events) = h.focus_node_or_first(host_scene::NodeId(key as u64)) {
+                        self.pending_a11y.push(events);
+                    }
+                    if let Some(ek) = edit_key
+                        && let Some(events) = h.select_all_text(host_scene::NodeId(ek as u64))
+                    {
                         self.pending_a11y.push(events);
                     }
                     drop(h);
@@ -1795,6 +1700,12 @@ impl Surface {
                             let mut h = scene.borrow_mut();
                             if let Some(events) =
                                 h.focus_node_or_first(host_scene::NodeId(key as u64))
+                            {
+                                self.pending_a11y.push(events);
+                            }
+                            if let Some(ek) = edit_key
+                                && let Some(events) =
+                                    h.select_all_text(host_scene::NodeId(ek as u64))
                             {
                                 self.pending_a11y.push(events);
                             }
@@ -1820,12 +1731,20 @@ impl Surface {
         match op {
             1 | 3 | 5 if active && !focus_changed => {
                 if kind == Control::Scene {
-                    if tree.contains(key) && tree.node(key).attr("a11y-disabled") == Some("true") {
+                    if tree.contains(key) && self.spec_disabled(tree, key).unwrap_or(false) {
                         return Ok(());
                     }
-                    if let Some(scene) = &view.scene {
+                    let edit_key = (op == 3 && !native_dirty)
+                        .then(|| spec_scene_text_edit(tree, key))
+                        .flatten();
+                    if let Some(scene) = &self.views[&key].scene {
                         let mut h = scene.borrow_mut();
                         if let Some(events) = h.focus_node_or_first(host_scene::NodeId(key as u64))
+                        {
+                            self.pending_a11y.push(events);
+                        }
+                        if let Some(ek) = edit_key
+                            && let Some(events) = h.select_all_text(host_scene::NodeId(ek as u64))
                         {
                             self.pending_a11y.push(events);
                         }
@@ -1850,14 +1769,25 @@ impl Surface {
                 // SAFETY: The parent is on the current UI thread.
                 unsafe { SetFocus(self.window) };
             }
-            4 if is_edit && !native_dirty => {
-                if let Some(editor) = &mut view.civil_edit {
-                    editor.apply_value(handle);
-                } else {
-                    view.force_pending = composing(handle);
-                    if !view.force_pending {
-                        view.write_edit(&view.props.caption);
+            4 if !native_dirty => {
+                if kind == Control::Scene {
+                    if let Some(edit_key) = spec_scene_text_edit(tree, key) {
+                        let desired = tree
+                            .node(edit_key)
+                            .attr("value")
+                            .or_else(|| tree.node(edit_key).attr("edit-value"))
+                            .unwrap_or("");
+                        if let Some(scene) = &view.scene {
+                            let mut h = scene.borrow_mut();
+                            if let Some(events) =
+                                h.set_text_edit_value(host_scene::NodeId(edit_key as u64), desired)
+                            {
+                                self.pending_a11y.push(events);
+                            }
+                        }
                     }
+                } else if is_edit && let Some(editor) = &mut view.civil_edit {
+                    editor.apply_value(handle);
                 }
             }
             _ => {}
@@ -1892,9 +1822,6 @@ impl Surface {
                     &self.assets,
                     &caption,
                 );
-            } else if view.kind == Control::Icon {
-                let icon_font = fonts.icon(view.props.icon_size).unwrap_or(null_mut());
-                view.set_text_font(icon_font);
             } else {
                 view.font(font);
             }
@@ -2082,9 +2009,10 @@ mod tests {
 
     #[test]
     fn multiline_values_preserve_spacing_and_empty_lines() {
-        let draft = "first\n  second\n\n";
-        assert_eq!(native_lines(draft), "first\r\n  second\r\n\r\n");
-        assert_eq!(canonical_lines(&native_lines(draft)), draft);
+        assert_eq!(
+            canonical_lines("first\r\n  second\r\n\r\n"),
+            "first\n  second\n\n"
+        );
         assert_eq!(
             canonical_lines("first\rsecond\r\nthird"),
             "first\nsecond\nthird"

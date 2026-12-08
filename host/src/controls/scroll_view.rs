@@ -578,7 +578,7 @@ mod tests {
                 .element(10, 3, 0, "ui-panel")
                 .attr(10, "width", Some("200"))
                 .attr(10, "height", Some("fill"))
-                .element(11, 10, 0, "ui-button")
+                .element(11, 10, 0, "ui-file-button")
                 .text(12, 11, 0, "Sidebar")
                 .element(20, 3, 0, "ui-flex")
                 .attr(20, "weight", Some("1"))
@@ -589,7 +589,7 @@ mod tests {
                 .element(22, 21, 0, "ui-vstack")
                 .element(23, 22, 0, "ui-panel")
                 .attr(23, "height", Some("1200"))
-                .element(24, 22, 0, "ui-button")
+                .element(24, 22, 0, "ui-file-button")
                 .text(25, 24, 0, "Bottom");
         };
         let mut host = TestHost::mount(LIGHT, build);

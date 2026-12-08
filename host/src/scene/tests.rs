@@ -17,12 +17,13 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, IUIAutomationRangeValuePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
-    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
-    ToggleState_Indeterminate, ToggleState_Off, TreeScope_Descendants, UIA_CheckBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    TextUnit_Character, ToggleState_Indeterminate, ToggleState_Off, TreeScope_Descendants,
+    UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
     UIA_LiveSettingPropertyId, UIA_NamePropertyId, UIA_ProgressBarControlTypeId,
     UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId, UIA_SelectionItemPatternId,
-    UIA_SliderControlTypeId, UIA_TextPatternId, UIA_TogglePatternId,
+    UIA_SliderControlTypeId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -755,6 +756,31 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(disabled_slider, "a11y-value-min", "0");
                 s.set_attr(disabled_slider, "a11y-value-max", "360");
 
+                // Read-only multiline `prim-text-edit` (ControlType.Edit + ValuePattern.IsReadOnly == true).
+                let ro_text_area = NodeId(90);
+                s.create_node(ro_text_area, NodeKind::TextEdit);
+                s.set_attr(ro_text_area, "layout-h", "60");
+                s.set_attr(ro_text_area, "multiline", "true");
+                s.set_attr(ro_text_area, "edit-read-only", "true");
+                s.set_attr(ro_text_area, "a11y-name", "Audit Log");
+                s.set_attr(ro_text_area, "edit-value", "line one\nline two");
+
+                // Password `prim-text-edit` (ControlType.Edit + IsPassword == true).
+                let password_edit = NodeId(91);
+                s.create_node(password_edit, NodeKind::TextEdit);
+                s.set_attr(password_edit, "layout-h", "32");
+                s.set_attr(password_edit, "edit-input-mode", "password");
+                s.set_attr(password_edit, "a11y-name", "Access Token");
+                s.set_attr(password_edit, "edit-value", "top-secret");
+
+                // Icon with `a11y-role="image"` (ControlType.Image).
+                let icon_img = NodeId(92);
+                s.create_node(icon_img, NodeKind::Text);
+                s.set_attr(icon_img, "layout-w", "16");
+                s.set_attr(icon_img, "layout-h", "16");
+                s.set_attr(icon_img, "a11y-role", "image");
+                s.set_attr(icon_img, "a11y-name", "Status Icon");
+
                 s.set_children(
                     root,
                     &[
@@ -767,6 +793,9 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                         mixed_cb,
                         radio_dark,
                         disabled_slider,
+                        ro_text_area,
+                        password_edit,
+                        icon_img,
                     ],
                 );
                 s.set_root(Some(root));
@@ -995,6 +1024,73 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
         assert!(
             !bool::try_from(&ds_enabled).expect("IsEnabled bool"),
             "expected disabled Slider CurrentIsEnabled == false"
+        );
+
+        // 9. Read-only multiline `prim-text-edit` -> ControlType.Edit + ValuePattern.IsReadOnly == true
+        //    + TextPattern DocumentRange matches verbatim LF text.
+        let ro_el = find_uia_by_name(&uia, &root, "Audit Log");
+        let ro_type = ro_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on read-only TextArea");
+        assert_eq!(
+            i32::try_from(&ro_type).expect("read-only TextArea ControlType i32"),
+            UIA_EditControlTypeId.0
+        );
+        let ro_value: IUIAutomationValuePattern = ro_el
+            .GetCurrentPatternAs(UIA_ValuePatternId)
+            .expect("IUIAutomationValuePattern on read-only TextArea");
+        assert!(
+            ro_value
+                .CurrentIsReadOnly()
+                .expect("CurrentIsReadOnly on read-only TextArea")
+                .as_bool(),
+            "expected read-only TextArea ValuePattern.IsReadOnly == true"
+        );
+        assert_eq!(
+            ro_value
+                .CurrentValue()
+                .expect("CurrentValue on read-only TextArea")
+                .to_string(),
+            "line one\nline two"
+        );
+        let ro_text_pat: IUIAutomationTextPattern = ro_el
+            .GetCurrentPatternAs(UIA_TextPatternId)
+            .expect("IUIAutomationTextPattern on read-only TextArea");
+        assert_eq!(
+            ro_text_pat
+                .DocumentRange()
+                .expect("DocumentRange on read-only TextArea")
+                .GetText(-1)
+                .expect("GetText on read-only TextArea")
+                .to_string(),
+            "line one\nline two"
+        );
+
+        // 10. Password `prim-text-edit` -> ControlType.Edit + IsPassword == true.
+        let pwd_el = find_uia_by_name(&uia, &root, "Access Token");
+        let pwd_type = pwd_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on PasswordInput");
+        assert_eq!(
+            i32::try_from(&pwd_type).expect("PasswordInput ControlType i32"),
+            UIA_EditControlTypeId.0
+        );
+        let pwd_flag = pwd_el
+            .GetCurrentPropertyValue(UIA_IsPasswordPropertyId)
+            .expect("GetCurrentPropertyValue(IsPassword) on PasswordInput");
+        assert!(
+            bool::try_from(&pwd_flag).expect("IsPassword bool"),
+            "expected PasswordInput IsPassword == true"
+        );
+
+        // 11. `a11y-role="image"` -> ControlType.Image.
+        let img_el = find_uia_by_name(&uia, &root, "Status Icon");
+        let img_type = img_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on Image");
+        assert_eq!(
+            i32::try_from(&img_type).expect("Image ControlType i32"),
+            UIA_ImageControlTypeId.0
         );
     });
 

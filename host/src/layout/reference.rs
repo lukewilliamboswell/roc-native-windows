@@ -1424,16 +1424,24 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 };
                 (max_width, h)
             }
-            Natural::TextArea { rows, height } => {
-                let h = match height {
-                    HeightSpec::Auto => m.line_height(font) * rows.clamp(1, 100) + dip(8),
-                    HeightSpec::Fixed(h) => dip(h.clamp(0, 4096)).max(1),
+            Natural::Scene {
+                width,
+                height,
+                height_spec,
+            } => {
+                let w = match width {
+                    Some(w) => dip(w.clamp(0, 4096)).max(1),
+                    None => max_width,
+                };
+                let h = match height_spec {
+                    HeightSpec::Auto => dip(height.clamp(0, 4096)).max(1),
+                    HeightSpec::Fixed(fh) => dip(fh.clamp(0, 4096)).max(1),
                     HeightSpec::Fill => match avail_height {
                         Some(ah) => ah.max(dip(44)),
-                        None => m.line_height(font) * rows.clamp(1, 100) + dip(8),
+                        None => dip(height.clamp(0, 4096)).max(1),
                     },
                 };
-                (max_width, h)
+                (w, h)
             }
             Natural::Toolbar => (max_width, m.toolbar_height(key, max_width, dpi)),
             Natural::Report { rows, height } => {

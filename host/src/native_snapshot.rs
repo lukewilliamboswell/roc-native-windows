@@ -488,8 +488,8 @@ mod tests {
             c.element(3, CONTENT, 0, "ui-vstack")
                 .element(10, 3, 0, "ui-text")
                 .text(11, 10, 0, "Heading")
-                .element(20, 3, 0, "ui-text-field")
-                .attr(20, "value", Some("draft"))
+                .element(20, 3, 0, "ui-date-picker")
+                .attr(20, "value", Some("2026-01-15"))
                 .element(30, 3, 0, "ui-combo-box")
                 .attr(30, "selected", Some("k0"))
                 .element(31, 30, 0, "ui-choice")
@@ -522,15 +522,17 @@ mod tests {
             "expected font mismatch on ui-text: {font_diff:?}"
         );
 
-        // Text-field value change must be detected.
+        // Date-picker enabled state change must be detected.
         let before_field = take(&a);
         a.apply(|c| {
-            c.attr(20, "value", Some("updated"));
+            c.attr(20, "enabled", Some("false"));
         });
         let field_diff = before_field.differences(&take(&a), &a.tree);
         assert!(
-            field_diff.iter().any(|line| line.contains("ui-text-field")),
-            "expected text-field mismatch: {field_diff:?}"
+            field_diff
+                .iter()
+                .any(|line| line.contains("ui-date-picker")),
+            "expected date-picker mismatch: {field_diff:?}"
         );
 
         // ComboBox item label & selection change must be detected.
@@ -561,7 +563,7 @@ mod tests {
     fn snapshot_detects_list_view_cells_tabs_and_style_flags() {
         let mut a = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-vstack")
-                .element(10, 3, 0, "ui-button")
+                .element(10, 3, 0, "ui-file-button")
                 .text(11, 10, 0, "Save")
                 .element(20, 3, 0, "ui-list-view")
                 .attr(20, "label", Some("Items"))
@@ -586,12 +588,12 @@ mod tests {
 
         let before_btn = take(&a);
         a.apply(|c| {
-            c.attr(10, "window-default", Some("true"));
+            c.attr(10, "enabled", Some("false"));
         });
         let btn_diff = before_btn.differences(&take(&a), &a.tree);
         assert!(
-            btn_diff.iter().any(|line| line.contains("ui-button")),
-            "expected default button flag mismatch: {btn_diff:?}"
+            btn_diff.iter().any(|line| line.contains("ui-file-button")),
+            "expected button style flag mismatch: {btn_diff:?}"
         );
 
         let before_cell = take(&a);

@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// Target invoked when `Enter` activates a default or focused button.
+pub(crate) enum DefaultButtonTarget {
+    Native(HWND),
+    Scene(Key),
+}
+
 impl Surface {
     pub(crate) fn editor_composing(&self, focus: HWND) -> bool {
         if self
@@ -24,38 +30,91 @@ impl Surface {
             })
     }
 
-    pub(crate) fn default_button(&self, focus: HWND, message: Option<&MSG>) -> Option<HWND> {
+    pub(crate) fn default_button_target(
+        &self,
+        tree: &Tree,
+        focus: HWND,
+        message: Option<&MSG>,
+    ) -> Option<DefaultButtonTarget> {
         let &default_key = self.default_buttons.iter().next()?;
-        let default = self.views.get(&default_key)?;
-        let focused = self.key(focus).and_then(|key| self.views.get(&key));
-        if focused.is_some_and(|view| view.kind == Control::TextArea) {
+        if !focus.is_null() && (self.editor_composing(focus) || crate::modal::has_open_popup(focus))
+        {
             return None;
         }
-        if !focus.is_null() {
-            let parameter = message.map_or(0, |msg| std::ptr::from_ref(msg) as isize);
-            // SAFETY: The message pointer, when present, is live for this SendMessage call.
-            let flags = unsafe { SendMessageW(focus, WM_GETDLGCODE, 13, parameter) } as u32;
-            if flags & DLGC_WANTALLKEYS != 0
-                || self.editor_composing(focus)
-                || crate::modal::has_open_popup(focus)
+        let focused_key = self.key(focus);
+        let focused = focused_key.and_then(|key| self.views.get(&key));
+        if focus == self.window && self.scene_host.is_some() {
+            if self
+                .scene_host
+                .as_ref()
+                .and_then(|h| h.inner().try_borrow().ok())
+                .is_some_and(|h| h.focused_consumes_enter(tree))
             {
                 return None;
             }
+        } else if let Some(view) = focused {
+            if view.kind == Control::Scene {
+                if view
+                    .scene
+                    .as_ref()
+                    .and_then(|s| s.inner().try_borrow().ok())
+                    .is_some_and(|h| h.focused_consumes_enter(tree))
+                {
+                    return None;
+                }
+                if let Some(fkey) = focused_key
+                    && tree.contains(fkey)
+                    && matches!(
+                        tree.node(fkey).attr("spec-kind"),
+                        Some("text-area" | "search-box" | "button" | "link" | "expander")
+                    )
+                {
+                    return None;
+                }
+            } else if view.kind.is_push_button() {
+                // SAFETY: The focused push button is a mounted control on this thread.
+                return (unsafe { IsWindowEnabled(view.handle) } != 0)
+                    .then_some(DefaultButtonTarget::Native(view.handle));
+            } else if !focus.is_null() {
+                let parameter = message.map_or(0, |msg| std::ptr::from_ref(msg) as isize);
+                // SAFETY: The message pointer, when present, is live for this SendMessage call.
+                let flags = unsafe { SendMessageW(focus, WM_GETDLGCODE, 13, parameter) } as u32;
+                if flags & DLGC_WANTALLKEYS != 0 {
+                    return None;
+                }
+            }
+        } else if !focus.is_null() {
+            let parameter = message.map_or(0, |msg| std::ptr::from_ref(msg) as isize);
+            // SAFETY: The message pointer, when present, is live for this SendMessage call.
+            let flags = unsafe { SendMessageW(focus, WM_GETDLGCODE, 13, parameter) } as u32;
+            if flags & DLGC_WANTALLKEYS != 0 {
+                return None;
+            }
         }
-        let target = focused
-            .filter(|view| {
-                matches!(
-                    view.kind,
-                    Control::Button
-                        | Control::MenuButton
-                        | Control::FileButton
-                        | Control::FolderButton
-                )
-            })
-            .unwrap_or(default);
+
+        if tree.contains(default_key)
+            && matches!(
+                &tree.node(default_key).kind,
+                Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+            )
+        {
+            if self.spec_disabled(tree, default_key).unwrap_or(true) {
+                return None;
+            }
+            if let Some(view) = self.views.get(&default_key) {
+                // SAFETY: The default scene button view is owned by this thread.
+                if unsafe { IsWindowEnabled(view.handle) } == 0 {
+                    return None;
+                }
+            }
+            return Some(DefaultButtonTarget::Scene(default_key));
+        }
+        let default = self.views.get(&default_key)?;
         // SAFETY: The target is a mounted control owned by this thread.
-        (unsafe { IsWindowEnabled(target.handle) } != 0).then_some(target.handle)
+        (unsafe { IsWindowEnabled(default.handle) } != 0)
+            .then_some(DefaultButtonTarget::Native(default.handle))
     }
+
     pub(crate) fn settle_edit(&mut self, handle: HWND) {
         let Some(view) = self.key(handle).and_then(|key| self.views.get_mut(&key)) else {
             return;
@@ -65,18 +124,6 @@ impl Surface {
         }
         if let Some(editor) = &mut view.civil_edit {
             editor.settle(handle);
-            return;
-        }
-        match view.kind {
-            Control::TextArea if view.force_pending || !edit_is_active(handle) => {
-                view.force_pending = false;
-                view.write_edit(&view.props.caption);
-            }
-            Control::Edit if view.force_pending => {
-                view.force_pending = false;
-                view.write_edit(&view.props.caption);
-            }
-            _ => {}
         }
     }
 
@@ -337,17 +384,8 @@ pub(crate) fn composing(hwnd: HWND) -> bool {
     COMPOSING.with(|active| active.borrow().contains(&(hwnd as usize)))
 }
 
-pub(super) fn edit_is_active(hwnd: HWND) -> bool {
-    // SAFETY: Focus belongs to the UI thread that owns the edit.
-    (unsafe { GetFocus() == hwnd }) || composing(hwnd)
-}
-
-pub(super) fn canonical_lines(text: &str) -> String {
+pub(crate) fn canonical_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-pub(super) fn native_lines(text: &str) -> String {
-    text.replace('\n', "\r\n")
 }
 
 pub(super) unsafe extern "system" fn edit_subclass(

@@ -656,7 +656,7 @@ mod tests {
                 .attr(3, "min-secondary", Some("160"))
                 .attr(3, "height", Some("fill"))
                 .element(10, 3, 0, "ui-vstack")
-                .element(11, 10, 0, "ui-button")
+                .element(11, 10, 0, "ui-file-button")
                 .text(12, 11, 0, "Primary")
                 .element(13, 10, 0, "prim-box")
                 .attr(13, "spec-kind", Some("divider"))
@@ -757,7 +757,7 @@ mod tests {
                 .attr(3, "min-secondary", Some("160"))
                 .attr(3, "height", Some("fill"))
                 .element(10, 3, 0, "ui-vstack")
-                .element(11, 10, 0, "ui-button")
+                .element(11, 10, 0, "ui-file-button")
                 .text(12, 11, 0, "Primary action")
                 .element(14, 10, 0, "ui-text")
                 .text(
@@ -767,7 +767,7 @@ mod tests {
                     "Primary pane text that wraps across the pane width",
                 )
                 .element(20, 3, 0, "ui-vstack")
-                .element(21, 20, 0, "ui-button")
+                .element(21, 20, 0, "ui-file-button")
                 .text(22, 21, 0, "Secondary action")
                 .element(24, 20, 0, "ui-text")
                 .text(25, 24, 0, "Secondary option");
