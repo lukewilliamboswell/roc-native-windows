@@ -117,6 +117,7 @@ main! = |args| {
 }
 
 run! = |args| {
+	if (args.contains("--io")) return io_bench!(args.drop_if(|arg| arg == "--io"))
 	parsed = parse_options(args, defaults)?
 	# A baseline keeps the greatest count it saw, so it takes more repeats.
 	options = if (parsed.update) { ..parsed, repeats: parsed.repeats.max(6) } else parsed
@@ -277,6 +278,48 @@ Report : { line : U64, column : U64, step : Str, work : Work, spans : Work, hand
 ## `spans` holds each span's elapsed microseconds; see
 ## docs/spec-runner.adoc#work-report.
 Measure : { label : Str, run_ms : U64, work : Try(Work, Str), spans : Work, handles : Handles, peak : U64 }
+
+## The `crawl` scenario (`--io`): thousands of worker jobs that wait, live,
+## not in spec mode (docs/internal/w0-workers-that-wait.md, W1). It runs the
+## host's ignored `crawl_benchmark` test once per size and prints its
+## `crawl-result` line. Local only: it measures this machine.
+IoOptions : { sizes : List(U64), wait : Str, hold_ms : U64 }
+
+parse_io : List(Str), IoOptions -> Try(IoOptions, Str)
+parse_io = |args, options| match args {
+	[] => Ok(options)
+	["--sizes", text, .. as rest] => {
+		sizes = text.split_on(",").map(|part| U64.from_str(part.trim()) ?? 0)
+		if sizes.is_empty() or sizes.contains(0) Err("--sizes needs positive sizes") else parse_io(rest, { ..options, sizes })
+	}
+	["--wait", wait, .. as rest] if ["sleep", "block"].contains(wait) => parse_io(rest, { ..options, wait })
+	["--hold", text, .. as rest] => match U64.from_str(text) {
+		Ok(ms) if ms > 0 => parse_io(rest, { ..options, hold_ms: ms })
+		_ => Err("--hold needs milliseconds")
+	}
+	_ => Err("Usage: scripts/bench.roc -- --io [--sizes N,N,...] [--wait sleep|block] [--hold MS]")
+}
+
+io_bench! = |args| {
+	options = parse_io(args, { sizes: [100, 300, 1000, 3000, 10000], wait: "sleep", hold_ms: 10000 })?
+	for size in options.sizes {
+		output = command("cargo", ["test", "--manifest-path", "host/Cargo.toml", "--release", "--lib", "crawl_benchmark", "--", "--ignored", "--nocapture"])
+			.env(OsStr.from_str("CRAWL_N"), OsStr.from_str(size.to_str()))
+			.env(OsStr.from_str("CRAWL_WAIT"), OsStr.from_str(options.wait))
+			.env(OsStr.from_str("CRAWL_HOLD_MS"), OsStr.from_str(options.hold_ms.to_str()))
+			.stdout(Capture)
+			.stderr(Capture)
+			.timeout(Duration.seconds(900))
+			.output_limit(MaxBytes(4_000_000))
+			.run!() ? |error| "crawl ${size.to_str()}: ${Str.inspect(error)}"
+		text = Str.from_utf8_lossy(output.stdout_bytes)
+		match text.split_on("\n").find_first(|line| line.starts_with("crawl-result ")) {
+			Ok(line) => say!(line)
+			Err(_) => return Err("crawl ${size.to_str()} produced no result: ${first_line(Str.from_utf8_lossy(output.stderr_bytes))}")
+		}
+	}
+	Ok(0)
+}
 
 ## Build the scenario executable and write its plans with the CLI itself.
 stage! = |roc, dir, target| {

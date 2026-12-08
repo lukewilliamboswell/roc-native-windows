@@ -2,6 +2,8 @@
 
 pub(crate) mod arena;
 mod bookmarks;
+#[cfg(test)]
+mod crawl_bench;
 mod files;
 mod folder_write;
 mod folders;
