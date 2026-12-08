@@ -1,7 +1,7 @@
 //! The host boundary for platform/main.roc. The checked Roc layouts are
 //! covered by size and field-offset assertions below.
 
-use crate::effects::{self, heap, preempt};
+use crate::effects::{self, handles, heap, preempt};
 use crate::observe::{self, AllocKind, LogLevel};
 use crate::roc_platform_abi::{
     self as glue, AskForHost as Ask, InitForHost as Step, RocListWith, WorkerRuntimeKept,
@@ -566,6 +566,12 @@ unsafe extern "C" fn roc_dealloc(ptr: *mut c_void, _alignment: usize) {
     if ptr.is_null() {
         return;
     }
+    // A handle box is a slot of the handle heap, on the page and in a job:
+    // checked first, with one load and a compare and no lock.
+    if handles::is_slot(ptr) {
+        handles::drop_box(ptr, &preempt::FiberDeallocGuard);
+        return;
+    }
     // SAFETY: Caller passes a live Roc allocation; `try_worker_roc_dealloc` only
     // frees `ptr` if it lies inside the active worker job's arena region.
     if unsafe { preempt::try_worker_roc_dealloc(ptr) } {
@@ -600,6 +606,7 @@ unsafe extern "C" fn roc_realloc(ptr: *mut c_void, size: usize, alignment: usize
     if ptr.is_null() {
         return roc_alloc(size, alignment);
     }
+    handles::refuse_realloc(ptr);
     // SAFETY: Caller passes a live Roc allocation; `try_worker_roc_realloc` only
     // reallocates `ptr` if it lies inside the active worker job's arena region.
     if let Some(new_ptr) = unsafe { preempt::try_worker_roc_realloc(ptr, size, alignment) } {

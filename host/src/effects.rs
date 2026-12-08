@@ -5,6 +5,7 @@ mod bookmarks;
 mod files;
 mod folder_write;
 mod folders;
+pub(crate) mod handles;
 pub(crate) mod heap;
 mod http;
 mod images;

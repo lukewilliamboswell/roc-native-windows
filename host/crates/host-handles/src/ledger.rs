@@ -22,8 +22,10 @@
 //! host call), and only the reaper after the attempt is claimed. The two
 //! never overlap, so a list needs no lock.
 
+use crate::heap::Heap;
 use crate::slot::Owner;
 use crate::token::SlotRef;
+use std::sync::Arc;
 
 /// One owner's list of minted slots. Implemented in this crate by H; the
 /// host crate keeps one in each job's run part (host heap, never the arena).
@@ -43,6 +45,97 @@ pub trait OwnerLedger {
     /// Every slot recorded, for the reaper to retire those that are still
     /// live and still this owner's. Empties the list.
     fn drain(&mut self) -> Vec<SlotRef>;
+}
+
+/// One owner's list, over the heap that holds its slots.
+///
+/// Compacted when it reaches `compact_at` entries (twice the largest
+/// per-owner cap): entries whose slot was since freed go, so a job that
+/// opens and drops 10,000 handles keeps a short list.
+pub struct Ledger {
+    owner: Owner,
+    heap: Arc<Heap>,
+    entries: Vec<SlotRef>,
+    compact_at: usize,
+}
+
+impl Ledger {
+    /// An empty list for `owner`.
+    pub fn new(owner: Owner, heap: Arc<Heap>, compact_at: usize) -> Self {
+        Self {
+            owner,
+            heap,
+            entries: Vec::new(),
+            compact_at: compact_at.max(1),
+        }
+    }
+
+    /// The slots recorded.
+    pub fn entries(&self) -> &[SlotRef] {
+        &self.entries
+    }
+
+    /// Publish the drops of this owner's slots whose boxes Roc has freed
+    /// (the answer rule: an attempt publishes at its next hosted effect
+    /// and once its answer has been read). Answers how many were retired.
+    pub fn publish(&mut self) -> usize {
+        let mut published = 0;
+        for &slot in &self.entries {
+            if self.heap.publish(slot) {
+                published += 1;
+            }
+        }
+        published
+    }
+
+    /// The owner has ended (stop, finish, eviction, a request that ends):
+    /// retire every slot still live and still its own, release every slot
+    /// that moved out. Empties the list. Answers how many were retired.
+    pub fn retire_all(&mut self) -> usize {
+        let owner = self.owner;
+        self.drain()
+            .into_iter()
+            .filter(|&slot| self.heap.retire_owned(slot, owner) == StopRetire::Retired)
+            .count()
+    }
+
+    fn compact(&mut self) {
+        let heap = &self.heap;
+        self.entries.retain(|&slot| {
+            heap.state(slot)
+                .is_some_and(|state| state != crate::slot::SlotState::Free)
+        });
+    }
+}
+
+impl OwnerLedger for Ledger {
+    fn owner(&self) -> Owner {
+        self.owner
+    }
+
+    fn minted(&mut self, slot: SlotRef) {
+        if self.entries.len() >= self.compact_at {
+            self.compact();
+        }
+        self.entries.push(slot);
+    }
+
+    fn transferred(&mut self, slot: SlotRef) {
+        self.entries.retain(|&held| held != slot);
+    }
+
+    fn drain(&mut self) -> Vec<SlotRef> {
+        std::mem::take(&mut self.entries)
+    }
+}
+
+impl Drop for Ledger {
+    /// An owner's list that goes away retires what it still holds: an
+    /// attempt's run part or a request is dropped when it ends, on every
+    /// path.
+    fn drop(&mut self) {
+        self.retire_all();
+    }
 }
 
 /// The result of retiring one recorded slot on a stop.

@@ -51,3 +51,79 @@ pub trait SlotMemory: Send + Sync {
     /// writable. Idempotent; never shrinks.
     fn commit(&self, kind: Kind, slots: u32) -> Result<(), CommitFailed>;
 }
+
+/// Slots committed at a time as a kind's range grows: 64 KiB.
+pub const COMMIT_STEP_SLOTS: u32 = 4096;
+
+/// Where `index` of `kind` sits, as an offset from the reservation's base.
+pub fn slot_offset(kind: Kind, index: u32) -> usize {
+    debug_assert!(index < RANGE_SLOTS_PER_KIND);
+    usize::from(kind.0) * RANGE_BYTES_PER_KIND + index as usize * SLOT_BYTES
+}
+
+/// The kind and index of the slot at `offset` from the reservation's base,
+/// or `None` when the offset is outside the reservation, inside kind 0's
+/// range, or not at the start of a slot.
+pub fn locate(offset: usize) -> Option<(Kind, u32)> {
+    if offset >= RESERVATION_BYTES || !offset.is_multiple_of(SLOT_BYTES) {
+        return None;
+    }
+    let kind = (offset / RANGE_BYTES_PER_KIND) as u8;
+    if kind == 0 {
+        return None;
+    }
+    Some((
+        Kind(kind),
+        ((offset % RANGE_BYTES_PER_KIND) / SLOT_BYTES) as u32,
+    ))
+}
+
+/// The slots to commit so that slot `index` is usable: the step that holds
+/// it, rounded up.
+pub fn commit_slots_for(index: u32) -> u32 {
+    (index / COMMIT_STEP_SLOTS + 1)
+        .saturating_mul(COMMIT_STEP_SLOTS)
+        .min(RANGE_SLOTS_PER_KIND)
+}
+
+/// Memory that commits nothing, for tests of the core and for the model's
+/// property test: the core never reads or writes slot bytes itself.
+#[derive(Debug, Default)]
+pub struct NoMemory;
+
+impl SlotMemory for NoMemory {
+    fn base(&self) -> usize {
+        0
+    }
+
+    fn len(&self) -> usize {
+        RESERVATION_BYTES
+    }
+
+    fn commit(&self, _kind: Kind, _slots: u32) -> Result<(), CommitFailed> {
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsets_locate_their_slot() {
+        for (kind, index) in [
+            (1u8, 0u32),
+            (1, 4095),
+            (2, 4096),
+            (255, RANGE_SLOTS_PER_KIND - 1),
+        ] {
+            let offset = slot_offset(Kind(kind), index);
+            assert_eq!(locate(offset), Some((Kind(kind), index)));
+        }
+        assert_eq!(locate(0), None);
+        assert_eq!(locate(slot_offset(Kind(1), 3) + 8), None);
+        assert_eq!(locate(RESERVATION_BYTES), None);
+        assert_eq!(commit_slots_for(0), COMMIT_STEP_SLOTS);
+        assert_eq!(commit_slots_for(4096), 2 * COMMIT_STEP_SLOTS);
+    }
+}

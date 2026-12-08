@@ -2350,6 +2350,22 @@ fn run() -> Result<i32> {
         mount(window, None).and_then(|()| run_message_loop(mode))
     };
     clear_app();
+    // Every spec ends with a live-resource report of zero: once the page
+    // and every job are gone, so is every host-owned handle.
+    let result = match result {
+        Ok(code) if mode == ExecutionMode::Scenario => {
+            let live = crate::effects::handles::exit_report(std::time::Duration::from_secs(5));
+            if live.is_empty() {
+                Ok(code)
+            } else {
+                Err(format!(
+                    "host resources still live at exit: {}",
+                    crate::effects::handles::describe(&live)
+                ))
+            }
+        }
+        other => other,
+    };
     let result = match FAILURE.with(|failure| failure.borrow_mut().take()) {
         Some(error) => Err(error),
         None => result,

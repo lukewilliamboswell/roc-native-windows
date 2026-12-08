@@ -2325,6 +2325,25 @@ pub(crate) unsafe fn try_worker_roc_dealloc(ptr: *mut c_void) -> bool {
     true
 }
 
+/// The guard around a handle slot's free (`host_handles::guard`): on a
+/// worker fiber it runs inside the host-call depth guard, as arena frees
+/// do, without the purge check (a handle free decommits nothing), so no
+/// preemption, switch or abandon lands inside it. Elsewhere it is the
+/// identity.
+pub(crate) struct FiberDeallocGuard;
+
+impl host_handles::guard::DeallocGuard for FiberDeallocGuard {
+    fn without_switch<R>(&self, f: impl FnOnce() -> R) -> R {
+        let run_ptr = ACTIVE_JOB.get();
+        if run_ptr.is_null() {
+            return f();
+        }
+        // SAFETY: `run_ptr` is the active job's `RunPart` on this worker fiber.
+        let slot = unsafe { (*run_ptr).worker_slot };
+        host_call_on_slot::<false, _>(slot, run_ptr, f)
+    }
+}
+
 /// Fast path for `roc_realloc` when `ptr` lies inside the active worker job's arena.
 ///
 /// Returns `None` when not on a worker fiber or when `ptr` is outside the

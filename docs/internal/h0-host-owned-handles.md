@@ -341,7 +341,37 @@ racing a drop.
 - A request-carried handle dropped by an attempt is retired when the request
   ends, not at the drop (point 9).
 
-## 8. New questions for the owner
+## 8. As built
+
+Building H1 changed three things the points above settled. The crate, the
+model and its property test agree on the version here.
+
+- **A drop is one step, published by the slot's owner (points 3, 5, 6).**
+  `roc_dealloc` marks the slot dropped in one compare-and-swap on its state
+  word, with no lock, and pushes nothing. The owner publishes the drop
+  (retires the slot and pushes it on the retire stack) once nothing can
+  still name it: the page after the engine's batch has been applied, as
+  before; a job attempt at its next hosted effect and once its answer has
+  been read; and a stop, through the owner's ledger, at once. The reason is
+  a rule point 6 missed, the **answer rule**: Roc frees the box of a handle
+  a job returns before the host reads the answer (the token is copied into
+  the answer's bytes and the value dropped), so a job-side drop published at
+  once would retire a handle the answer is about to move to the page. With
+  the drop one atomic step, no abandon can leave a slot half retired, and
+  the guard (interface 4) is kept but no longer load-bearing. A dropped slot
+  still counts against its caps until the reaper frees it.
+- **One retire stack for the heap**, not one per kind: the reaper takes it
+  whole and dispatches on the kind in each link.
+- **A request's own slots ignore an attempt's free** (`Dropped::Kept`, a
+  variant added to `host_handles::guard::Dropped`): a re-run is handed the
+  same box with its refcount reset, and the request retires the slot when
+  it ends (point 9, "a job that is re-run").
+
+The reaper is a stand-in thread in the host crate
+(`host/src/effects/handles.rs`) behind `ReaperSignal` and a new `CapWake`
+hook for H7; W's reaper replaces it.
+
+## 9. New questions for the owner
 
 - **N-H1.** Raising the global file cap from 512 to 4,096 (and 256 per job): any
   reason to keep 512?

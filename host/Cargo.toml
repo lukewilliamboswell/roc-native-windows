@@ -23,6 +23,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 gif = "=0.14.2"
+host-handles = { path = "crates/host-handles" }
 host-net = { path = "crates/host-net" }
 host-policy = { path = "crates/host-policy" }
 host-spec-io = { path = "crates/host-spec-io" }

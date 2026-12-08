@@ -52,3 +52,89 @@ pub struct SlotRef {
     /// The generation the slot had when this reference was taken.
     pub generation: u32,
 }
+
+/// Mask of the slot index's low bits.
+const INDEX_LOW_MASK: u64 = (1 << INDEX_LOW_BITS) - 1;
+/// Mask of the slot index's high bits, before shifting.
+const INDEX_HIGH_MASK: u64 = (1 << INDEX_HIGH_BITS) - 1;
+
+impl Token {
+    /// The token naming `index` of `kind` at `generation`.
+    pub fn new(kind: Kind, index: u32, generation: u32) -> Self {
+        debug_assert!(kind.0 != 0, "kind 0 is never a kind");
+        debug_assert!(index < SLOTS_PER_KIND);
+        let index = u64::from(index);
+        Self(
+            (u64::from(generation) << GENERATION_SHIFT)
+                | ((index >> INDEX_LOW_BITS) & INDEX_HIGH_MASK) << INDEX_HIGH_SHIFT
+                | u64::from(kind.0) << KIND_SHIFT
+                | (index & INDEX_LOW_MASK),
+        )
+    }
+
+    /// The kind field.
+    pub fn kind(self) -> Kind {
+        Kind((self.0 >> KIND_SHIFT) as u8)
+    }
+
+    /// The slot index, from its two parts.
+    pub fn index(self) -> u32 {
+        let low = self.0 & INDEX_LOW_MASK;
+        let high = (self.0 >> INDEX_HIGH_SHIFT) & INDEX_HIGH_MASK;
+        (low | high << INDEX_LOW_BITS) as u32
+    }
+
+    /// The generation field.
+    pub fn generation(self) -> u32 {
+        (self.0 >> GENERATION_SHIFT) as u32
+    }
+
+    /// The slot and generation this token names.
+    pub fn slot_ref(self) -> SlotRef {
+        SlotRef {
+            kind: self.kind(),
+            index: self.index(),
+            generation: self.generation(),
+        }
+    }
+}
+
+impl SlotRef {
+    /// The token Roc holds for this slot at this generation.
+    pub fn token(self) -> Token {
+        Token::new(self.kind, self.index, self.generation)
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn the_kind_stays_in_bits_16_to_23() {
+        let token = Token::new(Kind(1), 0x12_3456, 7);
+        assert_eq!((token.0 >> 16) & 0xff, 1);
+        assert_eq!(token.0 & 0xffff, 0x3456);
+        assert_eq!((token.0 >> 24) & 0xff, 0x12);
+        assert_eq!(token.0 >> 32, 7);
+        assert_ne!(Token::new(Kind(1), 0, 0).0, 0);
+    }
+
+    proptest! {
+        #[test]
+        fn tokens_round_trip(kind in 1u8.., index in 0..SLOTS_PER_KIND, generation: u32) {
+            let token = Token::new(Kind(kind), index, generation);
+            prop_assert_eq!(token.kind(), Kind(kind));
+            prop_assert_eq!(token.index(), index);
+            prop_assert_eq!(token.generation(), generation);
+            prop_assert_eq!(token.slot_ref().token(), token);
+        }
+
+        #[test]
+        fn tokens_are_unique_across_kinds(a in 1u8.., b in 1u8.., index in 0..SLOTS_PER_KIND, generation: u32) {
+            prop_assume!(a != b);
+            prop_assert_ne!(Token::new(Kind(a), index, generation), Token::new(Kind(b), index, generation));
+        }
+    }
+}

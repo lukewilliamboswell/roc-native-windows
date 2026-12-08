@@ -36,11 +36,17 @@ pub enum Dropped {
         /// The stack was empty before this push.
         wake_reaper: bool,
     },
-    /// Retired on the page side: held on the engine thread's pending list
-    /// until the current batch has been applied (the engine's batch rule),
-    /// then published to the retire stack.
+    /// Marked dropped, in one compare-and-swap; its owner publishes the
+    /// drop to the retire stack once nothing can still name the slot: the
+    /// page once the engine's batch has been applied (the batch rule), a
+    /// job attempt at its next hosted effect or once its answer has been
+    /// read (the answer rule), and a stop at once
+    /// (`crate::heap`).
     Deferred,
     /// The slot was moved: only the slot is released. The resource lives on
     /// in the slot it moved to.
     SlotOnly,
+    /// A request's slot, freed by one attempt: nothing changes. A re-run is
+    /// handed the same box; the slot is retired when the request ends.
+    Kept,
 }

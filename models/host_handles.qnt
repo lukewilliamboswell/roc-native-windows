@@ -23,6 +23,13 @@
  *   evicted); request 2 has attempt 3.
  * - A worker attempt's drop of a request-carried handle is not modelled:
  *   request handles are retired when the request ends (point 9, re-run).
+ * - Dropping a box is one step (`roc_dealloc` marks the slot dropped in one
+ *   compare-and-swap); the drop is published to the retire stack later by
+ *   the slot's owner: the page at the end of the engine's batch (the batch
+ *   rule), an attempt at its next hosted effect or once its answer has been
+ *   read (the answer rule: Roc frees a returned handle's box before the
+ *   host reads the answer), or a stop through the owner's ledger. So no
+ *   abandon can leave a slot half retired.
  */
 module host_handles {
   // =========================================================================
@@ -77,7 +84,7 @@ module host_handles {
     | Done
 
   /// One slot: its 16 bytes are the box; the rest is the kind's metadata.
-  type SlotRec = { state: SlotState, gen: int, owner: Owner, res: int, boxLive: bool }
+  type SlotRec = { state: SlotState, gen: int, owner: Owner, res: int, boxLive: bool, dropped: bool }
 
   /// `token::SlotRef`.
   type Ref = { slot: int, gen: int }
@@ -93,8 +100,6 @@ module host_handles {
   var slot: int -> SlotRec
   /// The lock-free retire stack (multi-producer, reaper-only consumer).
   var retireStack: List[int]
-  /// The engine thread's page retirements, published at the batch's end.
-  var pending: List[int]
   /// Slots the reaper has taken off the stack and is destroying.
   var reaping: Set[int]
   /// An engine batch is open; the slots its tokens name, as at its start.
@@ -103,9 +108,6 @@ module host_handles {
   /// The per-owner lists (`ledger::OwnerLedger`).
   var attLedger: int -> Set[Ref]
   var reqLedger: int -> Set[Ref]
-  /// A worker fiber between the two steps of a retire, inside the dealloc
-  /// guard: the slot it is retiring, or 0.
-  var inGuard: int -> int
   /// Attempts parked at the cap until the reaper frees a slot (H7).
   var capWaiting: Set[int]
   var attPhase: int -> AttPhase
@@ -128,7 +130,7 @@ module host_handles {
   pure def holdsResource(st: SlotState): bool = st == Live or st == Retired
 
   pure def freedRec(r: SlotRec): SlotRec =
-    { state: Free, gen: r.gen + 1, owner: NoOwner, res: 0, boxLive: false }
+    { state: Free, gen: r.gen + 1, owner: NoOwner, res: 0, boxLive: false, dropped: false }
 
   pure def listHas(l: List[int], x: int): bool = l.foldl(false, (acc, y) => acc or y == x)
 
@@ -146,7 +148,7 @@ module host_handles {
       if (rec.gen != ref.gen) acc
       else if (rec.state == Live)
         {
-          slots: acc.slots.put(ref.slot, { ...rec, state: Retired, boxLive: false }),
+          slots: acc.slots.put(ref.slot, { ...rec, state: Retired, boxLive: false, dropped: false }),
           pushed: acc.pushed.append(ref.slot),
           hitOther: acc.hitOther or rec.owner != who,
         }
@@ -163,7 +165,9 @@ module host_handles {
   def capped(o: Owner): bool =
     resCount >= GLOBAL_CAP or (o != Page and ownerCount(o) >= PER_OWNER_CAP)
 
-  def anyRetired: bool = SLOTS.exists(s => slot.get(s).state == Retired)
+  /// Retirements on their way to the reaper: retired slots, and dropped
+  /// ones their owner has yet to publish.
+  def anyRetired: bool = SLOTS.exists(s => slot.get(s).state == Retired or (slot.get(s).state == Live and slot.get(s).dropped))
 
   def usableFree(s: int): bool = slot.get(s).state == Free and slot.get(s).gen < GEN_MAX
 
@@ -171,7 +175,7 @@ module host_handles {
     SLOTS.fold(0, (b, s) => if (usableFree(s) and not(s.in(excl)) and (b == 0 or s < b)) s else b)
 
   def attActive(a: int): bool =
-    attPhase.get(a) == Running and not(a.in(capWaiting)) and inGuard.get(a) == 0
+    attPhase.get(a) == Running and not(a.in(capWaiting))
 
   def pageLiveBox(s: int): bool =
     slot.get(s).owner == Page and slot.get(s).state == Live and slot.get(s).boxLive
@@ -181,15 +185,13 @@ module host_handles {
   // =========================================================================
 
   action init: bool = all {
-    slot' = SLOTS.mapBy(_ => { state: Free, gen: 1, owner: NoOwner, res: 0, boxLive: false }),
+    slot' = SLOTS.mapBy(_ => { state: Free, gen: 1, owner: NoOwner, res: 0, boxLive: false, dropped: false }),
     retireStack' = List(),
-    pending' = List(),
     reaping' = Set(),
     batchOpen' = false,
     batchRefs' = Set(),
     attLedger' = ATTS.mapBy(_ => Set()),
     reqLedger' = REQS.mapBy(_ => Set()),
-    inGuard' = ATTS.mapBy(_ => 0),
     capWaiting' = Set(),
     attPhase' = ATTS.mapBy(_ => NotStarted),
     reqPhase' = REQS.mapBy(_ => Idle),
@@ -203,12 +205,12 @@ module host_handles {
   }
 
   action keepQueues: bool = all {
-    retireStack' = retireStack, pending' = pending, reaping' = reaping,
+    retireStack' = retireStack, reaping' = reaping,
     batchOpen' = batchOpen, batchRefs' = batchRefs,
   }
 
   action keepOwners: bool = all {
-    attLedger' = attLedger, reqLedger' = reqLedger, inGuard' = inGuard,
+    attLedger' = attLedger, reqLedger' = reqLedger,
     capWaiting' = capWaiting, attPhase' = attPhase, reqPhase' = reqPhase,
   }
 
@@ -232,7 +234,7 @@ module host_handles {
     nextRes <= MAX_RES,
     val g = slot.get(s).gen
     all {
-      slot' = slot.put(s, { state: Live, gen: g, owner: o, res: nextRes, boxLive: true }),
+      slot' = slot.put(s, { state: Live, gen: g, owner: o, res: nextRes, boxLive: true, dropped: false }),
       tokens' = tokens.union(Set({ slot: s, gen: g, res: nextRes, holder: o })),
       resHolder' = resHolder.put(nextRes, o),
       attLedger' = match o {
@@ -242,7 +244,7 @@ module host_handles {
     },
     nextRes' = nextRes + 1,
     keepQueues,
-    reqLedger' = reqLedger, inGuard' = inGuard, capWaiting' = capWaiting,
+    reqLedger' = reqLedger, capWaiting' = capWaiting,
     attPhase' = attPhase, reqPhase' = reqPhase,
     destroyCount' = destroyCount, badUse' = badUse, stopHitOther' = stopHitOther,
     lastAction' = "mint",
@@ -257,38 +259,38 @@ module host_handles {
     anyRetired,
     capWaiting' = capWaiting.union(Set(a)),
     slot' = slot, keepQueues, keepGhosts,
-    attLedger' = attLedger, reqLedger' = reqLedger, inGuard' = inGuard,
+    attLedger' = attLedger, reqLedger' = reqLedger,
     attPhase' = attPhase, reqPhase' = reqPhase,
     lastAction' = "waitAtCap",
   }
 
   // --- 4b. Dropping (points 3, 5, 6) ----------------------------------------
 
-  /// `roc_dealloc` of a live attempt-owned box on its worker fiber, step 1
-  /// inside the dealloc guard: mark the slot retired.
+  /// `roc_dealloc` of a live attempt-owned box on its worker fiber: one
+  /// compare-and-swap, inside the dealloc guard, marks the slot dropped.
+  /// The slot stays live (and counts against the caps) until published.
   action retireMark(a: int, s: int): bool = all {
     attActive(a),
     slot.get(s).owner == Att(a),
     slot.get(s).state == Live,
     slot.get(s).boxLive,
-    slot' = slot.put(s, { ...slot.get(s), state: Retired, boxLive: false }),
-    inGuard' = inGuard.put(a, s),
-    keepQueues, keepGhosts,
-    attLedger' = attLedger, reqLedger' = reqLedger, capWaiting' = capWaiting,
-    attPhase' = attPhase, reqPhase' = reqPhase,
+    slot' = slot.put(s, { ...slot.get(s), boxLive: false, dropped: true }),
+    keepQueues, keepGhosts, keepOwners,
     lastAction' = "retireMark",
   }
 
-  /// Step 2, still inside the guard: push on the retire stack (and wake the
-  /// reaper if it was empty). Then the guard drops.
-  action retirePush(a: int): bool = all {
-    inGuard.get(a) != 0,
-    retireStack' = retireStack.append(inGuard.get(a)),
-    inGuard' = inGuard.put(a, 0),
-    slot' = slot, pending' = pending, reaping' = reaping, batchOpen' = batchOpen, batchRefs' = batchRefs,
-    keepGhosts,
-    attLedger' = attLedger, reqLedger' = reqLedger, capWaiting' = capWaiting,
-    attPhase' = attPhase, reqPhase' = reqPhase,
+  /// The attempt publishes a drop (at its next hosted effect, or once its
+  /// answer has been read): retire the slot and push it on the retire
+  /// stack, waking the reaper if it was empty.
+  action retirePush(a: int, s: int): bool = all {
+    attActive(a),
+    slot.get(s).owner == Att(a),
+    slot.get(s).state == Live,
+    slot.get(s).dropped,
+    slot' = slot.put(s, { ...slot.get(s), state: Retired, dropped: false }),
+    retireStack' = retireStack.append(s),
+    reaping' = reaping, batchOpen' = batchOpen, batchRefs' = batchRefs,
+    keepGhosts, keepOwners,
     lastAction' = "retirePush",
   }
 
@@ -303,21 +305,15 @@ module host_handles {
     lastAction' = "dropMovedBox",
   }
 
-  /// `roc_dealloc` of a page box on the engine thread: mark it retired (or,
-  /// if moved, dead) and hold it on the pending list until the batch ends.
+  /// `roc_dealloc` of a page box on the engine thread: mark it dropped. It
+  /// is published when the batch has been applied.
   action pageDrop(s: int): bool = all {
     batchOpen,
     slot.get(s).owner == Page,
     slot.get(s).boxLive,
     slot.get(s).state == Live or slot.get(s).state == Moved,
-    slot' = slot.put(s, {
-      ...slot.get(s),
-      state: if (slot.get(s).state == Live) Retired else Moved,
-      boxLive: false,
-    }),
-    pending' = pending.append(s),
-    retireStack' = retireStack, reaping' = reaping, batchOpen' = batchOpen, batchRefs' = batchRefs,
-    keepGhosts, keepOwners,
+    slot' = slot.put(s, { ...slot.get(s), boxLive: false, dropped: true }),
+    keepQueues, keepGhosts, keepOwners,
     lastAction' = "pageDrop",
   }
 
@@ -330,7 +326,7 @@ module host_handles {
     batchOpen' = true,
     batchRefs' = SLOTS.filter(s => slot.get(s).owner == Page and slot.get(s).boxLive)
       .map(s => { slot: s, gen: slot.get(s).gen }),
-    slot' = slot, retireStack' = retireStack, pending' = pending, reaping' = reaping,
+    slot' = slot, retireStack' = retireStack, reaping' = reaping,
     keepGhosts, keepOwners,
     lastAction' = "batchBegin",
   }
@@ -339,17 +335,18 @@ module host_handles {
   /// reaper and release the slots of dead (moved) page boxes.
   action batchEnd: bool = all {
     batchOpen,
-    val res = pending.foldl({ slots: slot, pushed: retireStack }, (acc, s) => {
+    val res = SLOTS.fold({ slots: slot, pushed: retireStack }, (acc, s) => {
       val rec = acc.slots.get(s)
-      if (rec.state == Retired) { ...acc, pushed: acc.pushed.append(s) }
-      else if (rec.state == Moved and not(rec.boxLive)) { ...acc, slots: acc.slots.put(s, freedRec(rec)) }
+      if (rec.owner != Page or not(rec.dropped)) acc
+      else if (rec.state == Live)
+        { slots: acc.slots.put(s, { ...rec, state: Retired, dropped: false }), pushed: acc.pushed.append(s) }
+      else if (rec.state == Moved) { ...acc, slots: acc.slots.put(s, freedRec(rec)) }
       else acc
     })
     all {
       slot' = res.slots,
       retireStack' = res.pushed,
     },
-    pending' = List(),
     batchOpen' = false,
     batchRefs' = Set(),
     reaping' = reaping,
@@ -364,7 +361,7 @@ module host_handles {
     retireStack.length() > 0,
     reaping' = reaping.union(Set(retireStack.head())),
     retireStack' = retireStack.tail(),
-    slot' = slot, pending' = pending, batchOpen' = batchOpen, batchRefs' = batchRefs,
+    slot' = slot, batchOpen' = batchOpen, batchRefs' = batchRefs,
     keepGhosts, keepOwners,
     lastAction' = "reaperPop",
   }
@@ -381,9 +378,9 @@ module host_handles {
     slot' = slot.put(s, freedRec(slot.get(s))),
     reaping' = reaping.exclude(Set(s)),
     capWaiting' = Set(),
-    retireStack' = retireStack, pending' = pending, batchOpen' = batchOpen, batchRefs' = batchRefs,
+    retireStack' = retireStack, batchOpen' = batchOpen, batchRefs' = batchRefs,
     tokens' = tokens, nextRes' = nextRes, badUse' = badUse, stopHitOther' = stopHitOther,
-    attLedger' = attLedger, reqLedger' = reqLedger, inGuard' = inGuard,
+    attLedger' = attLedger, reqLedger' = reqLedger,
     attPhase' = attPhase, reqPhase' = reqPhase,
     lastAction' = "reaperDestroy",
   }
@@ -416,7 +413,7 @@ module host_handles {
       val g = acc.slots.get(n).gen
       {
         slots: acc.slots
-          .put(n, { state: Live, gen: g, owner: Req(r), res: old.res, boxLive: true })
+          .put(n, { state: Live, gen: g, owner: Req(r), res: old.res, boxLive: true, dropped: false })
           .put(l[i], { ...old, state: Moved, res: 0 }),
         toks: acc.toks.union(Set({ slot: n, gen: g, res: old.res, holder: Req(r) })),
         holders: acc.holders.put(old.res, Req(r)),
@@ -439,7 +436,7 @@ module host_handles {
       lastAction' = "submitRefused",
     },
     keepQueues,
-    attLedger' = attLedger, inGuard' = inGuard, capWaiting' = capWaiting, attPhase' = attPhase,
+    attLedger' = attLedger, capWaiting' = capWaiting, attPhase' = attPhase,
     nextRes' = nextRes, destroyCount' = destroyCount, badUse' = badUse, stopHitOther' = stopHitOther,
   }
 
@@ -451,25 +448,27 @@ module host_handles {
     attPhase' = attPhase.put(a, Running),
     reqPhase' = reqPhase.put(ATT_REQ.get(a), Active),
     slot' = slot, keepQueues, keepGhosts,
-    attLedger' = attLedger, reqLedger' = reqLedger, inGuard' = inGuard, capWaiting' = capWaiting,
+    attLedger' = attLedger, reqLedger' = reqLedger, capWaiting' = capWaiting,
     lastAction' = "startAttempt",
   }
 
   /// The attempt returns handle `s` in its answer: the resource moves to a
-  /// fresh page-owned slot, so the page receives a new handle.
+  /// fresh page-owned slot, so the page receives a new handle. Roc may
+  /// already have freed the box (it frees a returned value's boxes before
+  /// the host reads the answer): the drop is not yet published, so the
+  /// slot is still live (the answer rule).
   action answer(a: int, s: int): bool = all {
     attActive(a),
     slot.get(s).owner == Att(a),
     slot.get(s).state == Live,
-    slot.get(s).boxLive,
     val n = minFree(Set())
     val old = slot.get(s)
     val g = slot.get(n).gen
     all {
       n != 0,
       slot' = slot
-        .put(n, { state: Live, gen: g, owner: Page, res: old.res, boxLive: true })
-        .put(s, { ...old, state: Moved, res: 0 }),
+        .put(n, { state: Live, gen: g, owner: Page, res: old.res, boxLive: true, dropped: false })
+        .put(s, { ...old, state: Moved, res: 0, dropped: false }),
       tokens' = tokens.union(Set({ slot: n, gen: g, res: old.res, holder: Page })),
       resHolder' = resHolder.put(old.res, Page),
     },
@@ -501,11 +500,11 @@ module host_handles {
   // --- 4e. Attempts and requests ending (point 8) ---------------------------
 
   /// An attempt ends: stopped (cancel, timeout), finished, or crashed. Its own
-  /// handles, and its request's, are retired. It cannot happen while the
-  /// attempt's fiber is inside the dealloc guard.
+  /// handles, and its request's, are retired, including any whose drop it
+  /// had not yet published. A drop is one step, so a stop may land between
+  /// any two actions of the attempt.
   action endAttempt(a: int, name: str): bool = all {
     attPhase.get(a) == Running,
-    inGuard.get(a) == 0,
     val r = ATT_REQ.get(a)
     val one = retireLedger(slot, attLedger.get(a), Att(a))
     val two = retireLedger(one.slots, reqLedger.get(r), Req(r))
@@ -519,8 +518,7 @@ module host_handles {
     attPhase' = attPhase.put(a, Ended),
     attLedger' = attLedger.put(a, Set()),
     capWaiting' = capWaiting.exclude(Set(a)),
-    inGuard' = inGuard,
-    pending' = pending, reaping' = reaping, batchOpen' = batchOpen, batchRefs' = batchRefs,
+    reaping' = reaping, batchOpen' = batchOpen, batchRefs' = batchRefs,
     tokens' = tokens, nextRes' = nextRes, resHolder' = resHolder,
     destroyCount' = destroyCount, badUse' = badUse,
     lastAction' = name,
@@ -535,7 +533,6 @@ module host_handles {
   /// request's are kept for the next attempt.
   action evictRequeue(a: int): bool = all {
     attPhase.get(a) == Running,
-    inGuard.get(a) == 0,
     ATTS.exists(b => ATT_PREV.get(b) == a),
     val one = retireLedger(slot, attLedger.get(a), Att(a))
     all {
@@ -547,8 +544,8 @@ module host_handles {
     attLedger' = attLedger.put(a, Set()),
     reqPhase' = reqPhase.put(ATT_REQ.get(a), Queued),
     capWaiting' = capWaiting.exclude(Set(a)),
-    reqLedger' = reqLedger, inGuard' = inGuard,
-    pending' = pending, reaping' = reaping, batchOpen' = batchOpen, batchRefs' = batchRefs,
+    reqLedger' = reqLedger,
+    reaping' = reaping, batchOpen' = batchOpen, batchRefs' = batchRefs,
     tokens' = tokens, nextRes' = nextRes, resHolder' = resHolder,
     destroyCount' = destroyCount, badUse' = badUse,
     lastAction' = "evictRequeue",
@@ -567,8 +564,8 @@ module host_handles {
     },
     reqPhase' = reqPhase.put(r, Done),
     reqLedger' = reqLedger.put(r, Set()),
-    attLedger' = attLedger, inGuard' = inGuard, capWaiting' = capWaiting, attPhase' = attPhase,
-    pending' = pending, reaping' = reaping, batchOpen' = batchOpen, batchRefs' = batchRefs,
+    attLedger' = attLedger, capWaiting' = capWaiting, attPhase' = attPhase,
+    reaping' = reaping, batchOpen' = batchOpen, batchRefs' = batchRefs,
     tokens' = tokens, nextRes' = nextRes, resHolder' = resHolder,
     destroyCount' = destroyCount, badUse' = badUse,
     lastAction' = "endRequest",
@@ -600,7 +597,7 @@ module host_handles {
       mint(Att(a), s),
       waitAtCap(a),
       retireMark(a, s),
-      retirePush(a),
+      retirePush(a, s),
       dropMovedBox(a, s),
       answer(a, s),
       stopAttempt(a),
@@ -648,17 +645,19 @@ module host_handles {
   /// slot the job dropped earlier, now reused by another job, alive.
   val invStopNeverTouchesReusedSlot: bool = not(stopHitOther)
 
-  /// A retired slot is always on its way to the reaper: on the stack, on the
-  /// page's pending list, being destroyed, or between the two steps of a
-  /// retire inside the guard.
-  val invNeverHalfRetired: bool = SLOTS.forall(s =>
-    slot.get(s).state == Retired implies or {
-      listHas(retireStack, s),
-      listHas(pending, s),
-      s.in(reaping),
-      ATTS.exists(a => inGuard.get(a) == s),
-    }
-  )
+  /// A retired slot is always on its way to the reaper: on the stack or
+  /// being destroyed. A dropped slot not yet published is still live or
+  /// moved, and its owner publishes it: the page at the batch's end, or a
+  /// running attempt, which holds it in its ledger.
+  val invNeverHalfRetired: bool = SLOTS.forall(s => and {
+    slot.get(s).state == Retired implies (listHas(retireStack, s) or s.in(reaping)),
+    slot.get(s).dropped implies (slot.get(s).state == Live or slot.get(s).state == Moved),
+    (slot.get(s).dropped and slot.get(s).state == Live) implies (match slot.get(s).owner {
+      | Page => true
+      | Att(a) => attPhase.get(a) == Running and attLedger.get(a).contains({ slot: s, gen: slot.get(s).gen })
+      | _ => false
+    }),
+  })
 
   /// While a batch is applied, no slot its tokens name is freed or reused.
   val invBatchRule: bool = batchOpen implies batchRefs.forall(ref =>
@@ -696,8 +695,8 @@ module host_handles {
       REQS.forall(r => reqPhase.get(r) == Idle or reqPhase.get(r) == Done),
       ATTS.forall(a => attPhase.get(a) != Running),
       retireStack.length() == 0,
-      pending.length() == 0,
       reaping.size() == 0,
+      SLOTS.forall(s => not(slot.get(s).dropped)),
     }
     quiet implies RES_IDS.forall(r =>
       r >= nextRes
@@ -730,7 +729,7 @@ module host_handles {
       .then(batchBegin)
       .then(mint(Page, 1))
       .then(pageDrop(1))
-      .expect(slot.get(1).state == Retired and retireStack.length() == 0 and allInvariants)
+      .expect(slot.get(1).state == Live and slot.get(1).dropped and retireStack.length() == 0 and allInvariants)
       .then(batchEnd)
       .then(reaperPop)
       .then(reaperDestroy(1))
@@ -745,14 +744,14 @@ module host_handles {
       .then(startAttempt(3))
       .then(mint(Att(3), 1))
       .then(retireMark(3, 1))
-      .expect(inGuard.get(3) == 1 and allInvariants)
-      .then(retirePush(3))
+      .expect(slot.get(1).dropped and slot.get(1).state == Live and allInvariants)
+      .then(retirePush(3, 1))
       .then(reaperPop)
       .then(reaperDestroy(1))
       .expect(attPhase.get(3) == Running and destroyCount.get(1) == 1 and allInvariants)
 
-  /// A stop cannot land between the two steps of a retire.
-  run stopBlockedInsideGuardTest =
+  /// A stop between a drop and its publication retires the slot once.
+  run stopAfterDropRetiresOnceTest =
     init
       .then(batchBegin)
       .then(submit(2, List(), true))
@@ -760,7 +759,25 @@ module host_handles {
       .then(mint(Att(3), 1))
       .then(retireMark(3, 1))
       .then(stopAttempt(3))
-      .fail()
+      .expect(slot.get(1).state == Retired and not(slot.get(1).dropped) and allInvariants)
+      .then(reaperPop)
+      .then(reaperDestroy(1))
+      .expect(destroyCount.get(1) == 1 and allInvariants)
+
+  /// The answer rule: Roc frees the box of a handle it returns before the
+  /// host reads the answer; the drop is unpublished, so the answer still
+  /// moves the live resource to the page.
+  run answerAfterDropTest =
+    init
+      .then(batchBegin)
+      .then(submit(2, List(), true))
+      .then(startAttempt(3))
+      .then(mint(Att(3), 1))
+      .then(retireMark(3, 1))
+      .then(answer(3, 1))
+      .expect(slot.get(2).owner == Page and slot.get(2).res == 1 and slot.get(1).state == Moved and allInvariants)
+      .then(finishAttempt(3))
+      .expect(slot.get(1).state == Free and slot.get(2).state == Live and destroyCount.get(1) == 0 and allInvariants)
 
   /// At the cap with a retirement pending, an open waits and then succeeds.
   run capWaitThenOpenSucceedsTest =
@@ -771,7 +788,7 @@ module host_handles {
       .then(mint(Att(3), 1))
       .then(mint(Att(3), 2))
       .then(retireMark(3, 1))
-      .then(retirePush(3))
+      .then(retirePush(3, 1))
       .expect(capped(Att(3)) and allInvariants)
       .then(waitAtCap(3))
       .then(reaperPop)
@@ -804,7 +821,7 @@ module host_handles {
       .then(startAttempt(3))
       .then(mint(Att(3), 1))
       .then(retireMark(3, 1))
-      .then(retirePush(3))
+      .then(retirePush(3, 1))
       .then(reaperPop)
       .then(reaperDestroy(1))
       .then(startAttempt(1))

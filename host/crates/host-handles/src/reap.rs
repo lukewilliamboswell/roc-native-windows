@@ -15,3 +15,20 @@ pub trait ReaperSignal: Send + Sync {
     /// Wake the reaper if it sleeps.
     fn notify(&self);
 }
+
+/// The hook the reaper calls after freeing slots of a kind, so a job that
+/// waits at that kind's cap can try again (H7, through
+/// `host_reactor::wait::Waker`). Until H7 lands the host passes
+/// [`NoCapWaiters`].
+pub trait CapWake: Send + Sync {
+    /// Slots of `kind` were freed.
+    fn freed(&self, kind: crate::token::Kind);
+}
+
+/// No job waits at a cap yet (H7 is not built).
+#[derive(Debug, Default)]
+pub struct NoCapWaiters;
+
+impl CapWake for NoCapWaiters {
+    fn freed(&self, _kind: crate::token::Kind) {}
+}
