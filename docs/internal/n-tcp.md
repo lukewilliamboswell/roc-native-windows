@@ -174,7 +174,10 @@ anything real (`admit` in `mod.rs`). In a spec without
 in place of a socket, `conn.rs`'s steps dispatch on it, and a job parks
 on the simulation's clock until the transcript's `Until` or its
 `io_timeout`. `Admitted` in `mod.rs` is the policy's proof the
-simulation asks for.
+simulation asks for. Under `record-fixtures`, an endpoint a
+`tcp-fixture` names is connected to for real with a `spec::io::ConnLog`
+in its slot, which `conn.rs` fills with the plaintext and the ends it
+sees (`docs/internal/t1-spec-io.md`).
 
 ## Measurements
 

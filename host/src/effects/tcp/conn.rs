@@ -24,7 +24,9 @@
 //! In a spec that simulates TCP, the slot holds a
 //! `host_spec_io::net::SimConnection` instead of a socket
 //! ([`super::simulated`]): the same kind, so it moves and is destroyed like
-//! a real one.
+//! a real one. Under `record-fixtures` a real connection carries a
+//! [`ConnLog`], which each step fills with the plaintext and the ends it
+//! saw.
 
 use super::super::handles;
 use super::super::pool::Pool;
@@ -34,12 +36,15 @@ use super::super::workers;
 use super::lookup::Lookup;
 use super::socket::{Code, Op, Socket};
 use crate::net::tls::{self, SendError, StartTlsError, TlsClient, TlsEvent, TrustAnchors};
+use crate::spec::io::ConnLog;
 use host_handles::slot::{Destroy, KindSpec, Sharing};
 use host_handles::table::{KindTable, Refused};
 use host_handles::token::{Kind, Token};
 use host_net::budget::{ConnectBudget, IoTimeout, Phase};
 use host_net::conn::{CloseStep, Connection, PeerSignal, StartTlsRefusal, Transport};
-use host_net::io::{Inbound, IoFailure, LineStep, Outbound, READ_LIMIT, ReadStep, WriteStep};
+use host_net::io::{
+    EndKind, Inbound, IoFailure, LineStep, Outbound, READ_LIMIT, ReadStep, WriteStep,
+};
 use host_net::tls::TlsFailure;
 use host_reactor::wait::{AttemptKey, WaitToken, WakeCause};
 use host_spec_io::net::SimConnection;
@@ -182,6 +187,18 @@ pub(super) struct State {
     /// In a spec that simulates TCP: the scripted connection that stands
     /// in for the socket.
     pub(super) sim: Option<Box<SimConnection>>,
+    /// Under `record-fixtures`: where what crosses this real connection is
+    /// written.
+    record: Option<Arc<Mutex<ConnLog>>>,
+}
+
+impl State {
+    /// Note what the connection saw, when the recorder records it.
+    fn log(&self, f: impl FnOnce(&mut ConnLog)) {
+        if let Some(record) = &self.record {
+            f(&mut record.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+    }
 }
 
 impl Conn {
@@ -270,6 +287,8 @@ pub(crate) struct Opening {
     pub(crate) connect_timeout_ms: u32,
     pub(crate) io_timeout: IoTimeout,
     pub(crate) roots: Option<Arc<TrustAnchors>>,
+    /// Under `record-fixtures`, the log this real connection fills.
+    pub(crate) record: Option<Arc<Mutex<ConnLog>>>,
 }
 
 /// Take a slot for a new connection, owned by the job's attempt: a real
@@ -299,6 +318,7 @@ pub(crate) fn mint(opening: &Opening, sim: Option<Box<SimConnection>>) -> Result
             boxed: false,
             answer: Vec::new(),
             sim,
+            record: opening.record.clone(),
         }),
     });
     workers::mint_for_job(&TABLE, ConnRes(conn)).map_err(|Refused::AtCap { .. }| {
@@ -314,6 +334,24 @@ pub(super) fn io_timeout(token: u64) -> Result<IoTimeout, Failure> {
 /// Whether `token` names a simulated connection the job may use.
 fn simulated(token: u64) -> Result<bool, Failure> {
     Ok(get(token)?.lock().sim.is_some())
+}
+
+/// Note a failed connect in the recorder's log.
+pub(crate) fn log_failure(token: u64, failure: Failure) {
+    use host_spec_io::fixture::ConnectOutcome;
+    let Ok(conn) = get(token) else {
+        return;
+    };
+    let state = conn.lock();
+    state.log(|log| match failure {
+        Failure::Refused => log.connect_failed(ConnectOutcome::Refused),
+        Failure::Unreachable => log.connect_failed(ConnectOutcome::Unreachable),
+        Failure::NameNotFound => log.connect_failed(ConnectOutcome::NameNotFound),
+        Failure::ConnectTimedOut => log.connect_failed(ConnectOutcome::TimedOut),
+        Failure::ConnectUnavailable(code) => log.connect_failed(ConnectOutcome::Unavailable(code)),
+        Failure::Tls(tls) => log.handshake_failed(super::simulated::outcome_of(tls)),
+        _ => {}
+    });
 }
 
 /// Give up a slot a failed connect took, closing what it opened.
@@ -841,6 +879,7 @@ pub(crate) fn read(token: u64, kind: ReadKind) -> Result<Vec<u8>, Failure> {
                 Err(Some(failure)) => return Err(Failure::Io(failure)),
                 Err(None) if !state.early.is_empty() => {
                     let early = std::mem::take(&mut state.early);
+                    state.log(|log| log.server(&early));
                     let _ = state.conn.on_received(&early);
                     continue;
                 }
@@ -885,6 +924,7 @@ fn receive(token: u64, timeout: IoTimeout) -> Result<(), Failure> {
             Ok(None) => continue,
             Ok(Some(bytes)) => bytes,
             Err(code) if is_reset(code) => {
+                state.log(|log| log.end(EndKind::Reset));
                 let _ = state.conn.on_peer(PeerSignal::Reset);
                 return Ok(());
             }
@@ -893,19 +933,29 @@ fn receive(token: u64, timeout: IoTimeout) -> Result<(), Failure> {
                 return Ok(());
             }
         };
-        let Some(tls) = state.tls.as_mut() else {
+        if state.tls.is_none() {
             let _ = if bytes.is_empty() {
+                state.log(|log| log.end(EndKind::Clean));
                 state.conn.on_peer(PeerSignal::Fin)
             } else {
+                state.log(|log| log.server(&bytes));
                 state.conn.on_received(&bytes)
             };
             return Ok(());
-        };
+        }
         if bytes.is_empty() {
-            tls.on_fin();
+            // A TLS peer that ends without `close_notify` truncated the
+            // stream; one that sent it first was logged as a clean end.
+            state.log(|log| log.end(EndKind::Truncated));
+            if let Some(tls) = state.tls.as_mut() {
+                tls.on_fin();
+            }
             let _ = state.conn.on_peer(PeerSignal::Fin);
             return Ok(());
         }
+        let Some(tls) = state.tls.as_mut() else {
+            return Ok(());
+        };
         if let Err(failure) = tls.receive(&bytes) {
             let _ = state.conn.on_receive_failed(failure_code(failure));
             return Ok(());
@@ -924,6 +974,12 @@ fn receive(token: u64, timeout: IoTimeout) -> Result<(), Failure> {
         if !reply.is_empty() {
             socket.send_now(&reply);
         }
+        state.log(|log| {
+            log.server(&plaintext);
+            if close_notify {
+                log.end(EndKind::Clean);
+            }
+        });
         let _ = state.conn.on_received(&plaintext);
         if close_notify {
             let _ = state.conn.on_peer(PeerSignal::CloseNotify);
@@ -959,7 +1015,10 @@ pub(crate) fn write(token: u64, bytes: &[u8]) -> Result<(), Failure> {
     let mut outbound = Outbound::new(bytes.len());
     loop {
         match outbound.next(preempt::should_stop()) {
-            WriteStep::Done => return Ok(()),
+            WriteStep::Done => {
+                get(token)?.lock().log(|log| log.client(bytes));
+                return Ok(());
+            }
             WriteStep::Stopped { .. } | WriteStep::Wait => {
                 return Err(Failure::Io(IoFailure::Closed));
             }
@@ -1019,10 +1078,18 @@ pub(crate) fn start_tls(token: u64) -> Result<(), Failure> {
         state.io_timeout
     };
     let result = handshake(token, Limit::Io(timeout));
-    if result.is_err()
-        && let Ok(conn) = get(token)
-    {
-        conn.close();
+    if let Ok(conn) = get(token) {
+        let outcome = match result {
+            Ok(()) => Some(host_spec_io::fixture::TlsOutcome::Ok),
+            Err(Failure::Tls(failure)) => Some(super::simulated::outcome_of(failure)),
+            Err(_) => None,
+        };
+        if let Some(outcome) = outcome {
+            conn.lock().log(|log| log.start_tls(outcome));
+        }
+        if result.is_err() {
+            conn.close();
+        }
     }
     result
 }

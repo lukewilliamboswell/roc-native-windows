@@ -91,6 +91,16 @@ fn failure_of(outcome: TlsOutcome) -> TlsFailure {
     }
 }
 
+/// The shell's TLS failure as a fixture writes it, for the recorder.
+pub(super) fn outcome_of(failure: TlsFailure) -> TlsOutcome {
+    match failure {
+        TlsFailure::UnknownIssuer => TlsOutcome::UnknownIssuer,
+        TlsFailure::Expired => TlsOutcome::Expired,
+        TlsFailure::NameMismatch => TlsOutcome::NameMismatch,
+        TlsFailure::HandshakeFailed(status) => TlsOutcome::HandshakeFailed(status),
+    }
+}
+
 /// A simulated connect, decided at once: the slot's token or why it
 /// failed, and the simulation's millisecond it is answered at (`None`: the
 /// connect is never answered, so `connect_timeout` decides). Plain data,

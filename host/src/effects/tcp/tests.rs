@@ -77,6 +77,8 @@ const MANY: u16 = 47205;
 const NOBODY: u16 = 47206;
 const DENIED: u16 = 47207;
 const LOOKUP: u16 = 47208;
+/// The recorder's loopback server (47210 is the crawl benchmark's).
+const RECORDED: u16 = 47211;
 /// A simulated endpoint: nothing listens there.
 const SIMULATED: u16 = 47212;
 const LDAP: u16 = 47850;
@@ -106,6 +108,7 @@ fn serial() -> (
         exact("127.0.0.1", MANY),
         exact("127.0.0.1", NOBODY),
         exact("name.invalid", LOOKUP),
+        exact("127.0.0.1", RECORDED),
         exact("sim.test", SIMULATED),
         exact("localhost", LDAP),
         exact("localhost", LDAPS),
@@ -1088,5 +1091,136 @@ fn simulated_handshakes_and_timeouts_follow_the_fixture() {
             Some(vec![code::TIMED_OUT]),
         ]
     );
+    wait_for_no_connections();
+}
+
+/// The conversation the recorder test records and then replays.
+fn echo_conversation(drawn: &[u8]) -> Vec<Vec<u8>> {
+    let token = connect(false, "127.0.0.1", RECORDED, Some(5_000)).expect("connected");
+    vec![
+        write(token, b"hello\n"),
+        read_line(token),
+        write(token, drawn),
+        write(token, b"\n"),
+        read_line(token),
+        bytes_of(roc_tcp_close(token)),
+    ]
+}
+
+/// `record-fixtures`: an endpoint the spec names is connected to for real,
+/// and what crossed it is written as a TCP fixture that replays the same
+/// conversation; the job's draws are written as `job-inputs` that replay
+/// byte for byte. The recorder refuses a host that is not loopback unless
+/// the person recording named it.
+#[test]
+fn the_recorder_writes_a_real_connection_that_replays() {
+    let _serial = serial();
+    let refuse = |path: &str| Err(format!("a recording reads no fixture, not {path}"));
+    let mut io = crate::spec::io::SpecIo::new(true);
+    let refused = io
+        .setup(
+            "setup-tcp-fixture",
+            &["example.com", "443", "remote.tcp"],
+            refuse,
+        )
+        .unwrap_err();
+    assert!(
+        refused.starts_with("remote.tcp: the recorder records only loopback"),
+        "{refused}"
+    );
+    io.allow_recording(vec!["example.com".into()]);
+    assert!(
+        io.setup(
+            "setup-tcp-fixture",
+            &["example.com", "443", "remote.tcp"],
+            refuse,
+        )
+        .unwrap()
+    );
+    let port = RECORDED.to_string();
+    assert!(
+        io.setup(
+            "setup-tcp-fixture",
+            &["127.0.0.1", &port, "fixtures/echo.tcp"],
+            refuse,
+        )
+        .unwrap()
+    );
+    assert!(
+        io.setup("setup-job-inputs", &["fixtures/echo.inputs"], refuse)
+            .unwrap()
+    );
+    let io = Arc::new(Mutex::new(io));
+    let server = echo(RECORDED, 1);
+    // The job's draws are keyed by its request's ordinal.
+    let job = || {
+        let mut run = JobRun::new();
+        run.ordinal = 1;
+        run
+    };
+    let recorded = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&recorded);
+    let jobs = Jobs::new(1);
+    let handle = jobs.run_simulated(job(), &io, move || {
+        let drawn = bytes_of(super::super::job_input::roc_job_random_bytes(8));
+        // Text, so the echo server's lines carry it.
+        let drawn: Vec<u8> = drawn[1..].iter().map(|b| b'a' + b % 26).collect();
+        let found = echo_conversation(&drawn);
+        *seen.lock().unwrap() = Some((drawn, found));
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    server.join().unwrap();
+    let (drawn, live) = recorded.lock().unwrap().take().expect("answers");
+    assert_eq!(live[1], ok(b"hello"));
+
+    let out = std::env::temp_dir().join(format!("roc-tcp-recorded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let (mut written, unused) = io.lock().unwrap().write_recordings(&out).unwrap();
+    written.sort();
+    assert_eq!(written, ["fixtures/echo.inputs", "fixtures/echo.tcp"]);
+    assert_eq!(unused, ["remote.tcp"]);
+    let transcript = std::fs::read_to_string(out.join("fixtures/echo.tcp")).unwrap();
+    assert!(
+        transcript.contains("connection\nsend text \"hello\\n\"\nrecv text \"hello\\n"),
+        "{transcript}"
+    );
+    let inputs = std::fs::read_to_string(out.join("fixtures/echo.inputs")).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+
+    // The replay: the recorded fixtures, simulated, and the same answers.
+    let mut replay = crate::spec::io::SpecIo::default();
+    let files = |path: &str| match path {
+        "fixtures/echo.tcp" => Ok(transcript.clone()),
+        "fixtures/echo.inputs" => Ok(inputs.clone()),
+        _ => Err(format!("no {path}")),
+    };
+    replay
+        .setup(
+            "setup-tcp-fixture",
+            &["127.0.0.1", &port, "fixtures/echo.tcp"],
+            files,
+        )
+        .unwrap();
+    replay
+        .setup("setup-job-inputs", &["fixtures/echo.inputs"], files)
+        .unwrap();
+    let recorded_draw: Vec<u8> = replay
+        .inputs
+        .for_job(1)
+        .random(8)
+        .unwrap()
+        .iter()
+        .map(|b| b'a' + b % 26)
+        .collect();
+    assert_eq!(recorded_draw, drawn, "{inputs}");
+    let replay = Arc::new(Mutex::new(replay));
+    let replayed = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&replayed);
+    let handle = jobs.run_simulated(job(), &replay, move || {
+        *seen.lock().unwrap() = Some(echo_conversation(&recorded_draw));
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert_eq!(replayed.lock().unwrap().as_ref(), Some(&live));
+    assert!(replay.lock().unwrap().network.unused().is_empty());
     wait_for_no_connections();
 }

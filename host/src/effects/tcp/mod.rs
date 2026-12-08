@@ -11,7 +11,8 @@
 //! that has not made TCP live, the simulation ([`simulated`], T2); then the
 //! real thing. A connection is a slot of kind 24 in H's heap ([`conn`]),
 //! real or simulated, and every wait parks the job's fiber through W's
-//! primitive.
+//! primitive. Under `record-fixtures`, an endpoint the spec's `tcp-fixture`
+//! names is connected to for real and what crosses it is recorded.
 //!
 //! Answers are byte lists: `0` then the payload, or one failure code and
 //! its payload. `platform/Tcp.roc` decodes them, in one place.
@@ -307,8 +308,14 @@ fn admit(request: &[u8]) -> Result<Admission, Failure> {
     let text = target.host.text();
     let admitted = Admitted { target, text };
     // In a spec, TCP is simulated unless the spec made it live: a spec
-    // opens no real socket.
-    let simulate = simulated::simulates();
+    // opens no real socket, except to an endpoint `record-fixtures` records.
+    let record = if simulated::simulates() {
+        let (host, port) = host_spec_io::net::Admitted::endpoint(&admitted);
+        crate::spec::io::with(|io| io.record_connection(host, port, request.tls)).flatten()
+    } else {
+        None
+    };
+    let simulate = record.is_none() && simulated::simulates();
     let roots = match request.roots {
         None => None,
         Some(pem) => Some(TrustAnchors::from_pem(pem).map_err(|error| {
@@ -330,6 +337,7 @@ fn admit(request: &[u8]) -> Result<Admission, Failure> {
         connect_timeout_ms: request.connect_timeout_ms,
         io_timeout: request.io_timeout,
         roots,
+        record,
     };
     if simulate {
         return Ok(Admission::Simulated {
@@ -367,6 +375,7 @@ fn connect(request: &[u8]) -> Result<u64, Failure> {
     match conn::connect(token, tls, port, timeout) {
         Ok(()) => Ok(token),
         Err(failure) => {
+            conn::log_failure(token, failure);
             conn::abandon(host_handles::token::Token(token));
             Err(failure)
         }

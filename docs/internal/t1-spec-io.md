@@ -1,11 +1,12 @@
 # T1: simulated connections and processes in specs
 
-Status: built in the Stage 2 T1 shard, 2026-12-08. Code:
+Status: built in the Stage 2 T1 shard, 2026-12-08, and wired into the
+TCP and `Cmd` hosted functions, with the recorder, in T2. Code:
 `host/crates/host-spec-io` (the pure core), `host/src/spec/io.rs` (the
-carry path), `cli/windows.roc` (`spec_setup`, `spec_check_setup`). User
-docs: `docs/spec-runner.adoc#simulate-connections-and-processes`. T2 wired
-this into the `Cmd` and TCP hosted functions
-(`host/src/effects/tcp/simulated.rs` for TCP).
+carry path), `host/src/effects/tcp/simulated.rs` and
+`host/src/effects/cmd/simulated.rs` (the shells), `cli/windows.roc`
+(`spec_setup`, `spec_check_setup`). User docs:
+`docs/spec-runner.adoc#simulate-connections-and-processes`.
 
 ## Spec forms and plan steps
 
@@ -130,5 +131,23 @@ byte once the recorder writes the recorded job's draws as `job-inputs`.
   (killed or still running → no `exit`). A start failure is recorded
   with `RunRecorder::failed`. `spec_run` writes the fixtures under
   `ROC_WINDOWS_SPEC_OUT/fixtures/` after a passing run; the CLI copies
-  them to the app's paths. Other programs stay simulated (160). The
-  job-input and connection recorders are not built.
+  them to the app's paths. Other programs stay simulated (160).
+- **Connection recorder (T2, built).** In the same mode `SpecIo::setup`
+  registers each `tcp-fixture` endpoint (canonical name, port) for
+  recording, after `record::may_record` (loopback, or a host named with
+  `record-fixtures --allow-host`, which reaches the host as
+  `ROC_WINDOWS_SPEC_RECORD_ALLOW`); a refusal fails the spec at that
+  setup form. `tcp::admit` connects such an endpoint for real, after the
+  policy, with a `spec::io::ConnLog` in the slot: `conn::write` logs the
+  plaintext it sent, `conn::read`/`receive` the plaintext each receive
+  took (TLS decrypted, so the fixture is written above TLS) and the
+  peer's end (`clean`, `truncated` for TLS without `close_notify`,
+  `reset`), `conn::start_tls` its outcome, and a failed connect its
+  `connect` or `tls` outcome. Other endpoints stay simulated (160).
+- **Job-input recorder (T2, built).** A `job-inputs` form in the same
+  mode names where the draws go. `job_input::{random, now, monotonic}`
+  note every value an attempt reads, live or simulated, by its request's
+  ordinal (`SpecIo::record_draw`); a new attempt of the same request
+  starts its record again. Written as a `job-inputs` fixture, it makes
+  the replayed job draw the same bytes, which with the connection fixture
+  makes an NTLM bind replay byte for byte.

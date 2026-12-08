@@ -158,6 +158,7 @@ fn read_setup(
 ) -> Result<(SpecOptions, (i32, i32), crate::spec::io::SpecIo)> {
     let demo = plan.mode == Mode::Demo;
     let mut io = crate::spec::io::SpecIo::new(crate::spec::io::recording_requested());
+    io.allow_recording(crate::spec::io::recording_allowed_hosts());
     let mut options = SpecOptions {
         storage: workspace.join("storage"),
         output: output.to_owned(),

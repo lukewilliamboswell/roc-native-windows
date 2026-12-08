@@ -20,7 +20,10 @@
 //! its request's `host_spec_io::inputs::Draws`, keyed by the request's
 //! issue order, with the spec's virtual clocks
 //! (`docs/internal/t1-spec-io.md`). A `job-inputs` fixture that runs out
-//! answers `INPUTS_EXHAUSTED` and fails the spec.
+//! answers `INPUTS_EXHAUSTED` and fails the spec. Under `record-fixtures`
+//! with a `job-inputs` form, every value a job reads is noted, live or
+//! simulated, and written as that fixture, so a replay of a recorded
+//! connection (an NTLM bind, say) draws the same bytes again.
 //!
 //! Each answers `[0]` and the value, or one code byte: [`TOO_LARGE`],
 //! [`UNAVAILABLE`], a simulation code (160-175), or 254 `WrongContext`.
@@ -29,7 +32,7 @@ use super::preempt::{self, StopCause};
 use super::workers::{job_effect, reserve_bytes_for_list, with_job_run};
 use crate::abi::RocList;
 use crate::regional;
-use crate::spec::io::JobSimulation;
+use crate::spec::io::{Draw, JobSimulation};
 use host_policy::context::{Effect, WrongContext};
 use host_spec_io::inputs::{Draws, Inputs};
 use std::sync::OnceLock;
@@ -67,6 +70,13 @@ fn draws<R>(f: impl FnOnce(&mut Draws) -> R) -> R {
     })
 }
 
+/// `record-fixtures` with a `job-inputs` form: note what this attempt drew,
+/// so a replay draws exactly the same.
+fn record(draw: Draw<'_>) {
+    let (ordinal, attempt) = with_job_run(|run| (run.ordinal, run.owner()));
+    crate::spec::io::with(|io| io.record_draw(ordinal, attempt, draw));
+}
+
 fn value(bytes: &[u8]) -> Vec<u8> {
     let mut answer = Vec::with_capacity(1 + bytes.len());
     answer.push(VALUE);
@@ -89,7 +99,10 @@ fn random(count: u64, simulation: JobSimulation) -> Result<Vec<u8>, u8> {
     preempt::gate_reserve(reserve_bytes_for_list(1 + count));
     if simulation.entropy {
         return draws(|draws| draws.random(count))
-            .map(|bytes| value(&bytes))
+            .map(|bytes| {
+                record(Draw::Random(&bytes));
+                value(&bytes)
+            })
             .map_err(|failure| {
                 if failure.fails_spec() {
                     crate::spec::io::fail(failure.to_string());
@@ -99,6 +112,7 @@ fn random(count: u64, simulation: JobSimulation) -> Result<Vec<u8>, u8> {
     }
     let mut answer = vec![0; 1 + count];
     if crate::win32::crypto::random(&mut answer[1..]) {
+        record(Draw::Random(&answer[1..]));
         Ok(answer)
     } else {
         Err(UNAVAILABLE)
@@ -113,6 +127,7 @@ fn now(simulation: JobSimulation) -> Result<Vec<u8>, u8> {
         Some((now, _)) => draws(|draws| draws.now(now)),
         None => regional::unix_ms(SystemTime::now()).map_err(|_| UNAVAILABLE)?,
     };
+    record(Draw::Now(millis));
     Ok(value(&millis.to_le_bytes()))
 }
 
@@ -124,6 +139,7 @@ fn monotonic(simulation: JobSimulation) -> Result<Vec<u8>, u8> {
         Some((_, mono)) => draws(|draws| draws.monotonic(mono)),
         None => u64::try_from(epoch().elapsed().as_millis()).map_err(|_| UNAVAILABLE)?,
     };
+    record(Draw::Monotonic(millis));
     Ok(value(&millis.to_le_bytes()))
 }
 
@@ -139,7 +155,7 @@ fn owned(answer: Vec<u8>) -> RocList {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn roc_job_random_bytes(count: u64) -> RocList {
+pub(super) extern "C" fn roc_job_random_bytes(count: u64) -> RocList {
     job_effect(|| owned(answer(random(count, crate::spec::io::job_simulation()))))
 }
 
