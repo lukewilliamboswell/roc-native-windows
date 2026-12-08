@@ -21,12 +21,12 @@ import engine.WireCodec
 ## holds: read them (`file.read!`, `file.contents!`) and write new files
 ## (`Files.build!`, from the platform's `Files` module), which its answer
 ## may hold. A job's files carry its effects, which the platform hands them
-## when the job starts. A job's effects are synchronous and act
-## only on files. A writable snapshot arrives as a read-only file. Keep its
-## save target on the page and save the job's output from a result turn.
-## A job cannot wait for a timer, an event or a network
-## response, and it reports nothing until it answers, unless it is a
-## streaming task's (below).
+## when the job starts. A writable snapshot arrives as a read-only file.
+## Keep its save target on the page and save the job's output from a
+## result turn. A task, but not a preparation, may also wait on the outside
+## world: sleep (`System.sleep!`), talk over a connection (`Win.Tcp`) or
+## run another program (`Win.Cmd`). A job reports nothing until it
+## answers, unless it is a streaming task's (below).
 ##
 ## The page and each worker run the same compiled module, so both know the
 ## types of every task: inputs, outputs and errors cross as `Wire` payloads
@@ -46,7 +46,8 @@ import engine.WireCodec
 ## on to a newer input, or when its timeout expires: a job still waiting
 ## for a worker is dropped, and a running one is stopped promptly at an
 ## arbitrary point in the job with no cooperation API to write. On Windows
-## ARM64 the host does not yet interrupt a job by the clock: a job looping
+## ARM64 the host does not interrupt a job by the clock unless the app's
+## environment sets `ROC_WINDOWS_ARM64_PREEMPT=1`: a job looping
 ## without allocating, waiting or calling an effect is stopped only when it
 ## next does one, and holds its worker thread until then (see
 ## "Stopping a job that never yields" in the architecture guide). No code of
