@@ -165,9 +165,26 @@ module host_handles {
   def capped(o: Owner): bool =
     resCount >= GLOBAL_CAP or (o != Page and ownerCount(o) >= PER_OWNER_CAP)
 
-  /// Retirements on their way to the reaper: retired slots, and dropped
-  /// ones their owner has yet to publish.
-  def anyRetired: bool = SLOTS.exists(s => slot.get(s).state == Retired or (slot.get(s).state == Live and slot.get(s).dropped))
+  /// Retirements on their way to the reaper: retired slots, which are on
+  /// the retire stack or being destroyed, so the reaper frees each one and
+  /// wakes the jobs waiting at the cap. A dropped slot its owner has yet to
+  /// publish is not counted: its owner may never publish it (an answer
+  /// moves it, the page holds its batch open), so nothing would wake a
+  /// job that waited for it.
+  def retiredOf(o: Owner): bool = SLOTS.exists(s => slot.get(s).state == Retired and slot.get(s).owner == o)
+  def anyRetired: bool = SLOTS.exists(s => slot.get(s).state == Retired)
+
+  /// The caps `o` is at each have a retirement on its way that frees room
+  /// under them: any retired slot for the global cap, one of `o`'s own for
+  /// its per-owner cap (another owner's retirement never lowers it).
+  def pendingFor(o: Owner): bool = and {
+    resCount >= GLOBAL_CAP implies anyRetired,
+    (o != Page and ownerCount(o) >= PER_OWNER_CAP) implies retiredOf(o),
+  }
+
+  /// An attempt's dropped slots it has yet to publish.
+  def unpublishedOf(a: int): bool =
+    SLOTS.exists(s => slot.get(s).owner == Att(a) and slot.get(s).state == Live and slot.get(s).dropped)
 
   def usableFree(s: int): bool = slot.get(s).state == Free and slot.get(s).gen < GEN_MAX
 
@@ -251,12 +268,16 @@ module host_handles {
   }
 
   /// At a cap with retirements pending, the opening job waits (W's
-  /// primitive) instead of failing. The page, which cannot wait, gets a typed
-  /// refusal: no state change, so no action.
+  /// primitive) instead of failing. It publishes its own drops first (the
+  /// open names no handle, so nothing can still need them), so its own
+  /// dropped boxes count as retirements. The page, which cannot wait, and a
+  /// job with nothing on its way get a typed refusal: no state change, so
+  /// no action.
   action waitAtCap(a: int): bool = all {
     attActive(a),
     capped(Att(a)),
-    anyRetired,
+    not(unpublishedOf(a)),
+    pendingFor(Att(a)),
     capWaiting' = capWaiting.union(Set(a)),
     slot' = slot, keepQueues, keepGhosts,
     attLedger' = attLedger, reqLedger' = reqLedger,
@@ -684,8 +705,9 @@ module host_handles {
     SLOTS.forall(s => (slot.get(s).res == r and slot.get(s).state == Live) implies resHolder.get(r) == slot.get(s).owner),
   })
 
-  /// A job waiting at the cap has a retirement to wait for.
-  val invCapWaitHasRetirement: bool = capWaiting.size() > 0 implies anyRetired
+  /// A job waiting at the cap has a retirement on its way to the reaper
+  /// under every cap it is at, so the reaper's free wakes it: no lost wake.
+  val invCapWaitHasRetirement: bool = capWaiting.forall(a => pendingFor(Att(a)))
 
   /// Once every request is over, nothing is in flight to the reaper and no
   /// retire is half done, every resource is destroyed or held live by the
@@ -796,6 +818,29 @@ module host_handles {
       .expect(not(3.in(capWaiting)) and allInvariants)
       .then(mint(Att(3), 3))
       .expect(slot.get(3).state == Live and allInvariants)
+
+  /// A job at its own cap waits only for its own retirements: another
+  /// owner's frees no room under its cap, so the open is refused instead.
+  /// And it publishes its own drops before it may wait.
+  run capWaitOnlyForOwnRetirementTest =
+    init
+      .then(batchBegin)
+      .then(mint(Page, 4))
+      .then(submit(2, List(), true))
+      .then(startAttempt(3))
+      .then(mint(Att(3), 1))
+      .then(mint(Att(3), 2))
+      .then(pageDrop(4))
+      .then(batchEnd)
+      // Only the page's retirement is on its way: `waitAtCap` is disabled.
+      .expect(slot.get(4).state == Retired and capped(Att(3)) and not(pendingFor(Att(3))))
+      .then(retireMark(3, 1))
+      // Its own drop, unpublished, does not count, and it must publish first.
+      .expect(unpublishedOf(3) and not(pendingFor(Att(3))))
+      .then(retirePush(3, 1))
+      .expect(not(unpublishedOf(3)) and pendingFor(Att(3)))
+      .then(waitAtCap(3))
+      .expect(3.in(capWaiting) and allInvariants)
 
   /// Stopping a job that holds handles leaves the live count at zero.
   run stopRetiresEverythingTest =

@@ -4,9 +4,7 @@
 //! The lock guards minting, use, transfer and freeing. It is never taken by
 //! a drop: `roc_dealloc` changes only a cell's word ([`crate::heap::Heap`]).
 
-use crate::cell::{
-    self, CARRIED, Cell, Cells, DROPPED, FREE, LIVE, MOVED, PAGE, RELEASED, RETIRED, pack,
-};
+use crate::cell::{self, CARRIED, Cell, Cells, FREE, LIVE, MOVED, PAGE, RELEASED, RETIRED, pack};
 use crate::memory::{SlotMemory, commit_slots_for};
 use crate::slot::{Destroy, KindSpec, Owner, Sharing};
 use crate::sync::{AtomicU64, Mutex, MutexGuard, Ordering};
@@ -20,9 +18,14 @@ use std::sync::Arc;
 pub enum Refused<T> {
     /// The kind's global cap or the owner's cap is reached (live plus
     /// retired). `pending` says retirements are on their way to the
-    /// reaper, so waiting would succeed (H7). The resource is handed back.
+    /// reaper that free room under every cap the owner is at, so an
+    /// opening job may wait for the reaper (H7). The resource is handed
+    /// back.
     AtCap {
-        /// Whether the reaper has retirements of this kind to finish.
+        /// Whether retired slots, on the retire stack or being destroyed,
+        /// will free room for the owner: any for the global cap, the
+        /// owner's own for its per-owner cap. A dropped box its owner has
+        /// yet to publish does not count: nothing promises it will be.
         pending: bool,
         /// The resource that found no slot.
         resource: T,
@@ -119,13 +122,35 @@ impl<T: Destroy + Send + 'static> KindTable<T> {
                     > self.spec.per_owner_cap)
     }
 
-    fn any_retired(&self) -> bool {
-        (0..self.cells.used()).any(|index| {
-            self.cells.get(index).is_some_and(|c| {
-                let word = c.word.load(Ordering::Acquire);
-                cell::state(word) == RETIRED || cell::flags(word) & DROPPED != 0
-            })
-        })
+    /// Whether retirements on their way to the reaper free room for
+    /// `owner` to take `adding` more under every cap it is at
+    /// (`models/host_handles.qnt`, `pendingFor`). Holds the lock, so the
+    /// owners of retired slots are stable.
+    fn pending_for(&self, meta: &Meta<T>, owner: Owner, adding: u32) -> bool {
+        let global = meta.count.saturating_add(adding) > self.spec.global_cap;
+        let own = owner != Owner::Page
+            && meta
+                .owners
+                .get(&owner)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(adding)
+                > self.spec.per_owner_cap;
+        let (mut any, mut mine) = (false, false);
+        for index in 0..self.cells.used() {
+            let retired = self
+                .cells
+                .get(index)
+                .is_some_and(|c| cell::state(c.word.load(Ordering::Acquire)) == RETIRED);
+            if retired {
+                any = true;
+                mine |= meta.held[index as usize].owner == owner;
+                if mine {
+                    break;
+                }
+            }
+        }
+        (!global || any) && (!own || mine)
     }
 
     /// Whether `owner` may take `adding` more slots of this kind now.
@@ -185,9 +210,8 @@ impl<T: Destroy + Send + 'static> KindTable<T> {
     pub fn mint(&self, owner: Owner, resource: T) -> Result<Token, Refused<T>> {
         let mut meta = self.lock();
         if self.capped(&meta, owner, 1) {
-            drop(meta);
             return Err(Refused::AtCap {
-                pending: self.any_retired(),
+                pending: self.pending_for(&meta, owner, 1),
                 resource,
             });
         }

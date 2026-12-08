@@ -15,7 +15,7 @@ use host_handles::heap::Heap;
 use host_handles::ledger::{Ledger, OwnerLedger};
 use host_handles::memory::NoMemory;
 use host_handles::reap::ReaperSignal;
-use host_handles::slot::{AttemptKey, Destroy, KindSpec, Owner, RequestKey, Sharing};
+use host_handles::slot::{AttemptKey, Destroy, KindSpec, Owner, RequestKey, Sharing, SlotState};
 use host_handles::table::{KindTable, Refused, SendRefused, Unusable};
 use host_handles::token::{Kind, Token};
 use proptest::prelude::*;
@@ -148,6 +148,26 @@ impl World {
         held
     }
 
+    /// `pendingFor` of the model: every cap `owner` is at has a retired
+    /// slot on its way to the reaper that frees room under it.
+    fn pending_for(&self, owner: Owner) -> bool {
+        let state = |t: &Token| self.heap.state(t.slot_ref());
+        let holds = |t: &Token| matches!(state(t), Some(SlotState::Live | SlotState::Retired));
+        let resources = self.tokens.keys().filter(|t| holds(t)).count() as u32;
+        let own = self
+            .tokens
+            .iter()
+            .filter(|(t, (_, o))| *o == owner && holds(t))
+            .count() as u32;
+        let retired = |of: Option<Owner>| {
+            self.tokens.iter().any(|(t, (_, o))| {
+                state(t) == Some(SlotState::Retired) && of.is_none_or(|of| of == *o)
+            })
+        };
+        (resources < GLOBAL_CAP || retired(None))
+            && (owner == Owner::Page || own < PER_OWNER_CAP || retired(Some(owner)))
+    }
+
     /// Retire, as an owner ends, every resource its ledger still holds.
     fn end_owner(&mut self, ledger: Option<Ledger>, owner: Owner) {
         for (&res, &held_by) in &self.holder {
@@ -184,7 +204,11 @@ impl World {
                             ledger.minted(token.slot_ref());
                         }
                     }
-                    Err(Refused::AtCap { .. }) => {}
+                    Err(Refused::AtCap { pending, .. }) => {
+                        // invCapWaitHasRetirement: a job may wait at the cap
+                        // only when the reaper will free room for it.
+                        assert_eq!(pending, self.pending_for(owner), "{owner:?} at the cap");
+                    }
                 }
             }
             Action::DropBox { page, a, pick } => {
@@ -540,6 +564,53 @@ fn a_job_drop_is_released_before_the_job_ends() {
     w.step(&Action::Reap);
     assert_eq!(w.att_phase[3], Phase::Running);
     assert_eq!(*w.destroyed.lock().unwrap(), vec![1]);
+}
+
+/// `capWaitOnlyForOwnRetirementTest`
+#[test]
+fn a_job_at_its_cap_waits_only_for_its_own_published_retirement() {
+    let mut w = World::new();
+    w.step(&Action::Mint { page: true, a: 1 });
+    w.step(&Action::Submit {
+        r: 2,
+        first: 0,
+        second: 0,
+        count: 0,
+        accepted: true,
+    });
+    w.step(&Action::StartAttempt { a: 3 });
+    w.step(&Action::Mint { page: false, a: 3 });
+    w.step(&Action::Mint { page: false, a: 3 });
+    let pending = |w: &World| {
+        let probe = Probe {
+            id: 0,
+            destroyed: w.destroyed.clone(),
+        };
+        match w.table.mint(attempt(3), probe) {
+            Err(Refused::AtCap { pending, .. }) => pending,
+            Ok(_) => panic!("attempt 3 is at its cap"),
+        }
+    };
+    // The page's retirement frees no room under attempt 3's own cap.
+    w.step(&Action::DropBox {
+        page: true,
+        a: 1,
+        pick: 0,
+    });
+    w.step(&Action::BatchEnd);
+    assert!(!pending(&w));
+    // Its own drop counts once it is published, not before.
+    w.step(&Action::DropBox {
+        page: false,
+        a: 3,
+        pick: 0,
+    });
+    assert!(!pending(&w));
+    w.step(&Action::PublishAttempt { a: 3 });
+    assert!(pending(&w));
+    w.step(&Action::Reap);
+    w.step(&Action::Mint { page: false, a: 3 });
+    assert_eq!(w.boxes_of(attempt(3)).len(), 2, "the open succeeds");
 }
 
 /// `reusedSlotSurvivesStopTest`
