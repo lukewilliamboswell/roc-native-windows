@@ -1,30 +1,47 @@
 // -*- mode: Bluespec; -*-
 
 /**
- * Formal state-machine specification of Roc worker preemption, per-job arenas,
- * cross-thread claims/upkeep, Tier-3 suspend/redirect + thread-exit handshake,
- * and gated memory scheduling with eviction in:
- * - `wip/worker-design.md` Sections 4.1-4.9, 5.1-5.6, and 6
- * - `host/src/effects/workers.rs` (job record: request + run parts, hosted calls)
+ * Formal state-machine specification of Roc worker preemption: carrying out
+ * the scheduler's decisions on fibers and threads. The code it speaks for
+ * stays in the host crate (`docs/contributing.adoc`, "Host crates"):
  * - `host/src/effects/preempt.rs` (per-thread control block, depth protocol,
- *   APC routine, Tier-3 suspend/inspect/redirect, tickless ticker)
- * - `host/src/effects/arena.rs` (per-job arena, credit, decommit/purge, wholesale
- *   release, observatory `LIVE_BYTES` adjustment)
- * - `host/src/effects/budget.rs` (gated memory scheduler, Invariant B, protected
- *   job, youngest-first / cancelled-`Finish`-first eviction, release procedure)
+ *   APC routine, Tier-3 suspend/inspect/redirect, tickless ticker, fiber
+ *   phases, the wait yield, claims and the hand-off of a claim to the reaper)
+ * - `host/src/effects/arena.rs` (per-job arena, credit, decommit/purge,
+ *   wholesale release, observatory `LIVE_BYTES` adjustment)
+ * - `host/src/effects/workers.rs` (job record: request + run parts, hosted calls)
+ *
+ * What this model does NOT decide (Stage 0b split, `docs/internal/
+ * w0-workers-that-wait.md`):
+ * - Scheduling decisions (admission, budgets, Invariant B, the protected job,
+ *   victim selection, re-admission, D7 eviction preference, fairness) belong
+ *   to the `host-scheduler` crate and are modelled in
+ *   `models/worker_scheduler.qnt`. Here the scheduler is an ABSTRACT oracle
+ *   at the interface fixed in `host/crates/host-scheduler/src/directive.rs`:
+ *   `schedStart` (`Directive::Start`), the gate outcome, `schedGrantParked`
+ *   (`GrantParked`), `takeControlWait`'s mode choice (`Wait`), `schedResume`
+ *   (`Resume`), `schedPreempt` (`Preempt`), `schedStopRunning`
+ *   (`StopRunning`) and `schedClaim` (`Claim`). Each may fire whenever its
+ *   preconditions hold, so every decision the real scheduler can make is
+ *   covered.
+ * - The wait latch's own protocol (deadline heap, cancel against completion)
+ *   belongs to the `host-reactor` crate and is modelled in
+ *   `models/host_reactor.qnt`. Here each latch transition is ONE atomic
+ *   compare-and-swap step (`host/crates/host-reactor/src/wait.rs`).
  *
  * Scope & Fidelity Notes:
- * - Smallest faithful configuration per Section 6:
- *   - `THREADS = {1, 2}` dedicated worker threads (separate from `pool.rs`);
- *   - `JOBS = {1, 2, 3}` jobs, fibers pinned to the thread that started them,
- *     so one thread can own a paused/parked fiber while running another job;
- *   - `on_cancel: Finish` jobs selectable at request submission;
- *   - Tickless ticker: acts only when signalled or while some `want` is set.
+ * - `THREADS = {1, 2}` dedicated worker threads, `JOBS = {1, 2, 3}`,
+ *   `MAX_SLOTS = 2` admission slots, so a detached waiter can exist beside
+ *   two slot holders. Fibers stay pinned to the thread that started them,
+ *   including across a wait.
  * - Host-call exit splits `lowerDepth` and `recheckWant` into two distinct steps,
  *   and separates `claim` -> `purgeClaimed`/`reapClaimed` -> `finaliseClaim` and
  *   `t3MarkBusy` -> `t3Suspend` -> `t3InspectRedirect` -> `t3Resume` vs
- *   `threadStartExit` -> `threadFinishExit` so every concurrency bug in
- *   Section 6 can be interleaved and checked.
+ *   `threadStartExit` -> `threadFinishExit`, and `registerWait` ->
+ *   `waitYield` -> `takeControlWait`, so every interleaving can be checked.
+ * - A stop of a waiting or ready job is claimed in constant work and handed
+ *   to the REAPER (claimer `REAPER`), which releases the arena and deletes
+ *   the fiber itself: never the UI thread, never the owner thread.
  * - `lastAction` records every transition for ITF trace replay.
  */
 module worker_preempt {
@@ -39,31 +56,43 @@ module worker_preempt {
   /// to own a paused/parked fiber while running a different job.
   pure val JOBS: Set[int] = Set(1, 2, 3)
 
-  /// Maximum admitted jobs simultaneously (exceeds threads by margin; 5.5).
-  pure val MAX_ADMITTED: int = 3
+  /// Admission slots granted by the abstract scheduler (fewer than JOBS, so a
+  /// detached waiter can coexist with a full set of slot holders).
+  pure val MAX_SLOTS: int = 2
 
-  /// Initial & dynamic memory budgets (`Scheduler.budget`, abstract MiB units).
-  pure val INITIAL_BUDGET: int = 4
-  pure val BUDGETS: Set[int] = Set(2, 3, 4)
-
-  /// Declared `memory_expect` values; 5 exceeds any budget (runs alone).
-  pure val ASKS: Set[int] = Set(1, 2, 5)
-
-  /// Sentinel for `memory_limit: Unlimited`.
-  pure val UNLIMITED: int = 99
-
-  /// `memory_limit` choices: hard limit 3 or `Unlimited`.
-  pure val LIMITS: Set[int] = Set(3, UNLIMITED)
+  /// The reaper thread's claimer id (distinct from `0` = external stopper and
+  /// from every worker thread).
+  pure val REAPER: int = 9
 
   /// Incremental gate reserve requests (`gate_reserve(g)`).
   pure val GATE_ASKS: Set[int] = Set(1, 2)
+
+  /// Bound on `charged` for a granted gate request. Not a policy: it only
+  /// keeps the model's state finite (the real limits live in the scheduler).
+  pure val MAX_CHARGE: int = 5
 
   /// Input bytes held in the request part from submission until finish/abandon
   /// (kept across evictions; Section 4.6).
   pure val REQ_BYTES: int = 1
 
-  /// Times a queued job may be passed before aging into a barrier (`MAX_BYPASSES`).
-  pure val AGING_BYPASSES: int = 2
+  /// Why a latch fired (`host_reactor::wait::FireCause`).
+  type FireCause =
+    | FireReady     // `WakeCause::Ready`
+    | FireDeadline  // `WakeCause::Deadline`
+    | FireStop      // a stop; the job is claimed and never resumed
+
+  /// One registration's latch (`host_reactor::wait::LatchState`).
+  type Latch =
+    | LatchNone
+    | Armed
+    | LatchParked
+    | Fired(FireCause)
+
+  /// How a waiting job waits (`host_scheduler::directive::WaitMode`).
+  type WaitMode =
+    | ModeNone
+    | Detached
+    | InSlot
 
   /// Worker thread lifecycle (`ControlBlock.state`, Section 4.3).
   type ThreadState =
@@ -94,6 +123,9 @@ module worker_preempt {
     | Finished
     | Abandoned
     | Dropped
+    | WaitingIo      // detached wait: owns no slot, fiber pinned to its owner
+    | ReadyIo        // detached wait fired: owns no slot, needs `schedResume`
+    | WaitingInSlot  // in-slot wait: keeps its slot while waiting
 
   /// Fine-grained execution point of an admitted job on its fiber.
   type JobPc =
@@ -106,6 +138,7 @@ module worker_preempt {
     | PcAtGate         // depth == 1, ownsResource == false, inside `gate_reserve`
     | PcT3Trampoline   // depth == 0, redirected by Tier 3, before raising depth & yielding
     | PcNotRunning     // Paused or Parked at a safe point
+    | PcAtWait         // depth == 1, owns nothing, latch armed, about to yield for the wait
 
   /// Why a running job initiated a fiber switch to the scheduler fiber.
   type YieldReason =
@@ -117,6 +150,7 @@ module worker_preempt {
     | YieldCancel      // `gate_reserve` abandoned a cancelled `Finish` job
     | YieldCrash       // `roc_crashed`
     | YieldFinish      // normal return from Roc call
+    | YieldWait        // a waiting effect yields after `registerWait`
 
   /// Cross-thread claim on a `Paused` or `Parked` job (Section 4.7).
   type ClaimState =
@@ -151,8 +185,8 @@ module worker_preempt {
   /// Action tag for ITF trace replay (`lastAction`).
   type Action =
     | ActInit
-    | ActSubmit({ job: int, ask: int, limit: int, finishPolicy: bool })
-    | ActAdmit({ thread: int, job: int })
+    | ActSubmit({ job: int, finishPolicy: bool })
+    | ActSchedStart({ thread: int, job: int })
     | ActEnterHost({ job: int, owns: bool })
     | ActDropLocals(int)
     | ActLowerDepth(int)
@@ -166,7 +200,19 @@ module worker_preempt {
     | ActGateGrant(int)
     | ActGatePark(int)
     | ActGateFail(int)
-    | ActEvictRunning({ prot: int, victim: int })
+    | ActGateStop(int)
+    | ActSchedGrantParked(int)
+    | ActSchedStopRunning({ job: int, cause: StopCause })
+    | ActSchedClaim({ job: int, cause: StopCause })
+    | ActSchedPreempt(int)
+    | ActRegisterWait(int)
+    | ActWaitYield(int)
+    | ActTakeControlWait({ thread: int, mode: WaitMode })
+    | ActWake(int)
+    | ActDeadlineFires(int)
+    | ActSchedResume({ thread: int, job: int })
+    | ActStopWaiter({ job: int, cause: StopCause })
+    | ActReaperReap(int)
     | ActPurgeAtTail(int)
     | ActClaim({ claimer: int, job: int, forReap: bool })
     | ActPurgeClaimed(int)
@@ -192,14 +238,12 @@ module worker_preempt {
     | ActThreadStartExit(int)
     | ActThreadFinishExit(int)
     | ActThreadRespawn(int)
-    | ActSetBudget(int)
     | ActCancel(int)
     | ActTimeout(int)
     | ActCrash(int)
     | ActFinish(int)
-    | ActAgeTick(int)
 
-  /// Snapshot passed through pure lock-protected release / victim helpers.
+  /// Snapshot of the lock-protected fields an action updates together.
   type SchedSnap = {
     phase: int -> Phase,
     charged: int -> int,
@@ -210,8 +254,6 @@ module worker_preempt {
     want: int -> bool,
     wakeSignalled: int -> bool,
     tickerArmed: bool,
-    budgetShrunkSinceGrant: bool,
-    passedOverCancelledFinish: bool,
   }
 
   // =========================================================================
@@ -279,9 +321,6 @@ module worker_preempt {
   /// Where job `j` resumes when switched back in (`PcEnterRoc` or `PcInHost`).
   var resumePc: int -> JobPc
 
-  /// Arrival sequence number (smaller = older; preserved across evictions).
-  var age: int -> int
-
   /// Number of times job `j` was evicted and re-queued.
   var restarts: int -> int
 
@@ -290,12 +329,6 @@ module worker_preempt {
 
   /// `on_cancel: Finish` policy fixed at request time.
   var finishPolicy: int -> bool
-
-  /// Reservation `ask(j)` (`memory_expect`, raised to `hold` on eviction).
-  var ask: int -> int
-
-  /// Hard `memory_limit(j)` (`UNLIMITED` or positive bound >= `ask`).
-  var limit: int -> int
 
   /// `charged(j)`: committed + pendingDecommit + credit + reqHostBytes + runHostBytes.
   /// Changes ONLY under the scheduler lock.
@@ -361,31 +394,30 @@ module worker_preempt {
   /// Ghost count of terminal outcomes delivered for the current request of `j`.
   var outcomeCount: int -> int
 
-  /// Number of younger queued jobs admitted ahead of `j` (`Waiting.bypassed`).
-  var bypassed: int -> int
+  // --- 2c. Wait State (`host_reactor::wait`, `WaitMode`) -------------------
 
-  // --- 2c. Scheduler & Ticker State (Sections 4.9, 5.2-5.3) ----------------
+  /// The current registration's latch (`LatchNone` when no wait is registered).
+  var latch: int -> Latch
 
-  /// `Scheduler.budget`.
-  var budget: int
+  /// Registration sequence number: bumped by every `registerWait`, so a late
+  /// wake names an old `seq` and cannot fire a newer registration.
+  var waitSeq: int -> int
 
-  /// Queued jobs in arrival order (evicted jobs re-enter at original age place).
-  var queue: List[int]
+  /// Ghost: how many times the latch of registration `waitSeq[j]` fired.
+  var fires: int -> int
 
-  /// Queued jobs acting as aging barriers (`Waiting.aged`).
-  var aged: Set[int]
+  /// Run marked as waiting by `registerWait` (the run keeps no resource across).
+  var waitMarked: int -> bool
 
-  /// Next arrival sequence number.
-  var nextAge: int
+  /// How the current wait holds (or gives up) its slot.
+  var waitMode: int -> WaitMode
+
+  // --- 2d. Ticker State (Section 4.9) --------------------------------------
 
   /// True while the tickless ticker is armed (any thread has `want` set).
   var tickerArmed: bool
 
-  /// True if `budget` shrank below `totalHold` with >1 admitted job and has not
-  /// yet been restored; nothing is granted or admitted while true (Invariant B).
-  var budgetShrunkSinceGrant: bool
-
-  // --- 2d. Global Ghost Observers ------------------------------------------
+  // --- 2e. Global Ghost Observers ------------------------------------------
 
   /// Observatory global `LIVE_BYTES` (must equal sum of live arenas always).
   var obsLiveBytes: int
@@ -403,8 +435,10 @@ module worker_preempt {
   var resumedClaimed: bool
   var badFiberDelete: bool
   var chargedChangedWithoutLock: bool
-  var grantedWhileShrunk: bool
-  var passedOverCancelledFinish: bool
+  var lostWake: bool
+  var resumedWithoutSlot: bool
+  var doubleFire: bool
+  var waitingResumedAfterStop: bool
   var secondAttemptInFlight: bool
   var lateDeliveryChangedPhase: bool
   var usedExitedHandle: bool
@@ -421,300 +455,33 @@ module worker_preempt {
 
   pure def max2(a: int, b: int): int = if (a > b) a else b
 
+  /// A phase with a live run: an arena, a pinned fiber and an owner thread.
   pure def isAdmittedPhase(p: Phase): bool =
     p == Running or p == Paused or p == Parked
+    or p == WaitingIo or p == ReadyIo or p == WaitingInSlot
+
+  /// A phase that holds one of the scheduler's `MAX_SLOTS` admission slots.
+  /// A detached wait (`WaitingIo`, `ReadyIo`) holds none.
+  pure def holdsSlotPhase(p: Phase): bool =
+    p == Running or p == Paused or p == Parked or p == WaitingInSlot
+
+  /// A detached wait: the run is alive but has given its slot back.
+  pure def isDetachedPhase(p: Phase): bool =
+    p == WaitingIo or p == ReadyIo
 
   pure def isCancelledFinishOf(j: int, cMap: int -> bool, fpMap: int -> bool): bool =
     cMap.get(j) and fpMap.get(j)
 
-  pure def holdOf(j: int, askMap: int -> int, chMap: int -> int): int =
-    max2(askMap.get(j), chMap.get(j))
-
   pure def admittedSetOf(pMap: int -> Phase): Set[int] =
     JOBS.filter(j => isAdmittedPhase(pMap.get(j)))
 
-  pure def totalHoldOf(pMap: int -> Phase, askMap: int -> int, chMap: int -> int): int =
-    admittedSetOf(pMap).fold(0, (acc, j) => acc + holdOf(j, askMap, chMap))
-
-  /// Whether job `j` is a live candidate for protection: admitted, not cancelled
-  /// (neither `Stop` nor `Finish`), not already stopping for timeout/crash/OOM,
-  /// and not already mid-teardown under a `ClaimedReap`.
-  pure def isLiveCandidateOf(
-    j: int,
-    pMap: int -> Phase,
-    cMap: int -> bool,
-    scMap: int -> StopCause,
-    clMap: int -> ClaimState
-  ): bool = and {
-    isAdmittedPhase(pMap.get(j)),
-    not(cMap.get(j)),
-    scMap.get(j) != StopTimeout,
-    scMap.get(j) != StopCrash,
-    scMap.get(j) != StopOom,
-    match clMap.get(j) { | ClaimedReap(_) => false | _ => true },
-  }
-
-  /// Protected job: oldest live admitted job (smallest `age`), or `0` if none.
-  /// A cancelled `Finish` job is never protected (Section 5.3).
-  pure def protectedJobOf(
-    pMap: int -> Phase,
-    cMap: int -> bool,
-    scMap: int -> StopCause,
-    clMap: int -> ClaimState,
-    ageMap: int -> int
-  ): int =
-    JOBS.fold(0, (best, j) =>
-      if (not(isLiveCandidateOf(j, pMap, cMap, scMap, clMap))) best
-      else if (best == 0 or ageMap.get(j) < ageMap.get(best)) j
-      else best
-    )
-
-  /// Victim priority comparison: `a` is a better (higher-priority) victim than
-  /// `b` iff `a` is a cancelled `Finish` job and `b` is not, or both are in the
-  /// same class and `a` is younger (larger `age`) than `b` (Section 5.3).
-  pure def higherVictimPriority(
-    a: int,
-    b: int,
-    cMap: int -> bool,
-    fpMap: int -> bool,
-    ageMap: int -> int
-  ): bool = {
-    val aCF = isCancelledFinishOf(a, cMap, fpMap)
-    val bCF = isCancelledFinishOf(b, cMap, fpMap)
-    if (aCF and not(bCF)) true
-    else if (not(aCF) and bCF) false
-    else ageMap.get(a) > ageMap.get(b)
-  }
-
-  /// Pick the highest-priority unstopped victim other than `prot` (`0` if none).
-  pure def pickVictimOf(
-    prot: int,
-    pMap: int -> Phase,
-    cMap: int -> bool,
-    fpMap: int -> bool,
-    ageMap: int -> int,
-    srMap: int -> bool
-  ): int =
-    JOBS.fold(0, (best, j) =>
-      if (not(isAdmittedPhase(pMap.get(j))) or j == prot or srMap.get(j)) best
-      else if (best == 0 or higherVictimPriority(j, best, cMap, fpMap, ageMap)) j
-      else best
-    )
-
-  /// Sum of `hold` over admitted jobs other than `excludeJob` that are NOT yet
-  /// marked `stopRequested`.
-  pure def unstoppedHoldExcluding(
-    excludeJob: int,
-    pMap: int -> Phase,
-    askMap: int -> int,
-    chMap: int -> int,
-    srMap: int -> bool
-  ): int =
-    admittedSetOf(pMap).fold(0, (acc, j) =>
-      if (j == excludeJob or srMap.get(j)) acc
-      else acc + holdOf(j, askMap, chMap)
-    )
-
-  /// Count of admitted jobs not yet marked `stopRequested`.
-  pure def unstoppedAdmittedCount(pMap: int -> Phase, srMap: int -> bool): int =
-    admittedSetOf(pMap).filter(j => not(srMap.get(j))).size()
-
-  /// Mark one victim `v` for stop (eviction if live, cancel if cancelled `Finish`)
-  /// and signal its owner thread if `v` is currently `Running`.
-  pure def markOneVictim(
-    snap: SchedSnap,
-    v: int,
-    cMap: int -> bool,
-    fpMap: int -> bool,
-    ownerMap: int -> int,
-    tStMap: int -> ThreadState,
-    jfMap: int -> int
-  ): SchedSnap = {
-    val cause = if (isCancelledFinishOf(v, cMap, fpMap)) StopCancel else StopEvict
-    val ow = ownerMap.get(v)
-    val isRun = snap.phase.get(v) == Running
-    val nextWant = if (isRun) snap.want.put(ow, true) else snap.want
-    val nextWake = if (isRun and tStMap.get(ow) == ThreadAsleep) snap.wakeSignalled.put(ow, true) else snap.wakeSignalled
-    val nextArmed = if (isRun and tStMap.get(ow) == ThreadLive and jfMap.get(ow) != 0) true else snap.tickerArmed
-    {
-      ...snap,
-      stopRequested: snap.stopRequested.put(v, true),
-      stopCause: snap.stopCause.put(v, cause),
-      want: nextWant,
-      wakeSignalled: nextWake,
-      tickerArmed: nextArmed,
-    }
-  }
-
-  /// Mark up to two victims (enough for 3 total jobs) so that remaining
-  /// unstopped admitted jobs fit within `b` beside `protNeedHold` (for `prot`),
-  /// or `prot` is the only unstopped admitted job.
-  pure def markVictimsForTarget(
-    snap: SchedSnap,
-    prot: int,
-    protNeedHold: int,
-    b: int,
-    cMap: int -> bool,
-    fpMap: int -> bool,
-    ageMap: int -> int,
-    askMap: int -> int,
-    ownerMap: int -> int,
-    tStMap: int -> ThreadState,
-    jfMap: int -> int
-  ): SchedSnap = {
-    val rem1 = unstoppedHoldExcluding(prot, snap.phase, askMap, snap.charged, snap.stopRequested)
-    val cnt1 = unstoppedAdmittedCount(snap.phase, snap.stopRequested)
-    val need1 = (cnt1 > 1) and (rem1 + protNeedHold > b)
-    val v1 = if (need1) pickVictimOf(prot, snap.phase, cMap, fpMap, ageMap, snap.stopRequested) else 0
-    val s1 = if (v1 != 0) markOneVictim(snap, v1, cMap, fpMap, ownerMap, tStMap, jfMap) else snap
-    val rem2 = unstoppedHoldExcluding(prot, s1.phase, askMap, s1.charged, s1.stopRequested)
-    val cnt2 = unstoppedAdmittedCount(s1.phase, s1.stopRequested)
-    val need2 = (cnt2 > 1) and (rem2 + protNeedHold > b)
-    val v2 = if (need2) pickVictimOf(prot, s1.phase, cMap, fpMap, ageMap, s1.stopRequested) else 0
-    if (v2 != 0) markOneVictim(s1, v2, cMap, fpMap, ownerMap, tStMap, jfMap) else s1
-  }
-
-  /// Try to grant one parked job `j` under step 2 of the gate (fits or alone).
-  pure def tryGrantParked(
-    snap: SchedSnap,
-    j: int,
-    b: int,
-    askMap: int -> int,
-    limMap: int -> int,
-    ownerMap: int -> int,
-    tStMap: int -> ThreadState
-  ): SchedSnap = {
-    val g = snap.gateNeed.get(j)
-    val adm = admittedSetOf(snap.phase)
-    val others = totalHoldOf(snap.phase, askMap, snap.charged) - holdOf(j, askMap, snap.charged)
-    val newCh = snap.charged.get(j) + g
-    val newH = max2(askMap.get(j), newCh)
-    val canGrant = and {
-      snap.phase.get(j) == Parked,
-      not(snap.stopRequested.get(j)),
-      g > 0,
-      newCh <= limMap.get(j),
-      (adm.size() == 1) or (not(snap.budgetShrunkSinceGrant) and others + newH <= b),
-    }
-    if (not(canGrant)) snap
-    else {
-      val ow = ownerMap.get(j)
-      val nextWake = if (tStMap.get(ow) == ThreadAsleep) snap.wakeSignalled.put(ow, true) else snap.wakeSignalled
-      {
-        ...snap,
-        phase: snap.phase.put(j, Paused),
-        charged: snap.charged.put(j, newCh),
-        credit: snap.credit.put(j, snap.credit.get(j) + g),
-        gateNeed: snap.gateNeed.put(j, 0),
-        wakeSignalled: nextWake,
-      }
-    }
-  }
-
-  /// Pick the oldest non-protected parked job not yet granted (`0` if none).
-  pure def oldestParkedOther(
-    prot: int,
-    pMap: int -> Phase,
-    srMap: int -> bool,
-    ageMap: int -> int
-  ): int =
-    JOBS.fold(0, (best, j) =>
-      if (j == prot or pMap.get(j) != Parked or srMap.get(j)) best
-      else if (best == 0 or ageMap.get(j) < ageMap.get(best)) j
-      else best
-    )
-
-  /// Full release procedure (Section 5.3) executed under the scheduler lock on
-  /// every event that frees memory, raises the budget, or changes `protectedJob`:
-  /// 0. Clear `budgetShrunkSinceGrant` if `totalHold <= budget` or <= 1 admitted.
-  ///    If the newly protected job had a pending `StopEvict` (from before the
-  ///    older job ended/timed out) and is unclaimed, rescue it by clearing
-  ///    `stopRequested`/`stopCause`.
-  /// 1. If the protected job is `Parked`, run the FULL gate procedure for it
-  ///    (step 2 grant if it fits or is alone; else step 4 evict victims!).
-  /// 2. Retry other parked jobs, oldest first, with step 2 only.
-  /// (Step 3, new admissions, runs on worker threads' `admit` action.)
-  pure def applyReleaseProcedure(
-    snap0: SchedSnap,
-    b: int,
-    cMap: int -> bool,
-    fpMap: int -> bool,
-    clMap: int -> ClaimState,
-    ageMap: int -> int,
-    askMap: int -> int,
-    limMap: int -> int,
-    ownerMap: int -> int,
-    tStMap: int -> ThreadState,
-    jfMap: int -> int
-  ): SchedSnap = {
-    val adm0 = admittedSetOf(snap0.phase)
-    val tot0 = totalHoldOf(snap0.phase, askMap, snap0.charged)
-    val shrunk0 = if (adm0.size() <= 1 or tot0 <= b) false else snap0.budgetShrunkSinceGrant
-    val s0a = { ...snap0, budgetShrunkSinceGrant: shrunk0 }
-    val prot = protectedJobOf(s0a.phase, cMap, s0a.stopCause, clMap, ageMap)
-    // Rescue a newly protected unclaimed job from an obsolete pending eviction.
-    val s0 =
-      if (prot != 0 and s0a.stopCause.get(prot) == StopEvict and clMap.get(prot) == ClaimNone) {
-        val ow = ownerMap.get(prot)
-        val wakeProt = s0a.phase.get(prot) == Paused and tStMap.get(ow) == ThreadAsleep
-        {
-          ...s0a,
-          stopRequested: s0a.stopRequested.put(prot, false),
-          stopCause: s0a.stopCause.put(prot, StopNone),
-          wakeSignalled: if (wakeProt) s0a.wakeSignalled.put(ow, true) else s0a.wakeSignalled,
-        }
-      } else {
-        s0a
-      }
-    // Step 1: full gate for protected job if Parked (including newly protected!).
-    val s1 =
-      if (prot != 0 and s0.phase.get(prot) == Parked and not(s0.stopRequested.get(prot))) {
-        val afterGrant = tryGrantParked(s0, prot, b, askMap, limMap, ownerMap, tStMap)
-        if (afterGrant.phase.get(prot) != Parked) afterGrant
-        else {
-          val protNeedHold = max2(askMap.get(prot), s0.charged.get(prot) + s0.gateNeed.get(prot))
-          markVictimsForTarget(s0, prot, protNeedHold, b, cMap, fpMap, ageMap, askMap, ownerMap, tStMap, jfMap)
-        }
-      } else {
-        s0
-      }
-    // Step 2: retry other parked jobs (at most 2 others in a 3-job system), oldest first.
-    val o1 = oldestParkedOther(prot, s1.phase, s1.stopRequested, ageMap)
-    val s2 = if (o1 != 0) tryGrantParked(s1, o1, b, askMap, limMap, ownerMap, tStMap) else s1
-    val o2 = oldestParkedOther(prot, s2.phase, s2.stopRequested, ageMap)
-    val s3 =
-      if (o2 != 0 and o2 != o1) tryGrantParked(s2, o2, b, askMap, limMap, ownerMap, tStMap)
-      else s2
-    // Also handle a lone parked cancelled-Finish job (step 2: alone always grants).
-    val adm3 = admittedSetOf(s3.phase)
-    if (adm3.size() == 1) {
-      val sole = adm3.fold(0, (_, j) => j)
-      if (s3.phase.get(sole) == Parked and not(s3.stopRequested.get(sole)))
-        tryGrantParked(s3, sole, b, askMap, limMap, ownerMap, tStMap)
-      else s3
-    } else s3
-  }
-
-  /// Insert job `j` into `queue` preserving ascending `age` order (so evicted
-  /// jobs return to their original arrival position; Section 5.3).
-  pure def insertByAge(q: List[int], j: int, ageMap: int -> int): List[int] = {
-    val res = q.foldl({ inserted: false, out: List() }, (acc, k) =>
-      if (not(acc.inserted) and ageMap.get(j) < ageMap.get(k))
-        { inserted: true, out: acc.out.append(j).append(k) }
-      else
-        { inserted: acc.inserted, out: acc.out.append(k) }
-    )
-    if (res.inserted) res.out else res.out.append(j)
-  }
-
-  pure def removeAt(l: List[int], i: int): List[int] =
-    l.slice(0, i).concat(l.slice(i + 1, l.length()))
+  pure def isFired(l: Latch): bool =
+    match l { | Fired(_) => true | _ => false }
 
   /// Derived state helpers.
   def admittedJobs: Set[int] = admittedSetOf(phase)
-  def hold(j: int): int = holdOf(j, ask, charged)
-  def totalHold: int = totalHoldOf(phase, ask, charged)
-  def protectedJob: int = protectedJobOf(phase, cancelled, stopCause, claim, age)
+  def slotsUsed: int = JOBS.filter(j => holdsSlotPhase(phase.get(j))).size()
+  def slotFree: bool = slotsUsed < MAX_SLOTS
   def isCancelledFinish(j: int): bool = isCancelledFinishOf(j, cancelled, finishPolicy)
 
   def threadNotSuspended(t: int): bool =
@@ -731,24 +498,6 @@ module worker_preempt {
       and not(stopRequested.get(j))
     )
 
-  def fitsForAdmit(j: int): bool =
-    admittedJobs.size() == 0
-    or (not(budgetShrunkSinceGrant) and totalHold + ask.get(j) <= budget)
-
-  /// `Scheduler::pick`: scan `queue` in arrival order, stopping at an aged barrier.
-  def pickIndex: int =
-    queue.foldl({ idx: 0, picked: -1, blocked: false }, (acc, j) =>
-      if (acc.picked >= 0 or acc.blocked) { ...acc, idx: acc.idx + 1 }
-      else if (fitsForAdmit(j)) { idx: acc.idx + 1, picked: acc.idx, blocked: false }
-      else if (j.in(aged)) { idx: acc.idx + 1, picked: -1, blocked: true }
-      else { ...acc, idx: acc.idx + 1 }
-    ).picked
-
-  def oldestUnaged: int =
-    queue.foldl(-1, (acc, j) =>
-      if (acc >= 0 or j.in(aged)) acc else j
-    )
-
   def currentSnap: SchedSnap = {
     phase: phase,
     charged: charged,
@@ -759,8 +508,6 @@ module worker_preempt {
     want: want,
     wakeSignalled: wakeSignalled,
     tickerArmed: tickerArmed,
-    budgetShrunkSinceGrant: budgetShrunkSinceGrant,
-    passedOverCancelledFinish: passedOverCancelledFinish,
   }
 
   /// Check whether `j` is currently running on live, unsuspended thread `t`,
@@ -803,12 +550,9 @@ module worker_preempt {
     liveFiber' = JOBS.mapBy(_ => 0),
     jobPc' = JOBS.mapBy(_ => PcNone),
     resumePc' = JOBS.mapBy(_ => PcEnterRoc),
-    age' = JOBS.mapBy(_ => 0),
     restarts' = JOBS.mapBy(_ => 0),
     cancelled' = JOBS.mapBy(_ => false),
     finishPolicy' = JOBS.mapBy(_ => false),
-    ask' = JOBS.mapBy(_ => 0),
-    limit' = JOBS.mapBy(_ => UNLIMITED),
     charged' = JOBS.mapBy(_ => 0),
     credit' = JOBS.mapBy(_ => 0),
     arenaCommitted' = JOBS.mapBy(_ => 0),
@@ -830,14 +574,12 @@ module worker_preempt {
     fate' = JOBS.mapBy(_ => FateNone),
     hasRequest' = JOBS.mapBy(_ => false),
     outcomeCount' = JOBS.mapBy(_ => 0),
-    bypassed' = JOBS.mapBy(_ => 0),
-
-    budget' = INITIAL_BUDGET,
-    queue' = List(),
-    aged' = Set(),
-    nextAge' = 1,
+    latch' = JOBS.mapBy(_ => LatchNone),
+    waitSeq' = JOBS.mapBy(_ => 0),
+    fires' = JOBS.mapBy(_ => 0),
+    waitMarked' = JOBS.mapBy(_ => false),
+    waitMode' = JOBS.mapBy(_ => ModeNone),
     tickerArmed' = false,
-    budgetShrunkSinceGrant' = false,
 
     obsLiveBytes' = 0,
     apcFailCount' = 0,
@@ -850,8 +592,10 @@ module worker_preempt {
     resumedClaimed' = false,
     badFiberDelete' = false,
     chargedChangedWithoutLock' = false,
-    grantedWhileShrunk' = false,
-    passedOverCancelledFinish' = false,
+    lostWake' = false,
+    resumedWithoutSlot' = false,
+    doubleFire' = false,
+    waitingResumedAfterStop' = false,
     secondAttemptInFlight' = false,
     lateDeliveryChangedPhase' = false,
     usedExitedHandle' = false,
@@ -872,8 +616,7 @@ module worker_preempt {
     resumedClaimed' = resumedClaimed,
     badFiberDelete' = badFiberDelete,
     chargedChangedWithoutLock' = chargedChangedWithoutLock,
-    grantedWhileShrunk' = grantedWhileShrunk,
-    passedOverCancelledFinish' = passedOverCancelledFinish,
+    unchangedWaitGhosts,
     secondAttemptInFlight' = secondAttemptInFlight,
     lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
     usedExitedHandle' = usedExitedHandle,
@@ -898,8 +641,6 @@ module worker_preempt {
   }
 
   action unchangedMemoryFields: bool = all {
-    ask' = ask,
-    limit' = limit,
     charged' = charged,
     credit' = credit,
     arenaCommitted' = arenaCommitted,
@@ -917,35 +658,41 @@ module worker_preempt {
   }
 
   action unchangedSchedMeta: bool = all {
-    budget' = budget,
-    queue' = queue,
-    aged' = aged,
-    nextAge' = nextAge,
+    unchangedWaitState,
     tickerArmed' = tickerArmed,
-    budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
   }
 
-  // --- 4a. Request Submission & Admission (Sections 3.1, 4.1, 5.2) ---------
+  action unchangedWaitState: bool = all {
+    latch' = latch,
+    waitSeq' = waitSeq,
+    fires' = fires,
+    waitMarked' = waitMarked,
+    waitMode' = waitMode,
+  }
 
-  /// Submit a new Roc worker request into `queue` with immutable request part
-  /// (`hasRequest = true`, `reqHostBytes = REQ_BYTES`, `limit >= ask`).
-  action submitRequest(j: int, reqAsk: int, reqLimit: int, fp: bool): bool = all {
+  action unchangedWaitGhosts: bool = all {
+    lostWake' = lostWake,
+    resumedWithoutSlot' = resumedWithoutSlot,
+    doubleFire' = doubleFire,
+    waitingResumedAfterStop' = waitingResumedAfterStop,
+  }
+
+  // --- 4a. Request Submission & Abstract Admission (`Directive::Start`) ----
+
+  /// Submit a new Roc worker request with its immutable request part
+  /// (`hasRequest = true`, `reqHostBytes = REQ_BYTES`). The queue order and
+  /// admission policy are the scheduler's (`models/worker_scheduler.qnt`).
+  action submitRequest(j: int, fp: bool): bool = all {
     j.in(JOBS),
-    reqAsk.in(ASKS),
-    reqLimit.in(LIMITS),
-    reqLimit >= reqAsk,
     phase.get(j) == Idle or phase.get(j) == Finished or phase.get(j) == Abandoned or phase.get(j) == Dropped,
     phase' = phase.put(j, Queued),
     ownerThread' = ownerThread.put(j, 0),
     liveFiber' = liveFiber.put(j, 0),
     jobPc' = jobPc.put(j, PcNone),
     resumePc' = resumePc.put(j, PcEnterRoc),
-    age' = age.put(j, nextAge),
     restarts' = restarts.put(j, 0),
     cancelled' = cancelled.put(j, false),
     finishPolicy' = finishPolicy.put(j, fp),
-    ask' = ask.put(j, reqAsk),
-    limit' = limit.put(j, reqLimit),
     charged' = charged.put(j, REQ_BYTES),
     credit' = credit.put(j, 0),
     arenaCommitted' = arenaCommitted.put(j, 0),
@@ -967,14 +714,9 @@ module worker_preempt {
     fate' = fate.put(j, FateNone),
     hasRequest' = hasRequest.put(j, true),
     outcomeCount' = outcomeCount.put(j, 0),
-    bypassed' = bypassed.put(j, 0),
-    queue' = queue.append(j),
-    aged' = aged.exclude(Set(j)),
-    nextAge' = nextAge + 1,
-    budget' = budget,
+    unchangedWaitState,
     tickerArmed' = tickerArmed,
-    budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
-    // Wake any asleep worker thread so it can admit the new request.
+    // Wake any asleep worker thread so it can start the new request.
     wakeSignalled' = THREADS.mapBy(t => if (tState.get(t) == ThreadAsleep) true else wakeSignalled.get(t)),
     depth' = depth,
     jobFiber' = jobFiber,
@@ -990,123 +732,76 @@ module worker_preempt {
     sliceRequested' = sliceRequested,
     deadFibers' = deadFibers,
     unchangedGhosts,
-    lastAction' = ActSubmit({ job: j, ask: reqAsk, limit: reqLimit, finishPolicy: fp }),
+    lastAction' = ActSubmit({ job: j, finishPolicy: fp }),
   }
 
-  /// Worker thread `t` (on its scheduler fiber) admits the picked queued job,
-  /// pins a fresh fiber and live arena to `t`, and switches into `PcEnterRoc`.
-  action admit(t: int): bool = all {
+  /// `Directive::Start { job }` carried out by worker thread `t` on its
+  /// scheduler fiber: the abstract scheduler admits ANY queued job while a
+  /// slot is free; `t` pins a fresh fiber and live arena and switches into
+  /// `PcEnterRoc`. Which job, and when, is the scheduler's choice.
+  action schedStart(t: int, j: int): bool = all {
     t.in(THREADS),
+    j.in(JOBS),
+    phase.get(j) == Queued,
+    slotFree,
     tState.get(t) == ThreadLive,
     threadNotSuspended(t),
     currentFiber.get(t) == SchedFiber,
     jobFiber.get(t) == 0,
     not(switching.get(t)),
     deadFibers.get(t) == 0,
-    admittedJobs.size() < MAX_ADMITTED,
-    val i = pickIndex
-    all {
-      i >= 0,
-      val j = queue[i]
-      val ahead = queue.slice(0, i)
-      val passed = ahead.foldl(bypassed, (m, k) => m.put(k, m.get(k) + 1))
-      all {
-        phase' = phase.put(j, Running),
-        ownerThread' = ownerThread.put(j, t),
-        liveFiber' = liveFiber.put(j, t),
-        jobPc' = jobPc.put(j, PcEnterRoc),
-        resumePc' = resumePc.put(j, PcEnterRoc),
-        arena' = arena.put(j, ArenaLive),
-        arenaReleases' = arenaReleases.put(j, 0),
-        arenaCommitted' = arenaCommitted.put(j, 0),
-        arenaLiveBytes' = arenaLiveBytes.put(j, 0),
-        arenaFreeBytes' = arenaFreeBytes.put(j, 0),
-        pendingDecommit' = pendingDecommit.put(j, 0),
-        credit' = credit.put(j, 0),
-        runHostBytes' = runHostBytes.put(j, 0),
-        runHandles' = runHandles.put(j, 0),
-        charged' = charged.put(j, reqHostBytes.get(j)),
-        gateNeed' = gateNeed.put(j, 0),
-        claim' = claim.put(j, ClaimNone),
-        claimedWorkDone' = claimedWorkDone.put(j, false),
-        ownsResource' = ownsResource.put(j, false),
-        holdsHostLock' = holdsHostLock.put(j, false),
-        stopRequested' = stopRequested.put(j, false),
-        stopCause' = stopCause.put(j, StopNone),
-        queue' = removeAt(queue, i),
-        bypassed' = passed,
-        aged' = aged.union(ahead.foldl(Set(), (acc, k) =>
-          if (passed.get(k) >= AGING_BYPASSES) acc.union(Set(k)) else acc
-        )).exclude(Set(j)),
-        depth' = depth.put(t, 1),
-        jobFiber' = jobFiber.put(t, j),
-        currentFiber' = currentFiber.put(t, JobFiber(j)),
-        tickerArmed' = if (want.get(t)) true else tickerArmed,
-        age' = age,
-        restarts' = restarts,
-        cancelled' = cancelled,
-        finishPolicy' = finishPolicy,
-        ask' = ask,
-        limit' = limit,
-        reqHostBytes' = reqHostBytes,
-        fate' = fate,
-        hasRequest' = hasRequest,
-        outcomeCount' = outcomeCount,
-        budget' = budget,
-        nextAge' = nextAge,
-        budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
-        want' = want,
-        inFlight' = inFlight,
-        apcQueued' = apcQueued,
-        switching' = switching,
-        yieldReason' = yieldReason,
-        tState' = tState,
-        wakeSignalled' = wakeSignalled,
-        tickerBusy' = tickerBusy,
-        t3Phase' = t3Phase,
-        sliceRequested' = sliceRequested,
-        deadFibers' = deadFibers,
-        unchangedGhosts,
-        lastAction' = ActAdmit({ thread: t, job: j }),
-      },
-    },
-  }
-
-  /// Aging tick: oldest unaged queued job waits past the aging threshold.
-  action ageTick: bool = all {
-    val j = oldestUnaged
-    all {
-      j >= 0,
-      aged' = aged.union(Set(j)),
-      lastAction' = ActAgeTick(j),
-    },
-    budget' = budget,
-    queue' = queue,
-    nextAge' = nextAge,
-    tickerArmed' = tickerArmed,
-    budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
-    unchangedThreads,
-    phase' = phase,
-    ownerThread' = ownerThread,
-    liveFiber' = liveFiber,
-    jobPc' = jobPc,
-    resumePc' = resumePc,
-    age' = age,
+    phase' = phase.put(j, Running),
+    ownerThread' = ownerThread.put(j, t),
+    liveFiber' = liveFiber.put(j, t),
+    jobPc' = jobPc.put(j, PcEnterRoc),
+    resumePc' = resumePc.put(j, PcEnterRoc),
+    arena' = arena.put(j, ArenaLive),
+    arenaReleases' = arenaReleases.put(j, 0),
+    arenaCommitted' = arenaCommitted.put(j, 0),
+    arenaLiveBytes' = arenaLiveBytes.put(j, 0),
+    arenaFreeBytes' = arenaFreeBytes.put(j, 0),
+    pendingDecommit' = pendingDecommit.put(j, 0),
+    credit' = credit.put(j, 0),
+    runHostBytes' = runHostBytes.put(j, 0),
+    runHandles' = runHandles.put(j, 0),
+    charged' = charged.put(j, reqHostBytes.get(j)),
+    gateNeed' = gateNeed.put(j, 0),
+    claim' = claim.put(j, ClaimNone),
+    claimedWorkDone' = claimedWorkDone.put(j, false),
+    ownsResource' = ownsResource.put(j, false),
+    holdsHostLock' = holdsHostLock.put(j, false),
+    stopRequested' = stopRequested.put(j, false),
+    stopCause' = stopCause.put(j, StopNone),
+    depth' = depth.put(t, 1),
+    jobFiber' = jobFiber.put(t, j),
+    currentFiber' = currentFiber.put(t, JobFiber(j)),
+    tickerArmed' = if (want.get(t)) true else tickerArmed,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
-    unchangedMemoryFields,
-    ownsResource' = ownsResource,
-    holdsHostLock' = holdsHostLock,
-    stopRequested' = stopRequested,
-    stopCause' = stopCause,
+    reqHostBytes' = reqHostBytes,
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
+    latch' = latch.put(j, LatchNone),
+    waitSeq' = waitSeq,
+    fires' = fires,
+    waitMarked' = waitMarked.put(j, false),
+    waitMode' = waitMode.put(j, ModeNone),
+    want' = want,
+    inFlight' = inFlight,
+    apcQueued' = apcQueued,
+    switching' = switching,
+    yieldReason' = yieldReason,
+    tState' = tState,
+    wakeSignalled' = wakeSignalled,
+    tickerBusy' = tickerBusy,
+    t3Phase' = t3Phase,
+    sliceRequested' = sliceRequested,
+    deadFibers' = deadFibers,
     unchangedGhosts,
+    lastAction' = ActSchedStart({ thread: t, job: j }),
   }
-
   // --- 4b. Host Calls & Depth Protocol (Sections 4.3, 4.4) -----------------
 
   /// `host_call` entry: Roc enters an outermost host call (`depth: 0 -> 1`,
@@ -1143,12 +838,9 @@ module worker_preempt {
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
-      ask' = ask,
-      limit' = limit,
       charged' = charged,
       credit' = credit,
       arenaCommitted' = arenaCommitted,
@@ -1167,7 +859,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActEnterHost({ job: j, owns: owns }),
@@ -1213,7 +904,6 @@ module worker_preempt {
       liveFiber' = liveFiber,
       jobPc' = jobPc,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -1223,7 +913,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActDropLocals(j),
@@ -1262,7 +951,6 @@ module worker_preempt {
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -1274,7 +962,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActLowerDepth(t),
@@ -1298,7 +985,6 @@ module worker_preempt {
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -1310,7 +996,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActRecheckWant(t),
@@ -1346,7 +1031,6 @@ module worker_preempt {
       phase' = phase,
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -1358,14 +1042,13 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActRaiseAndYield(t),
     },
   }
 
-  // --- 4c. Arena Fast Path, Memory Gate, Purge & Claims (Sections 4.5-4.7, 5.3)
+  // --- 4c. Arena Fast Path, Gate Outcomes, Purge & Claims (Sections 4.5-4.7)
 
   /// Fast-path allocation from unused credit (no scheduler lock; `charged`
   /// unchanged because `credit - 1` offsets `arenaCommitted + 1`).
@@ -1385,12 +1068,9 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
-    ask' = ask,
-    limit' = limit,
     charged' = charged,
     arenaFreeBytes' = arenaFreeBytes,
     pendingDecommit' = pendingDecommit,
@@ -1409,7 +1089,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     apcFailCount' = apcFailCount,
     unsafeSwitch' = unsafeSwitch,
@@ -1421,8 +1100,7 @@ module worker_preempt {
     resumedClaimed' = resumedClaimed,
     badFiberDelete' = badFiberDelete,
     chargedChangedWithoutLock' = chargedChangedWithoutLock,
-    grantedWhileShrunk' = grantedWhileShrunk,
-    passedOverCancelledFinish' = passedOverCancelledFinish,
+    unchangedWaitGhosts,
     secondAttemptInFlight' = secondAttemptInFlight,
     lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
     usedExitedHandle' = usedExitedHandle,
@@ -1446,12 +1124,9 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
-    ask' = ask,
-    limit' = limit,
     charged' = charged,
     credit' = credit,
     arenaCommitted' = arenaCommitted,
@@ -1471,7 +1146,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     apcFailCount' = apcFailCount,
     unsafeSwitch' = unsafeSwitch,
@@ -1483,8 +1157,7 @@ module worker_preempt {
     resumedClaimed' = resumedClaimed,
     badFiberDelete' = badFiberDelete,
     chargedChangedWithoutLock' = chargedChangedWithoutLock,
-    grantedWhileShrunk' = grantedWhileShrunk,
-    passedOverCancelledFinish' = passedOverCancelledFinish,
+    unchangedWaitGhosts,
     secondAttemptInFlight' = secondAttemptInFlight,
     lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
     usedExitedHandle' = usedExitedHandle,
@@ -1509,12 +1182,9 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
-    ask' = ask,
-    limit' = limit,
     charged' = charged,
     credit' = credit,
     arenaCommitted' = arenaCommitted,
@@ -1534,7 +1204,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     apcFailCount' = apcFailCount,
     unsafeSwitch' = unsafeSwitch,
@@ -1546,8 +1215,7 @@ module worker_preempt {
     resumedClaimed' = resumedClaimed,
     badFiberDelete' = badFiberDelete,
     chargedChangedWithoutLock' = chargedChangedWithoutLock,
-    grantedWhileShrunk' = grantedWhileShrunk,
-    passedOverCancelledFinish' = passedOverCancelledFinish,
+    unchangedWaitGhosts,
     secondAttemptInFlight' = secondAttemptInFlight,
     lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
     usedExitedHandle' = usedExitedHandle,
@@ -1570,12 +1238,9 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
-    ask' = ask,
-    limit' = limit,
     charged' = charged,
     arenaCommitted' = arenaCommitted,
     arenaLiveBytes' = arenaLiveBytes,
@@ -1595,7 +1260,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActTakeHostBytes(j),
@@ -1621,12 +1285,9 @@ module worker_preempt {
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
-      ask' = ask,
-      limit' = limit,
       charged' = charged,
       credit' = credit,
       arenaCommitted' = arenaCommitted,
@@ -1647,33 +1308,53 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActGateReserve({ job: j, need: g }),
     },
   }
 
-  /// Gate step 1 & step 3 failure: over `memory_limit` (`FateOom`), or a
-  /// cancelled `Finish` job that does not fit and is not alone (`FateCancelled`).
+  /// Gate outcome `OutOfMemory` (abstract scheduler): the request would pass
+  /// `memory_limit`. The job yields with `YieldOom` and is abandoned (`FateOom`).
   action gateFail(j: int): bool = all {
     j.in(JOBS),
     isActivelyRunning(j),
     jobPc.get(j) == PcAtGate,
+    gateYield(j, YieldOom, PcNotRunning, resumePc),
+    lastAction' = ActGateFail(j),
+  }
+
+  /// Gate outcome `Stop` (abstract scheduler): the scheduler stops the job at
+  /// the gate (for example a cancelled `Finish` job that does not fit). The job
+  /// yields with `YieldCancel` and is abandoned.
+  action gateStop(j: int): bool = all {
+    j.in(JOBS),
+    isActivelyRunning(j),
+    jobPc.get(j) == PcAtGate,
+    gateYield(j, YieldCancel, PcNotRunning, resumePc),
+    lastAction' = ActGateStop(j),
+  }
+
+  /// Gate outcome `Park` (abstract scheduler): the job yields with `YieldPark`
+  /// and later resumes in its host call after `schedGrantParked`.
+  action gatePark(j: int): bool = all {
+    j.in(JOBS),
+    isActivelyRunning(j),
+    jobPc.get(j) == PcAtGate,
+    gateYield(j, YieldPark, PcNotRunning, resumePc.put(j, PcInHost)),
+    lastAction' = ActGatePark(j),
+  }
+
+  /// Shared frame of the three gate outcomes that switch to the scheduler fiber.
+  action gateYield(j: int, why: YieldReason, pc: JobPc, nextResumePc: int -> JobPc): bool = all {
     val t = ownerThread.get(j)
-    val g = gateNeed.get(j)
-    val newCh = charged.get(j) + g
-    val newH = max2(ask.get(j), newCh)
-    val others = totalHold - hold(j)
-    val overLimit = newCh > limit.get(j)
-    val fitsOrAlone = admittedJobs.size() == 1 or (not(budgetShrunkSinceGrant) and others + newH <= budget)
-    val cancelFinishDrop = isCancelledFinish(j) and not(fitsOrAlone)
     all {
-      overLimit or cancelFinishDrop,
       switching' = switching.put(t, true),
-      yieldReason' = yieldReason.put(t, if (overLimit) YieldOom else YieldCancel),
-      jobPc' = jobPc.put(j, PcNotRunning),
-      gateNeed' = gateNeed.put(j, 0),
+      yieldReason' = yieldReason.put(t, why),
+      jobPc' = jobPc.put(j, pc),
+      resumePc' = nextResumePc,
+      // A parked job keeps its request at the gate; the others drop it.
+      gateNeed' = if (why == YieldPark) gateNeed else gateNeed.put(j, 0),
       depth' = depth,
       jobFiber' = jobFiber,
       want' = want,
@@ -1689,13 +1370,9 @@ module worker_preempt {
       phase' = phase,
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
-      resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
-      ask' = ask,
-      limit' = limit,
       charged' = charged,
       credit' = credit,
       arenaCommitted' = arenaCommitted,
@@ -1716,26 +1393,21 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
-      lastAction' = ActGateFail(j),
     },
   }
 
-  /// Gate step 2: grant `g` bytes under the scheduler lock when within `limit`
-  /// and either `j` is the sole admitted job or `othersHold + newHold <= budget`.
+  /// Gate outcome `Grant` (abstract scheduler): grant `g` bytes under the
+  /// scheduler lock as arena credit. `MAX_CHARGE` only bounds the model's state.
   action gateGrant(j: int): bool = all {
     j.in(JOBS),
     isActivelyRunning(j),
     jobPc.get(j) == PcAtGate,
     val g = gateNeed.get(j)
     val newCh = charged.get(j) + g
-    val newH = max2(ask.get(j), newCh)
-    val others = totalHold - hold(j)
     all {
-      newCh <= limit.get(j),
-      admittedJobs.size() == 1 or (not(budgetShrunkSinceGrant) and others + newH <= budget),
+      newCh <= MAX_CHARGE,
       charged' = charged.put(j, newCh),
       credit' = credit.put(j, credit.get(j) + g),
       gateNeed' = gateNeed.put(j, 0),
@@ -1745,12 +1417,9 @@ module worker_preempt {
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
-      ask' = ask,
-      limit' = limit,
       arenaCommitted' = arenaCommitted,
       arenaLiveBytes' = arenaLiveBytes,
       arenaFreeBytes' = arenaFreeBytes,
@@ -1769,147 +1438,15 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActGateGrant(j),
     },
   }
 
-  /// Gate step 4 (protected job): mark the highest-priority victim (cancelled
-  /// `Finish` first, then youngest) for stop when `j == protectedJob` does not
-  /// fit. Running victims get `want` + ticker; paused/parked victims are marked
-  /// ready for immediate claim+reap without waiting for their owner thread.
-  action evictForProtected(j: int): bool = all {
-    j.in(JOBS),
-    isActivelyRunning(j),
-    jobPc.get(j) == PcAtGate,
-    j == protectedJob,
-    val g = gateNeed.get(j)
-    val newCh = charged.get(j) + g
-    val newH = max2(ask.get(j), newCh)
-    val others = totalHold - hold(j)
-    val fitsOrAlone = admittedJobs.size() == 1 or (not(budgetShrunkSinceGrant) and others + newH <= budget)
-    val remHold = unstoppedHoldExcluding(j, phase, ask, charged, stopRequested)
-    val remCnt = unstoppedAdmittedCount(phase, stopRequested)
-    val v = pickVictimOf(j, phase, cancelled, finishPolicy, age, stopRequested)
-    all {
-      newCh <= limit.get(j),
-      not(fitsOrAlone),
-      remCnt > 1,
-      remHold + newH > budget,
-      v != 0,
-      val nextSnap = markOneVictim(currentSnap, v, cancelled, finishPolicy, ownerThread, tState, jobFiber)
-      all {
-        stopRequested' = nextSnap.stopRequested,
-        stopCause' = nextSnap.stopCause,
-        want' = nextSnap.want,
-        wakeSignalled' = nextSnap.wakeSignalled,
-        tickerArmed' = nextSnap.tickerArmed,
-        depth' = depth,
-        jobFiber' = jobFiber,
-        inFlight' = inFlight,
-        apcQueued' = apcQueued,
-        currentFiber' = currentFiber,
-        switching' = switching,
-        yieldReason' = yieldReason,
-        tState' = tState,
-        tickerBusy' = tickerBusy,
-        t3Phase' = t3Phase,
-        sliceRequested' = sliceRequested,
-        deadFibers' = deadFibers,
-        phase' = phase,
-        ownerThread' = ownerThread,
-        liveFiber' = liveFiber,
-        jobPc' = jobPc,
-        resumePc' = resumePc,
-        age' = age,
-        restarts' = restarts,
-        cancelled' = cancelled,
-        finishPolicy' = finishPolicy,
-        unchangedMemoryFields,
-        ownsResource' = ownsResource,
-        holdsHostLock' = holdsHostLock,
-        fate' = fate,
-        hasRequest' = hasRequest,
-        outcomeCount' = outcomeCount,
-        bypassed' = bypassed,
-        budget' = budget,
-        queue' = queue,
-        aged' = aged,
-        nextAge' = nextAge,
-        budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
-        unchangedGhosts,
-        lastAction' = ActEvictRunning({ prot: j, victim: v }),
-      },
-    },
-  }
-
-  /// Gate step 4/5: park job `j` when it does not fit and is not alone.
-  /// If `j == protectedJob`, it may park ONLY after enough stops have been
-  /// requested (and at least one stop is pending; Invariant 8).
-  action gatePark(j: int): bool = all {
-    j.in(JOBS),
-    isActivelyRunning(j),
-    jobPc.get(j) == PcAtGate,
-    val t = ownerThread.get(j)
-    val g = gateNeed.get(j)
-    val newCh = charged.get(j) + g
-    val newH = max2(ask.get(j), newCh)
-    val others = totalHold - hold(j)
-    val fitsOrAlone = admittedJobs.size() == 1 or (not(budgetShrunkSinceGrant) and others + newH <= budget)
-    val remHold = unstoppedHoldExcluding(j, phase, ask, charged, stopRequested)
-    val remCnt = unstoppedAdmittedCount(phase, stopRequested)
-    all {
-      newCh <= limit.get(j),
-      not(fitsOrAlone),
-      not(isCancelledFinish(j)),
-      // Protected job parks only once stops are pending that will make it fit or alone.
-      (j == protectedJob) implies (
-        admittedJobs.exclude(Set(j)).exists(v => stopRequested.get(v))
-        and (remCnt <= 1 or remHold + newH <= budget)
-      ),
-      switching' = switching.put(t, true),
-      yieldReason' = yieldReason.put(t, YieldPark),
-      resumePc' = resumePc.put(j, PcInHost),
-      jobPc' = jobPc.put(j, PcNotRunning),
-      depth' = depth,
-      jobFiber' = jobFiber,
-      want' = want,
-      inFlight' = inFlight,
-      apcQueued' = apcQueued,
-      currentFiber' = currentFiber,
-      tState' = tState,
-      wakeSignalled' = wakeSignalled,
-      tickerBusy' = tickerBusy,
-      t3Phase' = t3Phase,
-      sliceRequested' = sliceRequested,
-      deadFibers' = deadFibers,
-      phase' = phase,
-      ownerThread' = ownerThread,
-      liveFiber' = liveFiber,
-      age' = age,
-      restarts' = restarts,
-      cancelled' = cancelled,
-      finishPolicy' = finishPolicy,
-      unchangedMemoryFields,
-      ownsResource' = ownsResource,
-      holdsHostLock' = holdsHostLock,
-      stopRequested' = stopRequested,
-      stopCause' = stopCause,
-      fate' = fate,
-      hasRequest' = hasRequest,
-      outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
-      unchangedSchedMeta,
-      unchangedGhosts,
-      lastAction' = ActGatePark(j),
-    },
-  }
-
   /// Running job purges its own free spans at a host tail (`depth == 1`),
-  /// lowers `charged` under the lock (never recycled into `credit`), and runs
-  /// the release procedure (Section 4.5, 5.3).
+  /// and lowers `charged` under the lock (never recycled into `credit`;
+  /// Section 4.5). What the scheduler does with the room is its business.
   action purgeAtTail(j: int): bool = all {
     j.in(JOBS),
     isActivelyRunning(j),
@@ -1926,9 +1463,8 @@ module worker_preempt {
         ...currentSnap,
         charged: charged.put(j, charged.get(j) - f),
       }
-      val snapPost = applyReleaseProcedure(
-        snapPre, budget, cancelled, finishPolicy, claim, age, ask, limit, ownerThread, tState, jobFiber
-      )
+      val snapPost = snapPre
+      val snapPost = snapPre
       all {
         arenaFreeBytes' = arenaFreeBytes.put(j, 0),
         arenaCommitted' = arenaCommitted.put(j, arenaCommitted.get(j) - f),
@@ -1941,7 +1477,6 @@ module worker_preempt {
         want' = snapPost.want,
         wakeSignalled' = snapPost.wakeSignalled,
         tickerArmed' = snapPost.tickerArmed,
-        budgetShrunkSinceGrant' = snapPost.budgetShrunkSinceGrant,
         depth' = depth,
         jobFiber' = jobFiber,
         inFlight' = inFlight,
@@ -1958,12 +1493,9 @@ module worker_preempt {
         liveFiber' = liveFiber,
         jobPc' = jobPc,
         resumePc' = resumePc,
-        age' = age,
         restarts' = restarts,
         cancelled' = cancelled,
         finishPolicy' = finishPolicy,
-        ask' = ask,
-        limit' = limit,
         arenaLiveBytes' = arenaLiveBytes,
         pendingDecommit' = pendingDecommit,
         reqHostBytes' = reqHostBytes,
@@ -1978,11 +1510,7 @@ module worker_preempt {
         fate' = fate,
         hasRequest' = hasRequest,
         outcomeCount' = outcomeCount,
-        bypassed' = bypassed,
-        budget' = budget,
-        queue' = queue,
-        aged' = aged,
-        nextAge' = nextAge,
+        unchangedWaitState,
         unchangedGhosts,
         lastAction' = ActPurgeAtTail(j),
       },
@@ -2009,12 +1537,9 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
-    ask' = ask,
-    limit' = limit,
     charged' = charged,
     credit' = credit,
     arenaCommitted' = arenaCommitted,
@@ -2035,7 +1560,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActClaim({ claimer: claimer, job: j, forReap: forReap }),
@@ -2061,12 +1585,9 @@ module worker_preempt {
       liveFiber' = liveFiber,
       jobPc' = jobPc,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
-      ask' = ask,
-      limit' = limit,
       charged' = charged,
       credit' = credit,
       arenaLiveBytes' = arenaLiveBytes,
@@ -2084,7 +1605,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActPurgeClaimed(j),
@@ -2096,7 +1616,7 @@ module worker_preempt {
   /// and releases the arena wholesale. `charged` moves in `finaliseClaim`.
   action reapClaimed(j: int): bool = all {
     j.in(JOBS),
-    match claim.get(j) { | ClaimedReap(_) => true | _ => false },
+    match claim.get(j) { | ClaimedReap(c) => c != REAPER | _ => false },
     not(claimedWorkDone.get(j)),
     arena.get(j) == ArenaLive,
     val runBytes = arenaCommitted.get(j) + credit.get(j) + runHostBytes.get(j)
@@ -2120,12 +1640,9 @@ module worker_preempt {
       liveFiber' = liveFiber,
       jobPc' = jobPc,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
-      ask' = ask,
-      limit' = limit,
       charged' = charged,
       reqHostBytes' = reqHostBytes,
       gateNeed' = gateNeed,
@@ -2137,7 +1654,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       apcFailCount' = apcFailCount,
       unsafeSwitch' = unsafeSwitch,
@@ -2148,8 +1664,7 @@ module worker_preempt {
       resumedClaimed' = resumedClaimed,
       badFiberDelete' = badFiberDelete,
       chargedChangedWithoutLock' = chargedChangedWithoutLock,
-      grantedWhileShrunk' = grantedWhileShrunk,
-      passedOverCancelledFinish' = passedOverCancelledFinish,
+      unchangedWaitGhosts,
       secondAttemptInFlight' = secondAttemptInFlight,
       lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
       usedExitedHandle' = usedExitedHandle,
@@ -2159,11 +1674,11 @@ module worker_preempt {
   }
 
   /// Finalise a completed claim UNDER the scheduler lock (step 6, Section 4.7):
-  /// - For `ClaimedPurge`: lowers `charged` by `pendingDecommit`, releases claim,
-  ///   runs `applyReleaseProcedure`.
-  /// - For `ClaimedReap`: lowers `charged` (to `REQ_BYTES` on evict or `0` on
-  ///   abandon), re-queues or abandons `j`, queues dead-fiber upkeep + signals
-  ///   `want`/`wake` for `ownerThread(j)`, and runs `applyReleaseProcedure`.
+  /// - For `ClaimedPurge`: lowers `charged` by `pendingDecommit`, releases claim.
+  /// - For `ClaimedReap` (a worker thread's or the external stopper's, never
+  ///   the reaper's): lowers `charged` (to `REQ_BYTES` on evict or `0` on
+  ///   abandon), re-queues or abandons `j`, and queues dead-fiber upkeep +
+  ///   signals `want`/`wake` for `ownerThread(j)`.
   action finaliseClaim(j: int): bool = all {
     j.in(JOBS),
     claimedWorkDone.get(j),
@@ -2177,9 +1692,7 @@ module worker_preempt {
         charged: charged.put(j, charged.get(j) - pendingDecommit.get(j)),
         wakeSignalled: if (wakeOw) wakeSignalled.put(ow, true) else wakeSignalled,
       }
-      val snapPost = applyReleaseProcedure(
-        snapPre, budget, cancelled, finishPolicy, claim.put(j, ClaimNone), age, ask, limit, ownerThread, tState, jobFiber
-      )
+      val snapPost = snapPre
       all {
         pendingDecommit' = pendingDecommit.put(j, 0),
         claim' = claim.put(j, ClaimNone),
@@ -2193,7 +1706,6 @@ module worker_preempt {
         want' = snapPost.want,
         wakeSignalled' = snapPost.wakeSignalled,
         tickerArmed' = snapPost.tickerArmed,
-        budgetShrunkSinceGrant' = snapPost.budgetShrunkSinceGrant,
         depth' = depth,
         jobFiber' = jobFiber,
         inFlight' = inFlight,
@@ -2210,12 +1722,9 @@ module worker_preempt {
         liveFiber' = liveFiber,
         jobPc' = jobPc,
         resumePc' = resumePc,
-        age' = age,
         restarts' = restarts,
         cancelled' = cancelled,
         finishPolicy' = finishPolicy,
-        ask' = ask,
-        limit' = limit,
         arenaCommitted' = arenaCommitted,
         arenaLiveBytes' = arenaLiveBytes,
         arenaFreeBytes' = arenaFreeBytes,
@@ -2229,11 +1738,7 @@ module worker_preempt {
         fate' = fate,
         hasRequest' = hasRequest,
         outcomeCount' = outcomeCount,
-        bypassed' = bypassed,
-        budget' = budget,
-        queue' = queue,
-        aged' = aged,
-        nextAge' = nextAge,
+        unchangedWaitState,
         unchangedGhosts,
         lastAction' = ActFinaliseClaim(j),
       }
@@ -2241,7 +1746,6 @@ module worker_preempt {
       val ow = ownerThread.get(j)
       val sc = stopCause.get(j)
       val isEvict = sc == StopEvict and not(isCancelledFinish(j))
-      val nextAsk = if (isEvict) ask.put(j, hold(j)) else ask
       val nextPhase = phase.put(j, if (isEvict) Queued else Abandoned)
       val nextCh = charged.put(j, if (isEvict) reqHostBytes.get(j) else 0)
       val nextReqBytes = if (isEvict) reqHostBytes else reqHostBytes.put(j, 0)
@@ -2268,9 +1772,7 @@ module worker_preempt {
         wakeSignalled: if (owAsleep) wakeSignalled.put(ow, true) else wakeSignalled,
         tickerArmed: if (owRunningJob) true else tickerArmed,
       }
-      val snapPost = applyReleaseProcedure(
-        snapPre, budget, cancelled, finishPolicy, claim.put(j, ClaimNone), age, nextAsk, limit, ownerThread, tState, jobFiber
-      )
+      val snapPost = snapPre
       all {
         pendingDecommit' = pendingDecommit.put(j, 0),
         claim' = claim.put(j, ClaimNone),
@@ -2279,11 +1781,7 @@ module worker_preempt {
         ownerThread' = ownerThread.put(j, 0),
         deadFibers' = deadFibers.put(ow, deadFibers.get(ow) + 1),
         jobPc' = jobPc.put(j, PcNone),
-        ask' = nextAsk,
         restarts' = if (isEvict) restarts.put(j, restarts.get(j) + 1) else restarts,
-        queue' = if (isEvict) insertByAge(queue, j, age) else queue,
-        aged' = if (isEvict) aged.union(Set(j)) else aged,
-        bypassed' = if (isEvict) bypassed.put(j, 0) else bypassed,
         reqHostBytes' = nextReqBytes,
         hasRequest' = nextHasReq,
         fate' = nextFate,
@@ -2297,7 +1795,6 @@ module worker_preempt {
         want' = snapPost.want,
         wakeSignalled' = snapPost.wakeSignalled,
         tickerArmed' = snapPost.tickerArmed,
-        budgetShrunkSinceGrant' = snapPost.budgetShrunkSinceGrant,
         depth' = depth,
         jobFiber' = jobFiber,
         inFlight' = inFlight,
@@ -2310,10 +1807,8 @@ module worker_preempt {
         t3Phase' = t3Phase,
         sliceRequested' = sliceRequested,
         resumePc' = resumePc,
-        age' = age,
         cancelled' = cancelled,
         finishPolicy' = finishPolicy,
-        limit' = limit,
         arenaCommitted' = arenaCommitted,
         arenaLiveBytes' = arenaLiveBytes,
         arenaFreeBytes' = arenaFreeBytes,
@@ -2323,8 +1818,7 @@ module worker_preempt {
         arenaReleases' = arenaReleases,
         ownsResource' = ownsResource,
         holdsHostLock' = holdsHostLock,
-        budget' = budget,
-        nextAge' = nextAge,
+        unchangedWaitState,
         unchangedGhosts,
         lastAction' = ActFinaliseClaim(j),
       }
@@ -2361,7 +1855,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -2373,12 +1866,7 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
-    budget' = budget,
-    queue' = queue,
-    aged' = aged,
-    nextAge' = nextAge,
-    budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
+    unchangedWaitState,
     unchangedGhosts,
     lastAction' = ActRequestSlice(t),
   }
@@ -2413,7 +1901,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -2425,7 +1912,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActTickerAttemptApc(t),
@@ -2448,7 +1934,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -2460,7 +1945,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     obsLiveBytes' = obsLiveBytes,
     unsafeSwitch' = unsafeSwitch,
@@ -2472,8 +1956,7 @@ module worker_preempt {
     resumedClaimed' = resumedClaimed,
     badFiberDelete' = badFiberDelete,
     chargedChangedWithoutLock' = chargedChangedWithoutLock,
-    grantedWhileShrunk' = grantedWhileShrunk,
-    passedOverCancelledFinish' = passedOverCancelledFinish,
+    unchangedWaitGhosts,
     secondAttemptInFlight' = secondAttemptInFlight,
     lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
     usedExitedHandle' = usedExitedHandle,
@@ -2518,7 +2001,6 @@ module worker_preempt {
       liveFiber' = liveFiber,
       jobPc' = jobPc,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -2530,7 +2012,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActRefuseApc({ thread: t, ipInImage: ipInImage }),
@@ -2573,7 +2054,6 @@ module worker_preempt {
       phase' = phase,
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -2585,7 +2065,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       obsLiveBytes' = obsLiveBytes,
       apcFailCount' = apcFailCount,
@@ -2597,8 +2076,7 @@ module worker_preempt {
       resumedClaimed' = resumedClaimed,
       badFiberDelete' = badFiberDelete,
       chargedChangedWithoutLock' = chargedChangedWithoutLock,
-      grantedWhileShrunk' = grantedWhileShrunk,
-      passedOverCancelledFinish' = passedOverCancelledFinish,
+      unchangedWaitGhosts,
       secondAttemptInFlight' = secondAttemptInFlight,
       lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
       usedExitedHandle' = usedExitedHandle,
@@ -2613,18 +2091,13 @@ module worker_preempt {
     tickerArmed,
     THREADS.forall(t => not(want.get(t))),
     tickerArmed' = false,
-    budget' = budget,
-    queue' = queue,
-    aged' = aged,
-    nextAge' = nextAge,
-    budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
+    unchangedWaitState,
     unchangedThreads,
     phase' = phase,
     ownerThread' = ownerThread,
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -2636,7 +2109,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedGhosts,
     lastAction' = ActTickerDisarm,
   }
@@ -2669,7 +2141,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -2681,7 +2152,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActT3MarkBusy(t),
@@ -2719,7 +2189,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -2731,7 +2200,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     obsLiveBytes' = obsLiveBytes,
     apcFailCount' = apcFailCount,
@@ -2744,8 +2212,7 @@ module worker_preempt {
     resumedClaimed' = resumedClaimed,
     badFiberDelete' = badFiberDelete,
     chargedChangedWithoutLock' = chargedChangedWithoutLock,
-    grantedWhileShrunk' = grantedWhileShrunk,
-    passedOverCancelledFinish' = passedOverCancelledFinish,
+    unchangedWaitGhosts,
     secondAttemptInFlight' = secondAttemptInFlight,
     lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
     tailExitsWhileWant' = tailExitsWhileWant,
@@ -2789,7 +2256,6 @@ module worker_preempt {
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -2801,7 +2267,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       obsLiveBytes' = obsLiveBytes,
       apcFailCount' = apcFailCount,
@@ -2813,8 +2278,7 @@ module worker_preempt {
       resumedClaimed' = resumedClaimed,
       badFiberDelete' = badFiberDelete,
       chargedChangedWithoutLock' = chargedChangedWithoutLock,
-      grantedWhileShrunk' = grantedWhileShrunk,
-      passedOverCancelledFinish' = passedOverCancelledFinish,
+      unchangedWaitGhosts,
       secondAttemptInFlight' = secondAttemptInFlight,
       lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
       usedExitedHandle' = usedExitedHandle,
@@ -2846,7 +2310,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -2858,7 +2321,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActT3Resume(t),
@@ -2893,7 +2355,6 @@ module worker_preempt {
       phase' = phase,
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -2905,7 +2366,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActT3TrampolineSwitch(t),
@@ -2918,7 +2378,8 @@ module worker_preempt {
   /// - Completes switch to `SchedFiber`, clears `jobFiber = 0`, `want = false`,
   ///   and clears `inFlight` iff the switch came through `YieldClock`.
   /// - Under the scheduler lock, finishes / abandons / evicts / parks / pauses
-  ///   job `j` and runs `applyReleaseProcedure` whenever room opens or `prot` changes.
+  ///   job `j`. A `YieldWait` goes to `takeControlWait` unless a stop was
+  ///   marked before the yield, in which case the job abandons here.
   action takeControl(t: int): bool = all {
     t.in(THREADS),
     tState.get(t) == ThreadLive,
@@ -2929,6 +2390,8 @@ module worker_preempt {
     all {
       j != 0,
       depth.get(t) == 1,
+      // A wait yield is `takeControlWait`'s, unless a stop was marked first.
+      yr != YieldWait or stopRequested.get(j),
       val nextInFlight = if (yr == YieldClock) inFlight.put(t, false) else inFlight
       val wantCleared = want.put(t, false)
       val sc = stopCause.get(j)
@@ -2950,9 +2413,7 @@ module worker_preempt {
           stopCause: stopCause.put(j, StopNone),
           want: wantCleared,
         }
-        val snapPost = applyReleaseProcedure(
-          snapPre, budget, cancelled, finishPolicy, claim, age, ask, limit, ownerThread, tState, jobFiber.put(t, 0)
-        )
+        val snapPost = snapPre
         all {
           switching' = switching.put(t, false),
           yieldReason' = yieldReason.put(t, YieldNone),
@@ -2985,7 +2446,6 @@ module worker_preempt {
           want' = snapPost.want,
           wakeSignalled' = snapPost.wakeSignalled,
           tickerArmed' = snapPost.tickerArmed,
-          budgetShrunkSinceGrant' = snapPost.budgetShrunkSinceGrant,
           depth' = depth,
           apcQueued' = apcQueued,
           tState' = tState,
@@ -2993,22 +2453,15 @@ module worker_preempt {
           t3Phase' = t3Phase,
           deadFibers' = deadFibers,
           resumePc' = resumePc,
-          age' = age,
           restarts' = restarts,
           cancelled' = cancelled,
           finishPolicy' = finishPolicy,
-          ask' = ask,
-          limit' = limit,
           pendingDecommit' = pendingDecommit,
           claim' = claim,
           claimedWorkDone' = claimedWorkDone,
           ownsResource' = ownsResource,
           holdsHostLock' = holdsHostLock,
-          bypassed' = bypassed,
-          budget' = budget,
-          queue' = queue,
-          aged' = aged,
-          nextAge' = nextAge,
+          unchangedWaitState,
           apcFailCount' = apcFailCount,
           unsafeSwitch' = unsafeSwitch,
           redirectedSchedFiber' = redirectedSchedFiber,
@@ -3018,8 +2471,7 @@ module worker_preempt {
           resumedClaimed' = resumedClaimed,
           badFiberDelete' = badFiberDelete,
           chargedChangedWithoutLock' = chargedChangedWithoutLock,
-          grantedWhileShrunk' = grantedWhileShrunk,
-          passedOverCancelledFinish' = passedOverCancelledFinish,
+          unchangedWaitGhosts,
           secondAttemptInFlight' = secondAttemptInFlight,
           lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
           usedExitedHandle' = usedExitedHandle,
@@ -3032,7 +2484,6 @@ module worker_preempt {
         val liveB = arenaLiveBytes.get(j)
         val isEvict = (yr != YieldCrash and yr != YieldOom and yr != YieldCancel)
                       and sc == StopEvict and not(isCancelledFinish(j))
-        val nextAsk = if (isEvict) ask.put(j, hold(j)) else ask
         val nextPhase = phase.put(j, if (isEvict) Queued else Abandoned)
         val nextCh = charged.put(j, if (isEvict) reqHostBytes.get(j) else 0)
         val nextFateVal =
@@ -3052,9 +2503,7 @@ module worker_preempt {
           stopCause: stopCause.put(j, StopNone),
           want: wantCleared,
         }
-        val snapPost = applyReleaseProcedure(
-          snapPre, budget, cancelled, finishPolicy, claim, age, nextAsk, limit, ownerThread, tState, jobFiber.put(t, 0)
-        )
+        val snapPost = snapPre
         all {
           switching' = switching.put(t, false),
           yieldReason' = yieldReason.put(t, YieldNone),
@@ -3075,11 +2524,7 @@ module worker_preempt {
           arenaCommitted' = arenaCommitted.put(j, 0),
           runHostBytes' = runHostBytes.put(j, 0),
           runHandles' = runHandles.put(j, 0),
-          ask' = nextAsk,
           restarts' = if (isEvict) restarts.put(j, restarts.get(j) + 1) else restarts,
-          queue' = if (isEvict) insertByAge(queue, j, age) else queue,
-          aged' = if (isEvict) aged.union(Set(j)) else aged,
-          bypassed' = if (isEvict) bypassed.put(j, 0) else bypassed,
           reqHostBytes' = if (isEvict) reqHostBytes else reqHostBytes.put(j, 0),
           hasRequest' = if (isEvict) hasRequest else hasRequest.put(j, false),
           fate' = fate.put(j, nextFateVal),
@@ -3093,24 +2538,25 @@ module worker_preempt {
           want' = snapPost.want,
           wakeSignalled' = snapPost.wakeSignalled,
           tickerArmed' = snapPost.tickerArmed,
-          budgetShrunkSinceGrant' = snapPost.budgetShrunkSinceGrant,
           depth' = depth,
           apcQueued' = apcQueued,
           tState' = tState,
           tickerBusy' = tickerBusy,
           t3Phase' = t3Phase,
           resumePc' = resumePc,
-          age' = age,
           cancelled' = cancelled,
           finishPolicy' = finishPolicy,
-          limit' = limit,
           pendingDecommit' = pendingDecommit,
           claim' = claim,
           claimedWorkDone' = claimedWorkDone,
           ownsResource' = ownsResource,
           holdsHostLock' = holdsHostLock,
-          budget' = budget,
-          nextAge' = nextAge,
+          // A stop marked while the latch was still `Armed` lands here.
+          latch' = latch.put(j, LatchNone),
+          waitMarked' = waitMarked.put(j, false),
+          waitMode' = waitMode.put(j, ModeNone),
+          waitSeq' = waitSeq,
+          fires' = fires,
           apcFailCount' = apcFailCount,
           unsafeSwitch' = unsafeSwitch,
           redirectedSchedFiber' = redirectedSchedFiber,
@@ -3120,8 +2566,7 @@ module worker_preempt {
           resumedClaimed' = resumedClaimed,
           badFiberDelete' = badFiberDelete,
           chargedChangedWithoutLock' = chargedChangedWithoutLock,
-          grantedWhileShrunk' = grantedWhileShrunk,
-          passedOverCancelledFinish' = passedOverCancelledFinish,
+          unchangedWaitGhosts,
           secondAttemptInFlight' = secondAttemptInFlight,
           lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
           usedExitedHandle' = usedExitedHandle,
@@ -3129,16 +2574,13 @@ module worker_preempt {
           lastAction' = ActTakeControl(t),
         }
       } else if (yr == YieldPark) {
-        // Job parked at the gate; run release procedure under the lock in case
-        // room opened or `j` became protected/alone while switching out!
+        // Job parked at the gate; `schedGrantParked` resumes it later.
         val snapPre = {
           ...currentSnap,
           phase: phase.put(j, Parked),
           want: wantCleared,
         }
-        val snapPost = applyReleaseProcedure(
-          snapPre, budget, cancelled, finishPolicy, claim, age, ask, limit, ownerThread, tState, jobFiber.put(t, 0)
-        )
+        val snapPost = snapPre
         all {
           switching' = switching.put(t, false),
           yieldReason' = yieldReason.put(t, YieldNone),
@@ -3156,7 +2598,6 @@ module worker_preempt {
           want' = snapPost.want,
           wakeSignalled' = snapPost.wakeSignalled,
           tickerArmed' = snapPost.tickerArmed,
-          budgetShrunkSinceGrant' = snapPost.budgetShrunkSinceGrant,
           depth' = depth,
           apcQueued' = apcQueued,
           tState' = tState,
@@ -3166,12 +2607,9 @@ module worker_preempt {
           ownerThread' = ownerThread,
           liveFiber' = liveFiber,
           resumePc' = resumePc,
-          age' = age,
           restarts' = restarts,
           cancelled' = cancelled,
           finishPolicy' = finishPolicy,
-          ask' = ask,
-          limit' = limit,
           arenaCommitted' = arenaCommitted,
           arenaLiveBytes' = arenaLiveBytes,
           arenaFreeBytes' = arenaFreeBytes,
@@ -3188,11 +2626,7 @@ module worker_preempt {
           fate' = fate,
           hasRequest' = hasRequest,
           outcomeCount' = outcomeCount,
-          bypassed' = bypassed,
-          budget' = budget,
-          queue' = queue,
-          aged' = aged,
-          nextAge' = nextAge,
+          unchangedWaitState,
           unchangedGhosts,
           lastAction' = ActTakeControl(t),
         }
@@ -3218,7 +2652,6 @@ module worker_preempt {
           ownerThread' = ownerThread,
           liveFiber' = liveFiber,
           resumePc' = resumePc,
-          age' = age,
           restarts' = restarts,
           cancelled' = cancelled,
           finishPolicy' = finishPolicy,
@@ -3230,7 +2663,6 @@ module worker_preempt {
           fate' = fate,
           hasRequest' = hasRequest,
           outcomeCount' = outcomeCount,
-          bypassed' = bypassed,
           unchangedSchedMeta,
           unchangedGhosts,
           lastAction' = ActTakeControl(t),
@@ -3270,7 +2702,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -3282,7 +2713,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActDeleteFiber(t),
@@ -3324,7 +2754,6 @@ module worker_preempt {
     ownerThread' = ownerThread,
     liveFiber' = liveFiber,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -3336,12 +2765,7 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
-    budget' = budget,
-    queue' = queue,
-    aged' = aged,
-    nextAge' = nextAge,
-    budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
+    unchangedWaitState,
     unchangedGhosts,
     lastAction' = ActSwitchIn({ thread: t, job: j }),
   }
@@ -3377,7 +2801,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -3389,7 +2812,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActThreadSleep(t),
@@ -3419,7 +2841,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -3431,7 +2852,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActThreadWake(t),
@@ -3469,7 +2889,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -3481,7 +2900,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActThreadStartExit(t),
@@ -3514,7 +2932,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -3526,7 +2943,6 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActThreadFinishExit(t),
@@ -3557,7 +2973,6 @@ module worker_preempt {
     liveFiber' = liveFiber,
     jobPc' = jobPc,
     resumePc' = resumePc,
-    age' = age,
     restarts' = restarts,
     cancelled' = cancelled,
     finishPolicy' = finishPolicy,
@@ -3569,359 +2984,696 @@ module worker_preempt {
     fate' = fate,
     hasRequest' = hasRequest,
     outcomeCount' = outcomeCount,
-    bypassed' = bypassed,
     unchangedSchedMeta,
     unchangedGhosts,
     lastAction' = ActThreadRespawn(t),
   }
 
-  // --- 4f. Dynamic Budget, Cancel, Timeout, Crash & Normal Finish ----------
+  // --- 4f. Abstract Scheduler Directives, Cancel, Timeout, Crash & Finish ---
 
-  /// `Scheduler::set_budget(b)` (Section 5.3):
-  /// - If `b` shrinks below `totalHold` with >1 admitted job, sets
-  ///   `budgetShrunkSinceGrant = true` and stops victims in step-4 order
-  ///   (cancelled `Finish` first, then youngest non-protected) until holds fit
-  ///   or one job remains.
-  /// - Otherwise runs `applyReleaseProcedure` so parked jobs that now fit grant.
-  action setBudget(b: int): bool = all {
-    b.in(BUDGETS),
-    b != budget,
-    val adm = admittedJobs
-    val tot = totalHold
-    val shrunk = adm.size() > 1 and tot > b
-    val snap0 = { ...currentSnap, budgetShrunkSinceGrant: shrunk }
-    val snapFinal =
-      if (shrunk) {
-        val prot = protectedJob
-        val protH = if (prot != 0) hold(prot) else 0
-        markVictimsForTarget(
-          snap0, prot, protH, b, cancelled, finishPolicy, age, ask, ownerThread, tState, jobFiber
-        )
-      } else {
-        applyReleaseProcedure(
-          snap0, b, cancelled, finishPolicy, claim, age, ask, limit, ownerThread, tState, jobFiber
-        )
-      }
+  /// Frame helpers for the directive and wait actions below.
+  action unchangedThreadsExceptWantWake: bool = all {
+    depth' = depth,
+    jobFiber' = jobFiber,
+    inFlight' = inFlight,
+    apcQueued' = apcQueued,
+    currentFiber' = currentFiber,
+    switching' = switching,
+    yieldReason' = yieldReason,
+    tState' = tState,
+    tickerBusy' = tickerBusy,
+    t3Phase' = t3Phase,
+    sliceRequested' = sliceRequested,
+    deadFibers' = deadFibers,
+  }
+
+  action unchangedRunFields: bool = all {
+    ownerThread' = ownerThread,
+    liveFiber' = liveFiber,
+    jobPc' = jobPc,
+    resumePc' = resumePc,
+    restarts' = restarts,
+    finishPolicy' = finishPolicy,
+    arenaCommitted' = arenaCommitted,
+    arenaLiveBytes' = arenaLiveBytes,
+    arenaFreeBytes' = arenaFreeBytes,
+    pendingDecommit' = pendingDecommit,
+    reqHostBytes' = reqHostBytes,
+    runHostBytes' = runHostBytes,
+    runHandles' = runHandles,
+    claimedWorkDone' = claimedWorkDone,
+    arena' = arena,
+    arenaReleases' = arenaReleases,
+    ownsResource' = ownsResource,
+    holdsHostLock' = holdsHostLock,
+    fate' = fate,
+    hasRequest' = hasRequest,
+    outcomeCount' = outcomeCount,
+  }
+
+  action unchangedGhostsExceptWait: bool = all {
+    obsLiveBytes' = obsLiveBytes,
+    apcFailCount' = apcFailCount,
+    unsafeSwitch' = unsafeSwitch,
+    redirectedSchedFiber' = redirectedSchedFiber,
+    switchWhileSwitching' = switchWhileSwitching,
+    switchAtWrongDepth' = switchAtWrongDepth,
+    doubleArenaRelease' = doubleArenaRelease,
+    usedAfterStop' = usedAfterStop,
+    resumedClaimed' = resumedClaimed,
+    badFiberDelete' = badFiberDelete,
+    chargedChangedWithoutLock' = chargedChangedWithoutLock,
+    secondAttemptInFlight' = secondAttemptInFlight,
+    lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
+    usedExitedHandle' = usedExitedHandle,
+    tailExitsWhileWant' = tailExitsWhileWant,
+  }
+
+  /// Causes the abstract scheduler may stop a job for.
+  pure val STOP_CAUSES: Set[StopCause] = Set(StopCancel, StopTimeout, StopEvict)
+
+  /// `Directive::GrantParked { job }`: the scheduler grants a parked job's
+  /// gate request under the lock; the job becomes `Paused` on its owner thread
+  /// (still holding its slot) and resumes inside its host call.
+  action schedGrantParked(j: int): bool = all {
+    j.in(JOBS),
+    phase.get(j) == Parked,
+    not(stopRequested.get(j)),
+    gateNeed.get(j) > 0,
+    val g = gateNeed.get(j)
+    val ow = ownerThread.get(j)
     all {
-      budget' = b,
-      phase' = snapFinal.phase,
-      charged' = snapFinal.charged,
-      credit' = snapFinal.credit,
-      gateNeed' = snapFinal.gateNeed,
-      stopRequested' = snapFinal.stopRequested,
-      stopCause' = snapFinal.stopCause,
-      want' = snapFinal.want,
-      wakeSignalled' = snapFinal.wakeSignalled,
-      tickerArmed' = snapFinal.tickerArmed,
-      budgetShrunkSinceGrant' = snapFinal.budgetShrunkSinceGrant,
+      charged.get(j) + g <= MAX_CHARGE,
+      phase' = phase.put(j, Paused),
+      charged' = charged.put(j, charged.get(j) + g),
+      credit' = credit.put(j, credit.get(j) + g),
+      gateNeed' = gateNeed.put(j, 0),
+      wakeSignalled' = if (tState.get(ow) == ThreadAsleep) wakeSignalled.put(ow, true) else wakeSignalled,
+      want' = want,
+      unchangedThreadsExceptWantWake,
+      unchangedRunFields,
+      cancelled' = cancelled,
+      claim' = claim,
+      stopRequested' = stopRequested,
+      stopCause' = stopCause,
+      unchangedSchedMeta,
+      unchangedGhosts,
+      lastAction' = ActSchedGrantParked(j),
+    },
+  }
+
+  /// `Directive::StopRunning { job, cause }`: mark a `Running` job for stop
+  /// under the lock, set `want` on its owner and arm the ticker. The owner's
+  /// scheduler fiber tears it down at the next safe point (`takeControl`).
+  /// A job whose latch is still `Armed` (between `registerWait` and its
+  /// yield) is stopped this way too: it abandons after the yield.
+  action schedStopRunning(j: int, cause: StopCause): bool = all {
+    j.in(JOBS),
+    cause.in(STOP_CAUSES),
+    phase.get(j) == Running,
+    not(stopRequested.get(j)),
+    val ow = ownerThread.get(j)
+    all {
+      stopRequested' = stopRequested.put(j, true),
+      stopCause' = stopCause.put(j, cause),
+      cancelled' = if (cause == StopCancel) cancelled.put(j, true) else cancelled,
+      want' = want.put(ow, true),
+      tickerArmed' = if (tState.get(ow) == ThreadLive and jobFiber.get(ow) != 0) true else tickerArmed,
+      wakeSignalled' = wakeSignalled,
+      unchangedThreadsExceptWantWake,
+      unchangedRunFields,
+      phase' = phase,
+      charged' = charged,
+      credit' = credit,
+      gateNeed' = gateNeed,
+      claim' = claim,
+      unchangedWaitState,
+      unchangedGhosts,
+      lastAction' = ActSchedStopRunning({ job: j, cause: cause }),
+    },
+  }
+
+  /// `Directive::Claim { job, cause }` for a `Paused` or `Parked` job: mark the
+  /// stop under the lock so any thread can claim, reap and finalise it
+  /// (`claimJob(_, j, true)` -> `reapClaimed` -> `finaliseClaim`) without
+  /// waiting for its owner thread. Dead-fiber upkeep returns to the owner.
+  action schedClaim(j: int, cause: StopCause): bool = all {
+    j.in(JOBS),
+    cause.in(STOP_CAUSES),
+    phase.get(j) == Paused or phase.get(j) == Parked,
+    not(stopRequested.get(j)),
+    stopRequested' = stopRequested.put(j, true),
+    stopCause' = stopCause.put(j, cause),
+    cancelled' = if (cause == StopCancel) cancelled.put(j, true) else cancelled,
+    want' = want,
+    wakeSignalled' = wakeSignalled,
+    unchangedThreadsExceptWantWake,
+    unchangedRunFields,
+    phase' = phase,
+    charged' = charged,
+    credit' = credit,
+    gateNeed' = gateNeed,
+    claim' = claim,
+    unchangedSchedMeta,
+    unchangedGhosts,
+    lastAction' = ActSchedClaim({ job: j, cause: cause }),
+  }
+
+  /// `Directive::Preempt { thread }`: the scheduler ends the running slice on
+  /// thread `t` (fairness is its business); `want` + ticker do the rest.
+  action schedPreempt(t: int): bool = all {
+    t.in(THREADS),
+    tState.get(t) == ThreadLive,
+    jobFiber.get(t) != 0,
+    not(want.get(t)),
+    want' = want.put(t, true),
+    sliceRequested' = sliceRequested.put(t, true),
+    tickerArmed' = true,
+    depth' = depth,
+    jobFiber' = jobFiber,
+    inFlight' = inFlight,
+    apcQueued' = apcQueued,
+    currentFiber' = currentFiber,
+    switching' = switching,
+    yieldReason' = yieldReason,
+    tState' = tState,
+    wakeSignalled' = wakeSignalled,
+    tickerBusy' = tickerBusy,
+    t3Phase' = t3Phase,
+    deadFibers' = deadFibers,
+    unchangedRunFields,
+    phase' = phase,
+    charged' = charged,
+    credit' = credit,
+    gateNeed' = gateNeed,
+    claim' = claim,
+    cancelled' = cancelled,
+    stopRequested' = stopRequested,
+    stopCause' = stopCause,
+    unchangedWaitState,
+    unchangedGhosts,
+    lastAction' = ActSchedPreempt(t),
+  }
+
+  /// Cancel job `j` (Section 3.5):
+  /// - `Queued`: dropped immediately, request released, no answer.
+  /// - Admitted with `on_cancel: Finish`: keeps running with its answer
+  ///   dropped. Stopping it, like stopping an `on_cancel: Stop` job, is the
+  ///   scheduler's directive (`schedStopRunning`, `schedClaim`, `stopWaiter`
+  ///   with `StopCancel`).
+  action cancel(j: int): bool = all {
+    j.in(JOBS),
+    not(cancelled.get(j)),
+    phase.get(j) == Queued or (isAdmittedPhase(phase.get(j)) and finishPolicy.get(j)),
+    cancelled' = cancelled.put(j, true),
+    phase' = if (phase.get(j) == Queued) phase.put(j, Dropped) else phase,
+    hasRequest' = if (phase.get(j) == Queued) hasRequest.put(j, false) else hasRequest,
+    reqHostBytes' = if (phase.get(j) == Queued) reqHostBytes.put(j, 0) else reqHostBytes,
+    charged' = if (phase.get(j) == Queued) charged.put(j, 0) else charged,
+    fate' = if (phase.get(j) == Queued) fate.put(j, FateCancelled) else fate,
+    unchangedThreads,
+    ownerThread' = ownerThread,
+    liveFiber' = liveFiber,
+    jobPc' = jobPc,
+    resumePc' = resumePc,
+    restarts' = restarts,
+    finishPolicy' = finishPolicy,
+    credit' = credit,
+    arenaCommitted' = arenaCommitted,
+    arenaLiveBytes' = arenaLiveBytes,
+    arenaFreeBytes' = arenaFreeBytes,
+    pendingDecommit' = pendingDecommit,
+    runHostBytes' = runHostBytes,
+    runHandles' = runHandles,
+    gateNeed' = gateNeed,
+    claim' = claim,
+    claimedWorkDone' = claimedWorkDone,
+    arena' = arena,
+    arenaReleases' = arenaReleases,
+    ownsResource' = ownsResource,
+    holdsHostLock' = holdsHostLock,
+    stopRequested' = stopRequested,
+    stopCause' = stopCause,
+    outcomeCount' = outcomeCount,
+    unchangedSchedMeta,
+    unchangedGhosts,
+    lastAction' = ActCancel(j),
+  }
+
+  /// Deadline expiry of a `Queued` job: dropped, request released, delivers
+  /// `Timeout` once. An admitted job's deadline is a scheduler directive with
+  /// cause `StopTimeout`.
+  action timeout(j: int): bool = all {
+    j.in(JOBS),
+    phase.get(j) == Queued,
+    phase' = phase.put(j, Dropped),
+    hasRequest' = hasRequest.put(j, false),
+    reqHostBytes' = reqHostBytes.put(j, 0),
+    charged' = charged.put(j, 0),
+    fate' = fate.put(j, FateTimeout),
+    outcomeCount' = if (cancelled.get(j)) outcomeCount else outcomeCount.put(j, outcomeCount.get(j) + 1),
+    unchangedThreads,
+    ownerThread' = ownerThread,
+    liveFiber' = liveFiber,
+    jobPc' = jobPc,
+    resumePc' = resumePc,
+    restarts' = restarts,
+    cancelled' = cancelled,
+    finishPolicy' = finishPolicy,
+    credit' = credit,
+    arenaCommitted' = arenaCommitted,
+    arenaLiveBytes' = arenaLiveBytes,
+    arenaFreeBytes' = arenaFreeBytes,
+    pendingDecommit' = pendingDecommit,
+    runHostBytes' = runHostBytes,
+    runHandles' = runHandles,
+    gateNeed' = gateNeed,
+    claim' = claim,
+    claimedWorkDone' = claimedWorkDone,
+    arena' = arena,
+    arenaReleases' = arenaReleases,
+    ownsResource' = ownsResource,
+    holdsHostLock' = holdsHostLock,
+    stopRequested' = stopRequested,
+    stopCause' = stopCause,
+    unchangedSchedMeta,
+    unchangedGhosts,
+    lastAction' = ActTimeout(j),
+  }
+
+  // --- 4g. Waiting Effects (`registerWait` -> `waitYield` -> `takeControlWait`)
+
+  /// A waiting effect registers its wait inside its host call: depth >= 1
+  /// (the model registers at the outermost host frame, depth 1, where the
+  /// yield happens), owns nothing (Rule R2), and marks the run as waiting.
+  /// The latch is armed with a fresh `seq`, so a late wake of an older
+  /// registration cannot fire this one.
+  action registerWait(j: int): bool = all {
+    j.in(JOBS),
+    isActivelyRunning(j),
+    val t = ownerThread.get(j)
+    all {
+      depth.get(t) == 1,
+      jobPc.get(j) == PcInHost,
+      not(ownsResource.get(j)),
+      not(holdsHostLock.get(j)),
+      not(stopRequested.get(j)),
+      latch.get(j) != Armed and latch.get(j) != LatchParked,
+      latch' = latch.put(j, Armed),
+      waitSeq' = waitSeq.put(j, waitSeq.get(j) + 1),
+      fires' = fires.put(j, 0),
+      waitMarked' = waitMarked.put(j, true),
+      waitMode' = waitMode.put(j, ModeNone),
+      tickerArmed' = tickerArmed,
+      jobPc' = jobPc.put(j, PcAtWait),
+      unchangedThreads,
+      phase' = phase,
+      ownerThread' = ownerThread,
+      liveFiber' = liveFiber,
+      resumePc' = resumePc,
+      restarts' = restarts,
+      cancelled' = cancelled,
+      finishPolicy' = finishPolicy,
+      unchangedMemoryFields,
+      ownsResource' = ownsResource,
+      holdsHostLock' = holdsHostLock,
+      stopRequested' = stopRequested,
+      stopCause' = stopCause,
+      fate' = fate,
+      hasRequest' = hasRequest,
+      outcomeCount' = outcomeCount,
+      unchangedGhosts,
+      lastAction' = ActRegisterWait(j),
+    },
+  }
+
+  /// The waiting effect yields to the scheduler fiber (`YieldWait`) at
+  /// depth 1 with nothing owned; it resumes inside its host call.
+  action waitYield(j: int): bool = all {
+    j.in(JOBS),
+    isActivelyRunning(j),
+    jobPc.get(j) == PcAtWait,
+    val t = ownerThread.get(j)
+    all {
+      switching' = switching.put(t, true),
+      yieldReason' = yieldReason.put(t, YieldWait),
+      jobPc' = jobPc.put(j, PcNotRunning),
+      resumePc' = resumePc.put(j, PcInHost),
+      unsafeSwitch' = (unsafeSwitch or ownsResource.get(j) or holdsHostLock.get(j)),
+      switchAtWrongDepth' = (switchAtWrongDepth or depth.get(t) != 1),
+      switchWhileSwitching' = (switchWhileSwitching or switching.get(t)),
       depth' = depth,
       jobFiber' = jobFiber,
+      want' = want,
       inFlight' = inFlight,
       apcQueued' = apcQueued,
       currentFiber' = currentFiber,
-      switching' = switching,
-      yieldReason' = yieldReason,
       tState' = tState,
+      wakeSignalled' = wakeSignalled,
       tickerBusy' = tickerBusy,
       t3Phase' = t3Phase,
       sliceRequested' = sliceRequested,
       deadFibers' = deadFibers,
+      phase' = phase,
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
-      jobPc' = jobPc,
-      resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
-      ask' = ask,
-      limit' = limit,
-      arenaCommitted' = arenaCommitted,
+      unchangedMemoryFields,
+      ownsResource' = ownsResource,
+      holdsHostLock' = holdsHostLock,
+      stopRequested' = stopRequested,
+      stopCause' = stopCause,
+      fate' = fate,
+      hasRequest' = hasRequest,
+      outcomeCount' = outcomeCount,
+      unchangedSchedMeta,
+      obsLiveBytes' = obsLiveBytes,
+      apcFailCount' = apcFailCount,
+      redirectedSchedFiber' = redirectedSchedFiber,
+      doubleArenaRelease' = doubleArenaRelease,
+      usedAfterStop' = usedAfterStop,
+      resumedClaimed' = resumedClaimed,
+      badFiberDelete' = badFiberDelete,
+      chargedChangedWithoutLock' = chargedChangedWithoutLock,
+      unchangedWaitGhosts,
+      secondAttemptInFlight' = secondAttemptInFlight,
+      lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
+      usedExitedHandle' = usedExitedHandle,
+      tailExitsWhileWant' = tailExitsWhileWant,
+      lastAction' = ActWaitYield(j),
+    },
+  }
+
+  /// The scheduler fiber on thread `t` handles a `YieldWait` (a stop marked
+  /// before the yield is handled by `takeControl`, which abandons the job).
+  /// Under the lock it compare-and-swaps the latch `Armed -> Parked`:
+  /// - Success, `Directive::Wait { mode: Detached }`: the job becomes
+  ///   `WaitingIo`, gives its slot back, and its free arena pages are purged.
+  /// - Success, `Directive::Wait { mode: InSlot }`: the job becomes
+  ///   `WaitingInSlot` and keeps its slot.
+  /// - Failure (the latch already `Fired`: an early wake or deadline): the
+  ///   job resumes at once on `t`, inside its host call, never having
+  ///   released its slot. `mode` is ignored.
+  action takeControlWait(t: int, mode: WaitMode): bool = all {
+    t.in(THREADS),
+    mode == Detached or mode == InSlot,
+    tState.get(t) == ThreadLive,
+    threadNotSuspended(t),
+    switching.get(t),
+    yieldReason.get(t) == YieldWait,
+    depth.get(t) == 1,
+    val j = jobFiber.get(t)
+    all {
+      j != 0,
+      not(stopRequested.get(j)),
+      if (latch.get(j) == Armed) {
+        val f = if (mode == Detached) arenaFreeBytes.get(j) else 0
+        all {
+          latch' = latch.put(j, LatchParked),
+          waitMode' = waitMode.put(j, mode),
+          phase' = phase.put(j, if (mode == Detached) WaitingIo else WaitingInSlot),
+          arenaFreeBytes' = arenaFreeBytes.put(j, arenaFreeBytes.get(j) - f),
+          arenaCommitted' = arenaCommitted.put(j, arenaCommitted.get(j) - f),
+          charged' = charged.put(j, charged.get(j) - f),
+          switching' = switching.put(t, false),
+          yieldReason' = yieldReason.put(t, YieldNone),
+          currentFiber' = currentFiber.put(t, SchedFiber),
+          jobFiber' = jobFiber.put(t, 0),
+          want' = want.put(t, false),
+          sliceRequested' = sliceRequested.put(t, false),
+          jobPc' = jobPc.put(j, PcNotRunning),
+        }
+      } else all {
+        isFired(latch.get(j)),
+        latch' = latch,
+        waitMode' = waitMode.put(j, ModeNone),
+        phase' = phase,
+        arenaFreeBytes' = arenaFreeBytes,
+        arenaCommitted' = arenaCommitted,
+        charged' = charged,
+        switching' = switching.put(t, false),
+        yieldReason' = yieldReason.put(t, YieldNone),
+        currentFiber' = currentFiber,
+        jobFiber' = jobFiber,
+        want' = want,
+        sliceRequested' = sliceRequested,
+        jobPc' = jobPc.put(j, PcInHost),
+      },
+      waitSeq' = waitSeq,
+      fires' = fires,
+      waitMarked' = if (latch.get(j) == Armed) waitMarked else waitMarked.put(j, false),
+      tickerArmed' = tickerArmed,
+      depth' = depth,
+      inFlight' = inFlight,
+      apcQueued' = apcQueued,
+      tState' = tState,
+      wakeSignalled' = wakeSignalled,
+      tickerBusy' = tickerBusy,
+      t3Phase' = t3Phase,
+      deadFibers' = deadFibers,
+      ownerThread' = ownerThread,
+      liveFiber' = liveFiber,
+      resumePc' = resumePc,
+      restarts' = restarts,
+      cancelled' = cancelled,
+      finishPolicy' = finishPolicy,
+      credit' = credit,
       arenaLiveBytes' = arenaLiveBytes,
-      arenaFreeBytes' = arenaFreeBytes,
       pendingDecommit' = pendingDecommit,
       reqHostBytes' = reqHostBytes,
       runHostBytes' = runHostBytes,
       runHandles' = runHandles,
+      gateNeed' = gateNeed,
       claim' = claim,
       claimedWorkDone' = claimedWorkDone,
       arena' = arena,
       arenaReleases' = arenaReleases,
       ownsResource' = ownsResource,
       holdsHostLock' = holdsHostLock,
+      stopRequested' = stopRequested,
+      stopCause' = stopCause,
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
-      queue' = queue,
-      aged' = aged,
-      nextAge' = nextAge,
       unchangedGhosts,
-      lastAction' = ActSetBudget(b),
+      lastAction' = ActTakeControlWait({ thread: t, mode: mode }),
     },
   }
 
-  /// Cancel job `j` (Section 3.5, 4.7, 5.3):
-  /// - `Queued`: dropped immediately, request released, no answer.
-  /// - Admitted with `finishPolicy == true` (`on_cancel: Finish`): stays
-  ///   running/admitted with answer dropped, loses protection immediately, and
-  ///   runs `applyReleaseProcedure` (so a newly protected parked job can evict it!).
-  /// - Admitted with `finishPolicy == false` (`on_cancel: Stop`): marked
-  ///   `StopCancel`; if `Running`, sets `want` + arms ticker; if `Paused`/`Parked`,
-  ///   claimable immediately; runs `applyReleaseProcedure` for any newly protected job.
-  action cancel(j: int): bool = all {
+  /// Fire job `j`'s latch with `cause` (one compare-and-swap into `Fired`;
+  /// whichever of wake, deadline or stop gets there first wins):
+  /// - `Armed -> Fired`: an early fire; nothing else happens (the yield's
+  ///   own compare-and-swap will fail and the job resumes at once).
+  /// - `Parked -> Fired`: a detached waiter becomes `ReadyIo` (it still needs
+  ///   a slot); an in-slot waiter becomes `Paused` on its owner thread.
+  /// - Anything else (already fired, or no live registration): a late wake,
+  ///   a no-op.
+  action fireLatch(j: int, cause: FireCause): bool = all {
     j.in(JOBS),
-    not(cancelled.get(j)),
-    phase.get(j) == Queued or isAdmittedPhase(phase.get(j)),
-    if (phase.get(j) == Queued) all {
-      cancelled' = cancelled.put(j, true),
-      phase' = phase.put(j, Dropped),
-      queue' = queue.select(k => k != j),
-      aged' = aged.exclude(Set(j)),
-      hasRequest' = hasRequest.put(j, false),
-      reqHostBytes' = reqHostBytes.put(j, 0),
-      charged' = charged.put(j, 0),
-      fate' = fate.put(j, FateCancelled),
-      unchangedThreads,
-      ownerThread' = ownerThread,
-      liveFiber' = liveFiber,
-      jobPc' = jobPc,
-      resumePc' = resumePc,
-      age' = age,
-      restarts' = restarts,
-      finishPolicy' = finishPolicy,
-      ask' = ask,
-      limit' = limit,
+    waitSeq.get(j) > 0,
+    val l = latch.get(j)
+    val live = l == Armed or l == LatchParked
+    val ow = ownerThread.get(j)
+    val toPaused = l == LatchParked and phase.get(j) == WaitingInSlot
+    val toReady = l == LatchParked and phase.get(j) == WaitingIo
+    all {
+      latch' = if (live) latch.put(j, Fired(cause)) else latch,
+      fires' = if (live) fires.put(j, fires.get(j) + 1) else fires,
+      doubleFire' = (doubleFire or (live and fires.get(j) >= 1)),
+      lostWake' = (lostWake or (l == LatchParked and not(toPaused or toReady))),
+      phase' =
+        if (toPaused) phase.put(j, Paused)
+        else if (toReady) phase.put(j, ReadyIo)
+        else phase,
+      waitMarked' = if (toPaused) waitMarked.put(j, false) else waitMarked,
+      waitMode' = if (toPaused) waitMode.put(j, ModeNone) else waitMode,
+      wakeSignalled' =
+        if (toPaused and tState.get(ow) == ThreadAsleep) wakeSignalled.put(ow, true)
+        else wakeSignalled,
+      waitSeq' = waitSeq,
+      tickerArmed' = tickerArmed,
+      want' = want,
+      unchangedThreadsExceptWantWake,
+      unchangedRunFields,
+      charged' = charged,
       credit' = credit,
-      arenaCommitted' = arenaCommitted,
-      arenaLiveBytes' = arenaLiveBytes,
-      arenaFreeBytes' = arenaFreeBytes,
-      pendingDecommit' = pendingDecommit,
-      runHostBytes' = runHostBytes,
-      runHandles' = runHandles,
       gateNeed' = gateNeed,
       claim' = claim,
-      claimedWorkDone' = claimedWorkDone,
-      arena' = arena,
-      arenaReleases' = arenaReleases,
-      ownsResource' = ownsResource,
-      holdsHostLock' = holdsHostLock,
+      cancelled' = cancelled,
       stopRequested' = stopRequested,
       stopCause' = stopCause,
-      outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
-      budget' = budget,
-      nextAge' = nextAge,
-      tickerArmed' = tickerArmed,
-      budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
-      unchangedGhosts,
-      lastAction' = ActCancel(j),
-    } else {
-      val nextCancelled = cancelled.put(j, true)
-      val ow = ownerThread.get(j)
-      val isRun = phase.get(j) == Running
-      val stopNow = not(finishPolicy.get(j))
-      val snapPre =
-        if (stopNow) {
-          ...currentSnap,
-          stopRequested: stopRequested.put(j, true),
-          stopCause: stopCause.put(j, StopCancel),
-          want: if (isRun) want.put(ow, true) else want,
-          tickerArmed: if (isRun and tState.get(ow) == ThreadLive and jobFiber.get(ow) != 0) true else tickerArmed,
-        } else {
-          // `on_cancel: Finish`: if budget was already shrunk and this job is
-          // now cancelled Finish while a live job was evicted, mark it too.
-          if (budgetShrunkSinceGrant and not(stopRequested.get(j)))
-            markOneVictim(currentSnap, j, nextCancelled, finishPolicy, ownerThread, tState, jobFiber)
-          else currentSnap
-        }
-      val snapPost = applyReleaseProcedure(
-        snapPre, budget, nextCancelled, finishPolicy, claim, age, ask, limit, ownerThread, tState, jobFiber
-      )
-      all {
-        cancelled' = nextCancelled,
-        phase' = snapPost.phase,
-        charged' = snapPost.charged,
-        credit' = snapPost.credit,
-        gateNeed' = snapPost.gateNeed,
-        stopRequested' = snapPost.stopRequested,
-        stopCause' = snapPost.stopCause,
-        want' = snapPost.want,
-        wakeSignalled' = snapPost.wakeSignalled,
-        tickerArmed' = snapPost.tickerArmed,
-        budgetShrunkSinceGrant' = snapPost.budgetShrunkSinceGrant,
-        depth' = depth,
-        jobFiber' = jobFiber,
-        inFlight' = inFlight,
-        apcQueued' = apcQueued,
-        currentFiber' = currentFiber,
-        switching' = switching,
-        yieldReason' = yieldReason,
-        tState' = tState,
-        tickerBusy' = tickerBusy,
-        t3Phase' = t3Phase,
-        sliceRequested' = sliceRequested,
-        deadFibers' = deadFibers,
-        ownerThread' = ownerThread,
-        liveFiber' = liveFiber,
-        jobPc' = jobPc,
-        resumePc' = resumePc,
-        age' = age,
-        restarts' = restarts,
-        finishPolicy' = finishPolicy,
-        ask' = ask,
-        limit' = limit,
-        arenaCommitted' = arenaCommitted,
-        arenaLiveBytes' = arenaLiveBytes,
-        arenaFreeBytes' = arenaFreeBytes,
-        pendingDecommit' = pendingDecommit,
-        reqHostBytes' = reqHostBytes,
-        runHostBytes' = runHostBytes,
-        runHandles' = runHandles,
-        claim' = claim,
-        claimedWorkDone' = claimedWorkDone,
-        arena' = arena,
-        arenaReleases' = arenaReleases,
-        ownsResource' = ownsResource,
-        holdsHostLock' = holdsHostLock,
-        fate' = fate,
-        hasRequest' = hasRequest,
-        outcomeCount' = outcomeCount,
-        bypassed' = bypassed,
-        budget' = budget,
-        queue' = queue,
-        aged' = aged,
-        nextAge' = nextAge,
-        unchangedGhosts,
-        lastAction' = ActCancel(j),
-      }
+      resumedWithoutSlot' = resumedWithoutSlot,
+      waitingResumedAfterStop' = waitingResumedAfterStop,
+      unchangedGhostsExceptWait,
     },
   }
 
-  /// Deadline expiry for job `j` (Section 5.4, including the 10-min backstop
-  /// for cancelled `Finish` jobs):
-  /// - `Queued`: dropped immediately, request released, delivers `Timeout` once.
-  /// - Admitted: marked `StopTimeout`; if `Running`, sets `want` + arms ticker;
-  ///   if `Paused`/`Parked`, claimable immediately; runs `applyReleaseProcedure`.
-  action timeout(j: int): bool = all {
+  /// The awaited I/O completed (`WakeCause::Ready`).
+  action wake(j: int): bool = all {
+    fireLatch(j, FireReady),
+    lastAction' = ActWake(j),
+  }
+
+  /// The wait's deadline passed (`WakeCause::Deadline`).
+  action deadlineFires(j: int): bool = all {
+    fireLatch(j, FireDeadline),
+    lastAction' = ActDeadlineFires(j),
+  }
+
+  /// `Directive::Resume { job }`: a woken detached job needs a slot again.
+  /// Under the lock the scheduler gives it one; it becomes `Paused` on its
+  /// owner thread (the fiber is pinned there) and `switchIn` resumes it.
+  action schedResume(t: int, j: int): bool = all {
+    t.in(THREADS),
     j.in(JOBS),
-    phase.get(j) == Queued or (isAdmittedPhase(phase.get(j)) and not(stopRequested.get(j))),
-    if (phase.get(j) == Queued) all {
-      phase' = phase.put(j, Dropped),
-      queue' = queue.select(k => k != j),
-      aged' = aged.exclude(Set(j)),
-      hasRequest' = hasRequest.put(j, false),
-      reqHostBytes' = reqHostBytes.put(j, 0),
-      charged' = charged.put(j, 0),
-      fate' = fate.put(j, FateTimeout),
-      outcomeCount' = if (cancelled.get(j)) outcomeCount else outcomeCount.put(j, outcomeCount.get(j) + 1),
+    phase.get(j) == ReadyIo,
+    ownerThread.get(j) == t,
+    claim.get(j) == ClaimNone,
+    not(stopRequested.get(j)),
+    slotFree,
+    phase' = phase.put(j, Paused),
+    waitMarked' = waitMarked.put(j, false),
+    waitMode' = waitMode.put(j, ModeNone),
+    latch' = latch,
+    waitSeq' = waitSeq,
+    fires' = fires,
+    resumedWithoutSlot' = (resumedWithoutSlot or not(slotFree)),
+    waitingResumedAfterStop' =
+      (waitingResumedAfterStop or stopRequested.get(j) or latch.get(j) == Fired(FireStop)),
+    lostWake' = lostWake,
+    doubleFire' = doubleFire,
+    wakeSignalled' = if (tState.get(t) == ThreadAsleep) wakeSignalled.put(t, true) else wakeSignalled,
+    want' = want,
+    tickerArmed' = tickerArmed,
+    unchangedThreadsExceptWantWake,
+    unchangedRunFields,
+    charged' = charged,
+    credit' = credit,
+    gateNeed' = gateNeed,
+    claim' = claim,
+    cancelled' = cancelled,
+    stopRequested' = stopRequested,
+    stopCause' = stopCause,
+    unchangedGhostsExceptWait,
+    lastAction' = ActSchedResume({ thread: t, job: j }),
+  }
+
+  /// Stop a waiting or ready job (`WaitingIo`, `ReadyIo`, `WaitingInSlot`):
+  /// the stopper fires a parked latch with `FireStop`, marks the stop, and
+  /// claims the job for the reaper, all in constant work under the lock. It
+  /// touches neither the arena nor the owner thread; the fiber is never
+  /// resumed. A later wake finds the latch fired and is a no-op.
+  action stopWaiter(j: int, cause: StopCause): bool = all {
+    j.in(JOBS),
+    cause.in(STOP_CAUSES),
+    phase.get(j) == WaitingIo or phase.get(j) == ReadyIo or phase.get(j) == WaitingInSlot,
+    claim.get(j) == ClaimNone,
+    not(stopRequested.get(j)),
+    val parked = latch.get(j) == LatchParked
+    all {
+      latch' = if (parked) latch.put(j, Fired(FireStop)) else latch,
+      fires' = if (parked) fires.put(j, fires.get(j) + 1) else fires,
+      doubleFire' = (doubleFire or (parked and fires.get(j) >= 1)),
+      claim' = claim.put(j, ClaimedReap(REAPER)),
+      stopRequested' = stopRequested.put(j, true),
+      stopCause' = stopCause.put(j, cause),
+      cancelled' = if (cause == StopCancel) cancelled.put(j, true) else cancelled,
+      waitSeq' = waitSeq,
+      waitMarked' = waitMarked,
+      waitMode' = waitMode,
+      tickerArmed' = tickerArmed,
+      lostWake' = lostWake,
+      resumedWithoutSlot' = resumedWithoutSlot,
+      waitingResumedAfterStop' = waitingResumedAfterStop,
+      want' = want,
+      wakeSignalled' = wakeSignalled,
+      unchangedThreadsExceptWantWake,
+      unchangedRunFields,
+      phase' = phase,
+      charged' = charged,
+      credit' = credit,
+      gateNeed' = gateNeed,
+      unchangedGhostsExceptWait,
+      lastAction' = ActStopWaiter({ job: j, cause: cause }),
+    },
+  }
+
+  /// The reaper takes a claim handed over by `stopWaiter`: it drops the run's
+  /// host possessions, releases the arena wholesale (subtracting its live
+  /// bytes from `obsLiveBytes`), deletes the never-again-current fiber
+  /// itself, and under the lock re-queues (eviction) or abandons the job.
+  /// Neither the owner thread nor the UI thread does any of this work.
+  action reaperReap(j: int): bool = all {
+    j.in(JOBS),
+    claim.get(j) == ClaimedReap(REAPER),
+    arena.get(j) == ArenaLive,
+    val ow = ownerThread.get(j)
+    val sc = stopCause.get(j)
+    val liveB = arenaLiveBytes.get(j)
+    val isEvict = sc == StopEvict and not(isCancelledFinish(j))
+    val deliversTimeout = not(isEvict) and sc == StopTimeout and not(cancelled.get(j))
+    all {
+      arena' = arena.put(j, ArenaReleased),
+      arenaReleases' = arenaReleases.put(j, arenaReleases.get(j) + 1),
+      doubleArenaRelease' = (doubleArenaRelease or arenaReleases.get(j) >= 1),
+      obsLiveBytes' = obsLiveBytes - liveB,
+      arenaLiveBytes' = arenaLiveBytes.put(j, 0),
+      arenaFreeBytes' = arenaFreeBytes.put(j, 0),
+      arenaCommitted' = arenaCommitted.put(j, 0),
+      credit' = credit.put(j, 0),
+      runHostBytes' = runHostBytes.put(j, 0),
+      runHandles' = runHandles.put(j, 0),
+      pendingDecommit' = pendingDecommit.put(j, 0),
+      gateNeed' = gateNeed.put(j, 0),
+      charged' = charged.put(j, if (isEvict) reqHostBytes.get(j) else 0),
+      phase' = phase.put(j, if (isEvict) Queued else Abandoned),
+      reqHostBytes' = if (isEvict) reqHostBytes else reqHostBytes.put(j, 0),
+      hasRequest' = if (isEvict) hasRequest else hasRequest.put(j, false),
+      fate' =
+        if (isEvict) fate
+        else if (deliversTimeout) fate.put(j, FateTimeout)
+        else fate.put(j, FateCancelled),
+      outcomeCount' = if (deliversTimeout) outcomeCount.put(j, outcomeCount.get(j) + 1) else outcomeCount,
+      restarts' = if (isEvict) restarts.put(j, restarts.get(j) + 1) else restarts,
+      claim' = claim.put(j, ClaimNone),
+      claimedWorkDone' = claimedWorkDone.put(j, false),
+      stopRequested' = stopRequested.put(j, false),
+      stopCause' = stopCause.put(j, StopNone),
+      // DeleteFiber on a fiber that is current on no thread.
+      liveFiber' = liveFiber.put(j, 0),
+      ownerThread' = ownerThread.put(j, 0),
+      jobPc' = jobPc.put(j, PcNone),
+      badFiberDelete' = (badFiberDelete or THREADS.exists(t => currentFiber.get(t) == JobFiber(j))),
+      latch' = latch.put(j, LatchNone),
+      waitMarked' = waitMarked.put(j, false),
+      waitMode' = waitMode.put(j, ModeNone),
+      waitSeq' = waitSeq,
+      fires' = fires,
+      tickerArmed' = tickerArmed,
       unchangedThreads,
-      ownerThread' = ownerThread,
-      liveFiber' = liveFiber,
-      jobPc' = jobPc,
       resumePc' = resumePc,
-      age' = age,
-      restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
-      ask' = ask,
-      limit' = limit,
-      credit' = credit,
-      arenaCommitted' = arenaCommitted,
-      arenaLiveBytes' = arenaLiveBytes,
-      arenaFreeBytes' = arenaFreeBytes,
-      pendingDecommit' = pendingDecommit,
-      runHostBytes' = runHostBytes,
-      runHandles' = runHandles,
-      gateNeed' = gateNeed,
-      claim' = claim,
-      claimedWorkDone' = claimedWorkDone,
-      arena' = arena,
-      arenaReleases' = arenaReleases,
       ownsResource' = ownsResource,
       holdsHostLock' = holdsHostLock,
-      stopRequested' = stopRequested,
-      stopCause' = stopCause,
-      bypassed' = bypassed,
-      budget' = budget,
-      nextAge' = nextAge,
-      tickerArmed' = tickerArmed,
-      budgetShrunkSinceGrant' = budgetShrunkSinceGrant,
-      unchangedGhosts,
-      lastAction' = ActTimeout(j),
-    } else {
-      val ow = ownerThread.get(j)
-      val isRun = phase.get(j) == Running
-      val snapPre = {
-        ...currentSnap,
-        stopRequested: stopRequested.put(j, true),
-        stopCause: stopCause.put(j, StopTimeout),
-        want: if (isRun) want.put(ow, true) else want,
-        tickerArmed: if (isRun and tState.get(ow) == ThreadLive and jobFiber.get(ow) != 0) true else tickerArmed,
-      }
-      val snapPost = applyReleaseProcedure(
-        snapPre, budget, cancelled, finishPolicy, claim, age, ask, limit, ownerThread, tState, jobFiber
-      )
-      all {
-        phase' = snapPost.phase,
-        charged' = snapPost.charged,
-        credit' = snapPost.credit,
-        gateNeed' = snapPost.gateNeed,
-        stopRequested' = snapPost.stopRequested,
-        stopCause' = snapPost.stopCause,
-        want' = snapPost.want,
-        wakeSignalled' = snapPost.wakeSignalled,
-        tickerArmed' = snapPost.tickerArmed,
-        budgetShrunkSinceGrant' = snapPost.budgetShrunkSinceGrant,
-        depth' = depth,
-        jobFiber' = jobFiber,
-        inFlight' = inFlight,
-        apcQueued' = apcQueued,
-        currentFiber' = currentFiber,
-        switching' = switching,
-        yieldReason' = yieldReason,
-        tState' = tState,
-        tickerBusy' = tickerBusy,
-        t3Phase' = t3Phase,
-        sliceRequested' = sliceRequested,
-        deadFibers' = deadFibers,
-        ownerThread' = ownerThread,
-        liveFiber' = liveFiber,
-        jobPc' = jobPc,
-        resumePc' = resumePc,
-        age' = age,
-        restarts' = restarts,
-        cancelled' = cancelled,
-        finishPolicy' = finishPolicy,
-        ask' = ask,
-        limit' = limit,
-        arenaCommitted' = arenaCommitted,
-        arenaLiveBytes' = arenaLiveBytes,
-        arenaFreeBytes' = arenaFreeBytes,
-        pendingDecommit' = pendingDecommit,
-        reqHostBytes' = reqHostBytes,
-        runHostBytes' = runHostBytes,
-        runHandles' = runHandles,
-        claim' = claim,
-        claimedWorkDone' = claimedWorkDone,
-        arena' = arena,
-        arenaReleases' = arenaReleases,
-        ownsResource' = ownsResource,
-        holdsHostLock' = holdsHostLock,
-        fate' = fate,
-        hasRequest' = hasRequest,
-        outcomeCount' = outcomeCount,
-        bypassed' = bypassed,
-        budget' = budget,
-        queue' = queue,
-        aged' = aged,
-        nextAge' = nextAge,
-        unchangedGhosts,
-        lastAction' = ActTimeout(j),
-      }
+      apcFailCount' = apcFailCount,
+      unsafeSwitch' = unsafeSwitch,
+      redirectedSchedFiber' = redirectedSchedFiber,
+      switchWhileSwitching' = switchWhileSwitching,
+      switchAtWrongDepth' = switchAtWrongDepth,
+      usedAfterStop' = usedAfterStop,
+      resumedClaimed' = resumedClaimed,
+      chargedChangedWithoutLock' = chargedChangedWithoutLock,
+      unchangedWaitGhosts,
+      secondAttemptInFlight' = secondAttemptInFlight,
+      lateDeliveryChangedPhase' = lateDeliveryChangedPhase,
+      usedExitedHandle' = usedExitedHandle,
+      tailExitsWhileWant' = tailExitsWhileWant,
+      lastAction' = ActReaperReap(j),
     },
   }
-
   /// `roc_crashed` on a worker job (Section 4.4, 4.8): drops locals, raises
   /// `depth = 1` if called from Roc, and initiates abandon switch (`YieldCrash`).
   action crash(j: int): bool = all {
@@ -3950,7 +3702,6 @@ module worker_preempt {
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -3962,7 +3713,6 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActCrash(j),
@@ -3999,7 +3749,6 @@ module worker_preempt {
       ownerThread' = ownerThread,
       liveFiber' = liveFiber,
       resumePc' = resumePc,
-      age' = age,
       restarts' = restarts,
       cancelled' = cancelled,
       finishPolicy' = finishPolicy,
@@ -4011,14 +3760,13 @@ module worker_preempt {
       fate' = fate,
       hasRequest' = hasRequest,
       outcomeCount' = outcomeCount,
-      bypassed' = bypassed,
       unchangedSchedMeta,
       unchangedGhosts,
       lastAction' = ActFinish(j),
     },
   }
 
-  // --- 4g. Subsystem-Grouped Top-Level Step Relation -----------------------
+  // --- 4h. Subsystem-Grouped Top-Level Step Relation -----------------------
 
   action hostAndAllocStep: bool = any {
     { nondet j = JOBS.oneOf(); nondet owns = Set(false, true).oneOf(); enterHost(j, owns) },
@@ -4037,7 +3785,7 @@ module worker_preempt {
     { nondet j = JOBS.oneOf(); nondet g = GATE_ASKS.oneOf(); gateReserve(j, g) },
     { nondet j = JOBS.oneOf(); gateGrant(j) },
     { nondet j = JOBS.oneOf(); gateFail(j) },
-    { nondet j = JOBS.oneOf(); evictForProtected(j) },
+    { nondet j = JOBS.oneOf(); gateStop(j) },
     { nondet j = JOBS.oneOf(); gatePark(j) },
     {
       nondet c = THREADS.union(Set(0)).oneOf()
@@ -4065,7 +3813,12 @@ module worker_preempt {
   }
 
   action schedulerStep: bool = any {
-    { nondet t = THREADS.oneOf(); admit(t) },
+    { nondet t = THREADS.oneOf(); nondet j = JOBS.oneOf(); schedStart(t, j) },
+    { nondet j = JOBS.oneOf(); schedGrantParked(j) },
+    { nondet j = JOBS.oneOf(); nondet c = STOP_CAUSES.oneOf(); schedStopRunning(j, c) },
+    { nondet j = JOBS.oneOf(); nondet c = STOP_CAUSES.oneOf(); schedClaim(j, c) },
+    { nondet t = THREADS.oneOf(); schedPreempt(t) },
+    { nondet t = THREADS.oneOf(); nondet j = JOBS.oneOf(); schedResume(t, j) },
     { nondet t = THREADS.oneOf(); takeControl(t) },
     { nondet t = THREADS.oneOf(); deleteFiber(t) },
     { nondet t = THREADS.oneOf(); nondet j = JOBS.oneOf(); switchIn(t, j) },
@@ -4079,17 +3832,23 @@ module worker_preempt {
   action endingAndEnvStep: bool = any {
     {
       nondet j = JOBS.oneOf()
-      nondet a = ASKS.oneOf()
-      nondet lim = LIMITS.oneOf()
       nondet fp = Set(false, true).oneOf()
-      submitRequest(j, a, lim, fp)
+      submitRequest(j, fp)
     },
-    { nondet b = BUDGETS.oneOf(); setBudget(b) },
     { nondet j = JOBS.oneOf(); cancel(j) },
     { nondet j = JOBS.oneOf(); timeout(j) },
     { nondet j = JOBS.oneOf(); crash(j) },
     { nondet j = JOBS.oneOf(); finish(j) },
-    ageTick,
+  }
+
+  action waitStep: bool = any {
+    { nondet j = JOBS.oneOf(); registerWait(j) },
+    { nondet j = JOBS.oneOf(); waitYield(j) },
+    { nondet t = THREADS.oneOf(); nondet m = Set(Detached, InSlot).oneOf(); takeControlWait(t, m) },
+    { nondet j = JOBS.oneOf(); wake(j) },
+    { nondet j = JOBS.oneOf(); deadlineFires(j) },
+    { nondet j = JOBS.oneOf(); nondet c = STOP_CAUSES.oneOf(); stopWaiter(j, c) },
+    { nondet j = JOBS.oneOf(); reaperReap(j) },
   }
 
   action step: bool = any {
@@ -4098,6 +3857,7 @@ module worker_preempt {
     clockAndT3Step,
     schedulerStep,
     endingAndEnvStep,
+    waitStep,
   }
 
   // =========================================================================
@@ -4113,6 +3873,15 @@ module worker_preempt {
     JOBS.forall(j =>
       (phase.get(j) == Running and switching.get(ownerThread.get(j)))
         implies not(holdsHostLock.get(j))
+    ),
+    // A wait yield happens only after `registerWait` marked the run.
+    THREADS.forall(t =>
+      (switching.get(t) and yieldReason.get(t) == YieldWait) implies (
+        jobFiber.get(t) != 0
+        and waitMarked.get(jobFiber.get(t))
+        and latch.get(jobFiber.get(t)) != LatchNone
+        and depth.get(t) == 1
+      )
     ),
   }
 
@@ -4145,6 +3914,11 @@ module worker_preempt {
     ),
     JOBS.forall(j =>
       (jobPc.get(j) != PcInHost) implies not(ownsResource.get(j))
+    ),
+    // Nothing owned from `registerWait` through the wait yield and the wait.
+    JOBS.forall(j =>
+      (jobPc.get(j) == PcAtWait or latch.get(j) == Armed or latch.get(j) == LatchParked)
+        implies (not(ownsResource.get(j)) and not(holdsHostLock.get(j)))
     ),
   }
 
@@ -4187,7 +3961,10 @@ module worker_preempt {
     not(resumedClaimed),
     not(badFiberDelete),
     JOBS.forall(j =>
-      claim.get(j) != ClaimNone implies (phase.get(j) == Paused or phase.get(j) == Parked)
+      claim.get(j) != ClaimNone implies (
+        phase.get(j) == Paused or phase.get(j) == Parked
+        or (claim.get(j) == ClaimedReap(REAPER) and isAdmittedPhase(phase.get(j)))
+      )
     ),
     JOBS.forall(j =>
       phase.get(j) == Running implies (claim.get(j) == ClaimNone and arena.get(j) == ArenaLive)
@@ -4207,52 +3984,8 @@ module worker_preempt {
       )
     ),
     JOBS.forall(j =>
-      (phase.get(j) == Queued and restarts.get(j) > 0) implies j.in(aged)
-    ),
-    JOBS.forall(j =>
       (phase.get(j) == Finished or phase.get(j) == Abandoned or phase.get(j) == Dropped)
         implies not(hasRequest.get(j))
-    ),
-  }
-
-  /// Invariant 7: Invariant B of Section 5.3 exact, with `charged` changing
-  /// only under the scheduler lock and never exceeding `memory_limit`.
-  val invBudgetB: bool = and {
-    not(chargedChangedWithoutLock),
-    not(grantedWhileShrunk),
-    (admittedJobs.size() > 1 and not(budgetShrunkSinceGrant)) implies (totalHold <= budget),
-    admittedJobs.forall(j =>
-      charged.get(j) ==
-        arenaCommitted.get(j) + pendingDecommit.get(j) + credit.get(j) + reqHostBytes.get(j) + runHostBytes.get(j)
-    ),
-    admittedJobs.forall(j => charged.get(j) <= limit.get(j)),
-    admittedJobs.forall(j => hold(j) == max2(ask.get(j), charged.get(j))),
-    JOBS.forall(j => phase.get(j) == Queued implies charged.get(j) == reqHostBytes.get(j)),
-  }
-
-  /// Invariant 8: Protected job is never evicted and is parked only while a
-  /// stop of another admitted job is pending; a lone unstopped job is never parked.
-  val invProtectedProgress: bool = and {
-    protectedJob != 0 implies stopCause.get(protectedJob) != StopEvict,
-    (protectedJob != 0 and phase.get(protectedJob) == Parked) implies (
-      admittedJobs.size() > 1
-      and admittedJobs.exclude(Set(protectedJob)).exists(v => stopRequested.get(v))
-    ),
-    (admittedJobs.size() == 1) implies admittedJobs.forall(j =>
-      not(stopRequested.get(j)) implies phase.get(j) != Parked
-    ),
-  }
-
-  /// Invariant 9: A cancelled `Finish` job is never protected and is never
-  /// passed over as a victim in favour of a live job.
-  val invCancelledFinishNeverProtected: bool = and {
-    not(passedOverCancelledFinish),
-    protectedJob != 0 implies not(isCancelledFinish(protectedJob)),
-    admittedJobs.forall(v =>
-      (not(isCancelledFinish(v)) and stopCause.get(v) == StopEvict) implies
-        admittedJobs.forall(cf =>
-          isCancelledFinish(cf) implies stopRequested.get(cf)
-        )
     ),
   }
 
@@ -4323,20 +4056,83 @@ module worker_preempt {
   /// - No tail exit misses an active `want` (`tailExitsWhileWant == 0`).
   /// - No lost wakeup on sleeping threads with dead fibers, runnable paused jobs,
   ///   or `want` set.
-  /// - Bounded overtaking (`bypassed <= AGING_BYPASSES`).
-  /// - No deadlock: empty admitted pool can always admit the head of `queue`.
-  /// - Queue places agree with `Queued` phase and have no duplicates.
   val invProgressSafety: bool = and {
     tailExitsWhileWant == 0,
     THREADS.forall(t =>
       (tState.get(t) == ThreadAsleep and (deadFibers.get(t) > 0 or hasRunnablePausedOn(t) or want.get(t)))
         implies wakeSignalled.get(t)
     ),
-    queue.indices().forall(i => bypassed.get(queue[i]) <= AGING_BYPASSES),
-    (queue.length() > 0 and admittedJobs.size() == 0) implies pickIndex >= 0,
-    JOBS.forall(j => (phase.get(j) == Queued) == queue.indices().exists(i => queue[i] == j)),
-    queue.indices().forall(i => queue.indices().forall(k => i == k or queue[i] != queue[k])),
-    aged.forall(j => phase.get(j) == Queued),
+  }
+
+  /// Wait 1: no lost wake. A parked latch always has a waiter to wake, and a
+  /// waiter whose latch fired has been moved on (or claimed by the reaper).
+  val invNoLostWake: bool = and {
+    not(lostWake),
+    JOBS.forall(j =>
+      latch.get(j) == LatchParked implies (phase.get(j) == WaitingIo or phase.get(j) == WaitingInSlot)
+    ),
+    JOBS.forall(j =>
+      (phase.get(j) == WaitingIo or phase.get(j) == WaitingInSlot) implies (
+        latch.get(j) == LatchParked
+        or (claim.get(j) == ClaimedReap(REAPER) and latch.get(j) == Fired(FireStop))
+      )
+    ),
+    JOBS.forall(j => phase.get(j) == ReadyIo implies isFired(latch.get(j))),
+  }
+
+  /// Wait 2: each registration's latch fires at most once.
+  val invOneWakePerRegistration: bool = and {
+    not(doubleFire),
+    JOBS.forall(j => fires.get(j) >= 0 and fires.get(j) <= 1),
+    JOBS.forall(j => isFired(latch.get(j)) implies fires.get(j) == 1),
+    JOBS.forall(j => (latch.get(j) == Armed or latch.get(j) == LatchParked) implies fires.get(j) == 0),
+  }
+
+  /// Wait 3: no job resumes without a slot; slots never exceed `MAX_SLOTS`.
+  val invNoResumeWithoutSlot: bool = and {
+    not(resumedWithoutSlot),
+    slotsUsed <= MAX_SLOTS,
+  }
+
+  /// Wait 4: a detached waiter holds no slot, is current on no thread, and
+  /// keeps no free arena pages (purged at the detach).
+  val invDetachedHoldsNoSlot: bool = and {
+    JOBS.forall(j =>
+      isDetachedPhase(phase.get(j)) implies (
+        not(holdsSlotPhase(phase.get(j)))
+        and waitMode.get(j) == Detached
+        and waitMarked.get(j)
+        and arenaFreeBytes.get(j) == 0
+        and THREADS.forall(t => jobFiber.get(t) != j and currentFiber.get(t) != JobFiber(j))
+        and liveFiber.get(j) == ownerThread.get(j)
+      )
+    ),
+    JOBS.forall(j =>
+      phase.get(j) == WaitingInSlot implies (
+        waitMode.get(j) == InSlot
+        and THREADS.forall(t => jobFiber.get(t) != j and currentFiber.get(t) != JobFiber(j))
+      )
+    ),
+  }
+
+  /// Wait 5: a stopped waiter is claimed for the reaper, its latch has fired,
+  /// it is never resumed, and nothing of it is on its owner thread.
+  val invWaitStopClaimSafe: bool = and {
+    not(waitingResumedAfterStop),
+    JOBS.forall(j =>
+      ((phase.get(j) == WaitingIo or phase.get(j) == ReadyIo or phase.get(j) == WaitingInSlot)
+        and stopRequested.get(j)) implies claim.get(j) == ClaimedReap(REAPER)
+    ),
+    JOBS.forall(j =>
+      claim.get(j) == ClaimedReap(REAPER) implies (
+        (phase.get(j) == WaitingIo or phase.get(j) == ReadyIo or phase.get(j) == WaitingInSlot)
+        and stopRequested.get(j)
+        and isFired(latch.get(j))
+        and arena.get(j) == ArenaLive
+        and liveFiber.get(j) != 0
+        and THREADS.forall(t => jobFiber.get(t) != j and currentFiber.get(t) != JobFiber(j))
+      )
+    ),
   }
 
   /// Top-level conjunction of all safety & progress-safety invariants.
@@ -4347,13 +4143,15 @@ module worker_preempt {
     invArenaReleaseAndObs,
     invNoUseAfterStopAndClaimSafe,
     invAtMostOneOutcome,
-    invBudgetB,
-    invProtectedProgress,
-    invCancelledFinishNeverProtected,
     invOneAttemptInFlight,
     invNoLeakOnExit,
     invThreadLifetimeSafe,
     invProgressSafety,
+    invNoLostWake,
+    invOneWakePerRegistration,
+    invNoResumeWithoutSlot,
+    invDetachedHoldsNoSlot,
+    invWaitStopClaimSafe,
   }
 
   // =========================================================================
@@ -4361,15 +4159,15 @@ module worker_preempt {
   // =========================================================================
 
   /// Pure non-allocating Roc loop stopped promptly via clock APC path:
-  /// cancel -> tickerAttemptApc -> apcSwitch -> takeControl -> deleteFiber.
+  /// schedStopRunning -> tickerAttemptApc -> apcSwitch -> takeControl -> deleteFiber.
   run clockPreemptPureLoopApcTest =
     init
-      .then(submitRequest(1, 1, UNLIMITED, false))
-      .then(admit(1))
+      .then(submitRequest(1, false))
+      .then(schedStart(1, 1))
       .then(lowerDepth(1))
       .then(recheckWant(1))
       .expect(jobPc.get(1) == PcInRoc and depth.get(1) == 0 and allInvariants)
-      .then(cancel(1))
+      .then(schedStopRunning(1, StopCancel))
       .expect(want.get(1) and tickerArmed and stopRequested.get(1) and allInvariants)
       .then(tickerAttemptApc(1))
       .expect(inFlight.get(1) and apcQueued.get(1) and allInvariants)
@@ -4396,14 +4194,14 @@ module worker_preempt {
   /// changing no phase and clearing `inFlight`.
   run enterRocLowerThenRecheckAndLateApcTest =
     init
-      .then(submitRequest(1, 1, UNLIMITED, false))
-      .then(admit(1))
+      .then(submitRequest(1, false))
+      .then(schedStart(1, 1))
       .then(lowerDepth(1))
       .then(recheckWant(1))
       .then(enterHost(1, true))
       .expect(depth.get(1) == 1 and ownsResource.get(1) and allInvariants)
-      // Cancel arrives while inside host call -> APC refused because depth == 1.
-      .then(cancel(1))
+      // Stop arrives while inside host call -> APC refused because depth == 1.
+      .then(schedStopRunning(1, StopCancel))
       .then(tickerAttemptApc(1))
       .then(refuseApc(1, true))
       .expect(not(inFlight.get(1)) and want.get(1) and tickerArmed and allInvariants)
@@ -4427,15 +4225,14 @@ module worker_preempt {
   /// Tier-3 suspend/inspect/redirect + lock-free thread-exit handshake:
   /// 1) Pure loop preempted by Tier 3 (`t3MarkBusy` -> `t3Suspend` ->
   ///    `t3InspectRedirect` -> `t3Resume` -> `t3TrampolineSwitch` -> `takeControl`).
-  /// 2) Thread 2 begins exit while ticker marked busy -> ticker sees `ThreadExiting`
-  ///    and clears `tickerBusy` without suspending -> `threadFinishExit` succeeds!
+  /// 2) Thread 2 (owning no fibers) exits through the handshake and respawns.
   run tier3SuspendRedirectAndExitHandshakeTest =
     init
-      .then(submitRequest(1, 1, UNLIMITED, false))
-      .then(admit(1))
+      .then(submitRequest(1, false))
+      .then(schedStart(1, 1))
       .then(lowerDepth(1))
       .then(recheckWant(1))
-      .then(timeout(1))
+      .then(schedStopRunning(1, StopTimeout))
       .then(t3MarkBusy(1))
       .then(t3Suspend(1))
       .then(t3InspectRedirect(1, true))
@@ -4451,7 +4248,6 @@ module worker_preempt {
         and allInvariants
       )
       .then(deleteFiber(1))
-      // Now test thread exit handshake on Thread 2 (owns no fibers).
       .then(threadStartExit(2))
       .expect(tState.get(2) == ThreadExiting and allInvariants)
       .then(threadFinishExit(2))
@@ -4460,20 +4256,14 @@ module worker_preempt {
       .expect(tState.get(2) == ThreadLive and allInvariants)
 
   /// Cross-thread claim stops a parked job pinned to a busy owner thread:
-  /// Thread 1 runs Job 1 (oldest, protected). Thread 2 owns Job 2 (Parked, hold 2)
-  /// AND runs Job 3 (ask 1) in a pure Roc loop. Job 1 requests +2 at the gate
-  /// (needs 3 + 2 + 1 = 6 > 4): Job 3 (youngest) and Job 2 are marked; Thread 1
-  /// claims, reaps, and finalises Job 2 immediately WITHOUT waiting for Thread 2!
-  /// Then Thread 2 is interrupted via clock APC to evict Job 3 and delete dead fibers.
+  /// Thread 2 owns Job 2 (Parked) AND runs Job 3 in a pure Roc loop. The
+  /// scheduler claims Job 2 for eviction; Thread 1 claims, reaps and finalises
+  /// it WITHOUT waiting for Thread 2. Then Job 3 is stopped through a clock
+  /// APC and Thread 2 deletes both dead fibers.
   run claimStopsParkedJobOnBusyOwnerTest =
     init
-      .then(submitRequest(1, 1, UNLIMITED, false))
-      .then(admit(1))
-      .then(lowerDepth(1))
-      .then(recheckWant(1))
-      // Job 2 admitted on Thread 2 with ask=2, gets +1 credit (charged=2), then asks +2 (1+4=5>4) -> parks.
-      .then(submitRequest(2, 2, UNLIMITED, false))
-      .then(admit(2))
+      .then(submitRequest(2, false))
+      .then(schedStart(2, 2))
       .then(lowerDepth(2))
       .then(recheckWant(2))
       .then(enterHost(2, false))
@@ -4484,35 +4274,25 @@ module worker_preempt {
       .then(gatePark(2))
       .then(takeControl(2))
       .expect(phase.get(2) == Parked and allInvariants)
-      // Job 3 admitted on Thread 2 with ask=1 (totalHold = 1+2+1 = 4 <= 4) and loops in Roc!
-      .then(submitRequest(3, 1, UNLIMITED, false))
-      .then(admit(2))
+      .then(submitRequest(3, false))
+      .then(schedStart(2, 3))
       .then(lowerDepth(2))
       .then(recheckWant(2))
       .expect(phase.get(3) == Running and phase.get(2) == Parked and ownerThread.get(2) == 2 and allInvariants)
-      // Job 1 (protected!) enters host and asks +2 at gate -> needs 3 beside 2+1!
-      .then(enterHost(1, false))
-      .then(dropLocals(1))
-      .then(gateReserve(1, 2))
-      // Evicts youngest (Job 3, Running on Thread 2) and then Job 2 (Parked on Thread 2)!
-      .then(evictForProtected(1))
-      .expect(stopRequested.get(3) and want.get(2) and allInvariants)
-      .then(evictForProtected(1))
-      .expect(stopRequested.get(2) and allInvariants)
-      // Thread 1 claims, reaps, and finalises Job 2 WITHOUT waiting for Thread 2!
+      .then(schedClaim(2, StopEvict))
       .then(claimJob(1, 2, true))
       .then(reapClaimed(2))
       .then(finaliseClaim(2))
       .expect(
         phase.get(2) == Queued
         and restarts.get(2) == 1
+        and hasRequest.get(2)
+        and outcomeCount.get(2) == 0
         and deadFibers.get(2) == 1
+        and want.get(2)
         and allInvariants
       )
-      // Now totalHold is 1 (Job 1) + 1 (Job 3) = 2; Job 1 asking +2 -> 3 + 1 = 4 <= 4 -> GRANTS!
-      .then(gateGrant(1))
-      .expect(charged.get(1) == 3 and credit.get(1) == 2 and allInvariants)
-      // Thread 2 is interrupted via APC to evict Job 3 and delete its dead fibers.
+      .then(schedStopRunning(3, StopEvict))
       .then(tickerAttemptApc(2))
       .then(apcSwitch(2))
       .then(takeControl(2))
@@ -4521,147 +4301,12 @@ module worker_preempt {
       .then(deleteFiber(2))
       .expect(deadFibers.get(2) == 0 and allInvariants)
 
-  /// Cancelled `Finish` job is never protected and is ALWAYS evicted/abandoned
-  /// before any live younger job (Invariant 9).
-  run cancelledFinishVictimOrderingTest =
-    init
-      // Job 1 (oldest, age 1) has on_cancel: Finish and ask=2!
-      .then(submitRequest(1, 2, UNLIMITED, true))
-      .then(admit(1))
-      .then(lowerDepth(1))
-      .then(recheckWant(1))
-      // Job 2 (age 2) live, ask=1 -> asks +2 (needs hold 3; 2+3=5>4) -> parks (Job 1 is prot).
-      .then(submitRequest(2, 1, UNLIMITED, false))
-      .then(admit(2))
-      .then(lowerDepth(2))
-      .then(recheckWant(2))
-      .then(enterHost(2, false))
-      .then(dropLocals(2))
-      .then(gateReserve(2, 2))
-      .then(gatePark(2))
-      .then(takeControl(2))
-      // Job 3 (age 3, youngest) live, ask=1 -> admitted on Thread 2 (totalHold = 2+1+1 = 4 <= 4).
-      .then(submitRequest(3, 1, UNLIMITED, false))
-      .then(admit(2))
-      .then(lowerDepth(2))
-      .then(recheckWant(2))
-      .expect(protectedJob == 1 and phase.get(2) == Parked and allInvariants)
-      // Cancel Job 1 (Finish policy)! Job 1 loses protection -> Job 2 becomes prot!
-      // Release procedure runs full gate for Job 2 -> picks cancelled Finish Job 1
-      // FIRST (even though Job 3 is younger!).
-      .then(cancel(1))
-      .expect(
-        protectedJob == 2
-        and stopRequested.get(1)
-        and stopCause.get(1) == StopCancel
-        and not(stopRequested.get(3))
-        and allInvariants
-      )
-      // Thread 1 stops Job 1 (abandoned, not re-queued) -> Job 2 needs 3 beside Job 3's 1 (3+1=4<=4) -> GRANTED!
-      .then(tickerAttemptApc(1))
-      .then(apcSwitch(1))
-      .then(takeControl(1))
-      .expect(
-        phase.get(1) == Abandoned
-        and phase.get(2) == Paused
-        and charged.get(2) == 3
-        and phase.get(3) == Running
-        and allInvariants
-      )
-
-  /// Newly protected parked job gets the FULL gate procedure (including evictions),
-  /// not just a fit check (Section 5.3, second review 3.3).
-  run newlyProtectedParkedJobEvictsYoungerTest =
-    init
-      .then(submitRequest(1, 1, UNLIMITED, false))
-      .then(admit(1))
-      .then(lowerDepth(1))
-      .then(recheckWant(1))
-      // Job 2 (age 2, ask 2) parks wanting +2 (needs 3; total would be 1+3=4? No, first admit Job 3!).
-      .then(submitRequest(2, 1, UNLIMITED, false))
-      .then(admit(2))
-      .then(lowerDepth(2))
-      .then(recheckWant(2))
-      .then(enterHost(2, false))
-      .then(dropLocals(2))
-      .then(gateReserve(2, 2))
-      .then(gateGrant(2))
-      .then(gateReserve(2, 2))
-      .then(gatePark(2))
-      .then(takeControl(2))
-      // Job 3 (age 3, ask 1) runs on Thread 2 (totalHold = 1 + 3 + 1? Wait: 1 + 3 = 4, shrink or let Job 2 hold 2).
-      // Wait: here Job 2 holds 3, Job 1 holds 1 -> totalHold = 4, so Job 1 finishing frees 1 (3+2=5 > 4 -> alone grants!).
-      // Verify alone-grant when Job 1 finishes!
-      .then(finish(1))
-      .then(takeControl(1))
-      .expect(
-        phase.get(1) == Finished
-        and phase.get(2) == Paused
-        and charged.get(2) == 5
-        and outcomeCount.get(1) == 1
-        and allInvariants
-      )
-
-  /// Newly protected parked job with a younger running job beside it triggers
-  /// eviction of the younger job immediately when the old protected job finishes.
-  run newlyProtectedParkedEvictsBesideYoungerTest =
-    init
-      .then(submitRequest(1, 1, UNLIMITED, false))
-      .then(admit(1))
-      .then(lowerDepth(1))
-      .then(recheckWant(1))
-      // Job 2 (age 2, ask 2) gets +1 credit (charged=2, hold=2), then parks asking +2 (needs hold 4).
-      .then(submitRequest(2, 2, UNLIMITED, false))
-      .then(admit(2))
-      .then(lowerDepth(2))
-      .then(recheckWant(2))
-      .then(enterHost(2, false))
-      .then(dropLocals(2))
-      .then(gateReserve(2, 1))
-      .then(gateGrant(2))
-      .then(gateReserve(2, 2))
-      .then(gatePark(2))
-      .then(takeControl(2))
-      // Job 3 (age 3, ask 1) runs on Thread 2 (totalHold = 1 + 2 + 1 = 4 <= 4).
-      .then(submitRequest(3, 1, UNLIMITED, false))
-      .then(admit(2))
-      .then(lowerDepth(2))
-      .then(recheckWant(2))
-      .expect(protectedJob == 1 and phase.get(2) == Parked and phase.get(3) == Running and allInvariants)
-      // Job 1 finishes! Job 2 becomes protected while Parked, needs hold 4, Job 3 holds 1 (4+1=5 > 4)
-      // -> `applyReleaseProcedure` immediately marks Job 3 for eviction!
-      .then(finish(1))
-      .then(takeControl(1))
-      .expect(
-        phase.get(1) == Finished
-        and protectedJob == 2
-        and phase.get(2) == Parked
-        and stopRequested.get(3)
-        and stopCause.get(3) == StopEvict
-        and want.get(2)
-        and allInvariants
-      )
-      // Thread 2 evicts Job 3 -> Job 2 is now alone -> immediately granted!
-      .then(tickerAttemptApc(2))
-      .then(apcSwitch(2))
-      .then(takeControl(2))
-      .expect(
-        phase.get(3) == Queued
-        and restarts.get(3) == 1
-        and 3.in(aged)
-        and hasRequest.get(3)
-        and outcomeCount.get(3) == 0
-        and phase.get(2) == Paused
-        and charged.get(2) == 4
-        and allInvariants
-      )
-
   /// Observatory `obsLiveBytes` stays exact across allocFromCredit, freeArenaBlock,
   /// purgeAtTail, cross-thread purgeClaimed + finaliseClaim, normal finish, and abandon.
   run obsLiveBytesAndPurgeExactTest =
     init
-      .then(submitRequest(1, 1, UNLIMITED, false))
-      .then(admit(1))
+      .then(submitRequest(1, false))
+      .then(schedStart(1, 1))
       .then(lowerDepth(1))
       .then(recheckWant(1))
       .then(enterHost(1, false))
@@ -4675,20 +4320,19 @@ module worker_preempt {
       .expect(obsLiveBytes == 1 and arenaFreeBytes.get(1) == 1 and allInvariants)
       .then(purgeAtTail(1))
       .expect(obsLiveBytes == 1 and arenaFreeBytes.get(1) == 0 and charged.get(1) == 2 and allInvariants)
-      // Leave 1 live byte in Job 1's arena and finish normally -> obsLiveBytes returns to 0!
       .then(lowerDepth(1))
       .then(recheckWant(1))
       .then(finish(1))
       .then(takeControl(1))
       .expect(phase.get(1) == Finished and obsLiveBytes == 0 and allInvariants)
-      // Job 3 (older, protected) admitted on Thread 2 first; then Job 2 (younger)
-      // allocates 2 live bytes, frees 1, parks at gate, and is claimed for purge!
-      .then(submitRequest(3, 1, UNLIMITED, false))
-      .then(admit(2))
+      // Job 3 on Thread 2; Job 2 on Thread 1 allocates 2, frees 1, parks, and
+      // is claimed by Thread 2 for purge.
+      .then(submitRequest(3, false))
+      .then(schedStart(2, 3))
       .then(lowerDepth(2))
       .then(recheckWant(2))
-      .then(submitRequest(2, 1, UNLIMITED, false))
-      .then(admit(1))
+      .then(submitRequest(2, false))
+      .then(schedStart(1, 2))
       .then(lowerDepth(1))
       .then(recheckWant(1))
       .then(enterHost(2, false))
@@ -4701,25 +4345,24 @@ module worker_preempt {
       .then(gateReserve(2, 2))
       .then(gatePark(2))
       .then(takeControl(1))
-      // Thread 2 claims Job 2 for purge -> decommits outside lock -> finalises under lock.
       .then(claimJob(2, 2, false))
       .then(purgeClaimed(2))
       .expect(pendingDecommit.get(2) == 1 and charged.get(2) == 3 and allInvariants)
       .then(finaliseClaim(2))
       .expect(pendingDecommit.get(2) == 0 and charged.get(2) == 2 and obsLiveBytes == 1 and allInvariants)
-      // Cancel Job 2 -> reapClaimed subtracts remaining 1 live byte -> obsLiveBytes == 0!
-      .then(cancel(2))
+      // Stop Job 2 -> reapClaimed subtracts the remaining live byte.
+      .then(schedClaim(2, StopCancel))
       .then(claimJob(2, 2, true))
       .then(reapClaimed(2))
       .then(finaliseClaim(2))
       .expect(phase.get(2) == Abandoned and obsLiveBytes == 0 and allInvariants)
 
-  /// Hard `memory_limit` enforcement (`FateOom`) and `roc_crashed` (`FateCrash`)
+  /// Gate outcome `OutOfMemory` (`FateOom`) and `roc_crashed` (`FateCrash`)
   /// isolate failures cleanly with zero leaks and exact `outcomeCount == 1`.
   run memoryLimitAndCrashIsolationTest =
     init
-      .then(submitRequest(1, 1, 3, false))
-      .then(admit(1))
+      .then(submitRequest(1, false))
+      .then(schedStart(1, 1))
       .then(lowerDepth(1))
       .then(recheckWant(1))
       .then(enterHost(1, false))
@@ -4727,7 +4370,6 @@ module worker_preempt {
       .then(gateReserve(1, 2))
       .then(gateGrant(1))
       .expect(charged.get(1) == 3 and allInvariants)
-      // Requesting +1 exceeds memory_limit = 3 -> gateFail -> Abandoned(FateOom).
       .then(gateReserve(1, 1))
       .then(gateFail(1))
       .then(takeControl(1))
@@ -4739,9 +4381,8 @@ module worker_preempt {
         and allInvariants
       )
       .then(deleteFiber(1))
-      // Job 2 crashes in Roc -> Abandoned(FateCrash), thread stays usable.
-      .then(submitRequest(2, 1, UNLIMITED, false))
-      .then(admit(1))
+      .then(submitRequest(2, false))
+      .then(schedStart(1, 2))
       .then(lowerDepth(1))
       .then(recheckWant(1))
       .then(crash(2))
@@ -4755,43 +4396,12 @@ module worker_preempt {
       .then(deleteFiber(1))
       .expect(deadFibers.get(1) == 0 and allInvariants)
 
-  /// Dynamic budget shrink (`setBudget(2)`) stops youngest job to restore
-  /// Invariant B while blocking new grants until holds fit again.
-  run budgetShrinkRestoresInvariantBTest =
-    init
-      .then(submitRequest(1, 2, UNLIMITED, false))
-      .then(admit(1))
-      .then(lowerDepth(1))
-      .then(recheckWant(1))
-      .then(submitRequest(2, 2, UNLIMITED, false))
-      .then(admit(2))
-      .then(lowerDepth(2))
-      .then(recheckWant(2))
-      .expect(totalHold == 4 and allInvariants)
-      .then(setBudget(2))
-      .expect(
-        budgetShrunkSinceGrant
-        and stopRequested.get(2)
-        and stopCause.get(2) == StopEvict
-        and want.get(2)
-        and allInvariants
-      )
-      .then(tickerAttemptApc(2))
-      .then(apcSwitch(2))
-      .then(takeControl(2))
-      .expect(
-        phase.get(2) == Queued
-        and not(budgetShrunkSinceGrant)
-        and totalHold == 2
-        and allInvariants
-      )
-
   /// Nested host calls (`depth: 0 -> 1 -> 2 -> 1 -> 0`) never yield while
   /// nested; sleeping owner thread is woken when upkeep dead fibers arrive.
   run nestedHostAndSleepWakeUpkeepTest =
     init
-      .then(submitRequest(1, 2, UNLIMITED, false))
-      .then(admit(1))
+      .then(submitRequest(1, false))
+      .then(schedStart(1, 1))
       .then(lowerDepth(1))
       .then(recheckWant(1))
       .then(enterHost(1, true))
@@ -4801,9 +4411,9 @@ module worker_preempt {
       .expect(depth.get(1) == 1 and ownsResource.get(1) and allInvariants)
       .then(dropLocals(1))
       .expect(depth.get(1) == 1 and not(ownsResource.get(1)) and allInvariants)
-      // Job 2 (ask=2) parks on Thread 2 (needs 3 beside Job 1's 2 -> 5>4), then Thread 2 goes to sleep!
-      .then(submitRequest(2, 2, UNLIMITED, false))
-      .then(admit(2))
+      // Job 2 parks on Thread 2, then Thread 2 goes to sleep.
+      .then(submitRequest(2, false))
+      .then(schedStart(2, 2))
       .then(lowerDepth(2))
       .then(recheckWant(2))
       .then(enterHost(2, false))
@@ -4813,8 +4423,8 @@ module worker_preempt {
       .then(takeControl(2))
       .then(threadSleep(2))
       .expect(tState.get(2) == ThreadAsleep and not(wakeSignalled.get(2)) and allInvariants)
-      // Cancel Job 2 -> Thread 1 claims/reaps/finalises Job 2 -> wakes sleeping Thread 2!
-      .then(cancel(2))
+      // Claim Job 2 -> Thread 1 claims/reaps/finalises it -> wakes sleeping Thread 2.
+      .then(schedClaim(2, StopCancel))
       .then(claimJob(1, 2, true))
       .then(reapClaimed(2))
       .then(finaliseClaim(2))
@@ -4822,4 +4432,198 @@ module worker_preempt {
       .then(threadWake(2))
       .then(deleteFiber(2))
       .expect(deadFibers.get(2) == 0 and tState.get(2) == ThreadLive and allInvariants)
+
+  // --- Waiting effects -----------------------------------------------------
+
+  /// Job 1 starts on Thread 1 and enters a host call with nothing owned.
+  action startJob1InHost: bool =
+    submitRequest(1, false)
+      .then(schedStart(1, 1))
+      .then(lowerDepth(1))
+      .then(recheckWant(1))
+      .then(enterHost(1, false))
+      .then(dropLocals(1))
+
+  /// Register -> yield -> detach (slot released, free pages purged) -> both
+  /// slots taken by others -> wake (ReadyIo) -> no resume without a slot ->
+  /// a slot frees -> `schedResume` -> `switchIn` back inside the host call.
+  run waitDetachedWakeResumeWithSlotTest =
+    init
+      .then(startJob1InHost)
+      .then(gateReserve(1, 2))
+      .then(gateGrant(1))
+      .then(allocFromCredit(1))
+      .then(allocFromCredit(1))
+      .then(freeArenaBlock(1))
+      .expect(arenaFreeBytes.get(1) == 1 and charged.get(1) == 3 and allInvariants)
+      .then(registerWait(1))
+      .expect(latch.get(1) == Armed and waitMarked.get(1) and jobPc.get(1) == PcAtWait and allInvariants)
+      .then(waitYield(1))
+      .then(takeControlWait(1, Detached))
+      .expect(
+        phase.get(1) == WaitingIo
+        and latch.get(1) == LatchParked
+        and arenaFreeBytes.get(1) == 0
+        and charged.get(1) == 2
+        and obsLiveBytes == 1
+        and slotsUsed == 0
+        and jobFiber.get(1) == 0
+        and liveFiber.get(1) == 1
+        and allInvariants
+      )
+      // Both slots go to other jobs while Job 1 waits detached.
+      .then(submitRequest(2, false))
+      .then(schedStart(2, 2))
+      .then(submitRequest(3, false))
+      .then(schedStart(1, 3))
+      .expect(slotsUsed == 2 and allInvariants)
+      .then(wake(1))
+      .expect(phase.get(1) == ReadyIo and latch.get(1) == Fired(FireReady) and fires.get(1) == 1 and not(slotFree) and allInvariants)
+      // Job 2 finishes, freeing a slot; Job 3 finishes, freeing Thread 1.
+      .then(lowerDepth(2))
+      .then(recheckWant(2))
+      .then(finish(2))
+      .then(takeControl(2))
+      .then(lowerDepth(1))
+      .then(recheckWant(1))
+      .then(finish(3))
+      .then(takeControl(1))
+      .expect(slotFree and phase.get(1) == ReadyIo and allInvariants)
+      .then(schedResume(1, 1))
+      .expect(phase.get(1) == Paused and slotsUsed == 1 and not(waitMarked.get(1)) and allInvariants)
+      .then(switchIn(1, 1))
+      .expect(phase.get(1) == Running and jobPc.get(1) == PcInHost and depth.get(1) == 1 and allInvariants)
+
+  /// An early wake (latch still `Armed`) makes the park compare-and-swap fail:
+  /// the job resumes at once and never gives its slot back. A second wake of
+  /// the same registration is a no-op.
+  run waitEarlyWakeKeepsSlotTest =
+    init
+      .then(startJob1InHost)
+      .then(registerWait(1))
+      .then(wake(1))
+      .expect(latch.get(1) == Fired(FireReady) and phase.get(1) == Running and allInvariants)
+      .then(waitYield(1))
+      .then(takeControlWait(1, Detached))
+      .expect(
+        phase.get(1) == Running
+        and jobPc.get(1) == PcInHost
+        and currentFiber.get(1) == JobFiber(1)
+        and not(switching.get(1))
+        and slotsUsed == 1
+        and waitMode.get(1) == ModeNone
+        and allInvariants
+      )
+      .then(wake(1))
+      .expect(fires.get(1) == 1 and not(doubleFire) and phase.get(1) == Running and allInvariants)
+      // The job can register again; the new `seq` starts unfired.
+      .then(registerWait(1))
+      .expect(waitSeq.get(1) == 2 and fires.get(1) == 0 and latch.get(1) == Armed and allInvariants)
+
+  /// A deadline and a wake race on an in-slot wait: the deadline's
+  /// compare-and-swap wins, the wake is a no-op, the latch fires once.
+  run waitDeadlineWakeRaceFiresOnceTest =
+    init
+      .then(startJob1InHost)
+      .then(registerWait(1))
+      .then(waitYield(1))
+      .then(takeControlWait(1, InSlot))
+      .expect(phase.get(1) == WaitingInSlot and latch.get(1) == LatchParked and allInvariants)
+      .then(deadlineFires(1))
+      .expect(phase.get(1) == Paused and latch.get(1) == Fired(FireDeadline) and fires.get(1) == 1 and allInvariants)
+      .then(wake(1))
+      .expect(
+        phase.get(1) == Paused
+        and latch.get(1) == Fired(FireDeadline)
+        and fires.get(1) == 1
+        and not(doubleFire)
+        and not(lostWake)
+        and allInvariants
+      )
+      .then(switchIn(1, 1))
+      .expect(phase.get(1) == Running and jobPc.get(1) == PcInHost and allInvariants)
+
+  /// An in-slot wait keeps its slot: with Job 2 running, no third job starts
+  /// while Job 1 waits; the wake makes Job 1 `Paused` with the same slot.
+  run waitInSlotKeepsSlotTest =
+    init
+      .then(startJob1InHost)
+      .then(registerWait(1))
+      .then(waitYield(1))
+      .then(takeControlWait(1, InSlot))
+      .then(submitRequest(2, false))
+      .then(schedStart(2, 2))
+      .then(submitRequest(3, false))
+      .expect(
+        phase.get(1) == WaitingInSlot
+        and slotsUsed == 2
+        and not(slotFree)
+        and phase.get(3) == Queued
+        and waitMode.get(1) == InSlot
+        and allInvariants
+      )
+      .then(wake(1))
+      .expect(phase.get(1) == Paused and slotsUsed == 2 and allInvariants)
+      .then(switchIn(1, 1))
+      .expect(phase.get(1) == Running and allInvariants)
+
+  /// Stopping a detached waiter on a sleeping owner thread: the stopper
+  /// claims it for the reaper in constant work; the reaper releases the arena
+  /// and deletes the fiber. The owner thread is never woken and gets no dead
+  /// fiber; the fiber is never resumed; a late wake is a no-op.
+  run waitStopGoesToReaperTest =
+    init
+      .then(startJob1InHost)
+      .then(gateReserve(1, 1))
+      .then(gateGrant(1))
+      .then(allocFromCredit(1))
+      .then(registerWait(1))
+      .then(waitYield(1))
+      .then(takeControlWait(1, Detached))
+      .then(threadSleep(1))
+      .expect(tState.get(1) == ThreadAsleep and phase.get(1) == WaitingIo and obsLiveBytes == 1 and allInvariants)
+      .then(stopWaiter(1, StopCancel))
+      .expect(
+        claim.get(1) == ClaimedReap(REAPER)
+        and latch.get(1) == Fired(FireStop)
+        and phase.get(1) == WaitingIo
+        and arena.get(1) == ArenaLive
+        and not(wakeSignalled.get(1))
+        and allInvariants
+      )
+      .then(reaperReap(1))
+      .expect(
+        phase.get(1) == Abandoned
+        and fate.get(1) == FateCancelled
+        and arena.get(1) == ArenaReleased
+        and obsLiveBytes == 0
+        and liveFiber.get(1) == 0
+        and deadFibers.get(1) == 0
+        and not(want.get(1))
+        and not(wakeSignalled.get(1))
+        and tState.get(1) == ThreadAsleep
+        and allInvariants
+      )
+      .then(wake(1))
+      .expect(phase.get(1) == Abandoned and not(lostWake) and not(waitingResumedAfterStop) and allInvariants)
+
+  /// A stop marked while the latch is still `Armed` (before the yield): the
+  /// job yields as usual and `takeControl` abandons it on its owner thread.
+  run waitStopWhileArmedAbandonsAfterYieldTest =
+    init
+      .then(startJob1InHost)
+      .then(registerWait(1))
+      .then(schedStopRunning(1, StopTimeout))
+      .expect(want.get(1) and tickerArmed and latch.get(1) == Armed and allInvariants)
+      .then(waitYield(1))
+      .then(takeControl(1))
+      .expect(
+        phase.get(1) == Abandoned
+        and fate.get(1) == FateTimeout
+        and latch.get(1) == LatchNone
+        and deadFibers.get(1) == 1
+        and allInvariants
+      )
+      .then(deleteFiber(1))
+      .expect(deadFibers.get(1) == 0 and allInvariants)
 }
