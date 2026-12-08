@@ -152,6 +152,9 @@ pub(crate) struct JobRequest {
     /// Monotonic arrival sequence number; preserved across evictions (§5.3).
     /// A spec's job-side draws (N5) key on it: the requests' issue order.
     pub(crate) arrival_seq: u64,
+    /// A streaming task's delivery queue (`streams.rs`), which its jobs'
+    /// `roc_stream_emit` fills; `None` for a task that answers once.
+    pub(crate) stream: Option<Arc<super::streams::Channel>>,
 }
 
 impl JobRequest {
@@ -291,6 +294,7 @@ impl JobRequest {
             memory_expect_mib,
             memory_limit_mib,
             arrival_seq: NEXT_ARRIVAL_SEQ.fetch_add(1, Ordering::Relaxed),
+            stream: None,
         }))
     }
 
@@ -355,6 +359,8 @@ pub(crate) struct JobRun {
     /// The attempt's spec-mode random and clock draws (N5), from its first
     /// simulated read. A re-run is a new attempt and draws them again.
     pub(super) draws: Option<host_spec_io::inputs::Draws>,
+    /// The attempt's request's delivery queue, when it is a stream's.
+    stream: Option<Arc<super::streams::Channel>>,
 }
 
 impl JobRun {
@@ -383,7 +389,14 @@ impl JobRun {
             pending_temp: None,
             ordinal: 0,
             draws: None,
+            stream: None,
         }
+    }
+
+    /// This attempt's updates go to `stream`, its request's delivery queue.
+    pub(crate) fn streaming(mut self, stream: Option<Arc<super::streams::Channel>>) -> Self {
+        self.stream = stream;
+        self
     }
 
     #[allow(dead_code)]
@@ -494,6 +507,11 @@ impl JobRun {
             }
         }
     }
+}
+
+/// The active attempt's delivery queue, when its request is a stream's.
+pub(super) fn active_stream() -> Option<Arc<super::streams::Channel>> {
+    with_job_run(|run| run.stream.clone())
 }
 
 /// A hosted job effect: `f` inside the host-call guard, then publish the

@@ -75,6 +75,7 @@ fn request(task: &str) -> JobRequest {
         memory_expect_mib: 0,
         memory_limit_mib: 0,
         arrival_seq: 1,
+        stream: None,
     }
 }
 

@@ -2657,11 +2657,12 @@ pub(crate) fn wait_register() -> Result<WaitRegistration, WaitRegister> {
     })
 }
 
-/// Mark the active job's run (D7) without waiting: it has touched the
-/// outside world and is never re-run, as if it had called the wait
-/// primitive. `Cmd.spawn!` marks before it starts a process, which waits on
-/// nothing until the job reads or waits. Outside a job it does nothing.
-/// Called inside a host call.
+/// Mark the active job's run (D7) without registering a wait: it has
+/// touched the outside world or acted where the page can see it, so it is
+/// never re-run from the start, as if it had called the wait primitive.
+/// `Cmd.spawn!` marks before it starts a process, and a streaming job marks
+/// at its first update. Called inside a host call; a thread that runs no job
+/// does nothing.
 pub(crate) fn mark_active_run() {
     let ptr = ACTIVE_JOB.get();
     if ptr.is_null() {

@@ -19,6 +19,7 @@ pub(crate) mod preempt;
 mod reactor;
 pub(crate) mod scheduler;
 mod storage;
+mod streams;
 mod system;
 // `System.sleep!` binds here once its Roc side lands; until then only the
 // host tests and the crawl benchmark call it.
@@ -768,6 +769,8 @@ pub(crate) struct Effects {
     workers: Option<worker_coordinator::WorkerCoordinator>,
     /// Active `Worker.capacity` subscriptions (kind 23, rate-limited <= 4/sec).
     capacity_subs: HashMap<u32, CapacitySub>,
+    /// The delivery queues of open streaming requests (kind 184).
+    streams: streams::Streams,
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
     local: Option<storage::Store>,
@@ -811,6 +814,7 @@ impl Effects {
             admitted: Arc::default(),
             workers: None,
             capacity_subs: HashMap::new(),
+            streams: streams::Streams::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
             local,
@@ -890,6 +894,7 @@ impl Effects {
             && self.running.load(Ordering::Acquire) == 0
             && self.saving.load(Ordering::Acquire) == 0
             && self.local.as_ref().is_none_or(storage::Store::idle)
+            && self.streams.quiet()
             && self
                 .workers
                 .as_ref()
@@ -1132,7 +1137,14 @@ impl Effects {
             .workers
             .as_mut()
             .map_or_else(Vec::new, worker_coordinator::WorkerCoordinator::poll);
+        // Every update is its own turn, and a stream's end follows its last.
+        for (id, frame) in self.streams.take() {
+            self.answer(id, frame);
+        }
         for done in worker_completions {
+            for frame in self.streams.end(done.effect_id) {
+                self.answer(done.effect_id, frame);
+            }
             match done.outcome {
                 Outcome::Bytes(payload) | Outcome::Progress(payload) => {
                     answers.push((done.effect_id, payload));
@@ -1479,6 +1491,7 @@ impl Effects {
         };
         let timer = self.timers.remove(&id);
         let cap_sub = self.capacity_subs.remove(&id).is_some();
+        self.streams.close(id);
         let worker_cancelled = self
             .workers
             .as_mut()
@@ -1563,6 +1576,54 @@ impl Effects {
             });
         }
         self.kinds.insert(id, kind);
+    }
+
+    /// Start a worker request (kind 8), or a streaming one (kind 184) whose
+    /// updates go to a delivery queue that keeps `stream`.
+    fn start_worker(
+        &mut self,
+        id: u32,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+        stream: Option<streams::Keep>,
+    ) -> Result<()> {
+        let mut request = match workers::JobRequest::read(handles, reader)? {
+            Ok(request) => request,
+            // A handle it carries cannot go (N-H2): a typed fault,
+            // and nothing moved.
+            Err(fault) => {
+                self.answer(id, service_answer(true, 11, 0, &[fault]));
+                return Ok(());
+            }
+        };
+        if let Some(keep) = stream {
+            request.stream = Some(self.streams.open(id, keep));
+        }
+        let Some(body_fn) = WORKER_RUN.get() else {
+            self.streams.close(id);
+            self.answer(id, service_answer(true, 11, 0, &[1]));
+            return Ok(());
+        };
+        if self.request.is_some_and(|(request, _)| request == id) {
+            self.request = None;
+        }
+        if !self
+            .workers_mut()
+            .submit(id, request, worker_coordinator::BodyMaker::Fn(body_fn))
+        {
+            self.streams.close(id);
+            let refused = service_answer(true, scheduler::REFUSED_ANSWER_TAG, 0, &[]);
+            note(
+                id,
+                WORKER_KIND,
+                EffectEvent::Completed,
+                refused.len() as u64,
+                "refused",
+            );
+            self.answer(id, refused);
+        }
+        self.note_queue();
+        Ok(())
     }
 
     fn start_kind(
@@ -1696,39 +1757,10 @@ impl Effects {
                 clipboard::request(reader)?;
                 self.answer(id, service_answer(true, 24, 0, &[1]));
             }
-            WORKER_KIND => {
-                let request = match workers::JobRequest::read(handles, reader)? {
-                    Ok(request) => request,
-                    // A handle it carries cannot go (N-H2): a typed fault,
-                    // and nothing moved.
-                    Err(fault) => {
-                        self.answer(id, service_answer(true, 11, 0, &[fault]));
-                        return Ok(());
-                    }
-                };
-                let Some(body_fn) = WORKER_RUN.get() else {
-                    self.answer(id, service_answer(true, 11, 0, &[1]));
-                    return Ok(());
-                };
-                if self.request == Some((id, WORKER_KIND)) {
-                    self.request = None;
-                }
-                if !self.workers_mut().submit(
-                    id,
-                    request,
-                    worker_coordinator::BodyMaker::Fn(body_fn),
-                ) {
-                    let refused = service_answer(true, scheduler::REFUSED_ANSWER_TAG, 0, &[]);
-                    note(
-                        id,
-                        WORKER_KIND,
-                        EffectEvent::Completed,
-                        refused.len() as u64,
-                        "refused",
-                    );
-                    self.answer(id, refused);
-                }
-                self.note_queue();
+            WORKER_KIND => self.start_worker(id, handles, reader, None)?,
+            streams::STREAM_KIND => {
+                let keep = streams::keep_of(reader.u8()?)?;
+                self.start_worker(id, handles, reader, Some(keep))?;
             }
             40 | 47 => {
                 let error_tag = if kind == 40 {
@@ -2734,6 +2766,7 @@ mod tests {
                 memory_expect_mib: 0,
                 memory_limit_mib: 0,
                 arrival_seq: 1,
+                stream: None,
             },
             worker_coordinator::BodyMaker::Closure(Arc::new(|_req, slot| {
                 Box::new(TestBody(move || {
@@ -3406,6 +3439,7 @@ mod tests {
                     memory_expect_mib: 1,
                     memory_limit_mib: 0,
                     arrival_seq: u64::from(id),
+                    stream: None,
                 },
                 worker_coordinator::BodyMaker::Closure(Arc::new(move |req, slot| {
                     let entered_i = Arc::clone(&entered_t);

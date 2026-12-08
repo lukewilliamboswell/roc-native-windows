@@ -481,7 +481,7 @@ fn dispatch_one(state: &Arc<CoordinatorState>, submit: PendingSubmit) {
     let handle = pool.submit_with_callback(
         submit.effect_id,
         Some(submit.owner_thread),
-        JobRun::for_request(submit.effect_id),
+        JobRun::for_request(submit.effect_id).streaming(submit.request.stream.clone()),
         body,
         limit,
         gate,
@@ -1296,6 +1296,7 @@ mod tests {
             memory_expect_mib: expect_mib,
             memory_limit_mib: limit_mib,
             arrival_seq: 1,
+            stream: None,
         }
     }
 
