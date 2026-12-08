@@ -1,18 +1,16 @@
 //! Waiting effects: effects that wait on the outside world park the job's
-//! fiber instead of blocking its worker thread
-//! (`docs/internal/w0-workers-that-wait.md`). `System.sleep!` is the
+//! fiber instead of blocking its worker thread. `System.sleep!` is the
 //! proving effect: it registers a deadline with the reactor and parks.
 //! An open at a handle kind's cap waits here too, for the reaper to free
 //! a slot (H7, [`wait_for_slot`]).
 
-use super::preempt::{self, GateHook, StopCause, WaitRegister};
-use super::reactor;
+use super::preempt::{self, StopCause, WaitRegister};
+use super::reactor::{self, Waiter};
 use super::workers::job_effect;
 use crate::abi::RocList;
 use host_handles::reap::CapWake;
 use host_handles::token::Kind;
 use host_policy::context::{Effect, WrongContext};
-use host_reactor::latch::{Fire, Latch};
 use host_reactor::wait::{AttemptKey, FireCause, LatchState, WaitToken, WakeCause};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -42,23 +40,15 @@ pub(crate) fn sleep_until(deadline: Instant) -> Result<(), WaitRegister> {
     Ok(())
 }
 
-/// A job parked at a handle kind's cap: what the reaper needs to wake it.
-struct CapWaiter {
-    seq: u32,
-    job_id: u64,
-    latch: Arc<Latch>,
-    sink: Arc<dyn GateHook>,
-}
-
 /// The jobs waiting at each kind's cap, by kind number. A waiter stays
 /// listed until the next free of its kind, which wakes every waiter of
 /// that kind (`models/host_handles.qnt`, `reaperDestroy`); one that was
 /// stopped meanwhile finds its latch already fired, and its entry goes.
 /// A job only waits while a retired slot of the kind is on its way to the
 /// reaper, so that free comes and the list stays short.
-static CAP_WAITERS: LazyLock<Mutex<HashMap<u8, Vec<CapWaiter>>>> = LazyLock::new(Mutex::default);
+static CAP_WAITERS: LazyLock<Mutex<HashMap<u8, Vec<Waiter>>>> = LazyLock::new(Mutex::default);
 
-fn cap_waiters() -> std::sync::MutexGuard<'static, HashMap<u8, Vec<CapWaiter>>> {
+fn cap_waiters() -> std::sync::MutexGuard<'static, HashMap<u8, Vec<Waiter>>> {
     CAP_WAITERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -72,12 +62,7 @@ impl CapWake for CapWaiters {
     fn freed(&self, kind: Kind) {
         let woken = cap_waiters().remove(&kind.0).unwrap_or_default();
         for waiter in woken {
-            let fired = waiter
-                .latch
-                .fire(waiter.seq, FireCause::Wake(WakeCause::Ready));
-            if let Fire::Delivered { was_parked: true } = fired {
-                waiter.sink.woken(waiter.job_id);
-            }
+            waiter.fire(WakeCause::Ready);
         }
     }
 }
@@ -97,12 +82,10 @@ pub(crate) fn wait_for_slot(
     let registration = preempt::wait_register()?;
     let seq = registration.seq;
     let latch = Arc::clone(&registration.latch);
-    cap_waiters().entry(kind.0).or_default().push(CapWaiter {
-        seq,
-        job_id: registration.job_id,
-        latch: registration.latch,
-        sink: registration.sink,
-    });
+    cap_waiters()
+        .entry(kind.0)
+        .or_default()
+        .push(Waiter::of(registration));
     if !still_capped() {
         let _ = latch.fire(seq, FireCause::Wake(WakeCause::Ready));
     }
@@ -123,28 +106,20 @@ struct SimWaiter {
     /// The virtual millisecond that wakes it, or `None` for a wait only a
     /// stop ends (the child waits for input the job will not write).
     deadline: Option<u64>,
-    seq: u32,
-    job_id: u64,
-    latch: Arc<Latch>,
-    sink: Arc<dyn GateHook>,
+    waiter: Waiter,
 }
 
 impl SimWaiter {
     /// Still waiting on this registration: armed or parked, not fired.
     fn live(&self) -> bool {
         matches!(
-            self.latch.state(),
-            (seq, Some(LatchState::Armed | LatchState::Parked)) if seq == self.seq
+            self.waiter.latch.state(),
+            (seq, Some(LatchState::Armed | LatchState::Parked)) if seq == self.waiter.token.seq
         )
     }
 
     fn wake(self) {
-        let fired = self
-            .latch
-            .fire(self.seq, FireCause::Wake(WakeCause::Deadline));
-        if let Fire::Delivered { was_parked: true } = fired {
-            self.sink.woken(self.job_id);
-        }
+        self.waiter.fire(WakeCause::Deadline);
     }
 }
 
@@ -165,10 +140,7 @@ pub(crate) fn park_on_simulation(deadline: Option<u64>) -> Result<(), WaitRegist
     let seq = registration.seq;
     let waiter = SimWaiter {
         deadline,
-        seq,
-        job_id: registration.job_id,
-        latch: registration.latch,
-        sink: registration.sink,
+        waiter: Waiter::of(registration),
     };
     let due = {
         let mut waiters = sim_waiters();
@@ -217,7 +189,7 @@ pub(crate) fn parked_on_simulation() -> usize {
     waiters.retain(SimWaiter::live);
     waiters
         .iter()
-        .filter(|w| matches!(w.latch.state().1, Some(LatchState::Parked)))
+        .filter(|w| matches!(w.waiter.latch.state().1, Some(LatchState::Parked)))
         .count()
 }
 

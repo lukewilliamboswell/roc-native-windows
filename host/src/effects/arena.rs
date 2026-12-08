@@ -1,5 +1,5 @@
 //! Per-job worker arena allocator backed by a single reserved virtual-address
-//! region. See `wip/worker-design.md` sections 4.5 and 4.6.
+//! region.
 //!
 //! All worker arenas share one contiguous `MEM_RESERVE` region aligned to 4 MiB
 //! segments, so `Region::contains` is a single unsigned range check and
@@ -16,11 +16,6 @@
 //!   coalesced on free.
 //! - Large (`>= 1 MiB`): contiguous 4 MiB segments with a 4 KiB header page
 //!   and a trimmable growth hold so `realloc` extends in place.
-
-// Phase 2 wires the arena into `abi.rs` and the worker runtime; until then the
-// module is tested standalone without triggering unused warnings on non-test
-// targets.
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
@@ -226,9 +221,11 @@ pub(crate) trait CreditProvider {
 }
 
 /// Credit provider that always grants in [`CREDIT_QUANTUM`] chunks.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct UnlimitedCredit;
 
+#[cfg(test)]
 impl CreditProvider for UnlimitedCredit {
     fn request_credit(&mut self, min_bytes: usize) -> Result<usize, ArenaError> {
         Ok(min_bytes.max(CREDIT_QUANTUM))
@@ -236,35 +233,24 @@ impl CreditProvider for UnlimitedCredit {
 }
 
 /// Credit provider bounded by a fixed byte budget, granting in configurable quanta.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BudgetCredit {
     remaining: usize,
     quantum: usize,
-    granted_total: usize,
 }
 
+#[cfg(test)]
 impl BudgetCredit {
-    pub(crate) fn new(budget: usize) -> Self {
-        Self::with_quantum(budget, CREDIT_QUANTUM)
-    }
-
     pub(crate) fn with_quantum(budget: usize, quantum: usize) -> Self {
         Self {
             remaining: budget,
             quantum: quantum.max(PAGE_SIZE),
-            granted_total: 0,
         }
-    }
-
-    pub(crate) fn remaining(&self) -> usize {
-        self.remaining
-    }
-
-    pub(crate) fn granted_total(&self) -> usize {
-        self.granted_total
     }
 }
 
+#[cfg(test)]
 impl CreditProvider for BudgetCredit {
     fn request_credit(&mut self, min_bytes: usize) -> Result<usize, ArenaError> {
         if min_bytes > self.remaining {
@@ -272,7 +258,6 @@ impl CreditProvider for BudgetCredit {
         }
         let grant = min_bytes.max(self.quantum).min(self.remaining);
         self.remaining -= grant;
-        self.granted_total += grant;
         Ok(grant)
     }
 }
@@ -359,6 +344,7 @@ struct RegionInner {
 }
 
 impl RegionInner {
+    #[cfg(test)]
     fn free_segments_count(&self) -> usize {
         self.free_runs.values().copied().sum()
     }
@@ -467,6 +453,7 @@ impl RegionInner {
 }
 
 /// Snapshot of [`Region`] address-space and quarantine state.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RegionStats {
     pub(crate) base: usize,
@@ -527,6 +514,7 @@ impl Region {
 
     /// Reserve an isolated region of `size_bytes` (rounded down to 4 MiB
     /// segments, at least 1 segment).
+    #[cfg(test)]
     pub(crate) fn with_size(size_bytes: usize, quarantine: bool) -> Result<Arc<Self>, ArenaError> {
         Self::with_config(RegionConfig {
             size_bytes,
@@ -591,11 +579,13 @@ impl Region {
         (ptr as usize).wrapping_sub(self.base) < self.size
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn base(&self) -> usize {
         self.base
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn size(&self) -> usize {
         self.size
@@ -618,6 +608,7 @@ impl Region {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     pub(crate) fn stats(&self) -> RegionStats {
         let inner = self.lock_inner();
         RegionStats {
@@ -1078,10 +1069,6 @@ impl Arena {
         }
     }
 
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
     pub(crate) fn region(&self) -> &Arc<Region> {
         &self.region
     }
@@ -1109,26 +1096,27 @@ impl Arena {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn usable_live(&self) -> usize {
         self.usable_live
     }
 
+    #[cfg(test)]
     pub(crate) fn committed(&self) -> usize {
         self.committed
     }
 
-    pub(crate) fn peak_usable(&self) -> usize {
-        self.peak_usable
-    }
-
+    #[cfg(test)]
     pub(crate) fn peak_committed(&self) -> usize {
         self.peak_committed
     }
 
+    #[cfg(test)]
     pub(crate) fn block_count(&self) -> usize {
         self.block_count
     }
 
+    #[cfg(test)]
     pub(crate) fn free_committed_bytes(&self) -> usize {
         self.free_committed_bytes
     }
@@ -1237,6 +1225,7 @@ impl Arena {
     ///
     /// # Safety
     /// `ptr` must be a live allocation returned by this arena.
+    #[cfg(test)]
     pub(crate) unsafe fn usable_size(&self, ptr: *const u8) -> usize {
         debug_assert!(self.region.contains(ptr));
         let seg_addr = (ptr as usize) & !SEGMENT_MASK;
@@ -2606,6 +2595,7 @@ impl ArenaBuilder {
         self.len
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
@@ -2616,6 +2606,7 @@ impl ArenaBuilder {
         self.capacity
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn max_bytes(&self) -> usize {
         self.max_bytes

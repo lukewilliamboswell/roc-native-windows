@@ -385,9 +385,7 @@ fn mint_job_in(
     limit: usize,
     owner: Owner,
 ) -> std::result::Result<Token, bool> {
-    let reserved = reserved_lock
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let reserved = reserved_lock.lock().unwrap_or_else(PoisonError::into_inner);
     let counts = table.counts();
     if (counts.resources as usize).saturating_add(*reserved) >= limit {
         return Err(counts.retired > 0);
@@ -538,9 +536,7 @@ fn mint_entries_in(
     entries: Vec<Entry>,
     record: &mut Vec<u8>,
 ) -> Option<Vec<u64>> {
-    let reserved = reserved_lock
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let reserved = reserved_lock.lock().unwrap_or_else(PoisonError::into_inner);
     let open = table.counts().resources as usize;
     if entries.len() > limit.saturating_sub(open + *reserved) {
         return None;

@@ -430,7 +430,7 @@ impl JobRun {
         self
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.pending_temp = None;
         self.draws = None;
@@ -3162,7 +3162,10 @@ mod tests {
         assert_eq!(CAPPED_TABLE.counts().resources, 3);
 
         // Carrying 3 handles exceeds per_owner_cap (2) -> RESOURCE_LIMIT.
-        assert_eq!(read(&[h1, h2, h3], &carrying(3, None)).err(), Some(RESOURCE_LIMIT));
+        assert_eq!(
+            read(&[h1, h2, h3], &carrying(3, None)).err(),
+            Some(RESOURCE_LIMIT)
+        );
 
         // Carrying 2 handles at global_cap must succeed because exclusive moves
         // do not increase the global resource count.

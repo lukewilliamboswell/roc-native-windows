@@ -9,6 +9,7 @@ mod files;
 mod folder_write;
 mod folders;
 pub(crate) mod handles;
+#[cfg(test)]
 pub(crate) mod heap;
 mod http;
 mod images;
@@ -22,9 +23,6 @@ mod storage;
 mod streams;
 mod system;
 mod tcp;
-// `System.sleep!` binds here once its Roc side lands; until then only the
-// host tests and the crawl benchmark call it.
-#[cfg_attr(not(test), allow(dead_code))]
 mod waits;
 mod worker_coordinator;
 mod workers;

@@ -1,5 +1,5 @@
-//! Streaming tasks (workstream R, `docs/internal/r-streams.md`): the shell
-//! around `host_scheduler::stream`, the pure delivery queue.
+//! Streaming tasks: the shell around `host_scheduler::stream`, the pure
+//! delivery queue.
 //!
 //! A streaming request is a worker request of service kind
 //! [`STREAM_KIND`]. Its jobs run like any other; the Roc worker runtime
@@ -14,21 +14,21 @@
 //! What the queue holds lives on the host heap, never in the job's arena or
 //! on its fiber: a stop can delete both while the job waits.
 
-use super::preempt::{self, GateHook};
+use super::preempt;
+use super::reactor::Waiter;
 use super::workers::{self, job_effect};
 use crate::abi::RocList;
 use crate::wire::service_answer;
 use host_policy::context::{Effect, WrongContext};
-use host_reactor::latch::{Fire, Latch};
-use host_reactor::wait::{FireCause, WakeCause};
+use host_reactor::wait::WakeCause;
 pub(crate) use host_scheduler::stream::Keep;
 use host_scheduler::stream::{Arm, Delivery, Emit, Limits};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// The service kind of a streaming worker request (`allocations.adoc`, R's
-/// service kinds 184-191). Its payload is a keep byte (0 every update, 1
-/// the latest) and then a worker request's.
+/// The service kind of a streaming worker request (service kinds 184-191).
+/// Its payload is a keep byte (0 every update, 1 the latest) and then a
+/// worker request's.
 pub(crate) const STREAM_KIND: u16 = 184;
 
 /// The answer tag of one update, a non-final frame whose body is the
@@ -42,23 +42,6 @@ const NOT_A_STREAM: u8 = 144;
 /// `roc_stream_emit` of an update past the byte bound, followed by the
 /// bound (u32): a contract violation.
 const TOO_LARGE: u8 = 145;
-
-/// A parked producer's latch, for the pump to fire.
-struct Waiter {
-    latch: Arc<Latch>,
-    seq: u32,
-    sink: Arc<dyn GateHook>,
-    job_id: u64,
-}
-
-impl Waiter {
-    fn fire(self) {
-        let outcome = self.latch.fire(self.seq, FireCause::Wake(WakeCause::Ready));
-        if let Fire::Delivered { was_parked: true } = outcome {
-            self.sink.woken(self.job_id);
-        }
-    }
-}
 
 struct Inner {
     delivery: Delivery,
@@ -95,7 +78,7 @@ impl Channel {
             (taken, waiter)
         };
         if let Some(waiter) = waiter {
-            waiter.fire();
+            waiter.fire(WakeCause::Ready);
         }
         taken.updates
     }
@@ -148,12 +131,7 @@ fn emit(update: Vec<u8>) -> Result<(), EmitError> {
             drop(channel);
             let registration = preempt::wait_register().map_err(|_| EmitError::WrongContext)?;
             let seq = registration.seq;
-            let waiter = Waiter {
-                latch: registration.latch,
-                seq,
-                sink: registration.sink,
-                job_id: registration.job_id,
-            };
+            let waiter = Waiter::of(registration);
             let early = {
                 let channel = workers::active_stream().expect("the stream outlives its job");
                 let mut inner = channel.lock();
@@ -167,7 +145,7 @@ fn emit(update: Vec<u8>) -> Result<(), EmitError> {
             };
             if let Some(waiter) = early {
                 // The pump let the update in before the latch was armed.
-                waiter.fire();
+                waiter.fire(WakeCause::Ready);
             }
             let _ = preempt::wait_park(seq);
             Ok(())

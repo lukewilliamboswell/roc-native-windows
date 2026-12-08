@@ -18,12 +18,11 @@
 //!
 //! In a spec that does not make time or entropy live, each attempt reads
 //! its request's `host_spec_io::inputs::Draws`, keyed by the request's
-//! issue order, with the spec's virtual clocks
-//! (`docs/internal/t1-spec-io.md`). A `job-inputs` fixture that runs out
-//! answers `INPUTS_EXHAUSTED` and fails the spec. Under `record-fixtures`
-//! with a `job-inputs` form, every value a job reads is noted, live or
-//! simulated, and written as that fixture, so a replay of a recorded
-//! connection (an NTLM bind, say) draws the same bytes again.
+//! issue order, with the spec's virtual clocks. A `job-inputs` fixture that
+//! runs out answers `INPUTS_EXHAUSTED` and fails the spec. Under
+//! `record-fixtures` with a `job-inputs` form, every value a job reads is
+//! noted, live or simulated, and written as that fixture, so a replay of a
+//! recorded connection (an NTLM bind, say) draws the same bytes again.
 //!
 //! Each answers `[0]` and the value, or one code byte: [`TOO_LARGE`],
 //! [`UNAVAILABLE`], a simulation code (160-175), or 254 `WrongContext`.
@@ -38,8 +37,7 @@ use host_spec_io::inputs::{Draws, Inputs};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime};
 
-/// More than 65,536 random bytes were asked for; nothing was drawn. From
-/// N's range of job effect answers (`docs/internal/allocations.adoc`).
+/// More than 65,536 random bytes were asked for; nothing was drawn.
 pub(super) const TOO_LARGE: u8 = 108;
 /// Windows could not supply the value.
 pub(super) const UNAVAILABLE: u8 = 109;

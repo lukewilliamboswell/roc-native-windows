@@ -1,7 +1,9 @@
 //! The host boundary for platform/main.roc. The checked Roc layouts are
 //! covered by size and field-offset assertions below.
 
-use crate::effects::{handles, heap, preempt};
+#[cfg(test)]
+use crate::effects::heap;
+use crate::effects::{handles, preempt};
 use crate::observe::{self, AllocKind, LogLevel};
 use crate::roc_platform_abi::{
     self as glue, AskForHost as Ask, InitForHost as Step, RocListWith, WorkerRuntimeKept,
@@ -44,33 +46,6 @@ impl RocListWith<u8, false> {
                 elements,
                 length: bytes.len(),
                 capacity_or_alloc_ptr: bytes.len() << 1,
-            }
-        }
-    }
-
-    /// A list of `len` bytes written in place by `fill`, or empty when
-    /// `fill` fails. Saves the copy `owned_bytes` makes of a host buffer.
-    #[allow(dead_code)]
-    pub(crate) fn owned_filled(len: usize, fill: impl FnOnce(&mut [u8]) -> bool) -> Self {
-        if len == 0 {
-            return Self::EMPTY;
-        }
-        // SAFETY: Allocated space covers the refcount plus the entire list.
-        // The bytes are zeroed before `fill` sees them, and a failed fill
-        // frees the allocation it was given before anything else holds it.
-        unsafe {
-            let base = roc_alloc(WORD + len, WORD);
-            let elements = base.cast::<u8>().add(WORD);
-            elements.write_bytes(0, len);
-            if !fill(slice::from_raw_parts_mut(elements, len)) {
-                roc_dealloc(base, WORD);
-                return Self::EMPTY;
-            }
-            base.cast::<usize>().write(1);
-            Self {
-                elements,
-                length: len,
-                capacity_or_alloc_ptr: len << 1,
             }
         }
     }
@@ -184,16 +159,6 @@ impl RocListWith<u8, false> {
     /// A page-side list of handle boxes: each box is its handle's slot in
     /// the handle heap, so freeing it releases the handle.
     pub(crate) fn owned_handles(handles: &[u64]) -> Self {
-        Self::boxed_handles(handles, box_handle)
-    }
-
-    /// A worker-side list of handle boxes. See `box_worker_handle`.
-    #[allow(dead_code)]
-    pub(crate) fn owned_worker_handles(handles: &[u64]) -> Self {
-        Self::boxed_handles(handles, box_worker_handle)
-    }
-
-    fn boxed_handles(handles: &[u64], boxed: fn(u64) -> RocBox) -> Self {
         if handles.is_empty() {
             return Self::EMPTY;
         }
@@ -205,7 +170,7 @@ impl RocListWith<u8, false> {
             base.add(1).write(1);
             let elements = base.add(2).cast::<RocBox>();
             for (index, token) in handles.iter().copied().enumerate() {
-                elements.add(index).write(boxed(token));
+                elements.add(index).write(box_handle(token));
             }
             Self {
                 elements: elements.cast(),
@@ -247,9 +212,14 @@ impl RocListWith<u8, false> {
     }
 }
 
-/// Allocate a Box(U64) holding `token`, returning its base (the refcount)
-/// and the payload pointer Roc holds.
-fn new_handle_box(token: u64) -> (*mut c_void, RocBox) {
+/// A page handle's box: its slot in the handle heap.
+pub(crate) fn box_handle(token: u64) -> RocBox {
+    handles::slot_box(host_handles::token::Token(token))
+}
+
+/// A handle box for a worker's own thread-local handle table. Used by tests.
+#[cfg(test)]
+pub(crate) fn box_worker_handle(token: u64) -> RocBox {
     // SAFETY: Box(U64) has a one-word refcount followed by its aligned
     // U64 payload.
     unsafe {
@@ -257,22 +227,8 @@ fn new_handle_box(token: u64) -> (*mut c_void, RocBox) {
         base.cast::<usize>().write(1);
         let payload = base.cast::<u8>().add(WORD).cast::<u64>();
         payload.write(token);
-        (base, payload.cast())
+        payload.cast()
     }
-}
-
-/// A page handle's box: its slot in the handle heap.
-pub(crate) fn box_handle(token: u64) -> RocBox {
-    handles::slot_box(host_handles::token::Token(token))
-}
-
-/// A handle box for a worker's own thread-local handle table. The worker
-/// table owns the handle until its job ends, so freeing the box has nothing
-/// to release, and neither minting nor freeing it may take the global handle
-/// table's lock that the UI thread and every other worker contend on.
-#[allow(dead_code)]
-pub(crate) fn box_worker_handle(token: u64) -> RocBox {
-    new_handle_box(token).1
 }
 
 /// Rule R4 fallible worker handle box (`try_take` on a worker arena).
@@ -473,6 +429,35 @@ fn allocation_layout(size: usize, alignment: usize) -> (Layout, usize) {
     try_allocation_layout(size, alignment).expect("invalid Roc alignment or size")
 }
 
+#[cfg(test)]
+#[inline]
+fn current_ledger() -> u16 {
+    heap::current()
+}
+#[cfg(not(test))]
+#[inline]
+fn current_ledger() -> u16 {
+    0
+}
+
+#[cfg(test)]
+#[inline]
+fn charge_ledger(ledger: u16, bytes: usize) {
+    heap::charge(ledger, bytes);
+}
+#[cfg(not(test))]
+#[inline]
+fn charge_ledger(_ledger: u16, _bytes: usize) {}
+
+#[cfg(test)]
+#[inline]
+fn credit_ledger(ledger: u16, bytes: usize) {
+    heap::credit(ledger, bytes);
+}
+#[cfg(not(test))]
+#[inline]
+fn credit_ledger(_ledger: u16, _bytes: usize) {}
+
 /// Rule R4 fallible allocation for host functions: draws from pre-reserved credit
 /// (`try_take`) when on a worker arena, never parks and never aborts.
 fn try_roc_alloc(size: usize, alignment: usize) -> Option<*mut c_void> {
@@ -484,7 +469,7 @@ fn try_roc_alloc(size: usize, alignment: usize) -> Option<*mut c_void> {
         return Some(ptr.cast());
     }
     let (layout, header) = try_allocation_layout(size, alignment)?;
-    let ledger = heap::current();
+    let ledger = current_ledger();
     let _align_u32 = u32::try_from(alignment).ok()?;
     // SAFETY: Layout is valid and non-zero.
     unsafe {
@@ -492,7 +477,7 @@ fn try_roc_alloc(size: usize, alignment: usize) -> Option<*mut c_void> {
         if base.is_null() {
             return None;
         }
-        heap::charge(ledger, layout.size());
+        charge_ledger(ledger, layout.size());
         let result = base.add(header);
         result
             .cast::<Allocation>()
@@ -518,10 +503,10 @@ extern "C" fn roc_alloc(size: usize, alignment: usize) -> *mut c_void {
 }
 
 /// Allocate, charging the whole footprint, header and padding included,
-/// to the job running on this thread.
+/// to the job running on this thread (in tests).
 fn allocate(size: usize, alignment: usize) -> *mut c_void {
     let (layout, header) = allocation_layout(size, alignment);
-    let ledger = heap::current();
+    let ledger = current_ledger();
     // SAFETY: The extra header bytes keep the returned address aligned,
     // while giving us the size needed to free it through Rust's allocator.
     unsafe {
@@ -529,7 +514,7 @@ fn allocate(size: usize, alignment: usize) -> *mut c_void {
         if base.is_null() {
             handle_alloc_error(layout);
         }
-        heap::charge(ledger, layout.size());
+        charge_ledger(ledger, layout.size());
         let result = base.add(header);
         result
             .cast::<Allocation>()
@@ -573,7 +558,7 @@ unsafe fn release(ptr: *mut c_void, note: bool) {
             observe::note_alloc(AllocKind::Free, ptr as u64, 0, 0, meta.size as u64);
         }
         let (layout, header) = allocation_layout(meta.size, meta.alignment());
-        heap::credit(meta.ledger, layout.size());
+        credit_ledger(meta.ledger, layout.size());
         dealloc(ptr.cast::<u8>().sub(header), layout);
     }
 }
@@ -622,15 +607,15 @@ unsafe fn reallocate(ptr: *mut c_void, size: usize, alignment: usize) -> (*mut c
             if new_base.is_null() {
                 handle_alloc_error(new_layout);
             }
-            let ledger = heap::current();
+            let ledger = current_ledger();
             let (old, new) = (old_layout.size(), new_layout.size());
             if ledger != previous.ledger {
-                heap::credit(previous.ledger, old);
-                heap::charge(ledger, new);
+                credit_ledger(previous.ledger, old);
+                charge_ledger(ledger, new);
             } else if new >= old {
-                heap::charge(ledger, new - old);
+                charge_ledger(ledger, new - old);
             } else {
-                heap::credit(ledger, old - new);
+                credit_ledger(ledger, old - new);
             }
             let result = new_base.add(new_header);
             result
