@@ -197,21 +197,23 @@ xref:apps.adoc#run-programs[Run other programs].
 A job that waits holds no worker thread and no admission slot. Its
 arena returns its free pages, then its fiber parks. A small waiter costs
 about 40 KiB, measured from 100 to 10,000 waiters at once
-(`docs/internal/w-bench-results.md`). Thousands of waiting jobs are
-ordinary. Up to 10,000 jobs may wait apart from a slot; past that, a job
-waits in its slot, and nothing fails. Waiting jobs together hold at most
-half the worker memory budget, so a fresh job always fits beside them.
-A waiting job is never stopped for memory.
+(xref:contributing.adoc#crawl-benchmark[Waiting-job crawl benchmark]).
+Thousands of waiting jobs are ordinary. Up to 10,000 jobs may wait apart
+from a slot; past that, a job waits in its slot, and nothing fails.
+Waiting jobs together hold at most half the worker memory budget, so a
+fresh job always fits beside them. A waiting job is never stopped for
+memory.
 
-Enforced by the wait primitive, `host_reactor::wait` (`WaitPrimitive`,
-`Waker`), and its latch, `host_reactor::latch`. The reactor thread in
-`host/src/effects/reactor.rs` waits on one I/O completion port, with the
-earliest entry of `host_reactor::deadline` as its timeout. The park is
-in `host/src/effects/preempt.rs`. Admission, the waiting and ready sets
-and re-admission are in `host-scheduler` (`DEFAULT_WAITING_CAP`). Each live
-job takes a 4 MiB segment of one arena region
-(`host/src/effects/arena.rs`), and the region's 64 GiB floor holds
-16,384 of them, more than the admitted and waiting jobs together.
+Enforced by the wait latch (`host_reactor::latch`) and shared wait types
+(`host_reactor::wait`). The reactor thread in `host/src/effects/reactor.rs`
+waits on one I/O completion port, with the earliest entry of
+`host_reactor::deadline` as its timeout and a high-resolution waitable
+timer for sub-tick wakes. The park is in `host/src/effects/preempt.rs`.
+Admission, the waiting and ready sets and re-admission are in
+`host-scheduler` (`DEFAULT_WAITING_CAP`). Each live job takes a 4 MiB
+segment of one arena region (`host/src/effects/arena.rs`), and the
+region's 64 GiB floor holds 16,384 of them, more than the admitted and
+waiting jobs together.
 
 === What a job opens belongs to the host
 
@@ -228,8 +230,9 @@ deletes its fiber.
 Enforced by `host-handles` (slots, tokens, `ledger::OwnerLedger`,
 `slot::Destroy`, the retire stack) and its shell,
 `host/src/effects/handles.rs`, with the `roc_dealloc` hook in
-`host/src/abi.rs`. The reaper thread is in `preempt.rs`. An operation's
-reference is `host_reactor::ops`.
+`host/src/abi.rs`. The reaper thread is in `preempt.rs`. Each operation
+in flight keeps its own reference in `host/src/effects/reactor.rs`
+(`IoOp`) until its completion arrives.
 
 === A handle sent between page and job moves
 
@@ -307,7 +310,7 @@ every program the app started ends when the app does. See
 === Outcomes are typed, and specs simulate them
 
 Every answer is a code byte and a payload, from the feature's range in
-`docs/internal/allocations.adoc`. The feature's Roc module decodes it at
+`docs/allocations.adoc`. The feature's Roc module decodes it at
 the door into a typed error (`Tcp.roc`, `Cmd.roc`, `System.roc`), with an
 `expect` for each code. App code matches on the tag and never reads a
 message.
@@ -379,38 +382,32 @@ xref:contributing.adoc#host-crates[Host crates] for the commands.
 | Crate | What it owns | Its shell, in the host crate
 | `host-policy` | Canonical HTTP origins and TCP endpoints and the match against them; the write-once grant table; which caller context may call which effect | `host/src/grants.rs`, `host/src/context.rs`, `effects/http.rs`, `effects/tcp/mod.rs`
 | `host-scheduler` | Worker admission, memory budget, eviction and slices; the waiting and ready sets and re-admission; a streaming task's delivery queue (`stream`) | `effects/scheduler.rs` (the low-memory notification), `worker_coordinator.rs`, `effects/streams.rs`
-| `host-reactor` | The wait primitive and its latch; the deadline heap; what an operation in flight owns and how it is cancelled | `effects/reactor.rs` (the completion port thread, high-resolution timer, `CancelIoEx`), `effects/waits.rs`
+| `host-reactor` | The wait vocabulary and register-against-wake latch; the deadline heap; numeric time | `effects/reactor.rs` (the completion port thread, high-resolution timer, `IoOp`, `CancelIoEx`), `effects/waits.rs`
 | `host-handles` | Slots, tokens and generations; kinds, caps and sharing; owner ledgers; the lock-free drop and the retire stack | `effects/handles.rs` (the reserved range, the reaper's signal), the `roc_dealloc` hook in `abi.rs`
 | `host-net` | Read bound and write chunks; connect and I/O budgets; the StartTLS guard; close states; TLS record framing, handshake phases, `close_notify` and truncation, typed failures, PEM roots | `effects/tcp/` (Winsock, name lookup), `net/tls/` (SChannel, chain building)
 | `host-cmd` | Command-line quoting and the batch-file rule; the `PATH` name; the request wire; the environment block; the two bounded pipe buffers | `effects/cmd.rs`, `effects/cmd/launch.rs`, `effects/cmd/process.rs`
-| `host-spec-io` | Fixture formats; the transcript matcher and pacer; simulated connections and processes; a job's deterministic inputs; the recorder's format | `host/src/spec/`, `effects/cmd/simulated.rs`
+| `host-spec-io` | Fixture formats; the transcript matcher and pacer; simulated connections and processes; a job's deterministic inputs; the recorder's format | `host/src/spec/`, `effects/tcp/simulated.rs`, `effects/cmd/simulated.rs`
 |===
 
 === The traits at the seams
 
-Each trait is defined in its pure crate and implemented in the host
-crate. Stage 0b of the effects-that-wait work fixed them before either
-side was built (`docs/internal/w0-workers-that-wait.md`, "The four
-interfaces").
+Where a pure crate must call back into the host crate, it defines a small
+trait that the host crate implements:
 
-* `host_reactor::wait::WaitPrimitive` registers a wait and parks the job
-  (`preempt.rs`). `Waker` fires it from any thread. `ops::OpCancel` asks
-  Windows to cut an operation short (`effects/reactor.rs`).
-* `host_scheduler::reap::Reaper` takes a claimed job to the reaper thread
-  (`preempt.rs`). `directive::PoolControl` is defined but not used yet:
-  the scheduler still returns `ReleaseActions`, which
-  `worker_coordinator.rs` applies.
 * `host_handles::memory::SlotMemory` is the reserved address range
   (`VirtualAlloc`). `guard::DeallocGuard` keeps a fiber switch out of a
-  retire (`preempt.rs`'s depth guard). `reap::ReaperSignal` wakes the
+  drop (`preempt.rs`'s depth guard). `reap::ReaperSignal` wakes the
   reaper, and `reap::CapWake` wakes a job waiting at a cap
   (`waits::CapWaiters`). `slot::Destroy` is each kind's destructor, which
   must not block.
 * `host_spec_io::net::Admitted` and `process::CmdAdmitted` are proofs
   that only the host's policy check makes.
 
-`host-policy`, `host-net` and `host-cmd` need no trait: they take bytes
-and values and return decisions.
+The other pure crates need no callback traits: `host-scheduler` returns
+`ReleaseActions` and decisions that `worker_coordinator.rs` applies;
+`host-reactor` exposes `Latch` and `DeadlineHeap`, driven directly by
+`effects/reactor.rs` and `effects/preempt.rs`; `host-policy`, `host-net`
+and `host-cmd` take bytes and values and return decisions.
 
 === Models and their checks
 
@@ -421,7 +418,7 @@ and values and return decisions.
 | `tcp_policy.qnt` | `host-policy` (`tcp.rs`) | `tests/tcp_policy_model.rs` | none
 | `worker_scheduler.qnt` | `host-scheduler` (`scheduler.rs`) | `src/wait_model.rs` | none
 | `stream_delivery.qnt` | `host-scheduler` (`stream.rs`) | `src/stream_model.rs` | none
-| `host_reactor.qnt` | `host-reactor` | `tests/latch_model.rs` | `loom_tests` in `latch.rs` and `ops.rs`
+| `host_reactor.qnt` | `host-reactor` | `tests/latch_model.rs` | `loom_tests` in `latch.rs`
 | `host_handles.qnt` | `host-handles` | `tests/model.rs` | `tests/loom.rs`
 | none | `host-net` | `tests/budget.rs`, `tests/conn.rs`, `tests/io.rs`, and in `tls.rs` | none
 | none | `host-cmd` | `tests/quoting.rs`, `tests/batch.rs`, `tests/pipes.rs` | none
@@ -659,6 +656,29 @@ same checks apply. There is no switch that turns checking off. The code
 is `host/src/net/tls/validate.rs`, with framing and phases in
 `host-net`.
 
+*SChannel status mapping.* `host_net::tls::classify` maps SChannel and
+CryptoAPI `HRESULT` statuses to `Tcp.TlsError`:
+
+[cols="1,2,2",options="header"]
+|===
+| Status | Win32 constant | `TlsError`
+| `0x800B0109` | `CERT_E_UNTRUSTEDROOT` | `UnknownIssuer`
+| `0x800B010A` | `CERT_E_CHAINING` | `UnknownIssuer`
+| `0x80090325` | `SEC_E_UNTRUSTED_ROOT` | `UnknownIssuer`
+| `0x800B0101` | `CERT_E_EXPIRED` | `Expired`
+| `0x80090328` | `SEC_E_CERT_EXPIRED` | `Expired`
+| `0x800B010F` | `CERT_E_CN_NO_MATCH` | `NameMismatch`
+| `0x80090322` | `SEC_E_WRONG_PRINCIPAL` | `NameMismatch`
+| anything else | | `HandshakeFailed(status)`
+|===
+
+Common `HandshakeFailed` statuses include `0x80090331`
+(`SEC_E_ALGORITHM_MISMATCH`, a TLS 1.0 or 1.1 server below the protocol
+floor), `0x80090326` (`SEC_E_ILLEGAL_MESSAGE`, raised by `host-net`'s
+record framing at the first five bytes when the peer replies in plaintext
+instead of TLS), and `0x80092010` (`CRYPT_E_REVOKED`, a certificate
+cached as revoked).
+
 *What TLS does not verify.* Revocation is read from the local cache only
 and soft-fails: a certificate the cache says is revoked is refused
 (`HandshakeFailed(0x80092010)`), and one whose status is not cached
@@ -718,23 +738,39 @@ contain the code that starts processes (`check_linked_features!` in
 
 *Untrusted targets.* A program name chosen by untrusted data lets that
 data run anything. Arguments are safer, not safe. Each one reaches the
-program exactly as written, quoted by `host-cmd`, and no shell reads it.
-The program still reads it by its own rules: an argument that starts
-with `-` may be taken as an option. Put `--` before untrusted arguments
-when the program supports it. The platform refuses to run a batch file
-(`BatchFile`), under every spelling Windows would still run as one,
-because `cmd.exe` reads its arguments by other rules
-(`docs/internal/p-cmd-quoting.md`). Never pass untrusted text to
-`cmd.exe` or to PowerShell's `-Command`.
+program exactly as written, quoted for the Microsoft C runtime by
+`host-cmd` (using the Rust standard library's audited `append_arg` rules,
+passing the resolved path as `lpApplicationName`, and refusing any NUL),
+and no shell reads it. The program still reads it by its own rules: an
+argument that starts with `-` may be taken as an option. Put `--` before
+untrusted arguments when the program supports it.
+
+*Batch files are refused (BatBadBut).* `CreateProcessW` implicitly runs
+`.bat` and `.cmd` files through `cmd.exe`, which expands `%VAR%` before
+parsing quotes and treats `&`, `|`, `<`, `>`, `^`, `(`, `)` (and `!VAR!`
+with delayed expansion) as shell syntax. An argument quoted for the C
+runtime can therefore break out and execute commands (the 2024 "BatBadBut"
+class: umbrella CVE-2024-3566, Rust CVE-2024-24576, and the trailing
+dot/space bypass CVE-2024-43402). Even `cmd.exe`-specific escaping cannot
+keep the platform's promise that arguments reach the child unchanged (and
+cannot pass `\r` or `\n`), so `host-cmd` refuses to launch a batch file
+directly (`BatchFile`). Detection inspects the final path component after
+resolution, refuses `:` (alternate data streams such as `a.txt:x.bat`),
+strips trailing `.` and space characters in any mix (CVE-2024-43402), and
+refuses names ending in `.bat` or `.cmd` (ASCII case-insensitive). An
+author who explicitly wants a batch file can invoke
+`Cmd.new("cmd.exe").args(["/d", "/c", path, ...])` and own that choice.
+Never pass untrusted text to `cmd.exe` or to PowerShell's `-Command`.
 
 *The name as written.* A name with a path separator is used as a path.
 A bare name is looked up only in the folders of the `PATH` the app
 started with, as written and then with `.exe` added. `PATHEXT` is never
-read, and unlike `CreateProcessW` the app's folder and the current
-folder are not searched. A folder on `PATH` that others can write to can
-still hold a program of the same name, so give a full path, or package
-the program and use `Cmd.asset`, when it matters which file runs. The
-resolved path is the one checked and launched.
+read (so a `.bat` or `.cmd` earlier on `PATH` cannot shadow an `.exe`),
+and unlike `CreateProcessW` the app's folder and the current folder are
+not searched. A folder on `PATH` that others can write to can still hold
+a program of the same name, so give a full path, or package the program
+and use `Cmd.asset`, when it matters which file runs. The resolved path
+is the one checked and launched.
 
 *What the child gets.* The user's identity and environment, with the
 `env` changes on top. It inherits no handle but those of its standard

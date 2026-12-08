@@ -280,7 +280,7 @@ Report : { line : U64, column : U64, step : Str, work : Work, spans : Work, hand
 Measure : { label : Str, run_ms : U64, work : Try(Work, Str), spans : Work, handles : Handles, peak : U64 }
 
 ## The `crawl` scenario (`--io`): thousands of worker jobs that wait, live,
-## not in spec mode (docs/internal/w0-workers-that-wait.md, W1). It runs the
+## not in spec mode (see docs/contributing.adoc#crawl-benchmark). It runs the
 ## host's ignored `crawl_benchmark` test once per size and prints its
 ## `crawl-result` line. Local only: it measures this machine.
 IoOptions : { sizes : List(U64), wait : Str, hold_ms : U64 }

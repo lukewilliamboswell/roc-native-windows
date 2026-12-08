@@ -1,0 +1,190 @@
+= Number and name allocations
+
+This reference table records the stable, non-overlapping ranges of names,
+numbers, result codes, and loopback test ports used across the platform
+and host. Do not reuse a taken number for a new meaning.
+
+== Hosted function names
+
+Each symbol in the `hosted` block of `platform/main.roc` uses the prefix
+for its subsystem.
+
+[cols="2,3,4",options="header"]
+|===
+| Subsystem | Prefix | Notes
+| Core file effects | `roc_task_` | Job file effects (`platform/Hosted.roc`).
+| Engine entry points | `roc_engine_` | Provided entry points, not hosted (`roc_engine_register`, the startup pass).
+| Feature registration | `roc_windows_register_` | One per feature, named `roc_windows_register_<feature>` (`roc_windows_register_tcp`, `roc_windows_register_cmd`, etc.).
+| Workers and waits | `roc_wait_` | The wait primitive and `System.sleep!`.
+| Host-owned handles | `roc_handle_` | Typed heap operations and the test-only probe resource.
+| TCP, TLS, and job inputs | `roc_tcp_`, `roc_tls_`, `roc_job_clock_`, `roc_job_random_` | Connections, TLS, and job-side clocks and random bytes.
+| External programs (`Cmd`) | `roc_cmd_` | Process launch, pipes, and waits.
+| Streaming tasks | `roc_stream_` | Streaming task delivery.
+| Spec simulation | `roc_spec_` | Reserved for spec forms that need a hosted call.
+| Build-time values | `roc_build_` | Reserved.
+|===
+
+== Feature names and numbers
+
+A feature name is the `Win.Features.<name>` registration, the
+`roc_windows_register_<name>` symbol, and the `host_policy::Feature`
+variant. The number is `Feature`'s stable code, used in diagnostics and
+the sealed grant table.
+
+[cols="2,4,2",options="header"]
+|===
+| Subsystem | Names | Numbers
+| Core features | `clipboard` 1, `direct3d` 2, `files` 3, `grid` 4, `http` 5, `image_codecs` 6, `taskbar` 7, `workers` 8 | 1–8
+| Workers and waits | Reserved (waiting extends `workers`) | 9–11
+| Host-owned handles | Reserved (test-only probe if needed) | 12–15
+| TCP and TLS | `tcp` 16 (TLS links with `tcp`) | 16–23
+| External programs (`Cmd`) | `cmd` 24 | 24–31
+| Streaming tasks | Reserved (streaming extends `workers`) | 32–35
+| Spec simulation | Reserved | 36–39
+| Build-time values | Reserved | 40–43
+| Unassigned | | 44–255
+|===
+
+== Handle kind numbers
+
+The kind is bits 16 to 23 of a handle token (`host_handles::token::Kind`),
+so it is a byte.
+
+[cols="2,2,4",options="header"]
+|===
+| Subsystem | Range | Notes
+| Core | 0, 1 | 0 is never a kind. 1 is a file or builder (`FileInternal.handle_kind`).
+| Host-owned handles | 2–15 | Typed heap kinds and the test-only probe resource (2).
+| Workers and waits | 16–23 | Reactor waitables, if any.
+| TCP and TLS | 24–39 | Connections (24) and related handles.
+| External programs (`Cmd`) | 40–55 | Processes (40) and their pipes.
+| Streaming tasks | 56–63 | Stream cursors, if any.
+| Spec simulation | 64–71 | Simulated resources that need a kind of their own.
+| Build-time values | 72–79 | Reserved.
+| Unassigned | 80–255 |
+|===
+
+== Result and fault code bytes
+
+=== Codes shared by the whole platform
+
+These answer the same way from every effect that can produce them, so
+Roc decodes them to one tag with one name everywhere.
+
+[cols="1,1,4",options="header"]
+|===
+| Code | Tag | Meaning
+| 254 | `WrongContext` | The effect was called in a context that may not call it (`host_policy::context`). Nothing happened.
+| 253 | `NotPermitted` | The app's grants do not admit the target, or the feature is not registered. Nothing happened.
+| 240–252, 255 | | Reserved for the platform.
+|===
+
+=== Job effect answers
+
+The first byte of a hosted job effect's answer, when it is not success.
+Each subsystem answers from its own range, plus the shared codes above.
+
+[cols="2,2,4",options="header"]
+|===
+| Subsystem | Range | Notes
+| Core file effects | 1–31 | File effects: refusals 1–4, contract violations 16–20 (`platform/Hosted.roc`).
+| Workers and waits | 32–47 | Waits, `sleep!`, and their outcomes.
+| Host-owned handles | 48–63 | Dead handle (`Closed`), cap reached, and handle contract violations.
+| TCP, TLS, and job inputs | 64–111 | Connect, I/O, and TLS failures (`ConnectError`, `IoError`, `TlsError`), and job inputs.
+| External programs (`Cmd`) | 112–143 | Launch, I/O, and wait failures.
+| Streaming tasks | 144–159 | Stream delivery.
+| Spec simulation | 160–175 | Simulation-only failures (`host_spec_io::codes`), such as 160 `NO_FIXTURE`, 161 `FIXTURE_EXHAUSTED`, 162 `MISMATCH`, 163 `INPUTS_EXHAUSTED`.
+| Build-time values | 176–191 | Reserved.
+| Unassigned | 192–239 |
+|===
+
+=== Registration results
+
+`roc_windows_register_<feature>` answers one byte.
+
+[cols="1,4",options="header"]
+|===
+| Code | Meaning
+| 0 | Registered.
+| 1 | The feature was already registered in this startup pass.
+| 2 | The grant is invalid; the host reports which entry and why.
+| 254 | `WrongContext`: called outside the startup pass, or after the table was sealed.
+|===
+
+=== Worker job failures
+
+The failure byte of a worker job's answer (`host/src/effects/workers.rs`).
+
+[cols="2,2,4",options="header"]
+|===
+| Subsystem | Range | Notes
+| Core | 1–15 | 1 contract, 2 resource limit, 3 out of memory, 6 unavailable.
+| Workers and waits | 16–23 | A job abandoned after a waiting effect (`Interrupted`), and other wait outcomes.
+| Host-owned handles | 24–31 | Handle transfer failures.
+| TCP and TLS | 32–39 | Reserved.
+| External programs (`Cmd`) | 40–47 | Reserved.
+| Streaming tasks | 48–55 | Stream ended by the host.
+| Spec simulation | 56–59 | Reserved.
+| Build-time values | 60–63 | Reserved.
+| Unassigned | 64–255 |
+|===
+
+== Service answer tags
+
+The `U16` tag of a service answer (`service_answer` in the host). Tags
+up to 87 are used by core services.
+
+[cols="2,2",options="header"]
+|===
+| Subsystem | Range
+| Core | 1–87
+| Feature registration | 88–95
+| Workers and waits | 96–111
+| Host-owned handles | 112–127
+| TCP and TLS | 128–159
+| External programs (`Cmd`) | 160–191
+| Streaming tasks | 192–207
+| Spec simulation | 208–223
+| Build-time values | 224–239
+| Unassigned | 240 and above
+|===
+
+== Service kinds
+
+The `U16` kind of a service request. Kinds 1–23, 40–63, and 120 are used
+by core services.
+
+[cols="2,2",options="header"]
+|===
+| Subsystem | Range
+| Core | 1–23, 40–63, 120
+| Feature registration | 124–127
+| Workers and waits | 128–143
+| Host-owned handles | 144–151
+| TCP and TLS | 152–167
+| External programs (`Cmd`) | 168–183
+| Streaming tasks | 184–191
+| Spec simulation | 192–199
+| Build-time values | 200–207
+| Unassigned | 24–39, 64–119, 121–123, 208 and above
+|===
+
+== Loopback ports
+
+Ports on `127.0.0.1` for test servers, fixtures, and benchmarks. The
+ranges sit below the Windows dynamic range (49152 and above) so local
+test suites do not collide.
+
+[cols="2,2,4",options="header"]
+|===
+| Subsystem | Range | Notes
+| Core examples | 8000, 48393 | `scripts/serve.roc` examples and the HTTP example's fixture server.
+| Workers and waits | 47000–47099 | The crawl benchmark's servers.
+| Host-owned handles | 47100–47199 |
+| TCP and TLS | 47200–47399 | Loopback round trips and TLS tests.
+| External programs (`Cmd`) | 47400–47499 |
+| Streaming tasks | 47500–47599 | Server-Sent Events tests.
+| Spec simulation | 47600–47799 | Recorder and fixture tests (47700: `examples/tcp` local test server).
+| Build-time values | 47800–47849 |
+| Unassigned | 47850–47999 |
+|===

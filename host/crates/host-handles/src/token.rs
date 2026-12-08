@@ -20,7 +20,7 @@
 //! 2^32 reuses of one slot.
 
 /// A kind of host-owned resource: a byte, from the allocation table's
-/// handle kind numbers (`docs/internal/allocations.adoc`).
+/// handle kind numbers (`docs/allocations.adoc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Kind(pub u8);
 

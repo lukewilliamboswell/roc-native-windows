@@ -155,12 +155,15 @@ A file the app opens by name at run time is a packaged asset
 with `Win.asset`. A file import is a value inside the program, so nothing
 is installed and nothing can be swapped after the build.
 
-Known issue: with the tested nightly, when a crashing constant is in a
-module the app imports, such as `Build`, a second build with a warm cache
-can stop with `Access violation in the Roc compiler` instead of the
-message that names the file. The build still fails, so the app never
-runs with the bad value. `roc check --no-cache src/main.roc` prints the
-named message.
+Known issue: with the tested nightly, when a crashing compile-time
+constant is directly in a module the app imports, such as `Build`, a
+second `roc check` or build with a warm cache can stop with
+`Access violation in the Roc compiler` instead of the message that names
+the file. (A `crash` inside a `match` in a helper function called by the
+constant, as in the Variants example, did not reproduce it.) The build
+still fails, so the app never runs with the bad value, and no workaround
+is applied. `roc check --no-cache src/main.roc` restores the named
+message.
 
 [#build-variants]
 === Choose a build variant

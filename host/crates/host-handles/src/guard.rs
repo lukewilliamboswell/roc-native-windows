@@ -1,16 +1,9 @@
-//! The guard around `roc_dealloc` on a worker fiber: interface 4 of the four
-//! fixed in Stage 0b.
+//! The guard around `roc_dealloc` on a worker fiber.
 //!
-//! Retiring a slot is two steps: mark it retired, then push it on the
-//! retire stack (and wake the reaper if the stack was empty). A preemption
-//! or an abandon between them would leave a slot retired but on no stack,
-//! never destroyed. On a worker fiber the retire therefore runs inside the
-//! same host-call guard that already protects arena frees (`preempt.rs`,
-//! `try_worker_roc_dealloc`): with the depth raised, no clock preemption
-//! lands, and a stop is deferred to the outermost tail, after the retire
-//! has finished. Stage 0b chose this over making the retire one atomic step
-//! that a stop reconciles (`docs/internal/h0-host-owned-handles.md`, point
-//! 3).
+//! On a worker fiber, `roc_dealloc` runs inside the same host-call guard
+//! that already protects arena frees (`preempt.rs`, `try_worker_roc_dealloc`):
+//! with the depth raised, no clock preemption lands, and a stop is deferred
+//! to the outermost tail, after the drop has finished.
 //!
 //! On the page's engine thread there are no fibers, so the guard is the
 //! identity.

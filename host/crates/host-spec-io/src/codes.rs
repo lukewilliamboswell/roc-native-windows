@@ -1,7 +1,7 @@
 //! Simulation-only failures, their result codes, and transcript mismatches.
 //!
-//! The codes are T's range of job effect answers (160–175,
-//! `docs/internal/allocations.adoc`). They exist only in spec mode. The
+//! The codes are the spec-simulation range of job effect answers (160–175,
+//! `docs/allocations.adoc`). They exist only in spec mode. The
 //! Roc decoders for `Tcp` and `Cmd` read a code in this range as
 //! `Unavailable(code)`, so app code sees an ordinary failure and the spec
 //! stays deterministic; the spec runner reports the cause.

@@ -14,8 +14,7 @@
 //! retires the slot and pushes it on the retire stack, by whoever owns the
 //! slot, once nothing can still name it:
 //!
-//! - **the page**, once the engine's batch has been applied (the batch
-//!   rule, `docs/internal/h0-host-owned-handles.md` point 6):
+//! - **the page**, once the engine's batch has been applied (the batch rule):
 //!   [`Heap::publish_page`];
 //! - **a job attempt**, at its next hosted effect and when its answer has
 //!   been read (the answer rule: an answer's tokens stay valid while the

@@ -32,7 +32,7 @@ pub enum Grant {
 }
 
 /// A native feature an app can register through `Win.Features`. The
-/// numbers are stable (`docs/internal/allocations.adoc`).
+/// numbers are stable (`docs/allocations.adoc`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum Feature {

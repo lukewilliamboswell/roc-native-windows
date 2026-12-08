@@ -504,7 +504,7 @@ check_exit = |status, step|
 ## import, so before Roc reads the app the launcher copies the chosen
 ## variant to config/selected/, which the app imports from and git ignores.
 ## An app without config/ is built exactly as before. See "Choose a build
-## variant" in docs/apps.adoc and docs/internal/build-variants.adoc.
+## variant" in docs/apps.adoc.
 Variant : [NoVariants, Chosen(Str)]
 
 Selection : [NothingSelected, Selected({ name : Str, stamp : Str })]

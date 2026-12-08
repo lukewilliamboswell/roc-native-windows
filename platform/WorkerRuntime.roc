@@ -249,8 +249,8 @@ WorkerRuntime := [].{
 
 	# -- Streaming tasks ------------------------------------------------------
 
-	## The streaming worker request kind (`docs/internal/allocations.adoc`,
-	## R's service kinds 184-191): a keep byte, then a worker request.
+	## The streaming worker request kind (`docs/allocations.adoc`,
+	## service kinds 184-191): a keep byte, then a worker request.
 	stream_kind : U16
 	stream_kind = 184
 

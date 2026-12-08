@@ -229,7 +229,7 @@ Cmd := [].{
 	asset = |name| fresh(Packaged(name))
 }
 
-## The process kind (`docs/internal/allocations.adoc`).
+## The process kind (`docs/allocations.adoc`).
 process_kind : U8
 process_kind = 40
 

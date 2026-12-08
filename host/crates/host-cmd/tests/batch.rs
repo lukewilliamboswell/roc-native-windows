@@ -1,6 +1,6 @@
 //! The batch-file decision: a batch file is refused before any quoting, in
 //! every spelling Windows treats as one, whatever the arguments.
-//! See `docs/internal/p-cmd-quoting.md`.
+//! See `docs/architecture.adoc#security-cmd`.
 
 use host_cmd::{LaunchError, ProgramRefusal, prepare};
 use proptest::prelude::*;

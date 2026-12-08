@@ -121,7 +121,7 @@ pub struct WrongContext {
 
 impl WrongContext {
     /// The code byte every effect answers for this error
-    /// (`docs/internal/allocations.adoc`).
+    /// (`docs/allocations.adoc`).
     pub const CODE: u8 = 254;
     /// The Roc tag every platform module decodes it to.
     pub const TAG: &'static str = "WrongContext";

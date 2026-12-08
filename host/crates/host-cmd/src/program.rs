@@ -11,8 +11,8 @@
 //!
 //! The platform promises that arguments reach the child exactly as given.
 //! Through `cmd.exe` that promise cannot be kept, only approximated, so the
-//! platform refuses to launch a batch file directly. The reasoning and the
-//! alternatives are in `docs/internal/p-cmd-quoting.md`.
+//! platform refuses to launch a batch file directly. See
+//! `docs/architecture.adoc#security-cmd`.
 
 /// Why a program was refused before anything was started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

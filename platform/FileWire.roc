@@ -157,7 +157,7 @@ file_at = |token, parts| match FileInternal.placed_file(FileInternal.held_file(t
 token_handle : U64 -> EngineHost.HostHandle
 token_handle = |token| EngineHost.handle_from_box(Box.box(token))
 
-## The host's test-only probe kind (`docs/internal/allocations.adoc`).
+## The host's test-only probe kind (`docs/allocations.adoc`).
 probe_kind : U8
 probe_kind = 2
 

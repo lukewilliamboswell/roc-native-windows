@@ -827,6 +827,59 @@ or oracle campaigns such as `ROC_HOST_ITERS=20000` are local too.
 `plans/`, so the harness can sample demos. Demos run without their `wait`
 steps.
 
+[#crawl-benchmark]
+=== Waiting-job crawl benchmark
+
+`blueprint run bench -- --io` runs the host's ignored `crawl_benchmark`
+test (`host/src/effects/crawl_bench.rs`) locally to measure how thousands
+of waiting worker jobs scale on the real worker pool (fibers, arenas,
+scheduler, and memory gate). It never runs in CI. For each N, a harness
+thread playing the UI thread polls completions on a 16 ms heartbeat while
+ramping N waiters (each allocates 300 KiB, frees it, then waits until one
+shared deadline), running `cores - 1` spinning CPU jobs beside them,
+waking all N at once (the herd), measuring 200 single 1–5 ms wakes both
+idle and busy, and finally cancelling a second batch of N waiters.
+
+Reference release measurements on a 16-logical-core Windows 11 x64
+machine (15 worker threads, 23 admission slots):
+
+*Before (blocking waits, `CRAWL_WAIT=block`):* 15 waiters fill every
+worker thread; beyond the 23 slots and 256-request queue, requests (and
+CPU spinners) are refused, CPU-job throughput drops to 0%, and each
+blocked waiter holds ~323 KiB (4,721 of 5,000 refused).
+
+*After (parked waits on the reactor, `CRAWL_WAIT=sleep`):*
+
+[cols="1,1,1,1,1,2,2,2",options="header"]
+|===
+| N | Refused | KiB / waiter | Idle CPU (% core) | CPU throughput (wait / herd) | Herd resumed (time) | Wake p50 / p99 (herd) | Cancel-all (UI / all ended)
+| 100 | 0 | 36.5 | 0.00 | 95% / <1 beat | 100 | 10.1 / 10.5 ms | 0.1 / 16 ms
+| 300 | 0 | 38.9 | 0.00 | 97% / 115% | 300 (32 ms) | 8.9 / 10.8 ms | 0.3 / 16 ms
+| 1,000 | 0 | 40.0 | 0.00 | 100% / 97% | 1,000 (17 ms) | 12.3 / 15.3 ms | 0.8 / 16 ms
+| 3,000 | 0 | 39.9 | 1.55 | 99% / 94% | 3,000 (32 ms) | 20.2 / 31.0 ms | 2.5 / 64 ms
+| 5,000 | 0 | 40.0 | 0.00 | 115% / 122% | 5,000 (31 ms) | 22.9 / 33.5 ms | 3.2 / 64 ms
+| 10,000 | 0 | 39.9 | 0.00 | 100% / 77% | 10,000 (32 ms) | 20.6 / 37.9 ms | 5.9 / 128 ms
+|===
+
+Threads stay constant at 15 workers plus the reactor, timer, and reaper
+threads, and private bytes stay flat at ~40 KiB per waiter (well under
+the 128 KiB target). The single-wake reactor timer
+(`CreateWaitableTimerExW` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
+without calling `timeBeginPeriod`) brought single-wake p99 down from the
+15.6 ms system-tick floor (~15.2 ms p99) to sub-millisecond typical
+latency:
+
+[cols="1,2,2",options="header"]
+|===
+| N | Single wake idle p50 / p99 / max | Single wake busy p50 / p99 / max
+| 100 | 0.51 / 0.78 / 1.00 ms | 0.45 / 1.24 / 15.6 ms
+| 300 | 0.51 / 0.69 / 1.04 ms | 0.47 / 8.85 / 22.1 ms
+| 1,000 | 0.53 / 4.83 / 9.94 ms | 0.50 / 9.93 / 30.7 ms
+| 3,000 | 0.42 / 0.62 / 0.71 ms | 0.49 / 0.65 / 0.96 ms
+| 5,000 | 0.50 / 0.68 / 0.92 ms | 0.45 / 0.63 / 0.66 ms
+| 10,000 | 0.32 / 0.66 / 0.81 ms | 0.50 / 4.59 / 7.45 ms
+|===
+
 [#windows-diagnostics]
 == Diagnose a local Windows build
 
@@ -892,7 +945,7 @@ request from the page instead, as HTTP does.
 The steps below follow the two effects built this way: `Win.Tcp` and
 `Win.Cmd`. Take every name and number (hosted function prefix, feature
 number, handle kind, answer codes, spec codes, loopback ports) from
-your range in `docs/internal/allocations.adoc`.
+your range in `docs/allocations.adoc`.
 
 . *A pure crate.* Put the feature's policy, protocol and buffer state in
   a crate of its own under `host/crates/`, with no Win32. Where it is a
@@ -989,12 +1042,9 @@ your range in `docs/internal/allocations.adoc`.
   xref:architecture.adoc#feature-security[Security of each feature], as
   <<review-host-authority>> describes.
 . *Docs.* The app's guide in `docs/apps.adoc`, the spec forms in
-  `docs/spec-runner.adoc`, a design note in `docs/internal/`, the model
-  in `models/README.md`, and the change in
-  `docs/releases/unreleased.adoc`, and an example under `examples/`
-  with specs on fixtures. TCP: `examples/tcp` and
-  `docs/internal/n-tcp.md`. Cmd: `examples/programs` and
-  `docs/internal/p-cmd.md`.
+  `docs/spec-runner.adoc`, the model in `models/README.md`, the change
+  in `docs/releases/unreleased.adoc`, and an example under `examples/`
+  with specs on fixtures. TCP: `examples/tcp`. Cmd: `examples/programs`.
 
 [#review-host-authority]
 == Review each feature's security model
