@@ -8,4 +8,5 @@
 //! SChannel, certificate chain building) is in the host crate.
 
 pub mod budget;
+pub mod conn;
 pub mod io;
