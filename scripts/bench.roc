@@ -290,7 +290,7 @@ parse_io = |args, options| match args {
 	[] => Ok(options)
 	["--sizes", text, .. as rest] => {
 		sizes = text.split_on(",").map(|part| U64.from_str(part.trim()) ?? 0)
-		if sizes.is_empty() or sizes.contains(0) Err("--sizes needs positive sizes") else parse_io(rest, { ..options, sizes })
+		if (sizes.is_empty() or sizes.contains(0)) Err("--sizes needs positive sizes") else parse_io(rest, { ..options, sizes })
 	}
 	["--wait", wait, .. as rest] if ["sleep", "block"].contains(wait) => parse_io(rest, { ..options, wait })
 	["--hold", text, .. as rest] => match U64.from_str(text) {
