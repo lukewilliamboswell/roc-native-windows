@@ -45,13 +45,78 @@ Options : {
 defaults : Options
 defaults = { large: Bool.False, repeats: 3, sizes: [], only: "", sweep: Bool.True, samples: Bool.True, update: Bool.False, target: "x64mingw" }
 
-parse_options : List(Str), Options -> Try(Options, Str)
+OptionError : [InvalidRepeat, InvalidSizes, Usage]
+
+IoOptionError : [InvalidSizes, InvalidHold, Usage]
+
+PlanError : [NotASpecPlan, TruncatedStep(Str), TruncatedPlan]
+
+RunFailure : [StepDidNotReport, SpecFailed(Str), RunIncomplete(Str)]
+
+BenchError : [
+	Options(OptionError),
+	IoOptions(IoOptionError),
+	WindowsOnly,
+	UpdateBaselineRequiresFullQuickSweep,
+	CrawlRunFailed({ size : U64, detail : Str }),
+	CrawlNoResult({ size : U64, stderr_line : Str }),
+	StageRunFailed({ dir : Str, detail : Str }),
+	StageFailed({ dir : Str, output : Str }),
+	ResolvePathFailed({ context : Str, detail : Str }),
+	ListPlansFailed({ dir : Str, detail : Str }),
+	ReadFileFailed({ path : Str, detail : Str }),
+	DecodePlanFailed({ file : Str, error : PlanError }),
+	SqliteOpenFailed({ path : Str, detail : Str }),
+	SqliteQueryFailed({ path : Str, detail : Str }),
+	NoMatchingScenario(Str),
+	FsFailed({ action : Str, detail : Str }),
+]
+
+format_plan_error : PlanError -> Str
+format_plan_error = |err| match err {
+	NotASpecPlan => "not a roc-windows-spec 1 plan"
+	TruncatedStep(line) => "truncated plan step at line ${line}"
+	TruncatedPlan => "truncated plan"
+}
+
+format_run_failure : RunFailure -> Str
+format_run_failure = |err| match err {
+	StepDidNotReport => "the step did not report"
+	SpecFailed(line) => line
+	RunIncomplete(detail) => "the run did not complete: ${detail}"
+}
+
+format_bench_error : BenchError -> Str
+format_bench_error = |err| match err {
+	Options(InvalidRepeat) => "--repeat needs a positive count"
+	Options(InvalidSizes) => "--sizes needs two or more positive sizes, such as 100,200,400"
+	Options(Usage) => usage
+	IoOptions(InvalidSizes) => "--sizes needs positive sizes"
+	IoOptions(InvalidHold) => "--hold needs milliseconds"
+	IoOptions(Usage) => "Usage: scripts/bench.roc -- --io [--sizes N,N,...] [--wait sleep|block|socket] [--hold MS]"
+	WindowsOnly => "Run the bench task on Windows: it drives the native spec runner."
+	UpdateBaselineRequiresFullQuickSweep => "--update-baseline needs a full quick sweep with the default sizes"
+	CrawlRunFailed({ size, detail }) => "crawl ${size.to_str()}: ${detail}"
+	CrawlNoResult({ size, stderr_line }) => "crawl ${size.to_str()} produced no result: ${stderr_line}"
+	StageRunFailed({ dir, detail }) => "${dir}: could not stage scenarios: ${detail}"
+	StageFailed({ dir, output }) => "${dir}: staging failed: ${output}"
+	ResolvePathFailed({ context, detail }) => if (context.is_empty()) detail else "${context}: ${detail}"
+	ListPlansFailed({ dir, detail }) => "Could not list ${dir}: ${detail}"
+	ReadFileFailed({ path, detail }) => "Could not read ${path}: ${detail}"
+	DecodePlanFailed({ file, error }) => "${file}: ${format_plan_error(error)}"
+	SqliteOpenFailed({ path, detail }) => "Could not open ${path}: ${detail}"
+	SqliteQueryFailed({ path, detail }) => "Could not read spec_steps from ${path}: ${detail}"
+	NoMatchingScenario(only) => "No bench scenario matches ${only}"
+	FsFailed({ action, detail }) => "${action}: ${detail}"
+}
+
+parse_options : List(Str), Options -> Try(Options, OptionError)
 parse_options = |args, options| match args {
 	[] => Ok(options)
 	["--large", .. as rest] => parse_options(rest, { ..options, large: Bool.True, repeats: 1 })
 	["--repeat", text, .. as rest] => match U64.from_str(text) {
 		Ok(count) if count > 0 => parse_options(rest, { ..options, repeats: count })
-		_ => Err("--repeat needs a positive count")
+		_ => Err(InvalidRepeat)
 	}
 	["--update-baseline", .. as rest] => parse_options(rest, { ..options, update: Bool.True })
 	["--no-examples", .. as rest] => parse_options(rest, { ..options, samples: Bool.False })
@@ -61,12 +126,12 @@ parse_options = |args, options| match args {
 	["--sizes", text, .. as rest] => {
 		sizes = text.split_on(",").map(|part| U64.from_str(part.trim()) ?? 0)
 		if sizes.len() < 2 or sizes.contains(0) {
-			Err("--sizes needs two or more positive sizes, such as 100,200,400")
+			Err(InvalidSizes)
 		} else {
 			parse_options(rest, { ..options, sizes })
 		}
 	}
-	_ => Err(usage)
+	_ => Err(Usage)
 }
 
 ## Sizes for each scenario: quick runs stay small enough for every pull
@@ -109,21 +174,22 @@ main! = |args| {
 	values = args.map(OsStr.display).drop_if(|arg| arg == "--")
 	match run!(values) {
 		Ok(code) => if (code == 0) Ok({}) else Err(Exit(code))
-		Err(message) => {
-			warn!(message)
+		Err(problem) => {
+			warn!(format_bench_error(problem))
 			Err(Exit(2))
 		}
 	}
 }
 
+run! : List(Str) => Try(I32, BenchError)
 run! = |args| {
 	if (args.contains("--io")) return io_bench!(args.drop_if(|arg| arg == "--io"))
-	parsed = parse_options(args, defaults)?
+	parsed = parse_options(args, defaults) ? |err| Options(err)
 	# A baseline keeps the greatest count it saw, so it takes more repeats.
 	options = if (parsed.update) { ..parsed, repeats: parsed.repeats.max(6) } else parsed
 	match System.target!().os() {
 		Windows(_) => {}
-		_ => return Err("Run the bench task on Windows: it drives the native spec runner.")
+		_ => return Err(WindowsOnly)
 	}
 	roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
 	mkdir!(out_dir)?
@@ -150,7 +216,7 @@ run! = |args| {
 	}
 	say!("Finished in ${(elapsed // 1000).to_str()} s.")
 	if options.update {
-		if (options.large or !options.sweep or !options.only.is_empty() or !options.sizes.is_empty()) return Err("--update-baseline needs a full quick sweep with the default sizes")
+		if (options.large or !options.sweep or !options.only.is_empty() or !options.sizes.is_empty()) return Err(UpdateBaselineRequiresFullQuickSweep)
 		mkdir!("bench")?
 		write!(baseline_path, baseline_json(mode, fits))?
 		say!("Updated ${baseline_path} from this ${mode} run. Commit it with the change that moved it.")
@@ -183,7 +249,7 @@ Plan : { mode : Str, name : Str, source : Str, setup : List(Step), steps : List(
 
 ## The CLI's plan framing (cli/windows.roc `spec_encode`): NUL-terminated
 ## fields, then per step its line, column, field count and fields.
-decode_plan : List(U8) -> Try(Plan, Str)
+decode_plan : List(U8) -> Try(Plan, PlanError)
 decode_plan = |bytes| {
 	fields = bytes.split_on(0).map(Str.from_utf8_lossy).drop_last(1)
 	match fields {
@@ -191,19 +257,19 @@ decode_plan = |bytes| {
 			steps = decode_steps(rest, [])?
 			Ok({ mode, name, source: "", setup: steps.keep_if(is_setup), steps: steps.drop_if(is_setup) })
 		}
-		_ => Err("not a roc-windows-spec 1 plan")
+		_ => Err(NotASpecPlan)
 	}
 }
 
-decode_steps : List(Str), List(Step) -> Try(List(Step), Str)
+decode_steps : List(Str), List(Step) -> Try(List(Step), PlanError)
 decode_steps = |fields, steps| match fields {
 	[] => Ok(steps)
 	[line, column, count, command, .. as rest] => {
 		width = (U64.from_str(count) ?? 0).minus_saturated(1)
-		if (rest.len() < width) return Err("truncated plan step at line ${line}")
+		if (rest.len() < width) return Err(TruncatedStep(line))
 		decode_steps(rest.drop_first(width), steps.append({ line, column, command, args: rest.take_first(width) }))
 	}
-	_ => Err("truncated plan")
+	_ => Err(TruncatedPlan)
 }
 
 encode_plan : Plan, List(Step) -> List(U8)
@@ -277,7 +343,7 @@ Report : { line : U64, column : U64, step : Str, work : Work, spans : Work, hand
 
 ## `spans` holds each span's elapsed microseconds; see
 ## docs/spec-runner.adoc#work-report.
-Measure : { label : Str, run_ms : U64, work : Try(Work, Str), spans : Work, handles : Handles, peak : U64 }
+Measure : { label : Str, run_ms : U64, work : Try(Work, RunFailure), spans : Work, handles : Handles, peak : U64 }
 
 ## The `crawl` scenario (`--io`): thousands of worker jobs that wait, live,
 ## not in spec mode (see docs/contributing.adoc#crawl-benchmark). It runs the
@@ -285,23 +351,23 @@ Measure : { label : Str, run_ms : U64, work : Try(Work, Str), spans : Work, hand
 ## `crawl-result` line. Local only: it measures this machine.
 IoOptions : { sizes : List(U64), wait : Str, hold_ms : U64 }
 
-parse_io : List(Str), IoOptions -> Try(IoOptions, Str)
+parse_io : List(Str), IoOptions -> Try(IoOptions, IoOptionError)
 parse_io = |args, options| match args {
 	[] => Ok(options)
 	["--sizes", text, .. as rest] => {
 		sizes = text.split_on(",").map(|part| U64.from_str(part.trim()) ?? 0)
-		if (sizes.is_empty() or sizes.contains(0)) Err("--sizes needs positive sizes") else parse_io(rest, { ..options, sizes })
+		if (sizes.is_empty() or sizes.contains(0)) Err(InvalidSizes) else parse_io(rest, { ..options, sizes })
 	}
 	["--wait", wait, .. as rest] if ["sleep", "block", "socket"].contains(wait) => parse_io(rest, { ..options, wait })
 	["--hold", text, .. as rest] => match U64.from_str(text) {
 		Ok(ms) if ms > 0 => parse_io(rest, { ..options, hold_ms: ms })
-		_ => Err("--hold needs milliseconds")
+		_ => Err(InvalidHold)
 	}
-	_ => Err("Usage: scripts/bench.roc -- --io [--sizes N,N,...] [--wait sleep|block|socket] [--hold MS]")
+	_ => Err(Usage)
 }
 
 io_bench! = |args| {
-	options = parse_io(args, { sizes: [100, 300, 1000, 3000, 10000], wait: "sleep", hold_ms: 10000 })?
+	options = parse_io(args, { sizes: [100, 300, 1000, 3000, 10000], wait: "sleep", hold_ms: 10000 }) ? |err| IoOptions(err)
 	for size in options.sizes {
 		output = command("cargo", ["test", "--manifest-path", "host/Cargo.toml", "--release", "--lib", "crawl_benchmark", "--", "--ignored", "--nocapture"])
 			.env(OsStr.from_str("CRAWL_N"), OsStr.from_str(size.to_str()))
@@ -311,11 +377,11 @@ io_bench! = |args| {
 			.stderr(Capture)
 			.timeout(Duration.seconds(900))
 			.output_limit(MaxBytes(4_000_000))
-			.run!() ? |error| "crawl ${size.to_str()}: ${Str.inspect(error)}"
+			.run!() ? |error| CrawlRunFailed({ size, detail: Str.inspect(error) })
 		text = Str.from_utf8_lossy(output.stdout_bytes)
 		match text.split_on("\n").find_first(|line| line.starts_with("crawl-result ")) {
 			Ok(line) => say!(line)
-			Err(_) => return Err("crawl ${size.to_str()} produced no result: ${first_line(Str.from_utf8_lossy(output.stderr_bytes))}")
+			Err(_) => return Err(CrawlNoResult({ size, stderr_line: first_line(Str.from_utf8_lossy(output.stderr_bytes)) }))
 		}
 	}
 	Ok(0)
@@ -330,20 +396,20 @@ stage! = |roc, dir, target| {
 		.stdout(Capture)
 		.stderr(Capture)
 		.output_limit(MaxBytes(4_000_000))
-	outcome = cmd.run!() ? |error| "${dir}: could not stage scenarios: ${Str.inspect(error)}"
-	if (outcome.status != Exited(0)) return Err("${dir}: staging failed: ${Str.from_utf8_lossy(outcome.stderr_bytes)}${Str.from_utf8_lossy(outcome.stdout_bytes)}")
+	outcome = cmd.run!() ? |error| StageRunFailed({ dir, detail: Str.inspect(error) })
+	if (outcome.status != Exited(0)) return Err(StageFailed({ dir, output: "${Str.from_utf8_lossy(outcome.stderr_bytes)}${Str.from_utf8_lossy(outcome.stdout_bytes)}" }))
 	name = Path.utf8(dir).filename().map_ok(Path.display) ?? dir
-	exe = Path.absolute!(Path.utf8("${dir}/build/spec-executables/${target}/${name}.exe")) ? |error| "${dir}: ${Str.inspect(error)}"
+	exe = Path.absolute!(Path.utf8("${dir}/build/spec-executables/${target}/${name}.exe")) ? |error| ResolvePathFailed({ context: dir, detail: Str.inspect(error) })
 	Ok(exe)
 }
 
 read_plans! = |dir| {
 	if (!(Path.is_dir!(Path.utf8(dir)) ?? Bool.False)) return Ok([])
-	files = Path.list!(Path.utf8(dir)) ? |error| "Could not list ${dir}: ${Str.inspect(error)}"
+	files = Path.list!(Path.utf8(dir)) ? |error| ListPlansFailed({ dir, detail: Str.inspect(error) })
 	var $plans = []
 	for file in files.map(Path.display).keep_if(|name| name.ends_with(".plan")).sort_with(compare_text) {
-		bytes = Path.read_bytes!(Path.utf8(file)) ? |error| "Could not read ${file}: ${Str.inspect(error)}"
-		plan = decode_plan(bytes) ? |problem| "${file}: ${problem}"
+		bytes = Path.read_bytes!(Path.utf8(file)) ? |error| ReadFileFailed({ path: file, detail: Str.inspect(error) })
+		plan = decode_plan(bytes) ? |error| DecodePlanFailed({ file, error })
 		source = (Path.utf8(file).filename().map_ok(Path.display) ?? file).drop_suffix(".plan")
 		$plans = $plans.append({ ..plan, source })
 	}
@@ -358,7 +424,7 @@ run_plan! = |exe, app_dir, plan, steps| {
 	work_dir = "${out_dir}/run"
 	Path.delete_all!(Path.utf8(work_dir)) ?? {}
 	mkdir!(work_dir)?
-	workspace = Path.absolute!(Path.utf8(work_dir)) ? |error| Str.inspect(error)
+	workspace = Path.absolute!(Path.utf8(work_dir)) ? |error| ResolvePathFailed({ context: "", detail: Str.inspect(error) })
 	plan_file = workspace.join("plan.bin")
 	capture = workspace.join("observatory.db")
 	write_bytes!(plan_file, encode_plan(plan, steps))?
@@ -379,10 +445,11 @@ run_plan! = |exe, app_dir, plan, steps| {
 		.output_limit(MaxBytes(1_000_000))
 		.run!()
 	ms = Monotonic.now!().since(started).to_millis()
+	outcome : Try({}, RunFailure)
 	outcome = match result {
 		Ok(output) if Str.from_utf8_lossy(output.stdout_bytes).contains("roc-windows-spec 1 done") => Ok({})
-		Ok(output) => Err(first_line(Str.from_utf8_lossy(output.stderr_bytes)))
-		Err(error) => Err("the run did not complete: ${Str.inspect(error)}")
+		Ok(output) => Err(SpecFailed(first_line(Str.from_utf8_lossy(output.stderr_bytes))))
+		Err(error) => Err(RunIncomplete(Str.inspect(error)))
 	}
 	reports = if (Path.is_file!(capture) ?? Bool.False) read_steps!(capture)? else []
 	Ok({ ms, outcome, reports })
@@ -394,7 +461,7 @@ StepRow : { line : Str, col : Str, step : Str, gdi_before : Str, gdi_after : Str
 
 ## Read a capture's spec_steps, one row per measured step.
 read_steps! = |capture| {
-	db = Sqlite.open!(capture, { mode: ReadOnly }) ? |error| "Could not open ${capture.display()}: ${Str.inspect(error)}"
+	db = Sqlite.open!(capture, { mode: ReadOnly }) ? |error| SqliteOpenFailed({ path: capture.display(), detail: Str.inspect(error) })
 	text = |name| Sqlite.Decoder.str(name)
 	decoder = {
 		line: text("line"),
@@ -408,7 +475,7 @@ read_steps! = |capture| {
 		work: text("work"),
 		spans_us: text("spans_us"),
 	}.Sqlite.Decoder
-	rows = db.query_all!(steps_query, decoder) ? |error| "Could not read spec_steps from ${capture.display()}: ${Str.inspect(error)}"
+	rows = db.query_all!(steps_query, decoder) ? |error| SqliteQueryFailed({ path: capture.display(), detail: Str.inspect(error) })
 	Ok(rows.map(read_step))
 }
 
@@ -479,7 +546,7 @@ measure_plan! = |exe, app_dir, plan, steps, measured| {
 	names = ["mount"].concat(indexed.keep_oks(|(step, index)| if (probed(index, step)) Ok(label_at(index, step)) else Err(Skipped)))
 	run = run_plan!(exe, app_dir, plan, with_probes)?
 	failure = match run.outcome {
-		Ok({}) => "the step did not report"
+		Ok({}) => StepDidNotReport
 		Err(problem) => problem
 	}
 	label_of = |report|
@@ -515,7 +582,7 @@ sweep! = |roc, options| {
 	exe = stage!(roc, "examples/bench", options.target)?
 	plans = read_plans!("examples/bench/build/spec-executables/${options.target}/plans")?
 	selected = plans.keep_if(|plan| options.only.is_empty() or scenario_name(plan) == options.only)
-	if (selected.is_empty()) return Err("No bench scenario matches ${options.only}")
+	if (selected.is_empty()) return Err(NoMatchingScenario(options.only))
 	var $sweeps = []
 	for plan in selected {
 		name = scenario_name(plan)
@@ -697,7 +764,7 @@ baseline_json = |mode, fits| {
 
 read_baseline! = || {
 	if (!(Path.is_file!(Path.utf8(baseline_path)) ?? Bool.False)) return Ok([])
-	text = Path.read_utf8!(Path.utf8(baseline_path)) ? |error| "Could not read ${baseline_path}: ${Str.inspect(error)}"
+	text = Path.read_utf8!(Path.utf8(baseline_path)) ? |error| ReadFileFailed({ path: baseline_path, detail: Str.inspect(error) })
 	Ok(parse_baseline(text))
 }
 
@@ -972,7 +1039,7 @@ results_json = |report| {
 	measure_json = |m| {
 		work = match m.work {
 			Ok(counters) => json_field("work", "{${Str.join_with(counters.map(|(name, count)| json_field(name, count.to_str())), ", ")}}")
-			Err(problem) => json_field("error", json_str(problem))
+			Err(problem) => json_field("error", json_str(format_run_failure(problem)))
 		}
 		spans = json_field("spans_us", "{${Str.join_with(m.spans.map(|(name, us)| json_field(name, us.to_str())), ", ")}}")
 		h = m.handles
@@ -1044,10 +1111,10 @@ git_revision! = || {
 	}
 }
 
-problem_of : Try(a, Str) -> Str
+problem_of : Try(a, RunFailure) -> Str
 problem_of = |result| match result {
 	Ok(_) => ""
-	Err(problem) => problem
+	Err(problem) => format_run_failure(problem)
 }
 
 say! = |text| Stdout.line!(text) ?? {}
@@ -1056,11 +1123,11 @@ warn! = |text| Stderr.line!(text) ?? {}
 
 command = |program, args| Cmd.new(OsStr.from_str(program)).args(args.map(OsStr.from_str))
 
-mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| "Could not create ${dir}: ${Str.inspect(error)}")
+mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| FsFailed({ action: "Could not create ${dir}", detail: Str.inspect(error) }))
 
 write! = |path, text| write_bytes!(Path.utf8(path), text.to_utf8())
 
-write_bytes! = |path, bytes| Path.write_bytes!(path, bytes).map_err(|error| "Could not write ${path.display()}: ${Str.inspect(error)}")
+write_bytes! = |path, bytes| Path.write_bytes!(path, bytes).map_err(|error| FsFailed({ action: "Could not write ${path.display()}", detail: Str.inspect(error) }))
 
 expect decode_plan(encode_plan({ mode: "test", name: "a", source: "", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, [probe])) == Ok({ mode: "test", name: "a", source: "", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [probe] })
 expect with_size({ mode: "test", name: "a", source: "", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, 64).setup.first().map_ok(|step| step.args) == Ok(["bench-size", "64"])

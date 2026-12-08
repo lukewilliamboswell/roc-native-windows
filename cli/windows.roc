@@ -717,7 +717,7 @@ test! = |options| {
 			}
 			Err(problem) => {
 				$failed = $failed + 1
-				Stderr.line!("FAIL ${scenario.path}\n  ${problem}")?
+				Stderr.line!("FAIL ${scenario.path}\n  ${format_scenario_run_error(problem)}")?
 			}
 		}
 	}
@@ -757,7 +757,7 @@ record! = |{ path, format, config, target: requested }| {
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
 	program = spec_executable!(target, Dev, choose_variant!(config, Bool.False)?)?
-	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, Bool.False, Replaying) ? |detail| SpecProblem(path, detail)
+	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, Bool.False, Replaying) ? |detail| SpecProblem(path, format_scenario_run_error(detail))
 	Stdout.line!("Recorded ${scenario.name} in ${output}.")
 }
 
@@ -778,7 +778,7 @@ record_fixtures! = |{ path, config, target: requested, allow_host }| {
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
 	program = spec_executable!(target, Dev, choose_variant!(config, Bool.False)?)?
-	output = run_scenario!(program, scenario, "", Bool.False, Bool.False, Recording(allow_host)) ? |detail| SpecProblem(path, detail)
+	output = run_scenario!(program, scenario, "", Bool.False, Bool.False, Recording(allow_host)) ? |detail| SpecProblem(path, format_scenario_run_error(detail))
 	for fixture in fixtures {
 		copied = match recorded_fixture_source(output, fixture) {
 			Ok(recorded) if Path.is_file!(recorded) ?? Bool.False => {
@@ -829,24 +829,47 @@ read_scenario! = |path| {
 
 scenario_filename = |path| path.replace_each("\\", "/").split_on("/").last() ?? ""
 
+ScenarioRunError : [
+	PrepareSpecsDirFailed(Str),
+	CreateArtifactDirFailed(Str),
+	ResolveArtifactDirFailed(Str),
+	WritePlanFailed(Str),
+	RunFailed({ detail : Str, artifact_note : Str }),
+	InspectRecordingFailed(Str),
+	MissingRecordingArtifact,
+	ScenarioFailed({ status : Str, explanation : Str, artifact_note : Str }),
+]
+
+format_scenario_run_error : ScenarioRunError -> Str
+format_scenario_run_error = |err| match err {
+	PrepareSpecsDirFailed(detail) => "Could not prepare build/specs: ${detail}"
+	CreateArtifactDirFailed(detail) => "Could not create an artifact directory: ${detail}"
+	ResolveArtifactDirFailed(detail) => "Could not resolve the artifact directory: ${detail}"
+	WritePlanFailed(detail) => "Could not write the scenario plan: ${detail}"
+	RunFailed({ detail, artifact_note }) => "Could not complete the native run: ${detail}${artifact_note}"
+	InspectRecordingFailed(detail) => "Could not inspect the recording: ${detail}"
+	MissingRecordingArtifact => "Recording finished without producing the expected artifact"
+	ScenarioFailed({ status, explanation, artifact_note }) => "Native scenario failed (${status}): ${explanation}${artifact_note}"
+}
+
 ## With `observe`, the run records to observatory.db in its artifact
 ## directory; see docs/observatory.adoc.
 ## `record_fixtures` is `Replaying`, or `Recording(hosts)` for
 ## `record-fixtures`, with the non-loopback hosts it may record.
-run_scenario! : Path.Path, Scenario, Str, Bool, Bool, [Replaying, Recording(Str)] => Try(Str, Str)
+run_scenario! : Path.Path, Scenario, Str, Bool, Bool, [Replaying, Recording(Str)] => Try(Str, ScenarioRunError)
 run_scenario! = |program, scenario, record_format, failure_screenshot, observe, record_fixtures| {
 	(recording, allow_hosts) = match record_fixtures {
 		Replaying => ("", "")
 		Recording(hosts) => ("1", hosts)
 	}
-	ensure_dir!("build/specs") ? |issue| "Could not prepare build/specs: ${Str.inspect(issue)}"
+	ensure_dir!("build/specs") ? |issue| PrepareSpecsDirFailed(Str.inspect(issue))
 	name = scenario_filename(scenario.path)
 	stem = name.drop_suffix(".scm")
 	prefix = if (valid_asset_name(stem)) stem else "scenario"
-	directory = Env.create_temp_dir_in!(Path.utf8("build/specs"), "${prefix}-") ? |issue| "Could not create an artifact directory: ${Str.inspect(issue)}"
-	absolute = Path.absolute!(directory) ? |issue| "Could not resolve the artifact directory: ${Str.inspect(issue)}"
+	directory = Env.create_temp_dir_in!(Path.utf8("build/specs"), "${prefix}-") ? |issue| CreateArtifactDirFailed(Str.inspect(issue))
+	absolute = Path.absolute!(directory) ? |issue| ResolveArtifactDirFailed(Str.inspect(issue))
 	plan = absolute.join("plan.bin")
-	Path.write_bytes!(plan, spec_encode(scenario)) ? |issue| "Could not write the scenario plan: ${Str.inspect(issue)}"
+	Path.write_bytes!(plan, spec_encode(scenario)) ? |issue| WritePlanFailed(Str.inspect(issue))
 	base = Cmd.new(program.to_os_str())
 		.env("ROC_WINDOWS_SPEC", plan.to_os_str())
 		.env("ROC_WINDOWS_SPEC_OUT", absolute.to_os_str())
@@ -876,14 +899,14 @@ run_scenario! = |program, scenario, record_format, failure_screenshot, observe, 
 		Path.delete_all!(absolute) ?? {}
 	}
 	artifact_note = if (entries.is_empty()) "" else "\n  Artifacts: ${absolute.display()}"
-	outcome = result ? |issue| "Could not complete the native run: ${Str.inspect(issue)}${artifact_note}"
+	outcome = result ? |issue| RunFailed({ detail: Str.inspect(issue), artifact_note })
 	stdout = Str.from_utf8_lossy(outcome.stdout_bytes)
 	stderr = Str.from_utf8_lossy(outcome.stderr_bytes).trim()
 	match (outcome.status, stdout.trim().split_on("\n").last().map_ok(Str.trim)) {
 		(Exited(0), Ok("roc-windows-spec 1 done")) => {
-			ready = recording_ready!(record_format, absolute) ? |issue| "Could not inspect the recording: ${Str.inspect(issue)}"
+			ready = recording_ready!(record_format, absolute) ? |issue| InspectRecordingFailed(Str.inspect(issue))
 			if !ready {
-				Err("Recording finished without producing the expected artifact")
+				Err(MissingRecordingArtifact)
 			} else {
 				Ok(if (entries.is_empty()) "" else absolute.display())
 			}
@@ -895,7 +918,7 @@ run_scenario! = |program, scenario, record_format, failure_screenshot, observe, 
 			} else {
 				Str.join_with(details, "\n  ")
 			}
-			Err("Native scenario failed (${Str.inspect(outcome.status)}): ${explanation}${artifact_note}")
+			Err(ScenarioFailed({ status: Str.inspect(outcome.status), explanation, artifact_note }))
 		}
 	}
 }
@@ -1728,7 +1751,7 @@ stage_build! = |entry, name, target, stage, dir, settings, profile, variant| {
 	}
 	linked = gui_executable(Path.read_bytes!(image)?, target)?
 	binary = match profile {
-		Shipping(_) => strip_link_metadata(linked) ? |detail| BadExecutable(detail)
+		Shipping(_) => strip_link_metadata(linked) ? |detail| BadExecutable(format_pe_strip_error(detail))
 		_ => linked
 	}
 	app_resources = match settings.display_name {
@@ -1744,7 +1767,7 @@ stage_build! = |entry, name, target, stage, dir, settings, profile, variant| {
 	updated = if resources.is_empty() {
 		binary
 	} else {
-		pe_with_resources(binary, resources) ? |detail| BadExecutable(detail)
+		pe_with_resources(binary, resources) ? |detail| BadExecutable(format_pe_resource_error(detail))
 	}
 	Path.write_bytes!(image, updated)?
 	for notice in ["LICENSE", "THIRD_PARTY_LICENSES.md"] {
@@ -1821,10 +1844,39 @@ little_endian : List(U8), U64, U64 -> U64
 little_endian = |bytes, start, len|
 	bytes.sublist({ start, len }).fold({ number: 0, shift: 0 }, |acc, byte| { number: acc.number + byte.to_u64().shl_wrap(acc.shift), shift: acc.shift + 8 }).number
 
+PeStripError : [
+	InvalidSectionsOrDirectories,
+	SignedImage,
+	InvalidSymbolOrStringTable,
+	UnsupportedAlignment,
+	TrailingDataAfterSymbols,
+	SectionOutsideImage,
+	InvalidLongSectionName,
+	ExpectedDiscardableDwarf,
+	LiveSectionAfterDebug,
+	InvalidImageSize,
+	DirectoryReferencesDiscarded,
+]
+
+format_pe_strip_error : PeStripError -> Str
+format_pe_strip_error = |err| match err {
+	InvalidSectionsOrDirectories => "invalid PE sections or data directories"
+	SignedImage => "refusing to strip a signed image"
+	InvalidSymbolOrStringTable => "invalid PE symbol or string table"
+	UnsupportedAlignment => "the executable's alignment is unsupported"
+	TrailingDataAfterSymbols => "unexpected data after the PE symbol table"
+	SectionOutsideImage => "a PE section extends outside the linked image"
+	InvalidLongSectionName => "invalid PE long section name"
+	ExpectedDiscardableDwarf => "expected a discardable DWARF section"
+	LiveSectionAfterDebug => "live section follows PE debug data"
+	InvalidImageSize => "invalid PE image size"
+	DirectoryReferencesDiscarded => "a PE data directory references discarded data"
+}
+
 # LLD appends DWARF sections and the COFF symbol table to Roc's linked image.
 # Remove that suffix before adding app resources so live sections keep their
 # file offsets and RVAs. The Build ID remains available for crash reports.
-strip_link_metadata : List(U8) -> Try(List(U8), Str)
+strip_link_metadata : List(U8) -> Try(List(U8), PeStripError)
 strip_link_metadata = |bytes| {
 	pe = little_endian(bytes, 60, 4)
 	header = pe + 24
@@ -1834,25 +1886,25 @@ strip_link_metadata = |bytes| {
 	headers_end = little_endian(bytes, header + 60, 4)
 	directories = little_endian(bytes, header + 108, 4)
 	if count == 0 or count > 96 or directories < 5 or 112 + 8 * directories > header_size or table + 40 * count > headers_end or headers_end > bytes.len() {
-		return Err("invalid PE sections or data directories")
+		return Err(InvalidSectionsOrDirectories)
 	}
-	if (little_endian(bytes, header + 144, 8) != 0) return Err("refusing to strip a signed image")
+	if (little_endian(bytes, header + 144, 8) != 0) return Err(SignedImage)
 	symbols_at = little_endian(bytes, pe + 12, 4)
 	symbols_count = little_endian(bytes, pe + 16, 4)
 	if (symbols_at == 0 and symbols_count == 0) return Ok(bytes)
 	strings_at = symbols_at + 18 * symbols_count
 	strings_size = little_endian(bytes, strings_at, 4)
 	if symbols_at < headers_end or strings_size < 4 or strings_at + strings_size > bytes.len() {
-		return Err("invalid PE symbol or string table")
+		return Err(InvalidSymbolOrStringTable)
 	}
 	file_align = little_endian(bytes, header + 36, 4)
 	mem_align = little_endian(bytes, header + 32, 4)
 	if file_align < 512 or file_align > 65536 or mem_align < file_align or mem_align > 65536 {
-		return Err("the executable's alignment is unsupported")
+		return Err(UnsupportedAlignment)
 	}
 	symbols_end = strings_at + strings_size
 	if bytes.len() > align_to(symbols_end, file_align) or bytes.drop_first(symbols_end).any(|byte| byte != 0) {
-		return Err("unexpected data after the PE symbol table")
+		return Err(TrailingDataAfterSymbols)
 	}
 	strings = bytes.sublist({ start: strings_at, len: strings_size })
 	var $live_count = 0
@@ -1868,17 +1920,17 @@ strip_link_metadata = |bytes| {
 		raw_at = little_endian(bytes, section + 20, 4)
 		flags = little_endian(bytes, section + 36, 4)
 		if raw_size != 0 and (raw_at < headers_end or raw_at + raw_size > symbols_at) {
-			return Err("a PE section extends outside the linked image")
+			return Err(SectionOutsideImage)
 		}
 		if name.first() == Ok('/') {
-			offset = U64.from_str(Str.from_utf8_lossy(name.drop_first(1).split_on(0).first() ?? [])) ? |_| "invalid PE long section name"
+			offset = U64.from_str(Str.from_utf8_lossy(name.drop_first(1).split_on(0).first() ?? [])) ? |_| InvalidLongSectionName
 			is_debug = offset >= 4 and offset < strings_size and strings.sublist({ start: offset, len: 7 }) == ".debug_".to_utf8()
 			if !is_debug or flags != 0x42000040 or raw_at < $live_file_end or rva < $live_memory_end {
-				return Err("expected a discardable DWARF section")
+				return Err(ExpectedDiscardableDwarf)
 			}
 			$debug_size = $debug_size + raw_size
 		} else {
-			if ($live_count != index) return Err("live section follows PE debug data")
+			if ($live_count != index) return Err(LiveSectionAfterDebug)
 			$live_count = $live_count + 1
 			$live_file_end = $live_file_end.max(raw_at + raw_size)
 			$live_memory_end = $live_memory_end.max(rva + memory_size.max(raw_size))
@@ -1886,12 +1938,12 @@ strip_link_metadata = |bytes| {
 	}
 	init_size = little_endian(bytes, header + 8, 4)
 	if $live_count == 0 or $debug_size > init_size or align_to($live_memory_end, mem_align) > 0xffffffff {
-		return Err("invalid PE image size")
+		return Err(InvalidImageSize)
 	}
 	for index in (0.U64).until(directories) {
 		dir = header + 112 + 8 * index
 		if little_endian(bytes, dir, 4) + little_endian(bytes, dir + 4, 4) > $live_memory_end {
-			return Err("a PE data directory references discarded data")
+			return Err(DirectoryReferencesDiscarded)
 		}
 	}
 	Ok(
@@ -1963,24 +2015,34 @@ copy_assets! = |entries, destination| {
 	Ok({})
 }
 
+AssetCatalogError : [InvalidJsonObject, TooManyAssets, InvalidAlias(Str), UnsafePath(Str)]
+
+format_asset_catalog_error : AssetCatalogError -> Str
+format_asset_catalog_error = |err| match err {
+	InvalidJsonObject => "expected a JSON object mapping asset names to paths relative to assets/"
+	TooManyAssets => "declare at most 64 named assets"
+	InvalidAlias(name) => "invalid name ${Str.inspect(name)}"
+	UnsafePath(name) => "${name} must use a Windows-safe path relative to assets/"
+}
+
 asset_catalog! : () => Try(AssetCatalog, _)
 asset_catalog! = || {
 	path = Path.utf8(asset_manifest)
 	if (!Path.exists!(path)?) return Ok(Dict.empty())
 	source = Path.read_utf8!(path)?
-	parse_asset_catalog(source).map_err(|detail| InvalidAssetCatalog(detail))
+	parse_asset_catalog(source).map_err(|detail| InvalidAssetCatalog(format_asset_catalog_error(detail)))
 }
 
-parse_asset_catalog : Str -> Try(AssetCatalog, Str)
+parse_asset_catalog : Str -> Try(AssetCatalog, AssetCatalogError)
 parse_asset_catalog = |source| {
 	catalog : AssetCatalog
-	catalog = Json.parse(source) ? |_| "expected a JSON object mapping asset names to paths relative to assets/"
-	if (catalog.keys().len() > 64) return Err("declare at most 64 named assets")
+	catalog = Json.parse(source) ? |_| InvalidJsonObject
+	if (catalog.keys().len() > 64) return Err(TooManyAssets)
 	for name in catalog.keys() {
 		path = catalog.get(name) ?? ""
-		if (!valid_asset_alias(name)) return Err("invalid name ${Str.inspect(name)}")
+		if (!valid_asset_alias(name)) return Err(InvalidAlias(name))
 		if path.count_utf8_bytes() > 240 or !path.split_on("/").all(valid_asset_name) {
-			return Err("${name} must use a Windows-safe path relative to assets/")
+			return Err(UnsafePath(name))
 		}
 	}
 	Ok(catalog)
@@ -2088,62 +2150,108 @@ empty_metadata = { id: "", version: "", publisher: "" }
 empty_app_metadata : AppMetadata
 empty_app_metadata = { installer: empty_metadata, icon: Err(Missing), display_name: Err(Missing) }
 
-parse_metadata : Str -> Try(AppMetadata, Str)
+ManifestJsonError : [
+	TooLarge,
+	ExpectedObject,
+	ExpectedString,
+	UnterminatedString,
+	InvalidFieldName,
+	DuplicateField(Str),
+	ExpectedColon(Str),
+	NestedTooDeeply,
+	UnbalancedValue,
+	UnterminatedValue,
+	ExpectedObjectEnd,
+]
+
+MetadataError : [
+	Json(ManifestJsonError),
+	MovedCapabilities,
+	UnknownField(Str),
+	FieldNotString(Str),
+	InvalidDisplayName,
+]
+
+format_manifest_json_error : ManifestJsonError -> Str
+format_manifest_json_error = |err| match err {
+	TooLarge => "manifest must be at most 64 KiB"
+	ExpectedObject => "expected a JSON object"
+	ExpectedString => "expected a JSON string"
+	UnterminatedString => "unterminated JSON string"
+	InvalidFieldName => "invalid JSON field name"
+	DuplicateField(key) => "duplicate field ${key}"
+	ExpectedColon(key) => "expected a colon after ${key}"
+	NestedTooDeeply => "JSON value is nested too deeply"
+	UnbalancedValue => "unbalanced JSON value"
+	UnterminatedValue => "unterminated JSON value"
+	ExpectedObjectEnd => "expected the end of a JSON object"
+}
+
+format_metadata_error : MetadataError -> Str
+format_metadata_error = |err| match err {
+	Json(json_err) => format_manifest_json_error(json_err)
+	MovedCapabilities => moved_capabilities
+	UnknownField(name) => "unknown field ${name}"
+	FieldNotString(key) => "${key} must be a string"
+	InvalidDisplayName => "display_name must be a Windows-safe ASCII name of at most 64 bytes"
+}
+
+parse_metadata : Str -> Try(AppMetadata, MetadataError)
 parse_metadata = |source| {
-	fields = manifest_fields(source)?
+	fields = manifest_fields(source) ? |err| Json(err)
 	if fields.contains("capabilities") {
-		return Err(moved_capabilities)
+		return Err(MovedCapabilities)
 	}
-	known_fields(fields, ["id", "version", "publisher", "icon", "display_name"])?
-	display_name = optional_manifest_text(fields, "display_name")?
+	known_fields(fields, ["id", "version", "publisher", "icon", "display_name"]) ? |UnknownField(name)| UnknownField(name)
+	display_name = optional_manifest_text(fields, "display_name") ? |FieldNotString(key)| FieldNotString(key)
 	match display_name {
-		Ok(title) if !valid_display_name(title) => return Err("display_name must be a Windows-safe ASCII name of at most 64 bytes")
+		Ok(title) if !valid_display_name(title) => return Err(InvalidDisplayName)
 		_ => {}
 	}
-	id = optional_manifest_text(fields, "id")?
-	version = optional_manifest_text(fields, "version")?
-	publisher = optional_manifest_text(fields, "publisher")?
-	icon = optional_manifest_text(fields, "icon")?
+	id = optional_manifest_text(fields, "id") ? |FieldNotString(key)| FieldNotString(key)
+	version = optional_manifest_text(fields, "version") ? |FieldNotString(key)| FieldNotString(key)
+	publisher = optional_manifest_text(fields, "publisher") ? |FieldNotString(key)| FieldNotString(key)
+	icon = optional_manifest_text(fields, "icon") ? |FieldNotString(key)| FieldNotString(key)
 	Ok({ installer: { id: id ?? "", version: version ?? "", publisher: publisher ?? "" }, icon, display_name })
 }
 
-optional_manifest_text : Dict(Str, Str), Str -> Try(Try(Str, [Missing]), Str)
+optional_manifest_text : Dict(Str, Str), Str -> Try(Try(Str, [Missing]), [FieldNotString(Str)])
 optional_manifest_text = |fields, key| match fields.get(key) {
 	Ok(raw) => {
 		value : Str
-		value = Json.parse(raw) ? |_| "${key} must be a string"
+		value = Json.parse(raw) ? |_| FieldNotString(key)
 		Ok(Ok(value))
 	}
 	Err(_) => Ok(Err(Missing))
 }
 
-known_fields : Dict(Str, Str), List(Str) -> Try({}, Str)
+known_fields : Dict(Str, Str), List(Str) -> Try({}, [UnknownField(Str)])
 known_fields = |fields, allowed| match fields.keys().find_first(|name| !allowed.contains(name)) {
-	Ok(name) => Err("unknown field ${name}")
+	Ok(name) => Err(UnknownField(name))
 	Err(_) => Ok({})
 }
 
 # Keep JSON value slices so each schema can reject duplicate field names
 # before decoding its values. All recognized values below are parsed by Json.
-manifest_fields : Str -> Try(Dict(Str, Str), Str)
+manifest_fields : Str -> Try(Dict(Str, Str), ManifestJsonError)
 manifest_fields = |source| {
 	bytes = source.to_utf8()
-	if (bytes.len() > 65_536) return Err("manifest must be at most 64 KiB")
+	if (bytes.len() > 65_536) return Err(TooLarge)
 	first = manifest_gap(bytes, 0)
-	if (bytes.get(first) != Ok('{')) return Err("expected a JSON object")
+	if (bytes.get(first) != Ok('{')) return Err(ExpectedObject)
 	var $at = manifest_gap(bytes, first + 1)
 	var $fields = Dict.empty()
 	if bytes.get($at) != Ok('}') {
 		while $at < bytes.len() {
-			end = manifest_quote_end(bytes, $at)?
+			end = manifest_quote_end(bytes, $at) ? lift_quote_err
 			key_source = Str.from_utf8_lossy(bytes.sublist({ start: $at, len: end - $at }))
 			key : Str
-			key = Json.parse(key_source) ? |_| "invalid JSON field name"
-			if ($fields.get(key).is_ok()) return Err("duplicate field ${key}")
+			key = Json.parse(key_source) ? |_| InvalidFieldName
+			if ($fields.get(key).is_ok()) return Err(DuplicateField(key))
 			colon = manifest_gap(bytes, end)
-			if (bytes.get(colon) != Ok(':')) return Err("expected a colon after ${key}")
+			if (bytes.get(colon) != Ok(':')) return Err(ExpectedColon(key))
 			start = manifest_gap(bytes, colon + 1)
-			stop = manifest_value_end(bytes, start)?
+			stop = manifest_value_end(bytes, start) ? lift_value_err
 			$fields = $fields.insert(key, Str.from_utf8_lossy(bytes.sublist({ start, len: stop - start })).trim())
 			$at = stop
 			if (bytes.get($at) != Ok(',')) break
@@ -2151,9 +2259,24 @@ manifest_fields = |source| {
 		}
 	}
 	if bytes.get($at) != Ok('}') or manifest_gap(bytes, $at + 1) != bytes.len() {
-		return Err("expected the end of a JSON object")
+		return Err(ExpectedObjectEnd)
 	}
 	Ok($fields)
+}
+
+lift_quote_err : [ExpectedString, UnterminatedString] -> ManifestJsonError
+lift_quote_err = |err| match err {
+	ExpectedString => ExpectedString
+	UnterminatedString => UnterminatedString
+}
+
+lift_value_err : [ExpectedString, UnterminatedString, NestedTooDeeply, UnbalancedValue, UnterminatedValue] -> ManifestJsonError
+lift_value_err = |err| match err {
+	ExpectedString => ExpectedString
+	UnterminatedString => UnterminatedString
+	NestedTooDeeply => NestedTooDeeply
+	UnbalancedValue => UnbalancedValue
+	UnterminatedValue => UnterminatedValue
 }
 
 manifest_gap : List(U8), U64 -> U64
@@ -2165,33 +2288,36 @@ manifest_gap = |bytes, start| {
 	$at
 }
 
-manifest_quote_end : List(U8), U64 -> Try(U64, Str)
+manifest_quote_end : List(U8), U64 -> Try(U64, [ExpectedString, UnterminatedString])
 manifest_quote_end = |bytes, start| {
-	if (bytes.get(start) != Ok('"')) return Err("expected a JSON string")
+	if (bytes.get(start) != Ok('"')) return Err(ExpectedString)
 	var $at = start + 1
 	while $at < bytes.len() {
 		byte = bytes.get($at) ?? 0
 		if (byte == '"') return Ok($at + 1)
 		$at = $at + (if (byte == '\\') 2 else 1)
 	}
-	Err("unterminated JSON string")
+	Err(UnterminatedString)
 }
 
-manifest_value_end : List(U8), U64 -> Try(U64, Str)
+manifest_value_end : List(U8), U64 -> Try(U64, [ExpectedString, UnterminatedString, NestedTooDeeply, UnbalancedValue, UnterminatedValue])
 manifest_value_end = |bytes, start| {
 	var $at = start
 	var $closing = []
 	while $at < bytes.len() {
 		byte = bytes.get($at) ?? 0
 		if byte == '"' {
-			$at = manifest_quote_end(bytes, $at)?
+			$at = manifest_quote_end(bytes, $at) ? |err| match err {
+				ExpectedString => ExpectedString
+				UnterminatedString => UnterminatedString
+			}
 		} else {
 			if byte == '{' or byte == '[' {
-				if ($closing.len() >= 16) return Err("JSON value is nested too deeply")
+				if ($closing.len() >= 16) return Err(NestedTooDeeply)
 				$closing = $closing.append(if (byte == '{') '}' else ']')
 			} else if byte == '}' or byte == ']' {
 				if ($closing.is_empty()) return Ok($at)
-				if ($closing.last() != Ok(byte)) return Err("unbalanced JSON value")
+				if ($closing.last() != Ok(byte)) return Err(UnbalancedValue)
 				$closing = $closing.drop_last(1)
 			} else if byte == ',' and $closing.is_empty() {
 				return Ok($at)
@@ -2199,7 +2325,7 @@ manifest_value_end = |bytes, start| {
 			$at = $at + 1
 		}
 	}
-	Err("unterminated JSON value")
+	Err(UnterminatedValue)
 }
 
 # windows.json says what the package is. What the app uses and may reach is
@@ -2228,7 +2354,7 @@ app_metadata! = || {
 	path = Path.utf8(app_manifest)
 	if Path.exists!(path)? {
 		source = Path.read_utf8!(path)?
-		parse_metadata(source).map_err(|problem| InvalidManifest(problem))
+		parse_metadata(source).map_err(|problem| InvalidManifest(format_metadata_error(problem)))
 	} else Ok(empty_app_metadata)
 }
 
@@ -2746,8 +2872,9 @@ expect {
 expect parse_text(["package"]) == Ok(Package({ config: "", target: "", optimization: Speed, format: Msi, id: "", version: "", publisher: "" }))
 expect parse_text(["package", "--format", "zip", "--profile=size", "--target=arm64mingw"]) == Ok(Package({ config: "", target: "arm64mingw", optimization: Size, format: Zip, id: "", version: "", publisher: "" }))
 expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing) })
-expect parse_metadata("{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"https://example.com\"]}}}") == Err(moved_capabilities)
-expect parse_metadata("{\"id\":\"com.example.app\",\"capabilities\":{}}") == Err(moved_capabilities)
+expect parse_metadata("{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"https://example.com\"]}}}") == Err(MovedCapabilities)
+expect parse_metadata("{\"id\":\"com.example.app\",\"capabilities\":{}}") == Err(MovedCapabilities)
+expect format_metadata_error(MovedCapabilities) == moved_capabilities
 expect [
 	"{\"id\":\"a\",\"id\":\"b\"}",
 	"{\"id\":\"a\",}",
@@ -2855,8 +2982,8 @@ expect {
 		and little_endian(stripped, 144, 4) == 8192
 		and stripped.sublist({ start: table + 40, len: 40 }) == List.repeat(0, 40)
 		and strip_link_metadata(stripped) == Ok(stripped)
-		and strip_link_metadata(patch_bytes(image, 200, u32_bytes(8192).concat(u32_bytes(1)))) == Err("a PE data directory references discarded data")
-		and strip_link_metadata(image.append(1)) == Err("unexpected data after the PE symbol table")
+		and strip_link_metadata(patch_bytes(image, 200, u32_bytes(8192).concat(u32_bytes(1)))) == Err(DirectoryReferencesDiscarded)
+		and strip_link_metadata(image.append(1)) == Err(TrailingDataAfterSymbols)
 }
 
 expect {
@@ -2875,14 +3002,23 @@ expect {
 		and spec_civil_value(Bool.False, Word("no-time", pos)) == Ok("")
 }
 
+IconFrameError : [InvalidHeaderOrCount, InvalidOrOverlappingImage, InvalidImageFormatOrDimensions]
+
+format_icon_frame_error : IconFrameError -> Str
+format_icon_frame_error = |err| match err {
+	InvalidHeaderOrCount => "expected an ICO with 1 through 16 images and at most 2 MiB"
+	InvalidOrOverlappingImage => "invalid or overlapping ICO image"
+	InvalidImageFormatOrDimensions => "ICO image format or dimensions are invalid"
+}
+
 IconFrame : { directory : List(U8), bytes : List(U8) }
 
-icon_frames : List(U8) -> Try(List(IconFrame), Str)
+icon_frames : List(U8) -> Try(List(IconFrame), IconFrameError)
 icon_frames = |source| {
 	count = little_endian(source, 4, 2)
 	end = 6 + 16 * count
 	if source.take_first(4) != [0, 0, 1, 0] or count < 1 or count > 16 or source.len() < end or source.len() > 2_097_152 {
-		return Err("expected an ICO with 1 through 16 images and at most 2 MiB")
+		return Err(InvalidHeaderOrCount)
 	}
 	var $frames = []
 	var $ranges = []
@@ -2891,7 +3027,7 @@ icon_frames = |source| {
 		size = little_endian(source, at + 8, 4)
 		start = little_endian(source, at + 12, 4)
 		if size < 16 or start < end or start + size > source.len() or (source.get(at + 3) ?? 1) != 0 or $ranges.any(|(first, last)| start < last and start + size > first) {
-			return Err("invalid or overlapping ICO image")
+			return Err(InvalidOrOverlappingImage)
 		}
 		frame = source.sublist({ start, len: size })
 		width = icon_dimension(source.get(at) ?? 0)
@@ -2903,7 +3039,7 @@ icon_frames = |source| {
 			header = little_endian(frame, 0, 4)
 			header >= 40 and header <= frame.len() and little_endian(frame, 4, 4) == width and little_endian(frame, 8, 4) == height * 2 and little_endian(frame, 12, 2) == 1 and valid_icon_dib(frame, header, width, height)
 		}
-		if (!valid) return Err("ICO image format or dimensions are invalid")
+		if (!valid) return Err(InvalidImageFormatOrDimensions)
 		$frames = $frames.append({ directory: source.sublist({ start: at, len: 12 }), bytes: frame })
 		$ranges = $ranges.append((start, start + size))
 	}
@@ -2962,13 +3098,48 @@ ResourceName : { id : U64, languages : List(ResourceLanguage) }
 
 ResourceType : { id : U64, names : List(ResourceName) }
 
+PeResourceError : [
+	UnsupportedResourceDirectory,
+	InvalidResourceIdentifier,
+	ResourceBytesOutsideDirectory,
+	ExistingResourcesTooLarge,
+	ResourceCollision,
+	NoSpaceForResourceSection,
+	UnsupportedDirectoriesOrCertificate,
+	SectionHeaderAreaOccupied,
+	UnsupportedAlignment,
+	MissingPlatformResourceSection,
+	ResourceDirectoryOutsideExecutable,
+	SectionOutsideExecutable,
+	MissingPlatformManifest,
+	ResourcesExceedPe32Plus,
+]
+
+format_pe_resource_error : PeResourceError -> Str
+format_pe_resource_error = |err| match err {
+	UnsupportedResourceDirectory => "unsupported executable resource directory"
+	InvalidResourceIdentifier => "invalid executable resource identifier"
+	ResourceBytesOutsideDirectory => "resource bytes are outside the input resource directory"
+	ExistingResourcesTooLarge => "existing resources exceed the supported size"
+	ResourceCollision => "application resource collides with an existing resource"
+	NoSpaceForResourceSection => "the linked PE has no space for an application resource section"
+	UnsupportedDirectoriesOrCertificate => "the linked PE has unsupported data directories or a certificate"
+	SectionHeaderAreaOccupied => "the linked PE section header area is occupied"
+	UnsupportedAlignment => "the executable's alignment is unsupported"
+	MissingPlatformResourceSection => "expected the platform's existing resource section"
+	ResourceDirectoryOutsideExecutable => "resource directory is outside the executable"
+	SectionOutsideExecutable => "a PE section extends outside the linked executable"
+	MissingPlatformManifest => "expected the platform's Windows manifest"
+	ResourcesExceedPe32Plus => "application resources exceed the size of a PE32+ image"
+}
+
 # Integer resource identifiers are sufficient for the platform's manifest.
 # Retain other integer resources from the input executable.
-resource_entries : List(U8), U64, Bool -> Try(List((U64, U64)), Str)
+resource_entries : List(U8), U64, Bool -> Try(List((U64, U64)), [UnsupportedResourceDirectory, InvalidResourceIdentifier])
 resource_entries = |bytes, dir, subdirectory| {
 	count = little_endian(bytes, dir + 14, 2)
 	if dir + 16 + 8 * count > bytes.len() or count == 0 or count > 256 or little_endian(bytes, dir + 12, 2) != 0 {
-		return Err("unsupported executable resource directory")
+		return Err(UnsupportedResourceDirectory)
 	}
 	var $entries = []
 	var $previous = 0
@@ -2978,7 +3149,7 @@ resource_entries = |bytes, dir, subdirectory| {
 		offset = little_endian(bytes, at + 4, 4)
 		is_directory = offset >= 0x80000000
 		if id > 65535 or (index > 0 and id <= $previous) or is_directory != subdirectory {
-			return Err("invalid executable resource identifier")
+			return Err(InvalidResourceIdentifier)
 		}
 		$entries = $entries.append((id, offset.bitwise_and(0x7fffffff)))
 		$previous = id
@@ -2986,26 +3157,32 @@ resource_entries = |bytes, dir, subdirectory| {
 	Ok($entries)
 }
 
-pe_input_resources : List(U8), U64 -> Try(List(ResourceType), Str)
+lift_resource_entry_err : [UnsupportedResourceDirectory, InvalidResourceIdentifier] -> PeResourceError
+lift_resource_entry_err = |err| match err {
+	UnsupportedResourceDirectory => UnsupportedResourceDirectory
+	InvalidResourceIdentifier => InvalidResourceIdentifier
+}
+
+pe_input_resources : List(U8), U64 -> Try(List(ResourceType), PeResourceError)
 pe_input_resources = |bytes, base| {
-	types = resource_entries(bytes, 0, Bool.True)?
+	types = resource_entries(bytes, 0, Bool.True) ? lift_resource_entry_err
 	var $resources = []
 	var $budget = 0
 	for (kind, name_dir) in types {
-		names = resource_entries(bytes, name_dir, Bool.True)?
+		names = resource_entries(bytes, name_dir, Bool.True) ? lift_resource_entry_err
 		var $names = []
 		for (name, lang_dir) in names {
-			langs = resource_entries(bytes, lang_dir, Bool.False)?
+			langs = resource_entries(bytes, lang_dir, Bool.False) ? lift_resource_entry_err
 			var $langs = []
 			for (lang, info) in langs {
 				rva = little_endian(bytes, info, 4)
 				size = little_endian(bytes, info + 4, 4)
 				if info + 16 > bytes.len() or rva < base or rva - base + size > bytes.len() {
-					return Err("resource bytes are outside the input resource directory")
+					return Err(ResourceBytesOutsideDirectory)
 				}
 				$budget = $budget + 64 + size
 				if $budget > 4_194_304 {
-					return Err("existing resources exceed the supported size")
+					return Err(ExistingResourcesTooLarge)
 				}
 				$langs = $langs.append({ id: lang, code_page: little_endian(bytes, info + 8, 4), bytes: bytes.sublist({ start: rva - base, len: size }) })
 			}
@@ -3044,14 +3221,14 @@ execution_resource : Str -> ResourceType
 execution_resource = |marker|
 	{ id: 10, names: [{ id: 504, languages: [{ id: 0, code_page: 0, bytes: marker.to_utf8() }] }] }
 
-merge_resources : List(ResourceType), List(ResourceType) -> Try(List(ResourceType), Str)
+merge_resources : List(ResourceType), List(ResourceType) -> Try(List(ResourceType), [ResourceCollision])
 merge_resources = |original, added| {
 	var $resources = original
 	for resource in added {
 		match $resources.find_first(|kind| kind.id == resource.id) {
 			Ok(existing) => {
 				if resource.names.any(|entry| existing.names.any(|old| old.id == entry.id)) {
-					return Err("application resource collides with an existing resource")
+					return Err(ResourceCollision)
 				}
 				names = existing.names.concat(resource.names).sort_with(|a, b| if (a.id < b.id) Before else if (a.id > b.id) After else Same)
 				$resources = $resources.map(|kind| if (kind.id == resource.id) { ..kind, names } else kind)
@@ -3107,7 +3284,7 @@ pack_languages = |langs, offset, rva| {
 	$head.concat($records).concat($body)
 }
 
-pe_with_resources : List(U8), List(ResourceType) -> Try(List(U8), Str)
+pe_with_resources : List(U8), List(ResourceType) -> Try(List(U8), PeResourceError)
 pe_with_resources = |bytes, added| {
 	pe = little_endian(bytes, 60, 4)
 	header = pe + 24
@@ -3117,25 +3294,25 @@ pe_with_resources = |bytes, added| {
 	new_header = table + 40 * count
 	headers_end = little_endian(bytes, header + 60, 4)
 	if bytes.take_first(2) != [77, 90] or bytes.sublist({ start: pe, len: 4 }) != [80, 69, 0, 0] or little_endian(bytes, header, 2) != 0x20b or count == 0 or count >= 96 or header_size < 152 or new_header + 40 > headers_end or headers_end > bytes.len() {
-		return Err("the linked PE has no space for an application resource section")
+		return Err(NoSpaceForResourceSection)
 	}
 	if little_endian(bytes, header + 108, 4) < 5 or little_endian(bytes, header + 144, 8) != 0 {
-		return Err("the linked PE has unsupported data directories or a certificate")
+		return Err(UnsupportedDirectoriesOrCertificate)
 	}
 	if bytes.sublist({ start: new_header, len: 40 }).any(|byte| byte != 0) {
-		return Err("the linked PE section header area is occupied")
+		return Err(SectionHeaderAreaOccupied)
 	}
 	file_align = little_endian(bytes, header + 36, 4)
 	mem_align = little_endian(bytes, header + 32, 4)
 	if file_align < 512 or file_align > 65536 or mem_align < file_align or mem_align > 65536 {
-		return Err("the executable's alignment is unsupported")
+		return Err(UnsupportedAlignment)
 	}
 	resource_rva = little_endian(bytes, header + 128, 4)
 	resource_len = little_endian(bytes, header + 132, 4)
 	if resource_rva == 0 or resource_len == 0 or resource_len > 4_194_304 {
-		return Err("expected the platform's existing resource section")
+		return Err(MissingPlatformResourceSection)
 	}
-	var $original = Err("resource directory is outside the executable")
+	var $original = Err(ResourceDirectoryOutsideExecutable)
 	var $memory_end = 0
 	for index in (0.U64).until(count) {
 		s = table + 40 * index
@@ -3144,7 +3321,7 @@ pe_with_resources = |bytes, added| {
 		raw_size = little_endian(bytes, s + 16, 4)
 		raw_at = little_endian(bytes, s + 20, 4)
 		if raw_size != 0 and (raw_at < headers_end or raw_at + raw_size > bytes.len()) {
-			return Err("a PE section extends outside the linked executable")
+			return Err(SectionOutsideExecutable)
 		}
 		$memory_end = $memory_end.max(rva + memory_size.max(raw_size))
 		if resource_rva >= rva and resource_rva - rva + resource_len <= raw_size {
@@ -3153,9 +3330,9 @@ pe_with_resources = |bytes, added| {
 	}
 	original = pe_input_resources($original?, resource_rva)?
 	if !original.any(|item| item.id == 24) {
-		return Err("expected the platform's Windows manifest")
+		return Err(MissingPlatformManifest)
 	}
-	resources = merge_resources(original, added)?
+	resources = merge_resources(original, added) ? |ResourceCollision| ResourceCollision
 	rva = align_to($memory_end, mem_align)
 	data = pack_resource_tree(resources, rva)
 	raw_size = align_to(data.len(), file_align)
@@ -3163,7 +3340,7 @@ pe_with_resources = |bytes, added| {
 	image_size = align_to(rva + data.len(), mem_align)
 	init_size = little_endian(bytes, header + 8, 4) + raw_size
 	if image_size > 0xffffffff or raw_at + raw_size > 0xffffffff or init_size > 0xffffffff {
-		return Err("application resources exceed the size of a PE32+ image")
+		return Err(ResourcesExceedPe32Plus)
 	}
 	entry = ".winres\u(0000)".to_utf8().concat(u32_bytes(data.len())).concat(u32_bytes(rva)).concat(u32_bytes(raw_size)).concat(u32_bytes(raw_at)).concat(List.repeat(0, 12)).concat(u32_bytes(0x40000040))
 	updated = patch_bytes(bytes, pe + 6, u16_bytes(count + 1))
@@ -3175,20 +3352,25 @@ pe_with_resources = |bytes, added| {
 	Ok(updated.concat(List.repeat(0, raw_at - bytes.len())).concat(data).concat(List.repeat(0, raw_size - data.len())))
 }
 
-icon_path : Str -> Try(Str, Str)
+IconPathError : [InvalidIconPath]
+
+format_icon_path_error : IconPathError -> Str
+format_icon_path_error = |InvalidIconPath| "expected a Windows-safe path to an .ico file under assets"
+
+icon_path : Str -> Try(Str, IconPathError)
 icon_path = |name|
 	if name.ends_with(".ico") and name.split_on("/").all(valid_asset_name) {
 		Ok("assets/${name}")
 	} else {
-		Err("expected a Windows-safe path to an .ico file under assets")
+		Err(InvalidIconPath)
 	}
 
 read_icon! : Str, Str => Try(List(IconFrame), _)
 read_icon! = |root, asset| {
-	name = icon_path(asset) ? |detail| InvalidIcon(asset, detail)
+	name = icon_path(asset) ? |detail| InvalidIcon(asset, format_icon_path_error(detail))
 	path = Path.utf8(root).join(name)
 	if (!Path.is_file!(path)?) return Err(InvalidIcon(name, "file is missing"))
-	icon_frames(Path.read_bytes!(path)?).map_err(|detail| InvalidIcon(name, detail))
+	icon_frames(Path.read_bytes!(path)?).map_err(|detail| InvalidIcon(name, format_icon_frame_error(detail)))
 }
 
 expect icon_path("icons/checklist.ico") == Ok("assets/icons/checklist.ico")

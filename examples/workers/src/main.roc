@@ -169,16 +169,15 @@ view = || {
 								on_paste: Handle(
 									Engine.handle_by(
 										paste_context,
-										|state, result| {
-											updates = match result {
-												Ok(batch) => paste_updates(state.table, state.query, state.page, batch)
-												Err(problem) => Err(paste_error(problem))
-											}
-											match updates {
-												Ok(table) => [cells.counts.set(table), cells.status.set("Pasted counts into the mounted grid.")]
-												Err(message) => [cells.status.set(message)]
-											}
-										},
+										|state, result|
+											match result {
+												Ok(batch) =>
+													match paste_updates(state.table, state.query, state.page, batch) {
+														Ok(table) => [cells.counts.set(table), cells.status.set("Pasted counts into the mounted grid.")]
+														Err(err) => [cells.status.set(Stock.format_paste_error(err))]
+													}
+												Err(problem) => [cells.status.set(paste_error(problem))]
+											},
 									),
 								),
 							},

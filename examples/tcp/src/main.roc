@@ -19,8 +19,14 @@ native = Win.Features.use([Win.Features.workers, Win.Features.tcp({ endpoints: S
 ## test server without it.
 Target : { host : Str, port : U16, security : [Tls, Plain] }
 
+ConnectProblem : [Tls(Win.Tcp.ConnectTlsError), Plain(Win.Tcp.ConnectError)]
+
+AskProblem : [Io(Win.Tcp.IoError), Line(Win.Tcp.LineError), HeadTooLong, ClosedBeforeHeadEnd]
+
+FollowProblem : [Connect(ConnectProblem), Io(Win.Tcp.IoError), Line(Win.Tcp.LineError)]
+
 ## Opens a connection and answers it. The page keeps it in its state.
-open : Worker.Task(Target, Win.Tcp.Connection, Str)
+open : Worker.Task(Target, Win.Tcp.Connection, ConnectProblem)
 open = Worker.task({
 	name: "roc-native-windows.example/tcp/open",
 	run!: |target| connect!(target),
@@ -31,10 +37,10 @@ open = Worker.task({
 ## The connect budget covers the lookup, every address and the handshake,
 ## whose chain check may fetch revocation data, so it is longer than the
 ## default for a host the user typed.
-connect! : Target => Try(Win.Tcp.Connection, Str)
+connect! : Target => Try(Win.Tcp.Connection, ConnectProblem)
 connect! = |{ host, port, security }| match security {
-	Tls => Win.Tcp.connect_tls!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| connect_problem(problem))
-	Plain => Win.Tcp.connect!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| plain_connect_problem(problem))
+	Tls => Win.Tcp.connect_tls!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Tls(problem))
+	Plain => Win.Tcp.connect!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Plain(problem))
 }
 
 ## A request on a connection the page kept, and the connection back with
@@ -47,11 +53,11 @@ Answered : { connection : Win.Tcp.Connection, head : List(Str) }
 ## head, then answers the connection with it so the next request reuses
 ## it. The connection moved here with the request; if this fails, it ends
 ## with the job.
-ask : Worker.Task(Asked, Answered, Str)
+ask : Worker.Task(Asked, Answered, AskProblem)
 ask = Worker.task({
 	name: "roc-native-windows.example/tcp/ask",
 	run!: |{ connection, target, path }| {
-		connection.write!(request("HEAD", target, path, "keep-alive")) ? |problem| io_problem(problem)
+		connection.write!(request("HEAD", target, path, "keep-alive")) ? |problem| Io(problem)
 		head = head_lines!(connection.lines(), [])?
 		Ok({ connection, head })
 	},
@@ -60,12 +66,13 @@ ask = Worker.task({
 ## The response's status line and headers, up to the blank line that ends
 ## them. Nothing after it is read, so the connection is ready for the next
 ## request.
+head_lines! : Stream(Try(Str, Win.Tcp.LineError)), List(Str) => Try(List(Str), AskProblem)
 head_lines! = |lines, so_far| match Stream.next!(lines) {
 	One({ item: Ok(""), rest: _ }) => Ok(so_far)
-	One({ item: Ok(line), rest }) => if (so_far.len() >= 200) Err("The response's head ran past 200 lines.") else head_lines!(rest, so_far.append(line))
-	One({ item: Err(problem), rest: _ }) => Err(line_problem(problem))
+	One({ item: Ok(line), rest }) => if (so_far.len() >= 200) Err(HeadTooLong) else head_lines!(rest, so_far.append(line))
+	One({ item: Err(problem), rest: _ }) => Err(Line(problem))
 	Skip({ rest }) => head_lines!(rest, so_far)
-	Done => Err("The server closed the connection before the response's head ended. Connect again.")
+	Done => Err(ClosedBeforeHeadEnd)
 }
 
 ## What to stream: a `GET` on a connection of its own.
@@ -76,14 +83,14 @@ Fetch : { target : Target, path : Str }
 ## server ends it. Stopping the stream ends the job and closes the
 ## connection. A stream's updates carry bytes, never a connection, so it
 ## cannot hand its connection back.
-follow : Worker.StreamTask(Fetch, Str, Str)
+follow : Worker.StreamTask(Fetch, Str, FollowProblem)
 follow = Worker.stream({
 	name: "roc-native-windows.example/tcp/follow",
 	run!: |{ target, path }| {
-		connection = connect!(target)?
-		connection.write!(request("GET", target, path, "close")) ? |problem| io_problem(problem)
+		connection = connect!(target) ? |problem| Connect(problem)
+		connection.write!(request("GET", target, path, "close")) ? |problem| Io(problem)
 		# `Stream.map` takes a lambda, not a named function.
-		Ok(connection.lines().map(|line| line.map_err(|problem| line_problem(problem))))
+		Ok(connection.lines().map(|line| line.map_err(|problem| Line(problem))))
 	},
 })
 
@@ -158,17 +165,38 @@ line_problem = |problem| match problem {
 	WrongContext => io_problem(WrongContext)
 }
 
-task_problem : Worker.Error(Str) -> Str
-task_problem = |problem| match problem {
-	Failed(message) => message
+format_connect_problem : ConnectProblem -> Str
+format_connect_problem = |problem| match problem {
+	Tls(err) => connect_problem(err)
+	Plain(err) => plain_connect_problem(err)
+}
+
+format_ask_problem : AskProblem -> Str
+format_ask_problem = |problem| match problem {
+	Io(err) => io_problem(err)
+	Line(err) => line_problem(err)
+	HeadTooLong => "The response's head ran past 200 lines."
+	ClosedBeforeHeadEnd => "The server closed the connection before the response's head ended. Connect again."
+}
+
+format_follow_problem : FollowProblem -> Str
+format_follow_problem = |problem| match problem {
+	Connect(err) => format_connect_problem(err)
+	Io(err) => io_problem(err)
+	Line(err) => line_problem(err)
+}
+
+task_problem : Worker.Error(err), (err -> Str) -> Str
+task_problem = |problem, format_err| match problem {
+	Failed(err) => format_err(err)
 	Lost(_) => "The task was stopped part way. A task that used a connection is never run again, so connect again."
 	other => "The task stopped: ${Str.inspect(other)}"
 }
 
-stream_problem : Worker.StreamError(Str) -> Str
+stream_problem : Worker.StreamError(FollowProblem) -> Str
 stream_problem = |problem| match problem {
-	NotStarted(message) => message
-	Failed(message) => message
+	NotStarted(err) => format_follow_problem(err)
+	Failed(err) => format_follow_problem(err)
 	Lost(_) => "The stream was stopped part way."
 	other => "The stream stopped: ${Str.inspect(other)}"
 }
@@ -350,7 +378,7 @@ connection_card = |design| {
 							]
 							Err(problem) => [
 								cells.session.set(Disconnected),
-								cells.connection_status.set(task_problem(problem)),
+								cells.connection_status.set(task_problem(problem, format_connect_problem)),
 							]
 						}
 					},
@@ -432,7 +460,7 @@ ask_card = |design| {
 							# The connection went with the request and ended with its job.
 							cells.session.set(Disconnected),
 							cells.connection_status.set("Not connected."),
-							cells.answer_status.set(task_problem(problem)),
+							cells.answer_status.set(task_problem(problem, format_ask_problem)),
 						]
 						(NoneAsked, Ok(_)) => []
 					},

@@ -296,7 +296,7 @@ main_inspector = || {
 								Err(_) => NoPreview
 							},
 						),
-						change(Preview(result.map_err(Str.inspect))),
+						change(Preview(read_outcome(result))),
 					],
 				),
 			),
@@ -313,7 +313,7 @@ main_inspector = || {
 			Engine.watch_latest(
 				selection,
 				digest_requests,
-				Engine.react(|_, result| [change(Digest(result.map_err(Str.inspect)))]),
+				Engine.react(|_, result| [change(Digest(read_outcome(result)))]),
 			),
 		],
 	)
@@ -358,7 +358,7 @@ comparison = |entry| Engine.state(
 					local.on_result(
 						|state, _, result| {
 							..state,
-							display: Inspector.update(state.display, Preview(result.map_err(Str.inspect))),
+							display: Inspector.update(state.display, Preview(read_outcome(result))),
 						},
 					),
 				),
@@ -368,7 +368,7 @@ comparison = |entry| Engine.state(
 					local.on_result(
 						|state, _, result| {
 							..state,
-							display: Inspector.update(state.display, Digest(result.map_err(Str.inspect))),
+							display: Inspector.update(state.display, Digest(read_outcome(result))),
 						},
 					),
 				),
@@ -757,6 +757,12 @@ set_queue = |base, files, empty_action| {
 		].concat(select(queue, Selected(base.to_str())))
 		Err(_) => empty_queue(empty_action)
 	}
+}
+
+read_outcome : Try(List(U8), Engine.FileError) -> Inspector.ReadOutcome
+read_outcome = |result| match result {
+	Ok(bytes) => Bytes(bytes)
+	Err(err) => Failed(Str.inspect(err))
 }
 
 change : Inspector.Action -> Engine.Write(_)
