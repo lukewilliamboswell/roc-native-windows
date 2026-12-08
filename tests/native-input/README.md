@@ -2,7 +2,9 @@
 
 This fixture exercises mouse capture, paced and ordinary movement, navigation
 keys, mount retirement, and the native trackbar through the behavior runner.
-The bitmap gives each input surface a stable client area.
+The bitmap gives each input surface a stable client area. A third spec
+checks that setup reads and carries simulated connection, process and
+job-input fixtures.
 
 From the repository root, prepare the host with `blueprint run bundle`. Then
 run the fixture from its app directory on a Windows desktop.

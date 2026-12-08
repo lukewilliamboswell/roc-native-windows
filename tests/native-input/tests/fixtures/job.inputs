@@ -1,0 +1,5 @@
+roc-spec-io 1 job-inputs
+
+job 1
+random hex 0011223344556677
+now 1733650000000
