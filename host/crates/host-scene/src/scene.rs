@@ -15,9 +15,9 @@ use taffy::prelude::{AvailableSpace, Size, TaffyTree};
 
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
-    apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges, parse_f32,
-    parse_inset, parse_justify, parse_length_pct_auto, parse_shape_bars, parse_signed_edges,
-    parse_transitions, resolve_font_stack,
+    apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
+    parse_elevation_border, parse_f32, parse_inset, parse_justify, parse_length_pct_auto,
+    parse_shadows, parse_shape_bars, parse_signed_edges, parse_transitions, resolve_font_stack,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
@@ -201,7 +201,18 @@ impl SceneNode {
                 .max_side()
                 .max(self.shape_props.stroke_width),
         ) + 2.0;
-        r.inflate(pad, pad)
+        let mut bounds = r.inflate(pad, pad);
+        // Drop shadows paint outside the node; they scale with the node.
+        let shadow_scale = f64::from(scale.max(1.0));
+        for layer in &self.paint_props.shadows {
+            let extent = f64::from(layer.extent()) * shadow_scale + 2.0;
+            let shadow = r + kurbo::Vec2::new(
+                f64::from(layer.offset_x) * shadow_scale,
+                f64::from(layer.offset_y) * shadow_scale,
+            );
+            bounds = bounds.union(shadow.inflate(extent, extent));
+        }
+        bounds
     }
 }
 
@@ -239,6 +250,9 @@ pub struct Scene {
     scale: f32,
     now_ms: u64,
     damage: DamageTracker,
+    /// Scroll nodes whose offset `scroll_to` set while layout was stale; their
+    /// `SceneEvent::Scroll` is emitted once the next `layout` clamps them.
+    pending_scroll_events: Vec<NodeId>,
 }
 
 impl Default for Scene {
@@ -279,6 +293,7 @@ impl Scene {
             scale: 1.0,
             now_ms: 0,
             damage: DamageTracker::default(),
+            pending_scroll_events: Vec::new(),
         }
     }
 
@@ -767,6 +782,20 @@ impl Scene {
                     layout_changed = true;
                 }
             }
+            "layout-wrap" => {
+                let wrap = value.trim() == "wrap";
+                if node.layout_props.wrap != wrap {
+                    node.layout_props.wrap = wrap;
+                    layout_changed = true;
+                }
+            }
+            "layout-stack-below" => {
+                let stack_below = parse_f32(value).unwrap_or(0.0).max(0.0);
+                if (node.layout_props.stack_below - stack_below).abs() > f32::EPSILON {
+                    node.layout_props.stack_below = stack_below;
+                    layout_changed = true;
+                }
+            }
 
             // --- Paint attrs ---
             "fill" => {
@@ -879,6 +908,20 @@ impl Scene {
                 {
                     node.paint_props.clip = clip;
                     layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "paint-elevation-border" => {
+                let elevation = parse_elevation_border(value);
+                if node.paint_props.elevation_border != elevation {
+                    node.paint_props.elevation_border = elevation;
+                    visual_changed = true;
+                }
+            }
+            "paint-shadow" => {
+                let shadows = parse_shadows(value);
+                if node.paint_props.shadows != shadows {
+                    node.paint_props.shadows = shadows;
                     visual_changed = true;
                 }
             }
@@ -1210,64 +1253,58 @@ impl Scene {
         let font_cx = &mut self.font_cx;
         let layout_cx = &mut self.layout_cx;
         let nodes = &self.nodes;
+        let available = Size {
+            width: AvailableSpace::Definite(viewport_w.max(0.0)),
+            height: AvailableSpace::Definite(viewport_h.max(0.0)),
+        };
 
-        let _ = taffy.compute_layout_with_measure(
-            root_taffy,
-            Size {
-                width: AvailableSpace::Definite(viewport_w.max(0.0)),
-                height: AvailableSpace::Definite(viewport_h.max(0.0)),
-            },
-            |inputs, _taffy_id, node_ctx, style| {
-                let Some(scene_id) = node_ctx.and_then(|opt| *opt) else {
-                    return taffy::LayoutOutput::from_outer_size(Size::ZERO);
-                };
-                let Some(node) = nodes.get(&scene_id) else {
-                    return taffy::LayoutOutput::from_outer_size(Size::ZERO);
-                };
-                let size = match node.kind {
-                    NodeKind::Text => measure_text_node(
-                        node,
-                        inputs.known_dimensions,
-                        inputs.available_space,
-                        has_fonts,
-                        font_cx,
-                        layout_cx,
-                    ),
-                    NodeKind::TextEdit => measure_text_edit_node(
-                        node,
-                        inputs.known_dimensions,
-                        inputs.available_space,
-                    ),
-                    _ => {
-                        use taffy::MaybeResolve;
-                        let avail_w = match inputs.available_space.width {
-                            AvailableSpace::Definite(w) => Some(w),
-                            _ => None,
-                        };
-                        let avail_h = match inputs.available_space.height {
-                            AvailableSpace::Definite(h) => Some(h),
-                            _ => None,
-                        };
-                        Size {
-                            width: inputs
-                                .known_dimensions
-                                .width
-                                .or_else(|| style.size.width.maybe_resolve(avail_w, |_, _| 0.0))
-                                .unwrap_or(0.0),
-                            height: inputs
-                                .known_dimensions
-                                .height
-                                .or_else(|| style.size.height.maybe_resolve(avail_h, |_, _| 0.0))
-                                .unwrap_or(0.0),
-                        }
-                    }
-                };
-                taffy::LayoutOutput::from_outer_size(size)
-            },
-        );
+        // Responsive `layout-stack-below` rows: lay out, flip every row whose
+        // available width is below its breakpoint to a column, and repeat until
+        // no new row flips. Flips are monotonic, so this ends after at most
+        // one pass per breakpoint row.
+        let mut breakpoint_rows: Vec<(NodeId, f32)> = id_map
+            .keys()
+            .filter_map(|id| {
+                let n = nodes.get(id)?;
+                (n.layout_props.dir == LayoutDir::Row
+                    && n.layout_props.stack_below > 0.0
+                    && !n.children.is_empty())
+                .then_some((*id, n.layout_props.stack_below))
+            })
+            .collect();
+        breakpoint_rows.sort_by_key(|(id, _)| *id);
+        loop {
+            let _ = taffy.compute_layout_with_measure(
+                root_taffy,
+                available,
+                |inputs, _taffy_id, node_ctx, style| {
+                    measure_scene_node(
+                        nodes, has_fonts, font_cx, layout_cx, &inputs, node_ctx, style,
+                    )
+                },
+            );
+            let mut flipped = false;
+            breakpoint_rows.retain(|&(id, stack_below)| {
+                if available_width(&taffy, &id_map, nodes, id, viewport_w) >= stack_below {
+                    return true;
+                }
+                if let Some(&tid) = id_map.get(&id)
+                    && let Ok(mut style) = taffy.style(tid).cloned()
+                {
+                    style.flex_direction = taffy::FlexDirection::Column;
+                    let _ = taffy.set_style(tid, style);
+                    flipped = true;
+                }
+                false
+            });
+            if !flipped {
+                break;
+            }
+        }
 
         self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0);
         self.refresh_text_caches(root_id);
+        self.flush_pending_scroll_events();
     }
 
     fn build_taffy_subtree(
@@ -1480,6 +1517,105 @@ impl Scene {
         for cid in children {
             self.refresh_text_caches(cid);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Programmatic Scrolling (virtualized lists, trees, and grids)
+    // -------------------------------------------------------------------------
+
+    /// Current vertical viewport of a `prim-scroll` node as
+    /// `(scroll_y, viewport_height)` in DIPs, or `None` if `scroll_node` is not
+    /// a scroll container in this scene.
+    #[must_use]
+    pub fn visible_scroll_range(&self, scroll_node: NodeId) -> Option<(f32, f32)> {
+        let node = self.nodes.get(&scroll_node)?;
+        (node.kind == NodeKind::Scroll).then(|| (node.scroll_y, node.abs_rect.height() as f32))
+    }
+
+    /// Scroll a `prim-scroll` node to offset `(x, y)` DIPs, clamped to
+    /// `0..=content - viewport` along each axis its `scroll-axis` allows (the
+    /// other axis keeps its offset). Emits `SceneEvent::Scroll` when the offset
+    /// changes. Called before the next `layout`, the request is clamped and
+    /// reported once that layout has measured the content.
+    pub fn scroll_to(&mut self, scroll_node: NodeId, x: f32, y: f32) {
+        let layout_stale = self.layout_dirty;
+        let Some(node) = self.nodes.get_mut(&scroll_node) else {
+            return;
+        };
+        if node.kind != NodeKind::Scroll || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let (allow_x, allow_y) = match node.scroll_props.axis {
+            ScrollAxis::Y => (false, true),
+            ScrollAxis::X => (true, false),
+            ScrollAxis::Both => (true, true),
+        };
+        let (max_x, max_y) = if layout_stale {
+            (f32::INFINITY, f32::INFINITY)
+        } else {
+            (
+                (node.content_w - node.abs_rect.width() as f32).max(0.0),
+                (node.content_h - node.abs_rect.height() as f32).max(0.0),
+            )
+        };
+        let next_x = if allow_x {
+            x.clamp(0.0, max_x)
+        } else {
+            node.scroll_x
+        };
+        let next_y = if allow_y {
+            y.clamp(0.0, max_y)
+        } else {
+            node.scroll_y
+        };
+        if (next_x - node.scroll_x).abs() <= f32::EPSILON
+            && (next_y - node.scroll_y).abs() <= f32::EPSILON
+        {
+            return;
+        }
+        let dx = next_x - node.scroll_x;
+        let dy = next_y - node.scroll_y;
+        node.scroll_x = next_x;
+        node.scroll_y = next_y;
+        if layout_stale {
+            // `layout` clamps the offset and positions the children.
+            if !self.pending_scroll_events.contains(&scroll_node) {
+                self.pending_scroll_events.push(scroll_node);
+            }
+            self.damage.mark_full();
+            return;
+        }
+        let bounds = node.damage_bounds();
+        let children = node.children.clone();
+        for cid in children {
+            self.offset_subtree_rects(cid, -f64::from(dx), -f64::from(dy));
+        }
+        self.damage.mark_rect(bounds);
+        self.push_scroll_event(scroll_node);
+    }
+
+    fn flush_pending_scroll_events(&mut self) {
+        for id in std::mem::take(&mut self.pending_scroll_events) {
+            self.push_scroll_event(id);
+        }
+    }
+
+    fn push_scroll_event(&mut self, scroll_node: NodeId) {
+        let Some(node) = self.nodes.get(&scroll_node) else {
+            return;
+        };
+        if node.kind != NodeKind::Scroll {
+            return;
+        }
+        self.events.push(SceneEvent::Scroll {
+            node: scroll_node,
+            x: node.scroll_x,
+            y: node.scroll_y,
+            view_w: node.abs_rect.width() as f32,
+            view_h: node.abs_rect.height() as f32,
+            content_w: node.content_w,
+            content_h: node.content_h,
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -2504,6 +2640,83 @@ impl Scene {
             self.offset_subtree_rects(cid, dx, dy);
         }
     }
+}
+
+/// Width available to `id` from its parent: the parent's content box (or the
+/// viewport for the root) minus `id`'s own horizontal margins.
+fn available_width(
+    taffy: &TaffyTree<Option<NodeId>>,
+    id_map: &HashMap<NodeId, taffy::NodeId>,
+    nodes: &HashMap<NodeId, SceneNode>,
+    id: NodeId,
+    viewport_w: f32,
+) -> f32 {
+    let parent_inner = nodes
+        .get(&id)
+        .and_then(|n| n.parent)
+        .and_then(|p| id_map.get(&p))
+        .and_then(|&ptid| taffy.layout(ptid).ok())
+        .map_or(viewport_w.max(0.0), taffy::Layout::content_box_width);
+    let margins = id_map
+        .get(&id)
+        .and_then(|&tid| taffy.layout(tid).ok())
+        .map_or(0.0, |l| l.margin.left + l.margin.right);
+    (parent_inner - margins).max(0.0)
+}
+
+/// `taffy` measure function for scene leaves (text, text-edit, and fixed boxes).
+fn measure_scene_node(
+    nodes: &HashMap<NodeId, SceneNode>,
+    has_fonts: bool,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+    inputs: &taffy::LayoutInput,
+    node_ctx: Option<&mut Option<NodeId>>,
+    style: &taffy::Style,
+) -> taffy::LayoutOutput {
+    let Some(scene_id) = node_ctx.and_then(|opt| *opt) else {
+        return taffy::LayoutOutput::from_outer_size(Size::ZERO);
+    };
+    let Some(node) = nodes.get(&scene_id) else {
+        return taffy::LayoutOutput::from_outer_size(Size::ZERO);
+    };
+    let size = match node.kind {
+        NodeKind::Text => measure_text_node(
+            node,
+            inputs.known_dimensions,
+            inputs.available_space,
+            has_fonts,
+            font_cx,
+            layout_cx,
+        ),
+        NodeKind::TextEdit => {
+            measure_text_edit_node(node, inputs.known_dimensions, inputs.available_space)
+        }
+        _ => {
+            use taffy::MaybeResolve;
+            let avail_w = match inputs.available_space.width {
+                AvailableSpace::Definite(w) => Some(w),
+                _ => None,
+            };
+            let avail_h = match inputs.available_space.height {
+                AvailableSpace::Definite(h) => Some(h),
+                _ => None,
+            };
+            Size {
+                width: inputs
+                    .known_dimensions
+                    .width
+                    .or_else(|| style.size.width.maybe_resolve(avail_w, |_, _| 0.0))
+                    .unwrap_or(0.0),
+                height: inputs
+                    .known_dimensions
+                    .height
+                    .or_else(|| style.size.height.maybe_resolve(avail_h, |_, _| 0.0))
+                    .unwrap_or(0.0),
+            }
+        }
+    };
+    taffy::LayoutOutput::from_outer_size(size)
 }
 
 fn unscale_point(pt: Point, rect: Rect, scale: f32) -> Point {

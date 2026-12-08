@@ -4,9 +4,11 @@ use std::collections::HashMap;
 
 use accesskit::{
     Action, ActionData, ActionRequest, Invalid, Live, Node, NodeId as AkNodeId, Rect as AkRect,
-    Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Role, SortDirection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
-use host_scene::{A11yChecked, A11yLive, A11yRole, InputMode, NodeId, NodeKind, Scene, SceneEvent};
+use host_scene::{
+    A11yChecked, A11yLive, A11yRole, A11ySort, InputMode, NodeId, NodeKind, Scene, SceneEvent,
+};
 
 use crate::bridge::ParleyAccessBridge;
 
@@ -68,6 +70,14 @@ pub enum SceneAction {
     ReplaceSelectedText {
         node: NodeId,
         text: String,
+    },
+    /// Expand a tree item, expander, or other node exposing `a11y-expanded`.
+    Expand {
+        node: NodeId,
+    },
+    /// Collapse a tree item, expander, or other node exposing `a11y-expanded`.
+    Collapse {
+        node: NodeId,
     },
 }
 
@@ -307,6 +317,32 @@ impl A11yTree {
             ak_node.set_value(text_content);
         }
 
+        // Table / grid / tree structure.
+        if let Some(i) = a11y.row_index {
+            ak_node.set_row_index(i);
+        }
+        if let Some(i) = a11y.col_index {
+            ak_node.set_column_index(i);
+        }
+        if let Some(n) = a11y.row_count {
+            ak_node.set_row_count(n);
+        }
+        if let Some(n) = a11y.col_count {
+            ak_node.set_column_count(n);
+        }
+        if let Some(level) = a11y.level {
+            ak_node.set_level(level);
+        }
+        if a11y.modal {
+            ak_node.set_modal();
+        }
+        if let Some(sort) = a11y.sort {
+            ak_node.set_sort_direction(match sort {
+                A11ySort::Ascending => SortDirection::Ascending,
+                A11ySort::Descending => SortDirection::Descending,
+            });
+        }
+
         // Cross-reference resolution via `a11y-id`.
         if let Some(ref raw) = a11y.labelled_by {
             let refs = resolve_id_refs(raw, id_lookup);
@@ -336,6 +372,14 @@ impl A11yTree {
         }
         if a11y.actions.decrement {
             ak_node.add_action(Action::Decrement);
+        }
+        // Expandable nodes offer the action that toggles their current state.
+        if enabled && let Some(expanded) = a11y.expanded {
+            ak_node.add_action(if expanded {
+                Action::Collapse
+            } else {
+                Action::Expand
+            });
         }
 
         if kind == NodeKind::TextEdit {
@@ -406,6 +450,8 @@ impl A11yTree {
             Action::Focus => Some(SceneAction::Focus { node }),
             Action::Increment => Some(SceneAction::Increment { node }),
             Action::Decrement => Some(SceneAction::Decrement { node }),
+            Action::Expand => Some(SceneAction::Expand { node }),
+            Action::Collapse => Some(SceneAction::Collapse { node }),
             Action::SetValue => {
                 let value = match request.data.as_ref()? {
                     ActionData::Value(v) => v.to_string(),
@@ -465,6 +511,18 @@ impl A11yTree {
                 if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
                 {
                     scene.push_a11y_action(*node, "decrement".to_owned());
+                }
+            }
+            SceneAction::Expand { node } => {
+                if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_a11y_action(*node, "expand".to_owned());
+                }
+            }
+            SceneAction::Collapse { node } => {
+                if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_a11y_action(*node, "collapse".to_owned());
                 }
             }
             SceneAction::SetValue { node, value } => {
@@ -563,6 +621,18 @@ fn resolve_role(
     multiline: bool,
 ) -> Role {
     match explicit {
+        Some(A11yRole::Table) => Role::Table,
+        Some(A11yRole::Grid) => Role::Grid,
+        Some(A11yRole::Row) => Role::Row,
+        Some(A11yRole::Cell) => Role::Cell,
+        Some(A11yRole::ColumnHeader) => Role::ColumnHeader,
+        Some(A11yRole::Tree) => Role::Tree,
+        Some(A11yRole::TreeItem) => Role::TreeItem,
+        Some(A11yRole::Menu) => Role::Menu,
+        Some(A11yRole::MenuItem) => Role::MenuItem,
+        Some(A11yRole::Dialog) => Role::Dialog,
+        Some(A11yRole::Tooltip) => Role::Tooltip,
+        Some(A11yRole::Splitter) => Role::Splitter,
         Some(A11yRole::Status) => Role::Status,
         Some(A11yRole::Button) => Role::Button,
         Some(A11yRole::Link) => Role::Link,

@@ -235,9 +235,96 @@ impl EdgeWidths {
     }
 }
 
+/// Vertical edge of the border box an absolute elevation-border band is
+/// measured from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElevationAnchor {
+    Top,
+    Bottom,
+}
+
+/// How elevation-border stop positions map onto the border box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElevationMapping {
+    /// Stop positions are DIPs measured from the `anchor` edge, so the band is
+    /// the same size on every control (WinUI `MappingMode=Absolute`).
+    Absolute(ElevationAnchor),
+    /// Stop positions are fractions of the border-box height from the top
+    /// (WinUI `MappingMode=RelativeToBoundingBox`).
+    Relative,
+}
+
+/// One elevation-border gradient stop: `position` is DIPs (absolute mapping)
+/// or a `0.0..=1.0` fraction (relative mapping).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElevationStop {
+    pub position: f32,
+    pub color: Color,
+}
+
+/// Fluent 2 control elevation border (`paint-elevation-border` wire attr): a
+/// vertical linear gradient painted over the node's border stroke instead of
+/// the solid `border-color`.
+///
+/// The gradient pads: the first colour holds before the first stop and the
+/// last colour after the last stop; equal positions make a hard edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElevationBorder {
+    pub mapping: ElevationMapping,
+    /// Two stops in ascending `position` order.
+    pub stops: [ElevationStop; 2],
+}
+
+/// One drop-shadow layer (`paint-shadow` wire attr), painted behind the
+/// node's border box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowLayer {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    /// Figma blur radius in DIPs (`2 * sigma` of the Gaussian).
+    pub blur: f32,
+    pub color: Color,
+}
+
+impl ShadowLayer {
+    /// Gaussian standard deviation (`sigma`) in DIPs.
+    #[must_use]
+    pub fn std_dev(self) -> f32 {
+        (self.blur * 0.5).max(0.0)
+    }
+
+    /// Distance beyond the offset border box that this layer can paint into.
+    #[must_use]
+    pub fn extent(self) -> f32 {
+        // `vello_cpu` cuts the Gaussian off at 2.5 sigma; 3 sigma keeps damage
+        // rects conservative.
+        self.std_dev() * 3.0
+    }
+}
+
+/// Accessibility sort direction for table / grid column headers
+/// (`a11y-sort` wire attr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum A11ySort {
+    Ascending,
+    Descending,
+}
+
 /// Accessibility role (`a11y-role` wire attr).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum A11yRole {
+    Table,
+    Grid,
+    Row,
+    Cell,
+    ColumnHeader,
+    Tree,
+    TreeItem,
+    Menu,
+    MenuItem,
+    Dialog,
+    Tooltip,
+    Splitter,
     Status,
     Button,
     Link,
@@ -323,6 +410,20 @@ pub struct A11yProps {
     pub labelled_by: Option<String>,
     pub described_by: Option<String>,
     pub actions: A11yActions,
+    /// 0-based row index within a table / grid / tree (`a11y-row-index`).
+    pub row_index: Option<usize>,
+    /// 0-based column index within a table / grid row (`a11y-col-index`).
+    pub col_index: Option<usize>,
+    /// Total row count of a table / grid (`a11y-row-count`).
+    pub row_count: Option<usize>,
+    /// Total column count of a table / grid (`a11y-col-count`).
+    pub col_count: Option<usize>,
+    /// 1-based hierarchical level for tree items and headings (`a11y-level`).
+    pub level: Option<usize>,
+    /// Whether a dialog is modal (`a11y-modal`).
+    pub modal: bool,
+    /// Column-header sort direction (`a11y-sort`).
+    pub sort: Option<A11ySort>,
 }
 
 /// Events emitted by `Scene` back to the host / Roc application.

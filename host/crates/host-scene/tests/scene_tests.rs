@@ -1,8 +1,9 @@
 //! Unit and integration tests for `host-scene`.
 
 use host_scene::{
-    ColorBrush, CursorKind, DefaultWordBreaker, Easing, Key, Modifiers, NodeId, NodeKind,
-    PointerButton, Scene, SceneEvent, WordBreaker, parse_color, resolve_font_stack,
+    ColorBrush, CursorKind, DefaultWordBreaker, Easing, ElevationAnchor, ElevationMapping, Key,
+    Modifiers, NodeId, NodeKind, PointerButton, Scene, SceneEvent, ShadowLayer, WordBreaker,
+    parse_color, parse_elevation_border, parse_shadows, resolve_font_stack,
 };
 use peniko::Color;
 
@@ -250,6 +251,464 @@ fn scroll_container_clamps_and_offsets_children() {
             && (*view_h - 100.0).abs() < 1e-3
             && (*content_h - 350.0).abs() < 1e-3
     )));
+}
+
+#[test]
+fn layout_wrap_moves_overflowing_children_to_a_second_line() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "300", "200");
+    scene.set_attr(root, "layout-dir", "column");
+    scene.set_attr(root, "layout-align", "start");
+
+    let bar = make_box(&mut scene, 2, "200", "auto");
+    scene.set_attr(bar, "layout-dir", "row");
+    scene.set_attr(bar, "layout-align", "start");
+    scene.set_attr(bar, "layout-wrap", "wrap");
+    let c1 = make_box(&mut scene, 3, "80", "20");
+    let c2 = make_box(&mut scene, 4, "80", "20");
+    let c3 = make_box(&mut scene, 5, "80", "20");
+    scene.set_children(bar, &[c1, c2, c3]);
+    scene.set_children(root, &[bar]);
+    scene.set_root(Some(root));
+    scene.layout(300.0, 200.0, 1.0);
+
+    let r1 = scene.node(c1).unwrap().abs_rect;
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    let r3 = scene.node(c3).unwrap().abs_rect;
+    assert_eq!((r1.x0, r1.y0), (0.0, 0.0));
+    assert_eq!((r2.x0, r2.y0), (80.0, 0.0));
+    assert_eq!((r3.x0, r3.y0), (0.0, 20.0), "third child wraps");
+    assert_eq!(r3.width(), 80.0, "wrapped children keep their size");
+    assert_eq!(scene.node(bar).unwrap().abs_rect.height(), 40.0);
+
+    // `nowrap` (or any other value) restores a single shrinking line.
+    scene.set_attr(bar, "layout-wrap", "nowrap");
+    scene.layout(300.0, 200.0, 1.0);
+    let r3 = scene.node(c3).unwrap().abs_rect;
+    assert_eq!(r3.y0, 0.0);
+    assert!(r3.x0 > scene.node(c2).unwrap().abs_rect.x0);
+}
+
+#[test]
+fn layout_stack_below_flips_row_to_column_when_narrow() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "100%", "100%");
+    scene.set_attr(root, "layout-dir", "column");
+    scene.set_attr(root, "layout-pad", "0,10,0,10");
+
+    let row = make_box(&mut scene, 2, "auto", "auto");
+    scene.set_attr(row, "layout-dir", "row");
+    scene.set_attr(row, "layout-align", "start");
+    scene.set_attr(row, "layout-stack-below", "400");
+    let c1 = make_box(&mut scene, 3, "100", "20");
+    let c2 = make_box(&mut scene, 4, "100", "20");
+    scene.set_children(row, &[c1, c2]);
+    scene.set_children(root, &[row]);
+    scene.set_root(Some(root));
+
+    // Wide: 600 - 20 padding = 580 available >= 400, stays a row.
+    scene.layout(600.0, 200.0, 1.0);
+    let r1 = scene.node(c1).unwrap().abs_rect;
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    assert_eq!((r1.x0, r1.y0), (10.0, 0.0));
+    assert_eq!((r2.x0, r2.y0), (110.0, 0.0));
+
+    // Narrow: 405 - 20 padding = 385 available < 400, stacks as a column.
+    scene.layout(405.0, 200.0, 1.0);
+    let r1 = scene.node(c1).unwrap().abs_rect;
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    assert_eq!((r1.x0, r1.y0), (10.0, 0.0));
+    assert_eq!((r2.x0, r2.y0), (10.0, 20.0));
+    assert_eq!(scene.node(row).unwrap().abs_rect.height(), 40.0);
+
+    // Back to wide: the breakpoint is re-evaluated on every layout.
+    scene.layout(420.0, 200.0, 1.0);
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    assert_eq!((r2.x0, r2.y0), (110.0, 0.0));
+
+    // `0` disables the breakpoint.
+    scene.set_attr(row, "layout-stack-below", "0");
+    scene.layout(200.0, 200.0, 1.0);
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    assert_eq!(r2.y0, 0.0);
+}
+
+#[test]
+fn visible_scroll_range_and_scroll_to_clamp() {
+    let mut scene = Scene::new();
+    let scroll = NodeId(1);
+    scene.create_node(scroll, NodeKind::Scroll);
+    scene.set_attr(scroll, "layout-w", "200");
+    scene.set_attr(scroll, "layout-h", "100");
+    scene.set_attr(scroll, "scroll-axis", "y");
+    let tall = make_box(&mut scene, 2, "200", "350");
+    scene.set_children(scroll, &[tall]);
+    scene.set_root(Some(scroll));
+
+    // Requested before the first layout: clamped and reported once measured.
+    scene.scroll_to(scroll, 0.0, 1000.0);
+    assert!(scene.drain_events().is_empty());
+    scene.layout(200.0, 100.0, 1.0);
+    assert_eq!(scene.visible_scroll_range(scroll), Some((250.0, 100.0)));
+    assert_eq!(scene.node(tall).unwrap().abs_rect.y0, -250.0);
+    let scroll_ys = |events: Vec<SceneEvent>| -> Vec<f32> {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                SceneEvent::Scroll { node, y, .. } if node == scroll => Some(y),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(scroll_ys(scene.drain_events()), vec![250.0]);
+
+    // In range: applied directly, children follow, hit-testing tracks them.
+    scene.scroll_to(scroll, 0.0, 120.0);
+    assert_eq!(scene.visible_scroll_range(scroll), Some((120.0, 100.0)));
+    assert_eq!(scene.node(tall).unwrap().abs_rect.y0, -120.0);
+    assert_eq!(scroll_ys(scene.drain_events()), vec![120.0]);
+
+    // Clamped at both ends; the disallowed x axis is left alone.
+    scene.scroll_to(scroll, 50.0, -40.0);
+    assert_eq!(scene.visible_scroll_range(scroll), Some((0.0, 100.0)));
+    assert_eq!(scene.node(scroll).unwrap().scroll_x, 0.0);
+    assert_eq!(scroll_ys(scene.drain_events()), vec![0.0]);
+    scene.scroll_to(scroll, 0.0, 9999.0);
+    assert_eq!(scene.visible_scroll_range(scroll), Some((250.0, 100.0)));
+    assert_eq!(scroll_ys(scene.drain_events()), vec![250.0]);
+
+    // No change, non-finite, and non-scroll targets emit nothing.
+    scene.scroll_to(scroll, 0.0, 400.0);
+    scene.scroll_to(scroll, 0.0, f32::NAN);
+    scene.scroll_to(tall, 0.0, 10.0);
+    assert!(scene.drain_events().is_empty());
+    assert_eq!(scene.visible_scroll_range(tall), None);
+    assert_eq!(scene.visible_scroll_range(NodeId(99)), None);
+}
+
+#[test]
+fn resize_cursors_parse_from_wire_names() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "100", "100");
+    scene.set_attr(root, "layout-dir", "row");
+    let ew = make_box(&mut scene, 2, "50", "100");
+    scene.set_attr(ew, "cursor", "ew-resize");
+    let ns = make_box(&mut scene, 3, "50", "100");
+    scene.set_attr(ns, "cursor", "ns-resize");
+    scene.set_children(root, &[ew, ns]);
+    scene.set_root(Some(root));
+    scene.layout(100.0, 100.0, 1.0);
+
+    scene.pointer_move(25.0, 50.0, PointerButton::None);
+    assert_eq!(scene.cursor(), CursorKind::EwResize);
+    scene.pointer_move(75.0, 50.0, PointerButton::None);
+    assert_eq!(scene.cursor(), CursorKind::NsResize);
+}
+
+#[test]
+fn elevation_border_wire_values_parse() {
+    let control = parse_elevation_border("control-light").unwrap();
+    assert_eq!(
+        control.mapping,
+        ElevationMapping::Absolute(ElevationAnchor::Bottom)
+    );
+    assert_eq!(control.stops[0].position, 0.99);
+    assert_eq!(control.stops[0].color, Color::from_rgba8(0, 0, 0, 0x29));
+    assert_eq!(control.stops[1].position, 3.0);
+    assert_eq!(control.stops[1].color, Color::from_rgba8(0, 0, 0, 0x0F));
+    assert_eq!(
+        parse_elevation_border("control-dark").unwrap().mapping,
+        ElevationMapping::Absolute(ElevationAnchor::Top)
+    );
+    let accent = parse_elevation_border("accent-dark").unwrap();
+    assert_eq!(accent.stops[0].color, Color::from_rgba8(0, 0, 0, 0x23));
+    assert_eq!(
+        accent.stops[1].color,
+        Color::from_rgba8(255, 255, 255, 0x14)
+    );
+    let text = parse_elevation_border("text-dark").unwrap();
+    assert_eq!((text.stops[0].position, text.stops[1].position), (1.0, 2.0));
+    assert_eq!(text.stops[0].color, Color::from_rgba8(255, 255, 255, 0x8B));
+    let circle = parse_elevation_border("circle-light").unwrap();
+    assert_eq!(circle.mapping, ElevationMapping::Relative);
+    assert_eq!(
+        (circle.stops[0].position, circle.stops[1].position),
+        (0.5, 0.7)
+    );
+    let focused = parse_elevation_border("text-focused:#005FB8FF,#0000000F").unwrap();
+    assert_eq!(focused.stops[0].position, 2.0);
+    assert_eq!(focused.stops[1].position, 2.0);
+    assert_eq!(
+        focused.stops[0].color,
+        Color::from_rgba8(0, 0x5F, 0xB8, 0xFF)
+    );
+    assert_eq!(focused.stops[1].color, Color::from_rgba8(0, 0, 0, 0x0F));
+    assert_eq!(parse_elevation_border("none"), None);
+    assert_eq!(parse_elevation_border("text-focused:#005FB8FF"), None);
+    assert_eq!(parse_elevation_border("control-sepia"), None);
+}
+
+#[test]
+fn shadow_wire_values_parse() {
+    let dialog = parse_shadows("dialog-light");
+    assert_eq!(
+        dialog,
+        vec![
+            ShadowLayer {
+                offset_x: 0.0,
+                offset_y: 2.0,
+                blur: 21.0,
+                color: Color::from_rgba8(0, 0, 0, 0x26),
+            },
+            ShadowLayer {
+                offset_x: 0.0,
+                offset_y: 32.0,
+                blur: 64.0,
+                color: Color::from_rgba8(0, 0, 0, 0x30),
+            },
+        ]
+    );
+    assert_eq!(dialog[1].std_dev(), 32.0);
+    let mixed = parse_shadows("1,-2,3,#11223344; flyout-dark ;bogus;1,2,#000000FF");
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[0].offset_y, -2.0);
+    assert_eq!(mixed[0].color, Color::from_rgba8(0x11, 0x22, 0x33, 0x44));
+    assert_eq!(mixed[1].offset_y, 8.0);
+    assert_eq!(mixed[1].blur, 16.0);
+    assert_eq!(mixed[1].color, Color::from_rgba8(0, 0, 0, 0x42));
+    assert!(parse_shadows("none").is_empty());
+    assert!(parse_shadows("").is_empty());
+    for preset in ["card-rest", "card-hover", "tooltip", "flyout", "dialog"] {
+        assert!(!parse_shadows(&format!("{preset}-light")).is_empty());
+        assert!(!parse_shadows(&format!("{preset}-dark")).is_empty());
+    }
+}
+
+/// Render a 40x24 DIP border box carrying `attrs` into a 48x32 frame, twice,
+/// asserting the two renders are bit-identical.
+fn render_box(attrs: &[(&str, &str)]) -> Vec<u8> {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "48", "32");
+    scene.set_attr(root, "layout-dir", "stack");
+    let node = make_box(&mut scene, 2, "40", "24");
+    for (key, value) in attrs {
+        scene.set_attr(node, key, value);
+    }
+    scene.set_children(root, &[node]);
+    scene.set_root(Some(root));
+    scene.layout(48.0, 32.0, 1.0);
+    let first = scene.render_rgba(48, 32);
+    let second = scene.render_rgba(48, 32);
+    assert_eq!(
+        first.pixels, second.pixels,
+        "vello_cpu must be bit-deterministic"
+    );
+    first.pixels
+}
+
+fn px(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+    let i = (y * width + x) * 4;
+    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+}
+
+fn assert_near(actual: u8, expected: u8, what: &str) {
+    assert!(
+        actual.abs_diff(expected) <= 2,
+        "{what}: got {actual}, expected about {expected}"
+    );
+}
+
+fn distinct_alphas(pixels: &[u8]) -> usize {
+    let (chunks, _) = pixels.as_chunks::<4>();
+    let mut alphas: Vec<u8> = chunks.iter().map(|p| p[3]).collect();
+    alphas.sort_unstable();
+    alphas.dedup();
+    alphas.len()
+}
+
+#[test]
+fn elevation_borders_render_fluent_gradients() {
+    let border = [("border-width", "1"), ("radius", "4")];
+
+    // Light control: bottom-anchored 3 DIP band, darker at the bottom.
+    let light = render_box(&[
+        border[0],
+        border[1],
+        ("paint-elevation-border", "control-light"),
+    ]);
+    assert_near(px(&light, 48, 20, 23)[3], 0x29, "light bottom border");
+    assert_near(px(&light, 48, 20, 0)[3], 0x0F, "light top border");
+    assert_near(px(&light, 48, 0, 12)[3], 0x0F, "light side border");
+    assert_eq!(px(&light, 48, 20, 12), [0, 0, 0, 0], "interior untouched");
+    assert_eq!(px(&light, 48, 44, 28), [0, 0, 0, 0], "outside untouched");
+    assert!(
+        distinct_alphas(&light) > 3,
+        "rounded corners are anti-aliased"
+    );
+
+    // A solid border of the same width covers the same pixels in one colour.
+    let solid = render_box(&[border[0], border[1], ("border-color", "#0000000F")]);
+    assert_near(
+        px(&solid, 48, 20, 0)[3],
+        px(&light, 48, 20, 0)[3],
+        "solid top",
+    );
+    assert_near(px(&solid, 48, 20, 23)[3], 0x0F, "solid bottom");
+
+    // Dark control: top-anchored band, lighter at the top.
+    let dark = render_box(&[
+        border[0],
+        border[1],
+        ("paint-elevation-border", "control-dark"),
+    ]);
+    assert_near(px(&dark, 48, 20, 0)[3], 0x18, "dark top border");
+    assert_near(px(&dark, 48, 20, 23)[3], 0x12, "dark bottom border");
+    let top = px(&dark, 48, 20, 0);
+    assert_near(top[0], top[3], "white is premultiplied");
+
+    // Focused text field: 2 DIP bottom border (`t,r,b,l`), hard-edged 2 DIP
+    // accent bottom band.
+    let focused = render_box(&[
+        ("border-width", "1,1,2,1"),
+        ("radius", "2"),
+        ("paint-elevation-border", "text-focused:#005FB8FF,#0000000F"),
+    ]);
+    for y in [22, 23] {
+        let accent = px(&focused, 48, 20, y);
+        for (channel, expected) in accent.into_iter().zip([0, 0x5F, 0xB8, 0xFF]) {
+            assert_near(channel, expected, "focused accent band");
+        }
+    }
+    assert_near(
+        px(&focused, 48, 0, 21)[3],
+        0x0F,
+        "focused side just above band",
+    );
+    assert_near(px(&focused, 48, 0, 12)[3], 0x0F, "focused side");
+    assert_near(px(&focused, 48, 20, 0)[3], 0x0F, "focused top border");
+    assert_eq!(
+        px(&focused, 48, 20, 21),
+        [0, 0, 0, 0],
+        "padding box untouched"
+    );
+    assert!(distinct_alphas(&focused) > 3);
+
+    // Without a border width there is no border to paint.
+    let none = render_box(&[("paint-elevation-border", "control-light")]);
+    assert!(none.iter().all(|&b| b == 0));
+
+    // Slider thumb as a `prim-shape` circle: relative 0.5 -> 0.7 stroke ramp.
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "32", "32");
+    scene.set_attr(root, "layout-dir", "stack");
+    let thumb = NodeId(2);
+    scene.create_node(thumb, NodeKind::Shape);
+    scene.set_attr(thumb, "layout-w", "32");
+    scene.set_attr(thumb, "layout-h", "32");
+    scene.set_attr(thumb, "shape-kind", "circle");
+    scene.set_attr(thumb, "stroke-color", "#FF0000FF");
+    scene.set_attr(thumb, "stroke-width", "2");
+    scene.set_attr(thumb, "paint-elevation-border", "circle-light");
+    scene.set_children(root, &[thumb]);
+    scene.set_root(Some(root));
+    scene.layout(32.0, 32.0, 1.0);
+    let circle = scene.render_rgba(32, 32).pixels;
+    assert_eq!(circle, scene.render_rgba(32, 32).pixels);
+    // The stroke is centred on the r = 16 circle: rows 0 and 31 at x = 16.
+    let top = px(&circle, 32, 16, 0);
+    let bottom = px(&circle, 32, 16, 31);
+    assert_eq!(top[0], 0, "gradient replaces stroke-color");
+    assert_near(top[3], 0x0F, "circle top");
+    assert_near(bottom[3], 0x29, "circle bottom");
+}
+
+#[test]
+fn drop_shadows_render_soft_falloff_outside_the_node() {
+    let shadow_frame = |preset: &str, fill: Option<&str>| -> Vec<u8> {
+        let mut scene = Scene::new();
+        let root = make_box(&mut scene, 1, "200", "200");
+        scene.set_attr(root, "layout-dir", "stack");
+        let card = make_box(&mut scene, 2, "80", "40");
+        scene.set_attr(card, "layout-pos", "absolute");
+        scene.set_attr(card, "layout-inset", "60,,,60");
+        scene.set_attr(card, "radius", "8");
+        // `clip` clips the card's children, never its own shadow.
+        scene.set_attr(card, "clip", "true");
+        scene.set_attr(card, "paint-shadow", preset);
+        if let Some(fill) = fill {
+            scene.set_attr(card, "fill", fill);
+        }
+        let content = make_box(&mut scene, 3, "10", "10");
+        scene.set_children(card, &[content]);
+        scene.set_children(root, &[card]);
+        scene.set_root(Some(root));
+        scene.layout(200.0, 200.0, 1.0);
+        let first = scene.render_rgba(200, 200);
+        let second = scene.render_rgba(200, 200);
+        assert_eq!(
+            first.pixels, second.pixels,
+            "{preset} must be deterministic"
+        );
+        first.pixels
+    };
+    // Card spans x 60..140, y 60..100.
+    // Compare rows `d` DIPs below the bottom edge and above the top edge.
+    for (preset, d) in [
+        ("card-rest-light", 0),
+        ("flyout-dark", 2),
+        ("dialog-light", 10),
+    ] {
+        let pixels = shadow_frame(preset, Some("#FFFFFFFF"));
+        let below = px(&pixels, 200, 100, 100 + d);
+        let above = px(&pixels, 200, 100, 59 - d);
+        assert!(below[3] > 0, "{preset}: shadow below the card");
+        assert_eq!(below[..3], [0, 0, 0], "{preset}: shadow is black");
+        assert!(
+            below[3] > above[3],
+            "{preset}: offset pushes the shadow down"
+        );
+        assert_eq!(px(&pixels, 200, 100, 80), [255; 4], "{preset}: fill on top");
+        assert_eq!(px(&pixels, 200, 0, 0), [0; 4], "{preset}: falloff ends");
+        assert!(
+            distinct_alphas(&pixels) > 4,
+            "{preset}: soft gradient falloff"
+        );
+    }
+
+    // Translucent cards do not show their own shadow through the fill.
+    let hollow = shadow_frame("flyout-dark", None);
+    assert_eq!(px(&hollow, 200, 100, 80), [0; 4]);
+    assert!(px(&hollow, 200, 100, 102)[3] > 0);
+    let flyout = shadow_frame("flyout-dark", Some("#FFFFFFFF"));
+    assert_eq!(px(&hollow, 200, 100, 102), px(&flyout, 200, 100, 102));
+
+    // A zero-blur explicit layer is a hard, offset copy of the shape.
+    let hard = shadow_frame("4,4,0,#FF0000FF", None);
+    assert_eq!(px(&hard, 200, 142, 80), [255, 0, 0, 255]);
+    assert_eq!(px(&hard, 200, 146, 80), [0; 4]);
+    assert_eq!(px(&hard, 200, 100, 80), [0; 4]);
+}
+
+#[test]
+fn shadow_changes_damage_the_shadow_extent() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "400", "400");
+    scene.set_attr(root, "layout-dir", "stack");
+    let card = make_box(&mut scene, 2, "80", "40");
+    scene.set_attr(card, "layout-pos", "absolute");
+    scene.set_attr(card, "layout-inset", "100,,,100");
+    scene.set_children(root, &[card]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 400.0, 1.0);
+    scene.clear_damage();
+
+    scene.set_attr(card, "paint-shadow", "flyout-light");
+    let viewport = kurbo::Rect::new(0.0, 0.0, 400.0, 400.0);
+    let damage = scene.damage().bounds(viewport).expect("shadow damages");
+    // flyout: y offset 8, sigma 8, so the shadow reaches 140 + 8 + 24 = 172.
+    assert!(damage.y1 >= 172.0, "{damage:?}");
+    assert!(damage.x0 <= 100.0 - 24.0, "{damage:?}");
+    assert!(!damage.contains(kurbo::Point::new(10.0, 10.0)));
 }
 
 #[test]

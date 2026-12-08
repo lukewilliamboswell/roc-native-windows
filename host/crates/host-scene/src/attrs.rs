@@ -2,15 +2,16 @@
 
 use peniko::Color;
 use taffy::style::{
-    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage,
+    AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
     LengthPercentageAuto, Position, Style,
 };
 use taffy::style_helpers::{auto, length, percent};
 
 use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
-    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, CapturePolicy, CursorKind, EdgeWidths,
-    InputMode, LayoutDir, ScrollAxis, ShapeBar, ShapeKind, TextAlign, TextWrap,
+    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, CursorKind,
+    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, InputMode,
+    LayoutDir, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -35,6 +36,12 @@ pub struct LayoutProps {
     pub max_height: LengthPercentageAuto,
     pub pos: Position,
     pub inset: [LengthPercentageAuto; 4], // top, right, bottom, left
+    /// Flex items wrap onto new lines (`layout-wrap="wrap"`).
+    pub wrap: bool,
+    /// Responsive breakpoint in DIPs (`layout-stack-below`): a `LayoutDir::Row`
+    /// container whose available width is below this lays out as a column.
+    /// `0` disables the breakpoint.
+    pub stack_below: f32,
 }
 
 impl Default for LayoutProps {
@@ -56,6 +63,8 @@ impl Default for LayoutProps {
             max_height: auto(),
             pos: Position::Relative,
             inset: [auto(), auto(), auto(), auto()],
+            wrap: false,
+            stack_below: 0.0,
         }
     }
 }
@@ -79,6 +88,11 @@ impl LayoutProps {
         let mut style = Style {
             display,
             flex_direction,
+            flex_wrap: if self.wrap {
+                FlexWrap::Wrap
+            } else {
+                FlexWrap::NoWrap
+            },
             gap: taffy::Size {
                 width: length(self.gap),
                 height: length(self.gap),
@@ -160,6 +174,12 @@ pub struct PaintProps {
     pub scale: f32,
     pub clip: bool,
     pub cursor: CursorKind,
+    /// Fluent 2 gradient border painted instead of `border_color`
+    /// (`paint-elevation-border`).
+    pub elevation_border: Option<ElevationBorder>,
+    /// Drop-shadow layers painted behind the node, bottom-most first
+    /// (`paint-shadow`).
+    pub shadows: Vec<ShadowLayer>,
 }
 
 impl Default for PaintProps {
@@ -173,6 +193,8 @@ impl Default for PaintProps {
             scale: 1.0,
             clip: false,
             cursor: CursorKind::Default,
+            elevation_border: None,
+            shadows: Vec::new(),
         }
     }
 }
@@ -530,10 +552,188 @@ pub fn parse_shape_bars(value: &str) -> Vec<ShapeBar> {
     bars
 }
 
+const fn elevation(mapping: ElevationMapping, stops: [(u32, f32); 2]) -> ElevationBorder {
+    ElevationBorder {
+        mapping,
+        stops: [
+            ElevationStop {
+                position: stops[0].1,
+                color: rgba_hex(stops[0].0),
+            },
+            ElevationStop {
+                position: stops[1].1,
+                color: rgba_hex(stops[1].0),
+            },
+        ],
+    }
+}
+
+const fn rgba_hex(rgba: u32) -> Color {
+    let [r, g, b, a] = rgba.to_be_bytes();
+    Color::from_rgba8(r, g, b, a)
+}
+
+const BOTTOM: ElevationMapping = ElevationMapping::Absolute(ElevationAnchor::Bottom);
+const TOP: ElevationMapping = ElevationMapping::Absolute(ElevationAnchor::Top);
+
+/// Parse `paint-elevation-border`.
+///
+/// Presets follow `docs/design/fluent/tokens.json` `elevationBorder`:
+/// `control-light` / `control-dark`, `accent-light` / `accent-dark`,
+/// `text-light` / `text-dark`, `circle-light` / `circle-dark`, plus
+/// `text-focused:<#accent>,<#base>` (2 DIP hard-edge bottom band in `accent`,
+/// `base` elsewhere). `none` or empty clears the border.
+#[must_use]
+pub fn parse_elevation_border(value: &str) -> Option<ElevationBorder> {
+    let value = value.trim();
+    let preset = match value {
+        "control-light" => elevation(BOTTOM, [(0x0000_0029, 0.99), (0x0000_000F, 3.0)]),
+        "control-dark" => elevation(TOP, [(0xFFFF_FF18, 0.99), (0xFFFF_FF12, 3.0)]),
+        "accent-light" => elevation(BOTTOM, [(0x0000_0066, 0.99), (0xFFFF_FF14, 3.0)]),
+        "accent-dark" => elevation(BOTTOM, [(0x0000_0023, 0.99), (0xFFFF_FF14, 3.0)]),
+        "text-light" => elevation(BOTTOM, [(0x0000_0072, 1.0), (0x0000_000F, 2.0)]),
+        "text-dark" => elevation(BOTTOM, [(0xFFFF_FF8B, 1.0), (0xFFFF_FF12, 2.0)]),
+        "circle-light" => elevation(
+            ElevationMapping::Relative,
+            [(0x0000_000F, 0.5), (0x0000_0029, 0.7)],
+        ),
+        "circle-dark" => elevation(
+            ElevationMapping::Relative,
+            [(0xFFFF_FF12, 0.5), (0xFFFF_FF18, 0.7)],
+        ),
+        _ => {
+            let args = value.strip_prefix("text-focused:")?;
+            let (accent, base) = args.split_once(',')?;
+            return Some(ElevationBorder {
+                mapping: BOTTOM,
+                stops: [
+                    ElevationStop {
+                        position: 2.0,
+                        color: parse_color(accent)?,
+                    },
+                    ElevationStop {
+                        position: 2.0,
+                        color: parse_color(base)?,
+                    },
+                ],
+            });
+        }
+    };
+    Some(preset)
+}
+
+const fn shadow(offset_y: f32, blur: f32, rgba: u32) -> ShadowLayer {
+    ShadowLayer {
+        offset_x: 0.0,
+        offset_y,
+        blur,
+        color: rgba_hex(rgba),
+    }
+}
+
+/// Fluent 2 shadow presets from `docs/design/fluent/tokens.json` `shadow`.
+fn shadow_preset(name: &str) -> Option<&'static [ShadowLayer]> {
+    const CARD_REST_LIGHT: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_000A)];
+    const CARD_HOVER_LIGHT: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_001A)];
+    const TOOLTIP_LIGHT: [ShadowLayer; 1] = [shadow(4.0, 8.0, 0x0000_0024)];
+    const FLYOUT_LIGHT: [ShadowLayer; 1] = [shadow(8.0, 16.0, 0x0000_0024)];
+    const DIALOG_LIGHT: [ShadowLayer; 2] = [
+        shadow(2.0, 21.0, 0x0000_0026),
+        shadow(32.0, 64.0, 0x0000_0030),
+    ];
+    const CARD_REST_DARK: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_0021)];
+    const CARD_HOVER_DARK: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_0042)];
+    const TOOLTIP_DARK: [ShadowLayer; 1] = [shadow(4.0, 8.0, 0x0000_0042)];
+    const FLYOUT_DARK: [ShadowLayer; 1] = [shadow(8.0, 16.0, 0x0000_0042)];
+    const DIALOG_DARK: [ShadowLayer; 2] = [
+        shadow(2.0, 21.0, 0x0000_005E),
+        shadow(32.0, 64.0, 0x0000_005E),
+    ];
+    let layers: &'static [ShadowLayer] = match name {
+        "card-rest-light" => &CARD_REST_LIGHT,
+        "card-hover-light" => &CARD_HOVER_LIGHT,
+        "tooltip-light" => &TOOLTIP_LIGHT,
+        "flyout-light" => &FLYOUT_LIGHT,
+        "dialog-light" => &DIALOG_LIGHT,
+        "card-rest-dark" => &CARD_REST_DARK,
+        "card-hover-dark" => &CARD_HOVER_DARK,
+        "tooltip-dark" => &TOOLTIP_DARK,
+        "flyout-dark" => &FLYOUT_DARK,
+        "dialog-dark" => &DIALOG_DARK,
+        _ => return None,
+    };
+    Some(layers)
+}
+
+/// Parse `paint-shadow`: semicolon-separated entries, each either a Fluent 2
+/// preset name (`card-rest-light`, `card-hover-light`, `tooltip-light`,
+/// `flyout-light`, `dialog-light`, or the `-dark` variants) or an explicit
+/// `x,y,blur,#RRGGBBAA` layer. Malformed entries are skipped; `none` or empty
+/// yields no shadow.
+#[must_use]
+pub fn parse_shadows(value: &str) -> Vec<ShadowLayer> {
+    let mut layers = Vec::new();
+    for entry in value.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() || entry == "none" {
+            continue;
+        }
+        if let Some(preset) = shadow_preset(entry) {
+            layers.extend_from_slice(preset);
+            continue;
+        }
+        let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
+        if let [x, y, blur, color] = parts.as_slice()
+            && let (Some(offset_x), Some(offset_y), Some(blur), Some(color)) = (
+                parse_f32(x),
+                parse_f32(y),
+                parse_f32(blur),
+                parse_color(color),
+            )
+        {
+            layers.push(ShadowLayer {
+                offset_x,
+                offset_y,
+                blur: blur.max(0.0),
+                color,
+            });
+        }
+    }
+    layers
+}
+
+/// Parse a non-negative integer attribute (`a11y-row-index`, `a11y-level`, ...).
+#[must_use]
+pub fn parse_usize(value: &str) -> Option<usize> {
+    value.trim().parse::<usize>().ok()
+}
+
+/// Parse `a11y-sort` (`ascending` | `descending`; anything else clears it).
+#[must_use]
+pub fn parse_a11y_sort(value: &str) -> Option<A11ySort> {
+    match value.trim() {
+        "ascending" => Some(A11ySort::Ascending),
+        "descending" => Some(A11ySort::Descending),
+        _ => None,
+    }
+}
+
 /// Parse `a11y-role`.
 #[must_use]
 pub fn parse_a11y_role(value: &str) -> Option<A11yRole> {
     match value.trim() {
+        "table" => Some(A11yRole::Table),
+        "grid" | "data-grid" => Some(A11yRole::Grid),
+        "row" => Some(A11yRole::Row),
+        "cell" => Some(A11yRole::Cell),
+        "column-header" => Some(A11yRole::ColumnHeader),
+        "tree" => Some(A11yRole::Tree),
+        "tree-item" => Some(A11yRole::TreeItem),
+        "menu" => Some(A11yRole::Menu),
+        "menu-item" => Some(A11yRole::MenuItem),
+        "dialog" => Some(A11yRole::Dialog),
+        "tooltip" => Some(A11yRole::Tooltip),
+        "splitter" => Some(A11yRole::Splitter),
         "status" => Some(A11yRole::Status),
         "button" => Some(A11yRole::Button),
         "link" => Some(A11yRole::Link),
@@ -626,6 +826,13 @@ pub fn apply_a11y_attr(a11y: &mut A11yProps, key: &str, value: &str) -> bool {
         "a11y-labelled-by" => a11y.labelled_by = opt_str(value),
         "a11y-described-by" => a11y.described_by = opt_str(value),
         "a11y-actions" => a11y.actions = parse_a11y_actions(value),
+        "a11y-row-index" => a11y.row_index = parse_usize(value),
+        "a11y-col-index" => a11y.col_index = parse_usize(value),
+        "a11y-row-count" => a11y.row_count = parse_usize(value),
+        "a11y-col-count" => a11y.col_count = parse_usize(value),
+        "a11y-level" => a11y.level = parse_usize(value).filter(|&l| l > 0),
+        "a11y-modal" => a11y.modal = parse_bool(value).unwrap_or(false),
+        "a11y-sort" => a11y.sort = parse_a11y_sort(value),
         _ => return false,
     }
     true
