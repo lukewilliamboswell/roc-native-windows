@@ -1369,12 +1369,10 @@ mod tests {
     }
 
     #[test]
-    fn worker_handle_boxes_skip_the_global_handle_table() {
+    fn worker_handle_boxes_belong_to_the_worker_table() {
         use std::sync::mpsc;
 
-        // A worker must mint, use and free its handle boxes while the UI
-        // thread (or another worker) holds the global handle table.
-        let held = files::lock_handles();
+        // A worker mints, uses and frees its handle boxes in its own table.
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
             let _task = crate::context::stand_in(Context::Task);
@@ -1414,10 +1412,9 @@ mod tests {
             WORKER.with(|worker| worker.borrow_mut().clear());
             done.send((source_file, output_file)).unwrap();
         });
-        let result = finished.recv_timeout(Duration::from_secs(10));
-        drop(held);
-        let (source_file, output_file) =
-            result.expect("worker handle boxes waited on the global handle table");
+        let (source_file, output_file) = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the worker finished");
         // Ending the job closed both OS files, deleting the temporary ones.
         assert!(source_file.upgrade().is_none());
         assert!(output_file.upgrade().is_none());

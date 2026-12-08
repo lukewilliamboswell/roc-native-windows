@@ -14,6 +14,10 @@ update it to 0.9.0 when updating the platform.
 * `Chord.primary` now returns one chord instead of Ctrl and Meta alternatives.
 On Windows a primary chord requires Ctrl. A key event's `heard` field is the
 declared primary chord, not the Ctrl chord it matched.
+* An app may now hold 4,096 open files at once, up from 512, and one
+background job 256. A file closes once every copy of its handle is
+dropped and the update that dropped it has been applied; closing it no
+longer holds up the app's update.
 
 == Simulated connections and processes in specs
 

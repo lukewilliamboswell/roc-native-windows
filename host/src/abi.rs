@@ -1,7 +1,7 @@
 //! The host boundary for platform/main.roc. The checked Roc layouts are
 //! covered by size and field-offset assertions below.
 
-use crate::effects::{self, handles, heap, preempt};
+use crate::effects::{handles, heap, preempt};
 use crate::observe::{self, AllocKind, LogLevel};
 use crate::roc_platform_abi::{
     self as glue, AskForHost as Ask, InitForHost as Step, RocListWith, WorkerRuntimeKept,
@@ -187,8 +187,8 @@ impl RocListWith<u8, false> {
         }
     }
 
-    /// A UI-side list of handle boxes, each tracked in the global handle
-    /// table so freeing it releases its file.
+    /// A page-side list of handle boxes: each box is its handle's slot in
+    /// the handle heap, so freeing it releases the handle.
     pub(crate) fn owned_handles(handles: &[u64]) -> Self {
         Self::boxed_handles(handles, box_handle)
     }
@@ -267,19 +267,9 @@ fn new_handle_box(token: u64) -> (*mut c_void, RocBox) {
     }
 }
 
+/// A page handle's box: its slot in the handle heap.
 pub(crate) fn box_handle(token: u64) -> RocBox {
-    let (base, payload) = new_handle_box(token);
-    // SAFETY: `base` is a live Roc allocation preceded by its header. Mark
-    // it and register the address before giving it to Roc so `roc_dealloc`
-    // only locks the handle table when freeing an actual handle box.
-    unsafe {
-        let header = base.cast::<Allocation>().sub(1);
-        let mut meta = header.read();
-        meta.flags |= HANDLE_BOX_FLAG;
-        header.write(meta);
-    }
-    effects::register_handle_box(base, token);
-    payload
+    handles::slot_box(host_handles::token::Token(token))
 }
 
 /// A handle box for a worker's own thread-local handle table. The worker
@@ -444,8 +434,6 @@ impl Drop for Engine {
     }
 }
 
-const HANDLE_BOX_FLAG: u16 = 1;
-
 /// The header before every Roc allocation. 16 bytes, so any alignment up
 /// to 16 keeps the allocation at one header's offset from its base.
 #[derive(Clone, Copy)]
@@ -456,7 +444,7 @@ struct Allocation {
     /// The job the allocation is charged to (`effects::heap`), so a free
     /// on any thread credits the job that allocated it.
     ledger: u16,
-    flags: u16,
+    _reserved: u16,
 }
 
 const _: () = assert!(size_of::<Allocation>() == 16);
@@ -467,16 +455,12 @@ impl Allocation {
             size,
             alignment: u32::try_from(alignment).expect("invalid Roc alignment"),
             ledger,
-            flags: 0,
+            _reserved: 0,
         }
     }
 
     fn alignment(self) -> usize {
         self.alignment as usize
-    }
-
-    fn is_handle_box(self) -> bool {
-        self.flags & HANDLE_BOX_FLAG != 0
     }
 }
 
@@ -592,9 +576,6 @@ unsafe fn release(ptr: *mut c_void, note: bool) {
         if note && observe::on() {
             observe::note_alloc(AllocKind::Free, ptr as u64, 0, 0, meta.size as u64);
         }
-        if meta.is_handle_box() {
-            effects::released_box(ptr);
-        }
         let (layout, header) = allocation_layout(meta.size, meta.alignment());
         heap::credit(meta.ledger, layout.size());
         dealloc(ptr.cast::<u8>().sub(header), layout);
@@ -638,7 +619,7 @@ unsafe fn reallocate(ptr: *mut c_void, size: usize, alignment: usize) -> (*mut c
         let old_align = previous.alignment();
         let (old_layout, old_header) = allocation_layout(previous.size, old_align);
         let (new_layout, new_header) = allocation_layout(size, alignment);
-        if !previous.is_handle_box() && old_layout.align() == new_layout.align() {
+        if old_layout.align() == new_layout.align() {
             debug_assert_eq!(old_header, new_header);
             let old_base = ptr.cast::<u8>().sub(old_header);
             let new_base = realloc(old_base, old_layout, new_layout.size());
@@ -827,28 +808,13 @@ mod tests {
     }
 
     #[test]
-    fn handle_box_flag_marks_only_box_handle_allocations() {
-        let plain = roc_alloc(WORD + size_of::<u64>(), align_of::<u64>());
-        // SAFETY: `plain` is a live Roc allocation with an `Allocation` header.
-        unsafe {
-            assert!(!plain.cast::<Allocation>().sub(1).read().is_handle_box());
-            roc_dealloc(plain, align_of::<u64>());
-        }
-
-        let payload = box_handle(0x101_9999);
-        // SAFETY: `box_handle` returns a pointer one word past the allocation base.
-        unsafe {
-            let base = payload.cast::<u8>().sub(WORD).cast::<c_void>();
-            assert!(base.cast::<Allocation>().sub(1).read().is_handle_box());
-            roc_dealloc(base, align_of::<u64>());
-        }
-
+    fn page_handle_boxes_are_slots_and_worker_boxes_are_not() {
         let payload = box_worker_handle(0x101_9998);
-        // SAFETY: As above.
+        // SAFETY: A box's allocation starts one word before its payload.
         unsafe {
             let base = payload.cast::<u8>().sub(WORD).cast::<c_void>();
             assert_eq!(payload.cast::<u64>().read(), 0x101_9998);
-            assert!(!base.cast::<Allocation>().sub(1).read().is_handle_box());
+            assert!(!handles::is_slot(base));
             roc_dealloc(base, align_of::<u64>());
         }
     }

@@ -104,7 +104,6 @@ impl ReaperSignal for Wake {
     }
 }
 
-#[allow(dead_code)] // H1: `memory` is read once the first kind registers (H2).
 struct Shell {
     heap: Arc<Heap>,
     memory: Arc<Reservation>,
@@ -146,7 +145,6 @@ pub(crate) fn heap() -> &'static Arc<Heap> {
 }
 
 /// The reservation kinds commit from.
-#[allow(dead_code)] // H1: used once the first kind registers (H2).
 pub(crate) fn memory() -> Arc<dyn SlotMemory> {
     SHELL.memory.clone()
 }
@@ -155,7 +153,6 @@ pub(crate) fn memory() -> Arc<dyn SlotMemory> {
 /// token as the payload. Answers the payload pointer Roc holds. Used to
 /// hand a freshly minted slot to Roc, and to hand a request's slot to a
 /// re-run attempt (whose earlier attempt may have freed the box).
-#[allow(dead_code)] // H1: used once the first kind registers (H2).
 pub(crate) fn slot_box(token: Token) -> RocBox {
     let base = SHELL.memory.base;
     let slot = base + slot_offset(token.kind(), token.index());
@@ -251,11 +248,12 @@ pub(crate) fn describe(live: &[(Kind, Counts)]) -> String {
         .join("; ")
 }
 
-/// Off a worker fiber there is nothing to guard against: the page's
-/// engine thread and other host threads have no fibers.
-#[allow(dead_code)] // H1: used once the first kind registers (H2).
+/// A guard for tests off a worker fiber, where there is nothing to guard
+/// against.
+#[cfg(test)]
 pub(crate) struct NoFiber;
 
+#[cfg(test)]
 impl DeallocGuard for NoFiber {
     fn without_switch<R>(&self, f: impl FnOnce() -> R) -> R {
         f()

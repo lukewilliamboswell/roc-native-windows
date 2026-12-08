@@ -43,7 +43,6 @@ use crate::wire::{Declarations, Reader, service_answer};
 use crate::work::{self, Span};
 use crate::{Event, Result};
 
-pub(crate) use files::{register_handle_box, released_box};
 pub(crate) use pickers::parse_filters;
 
 const EFFECT_NODE: u32 = u32::MAX;
@@ -1016,7 +1015,7 @@ impl Effects {
                 .retain(|queued| !queued.cancelled.load(Ordering::Acquire));
             self.note_queue();
         }
-        files::collect_released();
+        handles::publish_page();
         let save_errors = self.drain_save_errors();
         for (id, token, outcome) in self.completed.try_iter() {
             let Some(flight) = self
@@ -1729,7 +1728,6 @@ impl Effects {
             }
             53..=58 => {
                 let err_tag = folder_write::error_tag(kind);
-                files::collect_released();
                 let parsed = folder_write::Request::read(kind, handles, reader)?;
                 let Some(operations) = FILES.get() else {
                     self.answer(
@@ -2482,7 +2480,7 @@ impl Drop for Effects {
                 show_save_error(owner, &message);
             }
         }
-        files::collect_released();
+        handles::publish_page();
     }
 }
 
