@@ -914,16 +914,17 @@ pub fn paint_layer(
     if resolved.count == 0 {
         return;
     }
-    let (to_device, cull_world) = match props.space {
+    let (layer_to_canvas, cull_world) = match props.space {
         LayerSpace::World => (
-            canvas_to_device * transform.world_to_dip,
+            transform.world_to_dip,
             transform.dip_to_world.transform_rect_bbox(cull_dip),
         ),
         LayerSpace::Screen => (
-            canvas_to_device * Affine::translate((content.x0, content.y0)),
+            Affine::translate((content.x0, content.y0)),
             cull_dip - content.origin().to_vec2(),
         ),
     };
+    let to_device = canvas_to_device * layer_to_canvas;
     let candidates: Vec<usize> = match (&resolved.geometry, resolved.kind) {
         (Some(g), Some(LayerKind::Shapes))
             if resolved.order.is_none() && resolved.count > LINEAR_SCAN_MARKS =>
@@ -946,22 +947,23 @@ pub fn paint_layer(
         if !bounds.inflate(pad, pad).overlaps(cull_world) {
             continue;
         }
-        // `layer-rect-radius` is in DIPs: round the bar on the device, so
-        // corners stay round however the world is stretched.
-        let device_rect = (resolved.kind == Some(LayerKind::Rects) && props.rect_radius > 0.0)
+        // `layer-rect-radius` is in DIPs: round the bar in the canvas's
+        // layout space (the world maps into it without rotation), so corners
+        // stay round however the world is stretched.
+        let layout_rect = (resolved.kind == Some(LayerKind::Rects) && props.rect_radius > 0.0)
             .then(|| resolved.mark_rect(i))
             .flatten()
             .map(|r| {
-                to_device
+                layer_to_canvas
                     .transform_rect_bbox(r)
-                    .to_rounded_rect(props.rect_radius * dpi)
+                    .to_rounded_rect(props.rect_radius)
                     .to_path(0.1)
             });
-        let Some(path) = device_rect.clone().or_else(|| resolved.mark_path(i)) else {
+        let Some(path) = layout_rect.clone().or_else(|| resolved.mark_path(i)) else {
             continue;
         };
-        let path_to_device = if device_rect.is_some() {
-            Affine::IDENTITY
+        let path_to_device = if layout_rect.is_some() {
+            canvas_to_device
         } else {
             to_device
         };
@@ -998,7 +1000,7 @@ pub fn paint_layer(
         {
             ctx.set_paint(c);
             match props.stroke_scaling {
-                StrokeScaling::World if device_rect.is_none() => {
+                StrokeScaling::World if layout_rect.is_none() => {
                     ctx.set_transform(to_device);
                     ctx.set_stroke(props.stroke_style(props.stroke_width));
                     ctx.stroke_path(&path);

@@ -310,3 +310,42 @@ fn flip_uploads_cover_this_and_the_previous_frames_changes() {
         None
     );
 }
+
+#[test]
+fn rounded_marks_on_a_rotated_canvas_repaint_exactly() {
+    // A rotated canvas of rounded bars next to text whose opacity changes.
+    let children = [
+        Child {
+            kind: Kind::Canvas,
+            x: 29,
+            y: 15,
+            w: 25,
+            h: 27,
+            color: 7_979_683,
+            radius: 4,
+            rotate: -36,
+        },
+        Child {
+            kind: Kind::Text,
+            x: 16,
+            y: 28,
+            w: 8,
+            h: 15,
+            color: 1_237_961_425,
+            radius: 4,
+            rotate: 0,
+        },
+    ];
+    let (mut scene, ids) = build(&children);
+    let (w, h) = frame_size(1.0);
+    let mut renderer = SceneRenderer::new(w, h);
+    scene.layout(DIP_W, DIP_H, 1.0);
+    renderer.render_damage_bgra(&mut scene, w, h);
+    scene.clear_damage();
+    apply(&mut scene, &ids, &Mutation::Opacity(1, 0));
+    scene.layout(DIP_W, DIP_H, 1.0);
+    renderer.render_damage_bgra(&mut scene, w, h);
+    let expected = scene.render_bgra_premul(w, h).pixels;
+    let (_, _, actual) = renderer.bgra_frame().expect("retained frame");
+    assert!(actual == expected.as_slice());
+}
