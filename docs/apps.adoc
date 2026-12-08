@@ -724,6 +724,9 @@ stall still stops promptly when it is stopped, and its program ends.
 
 === Three common uses
 
+The Cmd example (`examples/cmd`) runs all three, with specs for each on
+simulated processes.
+
 A tool that ships with the app. Declare it in `assets.json`, for example
 `"converter": "tools/converter.exe"`, then read its output as it arrives:
 
@@ -734,6 +737,11 @@ convert! = |input| {
 	Ok(process.stdout_lines().map(|line| parse_progress(line)))
 }
 ----
+
+The example's `follow_tool` is this as a streaming task
+(<<streaming-tasks>>): the page shows each line as it comes, the last
+update is the tool's exit code from `wait!`, and Stop ends the job and
+with it the tool.
 
 A script that ships with the app. Declare it in `assets.json`, for
 example `"report": "scripts/report.ps1"`, and give it to Windows
@@ -765,6 +773,9 @@ A program on the machine, run on a file the user chose:
 Win.Cmd.new("notepad.exe").arg_file(chosen).spawn!()
 ----
 
+The example runs `certutil.exe -hashfile` on a file from
+`Win.Ui.file_button` and reads the digest from `output!`.
+
 === Errors
 
 A run that fails answers a `RunError`:
@@ -788,8 +799,11 @@ process was sent away or its input is closed, `WrongContext`, or
 `Unavailable(code)`.
 
 In a spec, no program runs unless the spec's `setup` has
-`(live-effects cmd)`. Without it, a run answers `Unavailable` until
-process fixtures are connected.
+`(live-effects cmd)`. Without it, a `process-fixture` scripts what each
+program prints and how it ends, and a program with no fixture answers
+`Unavailable(160)`. The app must still register `Win.Features.cmd`. See
+"Simulate connections and processes" in the spec runner guide, and
+`record-fixtures` to record a fixture from the real program.
 
 [#tcp]
 == Open TCP connections
@@ -967,4 +981,5 @@ the executable, `assets/`, and any top-level `LICENSE` or
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/http[HTTP] | WinHTTP requests and bounded response previews
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/variants[Variants] | Values built in at compile time: release and dev variants, a debug panel, a service address and a git-ignored personal value
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/cmd[Cmd] | Running other programs from worker tasks: a bundled tool's output streamed line by line with Stop, a bundled PowerShell script, and `certutil` on a picked file
 |===

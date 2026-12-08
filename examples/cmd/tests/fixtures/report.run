@@ -1,0 +1,19 @@
+roc-spec-io 1 process
+
+# Windows PowerShell running assets/system-report.ps1, recorded with
+# record-fixtures. The facts are replaced with a typical machine's, so the
+# fixture describes no real one.
+process
+arg text "-NoProfile"
+arg text "-NonInteractive"
+arg text "-ExecutionPolicy"
+arg text "Bypass"
+arg text "-File"
+arg asset "system-report"
+stdout text "Windows: 10.0 build 26100\r\n"
+stdout text "PowerShell: 5.1.26100.1\r\n"
+stdout text "Architecture: AMD64\r\n"
+stdout text "Processors: 8\r\n"
+stdout text "System drive: 120.5 GB free of 475.8 GB\r\n"
+stdout text "Uptime: 3d 4h\r\n"
+exit 0

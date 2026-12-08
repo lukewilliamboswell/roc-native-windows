@@ -1,0 +1,381 @@
+app [main, native] { pf: platform "../../../platform/main.roc" }
+
+import CmdStyle
+import pf.Engine exposing [Elem]
+import pf.Win
+import pf.Worker
+
+main : Engine.Program(_)
+main = Engine.program_store({}, |_| store, |_| view()).with_workers([follow_tool.registration(), report.registration(), hash_file.registration()])
+
+## `cmd` lets the app run programs; `files` gives it the file picker.
+native = Win.Features.use([Win.Features.workers, Win.Features.cmd, Win.Features.files])
+
+# ── 1. A bundled tool, followed as it runs ─────────────────────────────
+
+## One update from the bundled tool: a line of its output, then its exit
+## code.
+Progress : [Line(Str), Exited(I32)]
+
+## Runs `assets/progress.exe` (declared as `progress` in assets.json) and
+## sends each line it prints as it arrives, then its exit code. Stopping
+## the job, which the page does for Stop, ends the tool.
+follow_tool : Worker.StreamTask({}, Progress, Str)
+follow_tool = Worker.stream({
+	name: "roc-native-windows.example/cmd/progress",
+	run!: |{}| match Win.Cmd.asset("progress").args(["6", "400"]).stderr(MergeStdout).spawn!() {
+		Ok(process) => {
+			# `Stream.map` takes a lambda, not a named function.
+			lines = process.stdout_lines().map(|line| line.map_ok(|text| Line(text)).map_err(|problem| "Reading the tool's output failed: ${Str.inspect(problem)}"))
+			Ok(Stream.custom({ rest: lines, exited: Bool.False }, Err(Unknown), |state| then_exit!(process, state)))
+		}
+		Err(problem) => Err(could_not_run(problem))
+	},
+})
+
+## The tool's lines, and once they end, its exit code.
+then_exit! = |process, { rest, exited }| {
+	if exited {
+		return Err(NoMore)
+	}
+	match Stream.next!(rest) {
+		One({ item, rest: more }) => Ok((item, { rest: more, exited: Bool.False }))
+		Skip({ rest: more }) => then_exit!(process, { rest: more, exited })
+		Done => {
+			exit = process.wait!().map_ok(|code| Exited(code)).map_err(|problem| "Waiting for the tool failed: ${Str.inspect(problem)}")
+			Ok((exit, { rest, exited: Bool.True }))
+		}
+	}
+}
+
+# ── 2. A bundled PowerShell script ─────────────────────────────────────
+
+## Runs `assets/system-report.ps1` with Windows PowerShell and answers the
+## lines it printed. `-File` runs the script and passes no code;
+## `-ExecutionPolicy Bypass` applies to this one PowerShell process and
+## changes no setting on the machine.
+report : Worker.Task({}, List(Str), Str)
+report = Worker.task({
+	name: "roc-native-windows.example/cmd/report",
+	run!: |{}| {
+		command = Win.Cmd.new("powershell.exe")
+			.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+			.arg_asset("system-report")
+		match command.output!() {
+			Ok({ exit_code: 0, stdout, stderr: _ }) => Ok(text_lines(stdout))
+			Ok({ exit_code, stdout: _, stderr }) => Err("The script exited with code ${exit_code.to_str()}. ${Str.from_utf8_lossy(stderr).trim()}")
+			Err(problem) => Err(could_not_run(problem))
+		}
+	},
+})
+
+# ── 3. An installed program on a file the user picks ───────────────────
+
+## Runs Windows' `certutil.exe -hashfile FILE SHA256` on the picked file
+## and answers the digest it printed.
+hash_file : Worker.Task(Engine.File, Str, Str)
+hash_file = Worker.task({
+	name: "roc-native-windows.example/cmd/hash",
+	run!: |file| match Win.Cmd.new("certutil.exe").args(["-hashfile"]).arg_file(file).args(["SHA256"]).output!() {
+		Ok({ exit_code: 0, stdout, stderr: _ }) => text_lines(stdout).keep_oks(|line| sha256_digest(line)).first().map_err(|_| "certutil printed no SHA-256 digest.")
+		Ok({ exit_code, stdout, stderr: _ }) => Err("certutil exited with code ${exit_code.to_str()}. ${Str.from_utf8_lossy(stdout).trim()}")
+		Err(problem) => Err(could_not_run(problem))
+	},
+})
+
+## A line that is a SHA-256 digest in hex, which older versions of
+## certutil print with a space between bytes, as lowercase hex.
+sha256_digest : Str -> Try(Str, [NotDigest])
+sha256_digest = |line| {
+	hex = line.replace_each(" ", "").to_utf8().map(|byte| if (byte >= 'A' and byte <= 'F') byte + 32 else byte)
+	if hex.len() == 64 and hex.all(|byte| (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f')) {
+		Str.from_utf8(hex).map_err(|_| NotDigest)
+	} else {
+		Err(NotDigest)
+	}
+}
+
+# ── Shared ─────────────────────────────────────────────────────────────
+
+## Output as lines, without line endings or blank lines.
+text_lines : List(U8) -> List(Str)
+text_lines = |bytes| Str.from_utf8_lossy(bytes).split_on("\n").map(|line| line.trim()).drop_if(|line| line.is_empty())
+
+## What the page says about a program that did not run.
+could_not_run : Win.Cmd.RunError -> Str
+could_not_run = |problem| match problem {
+	NotPermitted => "The app does not register Win.Features.cmd."
+	NotFound => "The program is not there."
+	TooManyProcesses({ limit }) => "The app already runs ${limit.to_str()} programs."
+	Unavailable(code) => "Windows could not start the program (error ${code.to_str()})."
+	other => "The program could not run: ${Str.inspect(other)}"
+}
+
+## What the page says about a task that ended without an answer.
+task_problem : Worker.Error(Str) -> Str
+task_problem = |problem| match problem {
+	Failed(message) => message
+	other => "The task stopped: ${Str.inspect(other)}"
+}
+
+stream_problem : Worker.StreamError(Str) -> Str
+stream_problem = |problem| match problem {
+	NotStarted(message) => message
+	Failed(message) => message
+	other => "The stream stopped: ${Str.inspect(other)}"
+}
+
+Run : { serial : U64, running : Bool }
+
+idle : Run
+idle = { serial: 0, running: Bool.False }
+
+start : Run -> Run
+start = |run| { serial: run.serial + 1, running: Bool.True }
+
+finish : Run -> Run
+finish = |run| { ..run, running: Bool.False }
+
+OutputLine : { key : Str, text : Str }
+
+HashRequest : [NoFile, Chosen(U64, Engine.File)]
+
+store = Engine.store(
+	Console,
+	{
+		tool: Engine.cell(idle),
+		tool_lines: Engine.cell([]),
+		tool_status: Engine.cell("Not run yet."),
+		report: Engine.cell(idle),
+		report_lines: Engine.cell([]),
+		report_status: Engine.cell("Not run yet."),
+		hash: Engine.cell(NoFile),
+		hash_status: Engine.cell("Choose a file to hash."),
+		hash_digest: Engine.cell(""),
+	}.Engine.Cells,
+)
+
+cells = store.cells()
+
+view : () -> Elem(Engine.StoreRoot(_))
+view = || {
+	design = CmdStyle.{}
+	content = Win.Ui.vstack(
+		design.page,
+		[
+			Win.Ui.vstack(
+				design.header,
+				[
+					Win.Ui.text_with("Run other programs", design.title),
+					Win.Ui.text_with("Three ways an app uses Win.Cmd from a worker task. Each command runs as you, with no shell between the app and the program.", design.subtitle),
+				],
+			),
+			Win.Ui.vstack(design.cards, [tool_card(design), report_card(design), hash_card(design)]),
+		],
+	)
+	Win.Ui.window({ appearance: Engine.const(design.appearance) }, Win.Ui.scroll_view({}, content))
+}
+
+## A card: its title, what it runs, an explanation, then its body.
+card : CmdStyle, Str, Str, Str, List(Elem(ctx)) -> Elem(ctx)
+card = |design, title, command_line, explanation, body| Win.Ui.panel(
+	design.card,
+	Win.Ui.vstack(
+		design.card_body,
+		[
+			Win.Ui.text_with(Engine.const(title), design.card_title),
+			Win.Ui.text_with(Engine.const(command_line), design.command_line),
+			Win.Ui.text_with(Engine.const(explanation), design.explanation),
+		].concat(body),
+	),
+)
+
+tool_card = |design| {
+	run = cells.tool.signal()
+	card(
+		design,
+		"A bundled tool, as it runs",
+		"progress.exe 6 400",
+		"The tool ships in the app's assets. A streaming task sends each line to the page as the tool prints it.",
+		[
+			Win.Ui.hstack(
+				design.actions,
+				[
+					Win.Ui.button(
+						"Run tool",
+						{
+							emphasis: Accent,
+							enabled: run.map(|now| !now.running),
+							on_press: Engine.handle(|_| [cells.tool.update(start), cells.tool_lines.set([]), cells.tool_status.set("Running…")]),
+						},
+					),
+					Win.Ui.button(
+						"Stop",
+						{
+							enabled: run.map(|now| now.running),
+							on_press: Engine.handle_by(
+								cells.tool_lines.signal(),
+								|lines, _| [cells.tool.update(finish), cells.tool_status.set("Stopped after ${count(lines.len(), "line")}. Ending the job ended the tool.")],
+							),
+						},
+					),
+				],
+			),
+			Win.Ui.status_text(cells.tool_status.signal(), { text: design.status }),
+			Win.Ui.panel(
+				design.well,
+				Win.Ui.scroll_view(
+					design.output,
+					Win.Ui.vstack(
+						design.output_lines,
+						[
+							Engine.each(
+								cells.tool_lines.signal(),
+								|line| line.key,
+								|row| Win.Ui.text_with(row.item().map(|line| line.text), design.output_line),
+							),
+						],
+					),
+				),
+			),
+			Engine.watch_latest(
+				run,
+				|now| if (now.running) [follow_tool.ask({})] else [],
+				Engine.react(
+					|_, frame| match frame {
+						Ok(Update(Line(text))) => [cells.tool_lines.update(|lines| lines.append({ key: lines.len().to_str(), text }))]
+						Ok(Update(Exited(code))) => [cells.tool_status.set("Finished with exit code ${code.to_str()}.")]
+						Ok(Ended) => [cells.tool.update(finish)]
+						Err(problem) => [cells.tool.update(finish), cells.tool_status.set(stream_problem(problem))]
+					},
+				),
+			),
+		],
+	)
+}
+
+report_card = |design| {
+	run = cells.report.signal()
+	card(
+		design,
+		"A bundled PowerShell script",
+		"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File system-report.ps1",
+		"The script ships in the app's assets. -File passes its path, not code, and Bypass applies to this one run only.",
+		[
+			Win.Ui.hstack(
+				design.actions,
+				[
+					Win.Ui.button(
+						"Run script",
+						{
+							emphasis: Accent,
+							enabled: run.map(|now| !now.running),
+							on_press: Engine.handle(|_| [cells.report.update(start), cells.report_status.set("Running…")]),
+						},
+					),
+				],
+			),
+			Win.Ui.status_text(cells.report_status.signal(), { text: design.status }),
+			Win.Ui.panel(
+				design.well,
+				Win.Ui.vstack(
+					design.facts,
+					[
+						Engine.each(
+							cells.report_lines.signal(),
+							|line| line.key,
+							|row| Win.Ui.text_with(row.item().map(|line| line.text), design.fact),
+						),
+					],
+				),
+			),
+			Engine.watch_latest(
+				run,
+				|now| if (now.running) [report.ask({})] else [],
+				Engine.react(
+					|_, result| match result {
+						Ok(lines) => [
+							cells.report.update(finish),
+							cells.report_lines.set(keyed(lines)),
+							cells.report_status.set("The script printed ${count(lines.len(), "line")}."),
+						]
+						Err(problem) => [cells.report.update(finish), cells.report_status.set(task_problem(problem))]
+					},
+				),
+			),
+		],
+	)
+}
+
+hash_card = |design| card(
+	design,
+	"An installed program, on a file you pick",
+	"certutil.exe -hashfile <file> SHA256",
+	"certutil comes with Windows. The picked file reaches it by path, as one argument.",
+	[
+		Win.Ui.hstack(
+			design.actions,
+			[
+				Win.Ui.file_button(
+					"Choose a file…",
+					{
+						emphasis: Accent,
+						on_files: Engine.handle_by(
+							cells.hash.signal(),
+							|before, { files, refused: _ }| match files.first() {
+								Ok(file) => [
+									cells.hash.set(Chosen(serial_of(before) + 1, file)),
+									cells.hash_status.set("Hashing ${file.name()}…"),
+									cells.hash_digest.set(""),
+								]
+								Err(_) => []
+							},
+						),
+					},
+				),
+			],
+		),
+		Win.Ui.status_text(cells.hash_status.signal(), { text: design.status }),
+		Win.Ui.panel(design.well, Win.Ui.text_with(cells.hash_digest.signal(), design.digest)),
+		Engine.watch_latest(
+			cells.hash.signal(),
+			|request| match request {
+				Chosen(_, file) => [hash_file.ask(file)]
+				NoFile => []
+			},
+			Engine.react(
+				|request, result| {
+					name = match request {
+						Chosen(_, file) => file.name()
+						NoFile => ""
+					}
+					match result {
+						Ok(digest) => [cells.hash_status.set("SHA-256 of ${name}"), cells.hash_digest.set(digest)]
+						Err(problem) => [cells.hash_status.set(task_problem(problem))]
+					}
+				},
+			),
+		),
+	],
+)
+
+serial_of : HashRequest -> U64
+serial_of = |request| match request {
+	Chosen(serial, _) => serial
+	NoFile => 0
+}
+
+keyed : List(Str) -> List(OutputLine)
+keyed = |lines| lines.fold([], |out, text| out.append({ key: out.len().to_str(), text }))
+
+## `n` of a thing, as a person would write it.
+count : U64, Str -> Str
+count = |n, thing| if (n == 1) "1 ${thing}" else "${n.to_str()} ${thing}s"
+
+expect count(1, "line") == "1 line"
+expect count(2, "line") == "2 lines"
+expect sha256_digest("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == Ok("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+expect sha256_digest("E3 B0 C4 42 98 FC 1C 14 9A FB F4 C8 99 6F B9 24 27 AE 41 E4 64 9B 93 4C A4 95 99 1B 78 52 B8 55") == Ok("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+expect sha256_digest("SHA256 hash of notes.txt:") == Err(NotDigest)
+expect text_lines("one\r\n\r\ntwo".to_utf8()) == ["one", "two"]
+expect Engine.mounts(main) > 0

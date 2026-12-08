@@ -22,7 +22,7 @@ zig_probe_cache = "build/link-inputs/zig-cache"
 # `bench` is the host benchmark app (scripts/bench.roc). It is checked and
 # built with the examples but not shipped or listed in the README. Its
 # scenarios run only through the local `bench` task, never in test-native.
-examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "bench"]
+examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "cmd", "bench"]
 
 # Apps that exist only for their specs: checked, built and run with the
 # examples, never shipped. `cmd-ungranted` uses `Win.Cmd` without the grant.
@@ -135,6 +135,7 @@ check! = |roc| {
 		(MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
 		_ => Bool.False
 	}
+	cmd_tool!({})?
 	for example in examples {
 		app_tool!(roc, "examples/${example}", ["test", "--check"])?
 		if can_fuzz and ["starter", "files"].contains(example) {
@@ -175,6 +176,7 @@ test_native! = |roc, options, verify| {
 		Windows(_) => {}
 		_ => return Err("Run the test-native task on Windows")
 	}
+	cmd_tool!({})?
 	mode = if (verify) "fresh" else ""
 	for example in examples.drop_if(|name| name == "bench") {
 		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
@@ -209,6 +211,7 @@ build! = |roc| {
 	if bundle_url!().is_empty() {
 		hosts!()?
 	}
+	cmd_tool!({})?
 	for target in windows_targets {
 		# The benchmark runs only locally on x64, so it is not built for ARM64.
 		for example in examples.drop_if(|name| name == "bench" and target.roc != "x64mingw") {
@@ -220,9 +223,9 @@ build! = |roc| {
 	}
 	# The dev backend links every host feature, so feature gating is checked
 	# on optimized builds: one app without optional features, one with
-	# WinHTTP and one with Direct3D, none of which may import TLS; and one
-	# that uses `Win.Tcp`, which must.
-	for example in ["starter", "http", "files"] {
+	# WinHTTP, one with Direct3D and one with `Win.Cmd`, none of which may
+	# import TLS; and one that uses `Win.Tcp`, which must.
+	for example in ["starter", "http", "files", "cmd"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
@@ -255,17 +258,25 @@ check_linked_features! = |path, example| {
 		}
 	}
 	# Starting a process is reached only from the Cmd registration and
-	# `Win.Cmd` (D11), which none of the examples uses (`tests/native-input`
-	# does). Its functions are in kernel32, which every app imports, so look
-	# for their names.
+	# `Win.Cmd` (D11), which only the Cmd example and `tests/native-input`
+	# use: those two must contain them and no other app may. Its functions
+	# are in kernel32, which every app imports, so look for their names.
 	text = Str.from_utf8_lossy(bytes)
-	cmd = example == "native-input"
+	cmd = ["native-input", "cmd"].contains(example)
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
 		if text.contains(name) != cmd {
 			return Err("Unexpected process launcher configuration (${name}): ${path}")
 		}
 	}
 	Ok({})
+}
+
+# The Cmd example runs a console tool built from examples/cmd/tool with
+# the pinned Zig. It is built here, never checked in: the output path is
+# git-ignored, and every task that checks, builds or runs the examples
+# builds it first.
+cmd_tool! = |_| {
+	step!("zig", ["cc", "-target", "x86_64-windows-gnu", "-Os", "-s", "examples/cmd/tool/progress.c", "-o", "examples/cmd/assets/progress.exe"])
 }
 
 pe_imports : List(U8), U64, U64 -> Try(List(Str), Str)

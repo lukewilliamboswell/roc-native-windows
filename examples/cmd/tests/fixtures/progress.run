@@ -1,0 +1,21 @@
+roc-spec-io 1 process
+
+# assets/progress.exe 6 400, recorded with record-fixtures. The waits are
+# added by hand: a recording keeps no time, and they pace the replay on
+# the spec's virtual clock as the tool's 400 ms pauses do.
+process
+arg text "6"
+arg text "400"
+stdout text "Step 1 of 6: Reading the catalog\r\n"
+wait 400
+stdout text "Step 2 of 6: Checking signatures\r\n"
+wait 400
+stdout text "Step 3 of 6: Indexing records\r\n"
+wait 400
+stdout text "Step 4 of 6: Compacting pages\r\n"
+wait 400
+stdout text "Step 5 of 6: Verifying totals\r\n"
+wait 400
+stdout text "Step 6 of 6: Writing the summary\r\n"
+stdout text "Finished 6 steps\r\n"
+exit 0
