@@ -328,6 +328,76 @@ FluentTokens := [].{
 		critical : BadgeToneTokens,
 	}
 
+	## Visual tokens for one CheckBox interaction state (`checkbox.md`).
+	CheckBoxStateTokens : {
+		fill : Rgba,
+		border : Rgba,
+		glyph : Rgba,
+		label : Rgba,
+	}
+
+	## Rest, hover, pressed, and disabled states for one CheckBox checked variant.
+	CheckBoxVariantTokens : {
+		rest : CheckBoxStateTokens,
+		hover : CheckBoxStateTokens,
+		pressed : CheckBoxStateTokens,
+		disabled : CheckBoxStateTokens,
+	}
+
+	## Resolved Fluent 2 CheckBox tokens across Unchecked, Checked, and Indeterminate (`checkbox.md`).
+	CheckBoxTokens : {
+		unchecked : CheckBoxVariantTokens,
+		checked : CheckBoxVariantTokens,
+		indeterminate : CheckBoxVariantTokens,
+	}
+
+	## Visual tokens for one ToggleSwitch interaction state (`toggle-switch.md`).
+	ToggleSwitchStateTokens : {
+		track_fill : Rgba,
+		track_border : Rgba,
+		knob : Rgba,
+		label : Rgba,
+	}
+
+	## Rest, hover, pressed, and disabled states for one ToggleSwitch on/off variant.
+	ToggleSwitchVariantTokens : {
+		rest : ToggleSwitchStateTokens,
+		hover : ToggleSwitchStateTokens,
+		pressed : ToggleSwitchStateTokens,
+		disabled : ToggleSwitchStateTokens,
+	}
+
+	## Resolved Fluent 2 ToggleSwitch tokens for Off and On states (`toggle-switch.md`).
+	ToggleSwitchTokens : {
+		off : ToggleSwitchVariantTokens,
+		on : ToggleSwitchVariantTokens,
+	}
+
+	## Visual tokens for one RadioButton interaction state (`radio-group.md`).
+	RadioStateTokens : {
+		outer_fill : Rgba,
+		outer_border : Rgba,
+		dot_fill : Rgba,
+		dot_border : Rgba,
+		label : Rgba,
+	}
+
+	## Rest, hover, pressed, and disabled states for one RadioButton checked variant.
+	RadioVariantTokens : {
+		rest : RadioStateTokens,
+		hover : RadioStateTokens,
+		pressed : RadioStateTokens,
+		disabled : RadioStateTokens,
+	}
+
+	## Resolved Fluent 2 RadioButton and RadioButtons tokens (`radio-group.md`).
+	RadioTokens : {
+		unchecked : RadioVariantTokens,
+		checked : RadioVariantTokens,
+		header : Rgba,
+		header_disabled : Rgba,
+	}
+
 	## Complete Fluent 2 design token set derived from [SystemFacts].
 	Tokens : {
 		dark : Bool,
@@ -350,7 +420,11 @@ FluentTokens := [].{
 		focus_inner : Rgba,
 		info_bar : InfoBarTokens,
 		button : ButtonTokens,
+		inline_button : ButtonVariantTokens,
 		field : FieldTokens,
+		checkbox : CheckBoxTokens,
+		toggle_switch : ToggleSwitchTokens,
+		radio : RadioTokens,
 		slider : SliderTokens,
 		expander : ExpanderTokens,
 		link : LinkTokens,
@@ -516,6 +590,74 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		caret: hc.gray_text,
 	}
 
+	# SearchBox / TextField inline Delete & Query button HC (`search-box.md` §4).
+	hc_inline_btn : FluentTokens.ButtonVariantTokens
+	hc_inline_btn = {
+		rest: { fill: transparent, border: transparent, bottom_border: transparent, text: hc.button_text },
+		hover: { fill: transparent, border: transparent, bottom_border: transparent, text: hc.highlight },
+		pressed: { fill: hc.highlight, border: transparent, bottom_border: transparent, text: hc.highlight_text },
+		disabled: { fill: transparent, border: transparent, bottom_border: transparent, text: hc.gray_text },
+	}
+
+	# CheckBox HC (`checkbox.md` §4 exact WinUI HighContrast table).
+	hc_checkbox : FluentTokens.CheckBoxTokens
+	hc_checkbox = {
+		unchecked: {
+			rest: { fill: hc.button, border: hc.button_text, glyph: transparent, label: hc.button_text },
+			hover: { fill: hc.highlight_text, border: hc.highlight, glyph: transparent, label: hc.button_text },
+			pressed: { fill: hc.highlight, border: hc.highlight, glyph: transparent, label: hc.button_text },
+			disabled: { fill: hc.window, border: hc.gray_text, glyph: transparent, label: hc.gray_text },
+		},
+		checked: {
+			rest: { fill: hc.highlight, border: hc.highlight, glyph: hc.highlight_text, label: hc.button_text },
+			hover: { fill: hc.button_text, border: hc.button_text, glyph: hc.button, label: hc.button_text },
+			pressed: { fill: hc.button, border: hc.button, glyph: hc.button_text, label: hc.button_text },
+			disabled: { fill: hc.gray_text, border: hc.gray_text, glyph: hc.window, label: hc.gray_text },
+		},
+		indeterminate: {
+			rest: { fill: hc.highlight, border: hc.highlight, glyph: hc.highlight_text, label: hc.window_text },
+			hover: { fill: hc.highlight_text, border: hc.highlight, glyph: hc.highlight, label: hc.window_text },
+			pressed: { fill: hc.highlight, border: hc.highlight, glyph: hc.highlight_text, label: hc.window_text },
+			disabled: { fill: hc.gray_text, border: hc.gray_text, glyph: hc.window, label: hc.gray_text },
+		},
+	}
+
+	# ToggleSwitch HC (`toggle-switch.md` §4 exact WinUI HighContrast table).
+	hc_toggle_switch : FluentTokens.ToggleSwitchTokens
+	hc_toggle_switch = {
+		off: {
+			rest: { track_fill: hc.button, track_border: hc.button_text, knob: hc.button_text, label: hc.window_text },
+			hover: { track_fill: hc.highlight_text, track_border: hc.highlight, knob: hc.highlight, label: hc.window_text },
+			pressed: { track_fill: hc.highlight_text, track_border: hc.highlight, knob: hc.highlight, label: hc.window_text },
+			disabled: { track_fill: hc.window, track_border: hc.gray_text, knob: hc.gray_text, label: hc.gray_text },
+		},
+		on: {
+			rest: { track_fill: hc.highlight, track_border: hc.highlight, knob: hc.highlight_text, label: hc.window_text },
+			hover: { track_fill: hc.button, track_border: hc.button_text, knob: hc.button_text, label: hc.window_text },
+			pressed: { track_fill: hc.button, track_border: hc.button_text, knob: hc.button_text, label: hc.window_text },
+			disabled: { track_fill: hc.window, track_border: hc.gray_text, knob: hc.gray_text, label: hc.gray_text },
+		},
+	}
+
+	# RadioButton HC (`radio-group.md` §4 exact WinUI HighContrast table).
+	hc_radio : FluentTokens.RadioTokens
+	hc_radio = {
+		unchecked: {
+			rest: { outer_fill: hc.button, outer_border: hc.button_text, dot_fill: transparent, dot_border: transparent, label: hc.button_text },
+			hover: { outer_fill: hc.highlight_text, outer_border: hc.highlight, dot_fill: transparent, dot_border: transparent, label: hc.button_text },
+			pressed: { outer_fill: hc.highlight_text, outer_border: hc.highlight_text, dot_fill: hc.highlight, dot_border: transparent, label: hc.button_text },
+			disabled: { outer_fill: hc.window, outer_border: hc.gray_text, dot_fill: transparent, dot_border: transparent, label: hc.gray_text },
+		},
+		checked: {
+			rest: { outer_fill: hc.highlight_text, outer_border: hc.highlight, dot_fill: hc.highlight, dot_border: transparent, label: hc.button_text },
+			hover: { outer_fill: hc.button, outer_border: hc.button_text, dot_fill: hc.button_text, dot_border: hc.button_text, label: hc.button_text },
+			pressed: { outer_fill: hc.button, outer_border: hc.button, dot_fill: hc.button_text, dot_border: hc.highlight_text, label: hc.button_text },
+			disabled: { outer_fill: hc.window, outer_border: hc.gray_text, dot_fill: hc.gray_text, dot_border: hc.gray_text, label: hc.gray_text },
+		},
+		header: hc.button_text,
+		header_disabled: hc.gray_text,
+	}
+
 	# Badge HC (`badge.md` §4): default highlight/highlightText; severity windowText with contrast-checked highlightText/window text.
 	badge_sev_text = if (FluentTokens.contrast_ratio(hc.highlight_text, hc.window_text) >= 4.5) hc.highlight_text else hc.window
 	badge_sev : FluentTokens.BadgeToneTokens
@@ -553,6 +695,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			subtle: std_btn,
 			critical: acc_btn,
 		},
+		inline_button: hc_inline_btn,
 		field: {
 			rest: field_rest,
 			hover: field_hover,
@@ -562,6 +705,9 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			label_text: hc.button_text,
 			error_text: hc.window_text,
 		},
+		checkbox: hc_checkbox,
+		toggle_switch: hc_toggle_switch,
+		radio: hc_radio,
 		# Slider HC (`range-slider.md` §4): 2 DIP buttonText rail, highlight track, buttonText outer/rest thumb, highlight hover, hotlight pressed.
 		slider: {
 			track: hc.button_text,
@@ -657,6 +803,10 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 	control_strong_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x8B) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x72)
 	control_strong_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x3F) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x51)
 	control_solid_default = if (dark) SystemFacts.rgb(0x45, 0x45, 0x45) else SystemFacts.rgb(0xFF, 0xFF, 0xFF)
+	control_alt_secondary = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x19) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x06)
+	control_alt_tertiary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0B) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
+	control_alt_quaternary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x12) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x18)
+	control_alt_disabled = transparent_white
 
 	subtle_secondary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0F) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x09)
 	subtle_tertiary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0A) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x06)
@@ -666,6 +816,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 	stroke_on_accent_default = SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x14)
 	stroke_on_accent_secondary = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x23) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x66)
 	stroke_control_strong_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x8B) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x72)
+	stroke_control_strong_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x28) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x37)
 	stroke_card_default = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x19) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
 	stroke_divider_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x15) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
 	focus_outer = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xFF) else SystemFacts.rgba(0x00, 0x00, 0x00, 0xE4)
@@ -831,6 +982,71 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		error_text: system_critical,
 	}
 
+	# SearchBox / TextField inline Delete & Query button tokens (`search-box.md` §2).
+	inline_button : FluentTokens.ButtonVariantTokens
+	inline_button = {
+		rest: { fill: transparent_white, border: transparent, bottom_border: transparent, text: text_secondary },
+		hover: { fill: subtle_secondary, border: transparent, bottom_border: transparent, text: text_secondary },
+		pressed: { fill: subtle_tertiary, border: transparent, bottom_border: transparent, text: text_tertiary },
+		disabled: { fill: transparent_white, border: transparent, bottom_border: transparent, text: text_disabled },
+	}
+
+	# CheckBox tokens (`checkbox.md` §2).
+	checkbox_checked : FluentTokens.CheckBoxVariantTokens
+	checkbox_checked = {
+		rest: { fill: accent_default, border: accent_default, glyph: text_on_accent_primary, label: text_primary },
+		hover: { fill: accent_secondary, border: accent_secondary, glyph: text_on_accent_primary, label: text_primary },
+		pressed: { fill: accent_tertiary, border: accent_tertiary, glyph: text_on_accent_secondary, label: text_primary },
+		disabled: { fill: accent_disabled, border: stroke_control_strong_disabled, glyph: text_on_accent_disabled, label: text_disabled },
+	}
+	checkbox : FluentTokens.CheckBoxTokens
+	checkbox = {
+		unchecked: {
+			rest: { fill: control_alt_secondary, border: stroke_control_strong_default, glyph: transparent, label: text_primary },
+			hover: { fill: control_alt_tertiary, border: stroke_control_strong_default, glyph: transparent, label: text_primary },
+			pressed: { fill: control_alt_quaternary, border: stroke_control_strong_disabled, glyph: transparent, label: text_primary },
+			disabled: { fill: control_alt_disabled, border: stroke_control_strong_disabled, glyph: transparent, label: text_disabled },
+		},
+		checked: checkbox_checked,
+		indeterminate: checkbox_checked,
+	}
+
+	# ToggleSwitch tokens (`toggle-switch.md` §2).
+	toggle_switch : FluentTokens.ToggleSwitchTokens
+	toggle_switch = {
+		off: {
+			rest: { track_fill: control_alt_secondary, track_border: stroke_control_strong_default, knob: text_secondary, label: text_primary },
+			hover: { track_fill: control_alt_tertiary, track_border: stroke_control_strong_default, knob: text_secondary, label: text_primary },
+			pressed: { track_fill: control_alt_quaternary, track_border: stroke_control_strong_default, knob: text_secondary, label: text_primary },
+			disabled: { track_fill: control_alt_disabled, track_border: stroke_control_strong_disabled, knob: text_disabled, label: text_disabled },
+		},
+		on: {
+			rest: { track_fill: accent_default, track_border: accent_default, knob: text_on_accent_primary, label: text_primary },
+			hover: { track_fill: accent_secondary, track_border: accent_secondary, knob: text_on_accent_primary, label: text_primary },
+			pressed: { track_fill: accent_tertiary, track_border: accent_tertiary, knob: text_on_accent_primary, label: text_primary },
+			disabled: { track_fill: accent_disabled, track_border: accent_disabled, knob: text_on_accent_disabled, label: text_disabled },
+		},
+	}
+
+	# RadioButton / RadioButtons tokens (`radio-group.md` §2).
+	radio : FluentTokens.RadioTokens
+	radio = {
+		unchecked: {
+			rest: { outer_fill: control_alt_secondary, outer_border: stroke_control_strong_default, dot_fill: transparent, dot_border: transparent, label: text_primary },
+			hover: { outer_fill: control_alt_tertiary, outer_border: stroke_control_strong_default, dot_fill: transparent, dot_border: transparent, label: text_primary },
+			pressed: { outer_fill: control_alt_quaternary, outer_border: stroke_control_strong_disabled, dot_fill: text_on_accent_primary, dot_border: transparent, label: text_primary },
+			disabled: { outer_fill: control_alt_disabled, outer_border: stroke_control_strong_disabled, dot_fill: transparent, dot_border: transparent, label: text_disabled },
+		},
+		checked: {
+			rest: { outer_fill: accent_default, outer_border: accent_default, dot_fill: text_on_accent_primary, dot_border: stroke_control_secondary, label: text_primary },
+			hover: { outer_fill: accent_secondary, outer_border: accent_secondary, dot_fill: text_on_accent_primary, dot_border: stroke_control_secondary, label: text_primary },
+			pressed: { outer_fill: accent_tertiary, outer_border: accent_tertiary, dot_fill: text_on_accent_primary, dot_border: stroke_control_secondary, label: text_primary },
+			disabled: { outer_fill: accent_disabled, outer_border: accent_disabled, dot_fill: text_on_accent_primary, dot_border: stroke_control_default, label: text_disabled },
+		},
+		header: text_primary,
+		header_disabled: text_disabled,
+	}
+
 	# Slider tokens (`range-slider.md` §2).
 	slider : FluentTokens.SliderTokens
 	slider = {
@@ -933,7 +1149,11 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		focus_inner,
 		info_bar,
 		button,
+		inline_button,
 		field,
+		checkbox,
+		toggle_switch,
+		radio,
 		slider,
 		expander,
 		link,
@@ -1017,6 +1237,24 @@ expect {
 		and fmt(l.badge.accent.fill) == "#005FB8FF"
 		and fmt(l.badge.primary.fill) == "#0078D4FF"
 		and fmt(l.badge.secondary.fill) == "#8A8A8AFF"
+		and fmt(l.checkbox.unchecked.rest.fill) == "#00000006"
+		and fmt(l.checkbox.unchecked.rest.border) == "#00000072"
+		and fmt(l.checkbox.unchecked.hover.fill) == "#0000000F"
+		and fmt(l.checkbox.unchecked.pressed.fill) == "#00000018"
+		and fmt(l.checkbox.unchecked.disabled.border) == "#00000037"
+		and fmt(l.checkbox.checked.rest.fill) == "#005FB8FF"
+		and fmt(l.checkbox.checked.rest.glyph) == "#FFFFFFFF"
+		and fmt(l.checkbox.checked.pressed.glyph) == "#FFFFFFB3"
+		and fmt(l.toggle_switch.off.rest.track_fill) == "#00000006"
+		and fmt(l.toggle_switch.off.rest.knob) == "#0000009E"
+		and fmt(l.toggle_switch.on.rest.track_fill) == "#005FB8FF"
+		and fmt(l.toggle_switch.on.rest.knob) == "#FFFFFFFF"
+		and fmt(l.radio.unchecked.rest.outer_fill) == "#00000006"
+		and fmt(l.radio.unchecked.rest.outer_border) == "#00000072"
+		and fmt(l.radio.checked.rest.outer_fill) == "#005FB8FF"
+		and fmt(l.radio.checked.rest.dot_fill) == "#FFFFFFFF"
+		and fmt(l.inline_button.hover.fill) == "#00000009"
+		and fmt(l.inline_button.pressed.text) == "#00000072"
 }
 
 ## Exact #RRGGBBAA Dark tokens match docs/design/fluent/tokens.json 1:1.
@@ -1067,6 +1305,24 @@ expect {
 		and fmt(d.badge.accent.fill) == "#60CDFFFF"
 		and fmt(d.badge.accent.text) == "#000000FF"
 		and fmt(d.badge.secondary.fill) == "#9D9D9DFF"
+		and fmt(d.checkbox.unchecked.rest.fill) == "#00000019"
+		and fmt(d.checkbox.unchecked.rest.border) == "#FFFFFF8B"
+		and fmt(d.checkbox.unchecked.hover.fill) == "#FFFFFF0B"
+		and fmt(d.checkbox.unchecked.pressed.fill) == "#FFFFFF12"
+		and fmt(d.checkbox.unchecked.disabled.border) == "#FFFFFF28"
+		and fmt(d.checkbox.checked.rest.fill) == "#60CDFFFF"
+		and fmt(d.checkbox.checked.rest.glyph) == "#000000FF"
+		and fmt(d.checkbox.checked.pressed.glyph) == "#00000080"
+		and fmt(d.toggle_switch.off.rest.track_fill) == "#00000019"
+		and fmt(d.toggle_switch.off.rest.knob) == "#FFFFFFC5"
+		and fmt(d.toggle_switch.on.rest.track_fill) == "#60CDFFFF"
+		and fmt(d.toggle_switch.on.rest.knob) == "#000000FF"
+		and fmt(d.radio.unchecked.rest.outer_fill) == "#00000019"
+		and fmt(d.radio.unchecked.rest.outer_border) == "#FFFFFF8B"
+		and fmt(d.radio.checked.rest.outer_fill) == "#60CDFFFF"
+		and fmt(d.radio.checked.rest.dot_fill) == "#000000FF"
+		and fmt(d.inline_button.hover.fill) == "#FFFFFF0F"
+		and fmt(d.inline_button.pressed.text) == "#FFFFFF87"
 }
 
 ## Light, Dark, and adversarial custom-accent tokens satisfy WCAG AA contrast invariants via composited contrast_on.
@@ -1190,6 +1446,40 @@ expect {
 		and t.badge.accent.fill == aquatic.highlight
 		and t.badge.accent.text == aquatic.highlight_text
 		and t.badge.positive.fill == aquatic.window_text
+		and t.checkbox.unchecked.rest.fill == aquatic.button
+		and t.checkbox.unchecked.rest.border == aquatic.button_text
+		and t.checkbox.unchecked.hover.fill == aquatic.highlight_text
+		and t.checkbox.unchecked.hover.border == aquatic.highlight
+		and t.checkbox.checked.rest.fill == aquatic.highlight
+		and t.checkbox.checked.rest.glyph == aquatic.highlight_text
+		and t.checkbox.checked.hover.fill == aquatic.button_text
+		and t.checkbox.checked.hover.glyph == aquatic.button
+		and t.checkbox.indeterminate.rest.label == aquatic.window_text
+		and t.checkbox.indeterminate.hover.fill == aquatic.highlight_text
+		and t.checkbox.indeterminate.hover.glyph == aquatic.highlight
+		and t.toggle_switch.off.rest.track_fill == aquatic.button
+		and t.toggle_switch.off.rest.track_border == aquatic.button_text
+		and t.toggle_switch.off.rest.knob == aquatic.button_text
+		and t.toggle_switch.off.hover.track_fill == aquatic.highlight_text
+		and t.toggle_switch.off.hover.knob == aquatic.highlight
+		and t.toggle_switch.on.rest.track_fill == aquatic.highlight
+		and t.toggle_switch.on.rest.knob == aquatic.highlight_text
+		and t.toggle_switch.on.hover.track_fill == aquatic.button
+		and t.toggle_switch.on.hover.knob == aquatic.button_text
+		and t.radio.unchecked.rest.outer_fill == aquatic.button
+		and t.radio.unchecked.rest.outer_border == aquatic.button_text
+		and t.radio.unchecked.pressed.dot_fill == aquatic.highlight
+		and t.radio.checked.rest.outer_fill == aquatic.highlight_text
+		and t.radio.checked.rest.outer_border == aquatic.highlight
+		and t.radio.checked.rest.dot_fill == aquatic.highlight
+		and t.radio.checked.hover.outer_fill == aquatic.button
+		and t.radio.checked.hover.dot_fill == aquatic.button_text
+		and t.radio.header == aquatic.button_text
+		and t.radio.header_disabled == aquatic.gray_text
+		and t.inline_button.rest.text == aquatic.button_text
+		and t.inline_button.hover.text == aquatic.highlight
+		and t.inline_button.pressed.fill == aquatic.highlight
+		and t.inline_button.pressed.text == aquatic.highlight_text
 }
 
 ## Motion durations and typography presets match docs/design/fluent/tokens.json.

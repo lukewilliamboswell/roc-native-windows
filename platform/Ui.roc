@@ -272,10 +272,14 @@ Ui := [].{
 
 	## A subtle 1px hairline separator drawn in the resolved palette divider color.
 	divider : DividerProps -> Elem(ctx)
-	divider = |props| Engine.element(
-		"ui-divider",
-		[Engine.attr("orientation", divider_orientation_word(props.orientation))],
-		[],
+	divider = |props| FluentControls.with_system_facts(
+		|facts, facts_attr| FluentControls.divider(
+			{
+				orientation: props.orientation,
+				extra_attrs: [facts_attr],
+			},
+			facts.map(FluentTokens.derive),
+		),
 	)
 
 	## Scrollable axis or axes of a `Ui.scroll_view`.
@@ -671,17 +675,18 @@ Ui := [].{
 
 	## A check box with a text label.
 	checkbox : Signal(ctx, Str), CheckboxProps(ctx) -> Elem(ctx)
-	checkbox = |title, props|
-		Engine.element(
-			"ui-checkbox",
-			[
-				Engine.attr_s("title", title),
-				Engine.attr_s("checked", props.checked.map(bool_word)),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.on_checked(props.on_change),
-			],
-			[],
-		)
+	checkbox = |title, props| FluentControls.with_system_facts_handler(
+		|facts, on_facts| FluentControls.checkbox(
+			title.lift(),
+			{
+				checked: props.checked.lift(),
+				on_change: props.on_change.lift(),
+				enabled: props.enabled.lift(),
+				on_system_facts: Handle(on_facts),
+			},
+			facts.map(FluentTokens.derive),
+		),
+	)
 
 	## A toggle switch sends its new on state as a Bool.
 	ToggleSwitchProps(ctx) := {
@@ -692,17 +697,18 @@ Ui := [].{
 
 	## An on/off switch with a text label. Assistive technology sees a check box.
 	toggle_switch : Signal(ctx, Str), ToggleSwitchProps(ctx) -> Elem(ctx)
-	toggle_switch = |title, props|
-		Engine.element(
-			"ui-toggle-switch",
-			[
-				Engine.attr_s("title", title),
-				Engine.attr_s("checked", props.checked.map(bool_word)),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.on_checked(props.on_change),
-			],
-			[],
-		)
+	toggle_switch = |title, props| FluentControls.with_system_facts_handler(
+		|facts, on_facts| FluentControls.toggle_switch(
+			title.lift(),
+			{
+				checked: props.checked.lift(),
+				on_change: props.on_change.lift(),
+				enabled: props.enabled.lift(),
+				on_system_facts: Handle(on_facts),
+			},
+			facts.map(FluentTokens.derive),
+		),
+	)
 
 	## The rendered state of an aggregate check box.
 	CheckState : [Unchecked, Checked, Mixed]
@@ -715,17 +721,18 @@ Ui := [].{
 
 	## An activation requests true from Unchecked or Mixed and false from Checked.
 	aggregate_checkbox : Signal(ctx, Str), AggregateCheckboxProps(ctx) -> Elem(ctx)
-	aggregate_checkbox = |title, props|
-		Engine.element(
-			"ui-aggregate-checkbox",
-			[
-				Engine.attr_s("title", title),
-				Engine.attr_s("check-state", props.state.map(check_word)),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.on_checked(props.on_change),
-			],
-			[],
-		)
+	aggregate_checkbox = |title, props| FluentControls.with_system_facts_handler(
+		|facts, on_facts| FluentControls.aggregate_checkbox(
+			title.lift(),
+			{
+				state: props.state.lift(),
+				on_change: props.on_change.lift(),
+				enabled: props.enabled.lift(),
+				on_system_facts: Handle(on_facts),
+			},
+			facts.map(FluentTokens.derive),
+		),
+	)
 
 	## A Gregorian calendar date in the inclusive range 1753-01-01 through 9999-12-31.
 	CivilDate := { year : U16, month : U8, day : U8 }.{
@@ -922,23 +929,23 @@ Ui := [].{
 		reference : Str ?? "",
 	}
 
-	## A horizontal native trackbar controlled by an integer signal.
+	## A horizontal Fluent 2 slider controlled by an integer signal.
 	slider : Signal(ctx, I32), SliderProps(ctx) -> Elem(ctx)
-	slider = |value, props|
-		Engine.element(
-			"ui-slider",
-			[
-				Engine.ref(props.reference),
-				Engine.attr_s("label", props.label),
-				Engine.attr("range-min", props.range.min.to_str()),
-				Engine.attr("range-max", props.range.max.to_str()),
-				Engine.attr("step", props.step.to_str()),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.attr_s("value", value.map(I32.to_str)),
-				Engine.on("change", props.on_change.from_payload_by(value, |current, payload| I32.from_str(payload) ?? current)),
-			],
-			[],
-		)
+	slider = |value, props| FluentControls.with_system_facts_handler(
+		|facts, on_facts| FluentControls.slider(
+			value.lift(),
+			{
+				label: props.label.lift(),
+				on_change: props.on_change.lift(),
+				range: props.range,
+				step: props.step,
+				enabled: props.enabled.lift(),
+				reference: props.reference,
+				on_system_facts: Handle(on_facts),
+			},
+			facts.map(FluentTokens.derive),
+		),
+	)
 
 	## Inclusive integer bounds for a dual-handle `Ui.range_slider`.
 	RangeValue := { low : I32, high : I32 }.{
@@ -1078,27 +1085,29 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 	}
 
-	## Select a required key from a group of native radio buttons. The
+	## Select a required key from a group of Fluent 2 radio buttons. The
 	## radios and their keys are fixed for the group's lifetime.
 	radio_group : RadioGroupProps(ctx), List(Radio(ctx)) -> Elem(ctx)
-	radio_group = |props, items|
-		Engine.element(
-			"ui-radio-group",
-			[
-				Engine.attr_s("label", props.label),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.attr_s("selected", props.selected),
-				Engine.on("change", props.on_select),
-			],
+	radio_group = |props, items| FluentControls.with_system_facts(
+		|facts, facts_attr| FluentControls.radio_group(
+			{
+				label: props.label.lift(),
+				selected: props.selected.lift(),
+				on_select: props.on_select.lift(),
+				enabled: props.enabled.lift(),
+				extra_attrs: [facts_attr],
+			},
 			fresh_map(
 				items,
-				|item| Engine.element(
-					"ui-choice",
-					[Engine.attr("key", item.key), Engine.attr_s("label", item.label), Engine.attr_s("enabled", item.enabled.map(bool_word))],
-					[],
-				),
+				|item| {
+					key: item.key,
+					label: item.label.lift(),
+					enabled: item.enabled.lift(),
+				},
 			),
-		)
+			facts.map(FluentTokens.derive),
+		),
+	)
 
 	## A keyed tree item with an optional icon before its label. The list
 	## order defines the order of siblings.
@@ -1839,22 +1848,28 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 	}
 
-	## A Fluent search field with leading magnifying-glass icon, trailing clear button, Escape-to-clear and Enter-to-submit.
+	## A Fluent search field with clear button, search button, Escape-to-clear and Enter-to-submit.
 	search_box : Signal(ctx, Str), SearchBoxProps(ctx) -> Elem(ctx)
-	search_box = |value, props| {
-		base = [
-			Engine.attr_s("value", value),
-			Engine.attr("placeholder", props.placeholder),
-			Engine.attr_s("label", props.label),
-			Engine.attr_s("enabled", props.enabled.map(bool_word)),
-			Engine.on("input", props.on_input),
-		]
-		attrs = match props.on_submit {
-			Ignore => base
-			Handle(handler) => base.append(Engine.on("submit", handler))
-		}
-		Engine.element("ui-search-box", attrs, [])
-	}
+	search_box = |value, props| FluentControls.with_system_facts_handler(
+		|facts, on_facts| {
+			on_submit = match props.on_submit {
+				Ignore => Ignore
+				Handle(handler) => Handle(handler.lift())
+			}
+			FluentControls.search_box(
+				value.lift(),
+				{
+					label: props.label.lift(),
+					placeholder: props.placeholder,
+					on_input: props.on_input.lift(),
+					on_submit,
+					enabled: props.enabled.lift(),
+					on_system_facts: Handle(on_facts),
+				},
+				facts.map(FluentTokens.derive),
+			)
+		},
+	)
 
 }
 
@@ -2142,13 +2157,6 @@ expect {
 
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
-
-check_word : Ui.CheckState -> Str
-check_word = |state| match state {
-	Unchecked => "false"
-	Checked => "true"
-	Mixed => "mixed"
-}
 
 selection_key : Ui.Selection -> Str
 selection_key = |selection| match selection {
