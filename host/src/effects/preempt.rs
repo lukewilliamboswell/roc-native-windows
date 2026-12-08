@@ -3813,16 +3813,19 @@ fn worker_thread_main(
                 Some((id, effect_id, is_fresh, fiber, run_ptr, stop_requested))
             } else {
                 // Check exit condition (§4.2): only exit when closed AND owning no live job fibers.
-                let owns_active_jobs = inner.jobs.values().any(|j| {
-                    j.owner_slot == Some(slot)
-                        && matches!(
-                            j.phase,
-                            JobPhase::Running
-                                | JobPhase::Paused
-                                | JobPhase::Parked
-                                | JobPhase::Waiting
-                        )
-                });
+                // Scanned only once the pool is closed: with thousands of
+                // waiting jobs, an idle check must not walk them all.
+                let owns_active_jobs = inner.closed
+                    && inner.jobs.values().any(|j| {
+                        j.owner_slot == Some(slot)
+                            && matches!(
+                                j.phase,
+                                JobPhase::Running
+                                    | JobPhase::Paused
+                                    | JobPhase::Parked
+                                    | JobPhase::Waiting
+                            )
+                    });
                 let has_upkeep = inner
                     .workers
                     .get(&slot)
