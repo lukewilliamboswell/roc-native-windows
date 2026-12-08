@@ -2684,7 +2684,7 @@ mod tests {
     }
 
     #[test]
-    fn capacity_counts_every_job_exactly_once_and_encodes_37_bytes() {
+    fn capacity_counts_every_job_exactly_once_and_encodes_41_bytes() {
         let now = Instant::now();
         let mut limits = Limits::for_threads(2);
         limits.max_admitted = 3;
@@ -2707,12 +2707,16 @@ mod tests {
         assert_eq!(cap.running, 1); // job 1
         assert_eq!(cap.waiting_cpu, 2); // job 3 (Paused) + job 4 (Queued CPU)
         assert_eq!(cap.waiting_memory, 1); // job 2 (Parked)
-        assert_eq!(cap.running + cap.waiting_cpu + cap.waiting_memory, 4);
+        assert_eq!(cap.waiting_io, 0);
+        assert_eq!(
+            cap.running + cap.waiting_cpu + cap.waiting_memory + cap.waiting_io,
+            4
+        );
         assert!(!cap.low_memory);
         s.check_invariants().unwrap();
 
         let encoded = cap.encode();
-        assert_eq!(encoded.len(), 37);
+        assert_eq!(encoded.len(), 41);
         assert_eq!(u64::from_le_bytes(encoded[0..8].try_into().unwrap()), 100);
         assert_eq!(u64::from_le_bytes(encoded[8..16].try_into().unwrap()), 90);
         assert_eq!(u64::from_le_bytes(encoded[16..24].try_into().unwrap()), 20);
@@ -2720,6 +2724,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(encoded[28..32].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(encoded[32..36].try_into().unwrap()), 1);
         assert_eq!(encoded[36], 0);
+        assert_eq!(u32::from_le_bytes(encoded[37..41].try_into().unwrap()), 0);
     }
 
     #[test]
