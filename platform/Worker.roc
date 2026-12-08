@@ -25,7 +25,8 @@ import engine.WireCodec
 ## only on files. A writable snapshot arrives as a read-only file. Keep its
 ## save target on the page and save the job's output from a result turn.
 ## A job cannot wait for a timer, an event or a network
-## response, and it reports nothing until it answers.
+## response, and it reports nothing until it answers, unless it is a
+## streaming task's (below).
 ##
 ## The page and each worker run the same compiled module, so both know the
 ## types of every task: inputs, outputs and errors cross as `Wire` payloads
@@ -72,6 +73,24 @@ import engine.WireCodec
 ## `memory_limit`, or the OS refusing memory, is `Lost(OutOfMemory)`.
 ## A job that is stopped, times out or fails leaves nothing the page can see:
 ## the files it was building go with it.
+##
+## A [StreamTask], made with `stream`, is a task whose `run!` answers a
+## builtin `Stream` of updates instead of one output. Its job pulls the
+## stream one item at a time and sends each update to the page as it comes;
+## the page sees every update as its own turn, in order, and then the end.
+## `run!` answering `Err` means the stream never started (`NotStarted`); an
+## item that is `Err` ends it part way (`Failed`), after the updates before
+## it. Updates are bytes only: an update that holds a file is a contract
+## error in the job. Each open stream holds one slot of the engine's
+## in-flight bound until it ends. The host buffers a few updates (eight, or
+## 4 MiB) the page has not read; past that the job waits in its next
+## update, holding no worker thread or admission slot, unless the task
+## keeps only the `Latest` update, in which case it never waits and a page
+## that falls behind skips to the newest. Disposing the site stops the job,
+## as for any task, and drops what it buffered. `stream_resource` shows a
+## stream: the newest update, how many came, and how it ended. Write
+## `Stream.map` with a lambda (`.map(|line| parse(line))`): it takes an
+## effectful function, and a named pure one is a type error.
 ##
 ## A [Preparation] is an optional shared step, from an input to a state that
 ## several of its tasks read; a worker may keep that state between jobs,
@@ -348,6 +367,182 @@ Worker := [].{
 		(Idle, Unanswered) => Unasked
 	}
 
+	# -- Streaming tasks ------------------------------------------------------
+
+	## What `stream` is told about a streaming task: as [TaskProps], but
+	## `run!` answers a builtin `Stream` of updates instead of one output,
+	## and `keep` says what the host buffers while the page has not read.
+	##
+	## - `run!`: `Ok(stream)` once the stream has started, or `Err(error)`
+	##   when it never did (the page sees `NotStarted(error)`). An item of
+	##   the stream that is `Err(error)` is a failure part way: the stream
+	##   ends there (`Failed(error)`), after the updates before it. One error
+	##   type serves both, so `.map(|line| parse(line))` needs no second
+	##   wrapping. Write `Stream.map` with a lambda, not a named pure
+	##   function: `Stream.map` takes an effectful function.
+	## - `keep`: `All` (the default) delivers every update in order; while
+	##   the page has not read eight of them (or 4 MiB), the job waits in
+	##   its next update, holding no worker thread. `Latest` keeps only the
+	##   newest update the page has not been handed: the job never waits,
+	##   and a page that falls behind skips to the newest.
+	## - `timeout`, `memory_expect` and `memory_limit` as for a task.
+	##   `Unlimited`, the default, is the usual timeout for a stream.
+	StreamProps(input, update, error) := {
+		name : Str,
+		run! : input => Try(Stream(Try(update, error)), error),
+		keep : [All, Latest] ?? All,
+		timeout : [Unlimited, Ms(U32)] ?? Unlimited,
+		memory_expect : [Auto, Mib(U32)] ?? Auto,
+		memory_limit : [Unlimited, Mib(U32)] ?? Unlimited,
+	}
+
+	## One frame of a stream as its site reads it: an update, or the end
+	## of a stream that ran out.
+	Frame(update) : [Update(update), Ended]
+
+	## Why a stream has no more updates, apart from running out:
+	## `NotStarted(error)` when `run!` answered `Err(error)`, so no update
+	## came; `Failed(error)` when an item of the stream was `Err(error)`,
+	## after the updates before it; or one of the platform's reasons, as for
+	## a task ([Error]). `TooDeep` and `NanKeys` also end a stream whose
+	## update could not be sent.
+	StreamError(error) : [NotStarted(error), Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
+
+	## A streaming task from `input` to updates of type `update`, failing
+	## with `error`. Make one with `stream`, register it once with
+	## `registration` (in `Program.with_workers`, beside tasks), and show it
+	## with `stream_resource`.
+	StreamTask(input, update, error) :: {
+		name : Str,
+		keep : [All, Latest],
+		timeout_ms : U32,
+		memory_expect_mib : U32,
+		memory_limit_mib : U32,
+		send : (input -> Try({ bytes : List(U8), handles : List(WorkerRuntime.Held) }, [TooDeep, NanKeys])),
+		receive_update : (List(U8) -> update),
+		receive : (List(U8), List(WorkerRuntime.Handle) -> StreamAnswer(error)),
+		entry! : (List(U8), List(WorkerRuntime.Handle) => List(U8)),
+	}.{
+
+		## The task's entry for `Program.with_workers`.
+		registration : StreamTask(input, update, error) -> WorkerRuntime.Registration
+		registration = |t| WorkerRuntime.registration(t.name, t.entry!)
+
+		## The task's name, as the props record gave it.
+		name : StreamTask(input, update, error) -> Str
+		name = |t| t.name
+
+		## Ask for a stream on `input`. Every frame reaches the site's
+		## reaction, one turn each: each update in order, then the end.
+		## Disposing the site stops the job.
+		ask : StreamTask(input, update, error), input -> Engine.Ask(Frame(update), StreamError(error))
+		ask = |t, input| Engine.ask_of(t, input)
+
+		## The raw request of a stream on `input`, for the asker protocol and
+		## pure tests: a subscription that holds one slot of the engine's
+		## in-flight bound until the stream ends or its site is disposed.
+		request : StreamTask(input, update, error), input -> Engine.Request
+		request = |t, input| {
+			props = |bytes, handles, refusal| { task: t.name, input: bytes, handles, timeout_ms: t.timeout_ms, on_dispose: Stop, on_cancel: Stop, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal }
+			match (t.send)(input) {
+				Ok({ bytes, handles }) => WorkerRuntime.stream_request(props(bytes, handles, None), t.keep)
+				Err(why) => WorkerRuntime.stream_request(props([], [], refusal_of(why)), t.keep)
+			}
+		}
+
+		## Read one frame of a stream through the task's declared protocol.
+		result : StreamTask(input, update, error), Engine.Result -> Try(Frame(update), StreamError(error))
+		result = |t, res| frame_of(WorkerRuntime.stream_outcome(res), t.receive_update, t.receive)
+	}
+
+	## The streaming task a props record describes:
+	##
+	## ```roc
+	## ticks = Worker.stream({
+	## 	name: "example.org/clock/ticks",
+	## 	run!: |count| {
+	## 		ticking = Stream.custom(0.U64, Ok(count), |n| if (n >= count) Err(NoMore) else Ok((Ok(n), n + 1)))
+	## 		# A lambda, not a named function: `map` takes an effectful one.
+	## 		Ok(ticking.map(|tick| labelled(tick)))
+	## 	},
+	## })
+	## ```
+	##
+	## A job runs `run!` on its input and then pulls the stream it answers
+	## one item at a time, inside the job, sending each update to the page
+	## as it comes. The stream running out ends the job. The input, the
+	## updates and the error must be `Wire.Sendable`; an update carries no
+	## files (one that holds a file is a contract error in the job).
+	stream : StreamProps(input, update, error) -> StreamTask(input, update, error)
+		where [input.Wire.Sendable, update.Wire.Sendable, error.Wire.Sendable]
+	stream = |props| {
+		{ name, run!, keep, timeout, memory_expect, memory_limit } = props
+		(memory_expect_mib, memory_limit_mib) = checked_memory_mib(memory_expect, memory_limit)
+		{
+			name,
+			keep,
+			timeout_ms: timeout_ms_of(timeout),
+			memory_expect_mib,
+			memory_limit_mib,
+			send: |input| sent(name, input),
+			receive_update: |bytes| received_update(name, bytes),
+			receive: |bytes, handles| received_end(name, bytes, handles),
+			entry!: |bytes, handles| streamed!(name, run!(held_input(name, bytes, handles))),
+		}
+	}
+
+	## How a stream stands, for a view: the newest update the site saw
+	## (`Err(NoUpdate)` before the first), how many it saw, and the
+	## stream's `state`: `Unasked`, `Open` while it may send more,
+	## `Ended` when it ran out, or why it stopped ([StreamError]). The
+	## newest update stays after the stream ends or fails.
+	Streaming(update, error) : {
+		latest : Try(update, [NoUpdate]),
+		updates : U64,
+		state : [Unasked, Open, Ended, NotStarted(error), Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)],
+	}
+
+	## `stream_resource(task, input, body)` follows a stream as `input`
+	## changes: the streaming counterpart of `resource` and `status`. It
+	## gives `body` a signal holding a [Streaming] record, updated one turn
+	## per update.
+	##
+	## The stream for the first input starts at mount. When `input` changes
+	## to an unequal value, the old stream's job is stopped and a stream for
+	## the new value starts in the same turn, from no updates. Disposing the
+	## site stops its job: that is the whole of unsubscribing.
+	stream_resource : StreamTask(input, update, error), Signal(ctx, input), (Signal(In(ctx, Streaming(update, error)), Streaming(update, error)) -> Elem(In(ctx, Streaming(update, error)))) -> Elem(ctx)
+		where [input.is_eq : input, input -> Bool, update.is_eq : update, update -> Bool, error.is_eq : error, error -> Bool]
+	stream_resource = |streaming, input, body| Engine.resource(
+		input,
+		{
+			init: not_streaming({}),
+			pending: |_, _| opened({}),
+			plan: |value| [streaming.ask(value)],
+			resolve: |state, _, frame| followed(state, frame),
+		},
+		body,
+	)
+
+	## Like `stream_resource`, for an input that is sometimes not a
+	## question: `Run(i)` starts a stream on `i`, and `Skip` stops any stream
+	## and clears the record to `Unasked`.
+	stream_resource_when : StreamTask(input, update, error), Signal(ctx, [Run(input), Skip]), (Signal(In(ctx, Streaming(update, error)), Streaming(update, error)) -> Elem(In(ctx, Streaming(update, error)))) -> Elem(ctx)
+		where [input.is_eq : input, input -> Bool, update.is_eq : update, update -> Bool, error.is_eq : error, error -> Bool]
+	stream_resource_when = |streaming, input, body| Engine.resource(
+		input,
+		{
+			init: not_streaming({}),
+			pending: |_, value| if (value == Skip) not_streaming({}) else opened({}),
+			plan: |value| match value {
+				Run(i) => [streaming.ask(i)]
+				Skip => []
+			},
+			resolve: |state, _, frame| followed(state, frame),
+		},
+		body,
+	)
+
 	# -- Preparations ---------------------------------------------------------
 
 	## What `preparation` is told about a preparation: its `name`, namespaced
@@ -581,6 +776,105 @@ encoded_answer = |name, value, flag| match Wire.encode_with_handles(name, value)
 	Ok({ bytes, handles }) => WorkerRuntime.task_answer(name, bytes.append(flag), handles)
 	Err(TooDeep) => WorkerRuntime.task_answer(name, [2], [])
 	Err(NanKeys) => WorkerRuntime.task_answer(name, [4], [])
+}
+
+## How a streaming job ended, as the page reads its answer: it ran out
+## (`Done`), an item was `Err(error)` (`Broke`), `run!` answered
+## `Err(error)` (`NotStarted`), or its answer could not be sent.
+StreamAnswer(error) : [Done, Broke(error), NotStarted(error), EndTooDeep, EndNanKeys, EndTooManyFiles]
+
+## One frame of a stream, read with the task's own decoders.
+frame_of : WorkerRuntime.StreamOutcome, (List(U8) -> update), (List(U8), List(WorkerRuntime.Handle) -> StreamAnswer(error)) -> Try(Worker.Frame(update), Worker.StreamError(error))
+frame_of = |outcome, receive_update, receive| match outcome {
+	Update(bytes) => Ok(Update(receive_update(bytes)))
+	End(Reply({ output, handles })) =>
+		match receive(output, WorkerRuntime.on_page(handles)) {
+			Done => Ok(Ended)
+			Broke(error) => Err(Failed(error))
+			NotStarted(error) => Err(NotStarted(error))
+			EndTooDeep => Err(TooDeep)
+			EndNanKeys => Err(NanKeys)
+			EndTooManyFiles => Err(TooManyFiles)
+		}
+	End(Timeout) => Err(Timeout)
+	End(Refused) => Err(Refused)
+	End(TooDeep) => Err(TooDeep)
+	End(NanKeys) => Err(NanKeys)
+	End(Lost(fault)) => Err(Lost(fault))
+}
+
+## A streaming job: pull the stream `run!` answered, sending each update,
+## then answer how it ended. The answer is a task's (a flag byte after the
+## error's bytes), with flag 5 for an item's error and an empty `Ok` for
+## a stream that ran out.
+streamed! : Str, Try(Stream(Try(update, error)), error) => List(U8) where [update.Wire.Sendable, error.Wire.Sendable]
+streamed! = |name, started| match started {
+	Err(error) => encoded_answer(name, error, 1)
+	Ok(updates) =>
+		match WorkerRuntime.pump!(name, updates, |update| sent_update(name, update)) {
+			Ok({}) => WorkerRuntime.task_answer(name, [0], [])
+			Err(Item(error)) => encoded_answer(name, error, 5)
+			Err(Unsent(TooDeep)) => WorkerRuntime.task_answer(name, [2], [])
+			Err(Unsent(NanKeys)) => WorkerRuntime.task_answer(name, [4], [])
+		}
+}
+
+## A streaming job's answer as the page reads it.
+received_end : Str, List(U8), List(WorkerRuntime.Handle) -> StreamAnswer(error) where [error.Wire.Sendable]
+received_end = |name, bytes, handles| {
+	body = bytes.drop_last(1)
+	failed = |flag| match Wire.decode_with_held(body, handles) {
+		Ok(error) => if (flag == 1) NotStarted(error) else Broke(error)
+		Err(_) => crash "contract: streaming task \"${name}\" answered with bytes that are not its error type"
+	}
+	match bytes.last() {
+		Ok(0) if body.is_empty() => Done
+		Ok(1) => failed(1)
+		Ok(5) => failed(5)
+		Ok(2) if body.is_empty() => EndTooDeep
+		Ok(3) if body.is_empty() => EndTooManyFiles
+		Ok(4) if body.is_empty() => EndNanKeys
+		_ => crash "contract: streaming task \"${name}\" answered without saying how it ended"
+	}
+}
+
+## An update's bytes, or why it cannot be sent: nested past the payload
+## bound, or holding two NaN keys in a dictionary. An update that holds a
+## file is the app's contract error: updates carry bytes only.
+sent_update : Str, update -> Try(List(U8), [TooDeep, NanKeys]) where [update.Wire.Sendable]
+sent_update = |name, update| match Wire.encode_with_handles(name, update) {
+	Ok({ bytes, handles: [] }) => Ok(bytes)
+	Ok(_) => crash "contract: streaming task \"${name}\" sent an update holding a file; updates carry no files"
+	Err(why) => Err(why)
+}
+
+## An update as the page reads it.
+received_update : Str, List(U8) -> update where [update.Wire.Sendable]
+received_update = |name, bytes| match Wire.decode_with_held(bytes, []) {
+	Ok(update) => update
+	Err(_) => crash "contract: streaming task \"${name}\" sent bytes that are not its update type"
+}
+
+## A stream's record before it is asked for, and when asked afresh.
+not_streaming : {} -> Worker.Streaming(update, error)
+not_streaming = |{}| { latest: Err(NoUpdate), updates: 0, state: Unasked }
+
+opened : {} -> Worker.Streaming(update, error)
+opened = |{}| { latest: Err(NoUpdate), updates: 0, state: Open }
+
+## A stream's record after one more frame.
+followed : Worker.Streaming(update, error), Try(Worker.Frame(update), Worker.StreamError(error)) -> Worker.Streaming(update, error)
+followed = |state, frame| match frame {
+	Ok(Update(update)) => { latest: Ok(update), updates: state.updates + 1, state: Open }
+	Ok(Ended) => { ..state, state: Ended }
+	Err(NotStarted(error)) => { ..state, state: NotStarted(error) }
+	Err(Failed(error)) => { ..state, state: Failed(error) }
+	Err(Timeout) => { ..state, state: Timeout }
+	Err(Refused) => { ..state, state: Refused }
+	Err(TooDeep) => { ..state, state: TooDeep }
+	Err(NanKeys) => { ..state, state: NanKeys }
+	Err(TooManyFiles) => { ..state, state: TooManyFiles }
+	Err(Lost(fault)) => { ..state, state: Lost(fault) }
 }
 
 ## A job's answer as the page reads it: the task's output, its own error,
@@ -839,4 +1133,51 @@ expect {
 	receive : List(U8), List(WorkerRuntime.Handle) -> Answer(U64, Worker.Never)
 	receive = |bytes, handles| received("test/refused", bytes, handles)
 	answer_from(Refused, receive) == Err(Refused)
+}
+
+## The numbers below `n`, as a stream that never fails.
+counting : U64 -> Stream(Try(U64, Str))
+counting = |n| Stream.custom(0.U64, Ok(n), |at| if (at >= n) Err(NoMore) else Ok((Ok(at), at + 1)))
+
+## A streaming request is the same through ask and request, and says what
+## it keeps.
+expect {
+	all : Worker.StreamTask(U64, U64, Str)
+	all = Worker.stream({ name: "test/count", run!: |n| Ok(counting(n)) })
+	latest : Worker.StreamTask(U64, U64, Str)
+	latest = Worker.stream({ name: "test/count", run!: |n| Ok(counting(n)), keep: Latest })
+	all.ask(3).sent() == all.request(3) and all.request(3) != latest.request(3)
+}
+
+## Each frame reads as an update, or as how the stream ended.
+expect {
+	receive_update : List(U8) -> U64
+	receive_update = |bytes| received_update("test/frames", bytes)
+	receive : List(U8), List(WorkerRuntime.Handle) -> StreamAnswer(Str)
+	receive = |bytes, handles| received_end("test/frames", bytes, handles)
+	frame = |outcome| frame_of(outcome, receive_update, receive)
+	frames = [
+		frame(Update(WireCodec.encode(7.U64))),
+		frame(End(Reply({ output: [0], handles: [] }))),
+		frame(End(Reply({ output: WireCodec.encode("broke").append(5), handles: [] }))),
+		frame(End(Reply({ output: WireCodec.encode("never").append(1), handles: [] }))),
+		frame(End(Reply({ output: [2], handles: [] }))),
+		frame(End(Timeout)),
+		frame(End(Refused)),
+	]
+	frames == [Ok(Update(7)), Ok(Ended), Err(Failed("broke")), Err(NotStarted("never")), Err(TooDeep), Err(Timeout), Err(Refused)]
+}
+
+## The streaming view counts updates, keeps the newest past the end, and
+## says how the stream ended.
+expect {
+	frames : List(Try(Worker.Frame(U64), Worker.StreamError(Str)))
+	frames = [Ok(Update(1)), Ok(Update(2)), Ok(Update(3)), Ok(Ended)]
+	ended = frames.fold(opened({}), |state, frame| followed(state, frame))
+	failed = followed(followed(opened({}), Ok(Update(1))), Err(Failed("broke")))
+	never = followed(opened({}), Err(NotStarted("no")))
+	ended == { latest: Ok(3), updates: 3, state: Ended }
+		and failed == { latest: Ok(1), updates: 1, state: Failed("broke") }
+		and never == { latest: Err(NoUpdate), updates: 0, state: NotStarted("no") }
+		and not_streaming({}).state == Unasked
 }

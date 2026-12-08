@@ -6,7 +6,7 @@ import pf.Ui
 import pf.Win
 import pf.Worker
 
-main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration(), run.registration()])
+main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration(), run.registration(), ticks.registration()])
 
 native = Win.Features.use([Win.Features.workers, Win.Features.cmd])
 
@@ -86,6 +86,50 @@ count = Worker.task({
 	run!: |{}| Ok("Counted"),
 })
 
+## A streaming task: `wanted` updates, paced by sleeps, then the end. The
+## fourth tick is an item error, so asking for more fails part way, and
+## asking for none never starts.
+ticks : Worker.StreamTask(U64, U64, Str)
+ticks = Worker.stream({
+	name: "roc-native-windows.test/native-input/ticks",
+	run!: |wanted| {
+		if wanted == 0 {
+			return Err("no ticks asked for")
+		}
+		paced = Stream.custom(
+			0.U64,
+			Ok(wanted),
+			|n| if (n >= wanted) Err(NoMore) else {
+				_ = System.sleep!(100)
+				Ok((n + 1, n + 1))
+			},
+		)
+		# A lambda, not a named function: `Stream.map` takes an effectful one.
+		Ok(paced.map(|n| checked(n)))
+	},
+})
+
+checked : U64 -> Try(U64, Str)
+checked = |n| if (n == 4) Err("broke at 4") else Ok(n)
+
+## A stream's view as text.
+ticking : Worker.Streaming(U64, Str) -> Str
+ticking = |stream| {
+	latest = match stream.latest {
+		Ok(n) => "Tick ${n.to_str()}"
+		Err(NoUpdate) => "No tick"
+	}
+	state = match stream.state {
+		Unasked => "unasked"
+		Open => "open"
+		Ended => "ended"
+		NotStarted(why) => "not started: ${why}"
+		Failed(why) => "failed: ${why}"
+		_ => "stopped"
+	}
+	"${latest} after ${stream.updates.to_str()} updates, ${state}"
+}
+
 hex : List(U8) -> Str
 hex = |bytes| {
 	digits = "0123456789abcdef".to_utf8()
@@ -105,6 +149,7 @@ store = Engine.store(
 		napping: Engine.cell(Bool.False),
 		counting: Engine.cell(Bool.False),
 		commanding: Engine.cell(Bool.False),
+		ticks_asked: Engine.cell(NotAsked),
 	}.Engine.Cells,
 )
 
@@ -150,6 +195,19 @@ view = || {
 					run,
 					cells.commanding.signal().map(|on| if (on) Run({}) else Skip),
 					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not run")),
+				),
+				Ui.button("Tick 3", { on_press: Engine.handle(|_| [cells.ticks_asked.set(Asked(3))]) }),
+				Ui.button("Tick 5", { on_press: Engine.handle(|_| [cells.ticks_asked.set(Asked(5))]) }),
+				Ui.button("Tick 0", { on_press: Engine.handle(|_| [cells.ticks_asked.set(Asked(0))]) }),
+				Worker.stream_resource_when(
+					ticks,
+					cells.ticks_asked.signal().map(
+						|asked| match asked {
+							Asked(n) => Run(n)
+							NotAsked => Skip
+						},
+					),
+					|stream| Ui.text(stream.map(|s| ticking(s))),
 				),
 				Ui.button("Open modal", { on_press: Engine.handle(|_| [cells.open.set(Bool.True)]) }),
 				Engine.each(cells.row.signal().map(|row| [row]), U64.to_str, |_| pointer_view()),

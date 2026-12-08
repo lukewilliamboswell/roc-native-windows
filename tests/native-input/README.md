@@ -11,6 +11,10 @@ a sleeping task and another on one worker thread and checks that the
 second answers while the first sleeps. A sixth runs `cmd.exe` from a
 task with `Win.Cmd`, to its end and then line by line, with
 `(live-effects cmd)`, and checks that without it a run is unavailable.
+Two more follow a streaming task:
+its three paced updates arrive one turn each, in order, before the end;
+a stream that fails part way keeps the updates before the failure; and one
+whose `run!` fails shows that it never started.
 
 From the repository root, prepare the host with `blueprint run bundle`. Then
 run the fixture from its app directory on a Windows desktop.

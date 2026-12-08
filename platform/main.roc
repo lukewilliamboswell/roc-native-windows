@@ -37,6 +37,7 @@ platform ""
 		"roc_job_clock_monotonic": JobInputHost.monotonic!,
 		"roc_job_clock_now": JobInputHost.now!,
 		"roc_job_random_bytes": JobInputHost.random!,
+		"roc_stream_emit": StreamHost.emit!,
 		"roc_task_append": Hosted.append!,
 		"roc_task_append_file": Hosted.append_file!,
 		"roc_task_finish": Hosted.finish!,
@@ -74,6 +75,7 @@ import Hosted
 import JobInputHost
 import Layout
 import ProgramCore
+import StreamHost
 import System
 import Ui
 import WaitHost

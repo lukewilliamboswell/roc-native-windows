@@ -3,6 +3,7 @@ import engine.EngineHost
 import FileInternal
 import HandleWire
 import ServiceWire
+import StreamHost
 
 ## Windows worker registration and the adapters at the UI and worker
 ## boundaries. It preserves the prepared state's one opaque box. Requests
@@ -236,16 +237,89 @@ WorkerRuntime := [].{
 		EngineHost.service_request({ kind: WorkerRuntime.service_kind, payload, handles: if (local_refusal == None) props.handles.map(|h| h.handle) else [], policy, local_refusal })
 	}
 
-	## Service framing gives this adapter the name first. Construction
-	## checks it against the current Web program's task catalogue before
-	## the engine publishes an effect.
+	## Service framing gives this adapter the name first (after a streaming
+	## request's keep byte). Construction checks it against the current Web
+	## program's task catalogue before the engine publishes an effect.
 	check : List(Str), U16, List(U8) -> Try({}, Str)
 	check = |names, kind, payload| {
-		if kind != WorkerRuntime.service_kind {
-			return Ok({})
-		}
-		(name, _) = read_text(payload, 0)?
+		at = if (kind == WorkerRuntime.service_kind) 0 else if (kind == WorkerRuntime.stream_kind) 1 else return Ok({})
+		(name, _) = read_text(payload, at)?
 		if (names.contains(name)) Ok({}) else Err("worker task ${Str.inspect(name)} is not registered; add its registration to with_workers")
+	}
+
+	# -- Streaming tasks ------------------------------------------------------
+
+	## The streaming worker request kind (`docs/internal/allocations.adoc`,
+	## R's service kinds 184-191): a keep byte, then a worker request.
+	stream_kind : U16
+	stream_kind = 184
+
+	## Result tag of one update of a streaming task: a frame that is not
+	## final, whose payload is the update's bytes. The stream's end is the
+	## job's ordinary answer, after every update.
+	update_answer : U16
+	update_answer = 192
+
+	## Frame a streaming worker request: a subscription, so every update
+	## reaches the site, which disposing stops (`dispose: Cancel`; a kept
+	## subscription would be adopted by an ancestor and go on delivering).
+	## `keep` says what the host buffers while the page has not read:
+	## `All` updates, the producer waiting while the buffer is full, or the
+	## `Latest` only, the producer never waiting.
+	stream_request : RequestProps, [All, Latest] -> Engine.Request
+	stream_request = |props, keep| {
+		local_refusal = match props.refusal {
+			None if props.handles.len() > WorkerRuntime.message_handle_limit => Refused([3])
+			None => None
+			TooDeep => Refused([1])
+			NanKeys => Refused([2])
+		}
+		keep_byte : U8
+		keep_byte = if (keep == Latest) 1 else 0
+		payload = if (local_refusal == None) [keep_byte].concat(request_payload(props)) else ServiceWire.put_str([keep_byte], props.task)
+		policy : EngineHost.ServicePolicy
+		policy = { dispose: Cancel, supersede: Cancel, keep_current: Forbid, delivery: Subscription, exclusive: 0 }
+		EngineHost.service_request({ kind: WorkerRuntime.stream_kind, payload, handles: if (local_refusal == None) props.handles.map(|h| h.handle) else [], policy, local_refusal })
+	}
+
+	## One frame of a streaming request: an update's bytes, or the job's
+	## end as a worker completion.
+	StreamOutcome : [Update(List(U8)), End(Outcome)]
+
+	## Strictly interpret a frame of a streaming request.
+	stream_outcome : Engine.Result -> StreamOutcome
+	stream_outcome = |raw| match EngineHost.service_outcome(raw) {
+		Ok(Answered({ tag, payload, handles: [] })) if tag == WorkerRuntime.update_answer => Update(payload)
+		Ok(service) => End(outcome_of(service))
+		Err(_) => crash "contract: Worker.result was given a result that is not from a worker request"
+	}
+
+	## For the worker adapter: a streaming task's pull loop, inside the job.
+	## It takes one item of `stream` at a time and hands each update's
+	## bytes, from `encode`, to the host, which queues it for the page; when
+	## the page has not read enough of the earlier ones, the host call waits.
+	## It answers `Ok` when the stream ends, `Err(Item(error))` at the first
+	## item that is an `Err`, without pulling further, and `Err(Unsent(why))`
+	## when `encode` refuses an update.
+	pump! : Str, Stream(Try(update, error)), (update -> Try(List(U8), why)) => Try({}, [Item(error), Unsent(why)])
+	pump! = |name, stream, encode| {
+		var $rest = stream
+		while Bool.True {
+			match Stream.next!($rest) {
+				Done => return Ok({})
+				Skip({ rest }) => {
+					$rest = rest
+				}
+				One({ item: Ok(update), rest }) => {
+					match encode(update) {
+						Ok(bytes) => emitted!(name, bytes)
+						Err(why) => return Err(Unsent(why))
+					}
+					$rest = rest
+				}
+				One({ item: Err(error), rest: _ }) => return Err(Item(error))
+			}
+		}
 	}
 
 	## A worker completion, with the handles its answer gave the page, or
@@ -274,6 +348,19 @@ outcome_of = |service| match service {
 		Reply(complete)
 	}
 	_ => crash "contract: Worker.result was given a result that is not from a worker request"
+}
+
+## Queue one update with the host. A refusal is a contract violation.
+emitted! : Str, List(U8) => {}
+emitted! = |name, bytes| match StreamHost.emit!(bytes) {
+	[] => {}
+	[145, a, b, c, d] => {
+		bound = a.to_u64() + b.to_u64().shl_wrap(8) + c.to_u64().shl_wrap(16) + d.to_u64().shl_wrap(24)
+		crash "contract: streaming task \"${name}\" sent an update of ${bytes.len().to_str()} bytes, past the bound of ${bound.to_str()} bytes"
+	}
+	[144] => crash "internal: streaming task \"${name}\" emitted from a job that is not a stream's"
+	[254] => crash "contract: streaming task \"${name}\" emitted outside a worker task"
+	_ => crash "internal: streaming task \"${name}\" got an unknown answer from the host"
 }
 
 ## A plain task cannot be called as a preparation.
