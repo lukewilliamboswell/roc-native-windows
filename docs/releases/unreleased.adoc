@@ -99,7 +99,7 @@ A `Process` also has `write!`, `close_input!`, `wait!` and `kill!`.
 ends, and when the app closes, together with every program it started.
 See "Run other programs" in the app guide, which also explains when a
 program that is read through only one stream can stall.
-* The new Cmd example (`examples/cmd`) runs a bundled tool and shows its
+* The new Programs example (`examples/programs`) runs a bundled tool and shows its
 output as it arrives, with a Stop button and the exit code. It also runs
 a bundled PowerShell script, and `certutil` on a file the user picks. Its
 specs run all three on recorded process fixtures.

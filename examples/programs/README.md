@@ -21,7 +21,7 @@ roc windows.roc -- test
 roc windows.roc -- package --target x64mingw --format zip
 ```
 
-From the platform checkout, substitute `../../cli/windows.roc` for `windows.roc`. The executable is named after the folder, so it builds as `cmd.exe`. It does not stand in for Windows' `cmd.exe` when an app runs `Win.Cmd.new("cmd.exe")`: the platform looks a bare name up only in the folders on the app's startup `PATH`, not in the app's own folder.
+From the platform checkout, substitute `../../cli/windows.roc` for `windows.roc`. The executable is named after the folder, so it builds as `programs.exe`.
 
 ## The bundled tool
 

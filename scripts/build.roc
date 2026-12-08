@@ -22,7 +22,7 @@ zig_probe_cache = "build/link-inputs/zig-cache"
 # `bench` is the host benchmark app (scripts/bench.roc). It is checked and
 # built with the examples but not shipped or listed in the README. Its
 # scenarios run only through the local `bench` task, never in test-native.
-examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "cmd", "tcp", "bench"]
+examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "programs", "tcp", "bench"]
 
 # Specs that need a build variant other than release: the app, the spec
 # folder and the variant. The TCP example's recorded specs talk to its dev
@@ -236,7 +236,7 @@ build! = |roc| {
 	# on optimized builds: one app without optional features, one with
 	# WinHTTP, one with Direct3D and one with `Win.Cmd`, none of which may
 	# import TLS; and two that use `Win.Tcp`, which must.
-	for example in ["starter", "http", "files", "cmd", "tcp"] {
+	for example in ["starter", "http", "files", "programs", "tcp"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
@@ -269,11 +269,11 @@ check_linked_features! = |path, example| {
 		}
 	}
 	# Starting a process is reached only from the Cmd registration and
-	# `Win.Cmd` (D11), which only the Cmd example and `tests/native-input`
+	# `Win.Cmd` (D11), which only the Programs example and `tests/native-input`
 	# use: those two must contain them and no other app may. Its functions
 	# are in kernel32, which every app imports, so look for their names.
 	text = Str.from_utf8_lossy(bytes)
-	cmd = ["native-input", "cmd"].contains(example)
+	cmd = ["native-input", "programs"].contains(example)
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
 		if text.contains(name) != cmd {
 			return Err("Unexpected process launcher configuration (${name}): ${path}")
@@ -282,12 +282,12 @@ check_linked_features! = |path, example| {
 	Ok({})
 }
 
-# The Cmd example runs a console tool built from examples/cmd/tool with
+# The Programs example runs a console tool built from examples/programs/tool with
 # the pinned Zig. It is built here, never checked in: the output path is
 # git-ignored, and every task that checks, builds or runs the examples
 # builds it first.
 cmd_tool! = |_| {
-	step!("zig", ["cc", "-target", "x86_64-windows-gnu", "-Os", "-s", "examples/cmd/tool/progress.c", "-o", "examples/cmd/assets/progress.exe"])
+	step!("zig", ["cc", "-target", "x86_64-windows-gnu", "-Os", "-s", "examples/programs/tool/progress.c", "-o", "examples/programs/assets/progress.exe"])
 }
 
 pe_imports : List(U8), U64, U64 -> Try(List(Str), Str)

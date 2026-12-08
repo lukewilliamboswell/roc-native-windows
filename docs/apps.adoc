@@ -724,7 +724,7 @@ stall still stops promptly when it is stopped, and its program ends.
 
 === Three common uses
 
-The Cmd example (`examples/cmd`) runs all three, with specs for each on
+The Programs example (`examples/programs`) runs all three, with specs for each on
 simulated processes.
 
 A tool that ships with the app. Declare it in `assets.json`, for example
@@ -991,6 +991,6 @@ the executable, `assets/`, and any top-level `LICENSE` or
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/http[HTTP] | WinHTTP requests and bounded response previews
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/variants[Variants] | Values built in at compile time: release and dev variants, a debug panel, a service address and a git-ignored personal value
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/cmd[Cmd] | Running other programs from worker tasks: a bundled tool's output streamed line by line with Stop, a bundled PowerShell script, and `certutil` on a picked file
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/programs[Programs] | Running other programs from worker tasks: a bundled tool's output streamed line by line with Stop, a bundled PowerShell script, and `certutil` on a picked file
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/tcp[TCP] | Connections from worker tasks: `connect_tls!` to any host on port 443, a connection kept in state and reused across requests, a response streamed line by line, a distinct message for each failure, and a dev variant that grants a loopback test server
 |===

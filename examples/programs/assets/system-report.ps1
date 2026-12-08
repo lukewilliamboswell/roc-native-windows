@@ -1,4 +1,4 @@
-# system-report.ps1: the script the Cmd example ships in its assets.
+# system-report.ps1: the script the Programs example ships in its assets.
 #
 # The app runs it with Windows PowerShell 5.1, which every supported
 # Windows includes:

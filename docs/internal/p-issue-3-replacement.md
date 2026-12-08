@@ -108,7 +108,7 @@ write!, close_input!, wait!, kill!
 - [ ] 1,000 cancelled jobs leave no child (local only), and closing the
   app leaves none.
 - [ ] A job waiting on a process does not hold its worker thread.
-- [ ] `examples/cmd` shows all three uses, from an ordinary build and a
+- [ ] `examples/programs` shows all three uses, from an ordinary build and a
   staged ZIP. Its specs pass on simulated processes.
 - [ ] The packaged executable and script install from an MSI. This needs
   a manual check.
