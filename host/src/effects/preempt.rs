@@ -13,7 +13,7 @@ use crate::observe;
 use crate::work;
 use host_policy::context::Context;
 use host_reactor::latch::{Latch, ParkCas};
-use host_reactor::wait::{FireCause, WakeCause};
+use host_reactor::wait::{AttemptKey as WaitAttempt, FireCause, WaitToken, WakeCause};
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -2092,6 +2092,14 @@ unsafe impl Send for RunPart {}
 
 impl RunPart {
     fn release_memory(mut self) -> (ArenaReleaseStats, usize, Option<String>) {
+        // A stopped attempt's last wait may still sit in the reactor's
+        // deadline heap: drop it now, not when it falls due.
+        if self.marked {
+            super::reactor::cancel(WaitToken {
+                attempt: WaitAttempt(self.attempt_key),
+                seq: self.wait_seq,
+            });
+        }
         // 1. Drop body and job state (closes files, builders, temp files) FIRST,
         //    while arena is still live if anything inspects it.
         drop(self.body.take());
@@ -4894,6 +4902,76 @@ mod tests {
             "stop took {:?}",
             t0.elapsed()
         );
+    }
+
+    /// A stopped sleeper's deadline leaves the reactor when the job is torn
+    /// down, not an hour later when it would fall due, whether the stop
+    /// found it parked or still running toward its park.
+    #[test]
+    fn a_stopped_sleeper_leaves_no_deadline_behind() {
+        let pool = Arc::new(test_pool(1, None));
+        let gate = resume_gate(&pool);
+        for parked in [true, false] {
+            let key = Arc::new(AtomicU64::new(0));
+            let key_t = Arc::clone(&key);
+            let go = Arc::new(AtomicBool::new(parked));
+            let go_t = Arc::clone(&go);
+            let handle = pool.submit(
+                (),
+                FnBody(move || {
+                    enter_roc();
+                    // SAFETY: the active job's own run part, on its fiber.
+                    key_t.store(
+                        unsafe { (*ACTIVE_JOB.get()).attempt_key },
+                        Ordering::Release,
+                    );
+                    let _ = host_call(|| {
+                        let registration = wait_register().expect("on a worker job");
+                        super::super::reactor::reactor().add_deadline(
+                            WaitToken {
+                                attempt: WaitAttempt(registration.attempt_key),
+                                seq: registration.seq,
+                            },
+                            super::super::reactor::deadline_at(
+                                Instant::now() + Duration::from_secs(3600),
+                            ),
+                            registration.job_id,
+                            registration.latch,
+                            registration.sink,
+                        );
+                        // Unparked: spin with the wait armed until stopped.
+                        while !go_t.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                        wait_park(registration.seq)
+                    });
+                    unreachable!("a stopped sleeper resumed");
+                }),
+                None,
+                gate.clone(),
+            );
+            let until = Instant::now() + Duration::from_secs(5);
+            let reactor = super::super::reactor::reactor();
+            let held = |key: &AtomicU64| {
+                let key = key.load(Ordering::Acquire);
+                key != 0 && reactor.holds(key)
+            };
+            while !held(&key) || (parked && pool.job_phase(handle.id()) != Some(JobPhase::Waiting))
+            {
+                assert!(Instant::now() < until, "the sleeper never registered");
+                std::thread::yield_now();
+            }
+            assert!(handle.cancel());
+            go.store(true, Ordering::Release);
+            let stats = handle
+                .wait_timeout(Duration::from_secs(5))
+                .expect("stopped");
+            assert_eq!(stats.outcome, Some(JobOutcome::Cancelled));
+            assert!(
+                !held(&key),
+                "the deadline outlived its job (parked: {parked})"
+            );
+        }
     }
 
     /// Stopping waiting jobs does no teardown on the caller's thread (which

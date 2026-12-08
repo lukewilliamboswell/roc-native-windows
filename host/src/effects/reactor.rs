@@ -92,6 +92,23 @@ fn now() -> Deadline {
     deadline_at(Instant::now())
 }
 
+/// Drop `token`'s deadline, if it is still waiting to fall due: its
+/// attempt was stopped, so its latch has fired and the entry could only
+/// fire stale. Called as a stopped attempt is torn down, so a cancel-heavy
+/// load does not hold an entry, and the latch and scheduler hook it
+/// keeps, until its deadline (`models/host_reactor.qnt`,
+/// `deadlineCancel`). Constant work under the reactor's lock; starts no
+/// reactor.
+pub(crate) fn cancel(token: WaitToken) {
+    let Some(reactor) = REACTOR.get() else {
+        return;
+    };
+    let mut state = reactor.lock();
+    if state.entries.remove(&token).is_some() {
+        state.heap.cancel(Due::Wait(token));
+    }
+}
+
 /// The process's reactor, started on first use.
 pub(crate) fn reactor() -> &'static Reactor {
     REACTOR.get_or_init(|| {
@@ -178,6 +195,12 @@ impl Reactor {
     #[cfg(test)]
     pub(crate) fn pending(&self) -> usize {
         self.lock().entries.len()
+    }
+
+    /// Whether a registration of `attempt` waits on its deadline here.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, attempt: u64) -> bool {
+        self.lock().entries.keys().any(|t| t.attempt.0 == attempt)
     }
 
     fn ring(&self) {

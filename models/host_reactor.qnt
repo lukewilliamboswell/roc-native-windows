@@ -333,6 +333,22 @@ module host_reactor {
     lastAction' = "deadlineFire",
   }
 
+  /// The reaper tears a stopped attempt down and asks the reactor to drop
+  /// its deadline entries (`DeadlineHeap::cancel`), so a cancel-heavy load
+  /// does not keep them until they fall due. Only a stopped attempt's: its
+  /// latch fired with `Stop`, so no entry it drops could still fire a
+  /// registration that needs it.
+  action deadlineCancel(a: int): bool = all {
+    jobPhase.get(a) == Stopped,
+    heap.exists(e => e.attempt == a),
+    heap' = heap.filter(e => e.attempt != a),
+    jobPhase' = jobPhase, seq' = seq, latch' = latch, hasDeadline' = hasDeadline,
+    resumedWith' = resumedWith, clock' = clock, handOffOwed' = handOffOwed,
+    fireCount' = fireCount, staleWakeChanged' = staleWakeChanged, resumedWithoutFire' = resumedWithoutFire,
+    unchangedOps,
+    lastAction' = "deadlineCancel",
+  }
+
   /// A stop (cancel, timeout, shutdown). An outstanding latch fires with
   /// `Stop`. A job that is not on its fiber (waiting or ready) is claimed at
   /// once; a running or yielded job stops at its next safe point, modelled
@@ -496,6 +512,7 @@ module host_reactor {
   action reactorStep: bool = any {
     tick,
     { nondet e = heap.oneOf(); deadlineFire(e) },
+    { nondet a = ATTEMPTS.oneOf(); deadlineCancel(a) },
   }
 
   action opStep: bool = {
@@ -639,6 +656,18 @@ module host_reactor {
       .then(completionArrives(2))
       .then(freeMemory(2))
       .expect(memoryFreed.get(2) and allInvariants)
+
+  /// A stopped sleeper's deadline entry is dropped at teardown, long before
+  /// it falls due.
+  run stopCancelsDeadlineTest =
+    init
+      .then(register(1, true, 2))
+      .then(parkYield(1))
+      .then(parkCas(1))
+      .then(stop(1))
+      .expect(jobPhase.get(1) == Stopped and heap.size() == 1 and allInvariants)
+      .then(deadlineCancel(1))
+      .expect(heap.size() == 0 and allInvariants)
 
   /// A wake for an earlier registration does nothing to the current one.
   run staleTokenWakeTest =

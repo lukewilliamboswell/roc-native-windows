@@ -209,7 +209,13 @@ One thread, `roc-reactor`, started lazily on the first registration.
   lacks the high-resolution timer (before 10 1803).
 - **Deadline heap.** A binary heap of `(Deadline, WaitToken)` in `host-reactor`.
   Entries are not removed on an early fire; a popped entry whose latch already
-  fired is stale and ignored (one fire per registration makes that safe). The heap
+  fired is stale and ignored (one fire per registration makes that safe).
+  *As built:* a stopped attempt's entry is removed when the attempt is torn
+  down (`reactor::cancel`, from `RunPart::release_memory`; the model's
+  `deadlineCancel`), so a cancel-heavy load does not hold entries, with the
+  latch and scheduler hook they keep, until they fall due. Removal is lazy
+  (skipped at the top, rebuilt once half the heap is cancelled), so the
+  heap holds at most about twice its live entries. The heap
   also carries job deadlines (`timeout`) and the coordinator's periodic budget
   refresh, so neither depends on the UI pump (section 7).
 - **Posting.** `PostQueuedCompletionStatus` with reserved completion keys carries
