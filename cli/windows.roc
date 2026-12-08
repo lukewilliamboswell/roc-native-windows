@@ -44,7 +44,7 @@ asset_manifest = "assets.json"
 
 AssetCatalog : Dict(Str, Str)
 
-TestOptions : { check : Bool, config : Str, failure_screenshot : Bool, observe : Bool, optimization : Optimization, skip_expects : Bool, stage_native : Bool, target : Str }
+TestOptions : { check : Bool, config : Str, failure_screenshot : Bool, observe : Bool, optimization : Optimization, skip_expects : Bool, specs : Str, stage_native : Bool, target : Str }
 
 ## `observe` is "" to leave recording alone, "1" for the default capture
 ## path, or a capture path.
@@ -214,6 +214,7 @@ test_command =
 			observe: Opt.flag({ short: "", long: "observe", help: "Record each spec run to observatory.db in its artifact directory under build/specs/. See docs/observatory.adoc." }),
 			optimization: profile_option(Dev, "Roc build optimization for the scenario executable. Use dev (default) for the fastest build, or size or speed."),
 			skip_expects: Opt.flag({ short: "", long: "skip-expects", help: "Skip Roc expects while still checking source and Win32 specs." }),
+			specs: Opt.str({ short: "", long: "specs", help: "Run the .scm specs in this folder instead of tests/specs/, such as tests/live/ for specs that need a live server.", default: Value("") }),
 			stage_native: Opt.flag({ short: "", long: "stage-native", help: "Build the scenario executable and write its plans for a separate Windows test runner. Requires --target." }),
 			target: target_option,
 		}.Cli,
@@ -673,8 +674,11 @@ test! = |options| {
 			checked?
 		}
 	}
-	spec_dir = Path.utf8("tests/specs")
-	if (!Path.is_dir!(spec_dir)?) return Ok({})
+	spec_dir = Path.utf8(if (options.specs.is_empty()) default_spec_dir else options.specs)
+	if !Path.is_dir!(spec_dir)? {
+		# The default folder is optional; one the person named is not.
+		return if (options.specs.is_empty()) Ok({}) else Err(ExpectedDirectory(options.specs))
+	}
 	paths = Path.list!(spec_dir)?.map(Path.display).keep_if(|path| path.ends_with(".scm")).sort_with(compare_name_text)
 	if (paths.is_empty()) return Ok({})
 
@@ -720,6 +724,9 @@ test! = |options| {
 	Stdout.line!("Executed ${tests.len().to_str()} Win32 scenarios. ${$failed.to_str()} failed.")?
 	if ($failed == 0) Ok({}) else Err(SpecSuiteFailed($failed))
 }
+
+## Where `test` finds an app's specs unless `--specs` names another folder.
+default_spec_dir = "tests/specs"
 
 check_source! = |entry, selection, skip_expects| {
 	checked = match roc!(["check", entry], "check") {
@@ -2674,16 +2681,17 @@ expect parse_text(["test", "--observe=build/cap.db"]).is_err()
 expect observe_path("C:/caps/cap.db", 1) == "C:/caps/cap.db"
 expect observe_path("C:/caps/cap.db", 3) == "C:/caps/cap-3.db"
 expect observe_path("1", 3) == "1"
-expect parse_text(["test"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.True, stage_native: Bool.False, target: "arm64mingw" }))
-expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.True, target: "arm64mingw" }))
-expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Speed, skip_expects: Bool.False, stage_native: Bool.True, target: "x64mingw" }))
+expect parse_text(["test"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.True, specs: "", stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.True, target: "arm64mingw" }))
+expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Speed, skip_expects: Bool.False, specs: "", stage_native: Bool.True, target: "x64mingw" }))
 expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Png, config: "", target: "" }))
-expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "arm64mingw" }))
 expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Gif, config: "", target: "arm64mingw" }))
 expect parse_text(["record-fixtures", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", config: "", target: "", allow_host: "" }))
 expect parse_text(["record-fixtures", "--target", "arm64mingw", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", config: "", target: "arm64mingw", allow_host: "" }))
+expect parse_text(["test", "--specs", "tests/live"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "tests/live", stage_native: Bool.False, target: "" }))
 expect parse_text(["record", "--config", "dev", "tests/specs/demo.scm"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Gif, config: "dev", target: "" }))
 expect parse_text(["record-fixtures", "--config", "dev", "tests/live/echo.scm"]) == Ok(RecordFixtures({ path: "tests/live/echo.scm", config: "dev", target: "", allow_host: "" }))
 expect parse_text(["record-fixtures", "--allow-host", "dc.example.test", "tests/specs/bind.scm"]) == Ok(RecordFixtures({ path: "tests/specs/bind.scm", config: "", target: "", allow_host: "dc.example.test" }))

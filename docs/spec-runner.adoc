@@ -28,6 +28,16 @@ process can test an ARM64 build with `test --target arm64mingw`. Add
 `--skip-expects` when Roc expects run on another machine. Source checks and
 the Win32 scenarios still run. Hosted Windows ARM64 uses this option.
 
+`test` runs the specs in `tests/specs/`. `test --specs DIR` runs those in
+another folder instead. Keep specs that need a live server, such as
+`(live-effects tcp)` against a loopback test server, in `tests/live/`, so
+`test` and CI run only the ones that need nothing but the app:
+
+[source,sh]
+----
+roc windows.roc -- test --specs tests/live
+----
+
 In an app with build variants, `test`, `record` and `record-fixtures` take
 `--config <name>` as `build` does, and build the spec's app with that
 variant: `release` unless you name one. A spec that needs a grant only a
