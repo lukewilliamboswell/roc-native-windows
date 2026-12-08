@@ -23,6 +23,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 gif = "=0.14.2"
+host-net = { path = "crates/host-net" }
 host-policy = { path = "crates/host-policy" }
 
 [target.'cfg(windows)'.dependencies]
@@ -50,6 +51,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
