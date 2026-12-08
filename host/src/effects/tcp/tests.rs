@@ -30,6 +30,19 @@ pub(super) fn policy() -> Option<Policy> {
     POLICY.lock().unwrap().clone()
 }
 
+/// Grant `127.0.0.1` on `port` alone, for the crawl benchmark.
+pub(super) fn grant_loopback(port: u16) {
+    let mut policy = POLICY.lock().unwrap();
+    let granted = Target::parse("127.0.0.1", port).expect("a target");
+    if policy.as_ref().is_some_and(|p| p.admits(&granted)) {
+        return;
+    }
+    *policy = Some(
+        Policy::from_entries(&[Written::Exact("127.0.0.1".into(), u32::from(port))])
+            .expect("a valid grant"),
+    );
+}
+
 /// What a connect touched, counted per thread: a job's calls run on its
 /// worker thread, and each test has its own pool.
 #[derive(Clone, Copy)]

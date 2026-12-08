@@ -8,7 +8,9 @@
 //! - `CRAWL_HOLD_MS`: how long they wait before the herd (default 10,000).
 //! - `CRAWL_WAIT`: `block` waits by blocking the worker thread, which is
 //!   all a job could do before workers could wait; `sleep` uses the wait
-//!   primitive (`System.sleep!`'s path).
+//!   primitive (`System.sleep!`'s path); `socket` opens a real loopback
+//!   connection (`Win.Tcp`'s path, on N's port 47210) and waits for a line
+//!   the server sends to every connection at the herd.
 //!
 //! It drives the worker coordinator the way the page does, from this
 //! thread, which plays the UI thread with a 16 ms heartbeat, against Rust
@@ -37,6 +39,34 @@ const SINGLE_WAKES: u32 = 200;
 enum WaitHow {
     Block,
     Sleep,
+    Socket,
+}
+
+/// The loopback port of the `socket` wait (N's range).
+const SOCKET_PORT: u16 = 47210;
+
+/// The `socket` wait's server: it accepts every connection and, at the
+/// herd, sends a line to each one accepted so far. Later connections (the
+/// cancel-all batch) hear nothing.
+fn line_server(herd_at: Instant) -> Arc<Mutex<Vec<std::net::TcpStream>>> {
+    use std::io::Write;
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", SOCKET_PORT)).expect("the crawl port is free");
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let accepted = Arc::clone(&held);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            accepted.lock().unwrap().push(stream);
+        }
+    });
+    let herd = Arc::clone(&held);
+    std::thread::spawn(move || {
+        std::thread::sleep(herd_at.saturating_duration_since(Instant::now()));
+        for mut stream in herd.lock().unwrap().iter() {
+            let _ = stream.write_all(b"go\n");
+        }
+    });
+    held
 }
 
 struct Shared {
@@ -99,6 +129,14 @@ fn wait_until(how: WaitHow, deadline: Instant) {
             // `System.sleep!`'s host side: park the fiber on the reactor.
             preempt::host_call(|| super::waits::sleep_until(deadline))
                 .expect("the crawl waits on a worker job");
+        }
+        WaitHow::Socket => {
+            // `Win.Tcp`'s host side: connect, and park on a zero-byte read
+            // until the server's line arrives at the herd.
+            assert!(
+                preempt::host_call(|| super::tcp::crawl_read(SOCKET_PORT)),
+                "the crawl's connection failed"
+            );
         }
     }
 }
@@ -262,6 +300,11 @@ fn single_wakes(
     key: &str,
     put: &mut impl FnMut(&str, String),
 ) {
+    // Single wakes measure the sleep primitive's latency; a `socket` wait
+    // has no deadline to be late for, and no server yet to dial.
+    if shared.how == WaitHow::Socket {
+        return;
+    }
     shared.single.lock().unwrap().clear();
     let before = ui.finished;
     if !ui.coord.submit(id, request("single"), single_waker(shared)) {
@@ -297,6 +340,7 @@ fn crawl_benchmark() {
     let hold = Duration::from_millis(env_u64("CRAWL_HOLD_MS", 10_000));
     let how = match std::env::var("CRAWL_WAIT").as_deref() {
         Ok("block") => WaitHow::Block,
+        Ok("socket") => WaitHow::Socket,
         _ => WaitHow::Sleep,
     };
     let cores = std::thread::available_parallelism().map_or(4, usize::from);
@@ -348,6 +392,7 @@ fn crawl_benchmark() {
     // Ramp: N waiters in one turn, all due at one instant (the herd).
     let ramp_start = Instant::now();
     let herd_at = ramp_start + hold;
+    let server = (how == WaitHow::Socket).then(|| line_server(herd_at));
     let mut refused = 0u32;
     for _ in 0..n {
         if !ui
@@ -484,6 +529,18 @@ fn crawl_benchmark() {
     put("cancel_ui_ms", format!("{cancel_ui_ms:.1}"));
     put("cancel_all_ms", format!("{cancel_all_ms:.1}"));
     put("cancel_done", ui.coord.work_done().to_string());
+    if how == WaitHow::Socket {
+        // Count the heap, not the process's handles (plan section 8).
+        let until = Instant::now() + Duration::from_secs(10);
+        while super::tcp::live_connections() != 0 && Instant::now() < until {
+            ui.beat();
+        }
+        put(
+            "connections_live",
+            super::tcp::live_connections().to_string(),
+        );
+    }
+    drop(server);
     put(
         "memory_after_cancel_pct",
         format!(

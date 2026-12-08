@@ -177,10 +177,34 @@ asks for.
 
 ## Measurements
 
-Local, release build, x64:
+Local, release build, x64, 16 logical cores (15 worker threads), on the
+reactor shared with `Cmd` (after the rebase onto P and the W/H follow-up):
 
+- The crawl benchmark with real sockets (`blueprint run bench -- --io
+  --wait socket --sizes 5000`, W1's scenario with `CRAWL_WAIT=socket`):
+  5,000 jobs each open a loopback connection on port 47210 and park on a
+  zero-byte read until the server sends a line to all of them at once.
+  The single-wake phases measure the sleep primitive and are skipped for
+  sockets. Ranges are over seven clean runs; the sleep row is one run on
+  the same build.
+
+  | wait | waiting | KiB per waiter | handles | hold CPU % | herd ms | wake p50 / p99 ms | cancel-all ms | connections after | heartbeat p99 / max ms |
+  |---|---|---|---|---|---|---|---|---|---|
+  | socket | 5,000 | 42.2–42.4 | +10,043 | 81–109 | 138–576 | 88–391 / 139–545 | 79.6–80.3 | 0 | 0.5–0.7 / 60–77 |
+  | sleep | 5,000 | 40.2 | 0 | 102 | 100 | 41 / 82 | 63.8 | n/a | 0.75 / 70 |
+
+  The two handles per waiter are the job's socket and the server's
+  accepted one, both in this process. The socket herd's wake latency is
+  mostly the server writing 5,000 lines in turn from one thread.
+
+  Two runs went wrong and are not explained. Before the rebase, one run
+  (the first after a rebuild) failed one connection and stopped. After
+  it, one run (again the first after a rebuild, beside a crashed badssl
+  test) hung until killed. Neither came back in nine more runs, six of
+  them in a loop that would have taken every thread's stack on a hang.
+  The bench prints a failed connect or read.
 - 1,000 jobs stopped mid-read (half on connections they opened, half on
   connections they were sent): every job stopped and every connection
-  freed in about 26 ms; the heap's live count for kind 24 is then zero
+  freed in 23–26 ms; the heap's live count for kind 24 is then zero
   (`a_thousand_jobs_stopped_mid_read_leave_no_connection`, ignored in
   CI).

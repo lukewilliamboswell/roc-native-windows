@@ -467,3 +467,45 @@ extern "C" fn roc_tcp_close(token: u64) -> RocList {
         encode(answer.map(|()| &[][..]))
     })
 }
+
+/// The crawl benchmark's job (`crawl_bench.rs`, `CRAWL_WAIT=socket`):
+/// connect to a loopback server on `port`, retrying while its backlog is
+/// full, and wait for one line. Nothing owned is on the stack while it
+/// waits, so a stopped job leaks nothing.
+#[cfg(test)]
+pub(super) fn crawl_read(port: u16) -> bool {
+    tests::grant_loopback(port);
+    let mut request = [0u8; 26];
+    request[1..3].copy_from_slice(&port.to_le_bytes());
+    request[3..7].copy_from_slice(&30_000u32.to_le_bytes());
+    request[7] = 1;
+    request[12..16].copy_from_slice(&9u32.to_le_bytes());
+    request[16..25].copy_from_slice(b"127.0.0.1");
+    loop {
+        match connect(&request) {
+            Ok(token) => {
+                let read = conn::read(token, ReadKind::Line);
+                if let Err(failure) = &read {
+                    eprintln!("crawl read failed: {failure:?}");
+                }
+                return read.is_ok();
+            }
+            Err(Failure::Refused) => {
+                let pause = std::time::Instant::now() + std::time::Duration::from_millis(5);
+                if super::waits::sleep_until(pause).is_err() {
+                    return false;
+                }
+            }
+            Err(failure) => {
+                eprintln!("crawl connect failed: {failure:?}");
+                return false;
+            }
+        }
+    }
+}
+
+/// Connections in the heap, live or retired, for the crawl benchmark.
+#[cfg(test)]
+pub(super) fn live_connections() -> u32 {
+    conn::live()
+}

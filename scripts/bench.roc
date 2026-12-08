@@ -292,12 +292,12 @@ parse_io = |args, options| match args {
 		sizes = text.split_on(",").map(|part| U64.from_str(part.trim()) ?? 0)
 		if (sizes.is_empty() or sizes.contains(0)) Err("--sizes needs positive sizes") else parse_io(rest, { ..options, sizes })
 	}
-	["--wait", wait, .. as rest] if ["sleep", "block"].contains(wait) => parse_io(rest, { ..options, wait })
+	["--wait", wait, .. as rest] if ["sleep", "block", "socket"].contains(wait) => parse_io(rest, { ..options, wait })
 	["--hold", text, .. as rest] => match U64.from_str(text) {
 		Ok(ms) if ms > 0 => parse_io(rest, { ..options, hold_ms: ms })
 		_ => Err("--hold needs milliseconds")
 	}
-	_ => Err("Usage: scripts/bench.roc -- --io [--sizes N,N,...] [--wait sleep|block] [--hold MS]")
+	_ => Err("Usage: scripts/bench.roc -- --io [--sizes N,N,...] [--wait sleep|block|socket] [--hold MS]")
 }
 
 io_bench! = |args| {
