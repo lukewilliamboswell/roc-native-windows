@@ -56,7 +56,14 @@ hosts and the platform bundle once on Linux. Every later job builds and
 tests the apps against that bundle, served on loopback, so they all use
 the hosts a release would ship. CI runs the source checks on macOS,
 cross-builds every app with the Roc dev backend on Linux, and checks the
-Win32 behavior scenarios on Windows x64. Run the interactive desktop
+Win32 behavior scenarios on Windows x64. It also runs the host's unit
+tests on a hosted Windows ARM64 runner with `ROC_WINDOWS_ARM64_PREEMPT=1`,
+so the clock-preemption tests run on real ARM64 (see
+xref:architecture.adoc#clock-preemption[Stopping a job that never
+yields]). ARM64 clock preemption stays off by default until that job has
+passed; turning it on is a one-line change to
+`ARM64_CLOCK_PREEMPTION_DEFAULT` in `host/src/effects/preempt.rs`, in its
+own commit. Run the interactive desktop
 checks below for Narrator, input focus, and display settings.
 The workflow's manual options run the external UI Automation probe and
 native ARM64 scenarios. The macOS runner stages ARM64 apps and scenario

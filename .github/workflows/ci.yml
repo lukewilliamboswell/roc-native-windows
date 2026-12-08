@@ -164,6 +164,37 @@ jobs:
           tests/serve-bundle.ps1 -Directory dist/platform
           blueprint run test-accessibility -- -FreshStarter -BuildProfile dev
 
+  # The host's unit tests on Windows on Arm, with ARM64 clock preemption
+  # (Tier 1) opted in, so the preemption tests run on real ARM64. ARM64 apps
+  # stay cooperative by default until this job has passed (W7 in
+  # docs/internal/w0-workers-that-wait.md). Unit tests only: no benchmarks or
+  # long fuzz runs here.
+  windows-arm-host:
+    name: Windows ARM64 host unit tests
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      ROC_WINDOWS_ARM64_PREEMPT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the repository Rust toolchain
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri 'https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe' -OutFile $installer
+            & $installer -y --default-toolchain none --profile minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+            Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
+            $env:Path = "$cargoBin;$env:Path"
+          }
+          rustup show
+      - name: Run Windows ARM64 host unit tests
+        run: cargo test --locked --manifest-path host/Cargo.toml --workspace
+
   stage-windows:
     name: Stage Windows validation artifacts
     needs: platform

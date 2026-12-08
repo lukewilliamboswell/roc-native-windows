@@ -36,7 +36,8 @@ it can keep ready jobs on that thread from running. The special-APC
 tier is built for ARM64 but off until the host's preemption tests have
 passed on real ARM64 hardware. Set `ROC_WINDOWS_ARM64_PREEMPT=1` in the
 app's environment to opt in; the startup self-test then probes it and
-falls back to cooperative if it fails. The suspend-and-redirect tier
+falls back to cooperative if it fails. The hosted `windows-11-arm` CI job
+runs the host's unit tests with this set. The suspend-and-redirect tier
 stays x64-only.
 
 Windows Imaging Component decodes bounded images off the window thread.
