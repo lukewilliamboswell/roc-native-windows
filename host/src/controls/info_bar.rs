@@ -264,6 +264,15 @@ impl InfoBarView {
         self.dismiss == Some(hwnd)
     }
 
+    /// Whether the bar shows `text`: its title, its message, or both as
+    /// announced. Spec text queries find a bar this way.
+    pub(crate) fn shows(&self, text: &str) -> bool {
+        !text.is_empty()
+            && (self.state.title == text
+                || self.state.message == text
+                || self.announcement() == text)
+    }
+
     pub(crate) fn announcement(&self) -> String {
         if self.state.message.is_empty() {
             self.state.title.clone()

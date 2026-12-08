@@ -140,6 +140,18 @@ impl Surface {
         Ok((self.scroll_position, self.page_height))
     }
 
+    /// Whether the control `key` carries `label` for a `kind` selector. An
+    /// info bar is found by `(text ...)` with its title, its message, or
+    /// both as announced, as a status bar's text is.
+    pub(crate) fn spec_label_matches(&self, key: Key, kind: &str, label: &str) -> bool {
+        if kind == "text"
+            && let Some(bar) = self.views.get(&key).and_then(|view| view.info_bar.as_ref())
+        {
+            return bar.shows(label);
+        }
+        self.spec_label(key, kind).as_deref() == Some(label)
+    }
+
     pub(crate) fn spec_label(&self, key: Key, kind: &str) -> Option<String> {
         if kind == "toolbar-button" {
             let (handle, id) = self.toolbar_command(key)?;
@@ -226,6 +238,9 @@ impl Surface {
             .ok_or("locator is not a native control")?;
         if view.kind.is_button_class() {
             return Ok(view.props.caption.clone());
+        }
+        if let Some(bar) = &view.info_bar {
+            return Ok(bar.announcement());
         }
         Ok(view.read_edit())
     }

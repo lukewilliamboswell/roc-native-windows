@@ -161,6 +161,8 @@ took, so an exchange built from them, such as an NTLM bind, replays byte
 for byte. The recorder connects only to loopback endpoints unless
 `--allow-host` names the host. See "Record a fixture" in the spec runner
 guide.
+* A spec's `(text "...")` finds a `Ui.info_bar` by its title, its message
+or both, as it finds a status bar's text.
 * `test --specs DIR` runs the specs in another folder than `tests/specs/`,
 so specs that need a live server can live in `tests/live/` and stay out
 of an ordinary `test` run.

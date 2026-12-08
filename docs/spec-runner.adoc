@@ -153,6 +153,9 @@ taskbar button.
 Use `(expect-status "2 visible" "1 unread")` to check the native
 status panes in order. Narrow windows may have fewer trailing panes.
 An empty `(expect-status)` asserts that the app has no status bar.
+`(text "...")` also finds an info bar, by its title, its message, or
+both as a screen reader announces them (`Title: message`). `expect-text`
+on an info bar reads that announcement.
 
 To exercise file-drop routing with app fixtures, drop a batch over the
 labeled target and outside every target in the window.

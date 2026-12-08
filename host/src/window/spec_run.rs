@@ -1601,16 +1601,14 @@ impl App {
                     };
                     matches!(&node.kind, Kind::Element(tag) if tag.strip_prefix("ui-") == Some(expected)
                         || (kind == "image" && tag == "ui-image")
-                        || (kind == "text" && tag == "ui-status-text")
+                        || (kind == "text" && matches!(tag.as_str(), "ui-status-text" | "ui-info-bar"))
                         || (expected == "checkbox" && tag == "ui-aggregate-checkbox")
                         || (expected == "text-area" && tag == "textarea"))
                         && (label.is_empty()
                             || self
                                 .surface
                                 .current()
-                                .and_then(|s| s.spec_label(key, kind))
-                                .as_deref()
-                                == Some(label))
+                                .is_some_and(|s| s.spec_label_matches(key, kind, label)))
                 };
                 if matches {
                     found.push(key);
