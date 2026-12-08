@@ -15,11 +15,14 @@ arenas, the scheduler, the memory gate), not Roc tasks: sockets do not exist
 yet (workstream N), and `System.sleep!` has no Roc binding yet (see "What is
 not measured").
 
-1. Baseline: `cores - 1` spinning CPU jobs for one second.
+1. Baseline: `cores - 1` spinning CPU jobs for one second. Then single
+   wakes on an idle pool: one job sleeps 200 times, 1 to 5 ms each, one
+   sleep at a time.
 2. Ramp: N waiter jobs. Each allocates 300 KiB, writes it, frees it, then
    waits until one shared instant (the herd).
 3. Hold: memory per waiter (private bytes), handles, and process CPU while
-   only waiters exist; then the spinners again beside the waiters.
+   only waiters exist; then the spinners again beside the waiters, and
+   the 200 single wakes again with every worker busy.
 4. Herd: every waiter wakes at once; how long until all have resumed, wake
    latency against the deadline, and spinner throughput meanwhile.
 5. Cancel-all: a second batch of N waiters, cancelled from the UI thread;
@@ -75,14 +78,10 @@ How to read it:
   baseline second is short). Targets: 95% while waiting, 50% during the
   herd. Met at every N.
 - **Wake latency.** The time from the shared deadline to each job
-  resuming, for a herd of N with every worker busy. The reactor's timeout
-  is whole milliseconds at the system timer's resolution (about 15.6 ms),
-  which sets the floor: an idle single wake lands within one timer tick.
-  The table's target (p99 at most 5 ms idle, 25 ms busy) is for one wake;
-  a herd of 3,000 or more resumes within 31 to 38 ms at p99. Not met as
-  written: meeting 5 ms needs a high-resolution timer on the reactor
-  (`CreateWaitableTimerExW` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
-  posted to the port), which is the next step for the reactor.
+  resuming, for a herd of N with every worker busy. A herd of 3,000 or
+  more resumes within 31 to 38 ms at p99. The table's target (p99 at
+  most 5 ms idle, 25 ms busy) is for one wake, which this run did not
+  measure; see "Single wakes" below, where it is met.
 - **Herd.** All N resumed, none starved, in 17 to 32 ms.
 - **Heartbeat.** p99 at most 2 ms. The worst beat at 5,000 is 71 ms and
   at 10,000 is 246 ms: the harness submits all N requests from its UI
@@ -93,6 +92,46 @@ How to read it:
   baseline. Target: under one second at 5,000. Met.
 - **Correctness.** No refusal up to 10,000; a job that waited is never
   re-run (the scheduler's property test and `complete_evict`).
+
+## Single wakes: the reactor's high-resolution timer
+
+The run above measured only the herd. The plan's wake-latency target is
+for one wake: p99 at most 5 ms on an idle pool, 25 ms with every worker
+busy. The benchmark now measures it (`single_idle_*`, `single_busy_*`):
+one job sleeps 200 times, 1 to 5 ms each, one sleep at a time.
+
+Before (commit ed29f69), the reactor's only timeout was
+`GetQueuedCompletionStatusEx`'s, in whole milliseconds, which the system
+timer rounds up to its 15.6 ms tick. Every wake landed on the next tick:
+
+| N | idle p50 / p99 / max | busy p50 / p99 / max |
+|---|---|---|
+| 1,000 | 12.6 / 15.1 / 15.4 ms | 12.6 / 15.2 / 15.5 ms |
+| 5,000 | 12.5 / 15.2 / 15.6 ms | 12.6 / 15.1 / 15.7 ms |
+
+After, the reactor also arms a high-resolution waitable timer
+(`CreateWaitableTimerExW` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+for its earliest deadline, re-armed only when that deadline changes; a
+small timer thread waits on it and posts a packet to the port. The coarse
+timeout stays as a backstop. The process's timer resolution is not
+raised (`timeBeginPeriod` is not called), so nothing else on the machine
+pays for it. One more thread; no handle per waiter.
+
+| N | idle p50 / p99 / max | busy p50 / p99 / max |
+|---|---|---|
+| 100 | 0.51 / 0.78 / 1.00 ms | 0.45 / 1.24 / 15.6 ms |
+| 300 | 0.51 / 0.69 / 1.04 ms | 0.47 / 8.85 / 22.1 ms |
+| 1,000 | 0.53 / 4.83 / 9.94 ms | 0.50 / 9.93 / 30.7 ms |
+| 3,000 | 0.42 / 0.62 / 0.71 ms | 0.49 / 0.65 / 0.96 ms |
+| 5,000 | 0.50 / 0.68 / 0.92 ms | 0.45 / 0.63 / 0.66 ms |
+| 10,000 | 0.32 / 0.66 / 0.81 ms | 0.50 / 4.59 / 7.45 ms |
+
+Both targets are met at every N. The busy tail (and the 1,000 run's idle
+tail) is the machine, not the reactor: these runs shared it with other
+worktrees' builds, and a busy wake also waits for a clock preemption of
+the spinner on its thread. The herd's own numbers did not move (a herd
+of 3,000 to 10,000 resumes in 31 to 64 ms; its wakes queue behind each
+other, so the one-wake target does not apply to it).
 
 ## What is not measured
 

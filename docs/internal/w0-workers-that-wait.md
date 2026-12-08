@@ -199,6 +199,14 @@ One thread, `roc-reactor`, started lazily on the first registration.
   operation completion releases the operation's reference and fires its token; a
   posted wake fires its token; a posted stop or shutdown is handled; then it pops
   every expired deadline and fires those tokens with `Deadline`.
+  *As built:* that timeout is whole milliseconds and the system timer rounds
+  it up to its 15.6 ms tick, so the earliest deadline also arms a
+  high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`),
+  re-armed only when the earliest deadline changes; a `roc-reactor-timer`
+  thread waits on it and posts a packet to the port. One wake then lands
+  within about a millisecond (`w-bench-results.md`, "Single wakes"). The
+  coarse timeout remains as a backstop, and is all there is where Windows
+  lacks the high-resolution timer (before 10 1803).
 - **Deadline heap.** A binary heap of `(Deadline, WaitToken)` in `host-reactor`.
   Entries are not removed on an early fire; a popped entry whose latch already
   fired is stale and ignored (one fire per registration makes that safe). The heap

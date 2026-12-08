@@ -14,9 +14,14 @@
 //! The thread never touches a job's memory: a latch is shared through an
 //! `Arc`, and a stale or stopped registration's fire is harmless.
 //!
-//! Timeouts are whole milliseconds, rounded up, so a deadline fires at the
-//! system timer's resolution (about 15.6 ms unless a process raises it),
-//! never early.
+//! The wait's own timeout is whole milliseconds, rounded up, and the
+//! system timer's resolution (about 15.6 ms unless a process raises it)
+//! rounds it up again. So the earliest deadline also arms a
+//! high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
+//! Windows 10 1803 and later), which a small timer thread turns into a
+//! packet on the port: a deadline fires within about a millisecond, never
+//! early, without raising the process's timer resolution. Without the
+//! high-resolution timer the reactor falls back to the coarse timeout.
 
 use super::preempt::GateHook;
 use host_reactor::deadline::{DeadlineHeap, Due};
@@ -32,10 +37,18 @@ use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED_ENTRY,
     PostQueuedCompletionStatus,
 };
-use windows_sys::Win32::System::Threading::INFINITE;
+use windows_sys::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateWaitableTimerExW, INFINITE,
+    SetWaitableTimer, WaitForSingleObject,
+};
 
 /// Completion key of the doorbell packet: the earliest deadline changed.
 const KEY_DEADLINE_CHANGED: usize = 1;
+/// Completion key of the timer thread's packet: the high-resolution timer
+/// for the earliest deadline fired.
+const KEY_TIMER: usize = 2;
+/// `TIMER_ALL_ACCESS`.
+const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 /// Completions taken per `GetQueuedCompletionStatusEx` (batched, W4).
 const BATCH: usize = 64;
 
@@ -52,11 +65,14 @@ struct State {
 
 pub(crate) struct Reactor {
     port: HANDLE,
+    /// The high-resolution waitable timer armed for the earliest deadline,
+    /// or null where Windows has none.
+    timer: HANDLE,
     state: Mutex<State>,
 }
 
-// SAFETY: `port` is a process-lifetime I/O completion port handle, used
-// only through thread-safe Win32 calls.
+// SAFETY: `port` and `timer` are process-lifetime handles, used only
+// through thread-safe Win32 calls.
 unsafe impl Send for Reactor {}
 // SAFETY: as above; `state` is behind a mutex.
 unsafe impl Sync for Reactor {}
@@ -82,18 +98,49 @@ pub(crate) fn reactor() -> &'static Reactor {
         // SAFETY: creating a fresh completion port with no file attached.
         let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         assert!(!port.is_null(), "CreateIoCompletionPort failed");
+        // SAFETY: creating an unnamed synchronization timer: a wait on it
+        // consumes its signal.
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if !timer.is_null() {
+            let (port, timer) = (port as usize, timer as usize);
+            std::thread::Builder::new()
+                .name("roc-reactor-timer".into())
+                .spawn(move || timer_thread(port as HANDLE, timer as HANDLE))
+                .expect("spawn the reactor's timer thread");
+        }
         std::thread::Builder::new()
             .name("roc-reactor".into())
             .spawn(|| reactor().run())
             .expect("spawn the reactor thread");
         Reactor {
             port,
+            timer,
             state: Mutex::new(State {
                 heap: DeadlineHeap::new(),
                 entries: HashMap::new(),
             }),
         }
     })
+}
+
+/// Turn each fire of the high-resolution timer into a packet on the
+/// port. A fire the reactor no longer needs (it re-armed meanwhile, or the
+/// deadline was popped by the coarse timeout) only makes it recompute.
+fn timer_thread(port: HANDLE, timer: HANDLE) {
+    loop {
+        // SAFETY: `timer` is a process-lifetime waitable timer handle.
+        unsafe { WaitForSingleObject(timer, INFINITE) };
+        // SAFETY: posting a packet with no OVERLAPPED to the reactor's port.
+        let ok = unsafe { PostQueuedCompletionStatus(port, 0, KEY_TIMER, null_mut()) };
+        debug_assert!(ok != 0, "PostQueuedCompletionStatus failed");
+    }
 }
 
 impl Reactor {
@@ -140,8 +187,29 @@ impl Reactor {
         debug_assert!(ok != 0, "PostQueuedCompletionStatus failed");
     }
 
-    fn timeout_ms(&self) -> u32 {
+    /// The wait's timeout for the earliest deadline. Arms the
+    /// high-resolution timer for it when it changed since `armed`.
+    fn timeout_ms(&self, armed: &mut Option<Deadline>) -> u32 {
         let next = self.lock().heap.next();
+        if !self.timer.is_null() && next != *armed {
+            match next {
+                // SAFETY: `timer` is a process-lifetime waitable timer.
+                None => unsafe {
+                    CancelWaitableTimer(self.timer);
+                },
+                Some(Deadline(Nanos(at))) => {
+                    let Deadline(Nanos(now)) = now();
+                    // Relative, in 100 ns units, rounded up: never early.
+                    let due = -i64::try_from(at.saturating_sub(now).div_ceil(100))
+                        .unwrap_or(i64::MAX)
+                        .max(1);
+                    // SAFETY: `timer` is a process-lifetime waitable timer;
+                    // no completion routine.
+                    unsafe { SetWaitableTimer(self.timer, &due, 0, None, std::ptr::null(), 0) };
+                }
+            }
+            *armed = next;
+        }
         match next {
             None => INFINITE,
             Some(Deadline(Nanos(at))) => {
@@ -156,8 +224,11 @@ impl Reactor {
         let mut packets = [OVERLAPPED_ENTRY::default(); BATCH];
         let mut fired: Vec<Entry> = Vec::new();
         let mut tokens: Vec<WaitToken> = Vec::new();
+        let mut armed = None;
         loop {
-            let timeout = self.timeout_ms();
+            // With the high-resolution timer armed, this coarse timeout is
+            // only a backstop: the timer's packet ends the wait first.
+            let timeout = self.timeout_ms(&mut armed);
             let mut taken = 0u32;
             // SAFETY: `packets` is a valid buffer of `BATCH` entries.
             unsafe {
@@ -170,7 +241,8 @@ impl Reactor {
                     0,
                 );
             }
-            // Doorbells carry nothing: the timeout is recomputed below.
+            // Doorbells and timer packets carry nothing: the timeout is
+            // recomputed below.
             {
                 let mut state = self.lock();
                 for due in state.heap.pop_due(now()) {
