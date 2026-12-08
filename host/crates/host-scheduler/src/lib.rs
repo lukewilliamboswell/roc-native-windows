@@ -1,9 +1,10 @@
 //! Worker job scheduling for the Windows host.
 //!
-//! This crate holds admission, memory, eviction and slices ([`scheduler`],
-//! moved here unchanged from the host crate's `effects/scheduler.rs`), and
-//! will hold the active, waiting and ready jobs, re-admission and fairness.
-//! It is a pure core: it has no Win32, starts no thread, reads no clock and
+//! This crate holds admission, memory, eviction and slices, and the jobs
+//! that wait on the outside world: the active set, the detached waiting
+//! set with its memory pool, the ready set and its re-admission
+//! ([`scheduler`]). `wait_model.rs` drives it with the model's action names
+//! and checks its invariants. It is a pure core: it has no Win32, starts no thread, reads no clock and
 //! owns no global. Its shell (the low-memory notification and the
 //! observatory adapter) is in the host crate's `effects/scheduler.rs`.
 //!
@@ -22,6 +23,8 @@
 pub mod directive;
 pub mod reap;
 pub mod scheduler;
+#[cfg(test)]
+mod wait_model;
 
 /// A worker request, by the engine's effect id. A request outlives its
 /// attempts: an unmarked job that is evicted runs again under the same id.

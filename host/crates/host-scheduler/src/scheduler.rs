@@ -19,7 +19,7 @@
 //!   priority with aging, and upkeep interruptions that do not count against a
 //!   job's slice.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -46,8 +46,15 @@ pub const FIRST_ASK: u64 = 16 * MIB;
 pub const MIN_BUDGET: u64 = 64 * MIB;
 /// Fixed worker memory budget used for `Auto` in spec mode (4 GiB).
 pub const SPEC_BUDGET: u64 = 4096 * MIB;
-/// Default queued-request count backstop.
+/// Default queued-request count backstop, before it is raised to the
+/// waiting cap (`Limits::for_threads`, owner decision N-W1).
 pub const DEFAULT_QUEUE_COUNT_BOUND: usize = 256;
+/// Default cap on jobs waiting detached from a slot (`Cw`, W5). The host
+/// clamps it to the arena segments its region can give.
+pub const DEFAULT_WAITING_CAP: usize = 10_000;
+/// Ready re-admissions in a row while a fresh request that fits waits
+/// (`READY_BURST`, `models/worker_scheduler.qnt`).
+pub const READY_BURST: u32 = 4;
 /// Default queued-input bytes backstop (256 MiB).
 pub const DEFAULT_QUEUE_BYTES_BOUND: u64 = 256 * MIB;
 /// Maximum times a queued job may be bypassed before it ages and bars younger jobs.
@@ -153,6 +160,11 @@ pub enum JobState {
     Paused,
     /// Admitted and waiting at the memory gate for more bytes.
     Parked,
+    /// Waiting on the outside world (`FiberEvent::EnterWait`): in its slot
+    /// when the waiting set is full, otherwise detached from any slot.
+    WaitingIo,
+    /// Woken while detached; waits for a slot to be re-admitted.
+    Ready,
 }
 
 /// Why an admitted job is being stopped.
@@ -175,6 +187,8 @@ pub struct Limits {
     pub aging: Duration,
     pub slice_quantum: Duration,
     pub priority_aging: Duration,
+    /// Jobs waiting detached from a slot at most (`Cw`).
+    pub waiting_count: usize,
 }
 
 impl Limits {
@@ -183,7 +197,8 @@ impl Limits {
         Self {
             worker_threads,
             max_admitted: default_max_admitted(worker_threads),
-            queue_count: DEFAULT_QUEUE_COUNT_BOUND,
+            queue_count: DEFAULT_QUEUE_COUNT_BOUND.max(DEFAULT_WAITING_CAP),
+            waiting_count: DEFAULT_WAITING_CAP,
             queue_bytes: DEFAULT_QUEUE_BYTES_BOUND,
             max_bypasses: MAX_BYPASSES,
             aging: AGING,
@@ -279,6 +294,29 @@ impl EvictVictim {
     }
 }
 
+/// Where a job waits (`FiberEvent::EnterWait`, W0 §4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaitPlacement {
+    /// Detached from its slot: the slot is free for other jobs, and the
+    /// job's charge moved to the waiting pool.
+    Detached { release: ReleaseActions },
+    /// The waiting set or its memory is full: the job waits in its slot.
+    /// Its reservation still dropped to its charge, which may admit others.
+    InSlot { release: ReleaseActions },
+}
+
+/// What `woken` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WokenWait {
+    /// Not a waiting job (already stopped, or a stale wake).
+    NotWaiting,
+    /// Woken in its slot or re-admitted at once: resume it on its thread.
+    Resume(ResumedJob, ReleaseActions),
+    /// Woken while detached with no slot free: it waits in the ready set.
+    /// The release procedure may still have acted on other jobs.
+    Ready(ReleaseActions),
+}
+
 /// Decision returned by the memory gate (§5.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateDecision {
@@ -307,6 +345,16 @@ pub struct ReleaseActions {
     /// Threads currently running a `Background` job that should yield to a
     /// newly runnable `Foreground` job on the same thread.
     pub preempt_threads: Vec<usize>,
+    /// Waiting jobs to resume on their thread (`Directive::Resume`): ready
+    /// jobs re-admitted to a slot, and woken jobs that waited in theirs.
+    pub resumed: Vec<ResumedJob>,
+}
+
+/// A waiting job given back a slot (`Directive::Resume`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumedJob {
+    pub id: u32,
+    pub owner_thread: usize,
 }
 
 /// A parked job woken by the release procedure.
@@ -357,6 +405,9 @@ pub enum EvictOutcome {
         timed_out: bool,
         release: ReleaseActions,
     },
+    /// The victim's run was marked (it had called a waiting effect, D7):
+    /// it is never run again, and ends with the `Interrupted` fault.
+    Interrupted { release: ReleaseActions },
 }
 
 /// Action emitted for each job whose deadline expired.
@@ -382,6 +433,8 @@ pub struct Capacity {
     /// Queued for memory, or admitted and parked at the gate.
     pub waiting_memory: u32,
     pub low_memory: bool,
+    /// Waiting on the outside world, or woken and awaiting a slot.
+    pub waiting_io: u32,
 }
 
 impl Capacity {
@@ -575,6 +628,9 @@ struct Admitted {
     /// When the job entered `Paused`, used for priority aging and round-robin.
     paused_since: Option<Instant>,
     slices: u64,
+    /// D7: this attempt called a waiting effect (`FiberEvent::MarkRun`), so
+    /// it is never run again from the start.
+    marked: bool,
 }
 
 impl Admitted {
@@ -624,6 +680,20 @@ pub struct Scheduler {
     /// True after a budget shrink left holds above `budget` with >1 job admitted;
     /// cleared as soon as Invariant B holds (`reserved <= budget` or `admitted <= 1`).
     shrunk_over_budget: bool,
+    /// Jobs waiting detached from any slot (`WaitingIo`), woken and awaiting
+    /// re-admission (`Ready`), or being stopped after they detached. They
+    /// hold no slot and count only what they have charged (the waiting
+    /// pool). `admitted` holds the active set, so the scans over it stay
+    /// bounded by the admission limit however many jobs wait.
+    waiting: HashMap<u32, Admitted>,
+    /// The ready jobs by age, oldest first.
+    ready: BTreeMap<u64, u32>,
+    /// Sum of `charged` over `waiting`.
+    wait_pool: u64,
+    /// A budget shrink left the waiting pool over its cap.
+    wait_shrunk: bool,
+    /// Ready re-admissions in a row while fresh requests were queued.
+    ready_streak: u32,
 }
 
 impl Scheduler {
@@ -638,7 +708,36 @@ impl Scheduler {
             admitted: Vec::new(),
             learned: HashMap::new(),
             shrunk_over_budget: false,
+            waiting: HashMap::new(),
+            ready: BTreeMap::new(),
+            wait_pool: 0,
+            wait_shrunk: false,
+            ready_streak: 0,
         }
+    }
+
+    /// The waiting pool's memory cap, carved out of the budget (W5).
+    pub fn wait_cap(&self) -> u64 {
+        self.budget / 2
+    }
+
+    /// Sum of `charged` over jobs waiting detached or ready.
+    pub fn wait_pool_bytes(&self) -> u64 {
+        self.wait_pool
+    }
+
+    /// Jobs waiting detached, ready, or stopping after they detached.
+    pub fn waiting_count(&self) -> usize {
+        self.waiting.len()
+    }
+
+    fn active_holds_u128(&self) -> u128 {
+        self.admitted.iter().map(|job| u128::from(job.hold())).sum()
+    }
+
+    /// Active holds plus the waiting pool: what Invariant B bounds.
+    fn total_u128(&self) -> u128 {
+        self.active_holds_u128() + u128::from(self.wait_pool)
     }
 
     pub fn budget(&self) -> u64 {
@@ -654,32 +753,40 @@ impl Scheduler {
         self.limits
     }
 
-    /// Sum of `hold(j)` over all admitted jobs.
+    /// Sum of `hold(j)` over the active set, plus the waiting pool.
     pub fn reserved_bytes(&self) -> u64 {
         self.admitted
             .iter()
             .map(Admitted::hold)
-            .fold(0u64, u64::saturating_add)
+            .fold(self.wait_pool, u64::saturating_add)
     }
 
+    /// Active holds plus the waiting pool: what Invariant B bounds.
     fn reserved_u128(&self) -> u128 {
-        self.admitted.iter().map(|job| u128::from(job.hold())).sum()
+        self.total_u128()
     }
 
-    /// Sum of `charged(j)` over all admitted jobs.
+    /// Sum of `charged(j)` over every admitted job, waiting ones included.
     pub fn committed_bytes(&self) -> u64 {
         self.admitted
             .iter()
             .map(|job| job.charged)
-            .fold(0u64, u64::saturating_add)
+            .fold(self.wait_pool, u64::saturating_add)
     }
 
-    /// The protected job: oldest live admitted job that is neither a cancelled
-    /// `Finish` job nor already stopping/claimed (§5.3).
+    /// The protected job: oldest live job competing for memory (running,
+    /// paused or parked at the gate) that is neither a cancelled `Finish`
+    /// job nor already stopping/claimed (§5.3). Waiters are never protected
+    /// and never victims.
     pub fn protected_id(&self) -> Option<u32> {
         self.admitted
             .iter()
-            .filter(|job| !job.is_cancelled_finish() && job.stopping.is_none() && !job.claimed)
+            .filter(|job| {
+                !job.is_cancelled_finish()
+                    && job.stopping.is_none()
+                    && !job.claimed
+                    && job.state != JobState::WaitingIo
+            })
             .min_by_key(|job| job.age)
             .map(|job| job.id)
     }
@@ -687,7 +794,7 @@ impl Scheduler {
     /// Current state of job `id`, if still known (queued or admitted).
     #[cfg(any(test, feature = "test-support"))]
     pub fn job_state(&self, id: u32) -> Option<JobState> {
-        if let Some(job) = self.admitted.iter().find(|job| job.id == id) {
+        if let Some(job) = self.find(id) {
             return Some(job.state);
         }
         if self.queue.iter().any(|job| job.id == id) {
@@ -698,31 +805,22 @@ impl Scheduler {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn job_owner_thread(&self, id: u32) -> Option<usize> {
-        self.admitted
-            .iter()
-            .find(|job| job.id == id)
-            .map(|job| job.owner_thread)
+        self.find(id).map(|job| job.owner_thread)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn job_charged(&self, id: u32) -> Option<u64> {
-        self.admitted
-            .iter()
-            .find(|job| job.id == id)
-            .map(|job| job.charged)
+        self.find(id).map(|job| job.charged)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn job_hold(&self, id: u32) -> Option<u64> {
-        self.admitted
-            .iter()
-            .find(|job| job.id == id)
-            .map(Admitted::hold)
+        self.find(id).map(Admitted::hold)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn job_restarts(&self, id: u32) -> Option<u32> {
-        if let Some(job) = self.admitted.iter().find(|job| job.id == id) {
+        if let Some(job) = self.find(id) {
             return Some(job.restarts);
         }
         self.queue
@@ -743,8 +841,21 @@ impl Scheduler {
             .enumerate()
             .filter(|&(i, _)| i != index)
             .map(|(_, other)| other.hold())
-            .fold(0u64, u64::saturating_add);
+            .fold(self.wait_pool, u64::saturating_add);
         Some((job.memory_limit.bytes(), job.charged, others_holds))
+    }
+
+    /// An admitted job, active or waiting.
+    fn find(&self, id: u32) -> Option<&Admitted> {
+        self.admitted
+            .iter()
+            .find(|job| job.id == id)
+            .or_else(|| self.waiting.get(&id))
+    }
+
+    /// Whether attempt `id` has called a waiting effect (D7).
+    pub fn is_marked(&self, id: u32) -> bool {
+        self.find(id).is_some_and(|job| job.marked)
     }
 
     pub fn queued_count(&self) -> usize {
@@ -756,7 +867,13 @@ impl Scheduler {
         self.queued_bytes
     }
 
+    /// Jobs admitted: the active set plus jobs waiting detached or ready.
     pub fn admitted_count(&self) -> usize {
+        self.admitted.len() + self.waiting.len()
+    }
+
+    /// Jobs in the active set (holding a slot).
+    pub fn active_count(&self) -> usize {
         self.admitted.len()
     }
 
@@ -779,11 +896,13 @@ impl Scheduler {
         let mut running = 0u32;
         let mut waiting_cpu = 0u32;
         let mut waiting_memory = 0u32;
+        let mut waiting_io = self.waiting.len() as u32;
         for job in &self.admitted {
             match job.state {
                 JobState::Running => running += 1,
                 JobState::Paused => waiting_cpu += 1,
                 JobState::Parked => waiting_memory += 1,
+                JobState::WaitingIo | JobState::Ready => waiting_io += 1,
                 #[cfg(any(test, feature = "test-support"))]
                 JobState::Queued => {}
             }
@@ -802,6 +921,7 @@ impl Scheduler {
             waiting_cpu,
             waiting_memory,
             low_memory: self.low_memory,
+            waiting_io,
         }
     }
 
@@ -810,8 +930,12 @@ impl Scheduler {
     /// Never refuses a request when no worker request is currently queued,
     /// whatever its input size. Attempts immediate admission when possible.
     pub fn request(&mut self, req: JobRequest, now: Instant) -> RequestDecision {
+        let outstanding = self.queue.len() + self.admitted.len() + self.waiting.len();
+        let outstanding_limit =
+            self.limits.max_admitted + self.limits.queue_count + self.limits.waiting_count;
         if !self.queue.is_empty()
             && (self.queue.len() >= self.limits.queue_count
+                || outstanding >= outstanding_limit
                 || self.queued_bytes.saturating_add(req.input_bytes) > self.limits.queue_bytes)
         {
             return RequestDecision::Refused;
@@ -842,7 +966,11 @@ impl Scheduler {
             current_wait: WaitReason::None,
             historical_wait: WaitReason::None,
         });
-        let admitted_list = self.run_admissions(now);
+        let mut resumed = Vec::new();
+        let admitted_list = self.run_admissions(now, &mut resumed);
+        // A ready job waits only while no slot is free (or the budget is
+        // over after a shrink), and a request frees neither.
+        debug_assert!(resumed.is_empty(), "a request re-admitted a ready job");
         let admitted = admitted_list.into_iter().find(|entry| entry.id == id);
         RequestDecision::Accepted { age, ask, admitted }
     }
@@ -879,7 +1007,8 @@ impl Scheduler {
             .enumerate()
             .filter(|&(i, _)| i != index)
             .map(|(_, job)| u128::from(job.hold()))
-            .sum();
+            .sum::<u128>()
+            + u128::from(self.wait_pool);
 
         // Step 2: fits budget, or alone.
         if alone || others_holds + u128::from(new_hold) <= u128::from(self.budget) {
@@ -933,8 +1062,7 @@ impl Scheduler {
     /// Complete a normal (or task-error) finish of admitted job `id` (§5.3).
     /// Records `peak_charged` in the task's 8-job `Auto` window and runs release.
     pub fn complete_finish(&mut self, id: u32, now: Instant) -> Option<ReleaseActions> {
-        let index = self.admitted.iter().position(|job| job.id == id)?;
-        let job = self.admitted.swap_remove(index);
+        let job = self.take(id)?;
         if !job.cancelled {
             let peak = job.peak_charged.max(job.charged);
             self.learned
@@ -962,8 +1090,7 @@ impl Scheduler {
         hit_own_limit: bool,
         now: Instant,
     ) -> Option<ReleaseActions> {
-        let index = self.admitted.iter().position(|job| job.id == id)?;
-        let job = self.admitted.swap_remove(index);
+        let job = self.take(id)?;
         if hit_own_limit {
             if let MemoryLimit::Bytes(limit) = job.memory_limit {
                 self.learned
@@ -987,8 +1114,7 @@ impl Scheduler {
     /// `restarts`, raise `ask` to what it held when evicted, and re-queue it
     /// already aged (§5.3). If cancelled or expired while exiting, abandon it.
     pub fn complete_evict(&mut self, id: u32, now: Instant) -> Option<EvictOutcome> {
-        let index = self.admitted.iter().position(|job| job.id == id)?;
-        let job = self.admitted.swap_remove(index);
+        let job = self.take(id)?;
         let held = job.hold();
         let observed = job.peak_charged.max(job.charged);
         self.learned
@@ -1004,6 +1130,13 @@ impl Scheduler {
                 timed_out: expired && !job.cancelled,
                 release,
             });
+        }
+        if job.marked {
+            // D7: a marked run is never requeued; it may have acted on the
+            // outside world, so it ends with the Interrupted fault.
+            self.refresh_shrink_flag();
+            let release = self.run_release(now);
+            return Some(EvictOutcome::Interrupted { release });
         }
 
         let restarts = job.restarts.saturating_add(1);
@@ -1042,12 +1175,31 @@ impl Scheduler {
         })
     }
 
+    /// Remove admitted job `id`, active or waiting, keeping the waiting
+    /// pool's total and the ready set exact.
+    fn take(&mut self, id: u32) -> Option<Admitted> {
+        if let Some(index) = self.admitted.iter().position(|job| job.id == id) {
+            return Some(self.admitted.swap_remove(index));
+        }
+        let job = self.waiting.remove(&id)?;
+        self.wait_pool = self.wait_pool.saturating_sub(job.charged);
+        if job.state == JobState::Ready {
+            self.ready.remove(&job.age);
+        }
+        Some(job)
+    }
+
     /// Finalise a decommit or arena purge under the scheduler lock (§4.5, §5.3).
     /// Lowers `charged` (never below `input_bytes`, never recycled into credit)
     /// and runs the release procedure.
     pub fn finalize_decommit(&mut self, id: u32, freed_bytes: u64, now: Instant) -> ReleaseActions {
         if let Some(job) = self.admitted.iter_mut().find(|job| job.id == id) {
             job.charged = job.charged.saturating_sub(freed_bytes).max(job.input_bytes);
+        } else if let Some(job) = self.waiting.get_mut(&id) {
+            let lowered = job.charged.saturating_sub(freed_bytes).max(job.input_bytes);
+            self.wait_pool = self.wait_pool - job.charged + lowered;
+            job.charged = lowered;
+            job.ask = lowered;
         }
         self.refresh_shrink_flag();
         self.run_release(now)
@@ -1066,6 +1218,9 @@ impl Scheduler {
         let old_budget = self.budget;
         self.budget = new_budget;
         self.low_memory = low_memory;
+        if self.wait_pool > self.wait_cap() {
+            self.wait_shrunk = true;
+        }
         self.refresh_shrink_flag();
 
         if new_budget > old_budget {
@@ -1104,6 +1259,27 @@ impl Scheduler {
             let removed = self.queue.remove(pos).unwrap();
             self.queued_bytes = self.queued_bytes.saturating_sub(removed.input_bytes);
             return CancelAction::DroppedQueued { id };
+        }
+        if let Some(job) = self.waiting.get_mut(&id) {
+            // Detached: no thread runs it, so it is claimed at once (the
+            // host fires its latch with Stop). A Finish job keeps waiting.
+            job.cancelled = true;
+            let owner_thread = job.owner_thread;
+            if job.finish_on_cancel && job.stopping.is_none() && !job.claimed {
+                job.priority = Priority::Background;
+                job.deadline.get_or_insert_with(|| now + FINISH_BACKSTOP);
+                return CancelAction::ContinueFinish {
+                    release: ReleaseActions::default(),
+                };
+            }
+            if job.stopping.is_none() {
+                job.stopping = Some(StopReason::Cancel);
+            }
+            job.claimed = true;
+            if job.state == JobState::Ready {
+                self.ready.remove(&job.age);
+            }
+            return CancelAction::ClaimAbandon { id, owner_thread };
         }
         let Some(index) = self.admitted.iter().position(|job| job.id == id) else {
             return CancelAction::NotFound;
@@ -1184,6 +1360,19 @@ impl Scheduler {
                 }
             }
         }
+        for job in self.waiting.values_mut() {
+            if job.deadline.is_some_and(|d| now >= d) && job.stopping.is_none() && !job.claimed {
+                job.stopping = Some(StopReason::Timeout);
+                job.claimed = true;
+                if job.state == JobState::Ready {
+                    self.ready.remove(&job.age);
+                }
+                actions.push(DeadlineAction::ClaimAbandon {
+                    id: job.id,
+                    owner_thread: job.owner_thread,
+                });
+            }
+        }
         actions
     }
 
@@ -1196,6 +1385,7 @@ impl Scheduler {
             .chain(
                 self.admitted
                     .iter()
+                    .chain(self.waiting.values())
                     .filter(|job| job.stopping.is_none())
                     .filter_map(|job| job.deadline),
             )
@@ -1361,6 +1551,9 @@ impl Scheduler {
         if self.admitted.len() <= 1 || self.reserved_u128() <= u128::from(self.budget) {
             self.shrunk_over_budget = false;
         }
+        if self.wait_pool <= self.wait_cap() {
+            self.wait_shrunk = false;
+        }
     }
 
     /// Select victims among admitted jobs other than `protected` until the sum
@@ -1378,17 +1571,41 @@ impl Scheduler {
             .admitted
             .iter()
             .enumerate()
-            .filter(|(_, job)| Some(job.id) != protected && job.stopping.is_none() && !job.claimed)
+            .filter(|(_, job)| {
+                Some(job.id) != protected
+                    && job.stopping.is_none()
+                    && !job.claimed
+                    && job.state != JobState::WaitingIo
+            })
             .map(|(i, _)| i)
             .collect();
 
-        // Cancelled Finish jobs first (youngest first), then other jobs youngest first.
+        // Waiters are never stopped for memory (`invNoWaiterStoppedForMemory`):
+        // what they hold stays, and the victims must fit beside it.
+        let waiters: u128 = self
+            .admitted
+            .iter()
+            .filter(|job| job.state == JobState::WaitingIo && Some(job.id) != protected)
+            .map(|job| u128::from(job.hold()))
+            .sum::<u128>()
+            + u128::from(self.wait_pool);
+
+        // Cancelled Finish jobs first, then runs that never waited (they can
+        // run again), then marked runs (they end Interrupted); youngest first
+        // within each class (`invEvictionPrefersRerunnable`).
+        let class = |job: &Admitted| -> u8 {
+            if job.is_cancelled_finish() {
+                0
+            } else if !job.marked {
+                1
+            } else {
+                2
+            }
+        };
         candidates.sort_by(|&a, &b| {
             let ja = &self.admitted[a];
             let jb = &self.admitted[b];
-            jb.is_cancelled_finish()
-                .cmp(&ja.is_cancelled_finish())
-                .then_with(|| jb.age.cmp(&ja.age))
+            class(ja).cmp(&class(jb)).then_with(|| jb.age.cmp(&ja.age))
         });
 
         let mut unstopping_others: u128 = candidates
@@ -1407,7 +1624,7 @@ impl Scheduler {
         let mut victims = Vec::new();
         for idx in candidates {
             if unstopping_count == 0
-                || unstopping_others + protected_base <= u128::from(self.budget)
+                || unstopping_others + protected_base + waiters <= u128::from(self.budget)
             {
                 break;
             }
@@ -1515,7 +1732,8 @@ impl Scheduler {
                 .enumerate()
                 .filter(|&(i, _)| i != index)
                 .map(|(_, job)| u128::from(job.hold()))
-                .sum();
+                .sum::<u128>()
+                + u128::from(self.wait_pool);
             if alone || others_holds + u128::from(new_hold) <= u128::from(self.budget) {
                 let job = &mut self.admitted[index];
                 job.charged = new_charged;
@@ -1530,7 +1748,7 @@ impl Scheduler {
         }
 
         // Step 3: run admissions.
-        let admitted = self.run_admissions(now);
+        let admitted = self.run_admissions(now, &mut actions.resumed);
         for entry in &admitted {
             if let Some(t) = entry.preempt_thread
                 && !actions.preempt_threads.contains(&t)
@@ -1604,13 +1822,144 @@ impl Scheduler {
         }
     }
 
-    /// Run admissions (§5.2) until no queued job can be admitted.
-    fn run_admissions(&mut self, now: Instant) -> Vec<AdmittedJob> {
+    /// Run admissions (§5.2) until neither a queued nor a ready job can be
+    /// admitted. Ready jobs go first, but at most `READY_BURST` in a row
+    /// while a fresh request waits (`invReadyQuota`).
+    fn run_admissions(&mut self, now: Instant, resumed: &mut Vec<ResumedJob>) -> Vec<AdmittedJob> {
         let mut admitted = Vec::new();
-        while let Some(entry) = self.admit_one(now) {
-            admitted.push(entry);
+        loop {
+            let fresh_waits = !self.queue.is_empty();
+            if !self.ready.is_empty()
+                && (!fresh_waits || self.ready_streak < READY_BURST)
+                && let Some(job) = self.readmit_ready(now)
+            {
+                if fresh_waits {
+                    self.ready_streak += 1;
+                }
+                resumed.push(job);
+                continue;
+            }
+            if let Some(entry) = self.admit_one(now) {
+                self.ready_streak = 0;
+                admitted.push(entry);
+                continue;
+            }
+            // No fresh request fits: ready jobs need only a slot.
+            if let Some(job) = self.readmit_ready(now) {
+                resumed.push(job);
+                continue;
+            }
+            break;
         }
         admitted
+    }
+
+    // --- Waiting on the outside world (W0, `worker_scheduler.qnt`) ---------
+
+    /// `markRun`: the attempt called a waiting effect (D7). From now on it
+    /// is never run again from the start.
+    pub fn mark_run(&mut self, id: u32) {
+        if let Some(job) = self.admitted.iter_mut().find(|job| job.id == id) {
+            job.marked = true;
+        } else if let Some(job) = self.waiting.get_mut(&id) {
+            job.marked = true;
+        }
+    }
+
+    /// `enterWait`: running job `id` parked on a wait. It detaches from its
+    /// slot when the waiting set has room by count and by memory and no
+    /// budget shrink is pending; otherwise it waits in its slot. Either
+    /// way its reservation drops to what it has charged.
+    pub fn enter_wait(&mut self, id: u32, now: Instant) -> Option<WaitPlacement> {
+        let index = self
+            .admitted
+            .iter()
+            .position(|job| job.id == id && job.state == JobState::Running)?;
+        let charged = self.admitted[index].charged;
+        let detach = self.waiting.len() < self.limits.waiting_count
+            && self.wait_pool.saturating_add(charged) <= self.wait_cap()
+            && !self.wait_shrunk
+            && !self.shrunk_over_budget;
+        let job = &mut self.admitted[index];
+        job.state = JobState::WaitingIo;
+        job.marked = true;
+        job.ask = charged;
+        if let Some(started) = job.slice_started_at.take() {
+            job.slice_elapsed += now.saturating_duration_since(started);
+        }
+        if !detach {
+            let thread = job.owner_thread;
+            let _ = self.dispatch_thread(thread, now);
+            return Some(WaitPlacement::InSlot {
+                release: self.run_release(now),
+            });
+        }
+        let job = self.admitted.swap_remove(index);
+        let thread = job.owner_thread;
+        self.wait_pool += charged;
+        self.waiting.insert(id, job);
+        let _ = self.dispatch_thread(thread, now);
+        Some(WaitPlacement::Detached {
+            release: self.run_release(now),
+        })
+    }
+
+    /// `woken`: the wait of job `id` fired. A job that waited in its slot
+    /// resumes at once; a detached one is re-admitted if a slot is free,
+    /// and otherwise joins the ready set.
+    pub fn woken(&mut self, id: u32, now: Instant) -> WokenWait {
+        if let Some(job) = self
+            .admitted
+            .iter_mut()
+            .find(|job| job.id == id && job.state == JobState::WaitingIo)
+        {
+            job.state = JobState::Paused;
+            job.paused_since = Some(now);
+            let resumed = ResumedJob {
+                id,
+                owner_thread: job.owner_thread,
+            };
+            let release = self.run_release(now);
+            return WokenWait::Resume(resumed, release);
+        }
+        let Some(job) = self.waiting.get_mut(&id) else {
+            return WokenWait::NotWaiting;
+        };
+        if job.state != JobState::WaitingIo || job.stopping.is_some() || job.claimed {
+            return WokenWait::NotWaiting;
+        }
+        job.state = JobState::Ready;
+        self.ready.insert(job.age, id);
+        let mut release = self.run_release(now);
+        if let Some(pos) = release.resumed.iter().position(|job| job.id == id) {
+            let resumed = release.resumed.remove(pos);
+            return WokenWait::Resume(resumed, release);
+        }
+        WokenWait::Ready(release)
+    }
+
+    /// `readmitReady`: give the oldest ready job a slot. Its charge is in
+    /// the total already, so it needs only a slot, and the total within
+    /// the budget (or no job active) after a shrink.
+    fn readmit_ready(&mut self, now: Instant) -> Option<ResumedJob> {
+        if self.admitted.len() >= self.limits.max_admitted {
+            return None;
+        }
+        if !self.admitted.is_empty() && self.total_u128() > u128::from(self.budget) {
+            return None;
+        }
+        let (&age, &id) = self.ready.iter().next()?;
+        self.ready.remove(&age);
+        let mut job = self.waiting.remove(&id)?;
+        self.wait_pool = self.wait_pool.saturating_sub(job.charged);
+        job.state = JobState::Paused;
+        job.paused_since = Some(now);
+        let resumed = ResumedJob {
+            id,
+            owner_thread: job.owner_thread,
+        };
+        self.admitted.push(job);
+        Some(resumed)
     }
 
     fn admit_one(&mut self, now: Instant) -> Option<AdmittedJob> {
@@ -1745,6 +2094,7 @@ impl Scheduler {
             slice_started_at,
             paused_since,
             slices: 0,
+            marked: false,
         });
         self.refresh_shrink_flag();
         Some(AdmittedJob {
@@ -1802,11 +2152,11 @@ impl Scheduler {
         }
         // 3. Capacity exact job partition and committed <= reserved.
         let cap = self.capacity();
-        let total_known = (self.admitted.len() + self.queue.len()) as u32;
-        if cap.running + cap.waiting_cpu + cap.waiting_memory != total_known {
+        let total_known = (self.admitted.len() + self.queue.len() + self.waiting.len()) as u32;
+        if cap.running + cap.waiting_cpu + cap.waiting_memory + cap.waiting_io != total_known {
             return Err(format!(
-                "Capacity partition mismatch: {} + {} + {} != {total_known}",
-                cap.running, cap.waiting_cpu, cap.waiting_memory
+                "Capacity partition mismatch: {} + {} + {} + {} != {total_known}",
+                cap.running, cap.waiting_cpu, cap.waiting_memory, cap.waiting_io
             ));
         }
         if cap.committed > cap.reserved {
@@ -1848,8 +2198,13 @@ impl Scheduler {
                 return Err("lone admitted job is parked".into());
             }
             if prot.state == JobState::Parked && prot.stopping.is_none() && !prot.claimed {
+                // invProtectedProgress: a stop will free memory, or the rest
+                // of the active set waits in its slot on the outside world.
                 let any_other_stopping = self.admitted.iter().any(|other| {
-                    other.id != prot_id && (other.stopping.is_some() || other.claimed)
+                    other.id != prot_id
+                        && (other.stopping.is_some()
+                            || other.claimed
+                            || other.state == JobState::WaitingIo)
                 });
                 if !any_other_stopping {
                     return Err("protected job is parked with no eviction/stop in progress".into());
@@ -1865,6 +2220,56 @@ impl Scheduler {
                 .count();
             if running > 1 {
                 return Err(format!("thread {thread} has {running} running jobs"));
+            }
+        }
+        // 7. The waiting set (`worker_scheduler.qnt`).
+        let pool: u64 = self.waiting.values().map(|job| job.charged).sum();
+        if pool != self.wait_pool {
+            return Err(format!("wait_pool {} != actual sum {pool}", self.wait_pool));
+        }
+        if self.wait_pool > self.wait_cap() && !self.wait_shrunk {
+            return Err(format!(
+                "invWaitingCap: wait pool {} > cap {}",
+                self.wait_pool,
+                self.wait_cap()
+            ));
+        }
+        if self.waiting.len() > self.limits.waiting_count {
+            return Err(format!(
+                "invWaitingCount: {} waiting > cap {}",
+                self.waiting.len(),
+                self.limits.waiting_count
+            ));
+        }
+        for (&id, job) in &self.waiting {
+            if job.id != id || !matches!(job.state, JobState::WaitingIo | JobState::Ready) {
+                return Err(format!("waiting job {id} is {:?}", job.state));
+            }
+            if !job.marked {
+                return Err(format!("waiting job {id} is not marked"));
+            }
+            let listed = self.ready.get(&job.age) == Some(&id);
+            let should = job.state == JobState::Ready && !job.claimed && job.stopping.is_none();
+            if listed != should {
+                return Err(format!("ready set disagrees about job {id}"));
+            }
+        }
+        if self.ready.len() > self.waiting.len() {
+            return Err("ready set lists jobs that do not wait".into());
+        }
+        // invNoDeadlock: a ready job that could be re-admitted was.
+        if !self.ready.is_empty()
+            && self.admitted.len() < self.limits.max_admitted
+            && (self.admitted.is_empty() || self.total_u128() <= u128::from(self.budget))
+        {
+            return Err("invNoDeadlock: a ready job waits beside a free slot".into());
+        }
+        for job in &self.admitted {
+            if job.state == JobState::Ready {
+                return Err(format!("active job {} is Ready", job.id));
+            }
+            if job.state == JobState::WaitingIo && !job.marked {
+                return Err(format!("job {} waits in its slot unmarked", job.id));
             }
         }
         Ok(())
@@ -2591,7 +2996,8 @@ mod tests {
                             total_evictions += 1;
                             handle_release(release, &mut pending_exits);
                         }
-                        EvictOutcome::Abandoned { release, .. } => {
+                        EvictOutcome::Abandoned { release, .. }
+                        | EvictOutcome::Interrupted { release } => {
                             terminated += 1;
                             handle_release(release, &mut pending_exits);
                         }

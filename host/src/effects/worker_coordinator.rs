@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+/// `WorkFault` class byte for `Interrupted` (allocations.adoc, W worker
+/// failures 16-23; `platform/WorkerRuntime.roc`).
+const WORK_FAULT_INTERRUPTED: u8 = 16;
 const BUDGET_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Production function-pointer factory registered by `roc_windows_register_workers`.
@@ -555,6 +558,22 @@ fn handle_attempt_complete(
                                     outcome: Outcome::Bytes(service_answer(true, 7, 0, &[])),
                                 });
                             }
+                        }
+                        plan.wake_pump = true;
+                        inner.apply_release(release, &mut plan);
+                    }
+                    Some(EvictOutcome::Interrupted { release }) => {
+                        // D7: the run had waited, so it may have acted on the
+                        // outside world; it ends Lost(Interrupted), never rerun.
+                        let live = inner.requests.remove(&effect_id);
+                        let answer = service_answer(true, 11, 0, &[WORK_FAULT_INTERRUPTED]);
+                        completion_event =
+                            Some((EffectEvent::Completed, answer.len() as u64, "interrupted"));
+                        if live.as_ref().is_some_and(|l| l.delivers) {
+                            plan.direct_completions.push(CompletedWork {
+                                effect_id,
+                                outcome: Outcome::Bytes(answer),
+                            });
                         }
                         plan.wake_pump = true;
                         inner.apply_release(release, &mut plan);
@@ -1213,6 +1232,7 @@ mod tests {
             waiting_cpu: u32::from_le_bytes(body[28..32].try_into().unwrap()),
             waiting_memory: u32::from_le_bytes(body[32..36].try_into().unwrap()),
             low_memory: body[36] != 0,
+            waiting_io: 0,
         };
         (ends, tag, cap)
     }

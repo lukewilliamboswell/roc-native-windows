@@ -108,6 +108,7 @@ mod tests {
             waiting_cpu: 3,
             waiting_memory: 1,
             low_memory: true,
+            waiting_io: 0,
         };
         let row = observe_record(cap, 7);
         assert_eq!(row.at, 7);
