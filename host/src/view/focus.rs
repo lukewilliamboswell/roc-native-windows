@@ -72,12 +72,9 @@ impl Surface {
                 view.force_pending = false;
                 view.write_edit(&view.props.caption);
             }
-            Control::Edit | Control::SearchBox if view.force_pending => {
+            Control::Edit if view.force_pending => {
                 view.force_pending = false;
                 view.write_edit(&view.props.caption);
-                if let Some(search) = &mut view.search_box {
-                    search.set_has_text(!window_text(handle).is_empty());
-                }
             }
             _ => {}
         }

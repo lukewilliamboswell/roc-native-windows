@@ -16,18 +16,22 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, IUIAutomationRangeValuePattern,
-    IUIAutomationTextPattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Character, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_InvokePatternId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+    ToggleState_Indeterminate, ToggleState_Off, TreeScope_Descendants, UIA_CheckBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
     UIA_LiveSettingPropertyId, UIA_NamePropertyId, UIA_ProgressBarControlTypeId,
-    UIA_RangeValuePatternId, UIA_TextPatternId,
+    UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId, UIA_SelectionItemPatternId,
+    UIA_SliderControlTypeId, UIA_TextPatternId, UIA_TogglePatternId,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_SPACE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
     PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_PAINT, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_PAINT, WM_SETFOCUS, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows_sys::core::w;
 
@@ -399,6 +403,61 @@ fn scene_host_wire_events_honor_disabled_and_enter_space_click_synthesis() {
             .any(|e| e.node == 2 && e.event == "click"),
         "expected synthesized click on Space for Role::Button, got {space_events:?}"
     );
+
+    // 3. Space synthesizes `click` on CheckBox, Switch, and Radio (and honors disabled).
+    {
+        let s = host.scene_mut();
+        for (id, role) in [(10, "checkbox"), (11, "switch"), (12, "radio")] {
+            let n = NodeId(id);
+            s.create_node(n, NodeKind::Box);
+            s.set_attr(n, "a11y-role", role);
+            s.set_attr(n, "focusable", "true");
+        }
+        let disabled_group = NodeId(13);
+        s.create_node(disabled_group, NodeKind::Box);
+        s.set_attr(disabled_group, "a11y-disabled", "true");
+        let disabled_radio = NodeId(14);
+        s.create_node(disabled_radio, NodeKind::Box);
+        s.set_attr(disabled_radio, "a11y-role", "radio");
+        s.set_attr(disabled_radio, "focusable", "true");
+        s.set_children(disabled_group, &[disabled_radio]);
+
+        s.set_children(
+            NodeId(1),
+            &[
+                NodeId(2),
+                NodeId(3),
+                NodeId(10),
+                NodeId(11),
+                NodeId(12),
+                disabled_group,
+            ],
+        );
+        s.layout(300.0, 200.0, 1.0);
+    }
+
+    for id in [10u64, 11, 12] {
+        assert!(host.scene_mut().set_focus(Some(NodeId(id))));
+        host.drain_wire_events();
+        host.scene_mut()
+            .key_down(SceneKey::Space, Modifiers::default());
+        let evs = host.drain_wire_events();
+        assert!(
+            evs.iter()
+                .any(|e| e.node == id as usize && e.event == "click"),
+            "expected synthesized click on Space for node {id}, got {evs:?}"
+        );
+    }
+    // Ancestor disabled must suppress Space click synthesis on Radio.
+    assert!(host.scene_mut().set_focus(Some(NodeId(14))));
+    host.drain_wire_events();
+    host.scene_mut()
+        .key_down(SceneKey::Space, Modifiers::default());
+    let disabled_evs = host.drain_wire_events();
+    assert!(
+        !disabled_evs.iter().any(|e| e.event == "click"),
+        "ancestor-disabled radio must not synthesize click on Space, got {disabled_evs:?}"
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -436,18 +495,28 @@ unsafe extern "system" fn uia_test_wndproc(
         let _ = h.handle_wm_paint();
         return 0;
     }
-    if message == SCENE_A11Y_ACTION {
-        let (a11y_events, wire_events) = match lookup_host(hwnd) {
+    if matches!(
+        message,
+        SCENE_A11Y_ACTION | WM_KEYDOWN | WM_SETFOCUS | WM_KILLFOCUS
+    ) {
+        let (a11y_events, wire_events, needs_focus) = match lookup_host(hwnd) {
             Some(host) => match host.try_borrow_mut() {
                 Ok(mut h) => {
                     let (_, a11y) = h.handle_message(message, wparam, lparam);
                     let wire = h.drain_wire_events();
-                    (a11y, wire)
+                    let focus_req = h.take_pending_hwnd_focus();
+                    (a11y, wire, focus_req)
                 }
-                Err(_) => (None, Vec::new()),
+                Err(_) => (None, Vec::new(), false),
             },
-            None => (None, Vec::new()),
+            None => (None, Vec::new(), false),
         };
+        if needs_focus {
+            // SAFETY: Claim Win32 keyboard focus for this test window outside borrows.
+            unsafe {
+                SetFocus(hwnd);
+            }
+        }
         if let Some(ev) = a11y_events {
             ev.raise();
         }
@@ -460,7 +529,9 @@ unsafe extern "system" fn uia_test_wndproc(
                 }
             });
         }
-        return 0;
+        if message == SCENE_A11Y_ACTION || message == WM_KEYDOWN {
+            return 0;
+        }
     }
     if message == WM_QUERY_TEXT_SEL {
         let sel = lookup_host(hwnd).and_then(|host| {
@@ -643,7 +714,61 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(progress, "a11y-value", "1");
                 s.set_attr(progress, "a11y-name", "Transfer progress");
 
-                s.set_children(root, &[status, button, slider, text_input, progress]);
+                // Role::CheckBox (unchecked, toggleable, focusable for VK_SPACE).
+                let checkbox = NodeId(60);
+                s.create_node(checkbox, NodeKind::Box);
+                s.set_attr(checkbox, "layout-h", "28");
+                s.set_attr(checkbox, "a11y-role", "checkbox");
+                s.set_attr(checkbox, "a11y-name", "Accent title bar");
+                s.set_attr(checkbox, "a11y-checked", "false");
+                s.set_attr(checkbox, "a11y-actions", "click,focus");
+                s.set_attr(checkbox, "focusable", "true");
+
+                // Role::CheckBox (mixed -> ToggleState_Indeterminate).
+                let mixed_cb = NodeId(61);
+                s.create_node(mixed_cb, NodeKind::Box);
+                s.set_attr(mixed_cb, "layout-h", "28");
+                s.set_attr(mixed_cb, "a11y-role", "checkbox");
+                s.set_attr(mixed_cb, "a11y-name", "Complete all tasks");
+                s.set_attr(mixed_cb, "a11y-checked", "mixed");
+                s.set_attr(mixed_cb, "a11y-actions", "click,focus");
+                s.set_attr(mixed_cb, "focusable", "true");
+
+                // Role::RadioButton (unchecked -> ISelectionItemProvider).
+                let radio_dark = NodeId(70);
+                s.create_node(radio_dark, NodeKind::Box);
+                s.set_attr(radio_dark, "layout-h", "28");
+                s.set_attr(radio_dark, "a11y-role", "radio");
+                s.set_attr(radio_dark, "a11y-name", "Dark");
+                s.set_attr(radio_dark, "a11y-checked", "false");
+                s.set_attr(radio_dark, "a11y-actions", "click,focus");
+                s.set_attr(radio_dark, "focusable", "true");
+
+                // Role::Slider with a11y-disabled="true".
+                let disabled_slider = NodeId(80);
+                s.create_node(disabled_slider, NodeKind::Box);
+                s.set_attr(disabled_slider, "layout-h", "28");
+                s.set_attr(disabled_slider, "a11y-role", "slider");
+                s.set_attr(disabled_slider, "a11y-name", "Accent hue");
+                s.set_attr(disabled_slider, "a11y-disabled", "true");
+                s.set_attr(disabled_slider, "a11y-value-now", "180");
+                s.set_attr(disabled_slider, "a11y-value-min", "0");
+                s.set_attr(disabled_slider, "a11y-value-max", "360");
+
+                s.set_children(
+                    root,
+                    &[
+                        status,
+                        button,
+                        slider,
+                        text_input,
+                        progress,
+                        checkbox,
+                        mixed_cb,
+                        radio_dark,
+                        disabled_slider,
+                    ],
+                );
                 s.set_root(Some(root));
                 host.layout_to_client();
                 let _ = host.present();
@@ -780,6 +905,96 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
         assert!(
             (ratio - 0.25).abs() < 1e-6,
             "expected normalized progress 0.25, got {ratio} (val={val}, min={min}, max={max})"
+        );
+
+        // 6. Role::CheckBox -> ControlType.CheckBox + IToggleProvider (Off, Toggle() -> click,
+        //    Mixed -> ToggleState_Indeterminate, WM_KEYDOWN VK_SPACE -> click).
+        let cb_el = find_uia_by_name(&uia, &root, "Accent title bar");
+        let cb_type = cb_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on CheckBox");
+        assert_eq!(
+            i32::try_from(&cb_type).expect("CheckBox ControlType i32"),
+            UIA_CheckBoxControlTypeId.0
+        );
+        let cb_toggle: IUIAutomationTogglePattern = cb_el
+            .GetCurrentPatternAs(UIA_TogglePatternId)
+            .expect("IUIAutomationTogglePattern on CheckBox");
+        assert_eq!(
+            cb_toggle.CurrentToggleState().expect("CurrentToggleState"),
+            ToggleState_Off
+        );
+        cb_toggle.Toggle().expect("Toggle()");
+        assert!(
+            wait_for_event(&events_log, |e| e.node == 60 && e.event == "click"),
+            "expected click from UIA Toggle(), got {:?}",
+            events_log.lock().ok()
+        );
+        // Clear logged events, focus checkbox via UIA SetFocus, and post WM_KEYDOWN VK_SPACE.
+        if let Ok(mut guard) = events_log.lock() {
+            guard.clear();
+        }
+        cb_el.SetFocus().expect("SetFocus on CheckBox");
+        PostMessageW(hwnd, WM_KEYDOWN, usize::from(VK_SPACE), 1);
+        assert!(
+            wait_for_event(&events_log, |e| e.node == 60 && e.event == "click"),
+            "expected click from WM_KEYDOWN VK_SPACE on CheckBox, got {:?}",
+            events_log.lock().ok()
+        );
+
+        let mixed_el = find_uia_by_name(&uia, &root, "Complete all tasks");
+        let mixed_toggle: IUIAutomationTogglePattern = mixed_el
+            .GetCurrentPatternAs(UIA_TogglePatternId)
+            .expect("IUIAutomationTogglePattern on Mixed CheckBox");
+        assert_eq!(
+            mixed_toggle
+                .CurrentToggleState()
+                .expect("CurrentToggleState(Mixed)"),
+            ToggleState_Indeterminate
+        );
+
+        // 7. Role::RadioButton -> ControlType.RadioButton + ISelectionItemProvider
+        //    (CurrentIsSelected == false, Select() fires `click`).
+        let radio_el = find_uia_by_name(&uia, &root, "Dark");
+        let radio_type = radio_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on RadioButton");
+        assert_eq!(
+            i32::try_from(&radio_type).expect("RadioButton ControlType i32"),
+            UIA_RadioButtonControlTypeId.0
+        );
+        let radio_sel: IUIAutomationSelectionItemPattern = radio_el
+            .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+            .expect("IUIAutomationSelectionItemPattern on RadioButton");
+        assert!(
+            !radio_sel
+                .CurrentIsSelected()
+                .expect("CurrentIsSelected")
+                .as_bool(),
+            "expected Dark RadioButton CurrentIsSelected == false"
+        );
+        radio_sel.Select().expect("Select()");
+        assert!(
+            wait_for_event(&events_log, |e| e.node == 70 && e.event == "click"),
+            "expected click from UIA Select() on RadioButton, got {:?}",
+            events_log.lock().ok()
+        );
+
+        // 8. Role::Slider with a11y-disabled="true" -> ControlType.Slider + CurrentIsEnabled == false.
+        let disabled_slider_el = find_uia_by_name(&uia, &root, "Accent hue");
+        let ds_type = disabled_slider_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on disabled Slider");
+        assert_eq!(
+            i32::try_from(&ds_type).expect("disabled Slider ControlType i32"),
+            UIA_SliderControlTypeId.0
+        );
+        let ds_enabled = disabled_slider_el
+            .GetCurrentPropertyValue(UIA_IsEnabledPropertyId)
+            .expect("GetCurrentPropertyValue(IsEnabled) on disabled Slider");
+        assert!(
+            !bool::try_from(&ds_enabled).expect("IsEnabled bool"),
+            "expected disabled Slider CurrentIsEnabled == false"
         );
     });
 

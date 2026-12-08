@@ -8,15 +8,14 @@
 
 use crate::controls::list_view::{CellStyle, TableStyles};
 use crate::style::native::{
-    ButtonFace, ButtonPalette, Canvas, CheckColors, DropTargetColors, FieldColors, HeaderColors,
-    ListColors, Palette, RangeColors, Selection, SwitchColors, TabColors, buffered,
-    draw_tabular_text, slider_fill, switch_layout, with_switch_pixels_progress,
+    ButtonFace, ButtonPalette, Canvas, DropTargetColors, FieldColors, HeaderColors, ListColors,
+    Palette, Selection, TabColors, buffered, draw_tabular_text,
 };
 use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
     DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -53,10 +52,9 @@ pub(crate) use paint::{
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
-    DropTargetConfig, IconButtonConfig, IconGlyph, TabStyleConfig, clear_props, set_button,
-    set_button_glyph, set_check, set_colors, set_drop_target, set_drop_target_active,
-    set_field_colors, set_field_invalid, set_header, set_icon_button, set_list_colors,
-    set_list_styles, set_list_tabular, set_menu_chevron, set_range, set_selection, set_switch,
+    DropTargetConfig, TabStyleConfig, clear_props, set_button, set_button_glyph, set_colors,
+    set_drop_target, set_drop_target_active, set_field_colors, set_field_invalid, set_header,
+    set_list_colors, set_list_styles, set_list_tabular, set_menu_chevron, set_selection,
     set_tab_badges, set_tab_glyphs, set_tab_style, set_toolbar_glyphs, set_tree_glyphs,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
@@ -999,150 +997,6 @@ mod tests {
     }
 
     #[test]
-    fn fluent_checkbox_aggregate_and_radio_paint_without_gdi_leaks_and_respect_high_contrast() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        for appearance in [
-            "light;0,120,215;system;system",
-            "dark;0,120,215;system;system",
-        ] {
-            let host = TestHost::mount(appearance, |c| {
-                c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-checkbox")
-                    .attr(10, "title", Some("Enable sync"))
-                    .attr(10, "checked", Some("true"))
-                    .element(11, 3, 0, "ui-aggregate-checkbox")
-                    .attr(11, "title", Some("Select all"))
-                    .attr(11, "check-state", Some("mixed"))
-                    .element(12, 3, 0, "ui-radio-group")
-                    .attr(12, "label", Some("Theme"))
-                    .attr(12, "selected", Some("a"))
-                    .element(13, 12, 0, "ui-choice")
-                    .attr(13, "key", Some("a"))
-                    .attr(13, "label", Some("Alpha"))
-                    .element(14, 12, 0, "ui-choice")
-                    .attr(14, "key", Some("b"))
-                    .attr(14, "label", Some("Beta"));
-            });
-            let cb_hwnd = host.handle(10);
-            let agg_hwnd = host.handle(11);
-            let radio_group = host.tree.key(12).unwrap();
-            let radios = host.surface().radio_handles(radio_group);
-            assert_eq!(radios.len(), 2);
-
-            let (cc, _) = props::check_colors(cb_hwnd).expect("fluent check colors");
-            let rect = RECT {
-                left: 0,
-                top: 0,
-                right: 160,
-                bottom: 30,
-            };
-
-            // Checked checkbox: accent fill + high-contrast checkmark, zero GDI leaks.
-            let (cb_pixels, work) = capture_dib(160, 30, |dc| {
-                let mut details = NMCUSTOMDRAW::default();
-                details.hdr.hwndFrom = cb_hwnd;
-                details.hdr.code = NM_CUSTOMDRAW;
-                details.dwDrawStage = CDDS_PREPAINT;
-                details.hdc = dc;
-                details.rc = rect;
-                assert_eq!(
-                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
-                    Some(CDRF_SKIPDEFAULT as LRESULT)
-                );
-            });
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(cb_pixels.contains(&cc.accent));
-            assert!(cb_pixels.contains(&cc.glyph));
-
-            // Mixed aggregate checkbox: accent fill + centered bar distinct from checked.
-            let (agg_pixels, work) = capture_dib(160, 30, |dc| {
-                let mut details = NMCUSTOMDRAW::default();
-                details.hdr.hwndFrom = agg_hwnd;
-                details.hdr.code = NM_CUSTOMDRAW;
-                details.dwDrawStage = CDDS_PREPAINT;
-                details.hdc = dc;
-                details.rc = rect;
-                assert_eq!(
-                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
-                    Some(CDRF_SKIPDEFAULT as LRESULT)
-                );
-            });
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(agg_pixels.contains(&cc.accent));
-            assert!(agg_pixels.contains(&cc.glyph));
-            assert_ne!(cb_pixels, agg_pixels);
-
-            // Selected radio paints accent outer circle + inner thumb dot; hover grows thumb.
-            let (radio_rest, work) = capture_dib(160, 30, |dc| {
-                let mut details = NMCUSTOMDRAW::default();
-                details.hdr.hwndFrom = radios[0];
-                details.hdr.code = NM_CUSTOMDRAW;
-                details.dwDrawStage = CDDS_PREPAINT;
-                details.hdc = dc;
-                details.rc = rect;
-                assert_eq!(
-                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
-                    Some(CDRF_SKIPDEFAULT as LRESULT)
-                );
-            });
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(radio_rest.contains(&cc.accent));
-            assert!(radio_rest.contains(&cc.glyph));
-
-            let (radio_hot, _) = capture_dib(160, 30, |dc| {
-                let mut details = NMCUSTOMDRAW::default();
-                details.hdr.hwndFrom = radios[0];
-                details.hdr.code = NM_CUSTOMDRAW;
-                details.dwDrawStage = CDDS_PREPAINT;
-                details.uItemState = CDIS_HOT;
-                details.hdc = dc;
-                details.rc = rect;
-                assert_eq!(
-                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
-                    Some(CDRF_SKIPDEFAULT as LRESULT)
-                );
-            });
-            assert_ne!(radio_rest, radio_hot);
-
-            // High Contrast delegates back to native Windows drawing.
-            let orig = props::colors(cb_hwnd).unwrap();
-            set_colors(
-                cb_hwnd,
-                orig.brush,
-                orig.background,
-                orig.foreground,
-                false,
-                false,
-                true,
-                false,
-            );
-            set_check(cb_hwnd, None, false);
-            let (_, _) = capture_dib(160, 30, |dc| {
-                let mut details = NMCUSTOMDRAW::default();
-                details.hdr.hwndFrom = cb_hwnd;
-                details.hdr.code = NM_CUSTOMDRAW;
-                details.dwDrawStage = CDDS_PREPAINT;
-                details.hdc = dc;
-                details.rc = rect;
-                assert_eq!(
-                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
-                    None
-                );
-            });
-        }
-    }
-
-    #[test]
     fn fluent_text_field_and_text_area_password_feedback_and_rounded_frame() {
         use crate::test_host::{CONTENT, TestHost};
 
@@ -1657,18 +1511,18 @@ mod tests {
         motion::set_enabled_for_test(Some(true));
         motion::set_clock_for_test(Some(1000));
 
-        assert_eq!(motion::scalar(ctrl, 0.0, false), 0.0);
+        assert_eq!(motion::span(ctrl, 0.0, 10.0, false), (0.0, 10.0));
         assert!(!motion::is_animating(ctrl));
 
-        let start_val = motion::scalar(ctrl, 1.0, false);
-        assert_eq!(start_val, 0.0);
+        let start_val = motion::span(ctrl, 100.0, 110.0, false);
+        assert_eq!(start_val, (0.0, 10.0));
         assert!(motion::is_animating(ctrl));
 
         motion::set_clock_for_test(Some(1060));
-        let mid_val = motion::scalar(ctrl, 1.0, false);
+        let (mid_l, mid_r) = motion::span(ctrl, 100.0, 110.0, false);
         assert!(
-            mid_val > 0.5 && mid_val < 1.0,
-            "expected eased mid value, got {mid_val}"
+            mid_l > 50.0 && mid_l < 100.0 && mid_r > 60.0 && mid_r < 110.0,
+            "expected eased mid value, got ({mid_l}, {mid_r})"
         );
         assert!(motion::is_animating(ctrl));
 
@@ -1676,16 +1530,16 @@ mod tests {
         // SAFETY: Dispatch our motion WM_TIMER to trigger completion auto-kill.
         unsafe { SendMessageW(ctrl, WM_TIMER, motion::MOTION_TIMER_ID, 0) };
         assert!(!motion::is_animating(ctrl));
-        assert_eq!(motion::scalar(ctrl, 1.0, false), 1.0);
+        assert_eq!(motion::span(ctrl, 100.0, 110.0, false), (100.0, 110.0));
 
         // Spec mode strictly skips animation and snaps immediately.
         crate::set_spec_active(true);
-        assert_eq!(motion::scalar(ctrl, 0.0, false), 0.0);
+        assert_eq!(motion::span(ctrl, 0.0, 10.0, false), (0.0, 10.0));
         assert!(!motion::is_animating(ctrl));
         crate::set_spec_active(false);
 
         // High Contrast strictly skips animation and snaps immediately.
-        assert_eq!(motion::scalar(ctrl, 1.0, true), 1.0);
+        assert_eq!(motion::span(ctrl, 100.0, 110.0, true), (100.0, 110.0));
         assert!(!motion::is_animating(ctrl));
 
         // SPI_GETCLIENTAREAANIMATION disabled strictly skips animation.
@@ -1707,68 +1561,6 @@ mod tests {
         // Restore default test hooks.
         motion::set_enabled_for_test(None);
         motion::set_clock_for_test(None);
-    }
-
-    #[test]
-    fn search_box_toggles_clear_button_paints_frame_with_zero_gdi_leaks_and_cleans_up() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
-            c.element(3, CONTENT, 0, "ui-vstack")
-                .element(10, 3, 0, "ui-search-box")
-                .attr(10, "label", Some("Filter"))
-                .attr(10, "placeholder", Some("Search..."))
-                .attr(10, "value", Some(""));
-        });
-        let key = host.tree.key(10).unwrap();
-        let edit = host.handle(10);
-        let (frame, clear) = host.surface().search_box_handles(key).unwrap();
-
-        // Empty value keeps clear button hidden.
-        // SAFETY: Querying style of live child HWND.
-        assert_eq!(
-            unsafe { GetWindowLongPtrW(clear, GWL_STYLE) } as u32 & WS_VISIBLE,
-            0
-        );
-
-        // Non-empty value shows clear button.
-        host.apply(|c| {
-            c.attr(10, "value", Some("invoice"));
-        });
-        assert_ne!(
-            unsafe { GetWindowLongPtrW(clear, GWL_STYLE) } as u32 & WS_VISIBLE,
-            0
-        );
-
-        // Paint frame (rounded container + magnifying glass) with zero GDI leaks.
-        let (fw, fh, frame_pixels, work) = capture_control(frame);
-        assert!(fw > 100 && fh >= 28);
-        work.at_most(&[
-            (crate::work::Op::CreateBrush, 0),
-            (crate::work::Op::CreateFont, 0),
-            (crate::work::Op::DeleteObject, 0),
-        ]);
-        assert!(!frame_pixels.is_empty());
-
-        // Clearing via helper empties text and hides clear button.
-        assert!(host.surface_mut().search_box_clear(key));
-        assert_eq!(crate::win32::window_text(edit), "");
-        assert_eq!(
-            unsafe { GetWindowLongPtrW(clear, GWL_STYLE) } as u32 & WS_VISIBLE,
-            0
-        );
-        // Second clear on empty text is a no-op returning false.
-        assert!(!host.surface_mut().search_box_clear(key));
-
-        // Unmount destroys edit, frame, and clear button cleanly.
-        host.apply(|c| {
-            c.remove(10);
-        });
-        unsafe {
-            assert_eq!(IsWindow(edit), 0);
-            assert_eq!(IsWindow(frame), 0);
-            assert_eq!(IsWindow(clear), 0);
-        }
     }
 
     #[test]
@@ -1802,9 +1594,11 @@ mod tests {
                 .attr(30, "a11y-name", Some("Info: Ready"))
                 .element(31, 30, 0, "prim-text")
                 .text(32, 31, 0, "Ready")
-                .element(60, 3, 0, "ui-search-box")
-                .attr(60, "label", Some("Find"))
-                .attr(60, "value", Some(""));
+                .element(60, 3, 0, "prim-box")
+                .attr(60, "spec-kind", Some("search-box"))
+                .attr(60, "a11y-name", Some("Find"))
+                .element(61, 60, 0, "prim-text-edit")
+                .attr(61, "value", Some(""));
         };
 
         let mut inc = TestHost::mount("light;0,120,215;system;system", build);
@@ -1835,7 +1629,7 @@ mod tests {
                 .set_text(22, "Right click updated")
                 .attr(30, "a11y-name", Some("Critical: Retry"))
                 .set_text(32, "Retry")
-                .attr(60, "value", Some("hello"));
+                .attr(61, "value", Some("hello"));
         };
         inc.apply(edit);
         full.apply(edit);

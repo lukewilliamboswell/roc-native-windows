@@ -995,23 +995,6 @@ pub(crate) mod native {
             }
         }
 
-        pub(crate) fn divider(&self, background: COLORREF) -> Paint {
-            let line = self.divider_color(background);
-            Paint {
-                background: line,
-                foreground: self.foreground,
-                border: None,
-                format: 0,
-                panel: true,
-                top_border_only: false,
-                tabular: false,
-                glyph: None,
-                outer_background: background,
-                radius_dip: 0,
-                elevation: None,
-            }
-        }
-
         pub(crate) fn divider_color(&self, background: COLORREF) -> COLORREF {
             if self.high_contrast {
                 self.foreground
@@ -1301,20 +1284,6 @@ pub(crate) mod native {
     }
 
     impl Palette {
-        /// The toggle switch colors on a background: the accent fill
-        /// reaches 3:1 against it and the outline uses the secondary tone.
-        pub(crate) fn switch(&self, background: COLORREF) -> SwitchColors {
-            if self.high_contrast {
-                return SwitchColors::system();
-            }
-            SwitchColors::accent(
-                readable(self.accent, self.foreground, background, 3.0),
-                self.text(background, "secondary", "", false).foreground,
-                self.text(background, "primary", "", false).foreground,
-                background,
-            )
-        }
-
         pub(crate) fn high_contrast(&self) -> bool {
             self.high_contrast
         }
@@ -1326,349 +1295,6 @@ pub(crate) mod native {
         pub(crate) fn rtl(&self) -> bool {
             self.rtl
         }
-    }
-
-    /// The colors of a toggle switch. The track is filled with `on` and
-    /// holds a `thumb`; when off, the outline and thumb both use `off`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct SwitchColors {
-        pub(crate) on: COLORREF,
-        pub(crate) thumb: COLORREF,
-        pub(crate) off: COLORREF,
-        pub(crate) text: COLORREF,
-    }
-
-    impl SwitchColors {
-        /// A filled track whose thumb is white on light backgrounds and
-        /// black on dark ones, as in Fluent, unless the other reads better
-        /// on the track.
-        pub(crate) fn accent(
-            on: COLORREF,
-            off: COLORREF,
-            text: COLORREF,
-            background: COLORREF,
-        ) -> Self {
-            let (white, black) = (0x00ff_ffff, 0);
-            let (preferred, other) = if contrast(black, background) >= contrast(white, background) {
-                (white, black)
-            } else {
-                (black, white)
-            };
-            let thumb = if contrast(preferred, on) >= 3.0
-                || contrast(preferred, on) >= contrast(other, on)
-            {
-                preferred
-            } else {
-                other
-            };
-            Self {
-                on,
-                thumb,
-                off,
-                text,
-            }
-        }
-
-        /// Contrast themes draw with the paired system colors.
-        pub(crate) fn system() -> Self {
-            // SAFETY: GetSysColor has no preconditions.
-            unsafe {
-                Self {
-                    on: GetSysColor(COLOR_HIGHLIGHT),
-                    thumb: GetSysColor(COLOR_HIGHLIGHTTEXT),
-                    off: GetSysColor(COLOR_WINDOWTEXT),
-                    text: GetSysColor(COLOR_WINDOWTEXT),
-                }
-            }
-        }
-
-        /// Dim every part toward the background, or use the system's gray
-        /// text in a contrast theme.
-        pub(crate) fn disabled(self, background: COLORREF, high_contrast: bool) -> Self {
-            if high_contrast {
-                // SAFETY: GetSysColor has no preconditions.
-                let gray = unsafe { GetSysColor(COLOR_GRAYTEXT) };
-                return Self {
-                    on: gray,
-                    thumb: background,
-                    off: gray,
-                    text: gray,
-                };
-            }
-            let dim = |color| mix(color, background, 45);
-            Self {
-                on: dim(self.on),
-                thumb: dim(self.thumb),
-                off: dim(self.off),
-                text: dim(self.text),
-            }
-        }
-    }
-
-    /// Where a toggle switch draws its track, thumb and label.
-    #[derive(Clone, Copy)]
-    pub(crate) struct SwitchLayout {
-        pub(crate) track: RECT,
-        pub(crate) thumb: RECT,
-        pub(crate) text: RECT,
-    }
-
-    /// The Fluent switch: a 40Ã—20 DIP pill with a 12 DIP thumb (14 when
-    /// hovered) and the label 8 DIP from the track. Right to left puts the
-    /// track at the right edge and the on position at its left end.
-    pub(crate) fn switch_layout(
-        client: RECT,
-        dpi: u32,
-        on: bool,
-        hot: bool,
-        rtl: bool,
-    ) -> SwitchLayout {
-        let dip = |value| crate::layout::scale(dpi, value);
-        let (width, height, gap) = (dip(40), dip(20), dip(8));
-        let top = client.top + (client.bottom - client.top - height) / 2;
-        let left = if rtl {
-            client.right - width
-        } else {
-            client.left
-        };
-        let track = RECT {
-            left,
-            top,
-            right: left + width,
-            bottom: top + height,
-        };
-        let size = dip(if hot { 14 } else { 12 });
-        let inset = (height - size) / 2;
-        let thumb_left = if on != rtl {
-            track.right - inset - size
-        } else {
-            track.left + inset
-        };
-        let thumb = RECT {
-            left: thumb_left,
-            top: top + inset,
-            right: thumb_left + size,
-            bottom: top + inset + size,
-        };
-        let text = if rtl {
-            RECT {
-                left: client.left,
-                right: track.left - gap,
-                ..client
-            }
-        } else {
-            RECT {
-                left: track.right + gap,
-                ..client
-            }
-        };
-        SwitchLayout { track, thumb, text }
-    }
-
-    /// Antialiased BGRA pixels for the track rectangle, composited over the
-    /// background, in top-down rows, written into a reusable thread-local buffer.
-    #[cfg(test)]
-    pub(crate) fn with_switch_pixels<R>(
-        layout: &SwitchLayout,
-        colors: SwitchColors,
-        background: COLORREF,
-        on: bool,
-        stroke: f32,
-        f: impl FnOnce(&[u32]) -> R,
-    ) -> R {
-        let thumb = layout.thumb;
-        let thumb_radius = (thumb.right - thumb.left) as f32 / 2.0;
-        let thumb_center = (
-            (thumb.left + thumb.right) as f32 / 2.0,
-            (thumb.top + thumb.bottom) as f32 / 2.0,
-        );
-        with_switch_pixels_at(
-            layout.track,
-            thumb_center,
-            thumb_radius,
-            colors,
-            background,
-            None,
-            if on { 1.0 } else { 0.0 },
-            stroke,
-            false,
-            f,
-        )
-    }
-
-    /// Signed distance to an axis-aligned rounded box centered at `(cx, cy)`
-    /// with half-extents `(hx, hy)` and corner radius `r`.
-    fn sd_round_rect(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-        let r = r.min(hx).min(hy).max(0.0);
-        let qx = (x - cx).abs() - (hx - r);
-        let qy = (y - cy).abs() - (hy - r);
-        let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-        let inside = qx.max(qy).min(0.0);
-        outside + inside - r
-    }
-
-    /// Antialiased BGRA pixels for a toggle switch at continuous animation
-    /// `progress` in `0.0..=1.0` (`0.0` = off, `1.0` = on), smoothly gliding
-    /// the thumb X and crossfading track fill & thumb color. When `backdrop`
-    /// is supplied (top-down BGR pixels matching `layout.track`), uncovered
-    /// pixels and antialiased edges blend directly over the baked shader.
-    /// When `square` is true, renders a crisp rectangular track and square
-    /// inner thumb (1–2 DIP radius) instead of a capsule and circle.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_switch_pixels_progress<R>(
-        layout: &SwitchLayout,
-        colors: SwitchColors,
-        background: COLORREF,
-        backdrop: Option<&[u32]>,
-        progress: f32,
-        rtl: bool,
-        stroke: f32,
-        square: bool,
-        f: impl FnOnce(&[u32]) -> R,
-    ) -> R {
-        let progress = progress.clamp(0.0, 1.0);
-        let track = layout.track;
-        let height = track.bottom - track.top;
-        let size = layout.thumb.right - layout.thumb.left;
-        let inset = (height - size) / 2;
-        let left_x = (track.left + inset) as f32 + size as f32 / 2.0;
-        let right_x = (track.right - inset - size) as f32 + size as f32 / 2.0;
-        let (off_x, on_x) = if rtl {
-            (right_x, left_x)
-        } else {
-            (left_x, right_x)
-        };
-        let thumb_center = (
-            off_x + (on_x - off_x) * progress,
-            (layout.thumb.top + layout.thumb.bottom) as f32 / 2.0,
-        );
-        with_switch_pixels_at(
-            track,
-            thumb_center,
-            size as f32 / 2.0,
-            colors,
-            background,
-            backdrop,
-            progress,
-            stroke,
-            square,
-            f,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_switch_pixels_at<R>(
-        track: RECT,
-        thumb_center: (f32, f32),
-        thumb_radius: f32,
-        colors: SwitchColors,
-        background: COLORREF,
-        backdrop: Option<&[u32]>,
-        progress: f32,
-        stroke: f32,
-        square: bool,
-        f: impl FnOnce(&[u32]) -> R,
-    ) -> R {
-        let (width, height) = (track.right - track.left, track.bottom - track.top);
-        let radius = height as f32 / 2.0;
-        let ends = (track.left as f32 + radius, track.right as f32 - radius);
-        let middle = track.top as f32 + radius;
-        let track_cx = (track.left + track.right) as f32 / 2.0;
-        let track_cy = (track.top + track.bottom) as f32 / 2.0;
-        let track_hx = width as f32 / 2.0;
-        let track_hy = height as f32 / 2.0;
-        let square_track_r = (stroke * 1.5).clamp(1.0, 2.0);
-        let square_thumb_r = stroke.clamp(1.0, 1.5);
-        let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
-        let blend = |under: [f32; 3], color: COLORREF, amount: f32| {
-            let color = color.to_le_bytes();
-            std::array::from_fn(|index| {
-                under[index] + (f32::from(color[index]) - under[index]) * amount
-            })
-        };
-        let solid = background.to_le_bytes().map(f32::from);
-        let solid = [solid[0], solid[1], solid[2]];
-        let knob = if progress <= 0.0 {
-            colors.off
-        } else if progress >= 1.0 {
-            colors.thumb
-        } else {
-            mix_color(colors.off, colors.thumb, progress)
-        };
-        let count = (width.max(0) * height.max(0)) as usize;
-        CANVAS_BGR.with(|scratch| {
-            let mut pixels = scratch.borrow_mut();
-            pixels.clear();
-            pixels.reserve(count);
-            for row in 0..height {
-                for column in 0..width {
-                    let base = if let Some(under) = backdrop {
-                        let index = (row * width + column) as usize;
-                        let [blue, green, red, _] =
-                            under.get(index).copied().unwrap_or(0).to_le_bytes();
-                        [f32::from(red), f32::from(green), f32::from(blue)]
-                    } else {
-                        solid
-                    };
-                    let x = (track.left + column) as f32 + 0.5;
-                    let y = (track.top + row) as f32 + 0.5;
-                    let edge = if square {
-                        sd_round_rect(x, y, track_cx, track_cy, track_hx, track_hy, square_track_r)
-                    } else {
-                        let nearest = x.clamp(ends.0, ends.1);
-                        ((x - nearest).powi(2) + (y - middle).powi(2)).sqrt() - radius
-                    };
-                    let mut color = if progress >= 1.0 {
-                        blend(base, colors.on, coverage(edge))
-                    } else if progress <= 0.0 {
-                        let ring = coverage(edge) - coverage(edge + stroke);
-                        blend(base, colors.off, ring)
-                    } else {
-                        let ring = (coverage(edge) - coverage(edge + stroke)) * (1.0 - progress);
-                        let under = blend(base, colors.off, ring);
-                        blend(under, colors.on, coverage(edge) * progress)
-                    };
-                    let thumb_edge = if square {
-                        sd_round_rect(
-                            x,
-                            y,
-                            thumb_center.0,
-                            thumb_center.1,
-                            thumb_radius,
-                            thumb_radius,
-                            square_thumb_r,
-                        )
-                    } else {
-                        ((x - thumb_center.0).powi(2) + (y - thumb_center.1).powi(2)).sqrt()
-                            - thumb_radius
-                    };
-                    color = blend(color, knob, coverage(thumb_edge));
-                    // COLORREF is red-first; a DIB pixel is blue-first.
-                    let [red, green, blue] = color.map(|channel| channel.round() as u8);
-                    pixels.push(u32::from_le_bytes([blue, green, red, 0]));
-                }
-            }
-            let result = f(&pixels);
-            if pixels.capacity() > MAX_SCRATCH_PIXELS {
-                pixels.clear();
-                pixels.shrink_to_fit();
-            }
-            result
-        })
-    }
-
-    /// Antialiased BGRA pixels for the track rectangle, for tests.
-    #[cfg(test)]
-    pub(crate) fn switch_pixels(
-        layout: &SwitchLayout,
-        colors: SwitchColors,
-        background: COLORREF,
-        on: bool,
-        stroke: f32,
-    ) -> Vec<u32> {
-        with_switch_pixels(layout, colors, background, on, stroke, |pixels| {
-            pixels.to_vec()
-        })
     }
 
     /// Black or white, whichever reads better on a fill. The better of the
@@ -1704,19 +1330,6 @@ pub(crate) mod native {
         pub(crate) muted_text: COLORREF,
     }
 
-    /// Resolve a control corner radius in pixels: preserves `rounded_dip` for
-    /// standard Fluent schemes, and tightens to a crisp `1 DIP` architectural
-    /// bevel (or `0` when `rounded_dip == 0`) under `WindowCorners::Square`.
-    pub(crate) fn control_radius(square: bool, rounded_dip: i32, dpi: u32) -> f32 {
-        if !square {
-            crate::layout::scale(dpi, rounded_dip) as f32
-        } else if rounded_dip <= 0 {
-            0.0
-        } else {
-            crate::layout::scale(dpi, 1).max(1) as f32
-        }
-    }
-
     /// A Fluent push button's colors across rest, hover, and pressed states.
     /// Every state keeps at least 4.5:1 text contrast.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1736,16 +1349,6 @@ pub(crate) mod native {
         pub(crate) fill: COLORREF,
         pub(crate) border: COLORREF,
         pub(crate) text: COLORREF,
-        pub(crate) square: bool,
-    }
-
-    /// Slider and progress colors: an accent fill over a neutral track, and
-    /// a slider thumb ringed in the track color.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct RangeColors {
-        pub(crate) fill: COLORREF,
-        pub(crate) track: COLORREF,
-        pub(crate) thumb: COLORREF,
         pub(crate) square: bool,
     }
 
@@ -1827,22 +1430,6 @@ pub(crate) mod native {
         pub(crate) active_label_text: COLORREF,
     }
 
-    /// Colors for Fluent `Canvas`-painted checkboxes and radio buttons.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct CheckColors {
-        pub(crate) field: COLORREF,
-        pub(crate) field_hover: COLORREF,
-        pub(crate) field_pressed: COLORREF,
-        pub(crate) border: COLORREF,
-        pub(crate) border_hover: COLORREF,
-        pub(crate) accent: COLORREF,
-        pub(crate) accent_hover: COLORREF,
-        pub(crate) accent_pressed: COLORREF,
-        pub(crate) glyph: COLORREF,
-        pub(crate) text: COLORREF,
-        pub(crate) focus: COLORREF,
-    }
-
     /// Colors for Fluent input fields, combo boxes, list boxes, and tree views.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct FieldColors {
@@ -1865,42 +1452,12 @@ pub(crate) mod native {
         pub(crate) square: bool,
     }
 
-    /// Colors for a Fluent search input (`Ui.search_box`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct SearchBoxColors {
-        pub(crate) outer_bg: COLORREF,
-        pub(crate) fill: COLORREF,
-        pub(crate) border: COLORREF,
-        pub(crate) bottom_border: COLORREF,
-        pub(crate) focus_accent: COLORREF,
-        pub(crate) icon: COLORREF,
-        pub(crate) hover_fill: COLORREF,
-        pub(crate) pressed_fill: COLORREF,
-        pub(crate) disabled_fill: COLORREF,
-        pub(crate) disabled_text: COLORREF,
-        pub(crate) high_contrast: bool,
-        pub(crate) rtl: bool,
-        pub(crate) square: bool,
-    }
-
     impl Palette {
         /// Whether lists and dropdowns replace the system selection with the
         /// accent: the app chose an accent or palette and no contrast theme
         /// is active.
         pub(crate) fn accented(&self) -> bool {
             self.custom && !self.high_contrast
-        }
-
-        /// Whether sliders and progress bars draw themselves: anything but
-        /// the light system palette (and always over a shader backdrop),
-        /// outside contrast themes.
-        pub(crate) fn custom_ranges(&self) -> bool {
-            !self.high_contrast
-                && (self.dark
-                    || self.custom
-                    || self
-                        .ground
-                        .is_some_and(|(material, _)| material == Material::Shader))
         }
 
         fn accent_fill(&self, background: COLORREF) -> COLORREF {
@@ -2072,90 +1629,6 @@ pub(crate) mod native {
             })
         }
 
-        pub(crate) fn range(&self, background: COLORREF) -> Option<RangeColors> {
-            self.progress_range(background, CellTone::Accent)
-        }
-
-        /// Progress bar colors for a semantic tone. Defers to native in High Contrast
-        /// and on default light system windows when using the default `Accent` tone.
-        pub(crate) fn progress_range(
-            &self,
-            background: COLORREF,
-            tone: CellTone,
-        ) -> Option<RangeColors> {
-            self.progress_range_inner(background, tone, false)
-        }
-
-        /// Slider or progress colors forced onto the Fluent custom painter
-        /// (outside High Contrast), used when sitting on a `ShaderSurface` card
-        /// inside a solid light system window.
-        pub(crate) fn shader_range(
-            &self,
-            background: COLORREF,
-            tone: CellTone,
-        ) -> Option<RangeColors> {
-            self.progress_range_inner(background, tone, true)
-        }
-
-        fn progress_range_inner(
-            &self,
-            background: COLORREF,
-            tone: CellTone,
-            force_custom: bool,
-        ) -> Option<RangeColors> {
-            if self.high_contrast {
-                return None;
-            }
-            if tone == CellTone::Accent && !self.custom_ranges() && !force_custom {
-                return None;
-            }
-            let dark_bg = luminance(background) < 0.2;
-            let preferred_fill = match tone {
-                CellTone::Accent => self.accent,
-                CellTone::Primary => self.foreground,
-                CellTone::Secondary => mix(self.foreground, background, 34),
-                CellTone::Positive => {
-                    if dark_bg {
-                        color(0x6C, 0xCB, 0x5F)
-                    } else {
-                        color(0x0F, 0x7B, 0x0F)
-                    }
-                }
-                CellTone::Warning => {
-                    if dark_bg {
-                        color(0xFC, 0xE1, 0x00)
-                    } else {
-                        color(0x9D, 0x5D, 0x00)
-                    }
-                }
-                CellTone::Critical => {
-                    if dark_bg {
-                        color(0xF1, 0x70, 0x7A)
-                    } else {
-                        color(0xC4, 0x2B, 0x1C)
-                    }
-                }
-            };
-            let fill = readable(preferred_fill, self.foreground, background, 3.0);
-            let track = readable(
-                mix(background, self.foreground, 40),
-                self.foreground,
-                background,
-                3.0,
-            );
-            let thumb = if luminance(background) < 0.3 {
-                mix(background, 0x00ff_ffff, 18)
-            } else {
-                0x00ff_ffff
-            };
-            Some(RangeColors {
-                fill,
-                track,
-                thumb,
-                square: self.square_corners(),
-            })
-        }
-
         pub(crate) fn header(&self, field: COLORREF) -> HeaderColors {
             if self.high_contrast {
                 return HeaderColors {
@@ -2304,61 +1777,6 @@ pub(crate) mod native {
             })
         }
 
-        /// Fluent checkbox and radio button colors in both light and dark
-        /// schemes; `None` under contrast themes so native painting takes over.
-        pub(crate) fn check(&self, background: COLORREF) -> Option<CheckColors> {
-            if self.high_contrast {
-                return None;
-            }
-            let dark = self.dark || luminance(background) < 0.2;
-            let accent = self.accent_fill(background);
-            let glyph = ink(accent);
-            let accent_state = |percent: u16| {
-                (0..=percent)
-                    .rev()
-                    .step_by(2)
-                    .map(|step| mix(accent, background, step))
-                    .find(|&color| contrast(glyph, color) >= 4.5)
-                    .unwrap_or(accent)
-            };
-            let field = if dark {
-                mix(background, 0x00ff_ffff, 4)
-            } else {
-                mix(background, 0x00ff_ffff, 70)
-            };
-            let field_hover = if dark {
-                mix(background, 0x00ff_ffff, 9)
-            } else {
-                mix(field, self.foreground, 4)
-            };
-            let field_pressed = if dark {
-                mix(background, 0x00ff_ffff, 3)
-            } else {
-                mix(field, self.foreground, 8)
-            };
-            let border = readable(
-                mix(background, self.foreground, if dark { 42 } else { 40 }),
-                self.foreground,
-                background,
-                3.0,
-            );
-            let border_hover = mix(border, self.foreground, 25);
-            let text = self.foreground_on(background);
-            Some(CheckColors {
-                field,
-                field_hover,
-                field_pressed,
-                border,
-                border_hover,
-                accent,
-                accent_hover: accent_state(10),
-                accent_pressed: accent_state(20),
-                glyph,
-                text,
-                focus: text,
-            })
-        }
-
         /// Fluent field, combo, list box, and tree view colors in both light
         /// and dark schemes; `None` under contrast themes so native painting
         /// takes over.
@@ -2406,63 +1824,6 @@ pub(crate) mod native {
                 rtl: self.rtl,
                 square: self.square_corners(),
             })
-        }
-
-        /// Colors for a Fluent search input (`Ui.search_box`).
-        pub(crate) fn search_box(&self, outer_bg: COLORREF) -> SearchBoxColors {
-            let fill = self.field_on(outer_bg);
-            if self.high_contrast {
-                // SAFETY: GetSysColor has no preconditions.
-                let (highlight, gray) =
-                    unsafe { (GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_GRAYTEXT)) };
-                return SearchBoxColors {
-                    outer_bg,
-                    fill,
-                    border: self.foreground,
-                    bottom_border: self.foreground,
-                    focus_accent: highlight,
-                    icon: self.foreground,
-                    hover_fill: fill,
-                    pressed_fill: fill,
-                    disabled_fill: fill,
-                    disabled_text: gray,
-                    high_contrast: true,
-                    rtl: self.rtl,
-                    square: self.square_corners(),
-                };
-            }
-            let dark = self.dark || luminance(fill) < 0.2;
-            let border = if dark {
-                mix(fill, 0x00ff_ffff, 14)
-            } else {
-                mix(fill, self.foreground, 14)
-            };
-            let bottom_border = if dark {
-                mix(fill, 0x00ff_ffff, 36)
-            } else {
-                mix(fill, self.foreground, 36)
-            };
-            let focus_accent = self.accent_fill(fill);
-            let icon = self.semantic_text(CellTone::Secondary, fill);
-            let hover_fill = mix(fill, self.foreground, 7);
-            let pressed_fill = mix(fill, self.foreground, 12);
-            let disabled_fill = mix(outer_bg, self.foreground, 4);
-            let disabled_text = mix(self.foreground, disabled_fill, 55);
-            SearchBoxColors {
-                outer_bg,
-                fill,
-                border,
-                bottom_border,
-                focus_accent,
-                icon,
-                hover_fill,
-                pressed_fill,
-                disabled_fill,
-                disabled_text,
-                high_contrast: false,
-                rtl: self.rtl,
-                square: self.square_corners(),
-            }
         }
     }
 
@@ -2821,23 +2182,6 @@ pub(crate) mod native {
                 CANVAS_PIXELS.with(|pool| {
                     let _ = pool.borrow_mut().replace(reused);
                 });
-            }
-        }
-    }
-
-    /// Where a horizontal slider's accent fill ends: the thumb center, or
-    /// the far end of the track when the range is reversed.
-    pub(crate) fn slider_fill(channel: RECT, thumb: RECT, reversed: bool) -> RECT {
-        let middle = ((thumb.left + thumb.right) / 2).clamp(channel.left, channel.right);
-        if reversed {
-            RECT {
-                left: middle,
-                ..channel
-            }
-        } else {
-            RECT {
-                right: middle,
-                ..channel
             }
         }
     }
@@ -4247,169 +3591,6 @@ pub(crate) mod native {
             assert_eq!(subtle.elevation, None);
         }
 
-        fn rect(rect: RECT) -> (i32, i32, i32, i32) {
-            (rect.left, rect.top, rect.right, rect.bottom)
-        }
-
-        #[test]
-        fn switch_track_thumb_and_label_scale_and_mirror() {
-            let client = RECT {
-                left: 0,
-                top: 0,
-                right: 200,
-                bottom: 30,
-            };
-            let off = switch_layout(client, 96, false, false, false);
-            assert_eq!(rect(off.track), (0, 5, 40, 25));
-            assert_eq!(rect(off.thumb), (4, 9, 16, 21));
-            assert_eq!(rect(off.text), (48, 0, 200, 30));
-            let on = switch_layout(client, 96, true, true, false);
-            assert_eq!(rect(on.thumb), (23, 8, 37, 22));
-            let rtl = switch_layout(client, 96, true, false, true);
-            assert_eq!(rect(rtl.track), (160, 5, 200, 25));
-            assert_eq!(rect(rtl.thumb), (164, 9, 176, 21));
-            assert_eq!(rect(rtl.text), (0, 0, 152, 30));
-            let rtl_off = switch_layout(client, 96, false, false, true);
-            assert_eq!(rect(rtl_off.thumb), (184, 9, 196, 21));
-            let wide = RECT {
-                bottom: 45,
-                ..client
-            };
-            let scaled = switch_layout(wide, 144, false, false, false);
-            assert_eq!(rect(scaled.track), (0, 7, 60, 37));
-            assert_eq!(rect(scaled.thumb), (6, 13, 24, 31));
-            assert_eq!(scaled.text.left, 72);
-            let switch_width = crate::layout::switch_width;
-            assert_eq!(switch_width(96, 0), 40);
-            assert_eq!(switch_width(96, 50), 100);
-            assert_eq!(switch_width(144, 50), 125);
-        }
-
-        #[test]
-        fn switch_colors_stay_visible_on_every_palette_and_panel() {
-            let light = (0x00f0_f0f0, 0, mix(0x00f0_f0f0, 0, 4));
-            let palettes = [
-                DARK,
-                light,
-                (0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed),
-                (0x0016_1a1e, 0x00da_e6ed, 0x001e_242a),
-                (0x0080_8080, 0x0090_9090, 0x0070_7070),
-            ];
-            for tokens in palettes {
-                // System blue, white, black, a pale yellow and a dark red.
-                for accent in [0x00d4_7800, 0x00ff_ffff, 0, 0x0080_ffff, 0x0000_0080] {
-                    let palette = palette(tokens, accent);
-                    for surface in [
-                        PanelSurface::Inset,
-                        PanelSurface::Elevated,
-                        PanelSurface::AccentTint,
-                    ] {
-                        let panel = palette
-                            .panel(palette.background, surface, PanelBorder::None, 0)
-                            .background;
-                        for background in [panel, palette.background] {
-                            let colors = palette.switch(background);
-                            let case = format!("{tokens:x?} {accent:x} {background:x}");
-                            assert!(contrast(colors.on, background) >= 3.0, "{case}");
-                            assert!(contrast(colors.thumb, colors.on) >= 3.0, "{case}");
-                            assert!(contrast(colors.off, background) >= 3.0, "{case}");
-                            assert!(contrast(colors.text, background) >= 4.5, "{case}");
-                            assert_eq!(
-                                colors.off,
-                                palette.text(background, "secondary", "", false).foreground
-                            );
-                            let dimmed = colors.disabled(background, false);
-                            assert!(
-                                contrast(dimmed.on, background) < contrast(colors.on, background)
-                                    || colors.on == background
-                            );
-                            assert_eq!(dimmed.off, mix(colors.off, background, 45));
-                        }
-                    }
-                }
-            }
-            // Light backgrounds take a white thumb and dark ones a black thumb.
-            assert_eq!(
-                SwitchColors::accent(0x0080_0000, 0, 0, 0x00f0_f0f0).thumb,
-                0x00ff_ffff
-            );
-            assert_eq!(
-                SwitchColors::accent(0x00e0_a060, 0, 0, 0x0020_2020).thumb,
-                0
-            );
-            // A mid-gray fill reads with either, so the background decides.
-            assert_eq!(
-                SwitchColors::accent(0x0077_7777, 0, 0, 0x00ff_ffff).thumb,
-                0x00ff_ffff
-            );
-            assert_eq!(SwitchColors::accent(0x0077_7777, 0, 0, 0).thumb, 0);
-            // A pale fill on a light background falls back to a black thumb.
-            assert_eq!(
-                SwitchColors::accent(0x00ff_ffc0, 0, 0, 0x00ff_ffff).thumb,
-                0
-            );
-        }
-
-        #[test]
-        fn contrast_theme_switches_use_system_colors() {
-            let palette = Palette {
-                background: 0,
-                foreground: 0x00ff_ffff,
-                surface: 0,
-                accent: 0x0000_80ff,
-                caption: None,
-                border: WindowBorder::System,
-                corners: WindowCorners::System,
-                high_contrast: true,
-                dark: false,
-                rtl: false,
-                custom: true,
-                system_field: None,
-                ground: None,
-            };
-            // SAFETY: GetSysColor has no preconditions.
-            let system = |index| unsafe { GetSysColor(index) };
-            let colors = palette.switch(0);
-            assert_eq!(colors.on, system(COLOR_HIGHLIGHT));
-            assert_eq!(colors.thumb, system(COLOR_HIGHLIGHTTEXT));
-            assert_eq!(colors.off, system(COLOR_WINDOWTEXT));
-            assert_eq!(colors.text, system(COLOR_WINDOWTEXT));
-            let disabled = colors.disabled(0x0012_3456, true);
-            assert_eq!(disabled.on, system(COLOR_GRAYTEXT));
-            assert_eq!(disabled.off, system(COLOR_GRAYTEXT));
-            assert_eq!(disabled.text, system(COLOR_GRAYTEXT));
-            assert_eq!(disabled.thumb, 0x0012_3456);
-        }
-
-        #[test]
-        fn switch_pixels_fill_the_track_when_on_and_outline_it_when_off() {
-            let client = RECT {
-                left: 10,
-                top: 0,
-                right: 210,
-                bottom: 30,
-            };
-            let colors = SwitchColors::accent(0x00d4_7800, 0x0060_6060, 0, 0x00f0_f0f0);
-            let background = 0x00f0_f0f0;
-            let bgr = |color: COLORREF| {
-                let [red, green, blue, _] = color.to_le_bytes();
-                u32::from_le_bytes([blue, green, red, 0])
-            };
-            let at = |pixels: &[u32], x: i32, y: i32| pixels[(y * 40 + x) as usize];
-            let on = switch_layout(client, 96, true, false, false);
-            let pixels = switch_pixels(&on, colors, background, true, 1.0);
-            assert_eq!(pixels.len(), 40 * 20);
-            assert_eq!(at(&pixels, 0, 0), bgr(background));
-            assert_eq!(at(&pixels, 10, 10), bgr(colors.on));
-            assert_eq!(at(&pixels, 29, 10), bgr(colors.thumb));
-            let off = switch_layout(client, 96, false, false, false);
-            let pixels = switch_pixels(&off, colors, background, false, 1.0);
-            assert_eq!(at(&pixels, 0, 0), bgr(background));
-            assert_eq!(at(&pixels, 20, 0), bgr(colors.off));
-            assert_eq!(at(&pixels, 30, 10), bgr(background));
-            assert_eq!(at(&pixels, 10, 10), bgr(colors.off));
-        }
-
         const PALETTES: [(COLORREF, COLORREF, COLORREF); 6] = [
             DARK,
             (0x00f0_f0f0, 0, 0x00e6_e6e6),
@@ -4489,9 +3670,6 @@ pub(crate) mod native {
                                 || palette.foreground == background,
                             "{case}"
                         );
-                        let range = palette.range(background).unwrap();
-                        assert!(contrast(range.fill, background) >= 3.0, "{case}");
-                        assert!(contrast(range.track, background) >= 3.0, "{case}");
                         let header = palette.header(background);
                         assert!(contrast(header.text, header.fill) >= 4.5, "{case}");
                     }
@@ -4500,17 +3678,15 @@ pub(crate) mod native {
         }
 
         #[test]
-        fn system_palettes_keep_native_selection_and_light_ranges() {
+        fn system_palettes_keep_native_selection() {
             let mut light = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
             light.custom = false;
             light.dark = false;
             assert!(light.selection(0x00ff_ffff).is_none());
-            assert!(light.range(0x00ff_ffff).is_none());
             assert!(light.accent_button(0x00ff_ffff).is_some());
             let mut dark = palette(DARK, 0x00d4_7800);
             dark.custom = false;
             assert!(dark.selection(dark.field_on(dark.background)).is_none());
-            assert!(dark.range(dark.background).is_some());
             let mut contrast_theme = palette(DARK, 0x00d4_7800);
             contrast_theme.high_contrast = true;
             assert!(contrast_theme.selection(0).is_none());
@@ -4531,7 +3707,6 @@ pub(crate) mod native {
                     .is_none()
             );
             assert!(contrast_theme.disabled_button(0).is_none());
-            assert!(contrast_theme.range(0).is_none());
             let header = contrast_theme.header(0x0012_3456);
             assert_eq!(header.text, contrast_theme.foreground);
             assert_eq!(header.fill, 0x0012_3456);
@@ -4620,30 +3795,6 @@ pub(crate) mod native {
             assert_eq!(canvas.at(25, 30), 0x0000_00ff);
             assert_eq!(canvas.bgr().len(), 40 * 20);
             assert_eq!(canvas.bgr()[20 * 40 / 2], 0x00ff_0000);
-        }
-
-        #[test]
-        fn slider_fill_follows_value_and_direction() {
-            let channel = RECT {
-                left: 10,
-                top: 8,
-                right: 210,
-                bottom: 12,
-            };
-            let thumb = RECT {
-                left: 55,
-                top: 0,
-                right: 65,
-                bottom: 20,
-            };
-            assert_eq!(rect(slider_fill(channel, thumb, false)), (10, 8, 60, 12));
-            assert_eq!(rect(slider_fill(channel, thumb, true)), (60, 8, 210, 12));
-            let past = RECT {
-                left: 300,
-                right: 310,
-                ..thumb
-            };
-            assert_eq!(rect(slider_fill(channel, past, false)), (10, 8, 210, 12));
         }
 
         #[test]
@@ -5138,56 +4289,6 @@ pub(crate) mod native {
         }
 
         #[test]
-        fn progress_tones_meet_contrast_and_respect_system_and_high_contrast() {
-            for tokens in PALETTES {
-                for accent in ACCENTS {
-                    let p = palette(tokens, accent);
-                    for bg in [p.background, p.surface] {
-                        for tone in CellTone::ALL {
-                            let range = p.progress_range(bg, tone).unwrap();
-                            assert!(
-                                contrast(range.fill, bg) >= 3.0,
-                                "{tokens:x?} {accent:x} {tone:?} fill"
-                            );
-                            assert!(
-                                contrast(range.track, bg) >= 3.0,
-                                "{tokens:x?} {accent:x} {tone:?} track"
-                            );
-                        }
-                    }
-                }
-            }
-            // Light system palette defers default Accent to native, but custom-paints semantic tones.
-            let mut light_sys = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
-            light_sys.custom = false;
-            light_sys.dark = false;
-            assert!(
-                light_sys
-                    .progress_range(0x00ff_ffff, CellTone::Accent)
-                    .is_none()
-            );
-            let pos = light_sys
-                .progress_range(0x00ff_ffff, CellTone::Positive)
-                .unwrap();
-            let warn = light_sys
-                .progress_range(0x00ff_ffff, CellTone::Warning)
-                .unwrap();
-            let crit = light_sys
-                .progress_range(0x00ff_ffff, CellTone::Critical)
-                .unwrap();
-            assert_ne!(pos.fill, warn.fill);
-            assert_ne!(pos.fill, crit.fill);
-            assert_ne!(warn.fill, crit.fill);
-
-            // High Contrast always defers to native.
-            let mut hc = palette(DARK, 0x00d4_7800);
-            hc.high_contrast = true;
-            for tone in CellTone::ALL {
-                assert!(hc.progress_range(0, tone).is_none());
-            }
-        }
-
-        #[test]
         fn window_border_and_corners_dwm_values_and_high_contrast_override() {
             let mut p = palette(DARK, 0x00d7_7800);
             assert_eq!(p.border_dwm(), DWMWA_COLOR_DEFAULT);
@@ -5342,13 +4443,6 @@ pub(crate) mod native {
             assert!(!system_pal.square_corners());
             assert!(!small_pal.square_corners());
 
-            // Control radius helper tightens only for Square.
-            assert_eq!(control_radius(true, 8, 96), 1.0);
-            assert_eq!(control_radius(true, 4, 96), 1.0);
-            assert_eq!(control_radius(true, 0, 96), 0.0);
-            assert_eq!(control_radius(false, 8, 96), 8.0);
-            assert_eq!(control_radius(false, 4, 96), 4.0);
-
             let bg = square_pal.background;
             let field = square_pal.field_on(bg);
 
@@ -5373,71 +4467,18 @@ pub(crate) mod native {
             );
             assert!(square_pal.disabled_button(bg).unwrap().square);
             assert!(!system_pal.disabled_button(bg).unwrap().square);
-            assert!(square_pal.range(bg).unwrap().square);
-            assert!(!rounded_pal.range(bg).unwrap().square);
             assert!(square_pal.list(field).square);
             assert!(!rounded_pal.list(field).square);
             assert!(square_pal.tabs(bg).unwrap().square);
             assert!(!rounded_pal.tabs(bg).unwrap().square);
             assert!(square_pal.field_colors(bg, field).unwrap().square);
             assert!(!rounded_pal.field_colors(bg, field).unwrap().square);
-            assert!(square_pal.search_box(bg).square);
-            assert!(!rounded_pal.search_box(bg).square);
 
             // High Contrast preserves system-color fallback while still respecting Square.
             let mut hc_square = make(WindowCorners::Square);
             hc_square.high_contrast = true;
             assert!(hc_square.list(field).high_contrast);
             assert!(hc_square.list(field).square);
-            assert!(hc_square.search_box(bg).high_contrast);
-            assert!(hc_square.search_box(bg).square);
-
-            // ToggleSwitch: rectangular track fills the (1, 1) corner in Square mode
-            // whereas the capsule track leaves (1, 1) as the background color.
-            let client = RECT {
-                left: 0,
-                top: 0,
-                right: 120,
-                bottom: 32,
-            };
-            let layout = switch_layout(client, 96, true, false, false);
-            let switch_colors = SwitchColors::accent(0x00d7_7800, 0x0088_8888, 0x00ff_ffff, bg);
-            let track_w = (layout.track.right - layout.track.left) as usize;
-            let corner_idx = track_w + 1; // (x=1, y=1) inside the track rect
-            let bg_bgr = {
-                let [r, g, b, _] = bg.to_le_bytes();
-                u32::from_le_bytes([b, g, r, 0])
-            };
-            let rounded_corner = with_switch_pixels_progress(
-                &layout,
-                switch_colors,
-                bg,
-                None,
-                1.0,
-                false,
-                1.0,
-                false,
-                |px| px[corner_idx],
-            );
-            let square_corner = with_switch_pixels_progress(
-                &layout,
-                switch_colors,
-                bg,
-                None,
-                1.0,
-                false,
-                1.0,
-                true,
-                |px| px[corner_idx],
-            );
-            assert_eq!(
-                rounded_corner, bg_bgr,
-                "capsule switch track should leave outer corner (1, 1) at background"
-            );
-            assert_ne!(
-                square_corner, bg_bgr,
-                "square switch track should fill rectangular corner (1, 1) with accent"
-            );
         }
     }
 }

@@ -198,12 +198,7 @@ impl CachedPlan {
 fn is_data_collection(tag: &str) -> bool {
     matches!(
         tag,
-        "ui-list-view"
-            | "ui-data-grid"
-            | "ui-tree-view"
-            | "ui-combo-box"
-            | "ui-list-box"
-            | "ui-radio-group"
+        "ui-list-view" | "ui-data-grid" | "ui-tree-view" | "ui-combo-box" | "ui-list-box"
     )
 }
 
@@ -1700,7 +1695,7 @@ mod tests {
                     }
                     10 if tree.key(51).is_some() => {
                         next += 1;
-                        batch.element(next, 51, 0, "ui-checkbox");
+                        batch.element(next, 51, 0, "ui-button");
                     }
                     11 if next > 100 => {
                         let victim = 101 + rng.index((next - 100) as usize) as u32;

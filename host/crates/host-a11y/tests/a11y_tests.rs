@@ -418,3 +418,76 @@ proptest! {
         prop_assert_eq!((ra, rb), (a, b));
     }
 }
+
+#[test]
+fn checkbox_switch_radio_and_separator_roles_and_selection_state() {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+
+    let cb = NodeId(2);
+    scene.create_node(cb, NodeKind::Box);
+    scene.set_attr(cb, "a11y-role", "checkbox");
+    scene.set_attr(cb, "a11y-name", "Complete all");
+    scene.set_attr(cb, "a11y-checked", "mixed");
+
+    let sw = NodeId(3);
+    scene.create_node(sw, NodeKind::Box);
+    scene.set_attr(sw, "a11y-role", "switch");
+    scene.set_attr(sw, "a11y-name", "Dark mode");
+    scene.set_attr(sw, "a11y-checked", "true");
+
+    let group = NodeId(4);
+    scene.create_node(group, NodeKind::Box);
+    scene.set_attr(group, "a11y-role", "radio-group");
+    scene.set_attr(group, "a11y-name", "Mode");
+
+    let r1 = NodeId(5);
+    scene.create_node(r1, NodeKind::Box);
+    scene.set_attr(r1, "a11y-role", "radio");
+    scene.set_attr(r1, "a11y-name", "Light");
+    scene.set_attr(r1, "a11y-checked", "false");
+
+    let r2 = NodeId(6);
+    scene.create_node(r2, NodeKind::Box);
+    scene.set_attr(r2, "a11y-role", "radio");
+    scene.set_attr(r2, "a11y-name", "Dark");
+    scene.set_attr(r2, "a11y-checked", "true");
+    scene.set_children(group, &[r1, r2]);
+
+    let sep = NodeId(7);
+    scene.create_node(sep, NodeKind::Box);
+    scene.set_attr(sep, "a11y-role", "separator");
+
+    scene.set_children(root, &[cb, sw, group, sep]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 200.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Controls");
+
+    let cb_ak = tree.emitted_node(scene_to_a11y_id(cb)).unwrap();
+    assert_eq!(cb_ak.role(), Role::CheckBox);
+    assert_eq!(cb_ak.toggled(), Some(Toggled::Mixed));
+    assert_eq!(cb_ak.is_selected(), None);
+
+    let sw_ak = tree.emitted_node(scene_to_a11y_id(sw)).unwrap();
+    assert_eq!(sw_ak.role(), Role::Switch);
+    assert_eq!(sw_ak.toggled(), Some(Toggled::True));
+
+    let group_ak = tree.emitted_node(scene_to_a11y_id(group)).unwrap();
+    assert_eq!(group_ak.role(), Role::RadioGroup);
+
+    let r1_ak = tree.emitted_node(scene_to_a11y_id(r1)).unwrap();
+    assert_eq!(r1_ak.role(), Role::RadioButton);
+    assert_eq!(r1_ak.toggled(), Some(Toggled::False));
+    assert_eq!(r1_ak.is_selected(), Some(false));
+
+    let r2_ak = tree.emitted_node(scene_to_a11y_id(r2)).unwrap();
+    assert_eq!(r2_ak.role(), Role::RadioButton);
+    assert_eq!(r2_ak.toggled(), Some(Toggled::True));
+    assert_eq!(r2_ak.is_selected(), Some(true));
+
+    let sep_ak = tree.emitted_node(scene_to_a11y_id(sep)).unwrap();
+    assert_eq!(sep_ak.role(), Role::Splitter);
+}

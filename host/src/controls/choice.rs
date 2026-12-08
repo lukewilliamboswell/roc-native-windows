@@ -4,7 +4,7 @@ use super::collection::{self, Class, Delta, Items, Splice, common_ends};
 use super::command_icon::{CommandIconSpec, Images, parse_command_icon};
 use crate::Result;
 use crate::view::Control;
-use crate::win32::{escape_mnemonic, wide};
+use crate::win32::wide;
 use crate::wire::{Key, Kind, Tree};
 use crate::work::Op;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -12,21 +12,17 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, BST_UNCHECKED, NM_CUSTOMDRAW, NMHDR, TCIF_IMAGE, TCIF_TEXT, TCITEMW,
-    TCM_DELETEALLITEMS, TCM_DELETEITEM, TCM_GETCURSEL, TCM_GETITEMW, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCM_SETIMAGELIST, TCM_SETITEMW, TCM_SETPADDING, TCN_SELCHANGE,
+    TCIF_IMAGE, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_DELETEITEM, TCM_GETCURSEL,
+    TCM_GETITEMW, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETIMAGELIST, TCM_SETITEMW, TCM_SETPADDING,
+    TCN_SELCHANGE,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::w;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Choice {
     key: String,
     label: String,
-    /// A radio's own availability; options and tabs are always enabled.
-    enabled: bool,
     /// Optional pill badge text (tabs only).
     badge: String,
     /// Optional ICO asset path (tabs only).
@@ -36,10 +32,6 @@ struct Choice {
 #[derive(Default)]
 pub(crate) struct Choices {
     items: Vec<Choice>,
-    radios: Vec<HWND>,
-    /// Whether each radio is enabled natively: its own `enabled` and the
-    /// group's.
-    radio_enabled: Vec<bool>,
     selected: Option<usize>,
     dropdown_open: bool,
     /// Tab strip icon image list, last applied icon spec, per-tab image
@@ -179,12 +171,7 @@ impl Choices {
             }
         };
         self.check_keys(&update)?;
-        // Radios are relabelled and enabled in place, never inserted.
-        let edits = if kind == Control::RadioGroup {
-            Vec::new()
-        } else {
-            self.plan(kind, &update)
-        };
+        let edits = self.plan(kind, &update);
         let whole = update.whole(self.items.len());
         let old_top = match kind {
             Control::ComboBox | Control::ListBox if !edits.is_empty() => {
@@ -193,9 +180,6 @@ impl Choices {
             _ => None,
         };
         let (start, removed, inserted) = (update.start, update.removed, update.items.len());
-        // Radios keep their keys, so compare each radio with its old self.
-        let radios_before =
-            (kind == Control::RadioGroup && !self.radios.is_empty()).then(|| self.items.clone());
         let old = self.splice(update);
         let requested = tree.node(owner).attr("selected").unwrap_or("");
         let selected = self.positions.get(requested).copied();
@@ -203,16 +187,6 @@ impl Choices {
         let controlled_changed = changed || self.selected != selected;
         let mut top = None;
         match kind {
-            Control::RadioGroup => {
-                if selected.is_none() {
-                    return Err("a radio group needs a selected key from its options".into());
-                }
-                let group_enabled = tree
-                    .node(owner)
-                    .attr("enabled")
-                    .is_none_or(crate::wire::enabled_flag);
-                self.sync_radios(hwnd, font, radios_before, group_enabled)?;
-            }
             Control::Tabs => {
                 required_tab_selection(&self.items, selected)?;
                 self.sync_tabs(hwnd, &edits, assets, dpi, font, icon_font)?;
@@ -722,155 +696,24 @@ impl Choices {
         Ok(())
     }
 
-    /// Create the radios once, then relabel, enable or disable only the
-    /// radios whose label or availability changed. Their keys and order
-    /// are fixed for the lifetime of the group.
-    fn sync_radios(
-        &mut self,
-        group: HWND,
-        font: HFONT,
-        before: Option<Vec<Choice>>,
-        group_enabled: bool,
-    ) -> Result<()> {
-        let Some(before) = before else {
-            // The group owns its radio children. Forward the command while
-            // retaining the originating child HWND.
-            // SAFETY: This is a live group on this UI thread.
-            if unsafe { SetWindowSubclass(group, Some(forward_radio_command), 1, 0) } == 0 {
-                return Err("could not attach the radio group adapter".into());
-            }
-            for (index, item) in self.items.iter().enumerate() {
-                let style = BS_AUTORADIOBUTTON as u32 | if index == 0 { WS_GROUP } else { 0 };
-                let radio = crate::win32::child(group, font, 0, w!("BUTTON"), style)?;
-                let label = wide(&escape_mnemonic(&item.label));
-                // This child belongs to group and copies the label.
-                crate::native::set_text(radio, &label);
-                // A new radio starts enabled.
-                let enabled = group_enabled && item.enabled;
-                if !enabled {
-                    crate::native::enable(radio, false);
-                }
-                self.radios.push(radio);
-                self.radio_enabled.push(enabled);
-            }
-            return Ok(());
-        };
-        if before.len() != self.items.len()
-            || before
-                .iter()
-                .zip(&self.items)
-                .any(|(old, new)| old.key != new.key)
-        {
-            return Err("radio keys are static for the lifetime of their group".into());
-        }
-        // SAFETY: Read this thread's focus window.
-        let focus = unsafe { GetFocus() };
-        let mut stranded = false;
-        for (index, (old, new)) in before.iter().zip(&self.items).enumerate() {
-            let radio = self.radios[index];
-            if old.label != new.label {
-                // This child belongs to group and copies the label.
-                crate::native::set_text(radio, &wide(&escape_mnemonic(&new.label)));
-            }
-            let enabled = group_enabled && new.enabled;
-            if self.radio_enabled[index] != enabled {
-                stranded |= !enabled && radio == focus;
-                crate::native::enable(radio, enabled);
-                self.radio_enabled[index] = enabled;
-            }
-        }
-        if stranded {
-            // A disabled window keeps focus but takes no keys. Move it to the
-            // checked radio while that one is enabled, else to the group's
-            // parent. Never to an unchecked auto radio, which would check
-            // itself on focus and change the selection.
-            let checked = self
-                .selected
-                .filter(|&index| self.radio_enabled.get(index) == Some(&true))
-                .map(|index| self.radios[index]);
-            // SAFETY: The group and its radios are live on this UI thread.
-            unsafe { SetFocus(checked.unwrap_or_else(|| GetParent(group))) };
-        }
-        Ok(())
-    }
-
-    pub(crate) fn count(&self) -> usize {
-        self.items.len()
-    }
-
-    pub(crate) fn radios(&self) -> &[HWND] {
-        &self.radios
-    }
-
-    pub(crate) fn font(&self, font: HFONT) {
-        for &radio in &self.radios {
-            // SAFETY: Each radio is a live child of its group.
-            crate::native::set_font(radio, font, false);
-        }
-    }
-
-    pub(crate) fn arrange(&self, width: i32, row_height: i32, inset: i32) {
-        let mut after = HWND_TOP;
-        for (index, &radio) in self.radios.iter().enumerate() {
-            crate::view::position(
-                radio,
-                after,
-                inset,
-                (index as i32 + 1) * row_height,
-                (width - 2 * inset).max(1),
-                row_height,
-            );
-            after = radio;
-        }
-    }
-
     pub(crate) fn restore(&self, hwnd: HWND, kind: Control) {
-        if kind == Control::RadioGroup {
-            // Tab reaches the checked radio, or the first enabled one while
-            // the checked radio is disabled.
-            let enabled = |index: &usize| self.radio_enabled.get(*index) == Some(&true);
-            let stop = self
-                .selected
-                .filter(enabled)
-                .or_else(|| (0..self.radios.len()).find(enabled));
-            for (index, &radio) in self.radios.iter().enumerate() {
-                let checked = self.selected == Some(index);
-                // SAFETY: These live child controls share a parent and UI thread.
-                unsafe {
-                    let state = if checked { BST_CHECKED } else { BST_UNCHECKED };
-                    if SendMessageW(radio, BM_GETCHECK, 0, 0) != state as isize {
-                        crate::native::send_repaint(radio, BM_SETCHECK, usize::from(checked), 0);
-                    }
-                    let style = GetWindowLongPtrW(radio, GWL_STYLE);
-                    let desired = if stop == Some(index) {
-                        style | WS_TABSTOP as isize
-                    } else {
-                        style & !(WS_TABSTOP as isize)
-                    };
-                    if style != desired {
-                        SetWindowLongPtrW(radio, GWL_STYLE, desired);
-                    }
-                }
-            }
-        } else {
-            let (get_selected, set_selected) = selection_messages(kind);
-            let selected = self.selected.unwrap_or(usize::MAX);
-            if send(hwnd, get_selected, 0, 0) as usize != selected {
-                // A tab control repaints itself inside TCM_SETCURSEL, a
-                // paint inside the sync. Held by the sync, it is left
-                // invalid (see `native::defer_paints`) and paints once,
-                // from WM_PAINT, after the sync.
-                if kind == Control::Tabs {
-                    crate::native::hold_redraw(hwnd);
+        let (get_selected, set_selected) = selection_messages(kind);
+        let selected = self.selected.unwrap_or(usize::MAX);
+        if send(hwnd, get_selected, 0, 0) as usize != selected {
+            // A tab control repaints itself inside TCM_SETCURSEL, a
+            // paint inside the sync. Held by the sync, it is left
+            // invalid (see `native::defer_paints`) and paints once,
+            // from WM_PAINT, after the sync.
+            if kind == Control::Tabs {
+                crate::native::hold_redraw(hwnd);
+                send(hwnd, set_selected, selected, 0);
+            } else if kind == Control::ComboBox {
+                // `ComboBox` calls `UpdateWindow` inside `CB_SETCURSEL`.
+                crate::native::defer_paints_during(hwnd, || {
                     send(hwnd, set_selected, selected, 0);
-                } else if kind == Control::ComboBox {
-                    // `ComboBox` calls `UpdateWindow` inside `CB_SETCURSEL`.
-                    crate::native::defer_paints_during(hwnd, || {
-                        send(hwnd, set_selected, selected, 0);
-                    });
-                } else {
-                    send(hwnd, set_selected, selected, 0);
-                }
+                });
+            } else {
+                send(hwnd, set_selected, selected, 0);
             }
         }
     }
@@ -896,9 +739,6 @@ impl Choices {
             (Control::ComboBox, CBN_SELENDOK) if self.dropdown_open => self.current(hwnd, kind),
             (Control::ListBox, LBN_SELCHANGE) => self.current(hwnd, kind),
             (Control::Tabs, TCN_SELCHANGE) if origin == hwnd => Some(self.current(hwnd, kind)?),
-            (Control::RadioGroup, BN_CLICKED) => {
-                self.radios.iter().position(|&radio| radio == origin)
-            }
             _ => return None,
         };
         if selected == self.selected {
@@ -918,12 +758,6 @@ impl Choices {
     }
 
     fn current(&self, hwnd: HWND, kind: Control) -> Option<usize> {
-        if kind == Control::RadioGroup {
-            return self.radios.iter().position(|&radio| {
-                // SAFETY: The radio belongs to this group.
-                unsafe { SendMessageW(radio, BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
-            });
-        }
         let index = send(hwnd, selection_messages(kind).0, 0, 0);
         usize::try_from(index)
             .ok()
@@ -941,13 +775,6 @@ impl Choices {
                     .ok_or_else(|| format!("no option has key {key:?}"))?,
             )
         };
-        if kind == Control::RadioGroup {
-            let index = selected.unwrap();
-            if !self.radio_enabled[index] {
-                return Err(format!("the radio with key {key:?} is disabled"));
-            }
-            return Ok((self.radios[index], BN_CLICKED));
-        }
         // -1 removes the list's selection.
         send(
             hwnd,
@@ -1116,7 +943,6 @@ fn read_choice(tree: &Tree, key: Key) -> Result<Choice> {
     Ok(Choice {
         key: key.into(),
         label: node.attr("label").unwrap_or("").into(),
-        enabled: node.attr("enabled").is_none_or(crate::wire::enabled_flag),
         badge: node.attr("badge").unwrap_or("").into(),
         icon: node.attr("command-icon").unwrap_or("").into(),
     })
@@ -1159,37 +985,6 @@ unsafe extern "system" fn plain_tab_text(
     }
 }
 
-unsafe extern "system" fn forward_radio_command(
-    group: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    id: usize,
-    _: usize,
-) -> LRESULT {
-    // SAFETY: Comctl32 dispatches this callback for the installed group only.
-    unsafe {
-        if message == WM_NCDESTROY {
-            RemoveWindowSubclass(group, Some(forward_radio_command), id);
-            return DefSubclassProc(group, message, wparam, lparam);
-        }
-        if message == WM_COMMAND && lparam != 0 {
-            return SendMessageW(GetParent(group), message, wparam, lparam);
-        }
-        if let Some(result) = crate::theme::ctl_color(message, wparam, lparam) {
-            return result;
-        }
-        if message == WM_NOTIFY
-            && lparam != 0
-            && (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW
-            && let Some(result) = crate::theme::custom_draw(lparam)
-        {
-            return result;
-        }
-        DefSubclassProc(group, message, wparam, lparam)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1209,7 +1004,6 @@ mod tests {
         let items = [Choice {
             key: "preview".into(),
             label: "Preview".into(),
-            enabled: true,
             badge: String::new(),
             icon: String::new(),
         }];
@@ -1266,7 +1060,6 @@ mod tests {
         Choice {
             key: key.to_string(),
             label: label.into(),
-            enabled: true,
             badge: String::new(),
             icon: String::new(),
         }

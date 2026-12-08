@@ -49,12 +49,6 @@ fn build_number() -> u32 {
 }
 
 type SetWindowThemeFn = unsafe extern "system" fn(HWND, PCWSTR, PCWSTR) -> i32;
-type OpenThemeDataFn = unsafe extern "system" fn(HWND, PCWSTR) -> HTHEME;
-type CloseThemeDataFn = unsafe extern "system" fn(HTHEME) -> i32;
-type DrawThemeBackgroundFn =
-    unsafe extern "system" fn(HTHEME, HDC, i32, i32, *const RECT, *const RECT) -> i32;
-type GetThemePartSizeFn =
-    unsafe extern "system" fn(HTHEME, HDC, i32, i32, *const RECT, THEMESIZE, *mut SIZE) -> i32;
 type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
 type AllowDarkModeForWindowFn = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
 type VoidFn = unsafe extern "system" fn();
@@ -64,10 +58,6 @@ type VoidFn = unsafe extern "system" fn();
 #[derive(Default)]
 pub(super) struct UxTheme {
     set_window_theme: Option<SetWindowThemeFn>,
-    pub(super) open: Option<OpenThemeDataFn>,
-    pub(super) close: Option<CloseThemeDataFn>,
-    pub(super) draw_background: Option<DrawThemeBackgroundFn>,
-    pub(super) part_size: Option<GetThemePartSizeFn>,
     set_preferred_app_mode: Option<SetPreferredAppModeFn>,
     allow_dark_mode_for_window: Option<AllowDarkModeForWindowFn>,
     refresh_policy: Option<VoidFn>,
@@ -95,10 +85,6 @@ pub(super) fn uxtheme() -> &'static UxTheme {
             }
             UxTheme {
                 set_window_theme: cast!(named(b"SetWindowTheme\0"), SetWindowThemeFn),
-                open: cast!(named(b"OpenThemeData\0"), OpenThemeDataFn),
-                close: cast!(named(b"CloseThemeData\0"), CloseThemeDataFn),
-                draw_background: cast!(named(b"DrawThemeBackground\0"), DrawThemeBackgroundFn),
-                part_size: cast!(named(b"GetThemePartSize\0"), GetThemePartSizeFn),
                 // 17763 exports AllowDarkModeForApp(BOOL) at #135; later builds
                 // export SetPreferredAppMode(mode). Both accept 0 and 2 here.
                 set_preferred_app_mode: dark
@@ -131,7 +117,6 @@ fn allow_dark(hwnd: HWND, dark: bool) {
 
 /// Reread the immersive color policy after Windows changes its app mode.
 pub(crate) fn refresh_policy() {
-    super::paint::clear_button_themes();
     if let Some(refresh) = uxtheme().refresh_policy {
         // SAFETY: The ordinal takes no arguments.
         unsafe { refresh() };

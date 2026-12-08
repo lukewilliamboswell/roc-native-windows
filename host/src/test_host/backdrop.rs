@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
 const LIGHT: &str = "light;0,120,215;system;system";
 const DARK: &str = "dark;0,120,215;system;system";
 
-/// A text on the window ground and a checkbox on an elevated card.
+/// A text on the window ground and a button on an elevated card.
 fn page(c: &mut Commands) {
     c.element(3, CONTENT, 0, "ui-vstack")
         .attr(3, "padding", Some("24"))
@@ -21,8 +21,8 @@ fn page(c: &mut Commands) {
         .element(12, 3, 0, "ui-panel")
         .attr(12, "surface", Some("elevated"))
         .attr(12, "padding", Some("16"))
-        .element(13, 12, 0, "ui-checkbox")
-        .attr(13, "title", Some("On a card"));
+        .element(13, 12, 0, "ui-button")
+        .text(14, 13, 0, "On a card");
 }
 
 fn client(hwnd: HWND) -> RECT {
@@ -345,8 +345,8 @@ fn backdrop_repaints_only_what_shows_it() {
             .element(13, 12, 0, "ui-vstack");
         for row in 0..40 {
             let id = 100 + row;
-            c.element(id, 13, 0, "ui-checkbox")
-                .attr(id, "title", Some("A setting on a card"));
+            c.element(id, 13, 0, "ui-text-field")
+                .attr(id, "value", Some("A setting on a card"));
         }
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
@@ -359,7 +359,7 @@ fn backdrop_repaints_only_what_shows_it() {
 
     let inside = repainted(|| {
         host.apply(|c| {
-            c.attr(100, "checked", Some("true"));
+            c.attr(100, "value", Some("Updated on a card"));
         });
     });
     assert_eq!(inside, 0, "a change inside a card repaints no backdrop");
@@ -408,8 +408,8 @@ fn a_shader_card_bakes_its_own_backdrop() {
             .element(13, 12, 0, "ui-vstack")
             .element(14, 13, 0, "ui-text")
             .text(15, 14, 0, "Hero")
-            .element(16, 13, 0, "ui-checkbox")
-            .attr(16, "title", Some("On the hero card"));
+            .element(16, 13, 0, "ui-button")
+            .text(17, 16, 0, "On the hero card");
     });
     host.surface_mut().set_assets(assets());
     let window = host.window();
@@ -490,8 +490,8 @@ fn scroll_view_children_stay_unlayered_and_capture_keys_through_backdrop() {
             .element(22, 11, 0, "ui-panel")
             .attr(22, "surface", Some("elevated"))
             .attr(22, "padding", Some("16"))
-            .element(23, 22, 0, "ui-checkbox")
-            .attr(23, "title", Some("Scrolled card"));
+            .element(23, 22, 0, "ui-button")
+            .text(24, 23, 0, "Scrolled card");
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
     let window = host.window();
@@ -563,7 +563,7 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
             .element(13, 12, 0, "ui-vstack")
             .element(14, 13, 0, "ui-button")
             .text(15, 14, 0, "Card Action")
-            .element(16, 13, 0, "ui-search-box")
+            .element(16, 13, 0, "ui-text-field")
             .attr(16, "placeholder", Some("Filter"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
@@ -582,12 +582,6 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
             "control {id} should not request WS_EX_LAYERED on shader backdrop"
         );
     }
-    let (frame, clear) = host
-        .surface()
-        .search_box_handles(host.tree.key(16).unwrap())
-        .unwrap();
-    assert!(!ground::is_layered(frame));
-    assert!(!ground::is_layered(clear));
 
     let backdrop = 0x00d0_6020;
     ground::set_image(window, Some(&flat_bake(window, [0x20, 0x60, 0xd0])));
@@ -638,9 +632,6 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
             .element(12, 3, 0, "ui-button")
             .attr(12, "emphasis", Some("standard"))
             .text(13, 12, 0, "Run")
-            .element(14, 3, 0, "ui-toggle-switch")
-            .attr(14, "title", Some("Auto sync"))
-            .attr(14, "checked", Some("false"))
             .element(15, 3, 0, "ui-tabs")
             .attr(15, "label", Some("Views"))
             .attr(15, "tab-style", Some("underline"))
@@ -652,28 +643,13 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
             .attr(17, "key", Some("b"))
             .attr(17, "label", Some("Two"))
             .element(18, 15, 0, "ui-tab-panel")
-            .element(19, 3, 0, "ui-checkbox")
-            .attr(19, "title", Some("Remember"))
             .element(22, 3, 0, "ui-toolbar")
             .element(23, 22, 0, "ui-toolbar-button")
             .attr(23, "command-key", Some("open"))
             .text(230, 23, 0, "Open")
-            .element(24, 3, 0, "ui-slider")
-            .attr(24, "min", Some("0"))
-            .attr(24, "max", Some("100"))
-            .attr(24, "value", Some("40"))
             .element(29, 3, 0, "ui-file-drop-target")
             .attr(29, "drop-style", Some("borderless"))
             .attr(29, "label", Some("Drop"))
-            .element(30, 3, 0, "ui-radio-group")
-            .attr(30, "label", Some("Mode"))
-            .attr(30, "selected", Some("r1"))
-            .element(31, 30, 0, "ui-choice")
-            .attr(31, "key", Some("r1"))
-            .attr(31, "label", Some("Fast"))
-            .element(32, 30, 0, "ui-choice")
-            .attr(32, "key", Some("r2"))
-            .attr(32, "label", Some("Safe"))
             .element(40, 3, 0, "ui-text-field")
             .attr(40, "value", Some("Field"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
@@ -683,7 +659,7 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
     let (material, key) = ground::current(window).unwrap();
     assert_eq!(material, Material::Shader);
 
-    let interactive_ids = [10, 12, 14, 15, 19, 22, 24, 29, 30];
+    let interactive_ids = [10, 12, 15, 22, 29];
     for id in interactive_ids {
         let hwnd = host.handle(id);
         assert!(
@@ -747,37 +723,16 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
         "Subtle button right padding",
     );
 
-    // ToggleSwitch (unchecked): empty interior of the OFF track pill + padding.
-    let switch_rect = placed(&host, 14);
+    // Standard button hit-tests solidly at empty padding.
+    let std_rect = placed(&host, 12);
     hit_test(
-        host.handle(14),
+        host.handle(12),
         POINT {
-            x: switch_rect.left + 26,
-            y: (switch_rect.top + switch_rect.bottom) / 2,
+            x: std_rect.right - 2,
+            y: std_rect.top + 2,
         },
-        "ToggleSwitch OFF track interior",
+        "Standard button",
     );
-    hit_test(
-        host.handle(14),
-        POINT {
-            x: switch_rect.right - 2,
-            y: switch_rect.top + 2,
-        },
-        "ToggleSwitch trailing padding",
-    );
-
-    // Standard button and Checkbox hit-test solidly at empty padding.
-    for (id, name) in [(12, "Standard button"), (19, "Checkbox")] {
-        let r = placed(&host, id);
-        hit_test(
-            host.handle(id),
-            POINT {
-                x: r.right - 2,
-                y: r.top + 2,
-            },
-            name,
-        );
-    }
     // Tabs: empty corner padding inside tab 0's item rect hits the tab strip.
     let tabs_hwnd = host.handle(15);
     let tabs_rect = placed(&host, 15);
@@ -822,32 +777,16 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
         ),
         key
     );
-    let std_rect = placed(&host, 12);
     assert_eq!(
         pixel(&frame, std_rect.left, std_rect.top),
         backdrop,
         "Standard button outer corner must show the baked shader backdrop"
-    );
-    assert_eq!(
-        pixel(
-            &frame,
-            switch_rect.left + 26,
-            (switch_rect.top + switch_rect.bottom) / 2
-        ),
-        backdrop,
-        "ToggleSwitch OFF track interior must show the baked shader backdrop"
     );
     let tabs_rect = placed(&host, 15);
     assert_eq!(
         pixel(&frame, tabs_rect.right - 2, tabs_rect.top + 2),
         backdrop,
         "Tabs strip empty area must show the baked shader backdrop"
-    );
-    let check_rect = placed(&host, 19);
-    assert_eq!(
-        pixel(&frame, check_rect.right - 2, check_rect.top + 2),
-        backdrop,
-        "Checkbox trailing area must show the baked shader backdrop"
     );
     let drop_rect = placed(&host, 29);
     assert_eq!(

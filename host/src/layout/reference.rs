@@ -7,7 +7,7 @@
 use super::{
     Align, Detail, Edges, FILL_PROBE, Font, GridColumns, HeightSpec, Item, Justify, Leaf, Measure,
     Natural, Placement, ScrollAxis, SizeSpec, Slot, Source, Stretch, TextId,
-    distribute_flex_widths, justify_offsets, scale, share_heights, switch_width,
+    distribute_flex_widths, justify_offsets, scale, share_heights,
 };
 use crate::wire::Key;
 
@@ -798,9 +798,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     .map(|_| self.label_height(key, font, leaf.label.as_deref(), max_width));
                 let detail_height = match &leaf.detail {
                     Detail::None => 0,
-                    Detail::Radio => self
-                        .dip(24)
-                        .max(self.measure.line_height(font) + self.dip(6)),
                     Detail::Grid(status) => (self.measure.wrap_height(
                         TextId::new(key, Slot::Status),
                         font,
@@ -850,11 +847,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                         (0, 0)
                     };
                 let width = if stretch.width { max_width } else { width };
-                let height = if matches!(leaf.natural, Natural::Divider { vertical: true }) {
-                    (height + label_height + note_height + chooser_height).max(stretch.min_height)
-                } else {
-                    height + label_height + note_height + chooser_height
-                };
+                let height = height + label_height + note_height + chooser_height;
                 placements.push(Placement {
                     key,
                     x,
@@ -1121,31 +1114,16 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     {
                         let cx = x + padding.left + cursor_x;
                         if !matches!(kind, RowKind::Spacer) {
-                            let is_vdiv = matches!(
-                                source.item(child),
-                                Item::Leaf(Leaf {
-                                    natural: Natural::Divider { vertical: true },
-                                    ..
-                                })
-                            );
-                            let cy = if is_vdiv {
-                                y + padding.top
-                            } else {
-                                match align {
-                                    Align::Start | Align::Stretch => y + padding.top,
-                                    Align::Center => {
-                                        y + padding.top + (height - child_height).max(0) / 2
-                                    }
-                                    Align::End => y + padding.top + (height - child_height).max(0),
+                            let cy = match align {
+                                Align::Start | Align::Stretch => y + padding.top,
+                                Align::Center => {
+                                    y + padding.top + (height - child_height).max(0) / 2
                                 }
+                                Align::End => y + padding.top + (height - child_height).max(0),
                             };
                             let stretch = Stretch {
                                 width: matches!(kind, RowKind::ControlFlex { wrapper: true, .. }),
-                                min_height: if align == Align::Stretch || is_vdiv {
-                                    height
-                                } else {
-                                    0
-                                },
+                                min_height: if align == Align::Stretch { height } else { 0 },
                             };
                             self.layout(child, available, cx, cy, stretch, child_ah, placements);
                         }
@@ -1428,16 +1406,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 (m.text_width(caption, font, leaf.caption) + dip(46)).max(dip(96)),
                 single_line,
             ),
-            Natural::Checkbox => (
-                m.text_width(caption, font, leaf.caption) + dip(26),
-                single_line,
-            ),
-            Natural::Toggle => (
-                switch_width(dpi, m.text_width(caption, font, leaf.caption)),
-                single_line,
-            ),
             Natural::Field => (max_width, single_line),
-            Natural::Slider => (max_width, dip(34)),
             Natural::ListBox { rows, height } => {
                 let h = match height {
                     HeightSpec::Auto => {
@@ -1455,7 +1424,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 };
                 (max_width, h)
             }
-            Natural::Radio { choices } => (max_width, detail_height * (choices + 1) + dip(8)),
             Natural::TextArea { rows, height } => {
                 let h = match height {
                     HeightSpec::Auto => m.line_height(font) * rows.clamp(1, 100) + dip(8),
@@ -1500,8 +1468,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 width: None,
                 height,
             } => (max_width, dip(height).max(1)),
-            Natural::Divider { vertical: false } => (max_width, 1),
-            Natural::Divider { vertical: true } => (1, dip(16).max(1)),
             Natural::Container => unreachable!("containers lay out their content separately"),
         };
         (width.min(max_width), height)

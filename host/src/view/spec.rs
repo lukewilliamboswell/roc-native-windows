@@ -33,17 +33,20 @@ fn collect_slider_thumbs(tree: &Tree, key: Key, out: &mut Vec<(Key, i32)>) {
     }
     let node = tree.node(key);
     if node.attr("a11y-role") == Some("slider") {
-        let value = node
-            .attr("a11y-value-now")
-            .or_else(|| node.attr("a11y-value"))
-            .and_then(|raw| raw.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .map_or(0, |v| v.round() as i32);
+        let value = parse_scene_slider_value(node).unwrap_or(0);
         out.push((key, value));
     }
     for &child in &node.children {
         collect_slider_thumbs(tree, child, out);
     }
+}
+
+fn parse_scene_slider_value(node: &Node) -> Option<i32> {
+    node.attr("a11y-value")
+        .or_else(|| node.attr("a11y-value-now"))
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.round() as i32)
 }
 
 /// Find the clickable node for a `Control::Scene` root (the root itself if it
@@ -68,6 +71,66 @@ pub(crate) fn spec_scene_click_target(tree: &Tree, key: Key) -> Option<Key> {
     None
 }
 
+/// Find the radio item node inside a `Control::Scene` `radio-group` matching
+/// `spec-choice-key == wanted`, rejecting disabled items.
+pub(crate) fn spec_radio_choice_target(tree: &Tree, key: Key, wanted: &str) -> Result<Key> {
+    let mut stack = vec![key];
+    while let Some(cur) = stack.pop() {
+        if !tree.contains(cur) {
+            continue;
+        }
+        let node = tree.node(cur);
+        if node.attr("spec-choice-key") == Some(wanted) {
+            if node.attr("a11y-disabled") == Some("true") {
+                return Err(format!("the radio with key {wanted:?} is disabled"));
+            }
+            return Ok(cur);
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    Err(format!("no option has key {wanted:?}"))
+}
+
+/// Find the descendant `prim-text-edit` inside a `Control::Scene` subtree
+/// (e.g. `search-box`).
+pub(crate) fn spec_search_box_edit(tree: &Tree, key: Key) -> Option<Key> {
+    if !tree.contains(key) {
+        return None;
+    }
+    let node = tree.node(key);
+    if matches!(&node.kind, Kind::Element(tag) if tag == "prim-text-edit") {
+        return Some(key);
+    }
+    for &child in &node.children {
+        if let Some(found) = spec_search_box_edit(tree, child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Find the key-down listener target inside a `Control::Scene` subtree.
+pub(crate) fn spec_scene_key_target(tree: &Tree, key: Key) -> Option<Key> {
+    if !tree.contains(key) {
+        return None;
+    }
+    let node = tree.node(key);
+    if node.listens("key-down") {
+        return Some(key);
+    }
+    for &child in &node.children {
+        if tree.contains(child)
+            && tree.node(child).attr("a11y-disabled") != Some("true")
+            && let Some(found) = spec_scene_key_target(tree, child)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 impl Surface {
     pub(crate) fn spec_choice(&self, key: Key, selected: &str) -> Result<(HWND, u32)> {
         let view = self
@@ -78,7 +141,10 @@ impl Surface {
         view.choices.propose(view.handle, view.kind, selected)
     }
 
-    pub(crate) fn spec_selection(&self, key: Key) -> Result<&str> {
+    pub(crate) fn spec_selection<'a>(&'a self, tree: &'a Tree, key: Key) -> Result<&'a str> {
+        if is_scene_node(tree, key) && tree.node(key).attr("spec-kind") == Some("radio-group") {
+            return Ok(tree.node(key).attr("spec-selected").unwrap_or(""));
+        }
         let view = self
             .views
             .get(&key)
@@ -211,9 +277,10 @@ impl Surface {
     /// For `Control::Scene` controls:
     /// - `info-bar`: matches if `a11y-name == label` OR any descendant `prim-text`
     ///   has text equal to `label`.
-    /// - `progress-bar` / `range-slider` / `link` / `expander` / `badge`: matches
-    ///   `a11y-name` (with optional `" (busy)"` suffix stripped) OR any descendant
-    ///   `prim-text` equal to `label`.
+    /// - Other `spec-kind` controls (`checkbox`, `toggle-switch`, `radio-group`,
+    ///   `slider`, `search-box`, `progress-bar`, `range-slider`, `link`, `expander`,
+    ///   `badge`): matches `a11y-name` (with optional `" (busy)"` suffix stripped),
+    ///   falling back to descendant `prim-text` when `a11y-name` is absent.
     pub(crate) fn spec_label_matches(
         &self,
         tree: &Tree,
@@ -223,10 +290,16 @@ impl Surface {
     ) -> bool {
         if is_scene_node(tree, key) {
             let node = tree.node(key);
-            if let Some(name) = node.attr("a11y-name")
-                && (name == label || name.strip_suffix(" (busy)") == Some(label))
-            {
-                return true;
+            if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
+                if name == label || name.strip_suffix(" (busy)") == Some(label) {
+                    return true;
+                }
+                if !matches!(
+                    node.attr("spec-kind"),
+                    Some("info-bar" | "link" | "expander" | "badge") | None
+                ) {
+                    return false;
+                }
             }
             let mut texts = Vec::new();
             collect_prim_texts(tree, key, &mut texts);
@@ -278,19 +351,53 @@ impl Surface {
         Some(window_text(view.handle))
     }
 
-    pub(crate) fn spec_slider(&self, key: Key, proposal: Option<i32>) -> Result<(HWND, i32)> {
-        let view = self
-            .views
-            .get(&key)
-            .filter(|view| view.kind == Control::Slider)
-            .ok_or("locator needs a native slider")?;
-        if let Some(value) = proposal {
-            if self.spec_disabled_view(key)? {
-                return Err("control is disabled".into());
-            }
-            Slider::propose(view.handle, value);
+    /// Inspect a `Control::Scene` `slider`, returning its `(target_key, value)`.
+    pub(crate) fn spec_slider(&self, tree: &Tree, key: Key) -> Result<(Key, i32)> {
+        if !is_scene_node(tree, key) || tree.node(key).attr("spec-kind") != Some("slider") {
+            return Err("locator needs a slider".into());
         }
-        Ok((view.handle, Slider::actual(view.handle)))
+        let node = tree.node(key);
+        if let Some(value) = parse_scene_slider_value(node) {
+            return Ok((key, value));
+        }
+        let mut thumbs = Vec::new();
+        collect_slider_thumbs(tree, key, &mut thumbs);
+        if let Some(&(thumb_key, value)) = thumbs.first() {
+            return Ok((thumb_key, value));
+        }
+        Err("slider has no numeric value".into())
+    }
+
+    /// Inspect a `Control::Scene` `checkbox` or `toggle-switch`, returning its
+    /// `a11y-checked` wire state (`"true"`, `"false"`, or `"mixed"`).
+    pub(crate) fn spec_checked<'a>(&self, tree: &'a Tree, key: Key) -> Result<&'a str> {
+        if !is_scene_node(tree, key)
+            || !matches!(
+                tree.node(key).attr("spec-kind"),
+                Some("checkbox" | "toggle-switch")
+            )
+        {
+            return Err("expect-checked requires a checkbox".into());
+        }
+        tree.node(key)
+            .attr("a11y-checked")
+            .ok_or_else(|| "checkbox has no checked state".into())
+    }
+
+    /// Update a live `prim-text-edit` inside a mounted `Control::Scene` or top-level
+    /// `SceneHost` when the spec runner fills a `search-box`.
+    pub(crate) fn set_scene_text_edit(&self, key: Key, edit_key: Key, text: &str) {
+        if let Some(scene) = self.views.get(&key).and_then(|v| v.scene.as_ref())
+            && let Ok(mut host) = scene.inner().try_borrow_mut()
+        {
+            host.set_text_edit_value(host_scene::NodeId(edit_key as u64), text);
+            return;
+        }
+        if let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            host.set_text_edit_value(host_scene::NodeId(edit_key as u64), text);
+        }
     }
 
     /// Inspect a `Control::Scene` `range-slider`, returning its `(low_key, high_key)`
@@ -341,6 +448,14 @@ impl Surface {
     pub(crate) fn spec_text(&self, tree: &Tree, key: Key) -> Result<String> {
         if is_scene_node(tree, key) {
             let node = tree.node(key);
+            if node.attr("spec-kind") == Some("search-box")
+                && let Some(edit_key) = spec_search_box_edit(tree, key)
+            {
+                return Ok(tree.node(edit_key).attr("value").unwrap_or("").to_owned());
+            }
+            if matches!(&node.kind, Kind::Element(tag) if tag == "prim-text-edit") {
+                return Ok(node.attr("value").unwrap_or("").to_owned());
+            }
             if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
                 return Ok(name.to_owned());
             }
@@ -397,20 +512,6 @@ impl Surface {
             view.write_edit(&canonical_lines(text));
         } else {
             view.write_edit(text);
-        }
-        Ok(view.handle)
-    }
-
-    pub(crate) fn spec_toggle(&self, key: Key) -> Result<HWND> {
-        let view = self
-            .views
-            .get(&key)
-            .filter(|view| view.kind.is_checkbox())
-            .ok_or("toggle requires a checkbox")?;
-        if matches!(view.kind, Control::Checkbox | Control::ToggleSwitch) {
-            let checked = self.check_state(key) == "true";
-            // SAFETY: Simulate the native auto-checkbox style before BN_CLICKED.
-            crate::native::send_repaint(view.handle, BM_SETCHECK, usize::from(!checked), 0);
         }
         Ok(view.handle)
     }

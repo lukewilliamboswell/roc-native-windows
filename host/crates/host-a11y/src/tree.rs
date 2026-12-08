@@ -277,6 +277,9 @@ impl A11yTree {
                 A11yChecked::False => Toggled::False,
                 A11yChecked::Mixed => Toggled::Mixed,
             });
+            if role == Role::RadioButton {
+                ak_node.set_selected(checked == A11yChecked::True);
+            }
         }
         if a11y.invalid {
             ak_node.set_invalid(Invalid::True);
@@ -552,13 +555,25 @@ fn resolve_role(
         Some(A11yRole::Status) => Role::Status,
         Some(A11yRole::Button) => Role::Button,
         Some(A11yRole::Link) => Role::Link,
+        Some(A11yRole::CheckBox) => Role::CheckBox,
+        Some(A11yRole::Switch) => Role::Switch,
+        Some(A11yRole::Radio) => Role::RadioButton,
+        Some(A11yRole::RadioGroup) => Role::RadioGroup,
         Some(A11yRole::Slider) => Role::Slider,
         Some(A11yRole::TextInput) => text_input_role(input_mode, multiline),
+        Some(A11yRole::Search) => {
+            if kind == NodeKind::TextEdit {
+                Role::SearchInput
+            } else {
+                Role::Search
+            }
+        }
         Some(A11yRole::Group) => Role::Group,
         Some(A11yRole::Region) => Role::Region,
         Some(A11yRole::Heading) => Role::Heading,
         Some(A11yRole::Progress) => Role::ProgressIndicator,
         Some(A11yRole::Disclosure) => Role::DisclosureTriangle,
+        Some(A11yRole::Separator) => Role::Splitter,
         Some(A11yRole::Label) => Role::Label,
         Some(A11yRole::Generic) => Role::GenericContainer,
         None => match kind {

@@ -10,7 +10,9 @@ use focus::{canonical_lines, edit_is_active, edit_subclass, native_lines, sort_b
 use layout_bridge::Hdc;
 use layout_bridge::tab_panel;
 pub(crate) use layout_bridge::{far_origin, forget_far, position};
-pub(crate) use spec::spec_scene_click_target;
+pub(crate) use spec::{
+    spec_radio_choice_target, spec_scene_click_target, spec_scene_key_target, spec_search_box_edit,
+};
 
 use crate::Result;
 use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
@@ -27,8 +29,6 @@ use crate::controls::menu;
 use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::Progress;
 use crate::controls::scroll_view::{self, ScrollView};
-use crate::controls::search_box::SearchBoxView;
-use crate::controls::slider::native::Slider;
 use crate::controls::split_pane::SplitPane;
 use crate::controls::toolbar::Toolbar;
 use crate::controls::tooltip::TooltipHost;
@@ -66,14 +66,13 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, BST_INDETERMINATE, BST_UNCHECKED, CCM_SETUNICODEFORMAT, CCS_NODIVIDER,
-    CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO, EM_SETCUEBANNER, EM_SETPASSWORDCHAR,
-    EM_SETREADONLY, EM_SETSEL, GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR,
-    LVM_SETTEXTCOLOR, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
-    TB_AUTOSIZE, TB_GETTOOLTIPS, TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_TOOLTIPS, TBSTYLE_WRAPABLE,
-    TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETITEMHEIGHT,
-    TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES,
-    TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
+    CCM_SETUNICODEFORMAT, CCS_NODIVIDER, CCS_NOPARENTALIGN, CCS_NORESIZE, COMBOBOXINFO,
+    EM_SETCUEBANNER, EM_SETPASSWORDCHAR, EM_SETREADONLY, EM_SETSEL, GetComboBoxInfo, LVM_GETHEADER,
+    LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVS_REPORT, LVS_SHAREIMAGELISTS,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, TB_AUTOSIZE, TB_GETTOOLTIPS, TBSTYLE_FLAT, TBSTYLE_LIST,
+    TBSTYLE_TOOLTIPS, TBSTYLE_WRAPABLE, TCM_ADJUSTRECT, TOOLBARCLASSNAMEW, TVM_GETITEMHEIGHT,
+    TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP, TVS_FULLROWSELECT,
+    TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TABCONTROLW, WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -88,7 +87,6 @@ pub(crate) enum Control {
     Text,
     Icon,
     Panel,
-    Divider,
     ScrollView,
     SplitPane,
     Button,
@@ -96,23 +94,17 @@ pub(crate) enum Control {
     FileButton,
     FileDropTarget,
     FolderButton,
-    SearchBox,
-    Checkbox,
-    ToggleSwitch,
-    AggregateCheckbox,
     Edit,
     TextArea,
     Image,
     ShaderView,
     ComboBox,
     ListBox,
-    RadioGroup,
     ListView,
     DatePicker,
     TimePicker,
     DataGrid,
     Tabs,
-    Slider,
     Toolbar,
     TreeView,
     /// Embedded `prim-*` composable UI scene subtree (`SceneHost` on a child HWND).
@@ -131,7 +123,6 @@ impl Control {
             "ui-text" | "ui-status-text" => Self::Text,
             "ui-icon" => Self::Icon,
             "ui-panel" => Self::Panel,
-            "ui-divider" => Self::Divider,
             "ui-scroll-view" => Self::ScrollView,
             "ui-split-pane" => Self::SplitPane,
             "ui-button" => Self::Button,
@@ -139,23 +130,17 @@ impl Control {
             "ui-file-button" => Self::FileButton,
             "ui-file-drop-target" => Self::FileDropTarget,
             "ui-folder-button" => Self::FolderButton,
-            "ui-search-box" => Self::SearchBox,
-            "ui-checkbox" => Self::Checkbox,
-            "ui-toggle-switch" => Self::ToggleSwitch,
-            "ui-aggregate-checkbox" => Self::AggregateCheckbox,
             "ui-text-field" => Self::Edit,
             "textarea" => Self::TextArea,
             "ui-asset-image" | "ui-image" => Self::Image,
             "ui-shader-view" => Self::ShaderView,
             "ui-combo-box" => Self::ComboBox,
             "ui-list-box" => Self::ListBox,
-            "ui-radio-group" => Self::RadioGroup,
             "ui-list-view" => Self::ListView,
             "ui-date-picker" => Self::DatePicker,
             "ui-time-picker" => Self::TimePicker,
             "ui-data-grid" => Self::DataGrid,
             "ui-tabs" => Self::Tabs,
-            "ui-slider" => Self::Slider,
             "ui-toolbar" => Self::Toolbar,
             "ui-tree-view" => Self::TreeView,
             "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit" => {
@@ -180,26 +165,12 @@ impl Control {
                 | Self::MenuButton
                 | Self::FileButton
                 | Self::FolderButton
-                | Self::Checkbox
-                | Self::ToggleSwitch
-                | Self::AggregateCheckbox
                 | Self::FileDropTarget
-                | Self::RadioGroup
-        )
-    }
-
-    pub(crate) fn is_checkbox(self) -> bool {
-        matches!(
-            self,
-            Self::Checkbox | Self::ToggleSwitch | Self::AggregateCheckbox
         )
     }
 
     pub(crate) fn is_choice(self) -> bool {
-        matches!(
-            self,
-            Self::ComboBox | Self::ListBox | Self::RadioGroup | Self::Tabs
-        )
+        matches!(self, Self::ComboBox | Self::ListBox | Self::Tabs)
     }
 
     /// Whether this control projects rows, options, items, or commands from its subtree.
@@ -224,7 +195,7 @@ impl Control {
 
     fn theme(self) -> ControlTheme {
         match self {
-            Self::Edit | Self::SearchBox | Self::DatePicker | Self::TimePicker | Self::ComboBox => {
+            Self::Edit | Self::DatePicker | Self::TimePicker | Self::ComboBox => {
                 ControlTheme::Field
             }
             // The explorer class also darkens the text area's and scroll view's scrollbar.
@@ -235,9 +206,6 @@ impl Control {
             | Self::MenuButton
             | Self::FileButton
             | Self::FolderButton
-            | Self::Checkbox
-            | Self::ToggleSwitch
-            | Self::AggregateCheckbox
             | Self::ListView
             | Self::DataGrid
             | Self::TreeView => ControlTheme::Explorer,
@@ -257,7 +225,7 @@ impl Control {
     fn is_edit(self) -> bool {
         matches!(
             self,
-            Self::Edit | Self::SearchBox | Self::TextArea | Self::DatePicker | Self::TimePicker
+            Self::Edit | Self::TextArea | Self::DatePicker | Self::TimePicker
         )
     }
 
@@ -273,13 +241,11 @@ impl Control {
         matches!(
             self,
             Self::Edit
-                | Self::SearchBox
                 | Self::TextArea
                 | Self::ListView
                 | Self::DataGrid
                 | Self::Tabs
                 | Self::TreeView
-                | Self::Slider
                 | Self::ListBox
                 | Self::ComboBox
                 | Self::DatePicker
@@ -297,23 +263,16 @@ impl Control {
                     | (TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_WRAPABLE | TBSTYLE_TOOLTIPS),
             ),
             Self::Text | Self::Icon => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
-            Self::Panel | Self::Divider | Self::ScrollView | Self::SplitPane => {
-                (0, w!("STATIC"), 0)
-            }
+            Self::Panel | Self::ScrollView | Self::SplitPane => (0, w!("STATIC"), 0),
             Self::Button | Self::MenuButton | Self::FileButton | Self::FolderButton => {
                 (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
             }
             Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
-            Self::Checkbox | Self::ToggleSwitch => {
-                (0, w!("BUTTON"), WS_TABSTOP | BS_AUTOCHECKBOX as u32)
-            }
-            Self::AggregateCheckbox => (0, w!("BUTTON"), WS_TABSTOP | BS_3STATE as u32),
             Self::Edit | Self::DatePicker | Self::TimePicker => (
                 WS_EX_CLIENTEDGE,
                 w!("EDIT"),
                 WS_TABSTOP | ES_AUTOHSCROLL as u32,
             ),
-            Self::SearchBox => (0, w!("EDIT"), WS_TABSTOP | ES_AUTOHSCROLL as u32),
             Self::TextArea => (
                 WS_EX_CLIENTEDGE,
                 w!("EDIT"),
@@ -340,8 +299,6 @@ impl Control {
                     | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS)
                         as u32,
             ),
-            Self::RadioGroup => (WS_EX_CONTROLPARENT, w!("BUTTON"), BS_GROUPBOX as u32),
-            Self::Slider => (0, w!("msctls_trackbar32"), WS_TABSTOP),
             Self::ListView | Self::DataGrid => (
                 WS_EX_CLIENTEDGE,
                 w!("SysListView32"),
@@ -389,10 +346,8 @@ struct View {
     combo_position: Option<(HWND, i32, i32, i32, i32)>,
     list_view: Option<ListView>,
     grid: Option<Box<dyn MountedGrid>>,
-    slider: Slider,
     input_attached: bool,
     toolbar: Option<Toolbar>,
-    search_box: Option<SearchBoxView>,
     button_icon: ButtonIcon,
     /// The (fill, text, dark) colors last applied to the native control.
     colors: Option<(u32, u32, bool)>,
@@ -423,7 +378,6 @@ struct Props {
     hide_label: bool,
     placeholder: String,
     enabled: bool,
-    check_state: u32,
     window_default: bool,
     emphasis: ButtonEmphasis,
     command_icon: String,
@@ -550,12 +504,7 @@ impl View {
             override_font
         } else if matches!(
             kind,
-            Control::Panel
-                | Control::Divider
-                | Control::Image
-                | Control::ShaderView
-                | Control::Slider
-                | Control::Scene
+            Control::Panel | Control::Image | Control::ShaderView | Control::Scene
         ) {
             // None of these custom-painted or non-text controls read WM_GETFONT.
             null_mut()
@@ -601,7 +550,7 @@ impl View {
                     handle,
                     Some(edit_subclass),
                     1,
-                    usize::from(!matches!(kind, Control::Edit | Control::SearchBox)),
+                    usize::from(kind != Control::Edit),
                 )
             } == 0
             {
@@ -632,12 +581,9 @@ impl View {
                 .then(|| shader::attach(handle))
                 .transpose()?;
             let grid = (kind == Control::DataGrid).then(grid::mount).transpose()?;
-            let search_box = (kind == Control::SearchBox)
-                .then(|| SearchBoxView::new(window, handle, font))
-                .transpose()?;
-            Ok((picture, shader, grid, search_box))
+            Ok((picture, shader, grid))
         };
-        let (picture, shader, grid, search_box) = mount_parts().inspect_err(|_| {
+        let (picture, shader, grid) = mount_parts().inspect_err(|_| {
             // SAFETY: The failed control mount belongs to this thread.
             unsafe { DestroyWindow(handle) };
         })?;
@@ -670,11 +616,9 @@ impl View {
             tab_owner: None,
             combo_position: None,
             list_view,
-            slider: Slider::default(),
             input_attached: false,
             grid,
             toolbar,
-            search_box,
             button_icon: ButtonIcon::default(),
             colors: None,
             chrome: (null_mut(), 0),
@@ -685,12 +629,7 @@ impl View {
             collection_synced: None,
             tail: null_mut(),
         };
-        if (kind.is_field() && kind != Control::SearchBox)
-            || matches!(
-                kind,
-                Control::RadioGroup | Control::FileDropTarget | Control::Tabs
-            )
-        {
+        if kind.is_field() || matches!(kind, Control::FileDropTarget | Control::Tabs) {
             theme::attach_painter(handle);
         }
         if let Some(mode) = kind.civil() {
@@ -728,11 +667,8 @@ impl View {
 
     /// Hide the control and the windows that go with it: collect the
     /// control's own windows for one `native::hide`, which erases nothing
-    /// inside the sync. A search box hides its own extra windows.
+    /// inside the sync.
     fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
-        if let Some(search) = &self.search_box {
-            search.hidden_parts(hidden);
-        }
         let civil = self.civil_edit.as_ref();
         hidden.extend(
             [
@@ -757,12 +693,8 @@ impl View {
     }
 
     fn font(&self, font: HFONT) {
-        self.choices.font(font);
         if let Some(civil) = &self.civil_edit {
             civil.font(font);
-        }
-        if let Some(search) = &self.search_box {
-            search.set_font(font);
         }
         native::set_font(self.handle, font, false);
         if self.kind == Control::Toolbar {
@@ -856,7 +788,7 @@ impl View {
                 }
             } else if self.kind.is_button_class() {
                 set_text(self.handle, &escape_mnemonic(&desired.caption));
-            } else if matches!(self.kind, Control::Edit | Control::SearchBox) {
+            } else if self.kind == Control::Edit {
                 if native_dirty || composing(self.handle) {
                     self.force_pending = true;
                 } else {
@@ -920,15 +852,6 @@ impl View {
                 if let Some(chooser) = self.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     native::enable(chooser, desired.enabled);
                 }
-                if let Some(search) = &mut self.search_box {
-                    search.set_enabled(desired.enabled);
-                }
-            }
-            if !native_dirty
-                && self.kind.is_checkbox()
-                && self.props.check_state != desired.check_state
-            {
-                native::send_repaint(self.handle, BM_SETCHECK, desired.check_state as usize, 0);
             }
             if self.kind == Control::Button && self.props.window_default != desired.window_default {
                 let style = if desired.window_default {
@@ -938,9 +861,7 @@ impl View {
                 };
                 native::send_repaint(self.handle, BM_SETSTYLE, style as usize, 1);
             }
-            if matches!(self.kind, Control::Edit | Control::SearchBox)
-                && self.props.placeholder != desired.placeholder
-            {
+            if self.kind == Control::Edit && self.props.placeholder != desired.placeholder {
                 let placeholder = wide(&desired.placeholder);
                 SendMessageW(
                     self.handle,
@@ -963,10 +884,6 @@ impl View {
                 SendMessageW(self.handle, EM_SETPASSWORDCHAR, mask, 0);
                 native::invalidate(self.handle, true);
             }
-        }
-        if let Some(search) = &mut self.search_box {
-            search.set_enabled(desired.enabled);
-            search.set_has_text(!window_text(self.handle).is_empty());
         }
         if !native_dirty && let (Some(editor), Some(value)) = (&mut self.civil_edit, desired.civil)
         {
@@ -1016,9 +933,6 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        for &radio in self.choices.radios() {
-            theme::clear_props(radio);
-        }
         if let Some(chooser) = self.civil_edit.as_ref().and_then(|editor| editor.chooser) {
             theme::clear_props(chooser);
         }
@@ -1031,7 +945,6 @@ impl Drop for View {
         drop(self.grid.take());
         drop(self.scroll_view.take());
         drop(self.split_pane.take());
-        drop(self.search_box.take());
         // SAFETY: Children are owned by this surface and were created on
         // this thread. DestroyWindow also tolerates an already closed HWND.
         unsafe {
@@ -1102,8 +1015,6 @@ pub(crate) struct Surface {
     views: BTreeMap<Key, View>,
     raster_inputs: BTreeMap<Key, Arc<Pixels>>,
     handles: BTreeMap<usize, Key>,
-    /// Radio-button child HWNDs indexed to their owning radio-group `Key` for O(1) lookup.
-    radio_handles: HashMap<usize, Key>,
     /// Views that need periodic polling (semantics, civil editors, or shader views).
     poll_views: BTreeSet<Key>,
     /// Mounted data-grid views, for O(G) automation/scroll/keyboard dispatch.
@@ -1190,7 +1101,6 @@ impl Surface {
             views: BTreeMap::new(),
             raster_inputs: BTreeMap::new(),
             handles: BTreeMap::new(),
-            radio_handles: HashMap::new(),
             poll_views: BTreeSet::new(),
             grid_views: BTreeSet::new(),
             combo_views: BTreeSet::new(),
@@ -1289,10 +1199,7 @@ impl Surface {
 
     pub(crate) fn key(&self, handle: HWND) -> Option<Key> {
         let addr = handle as usize;
-        self.handles
-            .get(&addr)
-            .copied()
-            .or_else(|| self.radio_handles.get(&addr).copied())
+        self.handles.get(&addr).copied()
     }
 
     pub(crate) fn choice_event(
@@ -1304,12 +1211,6 @@ impl Surface {
         let view = self.views.get_mut(&key)?;
         view.choices
             .changed(view.handle, view.kind, child, notification)
-    }
-    /// The radio buttons of a radio group, in order; none for another view.
-    pub(crate) fn radio_handles(&self, key: Key) -> Vec<HWND> {
-        self.views
-            .get(&key)
-            .map_or_else(Vec::new, |view| view.choices.radios().to_vec())
     }
 
     /// The column a list view or data grid shows a sort arrow on, and
@@ -1450,25 +1351,7 @@ impl Surface {
 
     pub(crate) fn input(&self, key: Key) -> String {
         let view = &self.views[&key];
-        if view.kind.is_edit() {
-            return view.read_edit();
-        }
-        let checked = self.check_state(key) == "true";
-        (if view.kind == Control::AggregateCheckbox {
-            !checked
-        } else {
-            checked
-        })
-        .to_string()
-    }
-
-    pub(crate) fn check_state(&self, key: Key) -> &str {
-        // SAFETY: The child is a live BUTTON with check-box semantics.
-        match unsafe { SendMessageW(self.views[&key].handle, BM_GETCHECK, 0, 0) } as u32 {
-            BST_CHECKED => "true",
-            BST_INDETERMINATE => "mixed",
-            _ => "false",
-        }
+        view.read_edit()
     }
 
     pub(crate) fn toolbar(&self, handle: HWND) -> Option<&Toolbar> {
@@ -1486,44 +1369,6 @@ impl Surface {
         self.views
             .values()
             .find_map(|view| view.toolbar.as_ref()?.tooltip(command_id))
-    }
-
-    pub(crate) fn is_search_clear(&self, key: Key, hwnd: HWND) -> bool {
-        self.views
-            .get(&key)
-            .and_then(|view| view.search_box.as_ref())
-            .is_some_and(|search| search.clear == hwnd)
-    }
-
-    pub(crate) fn search_box_sync_ui(&mut self, key: Key) {
-        if let Some(view) = self.views.get_mut(&key)
-            && let Some(search) = &mut view.search_box
-        {
-            search.set_has_text(!window_text(view.handle).is_empty());
-            search.invalidate_frame();
-        }
-    }
-
-    pub(crate) fn search_box_clear(&mut self, key: Key) -> bool {
-        let Some(view) = self.views.get_mut(&key) else {
-            return false;
-        };
-        if view.kind != Control::SearchBox || !view.props.enabled {
-            return false;
-        }
-        if window_text(view.handle).is_empty() {
-            return false;
-        }
-        set_text(view.handle, "");
-        if let Some(search) = &mut view.search_box {
-            search.set_has_text(false);
-            search.invalidate_frame();
-        }
-        // SAFETY: `view.handle` is a live edit control on this thread.
-        unsafe {
-            SetFocus(view.handle);
-        }
-        true
     }
 
     /// Compute the screen anchor directly beneath a `Ui.menu_button` and whether
@@ -1623,12 +1468,6 @@ impl Surface {
     #[cfg(test)]
     pub(crate) fn tooltips(&self) -> &TooltipHost {
         &self.tooltips
-    }
-
-    #[cfg(test)]
-    pub(crate) fn search_box_handles(&self, key: Key) -> Option<(HWND, HWND)> {
-        let search = self.views.get(&key)?.search_box.as_ref()?;
-        Some((search.frame, search.clear))
     }
 
     /// Apply the window ground and layer newly created controls while they are
@@ -1750,14 +1589,6 @@ impl Surface {
         self.status.as_ref().map_or_else(Vec::new, StatusBar::texts)
     }
 
-    pub(crate) fn slider_change(&self, key: Key) -> Option<i32> {
-        let view = self
-            .views
-            .get(&key)
-            .filter(|view| view.kind == Control::Slider)?;
-        view.slider.change(view.handle)
-    }
-
     pub(crate) fn report(&self, key: Key) -> Option<(HWND, &ListView)> {
         let view = self.views.get(&key)?;
         Some((view.handle, view.list_view.as_ref()?))
@@ -1840,36 +1671,20 @@ impl Surface {
             return Ok(());
         };
         match view.kind {
-            Control::Edit | Control::SearchBox => {
+            Control::Edit => {
                 if composing(view.handle) {
                     view.force_pending = true;
                 } else {
                     view.force_pending = false;
                     view.write_edit(&view.props.caption);
-                    if let Some(search) = &mut view.search_box {
-                        search.set_has_text(!window_text(view.handle).is_empty());
-                    }
                 }
             }
             Control::TextArea if !edit_is_active(view.handle) => {
                 view.force_pending = false;
                 view.write_edit(&view.props.caption);
             }
-            Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox => {
-                // SAFETY: The handle is a live check box owned by this thread.
-                let actual = unsafe { SendMessageW(view.handle, BM_GETCHECK, 0, 0) } as u32;
-                if actual != view.props.check_state {
-                    native::send_repaint(
-                        view.handle,
-                        BM_SETCHECK,
-                        view.props.check_state as usize,
-                        0,
-                    );
-                }
-            }
             kind if kind.is_choice() => view.choices.restore(view.handle, kind),
             Control::TreeView => view.tree.restore(view.handle)?,
-            Control::Slider => view.slider.restore(view.handle),
             _ => {}
         }
         Ok(())
@@ -1956,13 +1771,66 @@ impl Surface {
         native_dirty: bool,
     ) -> Result<()> {
         let active = self.active();
+        if !self.views.contains_key(&key) {
+            // `Engine.ref(...)` may target a descendant inside a `Control::Scene`
+            // or a full-window `self.scene_host`.
+            if matches!(op, 1 | 3 | 5) && active && !focus_changed {
+                if let Some(host) = &self.scene_host {
+                    let mut h = host.borrow_mut();
+                    if let Some(events) = h.focus_node_or_first(host_scene::NodeId(key as u64)) {
+                        self.pending_a11y.push(events);
+                    }
+                    drop(h);
+                    // SAFETY: The top-level scene window is live on this UI thread.
+                    unsafe { SetFocus(self.window) };
+                    return Ok(());
+                }
+                let mut ancestor = tree.parent(key);
+                while let Some(parent_key) = ancestor {
+                    if let Some(view) = self.views.get(&parent_key)
+                        && view.kind == Control::Scene
+                    {
+                        let handle = view.handle;
+                        if let Some(scene) = &view.scene {
+                            let mut h = scene.borrow_mut();
+                            if let Some(events) =
+                                h.focus_node_or_first(host_scene::NodeId(key as u64))
+                            {
+                                self.pending_a11y.push(events);
+                            }
+                        }
+                        if self.focus_eligible(handle) {
+                            // SAFETY: The child scene HWND is live on this UI thread.
+                            unsafe { SetFocus(handle) };
+                            self.reveal_focus(tree, true)?;
+                        }
+                        return Ok(());
+                    }
+                    ancestor = tree.parent(parent_key);
+                }
+            }
+            return Ok(());
+        }
         let Some(view) = self.views.get_mut(&key) else {
             return Ok(());
         };
         let handle = view.handle;
-        let is_edit = view.kind.is_edit();
+        let kind = view.kind;
+        let is_edit = kind.is_edit();
         match op {
             1 | 3 | 5 if active && !focus_changed => {
+                if kind == Control::Scene {
+                    if tree.contains(key) && tree.node(key).attr("a11y-disabled") == Some("true") {
+                        return Ok(());
+                    }
+                    if let Some(scene) = &view.scene {
+                        let mut h = scene.borrow_mut();
+                        if let Some(events) = h.focus_node_or_first(host_scene::NodeId(key as u64))
+                        {
+                            self.pending_a11y.push(events);
+                        }
+                    }
+                }
                 if let Some(target) = self
                     .tab_order()
                     .into_iter()
@@ -2155,7 +2023,6 @@ impl Surface {
         self.tooltips.clear();
         self.views.clear();
         self.handles.clear();
-        self.radio_handles.clear();
         self.poll_views.clear();
         self.grid_views.clear();
         self.combo_views.clear();

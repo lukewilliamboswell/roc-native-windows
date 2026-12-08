@@ -183,6 +183,7 @@ pub(crate) struct SceneHost {
     synced_nodes: HashMap<NodeId, NodeKind>,
     synced_attrs: HashMap<NodeId, BTreeMap<String, String>>,
     pending_wire_events: Vec<SceneWireEvent>,
+    pending_hwnd_focus: bool,
 }
 
 impl SceneHost {
@@ -215,6 +216,7 @@ impl SceneHost {
             synced_nodes: HashMap::new(),
             synced_attrs: HashMap::new(),
             pending_wire_events: Vec::new(),
+            pending_hwnd_focus: false,
         }
     }
 
@@ -491,6 +493,30 @@ impl SceneHost {
         std::mem::take(&mut self.pending_wire_events)
     }
 
+    /// Returns `true` once when a UIA `Action::Focus` focused a scene node and
+    /// the caller should call Win32 `SetFocus(hwnd)` outside every borrow.
+    pub(crate) fn take_pending_hwnd_focus(&mut self) -> bool {
+        std::mem::take(&mut self.pending_hwnd_focus)
+    }
+
+    /// Focus `target` if it is focus-eligible, otherwise focus the first
+    /// focus-eligible node in the scene (used by `Engine.ref(...)` `Focus`).
+    pub(crate) fn focus_node_or_first(&mut self, target: NodeId) -> Option<QueuedEvents> {
+        if !self.scene.set_focus(Some(target)) {
+            let _ = self.scene.focus_next();
+        }
+        self.collect_scene_events();
+        let _ = self.present_if_dirty();
+        self.a11y.sync(&mut self.scene, &self.title)
+    }
+
+    /// Update a `prim-text-edit` node's text directly (used by spec runner `fill`).
+    pub(crate) fn set_text_edit_value(&mut self, target: NodeId, text: &str) {
+        self.ensure_fonts_for_text(text);
+        self.scene.set_text(target, text);
+        let _ = self.present_if_dirty();
+    }
+
     /// Advance active transitions on `WM_TIMER(SCENE_ANIM_TIMER)`.
     ///
     /// Kills the timer immediately when all transitions settle (0% idle CPU).
@@ -674,6 +700,12 @@ impl SceneHost {
                 (handled, a11y)
             }
             WM_SETFOCUS => {
+                if self.scene.focused().is_none() {
+                    let _ = self.scene.focus_next();
+                    self.collect_scene_events();
+                    let _ = self.present_if_dirty();
+                    let _ = self.a11y.sync(&mut self.scene, &self.title);
+                }
                 let a11y = self.a11y.set_focus(true);
                 ime::update_ime_window_position(self.hwnd, &mut self.scene);
                 (false, a11y)
@@ -710,7 +742,10 @@ impl SceneHost {
                 (false, a11y)
             }
             SCENE_A11Y_ACTION => {
-                let applied = self.a11y.apply_pending_actions(&mut self.scene);
+                let (applied, focus_requested) = self.a11y.apply_pending_actions(&mut self.scene);
+                if focus_requested {
+                    self.pending_hwnd_focus = true;
+                }
                 if applied {
                     self.collect_scene_events();
                     let _ = self.present_if_dirty();
@@ -888,20 +923,35 @@ impl SceneHost {
                         event: "key-down",
                         payload: format_key_payload(&key, mods),
                     });
-                    // Platform Primitive contract: Enter or Space (unmodified) on an
-                    // enabled `button` or `link` synthesizes `click`.
-                    if matches!(key, SceneKey::Enter | SceneKey::Space)
-                        && !mods.ctrl
+                    // Platform Primitive contract:
+                    // - Enter or Space (unmodified) on an enabled `button`, `link`, or
+                    //   `disclosure` synthesizes `click`.
+                    // - Space (unmodified) on an enabled `checkbox`, `switch`, or `radio`
+                    //   synthesizes `click` (required by Windows UIA / ToggleSwitch Space
+                    //   interaction).
+                    let synth_click = !mods.ctrl
                         && !mods.alt
                         && !mods.meta
                         && !is_effectively_disabled(&self.scene, node)
-                        && self.scene.node(node).is_some_and(|n| {
-                            matches!(
+                        && self.scene.node(node).is_some_and(|n| match key {
+                            SceneKey::Enter => matches!(
                                 n.a11y.role,
                                 Some(A11yRole::Button | A11yRole::Link | A11yRole::Disclosure)
-                            )
-                        })
-                    {
+                            ),
+                            SceneKey::Space => matches!(
+                                n.a11y.role,
+                                Some(
+                                    A11yRole::Button
+                                        | A11yRole::Link
+                                        | A11yRole::Disclosure
+                                        | A11yRole::CheckBox
+                                        | A11yRole::Switch
+                                        | A11yRole::Radio
+                                )
+                            ),
+                            _ => false,
+                        });
+                    if synth_click {
                         self.pending_wire_events.push(SceneWireEvent {
                             node: node.0 as WireKey,
                             event: "click",
@@ -1208,14 +1258,22 @@ unsafe extern "system" fn child_scene_proc(
         return 0;
     }
     if let Some(host) = lookup_host(hwnd) {
-        let (handled, a11y_events, has_wire_events) = match host.try_borrow_mut() {
+        let (handled, a11y_events, has_wire_events, needs_hwnd_focus) = match host.try_borrow_mut()
+        {
             Ok(mut h) => {
                 let (handled, a11y) = h.handle_message(message, wparam, lparam);
                 let has_events = !h.pending_wire_events.is_empty();
-                (handled, a11y, has_events)
+                let focus_req = h.take_pending_hwnd_focus();
+                (handled, a11y, has_events, focus_req)
             }
-            Err(_) => (false, None, false),
+            Err(_) => (false, None, false, false),
         };
+        if needs_hwnd_focus {
+            // SAFETY: Claim Win32 keyboard focus for this child scene HWND outside borrows.
+            unsafe {
+                SetFocus(hwnd);
+            }
+        }
         if let Some(events) = a11y_events {
             events.raise();
         }

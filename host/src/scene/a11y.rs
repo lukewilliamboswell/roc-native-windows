@@ -186,23 +186,32 @@ impl A11yShell {
 
     /// Drain all queued UIA `ActionRequest`s and apply them to `scene`.
     ///
-    /// Returns `true` if at least one action was applied.
-    pub(crate) fn apply_pending_actions(&mut self, scene: &mut Scene) -> bool {
+    /// Returns `(applied, focus_requested)` where `focus_requested` is `true`
+    /// when a UIA `SetFocus` action successfully focused a node in `scene`
+    /// (signaling the caller to call Win32 `SetFocus(hwnd)` outside every
+    /// borrow so UIA observes `HasKeyboardFocus == true`).
+    pub(crate) fn apply_pending_actions(&mut self, scene: &mut Scene) -> (bool, bool) {
         let drained: Vec<ActionRequest> = match self.pending_actions.lock() {
             Ok(mut guard) => guard.drain(..).collect(),
-            Err(_) => return false,
+            Err(_) => return (false, false),
         };
         if drained.is_empty() {
-            return false;
+            return (false, false);
         }
         let mut applied = false;
+        let mut focus_requested = false;
         for req in drained {
             if let Some(action) = self.tree.translate_action(&req) {
                 self.tree.apply_action(scene, &action);
+                if let host_a11y::SceneAction::Focus { node } = action
+                    && scene.focused() == Some(node)
+                {
+                    focus_requested = true;
+                }
                 applied = true;
             }
         }
-        applied
+        (applied, focus_requested)
     }
 
     /// True if there are queued UIA action requests awaiting drain.

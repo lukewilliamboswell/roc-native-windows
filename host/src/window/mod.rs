@@ -1211,11 +1211,9 @@ impl App {
         use crate::view::Control;
         let code = u32::from(notification);
         let focus_notif = match view_kind {
-            Control::Edit
-            | Control::TextArea
-            | Control::SearchBox
-            | Control::DatePicker
-            | Control::TimePicker => matches!(code, EN_SETFOCUS | EN_KILLFOCUS),
+            Control::Edit | Control::TextArea | Control::DatePicker | Control::TimePicker => {
+                matches!(code, EN_SETFOCUS | EN_KILLFOCUS)
+            }
             kind if kind.is_button_class() => matches!(code, BN_SETFOCUS | BN_KILLFOCUS),
             Control::ComboBox => matches!(code, CBN_SETFOCUS | CBN_KILLFOCUS),
             Control::ListBox => matches!(code, LBN_SETFOCUS | LBN_KILLFOCUS),
@@ -1226,29 +1224,6 @@ impl App {
         }
         let (event_name, value) = match (view_kind, code) {
             (Control::Edit | Control::TextArea, EN_CHANGE) => ("input", surface.input(key)),
-            (Control::SearchBox, EN_CHANGE) => {
-                let value = surface.input(key);
-                if let Some(surface) = self.surface.at_mut(selected) {
-                    surface.search_box_sync_ui(key);
-                }
-                ("input", value)
-            }
-            (Control::SearchBox, EN_SETFOCUS | EN_KILLFOCUS) => {
-                if let Some(surface) = self.surface.at_mut(selected) {
-                    surface.search_box_sync_ui(key);
-                }
-                return Ok(());
-            }
-            (Control::SearchBox, BN_CLICKED) if surface.is_search_clear(key, control) => {
-                let cleared = self
-                    .surface
-                    .at_mut(selected)
-                    .is_some_and(|surface| surface.search_box_clear(key));
-                if cleared {
-                    return self.control_event(key, "input", String::new());
-                }
-                return Ok(());
-            }
             (Control::Button, BN_CLICKED) => {
                 if let Some(text) = self.tree.node(key).attr("host-copy") {
                     if surface.spec_disabled(&self.tree, key)? || self.window_blocked(selected) {
@@ -1266,10 +1241,6 @@ impl App {
                 self.open_menu_button(key);
                 return Ok(());
             }
-            (
-                Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox,
-                BN_CLICKED,
-            ) => ("change", surface.input(key)),
             (kind, code) if kind.is_choice() && kind != Control::Tabs => {
                 let Some(value) = self
                     .surface
@@ -1644,22 +1615,6 @@ impl App {
             && let Some(surface) = self.surface.current_mut()
         {
             surface.restore_tree_value(key, branch.as_deref())?;
-        }
-        Ok(())
-    }
-
-    fn slider_changed(&mut self, source: HWND) -> Result<()> {
-        let changed = self.surface.current_mut().and_then(|surface| {
-            let key = surface.key(source)?;
-            Some((key, surface.slider_change(key)?))
-        });
-        if let Some((key, value)) = changed {
-            self.drain_input()?;
-            if self.select_key(key)
-                && self.surface.current().and_then(|s| s.spec_handle(key)) == Some(source)
-            {
-                self.control_event(key, "change", value.to_string())?;
-            }
         }
         Ok(())
     }
@@ -2779,31 +2734,9 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
         {
             use crate::view::Control;
             let focused_kind = app.surface.at(id).map(|s| s.kind(focused_key));
-            match (focused_kind, key) {
-                (Some(Control::MenuButton), VK_RETURN | VK_DOWN) => {
-                    app.open_menu_button(focused_key);
-                    return Ok((owner, false, true));
-                }
-                (Some(Control::SearchBox), VK_ESCAPE) => {
-                    let cleared = app
-                        .surface
-                        .at_mut(id)
-                        .is_some_and(|s| s.search_box_clear(focused_key));
-                    if cleared {
-                        app.control_event(focused_key, "input", String::new())?;
-                        return Ok((owner, false, true));
-                    }
-                }
-                (Some(Control::SearchBox), VK_RETURN) => {
-                    let text = app
-                        .surface
-                        .at(id)
-                        .map(|s| s.input(focused_key))
-                        .unwrap_or_default();
-                    app.deliver_control_event(focused_key, "submit", text)?;
-                    return Ok((owner, false, true));
-                }
-                _ => {}
+            if let (Some(Control::MenuButton), VK_RETURN | VK_DOWN) = (focused_kind, key) {
+                app.open_menu_button(focused_key);
+                return Ok((owner, false, true));
             }
         }
         if key == VK_RETURN
@@ -3005,14 +2938,22 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_EXITSIZEMOVE
             | WM_CANCELMODE
             | SCENE_A11Y_ACTION => {
-                let (handled, a11y_events, wire_events) = match scene_host.try_borrow_mut() {
-                    Ok(mut host) => {
-                        let (handled, a11y) = host.handle_message(message, wparam, lparam);
-                        let wire = host.drain_wire_events();
-                        (handled, a11y, wire)
+                let (handled, a11y_events, wire_events, needs_hwnd_focus) =
+                    match scene_host.try_borrow_mut() {
+                        Ok(mut host) => {
+                            let (handled, a11y) = host.handle_message(message, wparam, lparam);
+                            let wire = host.drain_wire_events();
+                            let focus_req = host.take_pending_hwnd_focus();
+                            (handled, a11y, wire, focus_req)
+                        }
+                        Err(_) => (false, None, Vec::new(), false),
+                    };
+                if needs_hwnd_focus {
+                    // SAFETY: Claim Win32 keyboard focus for this scene HWND outside borrows.
+                    unsafe {
+                        SetFocus(hwnd);
                     }
-                    Err(_) => (false, None, Vec::new()),
-                };
+                }
                 if let Some(events) = a11y_events {
                     events.raise();
                 }
@@ -3094,10 +3035,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             // Owner-drawn lists keep the default height until their font
             // arrives, which then sets native heights.
             return 1;
-        }
-        if message == WM_HSCROLL && lparam != 0 {
-            // A custom slider thumb is wider than the native thumb rectangle.
-            crate::native::invalidate(lparam as HWND, false);
         }
         let theme_change = matches!(
             message,
@@ -3376,9 +3313,6 @@ pub(crate) unsafe extern "system" fn window_proc(
                             }
                             app.surface.sync_icons(id);
                             app.sync_system_facts()?;
-                        }
-                        WM_HSCROLL if lparam != 0 && !app.driven => {
-                            app.slider_changed(lparam as HWND)?
                         }
                         WM_VSCROLL => {
                             if let Some(surface) = app.surface.at_mut(id) {
@@ -4775,6 +4709,192 @@ mod turn_tests {
     }
 
     #[test]
+    fn wave2a_scene_spec_steps_and_ref_focus_match_wire_contract() {
+        use crate::spec::plan::Step;
+        use crate::wire_builder::Commands;
+        use std::rc::Rc;
+
+        let (mut app, _send) = scripted_app();
+        let received = Rc::new(RefCell::new(Vec::<(u32, String)>::new()));
+        let sink = Rc::clone(&received);
+        app.script = Some(Box::new(move |event| {
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+            {
+                let text = String::from_utf8_lossy(payload).into_owned();
+                sink.borrow_mut().push((*handler, text));
+            }
+            vec![0]
+        }));
+
+        let mut cmds = Commands::new();
+        cmds
+            // Checkbox (checked = mixed)
+            .element(500, 3, 0, "prim-box")
+            .attr(500, "spec-kind", Some("checkbox"))
+            .attr(500, "a11y-role", Some("checkbox"))
+            .attr(500, "a11y-name", Some("Select all"))
+            .attr(500, "a11y-checked", Some("mixed"))
+            .listen(500, 101, "click")
+            // Disabled checkbox
+            .element(501, 3, 0, "prim-box")
+            .attr(501, "spec-kind", Some("checkbox"))
+            .attr(501, "a11y-role", Some("checkbox"))
+            .attr(501, "a11y-name", Some("Locked"))
+            .attr(501, "a11y-checked", Some("false"))
+            .attr(501, "a11y-disabled", Some("true"))
+            .listen(501, 102, "click")
+            // Toggle switch
+            .element(510, 3, 0, "prim-box")
+            .attr(510, "spec-kind", Some("toggle-switch"))
+            .attr(510, "a11y-role", Some("switch"))
+            .attr(510, "a11y-name", Some("Auto sync"))
+            .attr(510, "a11y-checked", Some("true"))
+            .listen(510, 103, "click")
+            // Radio group with one enabled and one disabled option
+            .element(520, 3, 0, "prim-box")
+            .attr(520, "spec-kind", Some("radio-group"))
+            .attr(520, "a11y-role", Some("radio-group"))
+            .attr(520, "a11y-name", Some("Quality"))
+            .attr(520, "spec-selected", Some("low"))
+            .element(521, 520, 0, "prim-box")
+            .attr(521, "spec-choice-key", Some("low"))
+            .attr(521, "a11y-role", Some("radio"))
+            .attr(521, "a11y-name", Some("Low"))
+            .attr(521, "a11y-checked", Some("true"))
+            .listen(521, 104, "click")
+            .element(522, 520, 0, "prim-box")
+            .attr(522, "spec-choice-key", Some("high"))
+            .attr(522, "a11y-role", Some("radio"))
+            .attr(522, "a11y-name", Some("High"))
+            .attr(522, "a11y-checked", Some("false"))
+            .listen(522, 105, "click")
+            .element(523, 520, 0, "prim-box")
+            .attr(523, "spec-choice-key", Some("ultra"))
+            .attr(523, "a11y-role", Some("radio"))
+            .attr(523, "a11y-name", Some("Ultra"))
+            .attr(523, "a11y-disabled", Some("true"))
+            .listen(523, 106, "click")
+            // Slider
+            .element(530, 3, 0, "prim-box")
+            .attr(530, "spec-kind", Some("slider"))
+            .attr(530, "a11y-role", Some("slider"))
+            .attr(530, "a11y-name", Some("Volume"))
+            .attr(530, "a11y-value", Some("42"))
+            .attr(530, "focusable", Some("true"))
+            .listen(530, 107, "a11y-action")
+            .listen(530, 108, "key-down")
+            // Search box with descendant prim-text-edit
+            .element(540, 3, 0, "prim-box")
+            .attr(540, "spec-kind", Some("search-box"))
+            .attr(540, "a11y-role", Some("search"))
+            .attr(540, "a11y-name", Some("Filter"))
+            .element(541, 540, 0, "prim-text-edit")
+            .attr(541, "value", Some("init"))
+            .listen(541, 109, "input")
+            .listen(541, 110, "key-down")
+            // Divider
+            .element(550, 3, 0, "prim-box")
+            .attr(550, "spec-kind", Some("divider"))
+            .attr(550, "a11y-role", Some("separator"))
+            .attr(550, "height", Some("1"));
+        let mut batch = vec![0];
+        batch.extend_from_slice(cmds.bytes());
+        app.apply(&batch).unwrap();
+
+        let step = |command: &'static str, args: Vec<&'static str>| Step {
+            line: 1,
+            column: 1,
+            command,
+            args,
+        };
+
+        // Checkbox: expect-checked + toggle + disabled guard
+        app.spec_step(&step(
+            "expect-checked",
+            vec!["1", "checkbox", "Select all", "mixed"],
+        ))
+        .unwrap();
+        app.spec_step(&step("toggle", vec!["1", "checkbox", "Select all"]))
+            .unwrap();
+        assert!(
+            app.spec_step(&step("toggle", vec!["1", "checkbox", "Locked"]))
+                .is_err()
+        );
+
+        // ToggleSwitch: expect-checked + toggle
+        app.spec_step(&step(
+            "expect-checked",
+            vec!["1", "toggle-switch", "Auto sync", "true"],
+        ))
+        .unwrap();
+        app.spec_step(&step("toggle", vec!["1", "toggle-switch", "Auto sync"]))
+            .unwrap();
+
+        // RadioGroup: expect-selection + select enabled + reject disabled
+        app.spec_step(&step(
+            "expect-selection",
+            vec!["1", "radio-group", "Quality", "low"],
+        ))
+        .unwrap();
+        app.spec_step(&step("select", vec!["1", "radio-group", "Quality", "high"]))
+            .unwrap();
+        assert!(
+            app.spec_step(&step(
+                "select",
+                vec!["1", "radio-group", "Quality", "ultra"],
+            ))
+            .is_err()
+        );
+
+        // Slider: expect-slider + set-slider + key-press
+        app.spec_step(&step("expect-slider", vec!["1", "slider", "Volume", "42"]))
+            .unwrap();
+        app.spec_step(&step("set-slider", vec!["1", "slider", "Volume", "75"]))
+            .unwrap();
+        app.spec_step(&step(
+            "key-press",
+            vec!["1", "slider", "Volume", "ArrowRight"],
+        ))
+        .unwrap();
+
+        // SearchBox: expect-text + fill + press-enter + press-escape
+        app.spec_step(&step(
+            "expect-text",
+            vec!["1", "search-box", "Filter", "init"],
+        ))
+        .unwrap();
+        app.spec_step(&step("fill", vec!["1", "search-box", "Filter", "roc"]))
+            .unwrap();
+        app.spec_step(&step("press-enter", vec!["1", "search-box", "Filter"]))
+            .unwrap();
+        app.spec_step(&step("press-escape", vec!["1", "search-box", "Filter"]))
+            .unwrap();
+
+        let events = received.borrow();
+        assert_eq!(
+            events.iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+            vec![101, 103, 105, 107, 108, 109, 110, 110]
+        );
+        assert_eq!(events[3].1, "set-value:75");
+        assert_eq!(events[4].1, "ArrowRight|");
+        assert_eq!(events[5].1, "roc");
+        assert_eq!(events[6].1, "Enter|");
+        assert_eq!(events[7].1, "Escape|");
+
+        // Engine.ref Focus command focuses Control::Scene node by reference!
+        let slider_key = app.tree.key(530).unwrap();
+        app.surface
+            .at_mut(0)
+            .unwrap()
+            .reference_guarded(&app.tree, 1, slider_key, false, false)
+            .unwrap();
+        let slider_hwnd = app.surface.at(0).unwrap().spec_handle(slider_key).unwrap();
+        assert!(!slider_hwnd.is_null());
+    }
+
+    #[test]
     fn fatal_errors_skip_the_message_box_in_unattended_runs() {
         assert!(!unattended(false, false, false));
         assert!(unattended(true, false, false));
@@ -5560,7 +5680,6 @@ mod turn_tests {
 
     #[test]
     fn search_box_menu_button_and_system_facts_dispatch_interactions() {
-        use crate::win32::{set_text, window_text};
         use crate::wire_builder::Commands;
 
         let (mut app, _send) = scripted_app();
@@ -5584,12 +5703,14 @@ mod turn_tests {
             // SystemFacts listener (500)
             .element(500, 3, 0, "prim-box")
             .listen_with(500, 1001, SYSTEM_FACTS_EVENT, 1, 0)
-            // SearchBox (530)
-            .element(530, 3, 0, "ui-search-box")
-            .attr(530, "label", Some("Filter"))
-            .attr(530, "value", Some("hello"))
-            .listen_with(530, 1005, "input", 1, 0)
-            .listen_with(530, 1006, "submit", 1, 0)
+            // Control::Scene SearchBox (530) with descendant prim-text-edit (531)
+            .element(530, 3, 0, "prim-box")
+            .attr(530, "spec-kind", Some("search-box"))
+            .attr(530, "a11y-name", Some("Filter"))
+            .listen_with(530, 1006, "key-down", 1, 0)
+            .element(531, 530, 0, "prim-text-edit")
+            .attr(531, "value", Some("hello"))
+            .listen_with(531, 1005, "input", 1, 0)
             // MenuButton (540)
             .element(540, 3, 0, "ui-menu-button")
             .attr(540, "title", Some("More"))
@@ -5627,18 +5748,7 @@ mod turn_tests {
 
         let root = crate::wire::ROOT;
         let search_key = app.tree.key(530).unwrap();
-        let search_hwnd = app
-            .surface
-            .at(root)
-            .unwrap()
-            .spec_handle(search_key)
-            .unwrap();
-        let (_, clear_hwnd) = app
-            .surface
-            .at(root)
-            .unwrap()
-            .search_box_handles(search_key)
-            .unwrap();
+        let edit_key = app.tree.key(531).unwrap();
         let menu_hwnd = app
             .surface
             .at(root)
@@ -5659,18 +5769,25 @@ mod turn_tests {
             Some("Run build")
         );
 
-        // 2. SearchBox: clicking clear button clears text and fires input("") (handler 1005).
-        assert_eq!(window_text(search_hwnd), "hello");
-        app.command(clear_hwnd, BN_CLICKED as u16).unwrap();
-        assert_eq!(received.borrow().last(), Some(&(1005, Vec::new())));
-
-        // Typing into SearchBox + EN_CHANGE fires input with text, and submit fires handler 1006.
-        set_text(search_hwnd, "rust");
-        app.command(search_hwnd, EN_CHANGE as u16).unwrap();
-        assert_eq!(received.borrow().last(), Some(&(1005, b"rust".to_vec())));
-        app.deliver_control_event(search_key, "submit", "rust".into())
+        // 2. Control::Scene SearchBox spec introspection: read text, dispatch input & key-down.
+        assert_eq!(
+            app.surface
+                .at(root)
+                .unwrap()
+                .spec_text(&app.tree, search_key)
+                .unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            crate::view::spec_search_box_edit(&app.tree, search_key),
+            Some(edit_key)
+        );
+        app.deliver_control_event(edit_key, "input", "rust".into())
             .unwrap();
-        assert_eq!(received.borrow().last(), Some(&(1006, b"rust".to_vec())));
+        assert_eq!(received.borrow().last(), Some(&(1005, b"rust".to_vec())));
+        app.deliver_control_event(edit_key, "key-down", "Enter|".into())
+            .unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1006, b"Enter|".to_vec())));
 
         // 3. MenuButton click queues a PendingMenu (without blocking or borrowing).
         app.command(menu_hwnd, BN_CLICKED as u16).unwrap();

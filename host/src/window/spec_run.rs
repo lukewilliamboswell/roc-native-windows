@@ -1152,15 +1152,17 @@ impl App {
             }
             ("key-press", [name]) => self.spec_key(key, name),
             ("expect-slider", [value]) => {
-                let (_, actual) = self.surface.active()?.spec_slider(key, None)?;
+                let (_, actual) = self.surface.active()?.spec_slider(&self.tree, key)?;
                 expect(actual, number(value)?)
             }
             ("set-slider", [value]) => {
-                let (handle, _) = self
-                    .surface
-                    .active()?
-                    .spec_slider(key, Some(number(value)?))?;
-                self.slider_changed(handle)
+                let wanted: i32 = number(value)?;
+                let active = self.surface.active()?;
+                if active.spec_disabled(&self.tree, key)? {
+                    return Err("control is disabled".into());
+                }
+                let (target, _) = active.spec_slider(&self.tree, key)?;
+                self.deliver_control_event(target, "a11y-action", format!("set-value:{wanted}"))
             }
             ("expect-range", [low, high]) => {
                 let (_, actual) = self.surface.active()?.spec_range_slider(&self.tree, key)?;
@@ -1222,14 +1224,21 @@ impl App {
                 self.surface.active()?.spec_text(&self.tree, key)?.as_str(),
                 *expected,
             ),
-            ("expect-checked", [value]) => {
-                let active = self.surface.active()?;
-                if active.spec_handle(key).is_none() || !active.kind(key).is_checkbox() {
-                    return Err("expect-checked requires a checkbox".into());
-                }
-                expect(active.check_state(key), *value)
-            }
+            ("expect-checked", [value]) => expect(
+                self.surface.active()?.spec_checked(&self.tree, key)?,
+                *value,
+            ),
             ("press-enter", []) => {
+                if matches!(
+                    &self.tree.node(key).kind,
+                    Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                ) {
+                    if self.surface.active()?.spec_disabled(&self.tree, key)? {
+                        return Err("control is disabled".into());
+                    }
+                    let target = crate::view::spec_search_box_edit(&self.tree, key).unwrap_or(key);
+                    return self.deliver_control_event(target, "key-down", "Enter|".to_owned());
+                }
                 let focused = self
                     .surface
                     .active()?
@@ -1248,10 +1257,21 @@ impl App {
                 .surface
                 .active()?
                 .spec_progress(&self.tree, key, wanted),
-            ("expect-selection", [wanted]) => {
-                expect(self.surface.active()?.spec_selection(key)?, *wanted)
-            }
+            ("expect-selection", [wanted]) => expect(
+                self.surface.active()?.spec_selection(&self.tree, key)?,
+                *wanted,
+            ),
             ("press-escape", []) => {
+                if matches!(
+                    &self.tree.node(key).kind,
+                    Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                ) {
+                    if self.surface.active()?.spec_disabled(&self.tree, key)? {
+                        return Err("control is disabled".into());
+                    }
+                    let target = crate::view::spec_search_box_edit(&self.tree, key).unwrap_or(key);
+                    return self.deliver_control_event(target, "key-down", "Escape|".to_owned());
+                }
                 let handle = self
                     .surface
                     .active()?
@@ -1338,10 +1358,60 @@ impl App {
                         (handle, BN_CLICKED)
                     }
                     ("fill", [value]) => {
+                        if matches!(
+                            &self.tree.node(key).kind,
+                            Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                        ) {
+                            let edit_key = crate::view::spec_search_box_edit(&self.tree, key)
+                                .ok_or("fill requires a text, date, or time field")?;
+                            if self.surface.active()?.spec_disabled(&self.tree, edit_key)? {
+                                return Err("control is disabled".into());
+                            }
+                            self.surface
+                                .active()?
+                                .set_scene_text_edit(key, edit_key, value);
+                            return self.deliver_control_event(
+                                edit_key,
+                                "input",
+                                (*value).to_owned(),
+                            );
+                        }
                         (self.surface.active()?.spec_input(key, value)?, EN_CHANGE)
                     }
-                    ("select", [value]) => self.surface.active()?.spec_choice(key, value)?,
-                    ("toggle", []) => (self.surface.active()?.spec_toggle(key)?, BN_CLICKED),
+                    ("select", [value]) => {
+                        if matches!(
+                            &self.tree.node(key).kind,
+                            Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                        ) {
+                            if self.tree.node(key).attr("spec-kind") != Some("radio-group") {
+                                return Err("select requires a choice control".into());
+                            }
+                            let target =
+                                crate::view::spec_radio_choice_target(&self.tree, key, value)?;
+                            return self.deliver_control_event(target, "click", String::new());
+                        }
+                        self.surface.active()?.spec_choice(key, value)?
+                    }
+                    ("toggle", []) => {
+                        if matches!(
+                            &self.tree.node(key).kind,
+                            Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                        ) {
+                            if !matches!(
+                                self.tree.node(key).attr("spec-kind"),
+                                Some("checkbox" | "toggle-switch")
+                            ) {
+                                return Err("toggle requires a checkbox".into());
+                            }
+                            let target = crate::view::spec_scene_click_target(&self.tree, key)
+                                .unwrap_or(key);
+                            if self.surface.active()?.spec_disabled(&self.tree, target)? {
+                                return Err("control is disabled".into());
+                            }
+                            return self.deliver_control_event(target, "click", String::new());
+                        }
+                        return Err("toggle requires a checkbox".into());
+                    }
                     _ => return Err("invalid control arguments".into()),
                 };
                 if notification == TCN_SELCHANGE {
@@ -1644,10 +1714,19 @@ impl App {
                         || (tag == "prim-box"
                             && matches!(
                                 kind,
-                                "progress-bar" | "range-slider" | "link" | "expander" | "badge"
+                                "progress-bar"
+                                    | "range-slider"
+                                    | "link"
+                                    | "expander"
+                                    | "badge"
+                                    | "checkbox"
+                                    | "toggle-switch"
+                                    | "radio-group"
+                                    | "slider"
+                                    | "search-box"
+                                    | "divider"
                             )
                             && node.attr("spec-kind") == Some(kind))
-                        || (expected == "checkbox" && tag == "ui-aggregate-checkbox")
                         || (expected == "text-area" && tag == "textarea"))
                         && (label.is_empty()
                             || self.surface.current().is_some_and(|s| {

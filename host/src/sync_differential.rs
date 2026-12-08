@@ -42,14 +42,10 @@ const LEAVES: &[&str] = &[
     "ui-text",
     "ui-status-text",
     "ui-button",
-    "ui-checkbox",
-    "ui-toggle-switch",
-    "ui-slider",
     "ui-text-field",
     "textarea",
     "ui-combo-box",
     "ui-list-box",
-    "ui-radio-group",
     "ui-list-view",
     "ui-tree-view",
     "ui-image",
@@ -254,7 +250,7 @@ impl Gen {
                     }),
                 ));
             }
-            "ui-combo-box" | "ui-list-box" | "ui-radio-group" | "ui-tabs" => {
+            "ui-combo-box" | "ui-list-box" | "ui-tabs" => {
                 for index in 0..1 + self.rng.below(3) {
                     let id = self.id();
                     shape
@@ -328,15 +324,12 @@ impl Gen {
                 ("text-style", pick(rng, &["", "title", "caption"]))
             }
             ("ui-button", 0) => ("emphasis", pick(rng, &["", "accent", "subtle"])),
-            ("ui-checkbox" | "ui-toggle-switch", 0) => ("title", Some(self.word())),
-            ("ui-checkbox" | "ui-toggle-switch", 1) => ("checked", flag(&mut self.rng)),
-            ("ui-slider", 0) => ("value", number(rng, -10, 110)),
-            ("ui-slider" | "ui-text-field" | "textarea" | "ui-combo-box" | "ui-list-box", 1) => {
+            ("ui-text-field" | "textarea" | "ui-combo-box" | "ui-list-box", 1) => {
                 ("label", Some(self.word()))
             }
             ("ui-text-field" | "textarea", 0) => ("value", Some(self.word())),
             ("ui-text-field" | "textarea", 2) => ("placeholder", Some(self.word())),
-            ("ui-combo-box" | "ui-list-box" | "ui-radio-group" | "ui-tabs", 0) => {
+            ("ui-combo-box" | "ui-list-box" | "ui-tabs", 0) => {
                 ("selected", pick(rng, &["k0", "k1", "k2"]))
             }
             ("ui-choice", 0 | 1) => ("label", Some(self.word())),
