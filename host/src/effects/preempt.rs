@@ -3411,15 +3411,8 @@ impl Drop for WorkerPool {
 fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> bool {
     enum Action {
         None,
-        NotifyRunning {
-            owner_slot: usize,
-        },
-        ClaimedRelease {
-            owner_slot: Option<usize>,
-            owner_busy: bool,
-            run: Box<RunPart>,
-            done: Arc<(Mutex<Option<JobFinishStats>>, Condvar)>,
-        },
+        NotifyRunning { owner_slot: usize },
+        ClaimedRelease(ReapJob),
     }
 
     let action = {
@@ -3448,12 +3441,15 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                     ws.io_ready.retain(|&id| id != job_id);
                 }
                 if let Some(run) = run {
-                    Action::ClaimedRelease {
+                    Action::ClaimedRelease(ReapJob {
+                        shared: Arc::clone(shared),
+                        job_id,
+                        cause,
                         owner_slot: None,
-                        owner_busy: false,
+                        fiber: 0,
                         run,
                         done,
-                    }
+                    })
                 } else {
                     Action::None
                 }
@@ -3499,27 +3495,32 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                     job.claimed = false;
                 }
 
-                let mut owner_busy = false;
-                if let Some(slot) = owner_slot {
-                    if let Some(ws) = inner.workers.get_mut(&slot) {
-                        ws.runnable.retain(|&id| id != job_id);
-                        ws.io_ready.retain(|&id| id != job_id);
-                        if fiber != 0 {
-                            ws.upkeep_delete_fibers.push(fiber);
-                        }
-                        owner_busy = ws.running_job.is_some();
-                    }
-                    // Request maintenance upkeep on the owner thread (§4.7).
-                    CONTROL_BLOCKS[slot].want.store(true, Ordering::SeqCst);
+                if let Some(slot) = owner_slot
+                    && let Some(ws) = inner.workers.get_mut(&slot)
+                {
+                    ws.runnable.retain(|&id| id != job_id);
+                    ws.io_ready.retain(|&id| id != job_id);
                 }
                 if let Some(run) = run {
-                    Action::ClaimedRelease {
+                    // The reaper deletes the fiber: the owner thread does no
+                    // teardown for a stopped job (W3).
+                    Action::ClaimedRelease(ReapJob {
+                        shared: Arc::clone(shared),
+                        job_id,
+                        cause,
                         owner_slot,
-                        owner_busy,
+                        fiber,
                         run,
                         done,
-                    }
+                    })
                 } else {
+                    if let Some(slot) = owner_slot
+                        && fiber != 0
+                        && let Some(ws) = inner.workers.get_mut(&slot)
+                    {
+                        ws.upkeep_delete_fibers.push(fiber);
+                        CONTROL_BLOCKS[slot].want.store(true, Ordering::SeqCst);
+                    }
                     Action::None
                 }
             }
@@ -3537,85 +3538,151 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
             }
             true
         }
-        Action::ClaimedRelease {
-            owner_slot,
-            owner_busy,
-            run,
-            done,
-        } => {
-            // OUTSIDE THE LOCK: drop host resources + Arena::release_all() (§4.7 steps 1-5)!
-            let (arena_stats, host_peak, crash_message) = run.release_memory();
-
-            let (final_stats, on_complete) = {
-                let mut inner = shared.lock();
-                let (stats, cb, remove) = if let Some(job) = inner.jobs.get_mut(&job_id) {
-                    job.phase = if cause == StopCause::Evicted {
-                        JobPhase::Evicted
-                    } else {
-                        JobPhase::Abandoned
-                    };
-                    job.claimed = false;
-                    job.stats.outcome = Some(JobOutcome::from(cause));
-                    job.stats.arena_peak_usable = arena_stats.peak_usable;
-                    job.stats.arena_peak_committed = arena_stats.peak_committed;
-                    job.stats.host_peak = host_peak;
-                    job.stats.released_usable = arena_stats.usable_live;
-                    job.stats.released_blocks = arena_stats.block_count;
-                    job.stats.released_by_claimant = owner_slot.is_some();
-                    job.stats.crash_message = crash_message;
-                    (
-                        job.stats.clone(),
-                        job.on_complete.take(),
-                        job.remove_on_complete,
-                    )
-                } else {
-                    (
-                        JobFinishStats {
-                            outcome: Some(JobOutcome::from(cause)),
-                            arena_peak_usable: arena_stats.peak_usable,
-                            arena_peak_committed: arena_stats.peak_committed,
-                            host_peak,
-                            released_usable: arena_stats.usable_live,
-                            released_blocks: arena_stats.block_count,
-                            released_by_claimant: owner_slot.is_some(),
-                            crash_message,
-                            ..Default::default()
-                        },
-                        None,
-                        false,
-                    )
-                };
-                if remove {
-                    inner.jobs.remove(&job_id);
-                }
-                (stats, cb)
-            };
-
-            // Notify completion waiter immediately (without waiting for owner thread!).
-            {
-                let mut g = done.0.lock().unwrap_or_else(PoisonError::into_inner);
-                if g.is_none() {
-                    *g = Some(final_stats.clone());
-                    done.1.notify_all();
-                }
-            }
-
-            if let Some(cb) = on_complete {
-                cb(final_stats);
-            }
-
-            // Wake or interrupt owner thread for Step 7 (`DeleteFiber` upkeep).
-            if let Some(slot) = owner_slot {
-                if CONTROL_BLOCKS[slot].sleeping.load(Ordering::Acquire) || !owner_busy {
-                    wake_slot(slot);
-                }
-                if owner_busy && !shared.config.spec_mode {
-                    signal_ticker();
-                }
-            }
+        Action::ClaimedRelease(job) => {
+            reaper().send(job);
             true
         }
     }
+}
+
+/// A stopped attempt the reaper tears down: its run part, its fiber, and
+/// its completion (W3). The caller of a stop, which may be the UI thread,
+/// does a constant amount of work; nothing is released on it.
+struct ReapJob {
+    shared: Arc<PoolShared>,
+    job_id: u64,
+    cause: StopCause,
+    owner_slot: Option<usize>,
+    /// The job's fiber, switched out and never to run again; 0 for none.
+    fiber: usize,
+    run: Box<RunPart>,
+    done: Arc<(Mutex<Option<JobFinishStats>>, Condvar)>,
+}
+
+// SAFETY: a claimed job's fiber is not running and is never switched to
+// again; `RunPart` is `Send`.
+unsafe impl Send for ReapJob {}
+
+struct Reaper {
+    tx: Mutex<std::sync::mpsc::Sender<ReapJob>>,
+}
+
+impl Reaper {
+    fn send(&self, job: ReapJob) {
+        let tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+        tx.send(job)
+            .expect("the reaper thread runs for the process");
+    }
+}
+
+static REAPER: OnceLock<Reaper> = OnceLock::new();
+static REAPER_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+
+/// The process's reaper thread, started on first use.
+fn reaper() -> &'static Reaper {
+    REAPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ReapJob>();
+        std::thread::Builder::new()
+            .name("roc-reaper".into())
+            .spawn(move || {
+                let _ = REAPER_THREAD.set(std::thread::current().id());
+                for job in rx {
+                    reap(job);
+                }
+            })
+            .expect("spawn the reaper thread");
+        Reaper { tx: Mutex::new(tx) }
+    })
+}
+
+/// The reaper thread's id, once it has started.
+#[cfg(test)]
+pub(crate) fn reaper_thread_id() -> Option<std::thread::ThreadId> {
+    REAPER_THREAD.get().copied()
+}
+
+fn reap(job: ReapJob) {
+    let ReapJob {
+        shared,
+        job_id,
+        cause,
+        owner_slot,
+        fiber,
+        run,
+        done,
+    } = job;
+    // OUTSIDE THE LOCK: drop host resources + Arena::release_all() (§4.7 steps 1-5)!
+    let (arena_stats, host_peak, crash_message) = run.release_memory();
+    if fiber != 0 {
+        // SAFETY: the fiber was claimed while switched out and is never
+        // resumed; deleting it from another thread frees its stack.
+        unsafe { DeleteFiber(fiber as *mut c_void) };
+        let mut inner = shared.lock();
+        if let Some(slot) = owner_slot
+            && let Some(ws) = inner.workers.get_mut(&slot)
+        {
+            ws.live_fibers = ws.live_fibers.saturating_sub(1);
+        }
+    }
+
+    let (final_stats, on_complete) = {
+        let mut inner = shared.lock();
+        let (stats, cb, remove) = if let Some(job) = inner.jobs.get_mut(&job_id) {
+            job.phase = if cause == StopCause::Evicted {
+                JobPhase::Evicted
+            } else {
+                JobPhase::Abandoned
+            };
+            job.claimed = false;
+            job.stats.outcome = Some(JobOutcome::from(cause));
+            job.stats.arena_peak_usable = arena_stats.peak_usable;
+            job.stats.arena_peak_committed = arena_stats.peak_committed;
+            job.stats.host_peak = host_peak;
+            job.stats.released_usable = arena_stats.usable_live;
+            job.stats.released_blocks = arena_stats.block_count;
+            job.stats.released_by_claimant = owner_slot.is_some();
+            job.stats.crash_message = crash_message;
+            (
+                job.stats.clone(),
+                job.on_complete.take(),
+                job.remove_on_complete,
+            )
+        } else {
+            (
+                JobFinishStats {
+                    outcome: Some(JobOutcome::from(cause)),
+                    arena_peak_usable: arena_stats.peak_usable,
+                    arena_peak_committed: arena_stats.peak_committed,
+                    host_peak,
+                    released_usable: arena_stats.usable_live,
+                    released_blocks: arena_stats.block_count,
+                    released_by_claimant: owner_slot.is_some(),
+                    crash_message,
+                    ..Default::default()
+                },
+                None,
+                false,
+            )
+        };
+        if remove {
+            inner.jobs.remove(&job_id);
+        }
+        (stats, cb)
+    };
+
+    // Notify completion waiter immediately (without waiting for owner thread!).
+    {
+        let mut g = done.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.is_none() {
+            *g = Some(final_stats.clone());
+            done.1.notify_all();
+        }
+    }
+
+    if let Some(cb) = on_complete {
+        cb(final_stats);
+    }
+
 }
 
 // ---------------------------------------------------------------------------
@@ -4646,6 +4713,60 @@ mod tests {
         );
     }
 
+    /// Stopping waiting jobs does no teardown on the caller's thread (which
+    /// may be the UI thread) and none on the worker thread: the reaper
+    /// releases them and deletes their fibers (W3).
+    #[test]
+    fn stopping_waiting_jobs_tears_them_down_on_the_reaper() {
+        let pool = Arc::new(test_pool(1, None));
+        let gate = resume_gate(&pool);
+        let torn_down_on = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for _ in 0..50 {
+            let torn = Arc::clone(&torn_down_on);
+            handles.push(pool.submit_with_callback(
+                0,
+                Some(0),
+                (),
+                FnBody(move || {
+                    enter_roc();
+                    let _ = host_call(|| {
+                        super::super::waits::sleep_until(Instant::now() + Duration::from_secs(30))
+                    });
+                }),
+                None,
+                gate.clone(),
+                move |_| torn.lock().unwrap().push(std::thread::current().id()),
+            ));
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while handles
+            .iter()
+            .any(|h| pool.job_phase(h.id()) != Some(JobPhase::Waiting))
+            && Instant::now() < until
+        {
+            std::thread::yield_now();
+        }
+        let fibers_before = pool.live_fiber_count();
+        let t0 = Instant::now();
+        for handle in &handles {
+            assert!(handle.cancel());
+        }
+        let cancel_took = t0.elapsed();
+        for handle in &handles {
+            let stats = handle.wait_timeout(Duration::from_secs(5)).expect("stopped");
+            assert_eq!(stats.outcome, Some(JobOutcome::Cancelled));
+        }
+        let reaper = reaper_thread_id().expect("the reaper ran");
+        let me = std::thread::current().id();
+        let torn = torn_down_on.lock().unwrap();
+        assert_eq!(torn.len(), 50);
+        assert!(torn.iter().all(|&id| id == reaper && id != me));
+        assert!(fibers_before >= 50);
+        assert!(pool.live_fiber_count() <= fibers_before - 50, "fibers not deleted");
+        assert!(cancel_took < Duration::from_millis(50), "cancel took {cancel_took:?}");
+    }
+
     #[test]
     fn startup_self_test_and_pe_sections() {
         let tier = active_tier();
@@ -4980,19 +5101,19 @@ mod tests {
             "claim took {claim_elapsed:?}, expected < 5 ms"
         );
 
-        // Maintenance upkeep should also delete Job 1's dead fiber promptly while Job 2 runs!
+        // The reaper deleted Job 1's fiber: the owner thread has no upkeep (W3).
         assert!(
             pool.wait_upkeep_drained(Duration::from_millis(200)),
-            "owner thread did not drain upkeep fiber deletion"
+            "owner thread was left fiber deletion upkeep"
         );
 
         // Stop Job 2 cleanly.
         assert!(job2.cancel());
         let stats2 = job2.wait_timeout(Duration::from_secs(2)).expect("job2");
         assert_eq!(stats2.outcome, Some(JobOutcome::Cancelled));
-        assert!(
-            stats2.upkeep_interruptions >= 1,
-            "expected upkeep interruption recorded on owner thread, got {stats2:?}"
+        assert_eq!(
+            stats2.upkeep_interruptions, 0,
+            "a stopped job's teardown interrupted the owner thread: {stats2:?}"
         );
     }
 
