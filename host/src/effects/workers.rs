@@ -221,7 +221,7 @@ impl JobRun {
 }
 
 /// Build the heap-stored [`JobBody`] for one attempt of `request`, wired
-/// through `roc_windows_register_workers` so apps without `Win.Features.workers!`
+/// through `roc_windows_register_workers` so apps without `Win.Features.workers`
 /// do not link worker Roc FFI entry points.
 pub(crate) fn make_request_body(
     request: Arc<JobRequest>,

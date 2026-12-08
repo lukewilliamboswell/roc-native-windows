@@ -614,7 +614,7 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
                     Ok(Prepared::Source(pixels))
                 } else {
                     decoder
-                        .ok_or_else(|| "packaged images require Win.Features.image_codecs!".into())
+                        .ok_or_else(|| "packaged images require Win.Features.image_codecs".into())
                         .and_then(|decode| decode(&key.0, &key.1))
                         .inspect(|pixels| {
                             assets.insert(key, Arc::downgrade(pixels));

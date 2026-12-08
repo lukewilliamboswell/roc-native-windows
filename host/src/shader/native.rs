@@ -85,7 +85,7 @@ pub(crate) fn register_for_tests() {
 pub(crate) fn attach(hwnd: HWND) -> Result<Box<dyn ShaderView>> {
     let backend = BACKEND
         .get()
-        .ok_or("shader views require Win.Features.direct3d!")?;
+        .ok_or("shader views require Win.Features.direct3d")?;
     (backend.attach)(hwnd)
 }
 
@@ -93,7 +93,7 @@ pub(crate) fn attach(hwnd: HWND) -> Result<Box<dyn ShaderView>> {
 pub(crate) fn backdrop() -> Result<Box<dyn BackdropBake>> {
     let backend = BACKEND
         .get()
-        .ok_or("a shader backdrop requires Win.Features.direct3d!")?;
+        .ok_or("a shader backdrop requires Win.Features.direct3d")?;
     (backend.backdrop)()
 }
 

@@ -336,7 +336,7 @@ pub(crate) fn enable_for_tests() {
 pub(crate) fn mount() -> Result<Box<dyn MountedGrid>> {
     let factory = FACTORY
         .get()
-        .ok_or("data grids require Win.Features.grid!")?;
+        .ok_or("data grids require Win.Features.grid")?;
     Ok(factory())
 }
 
