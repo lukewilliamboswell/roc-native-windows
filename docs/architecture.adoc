@@ -334,6 +334,112 @@ settings and timestamp formatting are others. Make an effect a job
 effect when app code must act between steps, as a protocol over TCP
 does, or when the app holds the resource across calls.
 
+[#host-structure]
+== Host structure
+
+`host/` is a Cargo workspace. The host crate, `roc-native-windows`, is
+the root package. It holds every exported function, every feature
+registration and every Win32 call. The parts of the host that are state
+machines live in pure crates under `host/crates/`, so each can be tested
+and model-checked on any operating system. See
+xref:contributing.adoc#host-crates[Host crates] for the commands.
+
+=== Standing rules
+
+* A crate under `host/crates/` has no `windows-sys` in its manifest,
+  starts no thread, reads no clock and owns no global. Time arrives as a
+  number. The operating system sits behind a small trait that the host
+  crate implements. `cargo tree -p <crate>` shows the rule holds. If a
+  state transition cannot be tested without Win32, the seam is in the
+  wrong place.
+* Every exported `roc_*` function and `roc_windows_register_*` entry
+  point stays in the host crate and calls into the others. The Roc ABI
+  types then live in one place, and so does what a feature links.
+* A crate does not import the host's `observe`, `abi` or `wire` modules.
+  It returns typed results and events, and the host crate adapts them.
+* Pure crates do not depend on each other, with one exception:
+  `host-spec-io` uses `host-net`'s connection and `host-cmd`'s pipes, so
+  a simulation runs the same code as the real thing.
+* Moving code into a crate is a commit of its own with no change in
+  behaviour and the existing tests unaltered. The redesign follows in
+  later commits.
+* One model, one crate. A model of a crate names that crate, and its
+  actions share names with the crate's public transitions. A property
+  test in the crate drives the code with those names and asserts the
+  model's invariants. `loom` checks the lock-free protocols at the level
+  of memory ordering, which a model cannot see.
+
+=== The crates
+
+[cols="1,3,2",options="header"]
+|===
+| Crate | What it owns | Its shell, in the host crate
+| `host-policy` | Canonical HTTP origins and TCP endpoints and the match against them; the write-once grant table; which caller context may call which effect | `host/src/grants.rs`, `host/src/context.rs`, `effects/http.rs`, `effects/tcp/mod.rs`
+| `host-scheduler` | Worker admission, memory budget, eviction and slices; the waiting and ready sets and re-admission; a streaming task's delivery queue (`stream`) | `effects/scheduler.rs` (the low-memory notification), `worker_coordinator.rs`, `effects/streams.rs`
+| `host-reactor` | The wait primitive and its latch; the deadline heap; what an operation in flight owns and how it is cancelled | `effects/reactor.rs` (the completion port thread, high-resolution timer, `CancelIoEx`), `effects/waits.rs`
+| `host-handles` | Slots, tokens and generations; kinds, caps and sharing; owner ledgers; the lock-free drop and the retire stack | `effects/handles.rs` (the reserved range, the reaper's signal), the `roc_dealloc` hook in `abi.rs`
+| `host-net` | Read bound and write chunks; connect and I/O budgets; the StartTLS guard; close states; TLS record framing, handshake phases, `close_notify` and truncation, typed failures, PEM roots | `effects/tcp/` (Winsock, name lookup), `net/tls/` (SChannel, chain building)
+| `host-cmd` | Command-line quoting and the batch-file rule; the `PATH` name; the request wire; the environment block; the two bounded pipe buffers | `effects/cmd.rs`, `effects/cmd/launch.rs`, `effects/cmd/process.rs`
+| `host-spec-io` | Fixture formats; the transcript matcher and pacer; simulated connections and processes; a job's deterministic inputs; the recorder's format | `host/src/spec/`, `effects/cmd/simulated.rs`
+|===
+
+=== The traits at the seams
+
+Each trait is defined in its pure crate and implemented in the host
+crate. Stage 0b of the effects-that-wait work fixed them before either
+side was built (`docs/internal/w0-workers-that-wait.md`, "The four
+interfaces").
+
+* `host_reactor::wait::WaitPrimitive` registers a wait and parks the job
+  (`preempt.rs`). `Waker` fires it from any thread. `ops::OpCancel` asks
+  Windows to cut an operation short (`effects/reactor.rs`).
+* `host_scheduler::reap::Reaper` takes a claimed job to the reaper thread
+  (`preempt.rs`). `directive::PoolControl` is defined but not used yet:
+  the scheduler still returns `ReleaseActions`, which
+  `worker_coordinator.rs` applies.
+* `host_handles::memory::SlotMemory` is the reserved address range
+  (`VirtualAlloc`). `guard::DeallocGuard` keeps a fiber switch out of a
+  retire (`preempt.rs`'s depth guard). `reap::ReaperSignal` wakes the
+  reaper, and `reap::CapWake` wakes a job waiting at a cap
+  (`waits::CapWaiters`). `slot::Destroy` is each kind's destructor, which
+  must not block.
+* `host_spec_io::net::Admitted` and `process::CmdAdmitted` are proofs
+  that only the host's policy check makes.
+
+`host-policy`, `host-net` and `host-cmd` need no trait: they take bytes
+and values and return decisions.
+
+=== Models and their checks
+
+[cols="2,2,3,2",options="header"]
+|===
+| Model | Crate | Property test | `loom`
+| `http_policy.qnt` | `host-policy` (`http.rs`) | `tests/http_policy_model.rs` | none
+| `tcp_policy.qnt` | `host-policy` (`tcp.rs`) | `tests/tcp_policy_model.rs` | none
+| `worker_scheduler.qnt` | `host-scheduler` (`scheduler.rs`) | `src/wait_model.rs` | none
+| `stream_delivery.qnt` | `host-scheduler` (`stream.rs`) | `src/stream_model.rs` | none
+| `host_reactor.qnt` | `host-reactor` | `tests/latch_model.rs` | `loom_tests` in `latch.rs` and `ops.rs`
+| `host_handles.qnt` | `host-handles` | `tests/model.rs` | `tests/loom.rs`
+| none | `host-net` | `tests/budget.rs`, `tests/conn.rs`, `tests/io.rs`, and in `tls.rs` | none
+| none | `host-cmd` | `tests/quoting.rs`, `tests/batch.rs`, `tests/pipes.rs` | none
+| none | `host-spec-io` | `tests/transcript.rs`, `tests/process.rs` | none
+|===
+
+`blueprint run test-models` checks the models. The property tests run
+in `cargo test --workspace`, and `blueprint run check` runs both `loom`
+steps. The other models describe code that stays in the host crate and
+name its files; `models/README.md` lists them all.
+
+=== What has not moved
+
+`preempt.rs` and `arena.rs` stay in the host crate. They are bound to
+fibers, virtual memory, the thread environment block and APCs, and
+`models/worker_preempt.qnt` names their files. The wiring between
+crates stays there too: `workers.rs`, `worker_coordinator.rs` and the
+effect pool in `effects.rs`. So does all the UI code: windows,
+controls, layout, surfaces, shaders and accessibility. Each moves when
+it is next rewritten, by the same rules.
+
 [#native-linking]
 == Link native features at startup
 
