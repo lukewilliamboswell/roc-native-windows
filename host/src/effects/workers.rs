@@ -506,25 +506,10 @@ impl JobRun {
         self.ledger.minted(token.slot_ref());
     }
 
-    /// The path of a file this attempt holds, for `Cmd.arg_file`. `None`
-    /// for a builder, a file a job built (it lives in temporary storage and
-    /// has no path of its own), or a token that names no file here.
-    #[allow(dead_code)]
-    pub(super) fn file_path(&self, token: u64) -> Option<std::path::PathBuf> {
-        self.file_path_and_size(token).map(|(path, _)| path)
-    }
-
-    /// The path and size of a file this attempt holds. `None` for a builder,
-    /// a temporary built file, or an unknown token.
-    pub(super) fn file_path_and_size(&self, token: u64) -> Option<(std::path::PathBuf, u64)> {
-        match self.handles.get(&token) {
-            Some(Resource::File(entry)) => entry.path.clone().map(|path| (path, entry.size)),
-            _ => None,
-        }
-    }
-
     /// The path and authoritative byte size of a file this attempt holds, for
-    /// `Cmd.arg_file`'s whole-file check.
+    /// `Cmd.arg_file`'s whole-file check. `None` for a builder, a file a job
+    /// built (it lives in temporary storage and has no path of its own), or a
+    /// token that names no file here.
     pub(super) fn file_path_and_size(&self, token: u64) -> Option<(std::path::PathBuf, u64)> {
         match self.handles.get(&token) {
             Some(Resource::File(entry)) => entry.path.clone().map(|path| (path, entry.size)),

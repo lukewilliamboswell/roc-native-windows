@@ -20,7 +20,7 @@
 //! idle pool, ramp, hold (with single wakes beside the spinners), herd
 //! (all wake at once), and cancel-all of a second batch. It prints one
 //! `crawl-result` line of `key=value` pairs that the script turns into the
-//! table in `docs/internal/w-bench-results.md`.
+//! table in `docs/contributing.adoc#crawl-benchmark`.
 
 use super::preempt::{self, JobBody};
 use super::worker_coordinator::{BodyMaker, WorkerCoordinator};
