@@ -9,9 +9,9 @@ use taffy::style_helpers::{auto, length, percent};
 
 use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
-    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, CapturePolicy, CursorKind, EdgeWidths,
-    ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, InputMode, LayoutDir,
-    ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap,
+    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, CursorKind,
+    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, InputMode,
+    LayoutDir, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -702,10 +702,38 @@ pub fn parse_shadows(value: &str) -> Vec<ShadowLayer> {
     layers
 }
 
+/// Parse a non-negative integer attribute (`a11y-row-index`, `a11y-level`, ...).
+#[must_use]
+pub fn parse_usize(value: &str) -> Option<usize> {
+    value.trim().parse::<usize>().ok()
+}
+
+/// Parse `a11y-sort` (`ascending` | `descending`; anything else clears it).
+#[must_use]
+pub fn parse_a11y_sort(value: &str) -> Option<A11ySort> {
+    match value.trim() {
+        "ascending" => Some(A11ySort::Ascending),
+        "descending" => Some(A11ySort::Descending),
+        _ => None,
+    }
+}
+
 /// Parse `a11y-role`.
 #[must_use]
 pub fn parse_a11y_role(value: &str) -> Option<A11yRole> {
     match value.trim() {
+        "table" => Some(A11yRole::Table),
+        "grid" | "data-grid" => Some(A11yRole::Grid),
+        "row" => Some(A11yRole::Row),
+        "cell" => Some(A11yRole::Cell),
+        "column-header" => Some(A11yRole::ColumnHeader),
+        "tree" => Some(A11yRole::Tree),
+        "tree-item" => Some(A11yRole::TreeItem),
+        "menu" => Some(A11yRole::Menu),
+        "menu-item" => Some(A11yRole::MenuItem),
+        "dialog" => Some(A11yRole::Dialog),
+        "tooltip" => Some(A11yRole::Tooltip),
+        "splitter" => Some(A11yRole::Splitter),
         "status" => Some(A11yRole::Status),
         "button" => Some(A11yRole::Button),
         "link" => Some(A11yRole::Link),
@@ -791,6 +819,13 @@ pub fn apply_a11y_attr(a11y: &mut A11yProps, key: &str, value: &str) -> bool {
         "a11y-labelled-by" => a11y.labelled_by = opt_str(value),
         "a11y-described-by" => a11y.described_by = opt_str(value),
         "a11y-actions" => a11y.actions = parse_a11y_actions(value),
+        "a11y-row-index" => a11y.row_index = parse_usize(value),
+        "a11y-col-index" => a11y.col_index = parse_usize(value),
+        "a11y-row-count" => a11y.row_count = parse_usize(value),
+        "a11y-col-count" => a11y.col_count = parse_usize(value),
+        "a11y-level" => a11y.level = parse_usize(value).filter(|&l| l > 0),
+        "a11y-modal" => a11y.modal = parse_bool(value).unwrap_or(false),
+        "a11y-sort" => a11y.sort = parse_a11y_sort(value),
         _ => return false,
     }
     true

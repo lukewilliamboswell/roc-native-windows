@@ -302,9 +302,29 @@ impl ShadowLayer {
     }
 }
 
+/// Accessibility sort direction for table / grid column headers
+/// (`a11y-sort` wire attr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum A11ySort {
+    Ascending,
+    Descending,
+}
+
 /// Accessibility role (`a11y-role` wire attr).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum A11yRole {
+    Table,
+    Grid,
+    Row,
+    Cell,
+    ColumnHeader,
+    Tree,
+    TreeItem,
+    Menu,
+    MenuItem,
+    Dialog,
+    Tooltip,
+    Splitter,
     Status,
     Button,
     Link,
@@ -383,6 +403,20 @@ pub struct A11yProps {
     pub labelled_by: Option<String>,
     pub described_by: Option<String>,
     pub actions: A11yActions,
+    /// 0-based row index within a table / grid / tree (`a11y-row-index`).
+    pub row_index: Option<usize>,
+    /// 0-based column index within a table / grid row (`a11y-col-index`).
+    pub col_index: Option<usize>,
+    /// Total row count of a table / grid (`a11y-row-count`).
+    pub row_count: Option<usize>,
+    /// Total column count of a table / grid (`a11y-col-count`).
+    pub col_count: Option<usize>,
+    /// 1-based hierarchical level for tree items and headings (`a11y-level`).
+    pub level: Option<usize>,
+    /// Whether a dialog is modal (`a11y-modal`).
+    pub modal: bool,
+    /// Column-header sort direction (`a11y-sort`).
+    pub sort: Option<A11ySort>,
 }
 
 /// Events emitted by `Scene` back to the host / Roc application.

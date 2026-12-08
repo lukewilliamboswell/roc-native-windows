@@ -1,6 +1,8 @@
 //! Unit and property tests for `host-a11y`.
 
-use accesskit::{Action, ActionData, ActionRequest, Live, Role, TextSelection, Toggled, TreeId};
+use accesskit::{
+    Action, ActionData, ActionRequest, Live, Role, SortDirection, TextSelection, Toggled, TreeId,
+};
 use host_a11y::{
     A11yTree, ParleyAccessBridge, SceneAction, WINDOW_NODE_ID, a11y_to_scene_id, scene_to_a11y_id,
 };
@@ -131,6 +133,288 @@ fn all_control_roles_cross_refs_and_empty_text_input() {
     assert_eq!(run_node.value(), Some(""));
     assert_eq!(a11y_to_scene_id(ak_input.children()[0]), None);
     assert_eq!(a11y_to_scene_id(scene_to_a11y_id(input)), Some(input));
+}
+
+fn ak_node(tree: &A11yTree, id: NodeId) -> &accesskit::Node {
+    tree.emitted_node(scene_to_a11y_id(id))
+        .expect("node emitted")
+}
+
+fn add_node(scene: &mut Scene, id: u64, attrs: &[(&str, &str)]) -> NodeId {
+    let nid = NodeId(id);
+    scene.create_node(nid, NodeKind::Box);
+    scene.set_attr(nid, "layout-w", "40");
+    scene.set_attr(nid, "layout-h", "20");
+    for (key, value) in attrs {
+        scene.set_attr(nid, key, value);
+    }
+    nid
+}
+
+#[test]
+fn grid_tree_menu_dialog_tooltip_and_splitter_patterns() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "800"), ("layout-h", "600")]);
+
+    // DataGrid: grid > row > column-header / cell, with indices and counts.
+    let grid = add_node(
+        &mut scene,
+        10,
+        &[
+            ("a11y-role", "data-grid"),
+            ("a11y-name", "Users"),
+            ("a11y-row-count", "250"),
+            ("a11y-col-count", "3"),
+        ],
+    );
+    let header_row = add_node(
+        &mut scene,
+        11,
+        &[("a11y-role", "row"), ("a11y-row-index", "0")],
+    );
+    let name_header = add_node(
+        &mut scene,
+        12,
+        &[
+            ("a11y-role", "column-header"),
+            ("a11y-name", "Name"),
+            ("a11y-col-index", "0"),
+            ("a11y-sort", "ascending"),
+        ],
+    );
+    let mail_header = add_node(
+        &mut scene,
+        13,
+        &[
+            ("a11y-role", "column-header"),
+            ("a11y-name", "Mail"),
+            ("a11y-col-index", "1"),
+            ("a11y-sort", "descending"),
+        ],
+    );
+    let data_row = add_node(
+        &mut scene,
+        14,
+        &[("a11y-role", "row"), ("a11y-row-index", "42")],
+    );
+    let cell = add_node(
+        &mut scene,
+        15,
+        &[
+            ("a11y-role", "cell"),
+            ("a11y-col-index", "1"),
+            ("a11y-row-index", "42"),
+        ],
+    );
+    scene.set_children(header_row, &[name_header, mail_header]);
+    scene.set_children(data_row, &[cell]);
+    scene.set_children(grid, &[header_row, data_row]);
+    let table = add_node(&mut scene, 16, &[("a11y-role", "table")]);
+
+    // TreeView: tree > tree-item (expanded, level 1) > tree-item (collapsed, level 2).
+    let tree_view = add_node(&mut scene, 20, &[("a11y-role", "tree")]);
+    let folder = add_node(
+        &mut scene,
+        21,
+        &[
+            ("a11y-role", "tree-item"),
+            ("a11y-name", "Documents"),
+            ("a11y-level", "1"),
+            ("a11y-expanded", "true"),
+        ],
+    );
+    let sub = add_node(
+        &mut scene,
+        22,
+        &[
+            ("a11y-role", "tree-item"),
+            ("a11y-name", "Reports"),
+            ("a11y-level", "2"),
+            ("a11y-expanded", "false"),
+        ],
+    );
+    let leaf = add_node(
+        &mut scene,
+        23,
+        &[("a11y-role", "tree-item"), ("a11y-level", "0")],
+    );
+    scene.set_children(folder, &[sub, leaf]);
+    scene.set_children(tree_view, &[folder]);
+
+    let menu = add_node(&mut scene, 30, &[("a11y-role", "menu")]);
+    let menu_item = add_node(
+        &mut scene,
+        31,
+        &[
+            ("a11y-role", "menu-item"),
+            ("a11y-name", "Open"),
+            ("a11y-actions", "click"),
+        ],
+    );
+    scene.set_children(menu, &[menu_item]);
+    let dialog = add_node(
+        &mut scene,
+        40,
+        &[
+            ("a11y-role", "dialog"),
+            ("a11y-name", "Delete user?"),
+            ("a11y-modal", "true"),
+        ],
+    );
+    let tooltip = add_node(
+        &mut scene,
+        41,
+        &[("a11y-role", "tooltip"), ("a11y-name", "Copy")],
+    );
+    let splitter = add_node(
+        &mut scene,
+        42,
+        &[
+            ("a11y-role", "splitter"),
+            ("cursor", "ew-resize"),
+            ("a11y-value-now", "30"),
+        ],
+    );
+    scene.set_children(
+        root,
+        &[grid, table, tree_view, menu, dialog, tooltip, splitter],
+    );
+    scene.set_root(Some(root));
+    scene.layout(800.0, 600.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Patterns");
+
+    let ak_grid = ak_node(&tree, grid);
+    assert_eq!(ak_grid.role(), Role::Grid);
+    assert_eq!(ak_grid.row_count(), Some(250));
+    assert_eq!(ak_grid.column_count(), Some(3));
+    assert_eq!(ak_grid.children().len(), 2);
+    assert_eq!(ak_node(&tree, table).role(), Role::Table);
+    assert_eq!(ak_node(&tree, header_row).role(), Role::Row);
+    assert_eq!(ak_node(&tree, header_row).row_index(), Some(0));
+    let ak_name = ak_node(&tree, name_header);
+    assert_eq!(ak_name.role(), Role::ColumnHeader);
+    assert_eq!(ak_name.column_index(), Some(0));
+    assert_eq!(ak_name.sort_direction(), Some(SortDirection::Ascending));
+    assert_eq!(
+        ak_node(&tree, mail_header).sort_direction(),
+        Some(SortDirection::Descending)
+    );
+    assert_eq!(ak_node(&tree, data_row).row_index(), Some(42));
+    let ak_cell = ak_node(&tree, cell);
+    assert_eq!(ak_cell.role(), Role::Cell);
+    assert_eq!(ak_cell.column_index(), Some(1));
+    assert_eq!(ak_cell.row_index(), Some(42));
+    assert_eq!(ak_cell.sort_direction(), None);
+    assert_eq!(ak_cell.row_count(), None);
+
+    assert_eq!(ak_node(&tree, tree_view).role(), Role::Tree);
+    let ak_folder = ak_node(&tree, folder);
+    assert_eq!(ak_folder.role(), Role::TreeItem);
+    assert_eq!(ak_folder.level(), Some(1));
+    assert_eq!(ak_folder.is_expanded(), Some(true));
+    assert!(ak_folder.supports_action(Action::Collapse));
+    assert!(!ak_folder.supports_action(Action::Expand));
+    let ak_sub = ak_node(&tree, sub);
+    assert_eq!(ak_sub.level(), Some(2));
+    assert_eq!(ak_sub.is_expanded(), Some(false));
+    assert!(ak_sub.supports_action(Action::Expand));
+    assert!(!ak_sub.supports_action(Action::Collapse));
+    // Levels are 1-based: `0` is rejected; leaves expose no expand state.
+    let ak_leaf = ak_node(&tree, leaf);
+    assert_eq!(ak_leaf.level(), None);
+    assert!(!ak_leaf.supports_action(Action::Expand));
+    assert!(!ak_leaf.supports_action(Action::Collapse));
+
+    assert_eq!(ak_node(&tree, menu).role(), Role::Menu);
+    let ak_item = ak_node(&tree, menu_item);
+    assert_eq!(ak_item.role(), Role::MenuItem);
+    assert!(ak_item.supports_action(Action::Click));
+    let ak_dialog = ak_node(&tree, dialog);
+    assert_eq!(ak_dialog.role(), Role::Dialog);
+    assert!(ak_dialog.is_modal());
+    assert_eq!(ak_dialog.label(), Some("Delete user?"));
+    assert!(!ak_node(&tree, tooltip).is_modal());
+    assert_eq!(ak_node(&tree, tooltip).role(), Role::Tooltip);
+    assert_eq!(ak_node(&tree, splitter).role(), Role::Splitter);
+    assert_eq!(ak_node(&tree, splitter).numeric_value(), Some(30.0));
+
+    // Clearing attributes clears the AccessKit properties on the next diff.
+    scene.set_attr(dialog, "a11y-modal", "false");
+    scene.set_attr(name_header, "a11y-sort", "none");
+    scene.set_attr(grid, "a11y-row-count", "");
+    let update = tree.diff(&mut scene, "Patterns").expect("changes emitted");
+    assert_eq!(update.nodes.len(), 3);
+    assert!(!ak_node(&tree, dialog).is_modal());
+    assert_eq!(ak_node(&tree, name_header).sort_direction(), None);
+    assert_eq!(ak_node(&tree, grid).row_count(), None);
+}
+
+#[test]
+fn expand_and_collapse_actions_translate_and_apply() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "400"), ("layout-h", "300")]);
+    let item = add_node(
+        &mut scene,
+        2,
+        &[("a11y-role", "tree-item"), ("a11y-expanded", "false")],
+    );
+    let expander = add_node(
+        &mut scene,
+        3,
+        &[
+            ("a11y-role", "disclosure"),
+            ("a11y-expanded", "true"),
+            ("a11y-disabled", "true"),
+        ],
+    );
+    scene.set_children(root, &[item, expander]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 300.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Expand");
+    // Disabled nodes keep their state but offer no toggle action.
+    let ak_expander = ak_node(&tree, expander);
+    assert_eq!(ak_expander.is_expanded(), Some(true));
+    assert!(!ak_expander.supports_action(Action::Collapse));
+
+    let request = |action, node| ActionRequest {
+        action,
+        target_tree: TreeId::ROOT,
+        target_node: scene_to_a11y_id(node),
+        data: None,
+    };
+    let expand = tree
+        .translate_action(&request(Action::Expand, item))
+        .expect("expand translates");
+    assert_eq!(expand, SceneAction::Expand { node: item });
+    let collapse = tree
+        .translate_action(&request(Action::Collapse, item))
+        .expect("collapse translates");
+    assert_eq!(collapse, SceneAction::Collapse { node: item });
+    let mut window_request = request(Action::Expand, item);
+    window_request.target_node = WINDOW_NODE_ID;
+    assert_eq!(tree.translate_action(&window_request), None);
+
+    tree.apply_action(&mut scene, &expand);
+    tree.apply_action(&mut scene, &collapse);
+    // Disabled and detached targets are ignored.
+    tree.apply_action(&mut scene, &SceneAction::Collapse { node: expander });
+    tree.apply_action(&mut scene, &SceneAction::Expand { node: NodeId(99) });
+    let payloads: Vec<(NodeId, String)> = scene
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            SceneEvent::A11yAction { node, payload } => Some((node, payload)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        payloads,
+        vec![(item, "expand".to_owned()), (item, "collapse".to_owned())]
+    );
 }
 
 #[test]

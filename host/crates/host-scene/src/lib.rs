@@ -25,8 +25,8 @@ pub use transition::{
     ActiveTransition, AnimValue, Easing, NodeTransitions, TransitionProp, TransitionSpec,
 };
 pub use types::{
-    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, CapturePolicy, ColorBrush, CursorKind,
-    DamageTracker, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop,
-    InputMode, Key, LayoutDir, Modifiers, NodeId, NodeKind, PointerButton, SceneEvent, ScrollAxis,
-    ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap,
+    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, ColorBrush,
+    CursorKind, DamageTracker, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping,
+    ElevationStop, InputMode, Key, LayoutDir, Modifiers, NodeId, NodeKind, PointerButton,
+    SceneEvent, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap,
 };
