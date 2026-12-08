@@ -4,11 +4,10 @@
  * Formal model of the typed heap of host-owned handles: the crate
  * `host-handles` (`host/crates/host-handles`). One model, one crate.
  *
- * Design: `docs/internal/h0-host-owned-handles.md`, points 1-10. Vocabulary:
- * `slot.rs` (`SlotState`, `Owner`), `token.rs` (`SlotRef`: slot and
- * generation), `ledger.rs` (the per-owner lists retired on a stop),
- * `guard.rs` (the two-step retire inside the dealloc guard on a worker
- * fiber; page drops deferred past the engine's batch), `reap.rs` (the
+ * Vocabulary: `slot.rs` (`SlotState`, `Owner`), `token.rs` (`SlotRef`: slot
+ * and generation), `ledger.rs` (the per-owner lists retired on a stop),
+ * `guard.rs` (the host-call guard around `roc_dealloc` on a worker fiber;
+ * drops are one atomic CAS published later by the owner), `reap.rs` (the
  * reaper runs destructors and frees slots with the generation bumped).
  *
  * Scope:

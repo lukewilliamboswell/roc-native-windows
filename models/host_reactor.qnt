@@ -13,7 +13,7 @@
  *   job as ready. Tokens carry a sequence number, so a wake for an earlier
  *   registration is stale and changes nothing. Deadlines sit in a heap the
  *   reactor drives with a numeric clock (time arrives as a number).
- * - The ownership of operations in flight (`host-reactor/src/ops.rs`): each
+ * - The ownership of operations in flight (`host/src/effects/reactor.rs`): each
  *   operation holds a reference on its resource's I/O state until its
  *   completion packet (cancelled or not) is dequeued; the reaper drops the
  *   resource's own reference; memory is freed only when no reference is
@@ -37,7 +37,7 @@ module host_reactor {
   /// Registrations per attempt (`WaitToken.seq`), from 1.
   pure val SEQ_MAX: int = 2
 
-  /// Operations; operation `o` belongs to attempt `o` (`ops::OpId`).
+  /// Operations; operation `o` belongs to attempt `o`.
   pure val OPS: Set[int] = Set(1, 2)
 
   /// The reactor's clock bound (`time::Nanos`, abstract ticks).
@@ -67,13 +67,13 @@ module host_reactor {
     | Ready      // handed to the scheduler as ready; awaiting re-admission
     | Stopped    // claimed by a stop and handed to the reaper; never resumed
 
-  /// `ops::OpSource`.
+  /// Source of an operation's completion (`host/src/effects/reactor.rs`).
   type Source =
     | Overlapped
     | NameLookup
     | ProcessExit
 
-  /// `ops::OpPhase`, with `OpNone` for "not started".
+  /// Phase of an operation in flight, with `OpNone` for "not started".
   type OpPhase =
     | OpNone
     | InFlight
@@ -109,7 +109,7 @@ module host_reactor {
   /// Operations in flight.
   var opPhase: int -> OpPhase
   var opSource: int -> Source
-  /// The registration the operation's completion wakes (`OnComplete::Wake`).
+  /// The registration the operation's completion wakes.
   var opSeq: int -> int
   /// The kernel may still write to the operation's `OVERLAPPED` and buffer.
   var kernelOwns: int -> bool
@@ -189,7 +189,7 @@ module host_reactor {
 
   // --- 4a. The latch (`wait.rs`) ------------------------------------------
 
-  /// `WaitPrimitive::register`: arm a new registration, with an optional
+  /// Register a wait (`Latch::arm`): arm a new registration, with an optional
   /// deadline pushed on the heap.
   action register(a: int, withDeadline: bool, delta: int): bool = all {
     jobPhase.get(a) == Running,
@@ -213,7 +213,7 @@ module host_reactor {
     lastAction' = "register",
   }
 
-  /// `WaitPrimitive::park`: the job yields to its scheduler fiber.
+  /// Park the calling job (`preempt::wait_park`): the job yields to its scheduler fiber.
   action parkYield(a: int): bool = all {
     jobPhase.get(a) == Running,
     latch.get(a) != Idle,
@@ -255,7 +255,7 @@ module host_reactor {
     lastAction' = "parkCas",
   }
 
-  /// `Waker::wake(token)`: fire the latch if `s` names the current,
+  /// Wake a token (`Latch::fire`): fire the latch if `s` names the current,
   /// outstanding registration; otherwise nothing changes.
   action wake(a: int, s: int): bool = all {
     s >= 1, s <= SEQ_MAX,
@@ -369,7 +369,7 @@ module host_reactor {
     lastAction' = "stop",
   }
 
-  // --- 4b. Operations in flight (`ops.rs`) ----------------------------------
+  // --- 4b. Operations in flight (`host/src/effects/reactor.rs`) -------------
 
   action unchangedLatch: bool = all {
     jobPhase' = jobPhase, seq' = seq, latch' = latch, hasDeadline' = hasDeadline, resumedWith' = resumedWith,
@@ -398,7 +398,7 @@ module host_reactor {
     lastAction' = "startOp",
   }
 
-  /// `OpCancel::request_cancel`: `CancelIoEx`, `GetAddrInfoExCancel`, or
+  /// Request cancellation: `CancelIoEx`, `GetAddrInfoExCancel`, or
   /// clearing the process wait. The completion still arrives later.
   action requestCancel(o: int): bool = all {
     opPhase.get(o) == InFlight,
@@ -439,8 +439,8 @@ module host_reactor {
   }
 
   /// The reactor dequeues the packet: the operation's reference is released;
-  /// if its registration is still current and outstanding, its latch fires
-  /// (`OnComplete::Wake`), otherwise only the reference goes (`Release`).
+  /// if its registration is still current and outstanding, its latch fires;
+  /// otherwise only the reference goes.
   action completionArrives(o: int): bool = all {
     packetQueued.get(o),
     val a = o

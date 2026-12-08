@@ -11,19 +11,16 @@
  *   wholesale release, observatory `LIVE_BYTES` adjustment)
  * - `host/src/effects/workers.rs` (job record: request + run parts, hosted calls)
  *
- * What this model does NOT decide (Stage 0b split, `docs/internal/
- * w0-workers-that-wait.md`):
+ * What this model does NOT decide:
  * - Scheduling decisions (admission, budgets, Invariant B, the protected job,
  *   victim selection, re-admission, D7 eviction preference, fairness) belong
  *   to the `host-scheduler` crate and are modelled in
  *   `models/worker_scheduler.qnt`. Here the scheduler is an ABSTRACT oracle
- *   at the interface fixed in `host/crates/host-scheduler/src/directive.rs`:
- *   `schedStart` (`Directive::Start`), the gate outcome, `schedGrantParked`
- *   (`GrantParked`), `takeControlWait`'s mode choice (`Wait`), `schedResume`
- *   (`Resume`), `schedPreempt` (`Preempt`), `schedStopRunning`
- *   (`StopRunning`) and `schedClaim` (`Claim`). Each may fire whenever its
- *   preconditions hold, so every decision the real scheduler can make is
- *   covered.
+ *   over the actions `worker_coordinator.rs` applies to `preempt.rs`:
+ *   `schedStart`, the gate outcome, `schedGrantParked`, `takeControlWait`'s
+ *   mode choice, `schedResume`, `schedPreempt`, `schedStopRunning`, and
+ *   `schedClaim`. Each may fire whenever its preconditions hold, so every
+ *   decision the real scheduler can make is covered.
  * - The wait latch's own protocol (deadline heap, cancel against completion)
  *   belongs to the `host-reactor` crate and is modelled in
  *   `models/host_reactor.qnt`. Here each latch transition is ONE atomic
@@ -88,7 +85,7 @@ module worker_preempt {
     | LatchParked
     | Fired(FireCause)
 
-  /// How a waiting job waits (`host_scheduler::directive::WaitMode`).
+  /// How a waiting job waits (detached from its slot, or in-slot at a cap).
   type WaitMode =
     | ModeNone
     | Detached

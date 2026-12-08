@@ -6,7 +6,7 @@
  * input replay, sent-message dirty/focus guards, IME composition safety,
  * private turn priority, modal loops, and modal shell dialog lifecycle in
  * `host/src/window/mod.rs`, `host/src/window/input_runtime.rs`, and
- * `host/src/effects.rs` (see `wip/worker-design.md` Section 4.10 & Section 6).
+ * `host/src/effects.rs`.
  *
  * Scope & Fidelity Notes:
  * - Pump states: `Idle`, `InFlight` (turn running on the engine thread), and

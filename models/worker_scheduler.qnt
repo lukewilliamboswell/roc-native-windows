@@ -4,10 +4,10 @@
  * Formal state-machine specification of the Roc worker scheduler as
  * redesigned for jobs that wait: the crate `host-scheduler`
  * (`host/crates/host-scheduler`). One model, one crate: this model names
- * that crate and nothing else. Its action names are the crate's public
- * transitions (`directive.rs`, `FiberEvent::{MarkRun, EnterWait, Woken,
- * Reaped}` and the scheduler's request, admission, gate, cancel, deadline
- * and budget transitions).
+ * that crate and nothing else. Its action names match the crate's public
+ * transitions in `scheduler.rs` (marking a run, entering wait, waking,
+ * reaping, and the request, admission, gate, cancel, deadline, and budget
+ * transitions).
  *
  * It replaces `worker_memory.qnt` (which described a deleted `budget.rs`)
  * and owns the scheduling half that `worker_preempt.qnt` used to carry:
@@ -15,7 +15,7 @@
  * D7 and fairness. Re-admission is modelled here and nowhere else.
  * `worker_preempt.qnt` carries the decisions out on fibers.
  *
- * The design (docs/internal/w0-workers-that-wait.md, W2, W5, W6):
+ * The design:
  * - Admitted jobs split into the active set (Active, ParkedMem, WaitSlot,
  *   and a stopping job that still holds its slot) and the waiting pool
  *   (Waiting, Ready, and a stopping job that had detached). Only the active
