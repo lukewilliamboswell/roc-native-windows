@@ -109,6 +109,10 @@ check! = |roc| {
 	step!("cargo", ["fmt", "--manifest-path", "packaging/Cargo.toml", "--check"])?
 	step!("cargo", ["clippy", "--manifest-path", "packaging/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings"])?
 	step!("cargo", ["test", "--manifest-path", "packaging/Cargo.toml", "--locked"])?
+	# The programs the Cmd tests start (tests/cmd-fixtures), their own
+	# workspace; the host's tests build them on first use.
+	step!("cargo", ["fmt", "--manifest-path", "tests/cmd-fixtures/Cargo.toml", "--check"])?
+	step!("cargo", ["clippy", "--manifest-path", "tests/cmd-fixtures/Cargo.toml", "--locked", "--all-targets", "--target-dir", "host/target/cmd-fixtures", "--", "-D", "warnings"])?
 	for target in windows_targets {
 		step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace", "--target", target.rust, "--", "-D", "warnings"])?
 	}
@@ -229,6 +233,15 @@ check_linked_features! = |path, example| {
 	for dll in ["secur32.dll", "crypt32.dll"] {
 		if dlls.contains(dll) {
 			return Err("Unexpected TLS import ${dll}: ${path}")
+		}
+	}
+	# Starting a process is reached only from the Cmd registration and
+	# `Win.Cmd` (D11), which none of these examples uses. Its functions are
+	# in kernel32, which every app imports, so look for their names.
+	text = Str.from_utf8_lossy(bytes)
+	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
+		if text.contains(name) {
+			return Err("Unexpected process launcher import ${name}: ${path}")
 		}
 	}
 	Ok({})
