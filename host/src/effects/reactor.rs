@@ -11,7 +11,10 @@
 //! arrive on the same port as [`IoOp`]s: an operation owns its
 //! `OVERLAPPED` and buffer on the host heap until its completion is
 //! dequeued, and the reactor hands it back to its [`IoTarget`]. `Cmd`'s
-//! named pipes and process exits use it.
+//! named pipes and process exits use it, and so do `Tcp`'s sockets and
+//! name lookups. [`OpCell`] is the wake side a target can share with the
+//! job that waits on one operation: whichever of the completion and the
+//! job's park comes second wakes the job.
 //!
 //! The thread never touches a job's memory: a latch is shared through an
 //! `Arc`, and a stale or stopped registration's fire is harmless.
@@ -58,6 +61,96 @@ const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 const KEY_IO: usize = 3;
 /// Completions taken per `GetQueuedCompletionStatusEx` (batched, W4).
 const BATCH: usize = 64;
+
+/// A job parked on an operation: what firing its registration needs.
+pub(crate) struct Waiter {
+    pub(crate) token: WaitToken,
+    pub(crate) job_id: u64,
+    pub(crate) latch: Arc<Latch>,
+    pub(crate) sink: Arc<dyn GateHook>,
+}
+
+impl Waiter {
+    /// The waiter of the active job's registration `registration`.
+    pub(crate) fn of(registration: super::preempt::WaitRegistration) -> Self {
+        Waiter {
+            token: WaitToken {
+                attempt: host_reactor::wait::AttemptKey(registration.attempt_key),
+                seq: registration.seq,
+            },
+            job_id: registration.job_id,
+            latch: registration.latch,
+            sink: registration.sink,
+        }
+    }
+
+    /// Fire the registration with `cause`; if the job had parked, hand it
+    /// back to the scheduler. A stale or already fired registration
+    /// changes nothing.
+    pub(crate) fn fire(self, cause: WakeCause) {
+        if let Fire::Delivered { was_parked: true } =
+            self.latch.fire(self.token.seq, FireCause::Wake(cause))
+        {
+            self.sink.woken(self.job_id);
+        }
+    }
+}
+
+/// The wake side of one operation in flight: whether its completion has
+/// been dequeued, and the job waiting for it. An [`IoTarget`] completes it;
+/// the job hands it its [`Waiter`].
+#[derive(Default)]
+pub(crate) struct OpCell {
+    inner: Mutex<OpInner>,
+}
+
+#[derive(Default)]
+struct OpInner {
+    /// The completion's outcome, once dequeued.
+    done: Option<Result<usize, u32>>,
+    waiter: Option<Waiter>,
+}
+
+impl OpCell {
+    fn lock(&self) -> std::sync::MutexGuard<'_, OpInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Before an operation starts: no completion yet, nobody waiting.
+    pub(crate) fn reset(&self) {
+        *self.lock() = OpInner::default();
+    }
+
+    /// Wait for the completion with `waiter`. If it was already dequeued,
+    /// the registration fires at once, so the job's park returns at once.
+    pub(crate) fn wait_with(&self, waiter: Waiter) {
+        let mut inner = self.lock();
+        if inner.done.is_some() {
+            drop(inner);
+            waiter.fire(WakeCause::Ready);
+        } else {
+            inner.waiter = Some(waiter);
+        }
+    }
+
+    /// The completion was dequeued (or the call failed at once and none
+    /// will come): record its outcome and wake the waiter, if any.
+    pub(crate) fn complete(&self, outcome: Result<usize, u32>) {
+        let waiter = {
+            let mut inner = self.lock();
+            inner.done = Some(outcome);
+            inner.waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            waiter.fire(WakeCause::Ready);
+        }
+    }
+
+    /// The outcome, once the completion was dequeued.
+    pub(crate) fn done(&self) -> Option<Result<usize, u32>> {
+        self.lock().done
+    }
+}
 
 struct Entry {
     job_id: u64,
@@ -287,8 +380,7 @@ impl Reactor {
                         // SAFETY: A pure conversion of a status code.
                         Err(unsafe { RtlNtStatusToDosError(status) })
                     };
-                    let target = Arc::clone(&op.target);
-                    target.completed(op, outcome);
+                    held::deliver(op, outcome);
                 }
             }
             {
@@ -403,5 +495,94 @@ impl Reactor {
         // it back when it dequeues the packet.
         let ok = unsafe { PostQueuedCompletionStatus(self.port, bytes, KEY_IO, ptr) };
         assert!(ok != 0, "PostQueuedCompletionStatus failed");
+    }
+}
+
+/// Completions on their way to their targets. Outside tests one goes
+/// straight through; a test may hold them back, to stand for a cancelled
+/// completion the kernel delivers late.
+mod held {
+    use super::IoOp;
+    use std::sync::Arc;
+
+    pub(super) fn deliver(op: Box<IoOp>, outcome: Result<usize, u32>) {
+        #[cfg(test)]
+        {
+            let mut held = HELD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ops) = held.as_mut() {
+                ops.push(Held(op, outcome));
+                return;
+            }
+        }
+        let target = Arc::clone(&op.target);
+        target.completed(op, outcome);
+    }
+
+    #[cfg(test)]
+    struct Held(Box<IoOp>, Result<usize, u32>);
+
+    // SAFETY: a dequeued operation; the kernel no longer touches it.
+    #[cfg(test)]
+    unsafe impl Send for Held {}
+
+    #[cfg(test)]
+    static HELD: std::sync::Mutex<Option<Vec<Held>>> = std::sync::Mutex::new(None);
+
+    /// Hold every completion until [`release`].
+    #[cfg(test)]
+    pub(crate) fn hold() {
+        *HELD.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// Deliver the held completions, on the caller's thread, and stop
+    /// holding.
+    #[cfg(test)]
+    pub(crate) fn release() {
+        let ops = HELD.lock().unwrap().take().unwrap_or_default();
+        for Held(op, outcome) in ops {
+            let target = Arc::clone(&op.target);
+            target.completed(op, outcome);
+        }
+    }
+
+    /// How many completions are held.
+    #[cfg(test)]
+    pub(crate) fn count() -> usize {
+        HELD.lock().unwrap().as_ref().map_or(0, Vec::len)
+    }
+}
+
+#[cfg(test)]
+pub(crate) use held::{count as held_count, hold as hold_packets, release as release_packets};
+
+#[cfg(test)]
+mod op_cell_tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct Target(OpCell);
+
+    impl IoTarget for Target {
+        fn completed(self: Arc<Self>, op: Box<IoOp>, outcome: Result<usize, u32>) {
+            assert_eq!(op.tag, 7);
+            self.0.complete(outcome);
+        }
+    }
+
+    /// A posted operation reaches its target on the reactor thread, which
+    /// completes the cell a job would wait on.
+    #[test]
+    fn a_posted_operation_completes_its_cell() {
+        let target = Arc::new(Target(OpCell::default()));
+        assert_eq!(target.0.done(), None);
+        reactor().post(IoOp::new(7, Vec::new(), target.clone()), 42);
+        let until = Instant::now() + Duration::from_secs(5);
+        while target.0.done().is_none() {
+            assert!(Instant::now() < until, "the completion never arrived");
+            std::thread::yield_now();
+        }
+        assert_eq!(target.0.done(), Some(Ok(42)));
     }
 }
