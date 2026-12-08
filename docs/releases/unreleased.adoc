@@ -65,6 +65,19 @@ constant in an imported module can stop a warm-cache build with a
 compiler access violation instead of the message naming the file. The
 build still fails. `roc check --no-cache` prints the message.
 
+== Workers that wait
+
+* A worker job that waits on the outside world no longer holds a worker
+thread or an admission slot: the host parks its fiber and runs other jobs
+on the thread until the wait ends. Up to 10,000 jobs can wait at once.
+The queued-request bound rises from 256 to 10,000 to match.
+* The `WorkFault` in a worker's `Lost` outcome gains `Interrupted`: a job the host had to stop for
+memory after it had called a waiting effect. Such a job may have acted on
+the outside world, so the host does not run it again. If your app matches
+on `WorkFault` exhaustively, add a branch for it. When the host must stop
+jobs for memory, it now stops jobs that can be run again before jobs that
+cannot.
+
 == Breaking: native features in `native`
 
 * A `Win.Features` registration is now an opaque value, not an effectful

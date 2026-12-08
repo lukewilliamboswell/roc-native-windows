@@ -55,7 +55,14 @@ import engine.WireCodec
 ## re-execute it from the start (keeping its input). Only the last run's
 ## answer and files are seen. Time spent waiting and in earlier runs counts
 ## against `timeout`, so a job that would have finished without a restart can
-## answer `Timeout`. A crash in a job is `Lost(AppCrash)`; exceeding
+## answer `Timeout`. A job that has called an effect that waits on the outside
+## world is never re-executed, because it may already have acted there: if
+## the host must stop it for memory, it answers `Lost(Interrupted)`, and the
+## host stops jobs that can run again first. While a job waits it holds no
+## worker thread and no admission slot, only the memory it has used (tens of
+## KiB for a small job), and up to 10,000 jobs may wait at once. A job is
+## never stopped for memory while it waits.
+## A crash in a job is `Lost(AppCrash)`; exceeding
 ## `memory_limit`, or the OS refusing memory, is `Lost(OutOfMemory)`.
 ## A job that is stopped, times out or fails leaves nothing the page can see:
 ## the files it was building go with it.
