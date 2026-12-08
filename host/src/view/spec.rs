@@ -2,6 +2,72 @@
 
 use super::*;
 
+fn is_scene_node(tree: &Tree, key: Key) -> bool {
+    tree.contains(key)
+        && matches!(
+            &tree.node(key).kind,
+            Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+        )
+}
+
+fn collect_prim_texts(tree: &Tree, key: Key, out: &mut Vec<String>) {
+    if !tree.contains(key) {
+        return;
+    }
+    let node = tree.node(key);
+    if matches!(&node.kind, Kind::Element(tag) if tag == "prim-text") {
+        let text = tree.caption(key);
+        if !text.is_empty() {
+            out.push(text);
+        }
+        return;
+    }
+    for &child in &node.children {
+        collect_prim_texts(tree, child, out);
+    }
+}
+
+fn collect_slider_thumbs(tree: &Tree, key: Key, out: &mut Vec<(Key, i32)>) {
+    if !tree.contains(key) {
+        return;
+    }
+    let node = tree.node(key);
+    if node.attr("a11y-role") == Some("slider") {
+        let value = node
+            .attr("a11y-value-now")
+            .or_else(|| node.attr("a11y-value"))
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(0, |v| v.round() as i32);
+        out.push((key, value));
+    }
+    for &child in &node.children {
+        collect_slider_thumbs(tree, child, out);
+    }
+}
+
+/// Find the clickable node for a `Control::Scene` root (the root itself if it
+/// listens to `"click"`, otherwise the first enabled descendant that listens
+/// to `"click"`, such as an expander header button).
+pub(crate) fn spec_scene_click_target(tree: &Tree, key: Key) -> Option<Key> {
+    if !tree.contains(key) {
+        return None;
+    }
+    let node = tree.node(key);
+    if node.listens("click") {
+        return Some(key);
+    }
+    for &child in &node.children {
+        if tree.contains(child)
+            && tree.node(child).attr("a11y-disabled") != Some("true")
+            && let Some(found) = spec_scene_click_target(tree, child)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 impl Surface {
     pub(crate) fn spec_choice(&self, key: Key, selected: &str) -> Result<(HWND, u32)> {
         let view = self
@@ -140,19 +206,50 @@ impl Surface {
         Ok((self.scroll_position, self.page_height))
     }
 
-    /// Whether the control `key` carries `label` for a `kind` selector. An
-    /// info bar is found by `(text ...)` with its title, its message, or
-    /// both as announced, as a status bar's text is.
-    pub(crate) fn spec_label_matches(&self, key: Key, kind: &str, label: &str) -> bool {
-        if kind == "text"
-            && let Some(bar) = self.views.get(&key).and_then(|view| view.info_bar.as_ref())
-        {
-            return bar.shows(label);
+    /// Whether the control `key` carries `label` for a `kind` selector.
+    ///
+    /// For `Control::Scene` controls:
+    /// - `info-bar`: matches if `a11y-name == label` OR any descendant `prim-text`
+    ///   has text equal to `label`.
+    /// - `progress-bar` / `range-slider` / `link` / `expander` / `badge`: matches
+    ///   `a11y-name` (with optional `" (busy)"` suffix stripped) OR any descendant
+    ///   `prim-text` equal to `label`.
+    pub(crate) fn spec_label_matches(
+        &self,
+        tree: &Tree,
+        key: Key,
+        kind: &str,
+        label: &str,
+    ) -> bool {
+        if is_scene_node(tree, key) {
+            let node = tree.node(key);
+            if let Some(name) = node.attr("a11y-name")
+                && (name == label || name.strip_suffix(" (busy)") == Some(label))
+            {
+                return true;
+            }
+            let mut texts = Vec::new();
+            collect_prim_texts(tree, key, &mut texts);
+            return texts.iter().any(|text| text == label);
         }
-        self.spec_label(key, kind).as_deref() == Some(label)
+        self.spec_label(tree, key, kind).as_deref() == Some(label)
     }
 
-    pub(crate) fn spec_label(&self, key: Key, kind: &str) -> Option<String> {
+    pub(crate) fn spec_label(&self, tree: &Tree, key: Key, kind: &str) -> Option<String> {
+        if is_scene_node(tree, key) {
+            let node = tree.node(key);
+            if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
+                let label = if kind == "progress-bar" {
+                    name.strip_suffix(" (busy)").unwrap_or(name)
+                } else {
+                    name
+                };
+                return Some(label.to_owned());
+            }
+            let mut texts = Vec::new();
+            collect_prim_texts(tree, key, &mut texts);
+            return (!texts.is_empty()).then(|| texts.join(" "));
+        }
         if kind == "toolbar-button" {
             let (handle, id) = self.toolbar_command(key)?;
             return self.toolbar(handle)?.text(handle, id);
@@ -172,7 +269,7 @@ impl Surface {
         if view.kind.separate_label() {
             return Some(view.props.label.clone());
         }
-        if matches!(kind, "image" | "list-view" | "progress-bar") {
+        if matches!(kind, "image" | "list-view") {
             return Some(view.props.label.clone());
         }
         if view.kind.is_button_class() {
@@ -188,7 +285,7 @@ impl Surface {
             .filter(|view| view.kind == Control::Slider)
             .ok_or("locator needs a native slider")?;
         if let Some(value) = proposal {
-            if self.spec_disabled(key)? {
+            if self.spec_disabled_view(key)? {
                 return Err("control is disabled".into());
             }
             Slider::propose(view.handle, value);
@@ -196,36 +293,61 @@ impl Surface {
         Ok((view.handle, Slider::actual(view.handle)))
     }
 
+    /// Inspect a `Control::Scene` `range-slider`, returning its `(low_key, high_key)`
+    /// thumb keys and their current `(low, high)` values.
     pub(crate) fn spec_range_slider(
         &self,
+        tree: &Tree,
         key: Key,
-        proposal: Option<(i32, i32)>,
-    ) -> Result<(HWND, (i32, i32))> {
-        let view = self
-            .views
-            .get(&key)
-            .filter(|view| view.kind == Control::RangeSlider)
-            .ok_or("locator needs a native range slider")?;
-        if let Some((low, high)) = proposal {
-            if self.spec_disabled(key)? {
-                return Err("control is disabled".into());
-            }
-            RangeSlider::propose(view.handle, low, high);
+    ) -> Result<((Key, Key), (i32, i32))> {
+        if !is_scene_node(tree, key) || tree.node(key).attr("spec-kind") != Some("range-slider") {
+            return Err("locator needs a range slider".into());
         }
-        Ok((view.handle, RangeSlider::actual(view.handle)))
+        let mut thumbs = Vec::new();
+        collect_slider_thumbs(tree, key, &mut thumbs);
+        if thumbs.len() != 2 {
+            return Err(format!(
+                "range slider expected 2 slider thumbs, found {}",
+                thumbs.len()
+            ));
+        }
+        Ok(((thumbs[0].0, thumbs[1].0), (thumbs[0].1, thumbs[1].1)))
     }
 
-    pub(crate) fn spec_progress(&self, key: Key, wire: &str) -> Result<()> {
-        let view = self
-            .views
-            .get(&key)
-            .filter(|view| view.kind == Control::ProgressBar)
-            .ok_or("expect-progress requires a native progress bar")?;
-        view.progress
-            .expect(view.handle, view.label, Progress::parse(wire)?)
+    pub(crate) fn spec_progress(&self, tree: &Tree, key: Key, wire: &str) -> Result<()> {
+        if !is_scene_node(tree, key) || tree.node(key).attr("spec-kind") != Some("progress-bar") {
+            return Err("expect-progress requires a progress bar".into());
+        }
+        let node = tree.node(key);
+        let expected = Progress::parse(wire)?;
+        let actual = Progress::parse(node.attr("spec-progress").unwrap_or("idle"))?;
+        if actual != expected {
+            return Err(format!(
+                "expected progress {expected:?}, observed {actual:?}"
+            ));
+        }
+        if expected == Progress::Indeterminate && !self.preferences.animations {
+            let role_ok = node.attr("a11y-role") == Some("label");
+            let name_ok = node.attr("a11y-name").is_some_and(|n| !n.is_empty());
+            if !role_ok || !name_ok {
+                return Err(
+                    "expected visible busy text instead of an animated progress bar".into(),
+                );
+            }
+        }
+        Ok(())
     }
 
-    pub(crate) fn spec_text(&self, key: Key) -> Result<String> {
+    pub(crate) fn spec_text(&self, tree: &Tree, key: Key) -> Result<String> {
+        if is_scene_node(tree, key) {
+            let node = tree.node(key);
+            if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
+                return Ok(name.to_owned());
+            }
+            let mut texts = Vec::new();
+            collect_prim_texts(tree, key, &mut texts);
+            return Ok(texts.join(" "));
+        }
         if let Some((handle, id)) = self.toolbar_command(key) {
             return self
                 .toolbar(handle)
@@ -239,13 +361,17 @@ impl Surface {
         if view.kind.is_button_class() {
             return Ok(view.props.caption.clone());
         }
-        if let Some(bar) = &view.info_bar {
-            return Ok(bar.announcement());
-        }
         Ok(view.read_edit())
     }
 
-    pub(crate) fn spec_disabled(&self, key: Key) -> Result<bool> {
+    pub(crate) fn spec_disabled(&self, tree: &Tree, key: Key) -> Result<bool> {
+        if is_scene_node(tree, key) {
+            return Ok(tree.node(key).attr("a11y-disabled") == Some("true"));
+        }
+        self.spec_disabled_view(key)
+    }
+
+    fn spec_disabled_view(&self, key: Key) -> Result<bool> {
         if let Some((handle, id)) = self.toolbar_command(key) {
             return Ok(self
                 .toolbar(handle)
@@ -301,7 +427,7 @@ impl Surface {
             .filter(|view| view.kind.civil() == Some(mode))
             .ok_or("locator needs a civil field of the requested type")?;
         if let Some(text) = replacement {
-            if self.spec_disabled(key)? {
+            if self.spec_disabled_view(key)? {
                 return Err("control is disabled".into());
             }
             CivilValue::parse(mode, text)?;

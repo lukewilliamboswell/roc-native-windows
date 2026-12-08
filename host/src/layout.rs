@@ -44,9 +44,6 @@ pub(crate) enum Slot {
     Status,
     Chooser,
     ChooserMinimum,
-    InfoTitle,
-    InfoMessage,
-    InfoAction,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -296,24 +293,11 @@ pub(crate) enum Natural {
     },
     /// A dropdown menu button with trailing chevron.
     MenuButton,
-    /// A standalone compact pill badge.
-    Badge,
-    /// An accessible inline hyperlink button.
-    Link,
-    /// A Fluent inline notification banner.
-    InfoBar,
     Checkbox,
     Toggle,
     /// Edits, combo boxes and civil pickers fill the width.
     Field,
     Slider,
-    RangeSlider {
-        has_bins: bool,
-    },
-    Progress {
-        steady: bool,
-        height: i32,
-    },
     ListBox {
         rows: i32,
         height: HeightSpec,
@@ -406,13 +390,6 @@ pub(crate) enum Detail {
     Radio,
     /// A data grid's status line.
     Grid(String),
-    /// An inline notification banner's body message, optional action button and dismissibility.
-    InfoBar {
-        message: String,
-        has_action: bool,
-        action_label: String,
-        dismissible: bool,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -498,13 +475,6 @@ pub(crate) enum Item<'a> {
         font: Font,
         label: Option<Cow<'a, str>>,
         panel: Key,
-    },
-    /// A collapsible Fluent settings accordion card.
-    Expander {
-        font: Font,
-        has_subtitle: bool,
-        expanded: bool,
-        child: Option<Key>,
     },
     Leaf(Leaf<'a>),
     /// A row (`ui-hstack`) or column of children. Numbers are in DIPs;
@@ -737,12 +707,6 @@ impl Memo {
         out
     }
 
-    /// The last placement emitted inside `key`'s subtree during the last layout.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn last_placement(&self, key: Key) -> Option<Key> {
-        self.placed.get(&key).and_then(|record| record.last)
-    }
-
     fn collect<S: Source>(&self, source: &S, key: Key, out: &mut Vec<Placement>) {
         let own = self
             .placed
@@ -789,14 +753,6 @@ impl Memo {
             Item::Tabs { panel, .. } => {
                 out.extend(own);
                 self.collect(source, panel, out);
-            }
-            Item::Expander {
-                expanded, child, ..
-            } => {
-                out.extend(own);
-                if expanded && let Some(child) = child {
-                    self.collect(source, child, out);
-                }
             }
             Item::Stack { children, .. }
             | Item::Wrap { children, .. }
@@ -1119,7 +1075,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
 
     fn vflex_weight(&self, key: Key) -> u32 {
         match self.source.item(key) {
-            Item::Skip | Item::Wrap { .. } | Item::Grid { .. } | Item::Expander { .. } => 0,
+            Item::Skip | Item::Wrap { .. } | Item::Grid { .. } => 0,
             Item::Spacer => 1,
             Item::Flex { weight, .. } => weight.max(1),
             Item::Panel {
@@ -1378,9 +1334,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             | Item::ScrollView { child, .. }
             | Item::Flex { child, .. } => [*child, None],
             Item::Tabs { panel, .. } => [Some(*panel), None],
-            Item::Expander {
-                expanded, child, ..
-            } => [expanded.then_some(*child).flatten(), None],
             Item::SplitPane {
                 primary, secondary, ..
             } => [*primary, *secondary],
@@ -2016,73 +1969,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     },
                     Parts {
                         label_height,
-                        ..none
-                    },
-                    own,
-                )
-            }
-            &Item::Expander {
-                font,
-                has_subtitle,
-                expanded,
-                child,
-            } => {
-                let line = self.measure.line_height(font);
-                let header_h = if has_subtitle {
-                    self.dip(60).max(line * 2 + self.dip(24))
-                } else {
-                    self.dip(46).max(line + self.dip(22))
-                };
-                let pad = self.dip(14);
-                let inner = (max_width - pad * 2).max(1);
-                let body_h = if expanded {
-                    let content_h =
-                        child.map_or(0, |child| self.measured(child, inner, None).size.height);
-                    1 + pad * 2 + content_h
-                } else {
-                    0
-                };
-                let own = out.as_deref_mut().map(|out| {
-                    let placement = Placement {
-                        key,
-                        x,
-                        y,
-                        width: max_width,
-                        height: header_h,
-                        label_height: 0,
-                        detail_height: body_h,
-                        chooser_width: 0,
-                        chooser_height: 0,
-                        content_width: 0,
-                        content_height: 0,
-                    };
-                    self.emit(key, placement, force, out)
-                });
-                if expanded && let Some(child) = child {
-                    let link = Link {
-                        parent: Some(key),
-                        index: 0,
-                    };
-                    self.child(
-                        child,
-                        link,
-                        inner,
-                        x + pad,
-                        y + header_h + 1 + pad,
-                        Stretch::default(),
-                        None,
-                        &mut out,
-                    );
-                }
-                (
-                    Size {
-                        width: max_width,
-                        height: header_h + body_h,
-                        rigid: false,
-                        height_rigid: true,
-                    },
-                    Parts {
-                        detail_height: body_h,
                         ..none
                     },
                     own,
@@ -3426,47 +3312,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 max_width,
                 self.dpi,
             ),
-            Detail::InfoBar { .. } => 0,
         };
-        if let (
-            Natural::InfoBar,
-            Detail::InfoBar {
-                message,
-                has_action,
-                action_label,
-                dismissible,
-            },
-        ) = (leaf.natural, &leaf.detail)
-        {
-            let (height, action_w, trailing) = info_bar_metrics(
-                self.measure,
-                key,
-                font,
-                leaf.caption,
-                message,
-                *has_action,
-                action_label,
-                *dismissible,
-                max_width,
-                self.dpi,
-            );
-            return (
-                Size {
-                    width: max_width,
-                    height,
-                    rigid: false,
-                    height_rigid: true,
-                },
-                Parts {
-                    label_height: 0,
-                    detail_height: trailing,
-                    chooser_width: action_w,
-                    chooser_height: 0,
-                    content_width: 0,
-                    content_height: 0,
-                },
-            );
-        }
         let control_avail_h = avail_height.map(|ah| (ah - fill_label_height.unwrap_or(0)).max(0));
         let (width, height, fixed, height_rigid) =
             self.natural(key, leaf, max_width, detail_height, control_avail_h);
@@ -3559,21 +3405,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 single_line(m),
                 true,
             ),
-            Natural::Badge => (
-                if leaf.caption.is_empty() {
-                    dip(20)
-                } else {
-                    m.text_width(caption, font, leaf.caption) + dip(18)
-                },
-                dip(22).max(m.line_height(font) + dip(6)),
-                true,
-            ),
-            Natural::Link => (
-                (m.text_width(caption, font, leaf.caption) + dip(6)).max(dip(24)),
-                dip(24).max(m.line_height(font) + dip(6)),
-                true,
-            ),
-            Natural::InfoBar => (max_width, dip(44), false),
             Natural::Checkbox => (
                 m.text_width(caption, font, leaf.caption) + dip(26),
                 single_line(m),
@@ -3586,14 +3417,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             ),
             Natural::Field => (max_width, single_line(m), false),
             Natural::Slider => (max_width, dip(34), false),
-            Natural::RangeSlider { has_bins } => {
-                (max_width, dip(if has_bins { 64 } else { 32 }), false)
-            }
-            Natural::Progress { steady, height } => (
-                max_width,
-                if steady { 0 } else { dip(height.max(1)) },
-                false,
-            ),
             Natural::ListBox { rows, height } => {
                 let h = match height {
                     HeightSpec::Auto => {
@@ -3860,56 +3683,6 @@ pub(crate) fn grid_status_height<M: Measure>(
 pub(crate) fn switch_width(dpi: u32, text: i32) -> i32 {
     let dip = |value| scale(dpi, value);
     dip(40) + if text > 0 { dip(8) + text + dip(2) } else { 0 }
-}
-
-/// Measure a Fluent `Ui.info_bar`'s height, action button width, and trailing reserve.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn info_bar_metrics<M: Measure>(
-    measure: &mut M,
-    key: Key,
-    font: Font,
-    title: &str,
-    message: &str,
-    has_action: bool,
-    action_label: &str,
-    dismissible: bool,
-    max_width: i32,
-    dpi: u32,
-) -> (i32, i32, i32) {
-    let dip = |value| scale(dpi, value);
-    let pad_x = dip(14);
-    let pad_y = dip(12);
-    let icon_col = dip(18) + dip(10);
-    let action_w = if has_action {
-        (measure.text_width(TextId::new(key, Slot::InfoAction), font, action_label) + dip(24))
-            .max(dip(64))
-            .min((max_width / 2).max(dip(64)))
-    } else {
-        0
-    };
-    let dismiss_w = if dismissible { dip(28) } else { 0 };
-    let gap = dip(8);
-    let trailing = (if action_w > 0 { action_w + gap } else { 0 })
-        + (if dismiss_w > 0 { dismiss_w + gap } else { 0 });
-    let text_w = (max_width - pad_x * 2 - icon_col - trailing).max(dip(60));
-    let title_h = if title.is_empty() {
-        0
-    } else {
-        measure.wrap_height(TextId::new(key, Slot::InfoTitle), font, title, text_w)
-    };
-    let msg_h = if message.is_empty() {
-        0
-    } else {
-        measure.wrap_height(TextId::new(key, Slot::InfoMessage), font, message, text_w)
-    };
-    let text_h = if title_h > 0 && msg_h > 0 {
-        title_h + dip(3) + msg_h
-    } else {
-        title_h + msg_h
-    };
-    let min_h = dip(44).max(measure.line_height(font) + dip(22));
-    let height = (text_h + pad_y * 2).max(min_h);
-    (height, action_w, trailing)
 }
 
 /// Measurements kept across layouts, one entry per node text, so an

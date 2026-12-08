@@ -362,7 +362,7 @@ fn height_spec(rng: &mut Rng) -> HeightSpec {
 }
 
 fn leaf(rng: &mut Rng) -> Shape {
-    let natural = match rng.below(17) {
+    let natural = match rng.below(15) {
         0 | 1 => Natural::Text {
             ellipsize: rng.chance(20),
         },
@@ -373,26 +373,19 @@ fn leaf(rng: &mut Rng) -> Shape {
         5 => Natural::Toggle,
         6 => Natural::Field,
         7 => Natural::Slider,
-        16 => Natural::RangeSlider {
-            has_bins: rng.chance(50),
-        },
-        8 => Natural::Progress {
-            steady: rng.chance(30),
-            height: rng.range(0, 40),
-        },
-        9 => Natural::ListBox {
+        8 => Natural::ListBox {
             rows: rng.range(0, 25),
             height: height_spec(rng),
         },
-        10 => Natural::Radio {
+        9 => Natural::Radio {
             choices: rng.range(0, 5),
         },
-        11 => Natural::TextArea {
+        10 => Natural::TextArea {
             rows: rng.range(0, 8),
             height: height_spec(rng),
         },
-        12 => Natural::Toolbar,
-        13 => {
+        11 => Natural::Toolbar,
+        12 => {
             if rng.chance(50) {
                 Natural::Report {
                     rows: rng.range(0, 12),
@@ -1336,17 +1329,13 @@ fn a_moved_block_of_zero_height_controls_relinks_every_control() {
     let steady = |key, parent| Spec {
         key,
         parent: Some(parent),
-        shape: Shape::Leaf {
-            natural: Natural::Progress {
-                steady: true,
-                height: 0,
-            },
-            caption: String::new(),
-            label: None,
-            detail: Detail::None,
-            civil: None,
-            flex: false,
-            font: Font(1),
+        shape: Shape::Panel {
+            padding: Edges::uniform(0),
+            width: SizeSpec::Natural,
+            min_width: 0,
+            max_width: 0,
+            height: SizeSpec::Natural,
+            min_height: 0,
         },
     };
     // Two blocks of two swap places.

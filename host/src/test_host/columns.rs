@@ -9,7 +9,8 @@ use windows_sys::Win32::UI::Controls::{LVM_GETCOLUMNWIDTH, LVM_SETCOLUMNWIDTH};
 
 const LIGHT: &str = "light;0,120,215;system;system";
 const STACK: u32 = 3;
-const EXPANDER: u32 = 5;
+const HOST_PANEL: u32 = 5;
+const HIDER: u32 = 6;
 const LIST: u32 = 10;
 const COLUMNS: u32 = 10;
 /// Columns sized to their content; the rest share the leftover width.
@@ -102,10 +103,8 @@ fn column_widths(pixels: bool) {
     const SHOWN: u32 = 500;
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack")
-            .element(EXPANDER, STACK, 0, "ui-expander")
-            .attr(EXPANDER, "label", Some("Details"))
-            .attr(EXPANDER, "expanded", Some("true"))
-            .element(LIST, EXPANDER, 0, "ui-list-view")
+            .element(HOST_PANEL, STACK, 0, "ui-panel")
+            .element(LIST, HOST_PANEL, 0, "ui-list-view")
             .attr(LIST, "label", Some("Items"))
             .attr(LIST, "visible-rows", Some("20"));
         for column in 0..COLUMNS {
@@ -134,9 +133,11 @@ fn column_widths(pixels: bool) {
     }
     let mut next = SHOWN;
     for round in 0..3 {
-        // Hide the list, as a tab switch away from it does.
+        // Hide the list by placing a first child ahead of it in the panel,
+        // keeping its HWND mounted while layout hides it.
+        let hider_id = HIDER + round as u32;
         host.apply(|c| {
-            c.attr(EXPANDER, "expanded", Some("false"));
+            c.element(hider_id, HOST_PANEL, LIST, "ui-text");
         });
         host.pump();
         let before = widths(list);
@@ -147,7 +148,7 @@ fn column_widths(pixels: bool) {
         // insert 50 rows and rewrite 350 cells, widening three of its
         // auto columns.
         let work = host.apply(|c| {
-            c.attr(EXPANDER, "expanded", Some("true")).attr(
+            c.remove(hider_id).attr(
                 STACK,
                 "padding",
                 Some(&(20 * ((round + 1) % 2)).to_string()),

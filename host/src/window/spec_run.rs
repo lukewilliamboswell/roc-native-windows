@@ -1033,7 +1033,7 @@ impl App {
         if !matches!(&self.tree.node(key).kind, Kind::Element(tag) if tag == "ui-file-button") {
             return Err("files requires a file-button".into());
         }
-        if self.surface.active()?.spec_disabled(key)? {
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
             return Err("the file picker is disabled".into());
         }
         let (node, listener) = self
@@ -1076,7 +1076,7 @@ impl App {
         if !matches!(&self.tree.node(key).kind, Kind::Element(tag) if tag == "ui-folder-button") {
             return Err("folder requires a folder-button".into());
         }
-        if self.surface.active()?.spec_disabled(key)? {
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
             return Err("the folder picker is disabled".into());
         }
         let Some(fixture) = fixture else {
@@ -1163,15 +1163,30 @@ impl App {
                 self.slider_changed(handle)
             }
             ("expect-range", [low, high]) => {
-                let (_, actual) = self.surface.active()?.spec_range_slider(key, None)?;
+                let (_, actual) = self.surface.active()?.spec_range_slider(&self.tree, key)?;
                 expect(actual, (number(low)?, number(high)?))
             }
             ("set-range", [low, high]) => {
-                let (handle, _) = self
-                    .surface
-                    .active()?
-                    .spec_range_slider(key, Some((number(low)?, number(high)?)))?;
-                self.range_slider_changed(handle)
+                let (new_low, new_high): (i32, i32) = (number(low)?, number(high)?);
+                let active = self.surface.active()?;
+                if active.spec_disabled(&self.tree, key)? {
+                    return Err("control is disabled".into());
+                }
+                let ((low_key, high_key), (_, old_high)) =
+                    active.spec_range_slider(&self.tree, key)?;
+                let steps = if new_low > old_high {
+                    [(high_key, new_high), (low_key, new_low)]
+                } else {
+                    [(low_key, new_low), (high_key, new_high)]
+                };
+                for (thumb_key, value) in steps {
+                    self.deliver_control_event(
+                        thumb_key,
+                        "a11y-action",
+                        format!("set-value:{value}"),
+                    )?;
+                }
+                Ok(())
             }
             ("expect-shader", [status]) => {
                 expect(self.surface.active()?.shader_status(key)?, *status)
@@ -1203,9 +1218,10 @@ impl App {
             ("files-at", files) => self.spec_files_on(key, files),
             ("folder-at", []) => self.spec_folder_on(key, None),
             ("folder-at", [name]) => self.spec_folder_on(key, Some(name)),
-            ("expect-text", [expected]) => {
-                expect(self.surface.active()?.spec_text(key)?.as_str(), *expected)
-            }
+            ("expect-text", [expected]) => expect(
+                self.surface.active()?.spec_text(&self.tree, key)?.as_str(),
+                *expected,
+            ),
             ("expect-checked", [value]) => {
                 let active = self.surface.active()?;
                 if active.spec_handle(key).is_none() || !active.kind(key).is_checkbox() {
@@ -1224,10 +1240,14 @@ impl App {
                 }
                 Ok(())
             }
-            ("expect-disabled", [value]) => {
-                expect(self.surface.active()?.spec_disabled(key)?, number(value)?)
-            }
-            ("expect-progress", [wanted]) => self.surface.active()?.spec_progress(key, wanted),
+            ("expect-disabled", [value]) => expect(
+                self.surface.active()?.spec_disabled(&self.tree, key)?,
+                number(value)?,
+            ),
+            ("expect-progress", [wanted]) => self
+                .surface
+                .active()?
+                .spec_progress(&self.tree, key, wanted),
             ("expect-selection", [wanted]) => {
                 expect(self.surface.active()?.spec_selection(key)?, *wanted)
             }
@@ -1267,7 +1287,7 @@ impl App {
                 number(value)?,
             ),
             ("expand" | "collapse", [item]) => {
-                if self.surface.active()?.spec_disabled(key)? {
+                if self.surface.active()?.spec_disabled(&self.tree, key)? {
                     return Err("control is disabled".into());
                 }
                 let intent = self.surface.active_mut()?.spec_tree_expand(
@@ -1282,18 +1302,29 @@ impl App {
                     active.spec_handle(key).is_some() && active.kind(key) == Control::TreeView
                 }) =>
             {
-                if self.surface.active()?.spec_disabled(key)? {
+                if self.surface.active()?.spec_disabled(&self.tree, key)? {
                     return Err("control is disabled".into());
                 }
                 let intent = self.surface.active_mut()?.spec_tree_select(key, value)?;
                 intent.map_or(Ok(()), |intent| self.tree_event(key, intent))
             }
             ("click" | "fill" | "toggle" | "select", _) => {
-                if self.surface.active()?.spec_disabled(key)? {
+                if self.surface.active()?.spec_disabled(&self.tree, key)? {
                     return Err("control is disabled".into());
                 }
                 let (handle, notification) = match (step.command, args) {
                     ("click", []) => {
+                        if matches!(
+                            &self.tree.node(key).kind,
+                            Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                        ) {
+                            let target = crate::view::spec_scene_click_target(&self.tree, key)
+                                .unwrap_or(key);
+                            if self.surface.active()?.spec_disabled(&self.tree, target)? {
+                                return Err("control is disabled".into());
+                            }
+                            return self.deliver_control_event(target, "click", String::new());
+                        }
                         if let Some((toolbar, id)) = self.surface.active()?.toolbar_command(key) {
                             return self.toolbar_command(toolbar, id);
                         }
@@ -1420,7 +1451,7 @@ impl App {
             ("expect-list-rows", rows) => return expect(report.row_keys(hwnd)?.as_slice(), rows),
             _ => {}
         }
-        if active.spec_disabled(key)? {
+        if active.spec_disabled(&self.tree, key)? {
             return Err("control is disabled".into());
         }
         match (command, args) {
@@ -1546,7 +1577,11 @@ impl App {
                 let mut seen = Vec::new();
                 for (surface, key) in self.controls(&wild)?.into_iter().take(12) {
                     self.select_surface(surface)?;
-                    seen.extend(self.surface.current().and_then(|s| s.spec_label(key, kind)));
+                    seen.extend(
+                        self.surface
+                            .current()
+                            .and_then(|s| s.spec_label(&self.tree, key, kind)),
+                    );
                 }
                 return Err(format!(
                     "no control matches {selectors:?}, observed {seen:?}"
@@ -1601,14 +1636,23 @@ impl App {
                     };
                     matches!(&node.kind, Kind::Element(tag) if tag.strip_prefix("ui-") == Some(expected)
                         || (kind == "image" && tag == "ui-image")
-                        || (kind == "text" && matches!(tag.as_str(), "ui-status-text" | "ui-info-bar"))
+                        || (kind == "text"
+                            && (tag == "ui-status-text"
+                                || (tag == "prim-box"
+                                    && (node.attr("spec-kind") == Some("info-bar")
+                                        || node.attr("a11y-role") == Some("status")))))
+                        || (tag == "prim-box"
+                            && matches!(
+                                kind,
+                                "progress-bar" | "range-slider" | "link" | "expander" | "badge"
+                            )
+                            && node.attr("spec-kind") == Some(kind))
                         || (expected == "checkbox" && tag == "ui-aggregate-checkbox")
                         || (expected == "text-area" && tag == "textarea"))
                         && (label.is_empty()
-                            || self
-                                .surface
-                                .current()
-                                .is_some_and(|s| s.spec_label_matches(key, kind, label)))
+                            || self.surface.current().is_some_and(|s| {
+                                s.spec_label_matches(&self.tree, key, kind, label)
+                            }))
                 };
                 if matches {
                     found.push(key);

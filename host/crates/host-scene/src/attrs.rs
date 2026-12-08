@@ -22,6 +22,7 @@ pub struct LayoutProps {
     pub dir: LayoutDir,
     pub gap: f32,
     pub pad: EdgeWidths,
+    pub margin: EdgeWidths,
     pub align: AlignItems,
     pub justify: JustifyContent,
     pub grow: f32,
@@ -42,6 +43,7 @@ impl Default for LayoutProps {
             dir: LayoutDir::Column,
             gap: 0.0,
             pad: EdgeWidths::default(),
+            margin: EdgeWidths::default(),
             align: AlignItems::default(),
             justify: JustifyContent::default(),
             grow: 0.0,
@@ -86,6 +88,12 @@ impl LayoutProps {
                 right: LengthPercentage::length(self.pad.right),
                 bottom: LengthPercentage::length(self.pad.bottom),
                 left: LengthPercentage::length(self.pad.left),
+            },
+            margin: taffy::Rect {
+                top: LengthPercentageAuto::length(self.margin.top),
+                right: LengthPercentageAuto::length(self.margin.right),
+                bottom: LengthPercentageAuto::length(self.margin.bottom),
+                left: LengthPercentageAuto::length(self.margin.left),
             },
             border: taffy::Rect {
                 top: LengthPercentage::length(border.top),
@@ -379,6 +387,33 @@ pub fn parse_edges(value: &str) -> Option<EdgeWidths> {
     }
 }
 
+/// Parse signed `t,r,b,l` (or uniform `a`, or `v,h`) into `EdgeWidths`
+/// without clamping negative values (used for `layout-margin`).
+#[must_use]
+pub fn parse_signed_edges(value: &str) -> Option<EdgeWidths> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [a] => Some(EdgeWidths::uniform(parse_f32(a)?)),
+        [v, h] => {
+            let vert = parse_f32(v)?;
+            let horiz = parse_f32(h)?;
+            Some(EdgeWidths {
+                top: vert,
+                right: horiz,
+                bottom: vert,
+                left: horiz,
+            })
+        }
+        [t, r, b, l] => Some(EdgeWidths {
+            top: parse_f32(t)?,
+            right: parse_f32(r)?,
+            bottom: parse_f32(b)?,
+            left: parse_f32(l)?,
+        }),
+        _ => None,
+    }
+}
+
 /// Parse `layout-inset` (`t,r,b,l`, empty = auto).
 #[must_use]
 pub fn parse_inset(value: &str) -> Option<[LengthPercentageAuto; 4]> {
@@ -507,6 +542,7 @@ pub fn parse_a11y_role(value: &str) -> Option<A11yRole> {
         "heading" => Some(A11yRole::Heading),
         "progress" => Some(A11yRole::Progress),
         "disclosure" => Some(A11yRole::Disclosure),
+        "label" => Some(A11yRole::Label),
         "generic" => Some(A11yRole::Generic),
         _ => None,
     }
@@ -561,12 +597,13 @@ pub fn apply_a11y_attr(a11y: &mut A11yProps, key: &str, value: &str) -> bool {
         "a11y-description" => a11y.description = opt_str(value),
         "a11y-live" => a11y.live = parse_a11y_live(value).unwrap_or_default(),
         "a11y-disabled" => a11y.disabled = parse_bool(value).unwrap_or(false),
+        "a11y-read-only" => a11y.read_only = parse_bool(value).unwrap_or(false),
         "a11y-expanded" => a11y.expanded = parse_bool(value),
         "a11y-checked" => a11y.checked = parse_a11y_checked(value),
         "a11y-invalid" => a11y.invalid = parse_bool(value).unwrap_or(false),
-        "a11y-value-now" => a11y.value_now = parse_f64(value),
-        "a11y-value-min" => a11y.value_min = parse_f64(value),
-        "a11y-value-max" => a11y.value_max = parse_f64(value),
+        "a11y-value-now" | "a11y-value" => a11y.value_now = parse_f64(value),
+        "a11y-value-min" | "a11y-min" => a11y.value_min = parse_f64(value),
+        "a11y-value-max" | "a11y-max" => a11y.value_max = parse_f64(value),
         "a11y-value-step" => a11y.value_step = parse_f64(value),
         "a11y-value-text" => a11y.value_text = opt_str(value),
         "a11y-labelled-by" => a11y.labelled_by = opt_str(value),

@@ -16,8 +16,8 @@ use taffy::prelude::{AvailableSpace, Size, TaffyTree};
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
     apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges, parse_f32,
-    parse_inset, parse_justify, parse_length_pct_auto, parse_shape_bars, parse_transitions,
-    resolve_font_stack,
+    parse_inset, parse_justify, parse_length_pct_auto, parse_shape_bars, parse_signed_edges,
+    parse_transitions, resolve_font_stack,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
@@ -648,6 +648,14 @@ impl Scene {
                     && node.layout_props.pad != pad
                 {
                     node.layout_props.pad = pad;
+                    layout_changed = true;
+                }
+            }
+            "layout-margin" => {
+                if let Some(margin) = parse_signed_edges(value)
+                    && node.layout_props.margin != margin
+                {
+                    node.layout_props.margin = margin;
                     layout_changed = true;
                 }
             }

@@ -564,15 +564,7 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
             .element(14, 13, 0, "ui-button")
             .text(15, 14, 0, "Card Action")
             .element(16, 13, 0, "ui-search-box")
-            .attr(16, "placeholder", Some("Filter"))
-            .element(17, 3, 0, "ui-info-bar")
-            .attr(17, "title", Some("Notice"))
-            .attr(17, "message", Some("Ready"))
-            .element(18, 3, 0, "ui-expander")
-            .attr(18, "title", Some("Details"))
-            .attr(18, "expanded", Some("true"))
-            .element(19, 18, 0, "ui-text")
-            .text(20, 19, 0, "Body");
+            .attr(16, "placeholder", Some("Filter"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
     let window = host.window();
@@ -580,7 +572,7 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
         ground::current(window).map(|(m, _)| m),
         Some(Material::Shader)
     );
-    for id in [10, 12, 14, 16, 17, 18, 19] {
+    for id in [10, 12, 14, 16] {
         assert!(
             !ground::is_layered(host.handle(id)),
             "control {id} should stay unlayered on shader backdrop"
@@ -596,11 +588,6 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
         .unwrap();
     assert!(!ground::is_layered(frame));
     assert!(!ground::is_layered(clear));
-    let body = host
-        .surface()
-        .expander_body_handle(host.tree.key(18).unwrap())
-        .unwrap();
-    assert!(!ground::is_layered(body));
 
     let backdrop = 0x00d0_6020;
     ground::set_image(window, Some(&flat_bake(window, [0x20, 0x60, 0xd0])));
@@ -667,8 +654,6 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
             .element(18, 15, 0, "ui-tab-panel")
             .element(19, 3, 0, "ui-checkbox")
             .attr(19, "title", Some("Remember"))
-            .element(20, 3, 0, "ui-link")
-            .text(21, 20, 0, "Docs")
             .element(22, 3, 0, "ui-toolbar")
             .element(23, 22, 0, "ui-toolbar-button")
             .attr(23, "command-key", Some("open"))
@@ -677,13 +662,6 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
             .attr(24, "min", Some("0"))
             .attr(24, "max", Some("100"))
             .attr(24, "value", Some("40"))
-            .element(25, 3, 0, "ui-progress-bar")
-            .attr(25, "value", Some("50"))
-            .attr(25, "total", Some("100"))
-            .element(26, 3, 0, "ui-badge")
-            .text(27, 26, 0, "Beta")
-            .element(28, 3, 0, "ui-expander")
-            .attr(28, "title", Some("More"))
             .element(29, 3, 0, "ui-file-drop-target")
             .attr(29, "drop-style", Some("borderless"))
             .attr(29, "label", Some("Drop"))
@@ -705,7 +683,7 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
     let (material, key) = ground::current(window).unwrap();
     assert_eq!(material, Material::Shader);
 
-    let interactive_ids = [10, 12, 14, 15, 19, 20, 22, 24, 25, 26, 28, 29, 30];
+    let interactive_ids = [10, 12, 14, 15, 19, 22, 24, 29, 30];
     for id in interactive_ids {
         let hwnd = host.handle(id);
         assert!(
@@ -788,8 +766,8 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
         "ToggleSwitch trailing padding",
     );
 
-    // Standard button, Checkbox, Link all hit-test solidly at empty padding.
-    for (id, name) in [(12, "Standard button"), (19, "Checkbox"), (20, "Link")] {
+    // Standard button and Checkbox hit-test solidly at empty padding.
+    for (id, name) in [(12, "Standard button"), (19, "Checkbox")] {
         let r = placed(&host, id);
         hit_test(
             host.handle(id),
@@ -870,12 +848,6 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
         pixel(&frame, check_rect.right - 2, check_rect.top + 2),
         backdrop,
         "Checkbox trailing area must show the baked shader backdrop"
-    );
-    let link_rect = placed(&host, 20);
-    assert_eq!(
-        pixel(&frame, link_rect.right - 2, link_rect.top + 2),
-        backdrop,
-        "Link padding must show the baked shader backdrop"
     );
     let drop_rect = placed(&host, 29);
     assert_eq!(

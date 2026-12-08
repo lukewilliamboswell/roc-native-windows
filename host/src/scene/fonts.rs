@@ -89,7 +89,6 @@ pub(crate) fn needs_extended_fonts(text: &str) -> bool {
 }
 
 /// Return the preferred active Windows UI font family name for `SystemFacts`.
-#[allow(dead_code)] // Consumed by `SystemFacts` wire encoder for Phase 3 Roc cutover.
 pub(crate) fn preferred_ui_font_family() -> &'static str {
     let dir = fonts_dir();
     if dir.join("SegUIVar.ttf").is_file() {

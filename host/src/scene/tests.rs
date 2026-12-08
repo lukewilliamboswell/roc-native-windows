@@ -17,8 +17,9 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, IUIAutomationRangeValuePattern,
     IUIAutomationTextPattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Character, TreeScope_Descendants, UIA_InvokePatternId, UIA_LiveSettingPropertyId,
-    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_TextPatternId,
+    TextUnit_Character, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_InvokePatternId,
+    UIA_LiveSettingPropertyId, UIA_NamePropertyId, UIA_ProgressBarControlTypeId,
+    UIA_RangeValuePatternId, UIA_TextPatternId,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -135,12 +136,14 @@ fn system_facts_wire_encoding_matches_roc_contract() {
     let hc = SystemFacts {
         dark: true,
         high_contrast: Some(ContrastPalette {
-            window: Rgba::rgb(0, 0, 0),
-            surface: Rgba::rgb(0x1E, 0x1E, 0x1E),
-            text: Rgba::rgb(255, 255, 255),
-            accent: Rgba::rgb(0x1A, 0xEB, 0xFF),
-            disabled: Rgba::rgb(0x3F, 0xF2, 0x3F),
-            border: Rgba::rgb(255, 255, 255),
+            window: Rgba::rgb(0x20, 0x20, 0x20),
+            window_text: Rgba::rgb(0xFF, 0xFF, 0xFF),
+            highlight: Rgba::rgb(0x8E, 0xE3, 0xF0),
+            highlight_text: Rgba::rgb(0x26, 0x3B, 0x50),
+            button: Rgba::rgb(0x20, 0x20, 0x20),
+            button_text: Rgba::rgb(0xFF, 0xFF, 0xFF),
+            hotlight: Rgba::rgb(0x75, 0xE9, 0xFC),
+            gray_text: Rgba::rgb(0xA6, 0xA6, 0xA6),
         }),
         accent: Rgba {
             r: 0x12,
@@ -154,7 +157,7 @@ fn system_facts_wire_encoding_matches_roc_contract() {
     };
     assert_eq!(
         hc.encode(),
-        "dark;on:#000000FF,#1E1E1EFF,#FFFFFFFF,#1AEBFFFF,#3FF23FFF,#FFFFFFFF;#123456EE;1.5;true;Custom%3B100%25 Font"
+        "dark;on:#202020FF,#FFFFFFFF,#8EE3F0FF,#263B50FF,#202020FF,#FFFFFFFF,#75E9FCFF,#A6A6A6FF;#123456EE;1.5;true;Custom%3B100%25 Font"
     );
 
     // Verify live OS query encodes into 6 well-formed semicolon-separated fields.
@@ -629,7 +632,18 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(text_input, "a11y-name", "Search Query");
                 s.set_attr(text_input, "value", "日本語テスト");
 
-                s.set_children(root, &[status, button, slider, text_input]);
+                // Role::ProgressIndicator with read-only RangeValue.
+                let progress = NodeId(50);
+                s.create_node(progress, NodeKind::Box);
+                s.set_attr(progress, "layout-h", "8");
+                s.set_attr(progress, "a11y-role", "progress");
+                s.set_attr(progress, "a11y-read-only", "true");
+                s.set_attr(progress, "a11y-min", "0");
+                s.set_attr(progress, "a11y-max", "4");
+                s.set_attr(progress, "a11y-value", "1");
+                s.set_attr(progress, "a11y-name", "Transfer progress");
+
+                s.set_children(root, &[status, button, slider, text_input, progress]);
                 s.set_root(Some(root));
                 host.layout_to_client();
                 let _ = host.present();
@@ -736,6 +750,36 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
             Some((9, 18)),
             "expected UTF-8 byte selection (9, 18) for CJK range 3..6, got {:?}",
             sel_reply.lock().ok()
+        );
+
+        // 5. Role::ProgressIndicator -> ControlType == ProgressBar, RangeValue IsReadOnly == true,
+        //    and normalized progress (Value - Min) / (Max - Min) == 0.25.
+        let progress_el = find_uia_by_name(&uia, &root, "Transfer progress");
+        let ctrl_type = progress_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType)");
+        let ctrl_type_id = i32::try_from(&ctrl_type).expect("ControlType i32");
+        assert_eq!(
+            ctrl_type_id, UIA_ProgressBarControlTypeId.0,
+            "expected ControlType == ProgressBar"
+        );
+        let prog_range: IUIAutomationRangeValuePattern = progress_el
+            .GetCurrentPatternAs(UIA_RangeValuePatternId)
+            .expect("IUIAutomationRangeValuePattern on ProgressBar");
+        assert!(
+            prog_range
+                .CurrentIsReadOnly()
+                .expect("CurrentIsReadOnly")
+                .as_bool(),
+            "expected ProgressBar IRangeValueProvider::IsReadOnly == true"
+        );
+        let min = prog_range.CurrentMinimum().expect("CurrentMinimum");
+        let max = prog_range.CurrentMaximum().expect("CurrentMaximum");
+        let val = prog_range.CurrentValue().expect("CurrentValue");
+        let ratio = (val - min) / (max - min);
+        assert!(
+            (ratio - 0.25).abs() < 1e-6,
+            "expected normalized progress 0.25, got {ratio} (val={val}, min={min}, max={max})"
         );
     });
 

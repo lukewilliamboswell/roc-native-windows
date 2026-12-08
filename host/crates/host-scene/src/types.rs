@@ -248,6 +248,7 @@ pub enum A11yRole {
     Heading,
     Progress,
     Disclosure,
+    Label,
     Generic,
 }
 
@@ -295,6 +296,7 @@ pub struct A11yProps {
     pub description: Option<String>,
     pub live: A11yLive,
     pub disabled: bool,
+    pub read_only: bool,
     pub expanded: Option<bool>,
     pub checked: Option<A11yChecked>,
     pub invalid: bool,

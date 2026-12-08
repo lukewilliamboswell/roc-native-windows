@@ -307,12 +307,14 @@ fn storage_pairs(keys: &[String], mut get: impl FnMut(&str) -> Option<String>) -
 pub(crate) type Key = usize;
 pub(crate) const ROOT: Key = 0;
 
-/// The element tag and listener the raster bridge follows. The tree keeps
-/// an index of the nodes that carry them, so the bridge never scans.
+/// The element tag and listeners the host bridges follow. The tree keeps
+/// an index of the nodes that carry them, so bridges never scan.
 pub(crate) const ASSET_IMAGE_TAG: &str = "ui-asset-image";
 pub(crate) const RASTER_BIND_EVENT: &str = "roc-raster-bind";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SYSTEM_FACTS_EVENT: &str = "roc-system-facts";
 const INDEXED_TAGS: [&str; 1] = [ASSET_IMAGE_TAG];
-const INDEXED_EVENTS: [&str; 1] = [RASTER_BIND_EVENT];
+const INDEXED_EVENTS: [&str; 2] = [RASTER_BIND_EVENT, SYSTEM_FACTS_EVENT];
 
 #[derive(Clone)]
 pub(crate) enum Kind {

@@ -896,7 +896,10 @@ impl SceneHost {
                         && !mods.meta
                         && !is_effectively_disabled(&self.scene, node)
                         && self.scene.node(node).is_some_and(|n| {
-                            matches!(n.a11y.role, Some(A11yRole::Button | A11yRole::Link))
+                            matches!(
+                                n.a11y.role,
+                                Some(A11yRole::Button | A11yRole::Link | A11yRole::Disclosure)
+                            )
                         })
                     {
                         self.pending_wire_events.push(SceneWireEvent {
@@ -1087,8 +1090,8 @@ fn apply_cursor(cursor: CursorKind) {
 fn default_attr_value(key: &str) -> &'static str {
     match key {
         "layout-dir" => "column",
-        "layout-gap" | "layout-pad" | "layout-grow" | "border-width" | "radius"
-        | "stroke-width" => "0",
+        "layout-gap" | "layout-pad" | "layout-margin" | "layout-grow" | "border-width"
+        | "radius" | "stroke-width" => "0",
         "layout-align" => "stretch",
         "layout-justify" => "start",
         "layout-shrink" | "opacity" | "scale" => "1",
@@ -1096,7 +1099,8 @@ fn default_attr_value(key: &str) -> &'static str {
         | "layout-max-h" => "auto",
         "layout-pos" => "relative",
         "layout-inset" => ",,,",
-        "clip" | "multiline" | "focusable" | "a11y-disabled" | "a11y-invalid" => "false",
+        "clip" | "multiline" | "focusable" | "a11y-disabled" | "a11y-read-only"
+        | "a11y-invalid" => "false",
         "enabled" => "true",
         "cursor" => "default",
         "capture-pointer" => "none",

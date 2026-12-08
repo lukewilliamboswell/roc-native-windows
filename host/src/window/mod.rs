@@ -13,13 +13,13 @@ use crate::taskbar::native::Taskbar;
 use crate::view::composing;
 use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
 use crate::win32::{
-    APPLY_PENDING_EDIT, RANGE_SLIDER_CHANGED, SCENE_A11Y_ACTION, SPLIT_PANE_CHANGED, TURN_COMPLETE,
-    WAKE_PUMP, clear_pump_window, last_error, set_pump_window, wide,
+    APPLY_PENDING_EDIT, SCENE_A11Y_ACTION, SPLIT_PANE_CHANGED, TURN_COMPLETE, WAKE_PUMP,
+    clear_pump_window, last_error, set_pump_window, wide,
 };
-use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, Tree, enabled_flag};
+use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, SYSTEM_FACTS_EVENT, Tree, enabled_flag};
 use crate::{Event, Result};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -28,11 +28,11 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HDC};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES,
-    ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_STATE,
-    LVIS_SELECTED, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NM_CLICK, NM_CUSTOMDRAW,
-    NM_DBLCLK, NM_KILLFOCUS, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE,
-    NMLISTVIEW, NMTREEVIEWW, NMTTDISPINFOW, TCN_SELCHANGE, TTN_GETDISPINFOW, TVN_ITEMEXPANDEDW,
+    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
+    ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_STATE, LVIS_SELECTED,
+    LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
+    NM_KILLFOCUS, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
+    NMTREEVIEWW, NMTTDISPINFOW, TCN_SELCHANGE, TTN_GETDISPINFOW, TVN_ITEMEXPANDEDW,
     TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW, WM_MOUSEHOVER, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -104,6 +104,7 @@ struct App {
     quit_posted: bool,
     effects: Effects,
     rasters: RasterBridge,
+    delivered_system_facts: HashMap<Key, (u32, String)>,
     incoming: Receiver<Event>,
     private: VecDeque<Event>,
     pending_events: VecDeque<QueuedEvent>,
@@ -166,6 +167,7 @@ impl App {
             quit_posted: false,
             effects,
             rasters: RasterBridge::default(),
+            delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),
             pending_events: VecDeque::new(),
@@ -213,10 +215,10 @@ impl App {
             turn.finish(output.len());
         }
         app.apply(&output)?;
+        app.drain_private()?;
         if !driven {
             app.executor.promote_to_engine_thread(app.pump.0)?;
         }
-        app.drain_private()?;
         Ok(app)
     }
 
@@ -572,6 +574,7 @@ impl App {
             for calendar in self.calendars.values_mut() {
                 calendar.settings_changed(settings)?;
             }
+            self.queue_system_facts();
         }
         self.surface.poll();
         self.automation_actions()?;
@@ -876,6 +879,7 @@ impl App {
             .sync_guarded(&self.tree, sync_changes, self.dirty.dirty_map())?;
         self.reconcile_input();
         self.private.extend(bindings);
+        self.queue_system_facts();
         let focus_changed = self.dirty.focus_changed_since(turn_start_focus);
         for (op, id) in references {
             if let Some(key) = self.tree.reference(id)
@@ -1050,12 +1054,64 @@ impl App {
         self.surface.exited()
     }
 
+    /// Enqueue `"roc-system-facts"` private turns for any live listener whose
+    /// owning surface's effective `SystemFacts` string changed since last
+    /// delivery, pruning stale listener keys.
+    fn queue_system_facts(&mut self) {
+        self.delivered_system_facts.retain(|key, _| {
+            self.tree.contains(*key) && self.tree.node(*key).listens(SYSTEM_FACTS_EVENT)
+        });
+        let keys: Vec<Key> = self.tree.listening(SYSTEM_FACTS_EVENT).collect();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            let Some((route, listener)) = self.tree.mounted_event(key, SYSTEM_FACTS_EVENT) else {
+                continue;
+            };
+            let facts = self
+                .surface
+                .at(key)
+                .or_else(|| {
+                    self.surface
+                        .for_key(&self.tree, key)
+                        .and_then(|id| self.surface.at(id))
+                })
+                .or_else(|| self.surface.current())
+                .map_or_else(
+                    || self.display_settings.system_facts(96),
+                    crate::view::Surface::system_facts,
+                );
+            let encoded = facts.encode();
+            if self
+                .delivered_system_facts
+                .get(&key)
+                .is_some_and(|(h, prev)| *h == listener.handler && prev == &encoded)
+            {
+                continue;
+            }
+            self.delivered_system_facts
+                .insert(key, (listener.handler, encoded.clone()));
+            self.private.push_back(Event::Turn {
+                node: route,
+                handler: listener.handler,
+                payload: encoded.into_bytes(),
+            });
+        }
+    }
+
+    fn sync_system_facts(&mut self) -> Result<()> {
+        self.queue_system_facts();
+        self.drain_private()
+    }
+
     fn finish_exit(&mut self) {
         if self.exited() {
             self.clear_input();
             self.held_input.clear();
             self.pending_events.clear();
             self.private.clear();
+            self.delivered_system_facts.clear();
             self.pending_post_turns.clear();
             self.pending_edits.clear();
             self.dirty.clear();
@@ -1195,7 +1251,7 @@ impl App {
             }
             (Control::Button, BN_CLICKED) => {
                 if let Some(text) = self.tree.node(key).attr("host-copy") {
-                    if surface.spec_disabled(key)? || self.window_blocked(selected) {
+                    if surface.spec_disabled(&self.tree, key)? || self.window_blocked(selected) {
                         return Ok(());
                     }
                     let Some(owner) = self.surface.handle(selected) else {
@@ -1209,17 +1265,6 @@ impl App {
             (Control::MenuButton, BN_CLICKED) => {
                 self.open_menu_button(key);
                 return Ok(());
-            }
-            (Control::Link, BN_CLICKED) => ("click", String::new()),
-            (Control::Expander, BN_CLICKED) => {
-                let next = !surface.expander_expanded(key).unwrap_or(false);
-                ("change", next.to_string())
-            }
-            (Control::InfoBar, BN_CLICKED) => {
-                let Some(event) = surface.info_bar_button(key, control) else {
-                    return Ok(());
-                };
-                (event, String::new())
             }
             (
                 Control::Checkbox | Control::ToggleSwitch | Control::AggregateCheckbox,
@@ -1614,22 +1659,6 @@ impl App {
                 && self.surface.current().and_then(|s| s.spec_handle(key)) == Some(source)
             {
                 self.control_event(key, "change", value.to_string())?;
-            }
-        }
-        Ok(())
-    }
-
-    fn range_slider_changed(&mut self, source: HWND) -> Result<()> {
-        let changed = self.surface.current_mut().and_then(|surface| {
-            let key = surface.key(source)?;
-            Some((key, surface.range_slider_change(key)?))
-        });
-        if let Some((key, (low, high))) = changed {
-            self.drain_input()?;
-            if self.select_key(key)
-                && self.surface.current().and_then(|s| s.spec_handle(key)) == Some(source)
-            {
-                self.control_event(key, "change", format!("{low},{high}"))?;
             }
         }
         Ok(())
@@ -2308,7 +2337,6 @@ fn register_class() -> Result<()> {
             dwICC: ICC_STANDARD_CLASSES
                 | ICC_LISTVIEW_CLASSES
                 | ICC_TAB_CLASSES
-                | ICC_PROGRESS_CLASS
                 | ICC_BAR_CLASSES
                 | ICC_TREEVIEW_CLASSES,
         };
@@ -2756,10 +2784,6 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                     app.open_menu_button(focused_key);
                     return Ok((owner, false, true));
                 }
-                (Some(Control::Link | Control::Expander), VK_RETURN) => {
-                    app.command(focus, BN_CLICKED as u16)?;
-                    return Ok((owner, false, true));
-                }
                 (Some(Control::SearchBox), VK_ESCAPE) => {
                     let cleared = app
                         .surface
@@ -3162,7 +3186,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             | APPLY_PENDING_EDIT
             | APPLY_TREE_INTENT
             | SPLIT_PANE_CHANGED
-            | RANGE_SLIDER_CHANGED
             | WM_ACTIVATE
             | WM_SETFOCUS
             | WM_KILLFOCUS
@@ -3230,6 +3253,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                         {
                             surface.theme_changed(&app.tree)?;
                         }
+                        app.sync_system_facts()?;
                         // Let standard controls and dialogs refresh their native theme resources.
                         return Ok(false);
                     }
@@ -3351,6 +3375,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 surface.dpi_changed(&app.tree)?;
                             }
                             app.surface.sync_icons(id);
+                            app.sync_system_facts()?;
                         }
                         WM_HSCROLL if lparam != 0 && !app.driven => {
                             app.slider_changed(lparam as HWND)?
@@ -3386,9 +3411,6 @@ pub(crate) unsafe extern "system" fn window_proc(
                             if let Some(surface) = app.surface.at_mut(id) {
                                 surface.split_pane_changed(&app.tree, lparam as HWND)?;
                             }
-                        }
-                        RANGE_SLIDER_CHANGED if lparam != 0 && !app.driven => {
-                            app.range_slider_changed(lparam as HWND)?
                         }
                         WM_DROPFILES if !app.driven => {
                             let (point, files) = paths.unwrap_or_default();
@@ -3741,7 +3763,8 @@ mod turn_tests {
             ("SPLIT_PANE_CHANGED", crate::win32::SPLIT_PANE_CHANGED),
             ("MENU_EVENTS", MENU_EVENTS),
             ("TURN_COMPLETE", TURN_COMPLETE),
-            ("RANGE_SLIDER_CHANGED", crate::win32::RANGE_SLIDER_CHANGED),
+            ("SCENE_A11Y_ACTION", SCENE_A11Y_ACTION),
+            ("SCENE_CHILD_EVENTS", crate::scene::SCENE_CHILD_EVENTS),
         ];
         for (i, (name, id)) in ids.iter().enumerate() {
             for (other, other_id) in &ids[i + 1..] {
@@ -3803,6 +3826,7 @@ mod turn_tests {
             quit_posted: false,
             effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
             rasters: RasterBridge::default(),
+            delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),
             pending_events: VecDeque::new(),
@@ -3862,7 +3886,11 @@ mod turn_tests {
     fn texts(app: &App) -> Vec<String> {
         let surface = app.surface.active().unwrap();
         (0..ROWS)
-            .map(|i| surface.spec_text(app.tree.key(100 + i).unwrap()).unwrap())
+            .map(|i| {
+                surface
+                    .spec_text(&app.tree, app.tree.key(100 + i).unwrap())
+                    .unwrap()
+            })
             .collect()
     }
 
@@ -4835,6 +4863,7 @@ mod turn_tests {
             quit_posted: false,
             effects: Effects::new(send, Declarations::default()).unwrap(),
             rasters: RasterBridge::default(),
+            delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),
             pending_events: VecDeque::new(),
@@ -5530,7 +5559,7 @@ mod turn_tests {
     }
 
     #[test]
-    fn link_expander_info_bar_search_box_and_menu_button_dispatch_interactions() {
+    fn search_box_menu_button_and_system_facts_dispatch_interactions() {
         use crate::win32::{set_text, window_text};
         use crate::wire_builder::Commands;
 
@@ -5552,26 +5581,9 @@ mod turn_tests {
 
         let mut mount = Commands::new();
         mount
-            // Link (500)
-            .element(500, 3, 0, "ui-link")
-            .text(501, 500, 0, "Learn more")
-            .listen_with(500, 1001, "click", 10, 0)
-            // Expander (510)
-            .element(510, 3, 0, "ui-expander")
-            .attr(510, "title", Some("Advanced"))
-            .attr(510, "expanded", Some("false"))
-            .listen_with(510, 1002, "change", 5, 0)
-            .element(511, 510, 0, "ui-text")
-            .text(512, 511, 0, "Hidden")
-            // InfoBar (520)
-            .element(520, 3, 0, "ui-info-bar")
-            .attr(520, "severity", Some("warning"))
-            .attr(520, "title", Some("Warn"))
-            .attr(520, "has-action", Some("true"))
-            .attr(520, "action-label", Some("Fix"))
-            .attr(520, "dismissible", Some("true"))
-            .listen_with(520, 1003, "click", 10, 0)
-            .listen_with(520, 1004, "dismiss", 1, 0)
+            // SystemFacts listener (500)
+            .element(500, 3, 0, "prim-box")
+            .listen_with(500, 1001, SYSTEM_FACTS_EVENT, 1, 0)
             // SearchBox (530)
             .element(530, 3, 0, "ui-search-box")
             .attr(530, "label", Some("Filter"))
@@ -5595,27 +5607,25 @@ mod turn_tests {
         let mut batch = vec![0];
         batch.extend_from_slice(mount.bytes());
         app.apply(&batch).unwrap();
+        app.drain_private().unwrap();
+
+        // 0. Live `roc-system-facts` event delivered once and not re-sent when unchanged.
+        let facts_events: Vec<String> = received
+            .borrow()
+            .iter()
+            .filter(|(h, _)| *h == 1001)
+            .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
+            .collect();
+        assert_eq!(facts_events.len(), 1);
+        assert_eq!(facts_events[0].split(';').count(), 6);
+        app.sync_system_facts().unwrap();
+        assert_eq!(
+            received.borrow().iter().filter(|(h, _)| *h == 1001).count(),
+            1,
+            "unchanged SystemFacts must not re-send"
+        );
 
         let root = crate::wire::ROOT;
-        let link_hwnd = app
-            .surface
-            .at(root)
-            .unwrap()
-            .spec_handle(app.tree.key(500).unwrap())
-            .unwrap();
-        let exp_hwnd = app
-            .surface
-            .at(root)
-            .unwrap()
-            .spec_handle(app.tree.key(510).unwrap())
-            .unwrap();
-        let bar_key = app.tree.key(520).unwrap();
-        let (action_hwnd, dismiss_hwnd) = app
-            .surface
-            .at(root)
-            .unwrap()
-            .info_bar_handles(bar_key)
-            .unwrap();
         let search_key = app.tree.key(530).unwrap();
         let search_hwnd = app
             .surface
@@ -5649,23 +5659,7 @@ mod turn_tests {
             Some("Run build")
         );
 
-        // 2. Link click delivers handler 1001.
-        app.command(link_hwnd, BN_CLICKED as u16).unwrap();
-        assert_eq!(received.borrow().last().map(|(h, _)| *h), Some(1001));
-
-        // 3. Expander click toggles false -> true (handler 1002, payload [1]).
-        app.command(exp_hwnd, BN_CLICKED as u16).unwrap();
-        assert_eq!(received.borrow().last(), Some(&(1002, vec![1])));
-
-        // 4. InfoBar action & dismiss buttons fire handlers 1003 and 1004.
-        app.command(action_hwnd.unwrap(), BN_CLICKED as u16)
-            .unwrap();
-        assert_eq!(received.borrow().last().map(|(h, _)| *h), Some(1003));
-        app.command(dismiss_hwnd.unwrap(), BN_CLICKED as u16)
-            .unwrap();
-        assert_eq!(received.borrow().last(), Some(&(1004, Vec::new())));
-
-        // 5. SearchBox: clicking clear button clears text and fires input("") (handler 1005).
+        // 2. SearchBox: clicking clear button clears text and fires input("") (handler 1005).
         assert_eq!(window_text(search_hwnd), "hello");
         app.command(clear_hwnd, BN_CLICKED as u16).unwrap();
         assert_eq!(received.borrow().last(), Some(&(1005, Vec::new())));
@@ -5678,7 +5672,7 @@ mod turn_tests {
             .unwrap();
         assert_eq!(received.borrow().last(), Some(&(1006, b"rust".to_vec())));
 
-        // 6. MenuButton click queues a PendingMenu (without blocking or borrowing).
+        // 3. MenuButton click queues a PendingMenu (without blocking or borrowing).
         app.command(menu_hwnd, BN_CLICKED as u16).unwrap();
         let pending = app
             .pending_menu

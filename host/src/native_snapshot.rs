@@ -29,10 +29,9 @@ use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{GetObjectW, HFONT, HGDIOBJ, LOGFONTW, MapWindowPoints};
 use windows_sys::Win32::UI::Controls::{
     HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMCOUNT, HDM_GETITEMW, LVIF_TEXT,
-    LVITEMW, LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, PBM_GETPOS, PBS_MARQUEE, TCIF_TEXT,
-    TCITEMW, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMW, TVGN_CARET, TVGN_CHILD, TVGN_NEXT,
-    TVGN_ROOT, TVIF_STATE, TVIF_TEXT, TVIS_EXPANDED, TVITEMW, TVM_GETCOUNT, TVM_GETITEMW,
-    TVM_GETNEXTITEM,
+    LVITEMW, LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, TCIF_TEXT, TCITEMW, TCM_GETCURSEL,
+    TCM_GETITEMCOUNT, TCM_GETITEMW, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_ROOT, TVIF_STATE,
+    TVIF_TEXT, TVIS_EXPANDED, TVITEMW, TVM_GETCOUNT, TVM_GETITEMW, TVM_GETNEXTITEM,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BS_TYPEMASK, CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN,
@@ -123,7 +122,6 @@ fn meaningful_flags(class: &str, style: u32) -> u32 {
     match class {
         "Edit" => mask |= (ES_READONLY | ES_MULTILINE | ES_PASSWORD) as u32,
         "Button" => mask |= BS_TYPEMASK as u32,
-        "msctls_progress32" => mask |= PBS_MARQUEE,
         _ => {}
     }
     style & mask
@@ -317,10 +315,6 @@ fn parts(surface: &Surface, key: Key, hwnd: HWND, class: &str) -> Vec<String> {
         "ListBox" => read_choice_items(hwnd, LB_GETCOUNT, LB_GETTEXTLEN, LB_GETTEXT),
         "SysTabControl32" => read_tab_items(hwnd),
         "SysTreeView32" => read_tree_parts(hwnd),
-        "RocRangeSlider" => {
-            let (low, high) = crate::controls::range_slider::native::RangeSlider::actual(hwnd);
-            vec![format!("range:{low},{high}")]
-        }
         _ => surface
             .radio_handles(key)
             .into_iter()
@@ -404,7 +398,6 @@ impl NativeSnapshot {
             let state = match class.as_str() {
                 "Button" => Some(unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) }),
                 "msctls_trackbar32" => Some(unsafe { SendMessageW(hwnd, TBM_GETPOS, 0, 0) }),
-                "msctls_progress32" => Some(unsafe { SendMessageW(hwnd, PBM_GETPOS, 0, 0) }),
                 "ComboBox" => Some(unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0) }),
                 "ListBox" => Some(unsafe { SendMessageW(hwnd, LB_GETCURSEL, 0, 0) }),
                 "SysTabControl32" => Some(unsafe { SendMessageW(hwnd, TCM_GETCURSEL, 0, 0) }),
@@ -512,13 +505,15 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_detects_font_progress_choice_and_tree_differences() {
+    fn snapshot_detects_font_slider_choice_and_tree_differences() {
         let mut a = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-vstack")
                 .element(10, 3, 0, "ui-text")
                 .text(11, 10, 0, "Heading")
-                .element(20, 3, 0, "ui-progress-bar")
-                .attr(20, "progress", Some("2/10"))
+                .element(20, 3, 0, "ui-slider")
+                .attr(20, "min", Some("0"))
+                .attr(20, "max", Some("10"))
+                .attr(20, "value", Some("2"))
                 .element(30, 3, 0, "ui-combo-box")
                 .attr(30, "selected", Some("k0"))
                 .element(31, 30, 0, "ui-choice")
@@ -551,17 +546,15 @@ mod tests {
             "expected font mismatch on ui-text: {font_diff:?}"
         );
 
-        // Progress bar value change must be detected via PBM_GETPOS.
-        let before_progress = take(&a);
+        // Slider value change must be detected via TBM_GETPOS.
+        let before_slider = take(&a);
         a.apply(|c| {
-            c.attr(20, "progress", Some("8/10"));
+            c.attr(20, "value", Some("8"));
         });
-        let progress_diff = before_progress.differences(&take(&a), &a.tree);
+        let slider_diff = before_slider.differences(&take(&a), &a.tree);
         assert!(
-            progress_diff
-                .iter()
-                .any(|line| line.contains("ui-progress-bar")),
-            "expected progress mismatch: {progress_diff:?}"
+            slider_diff.iter().any(|line| line.contains("ui-slider")),
+            "expected slider mismatch: {slider_diff:?}"
         );
 
         // ComboBox item label & selection change must be detected.

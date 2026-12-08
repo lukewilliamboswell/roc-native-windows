@@ -41,28 +41,6 @@ impl ButtonEmphasis {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum InfoBarSeverity {
-    #[default]
-    Informational,
-    Positive,
-    Warning,
-    Critical,
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-impl InfoBarSeverity {
-    pub(crate) fn parse(value: Option<&str>) -> Self {
-        match value {
-            Some("positive") => Self::Positive,
-            Some("warning") => Self::Warning,
-            Some("critical") => Self::Critical,
-            _ => Self::Informational,
-        }
-    }
-}
-
 /// A packaged TrueType or OpenType CFF font requested for a window's chrome and controls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AppearanceFont {
@@ -419,9 +397,7 @@ mod appearance_tests {
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::{
-        Appearance, ButtonEmphasis, Caption, InfoBarSeverity, Scheme, WindowBorder, WindowCorners,
-    };
+    use super::{Appearance, ButtonEmphasis, Caption, Scheme, WindowBorder, WindowCorners};
     use crate::Result;
     use crate::backdrop::Material;
     use crate::controls::list_view::CellTone;
@@ -630,10 +606,6 @@ pub(crate) mod native {
 
         pub(crate) fn get(&self, role: FontRole) -> HFONT {
             self.handles[role as usize]
-        }
-
-        pub(crate) fn body_strong(&self) -> HFONT {
-            self.get(FontRole::BodyStrong)
         }
 
         /// Return the cached per-DPI Segoe Fluent Icons (or MDL2) font at `size_dip`
@@ -1347,6 +1319,10 @@ pub(crate) mod native {
             self.high_contrast
         }
 
+        pub(crate) fn accent(&self) -> COLORREF {
+            self.accent
+        }
+
         pub(crate) fn rtl(&self) -> bool {
             self.rtl
         }
@@ -1773,25 +1749,6 @@ pub(crate) mod native {
         pub(crate) square: bool,
     }
 
-    /// Colors for a Fluent 2 dual-handle `Ui.range_slider` with optional histogram preview.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) struct RangeSliderColors {
-        pub(crate) background: COLORREF,
-        pub(crate) fill: COLORREF,
-        pub(crate) track: COLORREF,
-        pub(crate) thumb: COLORREF,
-        pub(crate) thumb_border: COLORREF,
-        pub(crate) focus: COLORREF,
-        pub(crate) hist_active: COLORREF,
-        pub(crate) hist_inactive: COLORREF,
-        pub(crate) disabled_track: COLORREF,
-        pub(crate) disabled_fill: COLORREF,
-        pub(crate) dark: bool,
-        pub(crate) high_contrast: bool,
-        pub(crate) rtl: bool,
-        pub(crate) square: bool,
-    }
-
     /// Column headers above a list or grid.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct HeaderColors {
@@ -1904,52 +1861,6 @@ pub(crate) mod native {
         pub(crate) selected_inactive: COLORREF,
         pub(crate) hover_row: COLORREF,
         pub(crate) focus: COLORREF,
-        pub(crate) rtl: bool,
-        pub(crate) square: bool,
-    }
-
-    /// Colors for a Fluent inline notification banner (`Ui.info_bar`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct InfoBarColors {
-        pub(crate) severity: InfoBarSeverity,
-        pub(crate) outer_bg: COLORREF,
-        pub(crate) fill: COLORREF,
-        pub(crate) border: COLORREF,
-        pub(crate) icon_bg: COLORREF,
-        pub(crate) icon_fg: COLORREF,
-        pub(crate) title: COLORREF,
-        pub(crate) message: COLORREF,
-        pub(crate) high_contrast: bool,
-        pub(crate) rtl: bool,
-        pub(crate) square: bool,
-    }
-
-    /// Colors for an accessible hyperlink (`Ui.link`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct LinkColors {
-        pub(crate) background: COLORREF,
-        pub(crate) text: COLORREF,
-        pub(crate) hover: COLORREF,
-        pub(crate) pressed: COLORREF,
-        pub(crate) disabled: COLORREF,
-        pub(crate) high_contrast: bool,
-        pub(crate) rtl: bool,
-    }
-
-    /// Colors for a Fluent Windows 11 settings accordion card (`Ui.expander`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct ExpanderColors {
-        pub(crate) outer_bg: COLORREF,
-        pub(crate) fill: COLORREF,
-        pub(crate) hover: COLORREF,
-        pub(crate) pressed: COLORREF,
-        pub(crate) border: COLORREF,
-        pub(crate) divider: COLORREF,
-        pub(crate) title: COLORREF,
-        pub(crate) subtitle: COLORREF,
-        pub(crate) chevron: COLORREF,
-        pub(crate) disabled_text: COLORREF,
-        pub(crate) high_contrast: bool,
         pub(crate) rtl: bool,
         pub(crate) square: bool,
     }
@@ -2163,66 +2074,6 @@ pub(crate) mod native {
 
         pub(crate) fn range(&self, background: COLORREF) -> Option<RangeColors> {
             self.progress_range(background, CellTone::Accent)
-        }
-
-        /// Colors for a Fluent 2 dual-handle `Ui.range_slider`, including High Contrast
-        /// system-color fallback and RTL direction.
-        pub(crate) fn range_slider(&self, background: COLORREF) -> RangeSliderColors {
-            if self.high_contrast {
-                // SAFETY: GetSysColor has no preconditions.
-                let (highlight, gray) =
-                    unsafe { (GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_GRAYTEXT)) };
-                return RangeSliderColors {
-                    background,
-                    fill: highlight,
-                    track: self.foreground,
-                    thumb: background,
-                    thumb_border: self.foreground,
-                    focus: self.foreground,
-                    hist_active: highlight,
-                    hist_inactive: gray,
-                    disabled_track: gray,
-                    disabled_fill: gray,
-                    dark: luminance(background) < 0.2,
-                    high_contrast: true,
-                    rtl: self.rtl,
-                    square: self.square_corners(),
-                };
-            }
-            let dark_bg = luminance(background) < 0.2;
-            let fill = readable(self.accent, self.foreground, background, 3.0);
-            let track = readable(
-                mix(background, self.foreground, 40),
-                self.foreground,
-                background,
-                3.0,
-            );
-            let thumb = if luminance(background) < 0.3 {
-                mix(background, 0x00ff_ffff, 18)
-            } else {
-                0x00ff_ffff
-            };
-            let thumb_border = if dark_bg {
-                mix(thumb, 0x00ff_ffff, 18)
-            } else {
-                mix(background, self.foreground, 26)
-            };
-            RangeSliderColors {
-                background,
-                fill,
-                track,
-                thumb,
-                thumb_border,
-                focus: self.foreground_on(background),
-                hist_active: mix(background, fill, if dark_bg { 78 } else { 72 }),
-                hist_inactive: mix(background, self.foreground, if dark_bg { 20 } else { 16 }),
-                disabled_track: mix(track, background, 48),
-                disabled_fill: mix(fill, background, 52),
-                dark: dark_bg,
-                high_contrast: false,
-                rtl: self.rtl,
-                square: self.square_corners(),
-            }
         }
 
         /// Progress bar colors for a semantic tone. Defers to native in High Contrast
@@ -2557,167 +2408,6 @@ pub(crate) mod native {
             })
         }
 
-        /// Colors for a Fluent inline notification banner (`Ui.info_bar`).
-        pub(crate) fn info_bar(
-            &self,
-            severity: InfoBarSeverity,
-            outer_bg: COLORREF,
-        ) -> InfoBarColors {
-            if self.high_contrast {
-                return InfoBarColors {
-                    severity,
-                    outer_bg,
-                    fill: self.background,
-                    border: self.foreground,
-                    icon_bg: self.foreground,
-                    icon_fg: self.background,
-                    title: self.foreground,
-                    message: self.foreground,
-                    high_contrast: true,
-                    rtl: self.rtl,
-                    square: self.square_corners(),
-                };
-            }
-            let dark = self.dark || luminance(outer_bg) < 0.2;
-            let (fill, icon_bg) = match severity {
-                InfoBarSeverity::Informational => {
-                    let fill = if dark {
-                        mix(self.surface, 0x00ff_ffff, 4)
-                    } else {
-                        mix(self.background, self.accent, 8)
-                    };
-                    (fill, self.accent_fill(fill))
-                }
-                InfoBarSeverity::Positive => {
-                    if dark {
-                        (color(0x1C, 0x3B, 0x1E), color(0x6C, 0xCB, 0x5F))
-                    } else {
-                        (color(0xDF, 0xF6, 0xDD), color(0x0F, 0x7B, 0x0F))
-                    }
-                }
-                InfoBarSeverity::Warning => {
-                    if dark {
-                        (color(0x43, 0x35, 0x19), color(0xFC, 0xE1, 0x00))
-                    } else {
-                        (color(0xFF, 0xF4, 0xCE), color(0x9D, 0x5D, 0x00))
-                    }
-                }
-                InfoBarSeverity::Critical => {
-                    if dark {
-                        (color(0x44, 0x27, 0x26), color(0xFF, 0x99, 0xA4))
-                    } else {
-                        (color(0xFD, 0xE7, 0xE9), color(0xC4, 0x2B, 0x1C))
-                    }
-                }
-            };
-            let border = mix(fill, self.foreground, if dark { 16 } else { 14 });
-            let title = readable(self.foreground, self.foreground, fill, 4.5);
-            let message = readable(mix(self.foreground, fill, 22), self.foreground, fill, 4.5);
-            InfoBarColors {
-                severity,
-                outer_bg,
-                fill,
-                border,
-                icon_bg,
-                icon_fg: ink(icon_bg),
-                title,
-                message,
-                high_contrast: false,
-                rtl: self.rtl,
-                square: self.square_corners(),
-            }
-        }
-
-        /// Colors for an accessible hyperlink (`Ui.link`).
-        pub(crate) fn link(&self, background: COLORREF) -> LinkColors {
-            if self.high_contrast {
-                // SAFETY: GetSysColor has no preconditions.
-                let (hotlight, disabled) =
-                    unsafe { (GetSysColor(COLOR_HOTLIGHT), GetSysColor(COLOR_GRAYTEXT)) };
-                return LinkColors {
-                    background,
-                    text: hotlight,
-                    hover: hotlight,
-                    pressed: hotlight,
-                    disabled,
-                    high_contrast: true,
-                    rtl: self.rtl,
-                };
-            }
-            let text = readable(self.accent, self.foreground, background, 4.5);
-            let hover = readable(
-                mix(text, self.foreground, 18),
-                self.foreground,
-                background,
-                4.5,
-            );
-            let pressed = readable(mix(text, background, 18), self.foreground, background, 4.5);
-            let disabled = mix(self.foreground, background, 55);
-            LinkColors {
-                background,
-                text,
-                hover,
-                pressed,
-                disabled,
-                high_contrast: false,
-                rtl: self.rtl,
-            }
-        }
-
-        /// Colors for a Fluent Windows 11 settings accordion card (`Ui.expander`).
-        pub(crate) fn expander(&self, outer_bg: COLORREF) -> ExpanderColors {
-            let card = self.panel(outer_bg, PanelSurface::Elevated, PanelBorder::Subtle, 8);
-            let fill = card.background;
-            let border = card.border.unwrap_or(self.foreground);
-            if self.high_contrast {
-                // SAFETY: GetSysColor has no preconditions.
-                let disabled_text = unsafe { GetSysColor(COLOR_GRAYTEXT) };
-                return ExpanderColors {
-                    outer_bg,
-                    fill,
-                    hover: fill,
-                    pressed: fill,
-                    border,
-                    divider: border,
-                    title: self.foreground,
-                    subtitle: self.foreground,
-                    chevron: self.foreground,
-                    disabled_text,
-                    high_contrast: true,
-                    rtl: self.rtl,
-                    square: self.square_corners(),
-                };
-            }
-            let dark = self.dark || luminance(fill) < 0.2;
-            let hover = if dark {
-                mix(fill, 0x00ff_ffff, 6)
-            } else {
-                mix(fill, self.foreground, 4)
-            };
-            let pressed = if dark {
-                mix(fill, 0x00ff_ffff, 3)
-            } else {
-                mix(fill, self.foreground, 8)
-            };
-            let title = self.foreground_on(fill);
-            let subtitle = self.semantic_text(CellTone::Secondary, fill);
-            ExpanderColors {
-                outer_bg,
-                fill,
-                hover,
-                pressed,
-                border,
-                divider: border,
-                title,
-                subtitle,
-                chevron: title,
-                disabled_text: mix(self.foreground, fill, 55),
-                high_contrast: false,
-                rtl: self.rtl,
-                square: self.square_corners(),
-            }
-        }
-
         /// Colors for a Fluent search input (`Ui.search_box`).
         pub(crate) fn search_box(&self, outer_bg: COLORREF) -> SearchBoxColors {
             let fill = self.field_on(outer_bg);
@@ -2810,19 +2500,6 @@ pub(crate) mod native {
         /// a pill or circle.
         pub(crate) fn fill(&mut self, shape: RECT, radius: f32, color: COLORREF) {
             self.shape(shape, radius, color, None, None);
-        }
-
-        /// Blend a rounded rectangle of `color` at `alpha` (0 to 1) over whatever
-        /// the canvas currently holds.
-        pub(crate) fn fill_alpha(&mut self, shape: RECT, radius: f32, color: COLORREF, alpha: f32) {
-            self.shape_with(
-                shape,
-                radius,
-                Fill::Color(color),
-                None,
-                None,
-                alpha.clamp(0.0, 1.0),
-            );
         }
 
         /// Start from these blue-first pixels, one per pixel of the area in
@@ -3161,31 +2838,6 @@ pub(crate) mod native {
             RECT {
                 right: middle,
                 ..channel
-            }
-        }
-    }
-
-    /// The accent bar of a progress bar at `position` of `range`, or, for a
-    /// marquee, a 30% segment that sweeps the track every two seconds.
-    pub(crate) fn progress_fill(track: RECT, position: Option<(i32, i32)>, millis: u64) -> RECT {
-        let width = track.right - track.left;
-        match position {
-            Some((position, range)) => RECT {
-                right: track.left
-                    + (i64::from(width) * i64::from(position.clamp(0, range.max(1)))
-                        / i64::from(range.max(1))) as i32,
-                ..track
-            },
-            None => {
-                let segment = width * 3 / 10;
-                let travel = width + segment;
-                let offset = (millis % 2000) as i64 * i64::from(travel) / 2000;
-                let left = track.left - segment + offset as i32;
-                RECT {
-                    left: left.max(track.left),
-                    right: (left + segment).min(track.right),
-                    ..track
-                }
             }
         }
     }
@@ -4971,7 +4623,7 @@ pub(crate) mod native {
         }
 
         #[test]
-        fn slider_and_progress_fills_follow_value_direction_and_marquee() {
+        fn slider_fill_follows_value_and_direction() {
             let channel = RECT {
                 left: 10,
                 top: 8,
@@ -4992,17 +4644,6 @@ pub(crate) mod native {
                 ..thumb
             };
             assert_eq!(rect(slider_fill(channel, past, false)), (10, 8, 210, 12));
-            assert_eq!(
-                rect(progress_fill(channel, Some((2500, 10_000)), 0)),
-                (10, 8, 60, 12)
-            );
-            assert_eq!(rect(progress_fill(channel, Some((0, 0)), 0)).2, 10);
-            let start = progress_fill(channel, None, 0);
-            assert_eq!(start.right - start.left, 0);
-            let middle = progress_fill(channel, None, 1000);
-            assert_eq!(rect(middle), (80, 8, 140, 12));
-            let end = progress_fill(channel, None, 1999);
-            assert!(end.left > 200 && end.right == 210);
         }
 
         #[test]
@@ -5734,40 +5375,20 @@ pub(crate) mod native {
             assert!(!system_pal.disabled_button(bg).unwrap().square);
             assert!(square_pal.range(bg).unwrap().square);
             assert!(!rounded_pal.range(bg).unwrap().square);
-            assert!(square_pal.range_slider(bg).square);
-            assert!(!rounded_pal.range_slider(bg).square);
             assert!(square_pal.list(field).square);
             assert!(!rounded_pal.list(field).square);
             assert!(square_pal.tabs(bg).unwrap().square);
             assert!(!rounded_pal.tabs(bg).unwrap().square);
             assert!(square_pal.field_colors(bg, field).unwrap().square);
             assert!(!rounded_pal.field_colors(bg, field).unwrap().square);
-            assert!(square_pal.info_bar(InfoBarSeverity::Warning, bg).square);
-            assert!(!rounded_pal.info_bar(InfoBarSeverity::Warning, bg).square);
-            assert!(square_pal.expander(bg).square);
-            assert!(!rounded_pal.expander(bg).square);
             assert!(square_pal.search_box(bg).square);
             assert!(!rounded_pal.search_box(bg).square);
 
             // High Contrast preserves system-color fallback while still respecting Square.
             let mut hc_square = make(WindowCorners::Square);
             hc_square.high_contrast = true;
-            assert!(hc_square.range_slider(bg).high_contrast);
-            assert!(hc_square.range_slider(bg).square);
             assert!(hc_square.list(field).high_contrast);
             assert!(hc_square.list(field).square);
-            assert!(
-                hc_square
-                    .info_bar(InfoBarSeverity::Informational, bg)
-                    .high_contrast
-            );
-            assert!(
-                hc_square
-                    .info_bar(InfoBarSeverity::Informational, bg)
-                    .square
-            );
-            assert!(hc_square.expander(bg).high_contrast);
-            assert!(hc_square.expander(bg).square);
             assert!(hc_square.search_box(bg).high_contrast);
             assert!(hc_square.search_box(bg).square);
 

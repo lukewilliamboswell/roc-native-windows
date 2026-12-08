@@ -10,6 +10,7 @@ use focus::{canonical_lines, edit_is_active, edit_subclass, native_lines, sort_b
 use layout_bridge::Hdc;
 use layout_bridge::tab_panel;
 pub(crate) use layout_bridge::{far_origin, forget_far, position};
+pub(crate) use spec::spec_scene_click_target;
 
 use crate::Result;
 use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
@@ -20,14 +21,11 @@ use crate::civil::{Kind as CivilKind, Value as CivilValue};
 use crate::controls::choice::Choices;
 use crate::controls::collection::Delta;
 use crate::controls::command_icon::{ButtonIcon, parse_glyph_hex};
-use crate::controls::expander::ExpanderView;
 use crate::controls::grid::{self, MountedGrid};
-use crate::controls::info_bar::InfoBarView;
 use crate::controls::list_view::{CellTone, ListView};
 use crate::controls::menu;
 use crate::controls::picture::{Picture, Resize};
-use crate::controls::progress::{Progress, native::ProgressBar};
-use crate::controls::range_slider::native::RangeSlider;
+use crate::controls::progress::Progress;
 use crate::controls::scroll_view::{self, ScrollView};
 use crate::controls::search_box::SearchBoxView;
 use crate::controls::slider::native::Slider;
@@ -46,7 +44,7 @@ use crate::native;
 use crate::raster::Pixels;
 use crate::shader::{self, BackdropBake, Inputs as ShaderInputs, ShaderView};
 use crate::style::{
-    Appearance, AppearanceFont, ButtonEmphasis, InfoBarSeverity,
+    Appearance, AppearanceFont, ButtonEmphasis,
     native::{FontRole, Fonts, Paint, Palette, PanelBorder, PanelSurface, StyledWindow},
 };
 use crate::surface_input::native as surface_input;
@@ -98,10 +96,6 @@ pub(crate) enum Control {
     FileButton,
     FileDropTarget,
     FolderButton,
-    Badge,
-    InfoBar,
-    Link,
-    Expander,
     SearchBox,
     Checkbox,
     ToggleSwitch,
@@ -118,9 +112,7 @@ pub(crate) enum Control {
     TimePicker,
     DataGrid,
     Tabs,
-    ProgressBar,
     Slider,
-    RangeSlider,
     Toolbar,
     TreeView,
     /// Embedded `prim-*` composable UI scene subtree (`SceneHost` on a child HWND).
@@ -147,10 +139,6 @@ impl Control {
             "ui-file-button" => Self::FileButton,
             "ui-file-drop-target" => Self::FileDropTarget,
             "ui-folder-button" => Self::FolderButton,
-            "ui-badge" => Self::Badge,
-            "ui-info-bar" => Self::InfoBar,
-            "ui-link" => Self::Link,
-            "ui-expander" => Self::Expander,
             "ui-search-box" => Self::SearchBox,
             "ui-checkbox" => Self::Checkbox,
             "ui-toggle-switch" => Self::ToggleSwitch,
@@ -167,9 +155,7 @@ impl Control {
             "ui-time-picker" => Self::TimePicker,
             "ui-data-grid" => Self::DataGrid,
             "ui-tabs" => Self::Tabs,
-            "ui-progress-bar" => Self::ProgressBar,
             "ui-slider" => Self::Slider,
-            "ui-range-slider" => Self::RangeSlider,
             "ui-toolbar" => Self::Toolbar,
             "ui-tree-view" => Self::TreeView,
             "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit" => {
@@ -194,8 +180,6 @@ impl Control {
                 | Self::MenuButton
                 | Self::FileButton
                 | Self::FolderButton
-                | Self::Link
-                | Self::Expander
                 | Self::Checkbox
                 | Self::ToggleSwitch
                 | Self::AggregateCheckbox
@@ -251,8 +235,6 @@ impl Control {
             | Self::MenuButton
             | Self::FileButton
             | Self::FolderButton
-            | Self::Link
-            | Self::Expander
             | Self::Checkbox
             | Self::ToggleSwitch
             | Self::AggregateCheckbox
@@ -297,9 +279,7 @@ impl Control {
                 | Self::DataGrid
                 | Self::Tabs
                 | Self::TreeView
-                | Self::ProgressBar
                 | Self::Slider
-                | Self::RangeSlider
                 | Self::ListBox
                 | Self::ComboBox
                 | Self::DatePicker
@@ -316,16 +296,13 @@ impl Control {
                     | (CCS_NODIVIDER | CCS_NOPARENTALIGN | CCS_NORESIZE) as u32
                     | (TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_WRAPABLE | TBSTYLE_TOOLTIPS),
             ),
-            Self::Text | Self::Icon | Self::Badge => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
-            Self::Panel | Self::Divider | Self::ScrollView | Self::SplitPane | Self::InfoBar => {
+            Self::Text | Self::Icon => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
+            Self::Panel | Self::Divider | Self::ScrollView | Self::SplitPane => {
                 (0, w!("STATIC"), 0)
             }
-            Self::Button
-            | Self::MenuButton
-            | Self::FileButton
-            | Self::FolderButton
-            | Self::Link
-            | Self::Expander => (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32),
+            Self::Button | Self::MenuButton | Self::FileButton | Self::FolderButton => {
+                (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
+            }
             Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
             Self::Checkbox | Self::ToggleSwitch => {
                 (0, w!("BUTTON"), WS_TABSTOP | BS_AUTOCHECKBOX as u32)
@@ -365,8 +342,6 @@ impl Control {
             ),
             Self::RadioGroup => (WS_EX_CONTROLPARENT, w!("BUTTON"), BS_GROUPBOX as u32),
             Self::Slider => (0, w!("msctls_trackbar32"), WS_TABSTOP),
-            Self::RangeSlider => (0, w!("STATIC"), WS_TABSTOP),
-            Self::ProgressBar => (0, w!("msctls_progress32"), 0),
             Self::ListView | Self::DataGrid => (
                 WS_EX_CLIENTEDGE,
                 w!("SysListView32"),
@@ -414,13 +389,9 @@ struct View {
     combo_position: Option<(HWND, i32, i32, i32, i32)>,
     list_view: Option<ListView>,
     grid: Option<Box<dyn MountedGrid>>,
-    progress: ProgressBar,
     slider: Slider,
-    range_slider: Option<RangeSlider>,
     input_attached: bool,
     toolbar: Option<Toolbar>,
-    info_bar: Option<InfoBarView>,
-    expander: Option<ExpanderView>,
     search_box: Option<SearchBoxView>,
     button_icon: ButtonIcon,
     /// The (fill, text, dark) colors last applied to the native control.
@@ -572,24 +543,18 @@ impl View {
     fn new(
         window: HWND,
         font: HFONT,
-        strong_font: HFONT,
-        caption_font: HFONT,
         kind: Control,
         initial_text_font: Option<HFONT>,
     ) -> Result<Self> {
         let initial_font = if let Some(override_font) = initial_text_font {
             override_font
-        } else if kind == Control::Badge {
-            caption_font
         } else if matches!(
             kind,
             Control::Panel
                 | Control::Divider
                 | Control::Image
                 | Control::ShaderView
-                | Control::ProgressBar
                 | Control::Slider
-                | Control::RangeSlider
                 | Control::Scene
         ) {
             // None of these custom-painted or non-text controls read WM_GETFONT.
@@ -597,29 +562,24 @@ impl View {
         } else {
             font
         };
-        let (handle, scroll_view, split_pane, range_slider, scene) = match kind {
+        let (handle, scroll_view, split_pane, scene) = match kind {
             Control::ScrollView => {
                 let (hwnd, sv) = ScrollView::create(window)?;
-                (hwnd, Some(sv), None, None, None)
+                (hwnd, Some(sv), None, None)
             }
             Control::SplitPane => {
                 let (hwnd, sp) = SplitPane::create(window)?;
-                (hwnd, None, Some(sp), None, None)
-            }
-            Control::RangeSlider => {
-                let (hwnd, rs) = RangeSlider::create(window)?;
-                (hwnd, None, None, Some(rs), None)
+                (hwnd, None, Some(sp), None)
             }
             Control::Scene => {
                 let hwnd = crate::scene::create_child_scene_hwnd(window)?;
                 let host = crate::scene::SceneHandle::new(hwnd, false, "");
-                (hwnd, None, None, None, Some(host))
+                (hwnd, None, None, Some(host))
             }
             _ => {
                 let (ex, class, style) = kind.class();
                 (
                     child(window, initial_font, ex, class, style)?,
-                    None,
                     None,
                     None,
                     None,
@@ -649,16 +609,6 @@ impl View {
                 return Err("could not track input method composition".into());
             }
         }
-        if kind == Control::ProgressBar {
-            ProgressBar::initialize(handle);
-            theme::attach_progress(handle);
-        }
-        if kind == Control::Badge {
-            theme::attach_badge(handle);
-        }
-        if kind == Control::Link {
-            theme::attach_link(handle);
-        }
         if kind == Control::MenuButton {
             theme::set_menu_chevron(handle, true);
         }
@@ -682,22 +632,15 @@ impl View {
                 .then(|| shader::attach(handle))
                 .transpose()?;
             let grid = (kind == Control::DataGrid).then(grid::mount).transpose()?;
-            let info_bar = (kind == Control::InfoBar)
-                .then(|| InfoBarView::new(handle, font, strong_font))
-                .transpose()?;
-            let expander = (kind == Control::Expander)
-                .then(|| ExpanderView::new(window, font))
-                .transpose()?;
             let search_box = (kind == Control::SearchBox)
                 .then(|| SearchBoxView::new(window, handle, font))
                 .transpose()?;
-            Ok((picture, shader, grid, info_bar, expander, search_box))
+            Ok((picture, shader, grid, search_box))
         };
-        let (picture, shader, grid, info_bar, expander, search_box) =
-            mount_parts().inspect_err(|_| {
-                // SAFETY: The failed control mount belongs to this thread.
-                unsafe { DestroyWindow(handle) };
-            })?;
+        let (picture, shader, grid, search_box) = mount_parts().inspect_err(|_| {
+            // SAFETY: The failed control mount belongs to this thread.
+            unsafe { DestroyWindow(handle) };
+        })?;
         let mut view = Self {
             handle,
             parent: window,
@@ -708,11 +651,7 @@ impl View {
             kind,
             styled: None,
             label_style: None,
-            font_role: if kind == Control::Badge {
-                FontRole::Caption
-            } else {
-                FontRole::Body
-            },
+            font_role: FontRole::Body,
             typeface: None,
             packaged_font: None,
             label_font: initial_font,
@@ -731,14 +670,10 @@ impl View {
             tab_owner: None,
             combo_position: None,
             list_view,
-            progress: ProgressBar::default(),
             slider: Slider::default(),
-            range_slider,
             input_attached: false,
             grid,
             toolbar,
-            info_bar,
-            expander,
             search_box,
             button_icon: ButtonIcon::default(),
             colors: None,
@@ -793,15 +728,8 @@ impl View {
 
     /// Hide the control and the windows that go with it: collect the
     /// control's own windows for one `native::hide`, which erases nothing
-    /// inside the sync. An info bar, expander or search box hides its own
-    /// extra windows.
+    /// inside the sync. A search box hides its own extra windows.
     fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
-        if let Some(bar) = &self.info_bar {
-            bar.hidden_parts(hidden);
-        }
-        if let Some(expander) = &self.expander {
-            expander.hidden_parts(hidden);
-        }
         if let Some(search) = &self.search_box {
             search.hidden_parts(hidden);
         }
@@ -825,12 +753,6 @@ impl View {
     }
 
     fn label_title(&self) -> Cow<'_, str> {
-        if self.progress.steady() {
-            if self.props.label.is_empty() {
-                return Cow::Borrowed("Busy");
-            }
-            return Cow::Owned(format!("{} (busy)", self.props.label));
-        }
         Cow::Borrowed(&self.props.label)
     }
 
@@ -943,7 +865,7 @@ impl View {
                         set_text(self.handle, &desired.caption);
                     }
                 }
-            } else if self.kind != Control::InfoBar {
+            } else {
                 set_text(self.handle, &desired.caption);
             }
         }
@@ -966,10 +888,7 @@ impl View {
             } else if self.props.label != desired.label {
                 NativeName::annotate(self.handle, &desired.label, &mut self.native_name);
             }
-            if !desired.hide_label
-                && self.label.is_null()
-                && (!desired.label.is_empty() || self.kind == Control::ProgressBar)
-            {
+            if !desired.hide_label && self.label.is_null() && !desired.label.is_empty() {
                 self.label = child(window, font, 0, w!("STATIC"), SS_LEFT | SS_NOPREFIX)?;
             }
         }
@@ -1112,8 +1031,6 @@ impl Drop for View {
         drop(self.grid.take());
         drop(self.scroll_view.take());
         drop(self.split_pane.take());
-        drop(self.info_bar.take());
-        drop(self.expander.take());
         drop(self.search_box.take());
         // SAFETY: Children are owned by this surface and were created on
         // this thread. DestroyWindow also tolerates an already closed HWND.
@@ -1195,8 +1112,6 @@ pub(crate) struct Surface {
     combo_views: BTreeSet<Key>,
     /// Mounted buttons marked `window-default`, for O(1) lookup and uniqueness checks.
     default_buttons: BTreeSet<Key>,
-    /// Mounted expanders, for z-ordering their lower body card backdrop cleanly.
-    expander_views: BTreeSet<Key>,
     /// Lightweight per-window native tooltip host.
     tooltips: TooltipHost,
     /// Active OLE `IDropTarget` registration for live drag-over highlights.
@@ -1280,7 +1195,6 @@ impl Surface {
             grid_views: BTreeSet::new(),
             combo_views: BTreeSet::new(),
             default_buttons: BTreeSet::new(),
-            expander_views: BTreeSet::new(),
             tooltips,
             ole_drop: None,
             scroll_position: 0,
@@ -1574,17 +1488,6 @@ impl Surface {
             .find_map(|view| view.toolbar.as_ref()?.tooltip(command_id))
     }
 
-    pub(crate) fn info_bar_button(&self, key: Key, hwnd: HWND) -> Option<&'static str> {
-        let bar = self.views.get(&key)?.info_bar.as_ref()?;
-        if bar.is_action(hwnd) {
-            Some("click")
-        } else if bar.is_dismiss(hwnd) {
-            Some("dismiss")
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn is_search_clear(&self, key: Key, hwnd: HWND) -> bool {
         self.views
             .get(&key)
@@ -1621,14 +1524,6 @@ impl Surface {
             SetFocus(view.handle);
         }
         true
-    }
-
-    pub(crate) fn expander_expanded(&self, key: Key) -> Option<bool> {
-        self.views
-            .get(&key)?
-            .expander
-            .as_ref()
-            .map(|expander| expander.expanded)
     }
 
     /// Compute the screen anchor directly beneath a `Ui.menu_button` and whether
@@ -1728,17 +1623,6 @@ impl Surface {
     #[cfg(test)]
     pub(crate) fn tooltips(&self) -> &TooltipHost {
         &self.tooltips
-    }
-
-    #[cfg(test)]
-    pub(crate) fn info_bar_handles(&self, key: Key) -> Option<(Option<HWND>, Option<HWND>)> {
-        let bar = self.views.get(&key)?.info_bar.as_ref()?;
-        Some((bar.action, bar.dismiss))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expander_body_handle(&self, key: Key) -> Option<HWND> {
-        Some(self.views.get(&key)?.expander.as_ref()?.body_bg)
     }
 
     #[cfg(test)]
@@ -1874,14 +1758,6 @@ impl Surface {
         view.slider.change(view.handle)
     }
 
-    pub(crate) fn range_slider_change(&self, key: Key) -> Option<(i32, i32)> {
-        let view = self
-            .views
-            .get(&key)
-            .filter(|view| view.kind == Control::RangeSlider)?;
-        view.range_slider.as_ref()?.change()
-    }
-
     pub(crate) fn report(&self, key: Key) -> Option<(HWND, &ListView)> {
         let view = self.views.get(&key)?;
         Some((view.handle, view.list_view.as_ref()?))
@@ -1994,11 +1870,6 @@ impl Surface {
             kind if kind.is_choice() => view.choices.restore(view.handle, kind),
             Control::TreeView => view.tree.restore(view.handle)?,
             Control::Slider => view.slider.restore(view.handle),
-            Control::RangeSlider => {
-                if let Some(rs) = &view.range_slider {
-                    rs.restore();
-                }
-            }
             _ => {}
         }
         Ok(())
@@ -2143,11 +2014,6 @@ impl Surface {
             .as_ref()
             .map_or_else(|| fonts.get(FontRole::Body), AppFonts::body);
         let icon_16 = fonts.icon(16);
-        let strong_font = fonts.body_strong();
-        let caption_font = ui_fonts
-            .as_ref()
-            .and_then(|app| app.get(FontRole::Caption))
-            .map_or_else(|| fonts.get(FontRole::Caption), PackagedFont::handle);
         for (&key, view) in &mut self.views {
             if view.kind == Control::Text {
                 let caption = view.props.caption.clone();
@@ -2161,13 +2027,8 @@ impl Surface {
             } else if view.kind == Control::Icon {
                 let icon_font = fonts.icon(view.props.icon_size).unwrap_or(null_mut());
                 view.set_text_font(icon_font);
-            } else if view.kind == Control::Badge {
-                view.set_text_font(caption_font);
             } else {
                 view.font(font);
-            }
-            if let Some(bar) = &mut view.info_bar {
-                bar.set_fonts(font, strong_font);
             }
             if let Some(grid) = &view.grid {
                 grid.font(font);
@@ -2248,15 +2109,6 @@ impl Surface {
     ) -> Result<()> {
         let old = self.preferences;
         self.preferences = preferences;
-        if old.animations != preferences.animations {
-            for view in self
-                .views
-                .values_mut()
-                .filter(|view| view.kind == Control::ProgressBar)
-            {
-                view.progress.motion(view.handle, preferences.animations);
-            }
-        }
         if old.text_scale != preferences.text_scale {
             self.dpi_changed(tree)
         } else {
@@ -2282,6 +2134,16 @@ impl Surface {
         &self.appearance
     }
 
+    /// Snapshot effective `SystemFacts` for this surface's palette, display
+    /// preferences, and DPI.
+    pub(crate) fn system_facts(&self) -> crate::scene::system_facts::SystemFacts {
+        crate::scene::system_facts::SystemFacts::from_surface(
+            &self.palette,
+            self.preferences,
+            self.dpi,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn set_assets(&mut self, assets: PathBuf) {
         self.assets = assets;
@@ -2298,7 +2160,6 @@ impl Surface {
         self.grid_views.clear();
         self.combo_views.clear();
         self.default_buttons.clear();
-        self.expander_views.clear();
         self.status = None;
     }
 }
