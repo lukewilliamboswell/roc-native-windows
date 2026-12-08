@@ -1,0 +1,26 @@
+[package]
+name = "cmd-fixtures"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Programs the Cmd tests start, which echo, pace, read and spawn exactly as the tests expect"
+
+# Its own workspace: the fixtures are built for both architectures by
+# scripts/build.roc and on demand by the host's tests, never with the host.
+[workspace]
+
+[[bin]]
+name = "echo-args"
+path = "src/bin/echo-args.rs"
+
+[[bin]]
+name = "paced"
+path = "src/bin/paced.rs"
+
+[[bin]]
+name = "read-stdin"
+path = "src/bin/read-stdin.rs"
+
+[[bin]]
+name = "spawn-child"
+path = "src/bin/spawn-child.rs"

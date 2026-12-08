@@ -7,9 +7,11 @@
 //! port (`PostQueuedCompletionStatus`) so the thread recomputes its
 //! timeout. When a deadline is due, the thread fires the registration's
 //! latch; if the job had already parked, it tells the job's waker, which
-//! hands the job back to the scheduler. Completions of overlapped I/O will
-//! arrive on the same port (TCP is a later workstream); today the port
-//! carries only the doorbell.
+//! hands the job back to the scheduler. Completions of overlapped I/O
+//! arrive on the same port as [`IoOp`]s: an operation owns its
+//! `OVERLAPPED` and buffer on the host heap until its completion is
+//! dequeued, and the reactor hands it back to its [`IoTarget`]. `Cmd`'s
+//! named pipes and process exits use it.
 //!
 //! The thread never touches a job's memory: a latch is shared through an
 //! `Arc`, and a stale or stopped registration's fire is harmless.
@@ -32,9 +34,11 @@ use std::collections::HashMap;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, RtlNtStatusToDosError,
+};
 use windows_sys::Win32::System::IO::{
-    CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED_ENTRY,
+    CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_ENTRY,
     PostQueuedCompletionStatus,
 };
 use windows_sys::Win32::System::Threading::{
@@ -49,6 +53,9 @@ const KEY_DEADLINE_CHANGED: usize = 1;
 const KEY_TIMER: usize = 2;
 /// `TIMER_ALL_ACCESS`.
 const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+/// Completion key of an overlapped operation: its `OVERLAPPED` is the
+/// first field of an [`IoOp`].
+const KEY_IO: usize = 3;
 /// Completions taken per `GetQueuedCompletionStatusEx` (batched, W4).
 const BATCH: usize = 64;
 
@@ -266,6 +273,24 @@ impl Reactor {
             }
             // Doorbells and timer packets carry nothing: the timeout is
             // recomputed below.
+            // Operations go back to their targets outside every lock.
+            for packet in &packets[..taken as usize] {
+                if packet.lpCompletionKey == KEY_IO && !packet.lpOverlapped.is_null() {
+                    // SAFETY: Only `IoOp::into_raw` hands the kernel or a
+                    // post an `OVERLAPPED` keyed `KEY_IO`, and its packet is
+                    // dequeued exactly once.
+                    let op = unsafe { IoOp::from_raw(packet.lpOverlapped) };
+                    let status = op.overlapped.Internal as NTSTATUS;
+                    let outcome = if status == 0 {
+                        Ok(packet.dwNumberOfBytesTransferred as usize)
+                    } else {
+                        // SAFETY: A pure conversion of a status code.
+                        Err(unsafe { RtlNtStatusToDosError(status) })
+                    };
+                    let target = Arc::clone(&op.target);
+                    target.completed(op, outcome);
+                }
+            }
             {
                 let mut state = self.lock();
                 for due in state.heap.pop_due(now()) {
@@ -286,5 +311,97 @@ impl Reactor {
                 }
             }
         }
+    }
+}
+
+/// What an overlapped operation's completion reaches.
+pub(crate) trait IoTarget: Send + Sync {
+    /// The operation completed, on the reactor thread: `Ok` with the bytes
+    /// it transferred, or `Err` with the Windows error. The kernel no
+    /// longer touches `op`.
+    fn completed(self: Arc<Self>, op: Box<IoOp>, outcome: Result<usize, u32>);
+}
+
+/// One overlapped operation in flight. It owns its `OVERLAPPED` and its
+/// buffer on the host heap, never in a job's arena or on a fiber stack,
+/// and a reference on its target, from the moment it is handed to the
+/// kernel until its completion is dequeued (`host_reactor::ops`). A
+/// cancelled or closed operation still completes, so its memory is freed
+/// only then.
+#[repr(C)]
+pub(crate) struct IoOp {
+    /// First, so the packet's `OVERLAPPED` pointer is the op's.
+    overlapped: OVERLAPPED,
+    /// What the operation is, for its target.
+    pub(crate) tag: u32,
+    /// The bytes the kernel reads into or writes from.
+    pub(crate) buffer: Vec<u8>,
+    target: Arc<dyn IoTarget>,
+}
+
+impl IoOp {
+    pub(crate) fn new(tag: u32, buffer: Vec<u8>, target: Arc<dyn IoTarget>) -> Box<Self> {
+        Box::new(IoOp {
+            overlapped: OVERLAPPED::default(),
+            tag,
+            buffer,
+            target,
+        })
+    }
+
+    /// Hand the operation to the kernel (or to [`Reactor::post`]): the
+    /// pointer to pass as the call's `OVERLAPPED`. Ownership passes to the
+    /// completion packet; if the call fails at once with no packet to come,
+    /// take it back with [`IoOp::from_raw`].
+    pub(crate) fn into_raw(self: Box<Self>) -> *mut OVERLAPPED {
+        Box::into_raw(self).cast()
+    }
+
+    /// The buffer of an operation handed out with [`IoOp::into_raw`].
+    ///
+    /// # Safety
+    /// `ptr` came from `into_raw` and its packet has not been dequeued.
+    pub(crate) unsafe fn buffer_of(ptr: *mut OVERLAPPED) -> *mut u8 {
+        // SAFETY: Per the contract, `ptr` is a live `IoOp`.
+        unsafe { (*ptr.cast::<IoOp>()).buffer.as_mut_ptr() }
+    }
+
+    /// Take back an operation handed out with [`IoOp::into_raw`].
+    ///
+    /// # Safety
+    /// `ptr` came from `into_raw`, and no packet for it will be dequeued:
+    /// either the call that took it failed at once, or this is the reactor
+    /// dequeuing its one packet.
+    pub(crate) unsafe fn from_raw(ptr: *mut OVERLAPPED) -> Box<Self> {
+        // SAFETY: Per the contract.
+        unsafe { Box::from_raw(ptr.cast::<IoOp>()) }
+    }
+}
+
+impl Reactor {
+    /// Deliver the completions of overlapped calls on `handle` to their
+    /// [`IoOp`]s. `handle` must be opened for overlapped I/O and stay open
+    /// while any of its operations is in flight. Answers the Windows error.
+    pub(crate) fn associate(&self, handle: HANDLE) -> Result<(), u32> {
+        // SAFETY: Associating a caller-owned overlapped handle with our
+        // port; the port outlives the process's handles.
+        let port = unsafe { CreateIoCompletionPort(handle, self.port, KEY_IO, 0) };
+        if port.is_null() {
+            // SAFETY: Reads this thread's last error.
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Complete `op` with `bytes` transferred, from any thread: the bridge
+    /// for completions that do not come from the kernel, such as a process
+    /// exit seen by a thread-pool wait.
+    pub(crate) fn post(&self, op: Box<IoOp>, bytes: u32) {
+        let ptr = op.into_raw();
+        // SAFETY: Posting an op we own to our own port; the reactor takes
+        // it back when it dequeues the packet.
+        let ok = unsafe { PostQueuedCompletionStatus(self.port, bytes, KEY_IO, ptr) };
+        assert!(ok != 0, "PostQueuedCompletionStatus failed");
     }
 }

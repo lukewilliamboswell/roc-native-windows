@@ -450,9 +450,31 @@ impl JobRun {
         Ok(tokens)
     }
 
+    /// Who owns the slots this attempt mints: a kind of another feature
+    /// (a process) mints with it and records the slot with [`Self::minted`].
+    pub(super) fn owner(&self) -> Owner {
+        self.owner
+    }
+
+    /// Record a slot of another kind this attempt minted, so a stop retires
+    /// it with the attempt's own.
+    pub(super) fn minted(&mut self, token: Token) {
+        self.ledger.minted(token.slot_ref());
+    }
+
+    /// The path of a file this attempt holds, for `Cmd.arg_file`. `None`
+    /// for a builder, a file a job built (it lives in temporary storage and
+    /// has no path of its own), or a token that names no file here.
+    pub(super) fn file_path(&self, token: u64) -> Option<std::path::PathBuf> {
+        match self.handles.get(&token) {
+            Some(Resource::File(entry)) => entry.path.clone(),
+            _ => None,
+        }
+    }
+
     /// Whether `owner` may use a handle of this attempt: its own, or its
     /// request's.
-    fn may_use(&self, token: u64, owner: Owner) -> bool {
+    pub(super) fn may_use(&self, token: u64, owner: Owner) -> bool {
         owner == self.owner
             || matches!(self.handles.get(&token), Some(Resource::Held(key)) if owner == Owner::Request(*key))
     }

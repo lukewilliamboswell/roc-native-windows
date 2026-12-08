@@ -2657,6 +2657,25 @@ pub(crate) fn wait_register() -> Result<WaitRegistration, WaitRegister> {
     })
 }
 
+/// Mark the active job's run (D7) without waiting: it has touched the
+/// outside world and is never re-run, as if it had called the wait
+/// primitive. `Cmd.spawn!` marks before it starts a process, which waits on
+/// nothing until the job reads or waits. Outside a job it does nothing.
+/// Called inside a host call.
+pub(crate) fn mark_active_run() {
+    let ptr = ACTIVE_JOB.get();
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` is the active job's `RunPart` on this fiber.
+    let run = unsafe { &mut *ptr };
+    if !run.marked {
+        run.marked = true;
+        let gate = Arc::clone(&run.gate);
+        gate.mark_run(run.job_id);
+    }
+}
+
 static NEXT_ATTEMPT_KEY: AtomicU64 = AtomicU64::new(1);
 
 /// A registration's waker side: give it to whatever will fire the latch.
