@@ -21,6 +21,7 @@
 pub mod bytes;
 pub mod codes;
 pub mod fixture;
+pub mod inputs;
 pub mod net;
 pub mod process;
 pub mod transcript;
