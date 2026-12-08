@@ -510,6 +510,72 @@ worker and only the current effect can deliver a response. Regional
 facts, timestamps, and bytes stay in the app until it chooses to share
 them. Clipboard export is a separate user action.
 
+[#streaming-tasks]
+== Stream updates from a worker task
+
+A worker task answers once. When a job has something to show before it
+ends, such as progress, lines as they are read, or the newest reading of
+something it polls, make it a streaming task with `Worker.stream`. Its
+`run!` answers a builtin `Stream` of updates instead of one output:
+
+[source,roc]
+----
+ticks : Worker.StreamTask(U64, U64, Str)
+ticks = Worker.stream({
+	name: "example.org/clock/ticks",
+	run!: |wanted| {
+		if (wanted == 0) {
+			return Err("no ticks asked for")
+		}
+		paced = Stream.custom(0.U64, Ok(wanted), |n| if (n >= wanted) Err(NoMore) else {
+			_ = System.sleep!(100)
+			Ok((n + 1, n + 1))
+		})
+		Ok(paced.map(|n| checked(n)))
+	},
+})
+----
+
+Register it with `ticks.registration()` in `with_workers`, as for a task.
+The job pulls the stream one item at a time and sends each update to the
+page as it comes. The page sees every update as its own turn, in order,
+and then the end. There is one error type: `run!` answering `Err(error)`
+means the stream never started, and an item that is `Err(error)` ends it
+part way, after the updates before it. Updates, like inputs, are
+`Wire.Sendable`, but they carry bytes only: an update that holds a file
+is a contract error in the job.
+
+Write `Stream.map` with a lambda, `.map(|n| checked(n))`, not
+`.map(checked)`. `Stream.map` takes an effectful function, and a named
+pure function where an effectful one is expected is a type error. A pure
+lambda is accepted.
+
+Show a stream with `Worker.stream_resource(task, input, body)`, or
+`stream_resource_when` for an input that is `Run(value)` or `Skip`. The
+body gets a signal of a record: `latest` is the newest update
+(`Err(NoUpdate)` before the first), `updates` counts them, and `state` is
+`Unasked`, `Open`, `Ended`, `NotStarted(error)`, `Failed(error)`, or one
+of the platform's reasons, such as `Timeout`. The newest update stays
+after the stream ends or fails:
+
+[source,roc]
+----
+Worker.stream_resource_when(
+	ticks,
+	cells.asked.signal().map(|asked| if (asked) Run(3) else Skip),
+	|stream| Ui.text(stream.map(|s| "${s.updates.to_str()} ticks")),
+)
+----
+
+Disposing the site stops the job, and a new input stops the old stream
+and starts one for the new value. Each open stream holds one slot of the
+in-flight bound until it ends. If the page falls behind, the host keeps
+up to eight updates (or 4 MiB) the page has not read, and then the job
+waits in its next update without holding a worker thread. A task that
+says `keep: Latest` keeps only the newest unread update instead: its job
+never waits, and a page that falls behind skips to the newest. A stream
+has no timeout unless its props give one.
+
 [#packaged-assets]
 [#run-programs]
 == Run other programs

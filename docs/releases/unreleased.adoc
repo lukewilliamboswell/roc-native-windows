@@ -70,6 +70,23 @@ ends, and when the app closes, together with every program it started.
 See "Run other programs" in the app guide, which also explains when a
 program that is read through only one stream can stall.
 
+== Streaming worker tasks
+
+* `Worker.stream({ name, run! })` makes a streaming task: `run!` answers
+`Try(Stream(Try(update, error)), error)`, and the job sends each update
+to the page as it comes. Every update is its own turn, in order, before
+the end. `run!` answering `Err` means the stream never started; an item
+that is `Err` ends it part way. Updates carry bytes only, no files.
+* `Worker.stream_resource` and `stream_resource_when` show a stream: the
+newest update, how many came, and whether it is open, ended, never
+started or failed. Disposing the site stops the job.
+* The host keeps up to eight unread updates (or 4 MiB), and then the job
+waits without holding a worker thread. `keep: Latest` keeps only the
+newest unread update, and the job never waits.
+* Write `Stream.map` with a lambda, `.map(|x| f(x))`: a named pure
+function is a type error there. See "Stream updates from a worker task"
+in the app guide.
+
 == Simulated connections and processes in specs
 
 * Specs accept `(tcp-fixture "host" PORT "path")`,
