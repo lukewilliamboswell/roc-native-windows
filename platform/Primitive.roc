@@ -223,18 +223,39 @@ Primitive := [].{
 		is_eq : _
 	}
 
+	## Finite float parsing error for event wire payloads.
+	FloatError : [InvalidFloat(Str), NonFinite(Str)]
+
+	## Coordinate field within a [PointerEvent] wire payload.
+	PointerField : [XFrac, YFrac, XDip, YDip]
+
+	## Decoding error for `pointer-down` / `pointer-move` / `pointer-up` payloads.
+	PointerDecodeError : [WrongFieldCount(U64), InvalidCoord(PointerField, FloatError), InvalidButton(Str)]
+
+	## Decoding error for `key-down` payloads.
+	KeyDecodeError : [InvalidFormat(Str), EmptyKey, UnknownModifier(Str)]
+
+	## Decoding error for `a11y-action` payloads.
+	A11yActionDecodeError : [UnknownAction(Str), InvalidSetValue(FloatError)]
+
+	## Numeric field within a [ScrollEvent] wire payload.
+	ScrollField : [X, Y, ViewW, ViewH, ContentW, ContentH]
+
+	## Decoding error for `scroll` payloads.
+	ScrollDecodeError : [WrongFieldCount(U64), InvalidField(ScrollField, FloatError)]
+
 	## Input attributes and event listeners shared by interactive primitives.
 	Input(ctx) := {
 		focusable : Signal(ctx, Bool) ?? Engine.const(Bool.False),
 		capture_pointer : CapturePointer ?? NoCapture,
 		on_click : [NoHandler, OnClick(HandlerOf(ctx, Engine.Click)), OnClickRaw(Handler(ctx))] ?? NoHandler,
-		on_pointer_down : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, Str)))] ?? NoHandler,
-		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, Str)))] ?? NoHandler,
-		on_pointer_up : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, Str)))] ?? NoHandler,
+		on_pointer_down : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
+		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
+		on_pointer_up : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
 		on_hover_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
-		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, Str)))] ?? NoHandler,
-		on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(A11yActionEvent, Str)))] ?? NoHandler,
+		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(A11yActionEvent, A11yActionDecodeError)))] ?? NoHandler,
 	}
 
 	## Helper for uniform four-edge padding/border values.
@@ -309,7 +330,7 @@ Primitive := [].{
 		layout : Signal(ctx, Layout) ?? Engine.const({}),
 		paint : Signal(ctx, Paint) ?? Engine.const({}),
 		a11y : Signal(ctx, A11y) ?? Engine.const({}),
-		on_scroll : [NoHandler, Handle(HandlerOf(ctx, Try(ScrollEvent, Str)))] ?? NoHandler,
+		on_scroll : [NoHandler, Handle(HandlerOf(ctx, Try(ScrollEvent, ScrollDecodeError)))] ?? NoHandler,
 	}
 
 	## Emit a `prim-scroll` scrollable viewport element.
@@ -553,40 +574,42 @@ Primitive := [].{
 	# --- Event payload decoders ---
 
 	## Decode `x_frac,y_frac,x_dip,y_dip,button` into a [PointerEvent].
-	decode_pointer : Str -> Try(PointerEvent, Str)
-	decode_pointer = |payload|
-		match payload.split_on(",") {
+	decode_pointer : Str -> Try(PointerEvent, PointerDecodeError)
+	decode_pointer = |payload| {
+		parts = payload.split_on(",")
+		match parts {
 			[xf_s, yf_s, xd_s, yd_s, btn_s] => {
-				x_frac = parse_finite_f64(xf_s, "x_frac")?
-				y_frac = parse_finite_f64(yf_s, "y_frac")?
-				x_dip = parse_finite_f64(xd_s, "x_dip")?
-				y_dip = parse_finite_f64(yd_s, "y_dip")?
-				button = U8.from_str(btn_s) ? |_| "invalid pointer button \"${btn_s}\""
+				x_frac = parse_finite_f64(xf_s) ? |err| InvalidCoord(XFrac, err)
+				y_frac = parse_finite_f64(yf_s) ? |err| InvalidCoord(YFrac, err)
+				x_dip = parse_finite_f64(xd_s) ? |err| InvalidCoord(XDip, err)
+				y_dip = parse_finite_f64(yd_s) ? |err| InvalidCoord(YDip, err)
+				button = U8.from_str(btn_s) ? |_| InvalidButton(btn_s)
 				Ok(PointerEvent.{ x_frac, y_frac, x_dip, y_dip, button })
 			}
-			_ => Err("pointer payload requires 5 comma-separated fields: \"${payload}\"")
+			_ => Err(WrongFieldCount(parts.len()))
 		}
+	}
 
 	## Decode `<key>|<mods>` into a [KeyEvent].
-	decode_key : Str -> Try(KeyEvent, Str)
+	decode_key : Str -> Try(KeyEvent, KeyDecodeError)
 	decode_key = |payload| {
 		(key, mods_part) = if payload.starts_with("||") {
 			("|", payload.drop_prefix("||"))
 		} else {
 			match payload.split_on("|") {
 				[k, m] => (k, m)
-				_ => return Err("key-down payload requires '<key>|<mods>': \"${payload}\"")
+				_ => return Err(InvalidFormat(payload))
 			}
 		}
 		if key.is_empty() {
-			return Err("key-down payload key must not be empty")
+			return Err(EmptyKey)
 		}
-		mods = parse_key_mods(mods_part)?
+		mods = parse_key_mods(mods_part) ? |UnknownModifier(token)| UnknownModifier(token)
 		Ok(KeyEvent.{ key, mods })
 	}
 
 	## Decode `click` | `increment` | `decrement` | `set-value:<f64>` into an [A11yActionEvent].
-	decode_a11y_action : Str -> Try(A11yActionEvent, Str)
+	decode_a11y_action : Str -> Try(A11yActionEvent, A11yActionDecodeError)
 	decode_a11y_action = |payload|
 		if payload == "click" {
 			Ok(Click)
@@ -596,43 +619,45 @@ Primitive := [].{
 			Ok(Decrement)
 		} else if payload.starts_with("set-value:") {
 			raw = payload.drop_prefix("set-value:")
-			val = parse_finite_f64(raw, "set-value")?
+			val = parse_finite_f64(raw) ? |err| InvalidSetValue(err)
 			Ok(SetValue(val))
 		} else {
-			Err("unknown a11y-action \"${payload}\"")
+			Err(UnknownAction(payload))
 		}
 
 	## Decode `x,y,view_w,view_h,content_w,content_h` into a [ScrollEvent].
-	decode_scroll : Str -> Try(ScrollEvent, Str)
-	decode_scroll = |payload|
-		match payload.split_on(",") {
+	decode_scroll : Str -> Try(ScrollEvent, ScrollDecodeError)
+	decode_scroll = |payload| {
+		parts = payload.split_on(",")
+		match parts {
 			[x_s, y_s, vw_s, vh_s, cw_s, ch_s] => {
-				x = parse_finite_f64(x_s, "x")?
-				y = parse_finite_f64(y_s, "y")?
-				view_w = parse_finite_f64(vw_s, "view_w")?
-				view_h = parse_finite_f64(vh_s, "view_h")?
-				content_w = parse_finite_f64(cw_s, "content_w")?
-				content_h = parse_finite_f64(ch_s, "content_h")?
+				x = parse_finite_f64(x_s) ? |err| InvalidField(X, err)
+				y = parse_finite_f64(y_s) ? |err| InvalidField(Y, err)
+				view_w = parse_finite_f64(vw_s) ? |err| InvalidField(ViewW, err)
+				view_h = parse_finite_f64(vh_s) ? |err| InvalidField(ViewH, err)
+				content_w = parse_finite_f64(cw_s) ? |err| InvalidField(ContentW, err)
+				content_h = parse_finite_f64(ch_s) ? |err| InvalidField(ContentH, err)
 				Ok(ScrollEvent.{ x, y, view_w, view_h, content_w, content_h })
 			}
-			_ => Err("scroll payload requires 6 comma-separated fields: \"${payload}\"")
+			_ => Err(WrongFieldCount(parts.len()))
 		}
+	}
 }
 
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
 
-parse_finite_f64 : Str, Str -> Try(F64, Str)
-parse_finite_f64 = |text, field| {
-	value = F64.from_str(text) ? |_| "invalid ${field} float \"${text}\""
+parse_finite_f64 : Str -> Try(F64, Primitive.FloatError)
+parse_finite_f64 = |text| {
+	value = F64.from_str(text) ? |_| InvalidFloat(text)
 	# NaN fails `value == value`; infinities fail bounded magnitude check.
 	if !(value == value and value >= -1.0e300 and value <= 1.0e300) {
-		return Err("non-finite ${field} value \"${text}\"")
+		return Err(NonFinite(text))
 	}
 	Ok(value)
 }
 
-parse_key_mods : Str -> Try(Primitive.KeyMods, Str)
+parse_key_mods : Str -> Try(Primitive.KeyMods, [UnknownModifier(Str)])
 parse_key_mods = |raw| {
 	if raw.is_empty() {
 		return Ok(Primitive.KeyMods.{})
@@ -653,7 +678,7 @@ parse_key_mods = |raw| {
 		} else if token == "meta" or token == "Meta" or token == "META" or token == "win" or token == "Win" {
 			$meta = Bool.True
 		} else {
-			return Err("unknown key modifier \"${token}\"")
+			return Err(UnknownModifier(token))
 		}
 	}
 	Ok(Primitive.KeyMods.{ ctrl: $ctrl, alt: $alt, shift: $shift, meta: $meta })

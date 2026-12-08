@@ -40,21 +40,49 @@ SystemFacts := {
 	rgba : U8, U8, U8, U8 -> Rgba
 	rgba = |r, g, b, a| Rgba.{ r, g, b, a }
 
+	## Hex byte decoding error.
+	HexError : [TruncatedHex, InvalidHexDigit(U8)]
+
+	## `#RRGGBBAA` color parsing error.
+	RgbaError : [InvalidFormat(Str), InvalidHex(HexError)]
+
+	## Percent-unescaping error for a wire text field.
+	UnescapeError : [TruncatedEscape, InvalidEscapeHex(HexError), NulByte, InvalidUtf8]
+
+	## Color slot within a Windows High Contrast palette.
+	PaletteSlot : [Window, Surface, Text, Accent, Disabled, Border]
+
+	## High Contrast wire field decoding error.
+	HighContrastError : [InvalidFormat(Str), WrongColorCount(U64), InvalidColor(PaletteSlot, RgbaError)]
+
+	## Wire decoding error for [SystemFacts].
+	DecodeError : [
+		WrongFieldCount(U64),
+		UnknownScheme(Str),
+		InvalidHighContrast(HighContrastError),
+		InvalidAccent(RgbaError),
+		InvalidDpiScale(Str),
+		DpiScaleOutOfRange(Str),
+		InvalidReducedMotion(Str),
+		InvalidUiFont(UnescapeError),
+		EmptyUiFont,
+	]
+
 	## Format an [Rgba] color as uppercase `#RRGGBBAA`.
 	format_rgba : Rgba -> Str
 	format_rgba = |color| "#${hex_byte(color.r)}${hex_byte(color.g)}${hex_byte(color.b)}${hex_byte(color.a)}"
 
 	## Parse `#RRGGBBAA` (case-insensitive) into an [Rgba].
-	parse_rgba : Str -> Try(Rgba, Str)
+	parse_rgba : Str -> Try(Rgba, RgbaError)
 	parse_rgba = |text| {
 		bytes = text.to_utf8()
 		if bytes.len() != 9 or (bytes.get(0) ?? 0) != '#' {
-			return Err("expected #RRGGBBAA color, got \"${text}\"")
+			return Err(InvalidFormat(text))
 		}
-		r = hex_pair(bytes, 1)?
-		g = hex_pair(bytes, 3)?
-		b = hex_pair(bytes, 5)?
-		a = hex_pair(bytes, 7)?
+		r = hex_pair(bytes, 1) ? |err| InvalidHex(err)
+		g = hex_pair(bytes, 3) ? |err| InvalidHex(err)
+		b = hex_pair(bytes, 5) ? |err| InvalidHex(err)
+		a = hex_pair(bytes, 7) ? |err| InvalidHex(err)
 		Ok(Rgba.{ r, g, b, a })
 	}
 
@@ -101,56 +129,59 @@ SystemFacts := {
 	}
 
 	## Decode the host wire format back into [SystemFacts].
-	decode : Str -> Try(SystemFacts, Str)
-	decode = |wire|
-		match wire.split_on(";") {
+	decode : Str -> Try(SystemFacts, DecodeError)
+	decode = |wire| {
+		parts = wire.split_on(";")
+		match parts {
 			[scheme_part, hc_part, accent_part, dpi_part, motion_part, font_part] => {
 				scheme = match scheme_part {
 					"light" => Light
 					"dark" => Dark
-					_ => return Err("unknown system scheme \"${scheme_part}\"")
+					_ => return Err(UnknownScheme(scheme_part))
 				}
-				high_contrast = decode_high_contrast(hc_part)?
-				accent = parse_rgba(accent_part)?
-				dpi_scale = F32.from_str(dpi_part) ? |_| "invalid dpi_scale \"${dpi_part}\""
+				high_contrast = decode_high_contrast(hc_part) ? |err| InvalidHighContrast(err)
+				accent = parse_rgba(accent_part) ? |err| InvalidAccent(err)
+				dpi_scale = F32.from_str(dpi_part) ? |_| InvalidDpiScale(dpi_part)
 				if !(dpi_scale > 0.0 and dpi_scale <= 16.0) {
-					return Err("dpi_scale out of range: \"${dpi_part}\"")
+					return Err(DpiScaleOutOfRange(dpi_part))
 				}
 				reduced_motion = match motion_part {
 					"true" => Bool.True
 					"false" => Bool.False
-					_ => return Err("invalid reduced_motion flag \"${motion_part}\"")
+					_ => return Err(InvalidReducedMotion(motion_part))
 				}
-				ui_font = unescape_field(font_part)?
+				ui_font = unescape_field(font_part) ? |err| InvalidUiFont(err)
 				if ui_font.is_empty() {
-					return Err("ui_font must not be empty")
+					return Err(EmptyUiFont)
 				}
 				Ok(SystemFacts.{ scheme, high_contrast, accent, dpi_scale, reduced_motion, ui_font })
 			}
-			_ => Err("system facts require 6 semicolon-separated fields")
+			_ => Err(WrongFieldCount(parts.len()))
 		}
+	}
 }
 
-decode_high_contrast : Str -> Try([Off, HighContrast(SystemFacts.ContrastPalette)], Str)
+decode_high_contrast : Str -> Try([Off, HighContrast(SystemFacts.ContrastPalette)], SystemFacts.HighContrastError)
 decode_high_contrast = |part| {
 	if part == "off" {
 		return Ok(Off)
 	}
 	if !part.starts_with("on:") {
-		return Err("invalid high_contrast field \"${part}\"")
+		return Err(InvalidFormat(part))
 	}
 	body = part.drop_prefix("on:")
-	match body.split_on(",") {
+	colors = body.split_on(",")
+	match colors {
 		[win_s, surf_s, text_s, acc_s, dis_s, bdr_s] => {
-			window = SystemFacts.parse_rgba(win_s)?
-			surface = SystemFacts.parse_rgba(surf_s)?
-			text = SystemFacts.parse_rgba(text_s)?
-			accent = SystemFacts.parse_rgba(acc_s)?
-			disabled = SystemFacts.parse_rgba(dis_s)?
-			border = SystemFacts.parse_rgba(bdr_s)?
+			window = SystemFacts.parse_rgba(win_s) ? |err| InvalidColor(Window, err)
+			surface = SystemFacts.parse_rgba(surf_s) ? |err| InvalidColor(Surface, err)
+			text = SystemFacts.parse_rgba(text_s) ? |err| InvalidColor(Text, err)
+			accent = SystemFacts.parse_rgba(acc_s) ? |err| InvalidColor(Accent, err)
+			disabled = SystemFacts.parse_rgba(dis_s) ? |err| InvalidColor(Disabled, err)
+			border = SystemFacts.parse_rgba(bdr_s) ? |err| InvalidColor(Border, err)
 			Ok(HighContrast(SystemFacts.ContrastPalette.{ window, surface, text, accent, disabled, border }))
 		}
-		_ => Err("high_contrast palette requires 6 comma-separated #RRGGBBAA colors")
+		_ => Err(WrongColorCount(colors.len()))
 	}
 }
 
@@ -177,7 +208,7 @@ hex_nibble_char = |n| match n {
 hex_byte : U8 -> Str
 hex_byte = |value| "${hex_nibble_char(value.shr_zf_wrap(4))}${hex_nibble_char(value % 16)}"
 
-parse_hex_nibble : U8 -> Try(U8, Str)
+parse_hex_nibble : U8 -> Try(U8, [InvalidHexDigit(U8)])
 parse_hex_nibble = |byte|
 	if byte >= '0' and byte <= '9' {
 		Ok(byte - '0')
@@ -186,13 +217,15 @@ parse_hex_nibble = |byte|
 	} else if byte >= 'A' and byte <= 'F' {
 		Ok(byte - 'A' + 10)
 	} else {
-		Err("invalid hex digit")
+		Err(InvalidHexDigit(byte))
 	}
 
-hex_pair : List(U8), U64 -> Try(U8, Str)
+hex_pair : List(U8), U64 -> Try(U8, SystemFacts.HexError)
 hex_pair = |bytes, offset| {
-	hi = parse_hex_nibble(bytes.get(offset) ? |_| "truncated hex color")?
-	lo = parse_hex_nibble(bytes.get(offset + 1) ? |_| "truncated hex color")?
+	hi_byte = bytes.get(offset) ? |_| TruncatedHex
+	hi = parse_hex_nibble(hi_byte) ? |InvalidHexDigit(b)| InvalidHexDigit(b)
+	lo_byte = bytes.get(offset + 1) ? |_| TruncatedHex
+	lo = parse_hex_nibble(lo_byte) ? |InvalidHexDigit(b)| InvalidHexDigit(b)
 	Ok(hi * 16 + lo)
 }
 
@@ -204,7 +237,7 @@ escape_field = |text|
 		.replace_each("\r", "%0D")
 		.replace_each("\n", "%0A")
 
-unescape_field : Str -> Try(Str, Str)
+unescape_field : Str -> Try(Str, SystemFacts.UnescapeError)
 unescape_field = |text| {
 	bytes = text.to_utf8()
 	var $out = List.with_capacity(bytes.len())
@@ -213,11 +246,11 @@ unescape_field = |text| {
 		byte = bytes.get($idx) ?? 0
 		if byte == '%' {
 			if $idx + 2 >= bytes.len() {
-				return Err("truncated percent escape in system facts field")
+				return Err(TruncatedEscape)
 			}
-			decoded = hex_pair(bytes, $idx + 1)?
+			decoded = hex_pair(bytes, $idx + 1) ? |err| InvalidEscapeHex(err)
 			if decoded == 0 {
-				return Err("NUL byte not allowed in system facts field")
+				return Err(NulByte)
 			}
 			$out = $out.append(decoded)
 			$idx = $idx + 3
@@ -226,7 +259,7 @@ unescape_field = |text| {
 			$idx = $idx + 1
 		}
 	}
-	Str.from_utf8($out).map_err(|_| "invalid UTF-8 in system facts field")
+	Str.from_utf8($out).map_err(|_| InvalidUtf8)
 }
 
 ## Default light and dark system facts round-trip cleanly through encode and decode.
