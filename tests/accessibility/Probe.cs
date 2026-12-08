@@ -695,7 +695,7 @@ public static class RocWindowsAccessibility
 
     private sealed class LoopbackResponse : IDisposable
     {
-        // This endpoint is declared in the HTTP example's capabilities.
+        // The HTTP example grants this endpoint in Win.Features.http.
         private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 48393);
         private readonly Thread worker;
         public string Url { get; private set; }

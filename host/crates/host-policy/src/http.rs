@@ -1,35 +1,49 @@
-//! The published executable grants exact HTTP origins. The same parsed
-//! target is used for policy decisions and WinHTTP connection parameters.
+//! An app grants exact HTTP origins in `Win.Features.http({ origins })`.
+//! The same parsed target is used for policy decisions and WinHTTP
+//! connection parameters.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-const POLICY_VERSION: &str = "roc-windows-capabilities 1";
 const MAX_URL_BYTES: usize = 16 * 1024;
 
-#[derive(Clone, Default)]
+/// The most origins one grant may list.
+pub const MAX_ORIGINS: usize = 64;
+
+/// The exact origins an app may reach over HTTP. The default admits none.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Policy(Arc<BTreeSet<Origin>>);
 
 impl Policy {
-    pub fn parse(bytes: &[u8]) -> io::Result<Self> {
-        let text = std::str::from_utf8(bytes).map_err(|_| invalid("invalid capability UTF-8"))?;
-        let mut lines = text.split('\n');
-        if lines.next() != Some(POLICY_VERSION) {
-            return Err(invalid("unsupported embedded capability version"));
+    /// Validate and canonicalise the origins an app wrote. An origin is a
+    /// scheme, an ASCII DNS name or IPv4 address, and an optional port,
+    /// with nothing after it. Two origins that canonicalise to one are
+    /// refused, as is a list of more than [`MAX_ORIGINS`].
+    pub fn from_origins<S: AsRef<str>>(origins: &[S]) -> Result<Self, GrantError> {
+        if origins.len() > MAX_ORIGINS {
+            return Err(GrantError::TooMany(origins.len()));
         }
-        let mut origins = BTreeSet::new();
-        for line in lines {
-            let target = Target::parse(line)?;
-            if line != target.origin.absolute()
-                || origins.len() == 64
-                || !origins.insert(target.origin)
-            {
-                return Err(invalid("invalid or duplicate embedded HTTP origin"));
+        let mut canonical: BTreeSet<Origin> = BTreeSet::new();
+        for written in origins {
+            let written = written.as_ref();
+            let origin =
+                Origin::parse(written).map_err(|_| GrantError::NotAnOrigin(written.to_owned()))?;
+            if let Some(earlier) = canonical.get(&origin) {
+                return Err(GrantError::Repeated(earlier.absolute()));
             }
+            canonical.insert(origin);
         }
-        Ok(Self(Arc::new(origins)))
+        Ok(Self(Arc::new(canonical)))
+    }
+
+    /// Decode the grant `Win.Features.http` sends the host (a 32-bit
+    /// little-endian count, then each origin as a 32-bit length and its
+    /// UTF-8 bytes) and validate it as [`Policy::from_origins`] does.
+    pub fn from_grant(bytes: &[u8]) -> Result<Self, GrantError> {
+        Self::from_origins(&decode_origins(bytes).ok_or(GrantError::Malformed)?)
     }
 
     pub fn admits(&self, target: &Target) -> bool {
@@ -45,7 +59,18 @@ pub struct Origin {
 }
 
 impl Origin {
-    fn absolute(&self) -> String {
+    /// Parse an origin as written in a grant: `scheme://host` or
+    /// `scheme://host:port`, with no user, path, query or fragment.
+    pub fn parse(text: &str) -> io::Result<Self> {
+        let target = Target::parse(text)?;
+        match text.split_once("://") {
+            Some((_, rest)) if !rest.contains(['/', '?', '#']) => Ok(target.origin),
+            _ => Err(invalid("expected an origin with nothing after the port")),
+        }
+    }
+
+    /// The canonical form: lower case, with the port written out.
+    pub fn absolute(&self) -> String {
         let scheme = if self.secure { "https" } else { "http" };
         format!("{scheme}://{}:{}", self.host, self.port)
     }
@@ -125,6 +150,55 @@ fn valid_host(host: &str) -> bool {
         })
 }
 
+fn decode_origins(bytes: &[u8]) -> Option<Vec<String>> {
+    fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
+        let (head, tail) = bytes.split_at_checked(count)?;
+        *bytes = tail;
+        Some(head)
+    }
+    fn word(bytes: &mut &[u8]) -> Option<usize> {
+        let word: [u8; 4] = take(bytes, 4)?.try_into().ok()?;
+        usize::try_from(u32::from_le_bytes(word)).ok()
+    }
+    let mut rest = bytes;
+    let count = word(&mut rest)?;
+    let mut origins = Vec::with_capacity(count.min(MAX_ORIGINS + 1));
+    for _ in 0..count {
+        let len = word(&mut rest)?;
+        origins.push(String::from_utf8(take(&mut rest, len)?.to_vec()).ok()?);
+    }
+    rest.is_empty().then_some(origins)
+}
+
+/// Why an HTTP grant was refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GrantError {
+    /// The grant's bytes are not the encoding `Win.Features.http` sends.
+    Malformed,
+    /// More origins than [`MAX_ORIGINS`].
+    TooMany(usize),
+    /// This text is not an exact HTTP or HTTPS origin.
+    NotAnOrigin(String),
+    /// Two entries name this origin, perhaps written differently.
+    Repeated(String),
+}
+
+impl fmt::Display for GrantError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed => f.write_str("the platform sent a malformed HTTP grant"),
+            Self::TooMany(count) => {
+                write!(f, "it lists {count} origins; list at most {MAX_ORIGINS}")
+            }
+            Self::NotAnOrigin(text) => write!(
+                f,
+                "{text:?} is not an exact origin; write a scheme, an ASCII DNS name or IPv4 address, and an optional port, such as \"https://api.example.com\""
+            ),
+            Self::Repeated(origin) => write!(f, "it lists the origin {origin} more than once"),
+        }
+    }
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -133,9 +207,18 @@ fn invalid(message: &str) -> io::Error {
 mod tests {
     use super::*;
 
+    fn encode(origins: &[&str]) -> Vec<u8> {
+        let mut bytes = (origins.len() as u32).to_le_bytes().to_vec();
+        for origin in origins {
+            bytes.extend((origin.len() as u32).to_le_bytes());
+            bytes.extend(origin.as_bytes());
+        }
+        bytes
+    }
+
     #[test]
-    fn admits_only_the_published_scheme_host_and_effective_port() {
-        let policy = Policy::parse(b"roc-windows-capabilities 1\nhttps://example.com:443").unwrap();
+    fn admits_only_the_granted_scheme_host_and_effective_port() {
+        let policy = Policy::from_origins(&["https://example.com"]).unwrap();
         assert!(policy.admits(&Target::parse("HTTPS://EXAMPLE.com/path?query").unwrap()));
         for denied in [
             "https://example.com:444/path",
@@ -156,16 +239,71 @@ mod tests {
     }
 
     #[test]
-    fn embedded_policy_is_versioned_and_canonical() {
-        assert!(Policy::parse(b"roc-windows-capabilities 2").is_err());
-        assert!(Policy::parse(b"roc-windows-capabilities 1\nhttps://example.com").is_err());
-        assert!(
-            Policy::parse(
-                b"roc-windows-capabilities 1\nhttps://example.com:443\nhttps://example.com:443"
-            )
-            .is_err()
+    fn a_grant_is_canonical_bounded_and_free_of_repeats() {
+        let policy = Policy::from_origins(&["HTTPS://Example.COM", "http://127.0.0.1:8000"]);
+        assert_eq!(
+            policy.unwrap(),
+            Policy::from_origins(&["http://127.0.0.1:8000", "https://example.com:443"]).unwrap()
+        );
+        assert_eq!(
+            Policy::from_origins(&["https://example.com", "https://EXAMPLE.com:443"]),
+            Err(GrantError::Repeated("https://example.com:443".into()))
+        );
+        for text in [
+            "https://user@example.com",
+            "http://example.com/a",
+            "http://example.com/",
+            "https://example.com?q",
+            "https://example.com#f",
+            "ftp://example.com",
+            "http://127.1",
+            "http://example.com:0",
+            "http://[::1]:80",
+            "example.com",
+            "",
+        ] {
+            assert_eq!(
+                Policy::from_origins(&[text]),
+                Err(GrantError::NotAnOrigin(text.into())),
+                "{text}"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_ORIGINS)
+            .map(|port| format!("http://127.0.0.1:{}", port + 1))
+            .collect();
+        assert!(Policy::from_origins(&many[..MAX_ORIGINS]).is_ok());
+        assert_eq!(
+            Policy::from_origins(&many),
+            Err(GrantError::TooMany(MAX_ORIGINS + 1))
         );
         let target = Target::parse("https://Example.com?hello#ignored").unwrap();
         assert_eq!(target.absolute(), "https://example.com:443/?hello");
+    }
+
+    #[test]
+    fn a_grant_decodes_exactly_or_not_at_all() {
+        let bytes = encode(&["https://example.com", "http://127.0.0.1:48393"]);
+        assert_eq!(
+            Policy::from_grant(&bytes).unwrap(),
+            Policy::from_origins(&["https://example.com", "http://127.0.0.1:48393"]).unwrap()
+        );
+        assert_eq!(Policy::from_grant(&encode(&[])), Ok(Policy::default()));
+        for cut in 0..bytes.len() {
+            assert_eq!(
+                Policy::from_grant(&bytes[..cut]),
+                Err(GrantError::Malformed),
+                "{cut}"
+            );
+        }
+        let mut long = bytes.clone();
+        long.push(0);
+        assert_eq!(Policy::from_grant(&long), Err(GrantError::Malformed));
+        let mut huge = bytes;
+        huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(Policy::from_grant(&huge), Err(GrantError::Malformed));
+        assert_eq!(
+            Policy::from_grant(&[1, 0, 0, 0, 2, 0, 0, 0, 0xff, 0xfe]),
+            Err(GrantError::Malformed)
+        );
     }
 }

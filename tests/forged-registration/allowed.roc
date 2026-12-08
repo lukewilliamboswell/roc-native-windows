@@ -11,4 +11,4 @@ main = Engine.program_store({}, |_| store, |_| Ui.text("Forged registration prob
 
 store = Engine.store(Probe, { a: Engine.cell(0.U64), b: Engine.cell(0.U64) }.Engine.Cells)
 
-native = Win.Features.use([Win.Features.direct3d, Win.Features.http])
+native = Win.Features.use([Win.Features.direct3d, Win.Features.http({ origins: ["https://example.com"] })])

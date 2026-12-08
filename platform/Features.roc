@@ -1,4 +1,5 @@
 import FeatureHost
+import ServiceWire
 
 ## Native libraries the app asks the host to register before mounting its UI.
 Features := [].{
@@ -18,9 +19,17 @@ Features := [].{
 	direct3d : Registration
 	direct3d = FeatureHost.registration(FeatureHost.direct3d!)
 
-	## Enable native HTTP transport. The app manifest still controls origins.
-	http : Registration
-	http = FeatureHost.registration(FeatureHost.http!)
+	## Enable native HTTP transport to exactly the `origins` listed, and no
+	## others. An origin is a scheme, an ASCII DNS name or IPv4 address, and
+	## an optional port, such as `"https://api.example.com"` or
+	## `"http://127.0.0.1:8080"`; an omitted port is the scheme's default.
+	## List at most 64. The host checks them at startup: a malformed or
+	## repeated origin stops the app, naming the entry.
+	http : { origins : List(Str) } -> Registration
+	http = |{ origins }| {
+		grant = origins.fold(ServiceWire.put_u32([], origins.len().to_u32_wrap()), ServiceWire.put_str)
+		FeatureHost.registration(|| FeatureHost.http!(grant))
+	}
 
 	## Decode packaged and selected PNG, JPEG, and BMP images.
 	image_codecs : Registration

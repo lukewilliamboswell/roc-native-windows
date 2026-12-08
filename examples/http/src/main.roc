@@ -7,7 +7,7 @@ import pf.Win
 main : Engine.Program(_)
 main = Engine.program_store({}, |_boot| store, |_boot| view())
 
-native = Win.Features.use([Win.Features.http, Win.Features.image_codecs, Win.Features.taskbar, Win.Features.clipboard])
+native = Win.Features.use([Win.Features.http({ origins: ["https://example.com", "https://example.test", "http://127.0.0.1:48393"] }), Win.Features.image_codecs, Win.Features.taskbar, Win.Features.clipboard])
 
 Request : { url : Str, serial : U64, phase : Phase }
 

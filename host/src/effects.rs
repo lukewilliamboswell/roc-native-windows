@@ -7,7 +7,6 @@ mod folder_write;
 mod folders;
 pub(crate) mod heap;
 mod http;
-mod http_policy;
 mod images;
 mod pickers;
 mod pool;
@@ -736,7 +735,8 @@ impl SpecState {
 pub(crate) struct Effects {
     started: Instant,
     declarations: Declarations,
-    http_policy: http_policy::Policy,
+    /// The HTTP origins sealed by the startup pass.
+    http_policy: host_policy::http::Policy,
     send: mpsc::Sender<Event>,
     complete: mpsc::Sender<Completion>,
     completed: mpsc::Receiver<Completion>,
@@ -785,7 +785,7 @@ impl Effects {
         Ok(Self {
             started: Instant::now(),
             declarations,
-            http_policy: http_policy::load()?,
+            http_policy: crate::grants::http_policy(),
             send,
             complete,
             completed,

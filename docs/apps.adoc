@@ -111,7 +111,7 @@ the following configuration.
 
 [source,roc]
 ----
-native = Win.Features.use([Win.Features.http, Win.Features.image_codecs])
+native = Win.Features.use([Win.Features.http({ origins: ["https://api.example.com"] }), Win.Features.image_codecs])
 ----
 
 The platform runs the selected registrations before mounting the UI.
@@ -130,7 +130,7 @@ package and build commands.
 | `Win.Features.direct3d` | Shader views and their image textures. Includes image codecs.
 | `Win.Features.files` | Native file and folder pickers, drops, file operations, and folder listings.
 | `Win.Features.grid` | Editable data grids with their accessibility provider.
-| `Win.Features.http` | Native HTTP requests. Declare allowed origins in `windows.json`.
+| `Win.Features.http({ origins })` | Native HTTP requests to exactly the origins listed.
 | `Win.Features.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
 | `Win.Features.taskbar` | Progress on the Windows taskbar button.
 | `Win.Features.workers` | Background Roc workers declared through `with_workers`.

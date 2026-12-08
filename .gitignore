@@ -13,3 +13,4 @@
 .zig-cache/
 .claude/
 /host/proptest-regressions/
+/host/crates/*/proptest-regressions/

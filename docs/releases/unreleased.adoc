@@ -24,3 +24,10 @@ function, so the names lose their `!`. Replace each
 App code can no longer build a registration of its own or run one.
 * Listing a feature twice in `native` now stops the app at startup with a
 message naming the entry, instead of registering it again.
+* HTTP origins are granted in `native`, not in `windows.json`. Replace
+`Win.Features.http` with `Win.Features.http({ origins: [...] })`, listing
+the origins from the old `capabilities.http.origins`, and remove
+`capabilities` from `windows.json`. The host checks the origins at
+startup: a malformed or repeated origin, or more than 64, stops the app
+with a message naming the entry. A refused request's message now names
+`Win.Features.http`.

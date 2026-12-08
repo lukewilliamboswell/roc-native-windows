@@ -32,12 +32,18 @@ FeatureHost := [].{
 	}
 
 	## The host's registration functions, one per feature. Each answers 0
-	## when it registered its feature.
+	## when it registered its feature, 1 when the feature was already
+	## registered, 2 when its grant is invalid, and 254 outside the startup
+	## pass (`docs/internal/allocations.adoc`). The host names the entry when
+	## it stops startup.
 	clipboard! : () => U8
 	direct3d! : () => U8
 	files! : () => U8
 	grid! : () => U8
-	http! : () => U8
+
+	## Takes the granted origins: a 32-bit count, then each origin as
+	## `ServiceWire.put_str` writes it.
+	http! : List(U8) => U8
 	image_codecs! : () => U8
 	taskbar! : () => U8
 	workers! : () => U8

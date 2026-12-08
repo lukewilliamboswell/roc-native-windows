@@ -10,7 +10,8 @@
 //! feature or a grant.
 
 use crate::Result;
-use host_policy::grants::{Feature, Grants, REGISTERED, Startup};
+use host_policy::grants::{Feature, Grant, Grants, REGISTERED, Startup};
+use host_policy::http::Policy;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
@@ -25,12 +26,20 @@ thread_local! {
 
 static SEALED: OnceLock<Grants> = OnceLock::new();
 
-/// Register `feature` in the open startup pass and, if it is admitted, run
-/// `install`, which stores the feature's native implementation. Answers
-/// the byte the registration returns to Roc.
+/// Register `feature`, which carries no grant, in the open startup pass
+/// and, if it is admitted, run `install`, which stores the feature's native
+/// implementation. Answers the byte the registration returns to Roc.
 pub(crate) fn register(feature: Feature, install: impl FnOnce()) -> u8 {
-    let admitted =
-        STARTUP.with_borrow_mut(|open| open.as_mut().map(|startup| startup.register(feature)));
+    register_with(feature, Grant::None, install)
+}
+
+/// Register `feature` with its `grant`, as [`register`] does. The host
+/// validates the grant; a bad one installs nothing and stops startup.
+pub(crate) fn register_with(feature: Feature, grant: Grant, install: impl FnOnce()) -> u8 {
+    let admitted = STARTUP.with_borrow_mut(|open| {
+        open.as_mut()
+            .map(|startup| startup.register(feature, grant))
+    });
     match admitted {
         None => WRONG_CONTEXT,
         Some(Err(refusal)) => refusal.code(),
@@ -44,7 +53,7 @@ pub(crate) fn register(feature: Feature, install: impl FnOnce()) -> u8 {
 /// Run `registrations` as a startup pass on this thread, then close it.
 /// `registrations` answers the bytes the platform reports, one per entry
 /// of `native`.
-fn run_pass(registrations: impl FnOnce() -> Vec<u8>) -> Result<Grants> {
+pub(crate) fn run_pass(registrations: impl FnOnce() -> Vec<u8>) -> Result<Grants> {
     STARTUP.with_borrow_mut(|open| {
         if open.is_some() {
             return Err("a startup pass is already running".to_string());
@@ -71,9 +80,16 @@ pub(crate) fn startup(registrations: impl FnOnce() -> Vec<u8>) -> Result<()> {
 }
 
 /// The sealed table, once the startup pass has run.
-#[allow(dead_code)]
 pub(crate) fn sealed() -> Option<&'static Grants> {
     SEALED.get()
+}
+
+/// The HTTP origins the app granted. Before the startup pass, and in host
+/// tests that run none, it admits nothing.
+pub(crate) fn http_policy() -> Policy {
+    sealed()
+        .map(|grants| grants.http().clone())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

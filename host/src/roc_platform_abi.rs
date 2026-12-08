@@ -1375,6 +1375,15 @@ pub struct HostedSizeArgs {
     pub arg0: u64,
 }
 
+/// Arguments for FeatureHost.http!
+/// Roc signature: List(U8) => U8
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FeatureHostHttpArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
 // Platform Type Aliases
 
 pub type AskForHostArg0 = WorkerRuntimeKept;
@@ -1395,7 +1404,7 @@ impl AnonStruct7a0276c81cf30b48 {
     /// `self` must own one live Roc reference for each refcounted field.
     pub unsafe fn decref(self, roc_host: &RocHost) {
         let value = self;
-        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type7), roc_host); }
+        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type8), roc_host); }
         unsafe { value.out.decref(roc_host); }
     }
 
@@ -1475,7 +1484,7 @@ impl AnonStructF29a1b847614096c {
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type15(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type16(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
@@ -1486,11 +1495,11 @@ pub unsafe fn decref_list_of_box_of_type15(value: RocList<*mut u64>, roc_host: &
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type20(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type21(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
-unsafe extern "C" fn decref_box_payload_type7(data_ptr: *mut c_void, roc_host: *mut RocHost) {
+unsafe extern "C" fn decref_box_payload_type8(data_ptr: *mut c_void, roc_host: *mut RocHost) {
     if data_ptr.is_null() || roc_host.is_null() {
         return;
     }
@@ -1621,8 +1630,11 @@ unsafe extern "C" {
     pub fn roc_windows_register_grid() -> u8;
 
     /// Hosted symbol for FeatureHost.http!
-    /// Roc signature: {} => U8
-    pub fn roc_windows_register_http() -> u8;
+    /// Roc signature: List(U8) => U8
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    pub fn roc_windows_register_http(arg0: RocListWith<u8, false>) -> u8;
 
     /// Hosted symbol for FeatureHost.image_codecs!
     /// Roc signature: {} => U8
