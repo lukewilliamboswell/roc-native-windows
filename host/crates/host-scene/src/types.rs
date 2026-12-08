@@ -247,6 +247,7 @@ pub enum A11yRole {
     RadioGroup,
     Slider,
     TextInput,
+    MultilineTextInput,
     Search,
     Group,
     Region,
@@ -254,6 +255,7 @@ pub enum A11yRole {
     Progress,
     Disclosure,
     Separator,
+    Image,
     Label,
     Generic,
 }

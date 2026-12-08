@@ -780,19 +780,13 @@ impl Source for Nodes<'_> {
             Control::Text => Natural::Text {
                 ellipsize: view.props.ellipsize,
             },
-            Control::Button | Control::FileButton | Control::FolderButton => Natural::Button {
+            Control::FileButton | Control::FolderButton => Natural::Button {
                 icon: view.button_icon.width(self.dpi),
             },
             Control::MenuButton => Natural::MenuButton,
-            Control::Edit | Control::DatePicker | Control::TimePicker | Control::ComboBox => {
-                Natural::Field
-            }
+            Control::DatePicker | Control::TimePicker | Control::ComboBox => Natural::Field,
             Control::ListBox => Natural::ListBox {
                 rows: number(node, "visible-rows", 6),
-                height: HeightSpec::parse(node.attr("height")),
-            },
-            Control::TextArea => Natural::TextArea {
-                rows: number(node, "rows", 5),
                 height: HeightSpec::parse(node.attr("height")),
             },
             Control::Toolbar => Natural::Toolbar,
@@ -804,13 +798,6 @@ impl Source for Nodes<'_> {
                 rows: number(node, "visible-rows", 8),
                 height: HeightSpec::parse(node.attr("height")),
             },
-            Control::Icon => {
-                let size = number(node, "size", 16).clamp(8, 256);
-                Natural::Fixed {
-                    width: Some(size),
-                    height: size,
-                }
-            }
             Control::Image => Natural::Fixed {
                 width: Some(number(node, "width", 128)),
                 height: number(node, "height", 96),
@@ -824,6 +811,7 @@ impl Source for Nodes<'_> {
                 height: number(node, "height", 96),
             },
             Control::Scene => {
+                let height_spec = HeightSpec::parse(node.attr("height"));
                 let (w, h) = view
                     .scene
                     .as_ref()
@@ -831,13 +819,15 @@ impl Source for Nodes<'_> {
                     .map_or((128.0, 36.0), |mut host| {
                         host.measure_preferred_dip(480.0, 480.0)
                     });
-                Natural::Fixed {
-                    width: if node.attr("layout-w").is_some_and(|v| v == "100%") {
-                        None
-                    } else {
-                        Some(w.ceil().max(1.0) as i32)
-                    },
+                let fill_width = node.attr("layout-w").is_some_and(|v| v == "100%")
+                    || matches!(
+                        node.attr("spec-kind"),
+                        Some("text-field" | "text-area" | "search-box")
+                    );
+                Natural::Scene {
+                    width: (!fill_width).then_some(w.ceil().max(1.0) as i32),
                     height: h.ceil().max(1.0) as i32,
+                    height_spec,
                 }
             }
             Control::Tabs
@@ -885,10 +875,15 @@ impl Source for Nodes<'_> {
         }
         matches!(&node.kind, Kind::Element(tag) if tag == "ui-spacer")
             || node.attr("fill").is_some_and(enabled_flag)
-            || self
-                .views
-                .get(&key)
-                .is_some_and(|view| view.kind.is_edit() || view.kind.civil().is_some())
+            || self.views.get(&key).is_some_and(|view| {
+                view.kind.is_edit()
+                    || view.kind.civil().is_some()
+                    || (view.kind == Control::Scene
+                        && matches!(
+                            node.attr("spec-kind"),
+                            Some("text-field" | "text-area" | "search-box")
+                        ))
+            })
     }
 }
 

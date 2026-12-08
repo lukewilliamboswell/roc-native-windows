@@ -491,3 +491,73 @@ fn checkbox_switch_radio_and_separator_roles_and_selection_state() {
     let sep_ak = tree.emitted_node(scene_to_a11y_id(sep)).unwrap();
     assert_eq!(sep_ak.role(), Role::Splitter);
 }
+
+#[test]
+fn image_role_read_only_multiline_and_password_text_edit_mapping() {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+
+    let icon = NodeId(2);
+    scene.create_node(icon, NodeKind::Text);
+    scene.set_attr(icon, "a11y-role", "image");
+    scene.set_attr(icon, "a11y-name", "Warning badge");
+
+    let ro_area = NodeId(3);
+    scene.create_node(ro_area, NodeKind::TextEdit);
+    scene.set_attr(ro_area, "multiline", "true");
+    scene.set_attr(ro_area, "edit-read-only", "true");
+    scene.set_attr(ro_area, "a11y-name", "Log Output");
+    scene.set_attr(ro_area, "edit-value", "first\nsecond");
+
+    let pwd = NodeId(4);
+    scene.create_node(pwd, NodeKind::TextEdit);
+    scene.set_attr(pwd, "edit-input-mode", "password");
+    scene.set_attr(pwd, "a11y-name", "Secret Key");
+    scene.set_attr(pwd, "edit-value", "hunter2");
+
+    scene.set_children(root, &[icon, ro_area, pwd]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 200.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Wave2B");
+
+    let icon_ak = tree.emitted_node(scene_to_a11y_id(icon)).unwrap();
+    assert_eq!(icon_ak.role(), Role::Image);
+    assert_eq!(icon_ak.label(), Some("Warning badge"));
+
+    let ro_ak = tree.emitted_node(scene_to_a11y_id(ro_area)).unwrap();
+    assert_eq!(ro_ak.role(), Role::MultilineTextInput);
+    assert!(ro_ak.is_read_only());
+    assert_eq!(ro_ak.value(), Some("first\nsecond"));
+    assert!(!ro_ak.supports_action(Action::SetValue));
+    assert!(ro_ak.supports_action(Action::SetTextSelection));
+
+    let pwd_ak = tree.emitted_node(scene_to_a11y_id(pwd)).unwrap();
+    assert_eq!(pwd_ak.role(), Role::PasswordInput);
+    assert!(!pwd_ak.is_read_only());
+    assert!(pwd_ak.supports_action(Action::SetValue));
+    // Value exposed to a11y must be masked bullets, never the plaintext secret.
+    assert_eq!(pwd_ak.value(), Some("•••••••"));
+
+    // Applying SetValue on a read-only text edit must be ignored.
+    tree.apply_action(
+        &mut scene,
+        &SceneAction::SetValue {
+            node: ro_area,
+            value: "tampered".to_owned(),
+        },
+    );
+    assert_eq!(
+        scene
+            .node(ro_area)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .committed_text(),
+        "first\nsecond"
+    );
+    assert!(scene.drain_events().is_empty());
+}

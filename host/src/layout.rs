@@ -183,7 +183,7 @@ impl SizeSpec {
     }
 }
 
-/// Height mode for scrollable controls (`ListView`, `DataGrid`, `TreeView`, `TextArea`, `ListBox`).
+/// Height mode for scrollable controls (`ListView`, `DataGrid`, `TreeView`, `ListBox`, embedded `Scene`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum HeightSpec {
     #[default]
@@ -199,6 +199,8 @@ impl HeightSpec {
             Some("fill") => Self::Fill,
             Some("auto") | None => Self::Auto,
             Some(text) => text
+                .strip_prefix("fixed:")
+                .unwrap_or(text)
                 .parse::<i32>()
                 .ok()
                 .map(|v| Self::Fixed(v.clamp(0, 4096)))
@@ -299,9 +301,11 @@ pub(crate) enum Natural {
         rows: i32,
         height: HeightSpec,
     },
-    TextArea {
-        rows: i32,
-        height: HeightSpec,
+    /// Embedded composable UI scene (`prim-*`), with optional width/height fill or fixed DIP override.
+    Scene {
+        width: Option<i32>,
+        height: i32,
+        height_spec: HeightSpec,
     },
     Toolbar,
     Report {
@@ -328,8 +332,8 @@ impl Natural {
             Self::ListBox {
                 height: HeightSpec::Fill,
                 ..
-            } | Self::TextArea {
-                height: HeightSpec::Fill,
+            } | Self::Scene {
+                height_spec: HeightSpec::Fill,
                 ..
             } | Self::Report {
                 height: HeightSpec::Fill,
@@ -3379,19 +3383,27 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 };
                 (max_width, h, false)
             }
-            Natural::TextArea { rows, height } => {
-                let h = match height {
-                    HeightSpec::Auto => m.line_height(font) * rows.clamp(1, 100) + dip(8),
-                    HeightSpec::Fixed(h) => dip(h.clamp(0, 4096)).max(1),
+            Natural::Scene {
+                width,
+                height,
+                height_spec,
+            } => {
+                let (w, w_rigid) = match width {
+                    Some(w) => (dip(w.clamp(0, 4096)).max(1), true),
+                    None => (max_width, false),
+                };
+                let h = match height_spec {
+                    HeightSpec::Auto => dip(height.clamp(0, 4096)).max(1),
+                    HeightSpec::Fixed(fh) => dip(fh.clamp(0, 4096)).max(1),
                     HeightSpec::Fill => {
                         height_rigid = false;
                         match avail_height {
                             Some(ah) => ah.max(dip(44)),
-                            None => m.line_height(font) * rows.clamp(1, 100) + dip(8),
+                            None => dip(height.clamp(0, 4096)).max(1),
                         }
                     }
                 };
-                (max_width, h, false)
+                (w, h, w_rigid)
             }
             Natural::Toolbar => (max_width, m.toolbar_height(key, max_width, dpi), false),
             Natural::Report { rows, height } => {

@@ -21,7 +21,7 @@ fn page(c: &mut Commands) {
         .element(12, 3, 0, "ui-panel")
         .attr(12, "surface", Some("elevated"))
         .attr(12, "padding", Some("16"))
-        .element(13, 12, 0, "ui-button")
+        .element(13, 12, 0, "ui-file-button")
         .text(14, 13, 0, "On a card");
 }
 
@@ -345,8 +345,8 @@ fn backdrop_repaints_only_what_shows_it() {
             .element(13, 12, 0, "ui-vstack");
         for row in 0..40 {
             let id = 100 + row;
-            c.element(id, 13, 0, "ui-text-field")
-                .attr(id, "value", Some("A setting on a card"));
+            c.element(id, 13, 0, "ui-date-picker")
+                .attr(id, "value", Some("2026-01-15"));
         }
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
@@ -359,7 +359,7 @@ fn backdrop_repaints_only_what_shows_it() {
 
     let inside = repainted(|| {
         host.apply(|c| {
-            c.attr(100, "value", Some("Updated on a card"));
+            c.attr(100, "value", Some("2026-02-20"));
         });
     });
     assert_eq!(inside, 0, "a change inside a card repaints no backdrop");
@@ -408,7 +408,7 @@ fn a_shader_card_bakes_its_own_backdrop() {
             .element(13, 12, 0, "ui-vstack")
             .element(14, 13, 0, "ui-text")
             .text(15, 14, 0, "Hero")
-            .element(16, 13, 0, "ui-button")
+            .element(16, 13, 0, "ui-file-button")
             .text(17, 16, 0, "On the hero card");
     });
     host.surface_mut().set_assets(assets());
@@ -490,7 +490,7 @@ fn scroll_view_children_stay_unlayered_and_capture_keys_through_backdrop() {
             .element(22, 11, 0, "ui-panel")
             .attr(22, "surface", Some("elevated"))
             .attr(22, "padding", Some("16"))
-            .element(23, 22, 0, "ui-button")
+            .element(23, 22, 0, "ui-file-button")
             .text(24, 23, 0, "Scrolled card");
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
@@ -561,10 +561,10 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
             .attr(12, "radius", Some("8"))
             .attr(12, "padding", Some("12"))
             .element(13, 12, 0, "ui-vstack")
-            .element(14, 13, 0, "ui-button")
+            .element(14, 13, 0, "ui-file-button")
             .text(15, 14, 0, "Card Action")
-            .element(16, 13, 0, "ui-text-field")
-            .attr(16, "placeholder", Some("Filter"));
+            .element(16, 13, 0, "ui-date-picker")
+            .attr(16, "value", Some("2026-01-15"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
     let window = host.window();
@@ -625,11 +625,11 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
         c.element(3, CONTENT, 0, "ui-vstack")
             .attr(3, "padding", Some("16"))
             .attr(3, "spacing", Some("8"))
-            .element(10, 3, 0, "ui-button")
+            .element(10, 3, 0, "ui-file-button")
             .attr(10, "emphasis", Some("subtle"))
             .attr(10, "width", Some("220"))
             .text(11, 10, 0, "Hi")
-            .element(12, 3, 0, "ui-button")
+            .element(12, 3, 0, "ui-file-button")
             .attr(12, "emphasis", Some("standard"))
             .text(13, 12, 0, "Run")
             .element(15, 3, 0, "ui-tabs")
@@ -650,8 +650,8 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
             .element(29, 3, 0, "ui-file-drop-target")
             .attr(29, "drop-style", Some("borderless"))
             .attr(29, "label", Some("Drop"))
-            .element(40, 3, 0, "ui-text-field")
-            .attr(40, "value", Some("Field"));
+            .element(40, 3, 0, "ui-date-picker")
+            .attr(40, "value", Some("2026-01-15"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
 

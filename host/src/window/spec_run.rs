@@ -1236,8 +1236,31 @@ impl App {
                     if self.surface.active()?.spec_disabled(&self.tree, key)? {
                         return Err("control is disabled".into());
                     }
-                    let target = crate::view::spec_search_box_edit(&self.tree, key).unwrap_or(key);
-                    return self.deliver_control_event(target, "key-down", "Enter|".to_owned());
+                    match self.tree.node(key).attr("spec-kind") {
+                        Some("text-field") => {
+                            let focused = self
+                                .surface
+                                .active()?
+                                .spec_handle(key)
+                                .unwrap_or(std::ptr::null_mut());
+                            self.enter(focused, None)?;
+                            return Ok(());
+                        }
+                        Some("button") => {
+                            let target = crate::view::spec_scene_click_target(&self.tree, key)
+                                .unwrap_or(key);
+                            return self.invoke_scene_click(target);
+                        }
+                        _ => {
+                            let target =
+                                crate::view::spec_scene_text_edit(&self.tree, key).unwrap_or(key);
+                            return self.deliver_control_event(
+                                target,
+                                "key-down",
+                                "Enter|".to_owned(),
+                            );
+                        }
+                    }
                 }
                 let focused = self
                     .surface
@@ -1269,7 +1292,7 @@ impl App {
                     if self.surface.active()?.spec_disabled(&self.tree, key)? {
                         return Err("control is disabled".into());
                     }
-                    let target = crate::view::spec_search_box_edit(&self.tree, key).unwrap_or(key);
+                    let target = crate::view::spec_scene_text_edit(&self.tree, key).unwrap_or(key);
                     return self.deliver_control_event(target, "key-down", "Escape|".to_owned());
                 }
                 let handle = self
@@ -1343,38 +1366,38 @@ impl App {
                             if self.surface.active()?.spec_disabled(&self.tree, target)? {
                                 return Err("control is disabled".into());
                             }
-                            return self.deliver_control_event(target, "click", String::new());
+                            return self.invoke_scene_click(target);
                         }
                         if let Some((toolbar, id)) = self.surface.active()?.toolbar_command(key) {
                             return self.toolbar_command(toolbar, id);
                         }
-                        let active = self.surface.active()?;
-                        let handle = active
-                            .spec_handle(key)
-                            .ok_or("locator is not a native control")?;
-                        if active.kind(key) != Control::Button {
-                            return Err("click requires a push button".into());
-                        }
-                        (handle, BN_CLICKED)
+                        return Err("click requires a push button".into());
                     }
                     ("fill", [value]) => {
                         if matches!(
                             &self.tree.node(key).kind,
                             Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
                         ) {
-                            let edit_key = crate::view::spec_search_box_edit(&self.tree, key)
+                            let is_text_area =
+                                self.tree.node(key).attr("spec-kind") == Some("text-area");
+                            if is_text_area && self.tree.node(key).attr("editable") != Some("true")
+                            {
+                                return Err("cannot fill a read-only text area".into());
+                            }
+                            let edit_key = crate::view::spec_scene_text_edit(&self.tree, key)
                                 .ok_or("fill requires a text, date, or time field")?;
                             if self.surface.active()?.spec_disabled(&self.tree, edit_key)? {
                                 return Err("control is disabled".into());
                             }
+                            let next = if is_text_area {
+                                crate::view::canonical_lines(value)
+                            } else {
+                                (*value).to_owned()
+                            };
                             self.surface
                                 .active()?
-                                .set_scene_text_edit(key, edit_key, value);
-                            return self.deliver_control_event(
-                                edit_key,
-                                "input",
-                                (*value).to_owned(),
-                            );
+                                .set_scene_text_edit(&self.tree, key, edit_key, &next);
+                            return self.deliver_control_event(edit_key, "input", next);
                         }
                         (self.surface.active()?.spec_input(key, value)?, EN_CHANGE)
                     }
@@ -1711,7 +1734,7 @@ impl App {
                                 || (tag == "prim-box"
                                     && (node.attr("spec-kind") == Some("info-bar")
                                         || node.attr("a11y-role") == Some("status")))))
-                        || (tag == "prim-box"
+                        || (crate::scene::is_primitive_tag(tag)
                             && matches!(
                                 kind,
                                 "progress-bar"
@@ -1725,9 +1748,12 @@ impl App {
                                     | "slider"
                                     | "search-box"
                                     | "divider"
+                                    | "button"
+                                    | "text-field"
+                                    | "text-area"
+                                    | "icon"
                             )
-                            && node.attr("spec-kind") == Some(kind))
-                        || (expected == "text-area" && tag == "textarea"))
+                            && node.attr("spec-kind") == Some(kind)))
                         && (label.is_empty()
                             || self.surface.current().is_some_and(|s| {
                                 s.spec_label_matches(&self.tree, key, kind, label)

@@ -988,7 +988,6 @@ pub(crate) mod native {
                 panel: true,
                 top_border_only: border == PanelBorder::TopSubtle,
                 tabular: false,
-                glyph: None,
                 outer_background: parent_background,
                 radius_dip,
                 elevation,
@@ -1062,29 +1061,6 @@ pub(crate) mod native {
                 panel: false,
                 top_border_only: false,
                 tabular,
-                glyph: None,
-                outer_background: background,
-                radius_dip: 0,
-                elevation: None,
-            }
-        }
-
-        /// Paint parameters for a standalone `Ui.icon` vector glyph tinted with `tone`.
-        pub(crate) fn icon(
-            &self,
-            background: COLORREF,
-            tone: CellTone,
-            glyph: Option<char>,
-        ) -> Paint {
-            Paint {
-                background,
-                foreground: self.semantic_text(tone, background),
-                border: None,
-                format: DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
-                panel: false,
-                top_border_only: false,
-                tabular: false,
-                glyph,
                 outer_background: background,
                 radius_dip: 0,
                 elevation: None,
@@ -2260,7 +2236,6 @@ pub(crate) mod native {
         panel: bool,
         top_border_only: bool,
         tabular: bool,
-        glyph: Option<char>,
         outer_background: COLORREF,
         radius_dip: u16,
         elevation: Option<COLORREF>,
@@ -3110,24 +3085,6 @@ pub(crate) mod native {
                 return;
             }
             let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
-            if let Some(glyph) = paint.glyph {
-                if !font.is_null() {
-                    SelectObject(dc, font);
-                    SetBkMode(dc, TRANSPARENT as i32);
-                    SetTextColor(dc, paint.foreground);
-                    let mut buf = [0u16; 2];
-                    let encoded = glyph.encode_utf16(&mut buf);
-                    crate::native::draw_text(
-                        dc,
-                        encoded.as_ptr(),
-                        encoded.len() as i32,
-                        &mut rect,
-                        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
-                    );
-                }
-                RestoreDC(dc, prior);
-                return;
-            }
             if !font.is_null() {
                 SelectObject(dc, font);
             }
@@ -3383,7 +3340,6 @@ pub(crate) mod native {
                     panel: false,
                     top_border_only: false,
                     tabular: false,
-                    glyph: None,
                     outer_background: 0x0000_00ff,
                     radius_dip: 0,
                     elevation: None,
@@ -3989,7 +3945,6 @@ pub(crate) mod native {
                     panel: true,
                     top_border_only: false,
                     tabular: false,
-                    glyph: None,
                     outer_background: 0x00f0_f0f0,
                     radius_dip: 8,
                     elevation: Some(0x00d8_d8d8),

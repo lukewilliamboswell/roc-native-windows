@@ -292,6 +292,11 @@ pub(crate) fn register_files_for_tests() {
     install_files();
 }
 
+#[cfg(test)]
+pub(crate) fn register_clipboard_for_tests() {
+    install_clipboard();
+}
+
 pub(crate) enum ModalDialog {
     Open {
         owner: HWND,

@@ -179,9 +179,7 @@ impl Surface {
                 view.kind,
                 Control::Panel
                     | Control::Text
-                    | Control::Icon
                     | Control::Image
-                    | Control::Button
                     | Control::MenuButton
                     | Control::FileButton
                     | Control::FolderButton
@@ -230,10 +228,6 @@ impl Surface {
                     view.props.ellipsize,
                     view.props.tabular,
                 ))?;
-            } else if view.kind == Control::Icon {
-                let glyph = parse_glyph_hex(node.attr("glyph").unwrap_or(""));
-                let tone = CellTone::parse(node.attr("tone"));
-                view.paint(self.palette.icon(background, tone, glyph))?;
             }
             if let Some(report) = &mut view.list_view {
                 report.set_rtl(view.handle, self.palette.rtl());
@@ -301,10 +295,9 @@ impl Surface {
                     palette.rtl(),
                 );
             }
-            Control::Edit | Control::TextArea | Control::DatePicker | Control::TimePicker => {
+            Control::DatePicker | Control::TimePicker => {
                 theme::set_field_colors(view.handle, palette.field_colors(background, fill));
-                let invalid = !view.props.feedback.is_empty()
-                    || view.civil_edit.as_ref().is_some_and(CivilEdit::invalid);
+                let invalid = view.civil_edit.as_ref().is_some_and(CivilEdit::invalid);
                 theme::set_field_invalid(view.handle, invalid);
                 if let Some(chooser) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
                     let button = palette.button(background, ButtonEmphasis::Standard, false);
@@ -334,9 +327,8 @@ impl Surface {
                 theme::set_selection(view.handle, palette.selection(fill));
                 theme::set_field_colors(view.handle, palette.field_colors(background, fill));
             }
-            Control::Button | Control::MenuButton | Control::FileButton | Control::FolderButton => {
-                let button =
-                    palette.button(background, view.props.emphasis, view.props.window_default);
+            Control::MenuButton | Control::FileButton | Control::FolderButton => {
+                let button = palette.button(background, view.props.emphasis, false);
                 let disabled = palette.disabled_button(background);
                 theme::set_button(view.handle, button, disabled, palette.rtl());
             }
@@ -423,6 +415,9 @@ impl Surface {
             }
             host.present()?;
         }
+        self.default_buttons.clear();
+        collect_window_defaults(tree, self.content, &mut self.default_buttons);
+        self.check_default_button()?;
         self.mounted = true;
         Ok(())
     }
@@ -549,6 +544,11 @@ impl Surface {
             .collect();
         self.hide_doomed(&doomed);
         if !changes.removed.is_empty() {
+            if !self.default_buttons.is_empty() {
+                for &key in &changes.removed {
+                    self.default_buttons.remove(&key);
+                }
+            }
             if !doomed.is_empty() {
                 if doomed.len() * 4 < self.views.len() {
                     self.prune_removed(&doomed);
@@ -656,7 +656,6 @@ impl Surface {
         }
         let epoch = native::font_epoch();
         let mut moved = Vec::new();
-        let mut default_button = false;
         let mut may_have_new_hwnds = status == StatusChange::Presence;
         // A collection that suspends its painting for a bulk edit stays
         // suspended until it is placed, and repaints once.
@@ -676,7 +675,6 @@ impl Surface {
                 if !existed || matches!(view.kind, Control::DatePicker | Control::TimePicker) {
                     may_have_new_hwnds = true;
                 }
-                default_button |= view.props.window_default;
                 if view.kind == Control::Image {
                     pictures.insert(target);
                 }
@@ -711,9 +709,7 @@ impl Surface {
                 }
             }
         }
-        if default_button {
-            self.check_default_button()?;
-        }
+        self.check_default_button()?;
         {
             let _span = work::span(work::Span::Ground);
             self.prepare_ground(may_have_new_hwnds);
@@ -789,9 +785,6 @@ impl Surface {
                             &self.assets,
                             &caption,
                         );
-                    } else if view.kind == Control::Icon {
-                        let icon_font = self.fonts.icon(view.props.icon_size).unwrap_or(null_mut());
-                        view.set_text_font(icon_font);
                     } else {
                         view.font(font);
                     }
@@ -901,6 +894,7 @@ impl Surface {
     fn prune(&mut self, owns: impl Fn(&Key) -> bool) {
         let _span = work::span(work::Span::Prune);
         self.raster_inputs.retain(|key, _| owns(key));
+        self.default_buttons.retain(|key| owns(key));
         self.views.retain(|key, view| {
             if owns(key) {
                 true
@@ -1180,10 +1174,6 @@ impl Surface {
                                 Some(null_mut())
                             }
                         }
-                        Control::Icon => {
-                            let icon_size = number(node, "size", 16).clamp(8, 256) as u16;
-                            Some(self.fonts.icon(icon_size).unwrap_or(null_mut()))
-                        }
                         _ => None,
                     };
                     let mut view = View::new(parent, self.font, kind, initial_text_font)?;
@@ -1217,12 +1207,10 @@ impl Surface {
                         .attr("title")
                         .map(str::to_owned)
                         .unwrap_or_else(|| tree.caption(key)),
-                    Control::Edit => node.attr("value").unwrap_or("").into(),
                     Control::Tabs | Control::TreeView | Control::FileDropTarget => {
                         node.attr("label").unwrap_or("").into()
                     }
-                    Control::TextArea => canonical_lines(node.attr("value").unwrap_or("")),
-                    Control::Image | Control::Icon | Control::ShaderView | Control::Toolbar => {
+                    Control::Image | Control::ShaderView | Control::Toolbar => {
                         node.attr("label").unwrap_or("").into()
                     }
                     _ => tree.caption(key),
@@ -1267,11 +1255,6 @@ impl Surface {
                         view.set_text_font(font);
                     }
                 }
-                let icon_size = number(node, "size", 16).clamp(8, 256) as u16;
-                if kind == Control::Icon && (created || icon_size != view.props.icon_size) {
-                    let icon_font = self.fonts.icon(icon_size).unwrap_or(null_mut());
-                    view.set_text_font(icon_font);
-                }
                 let is_dirty = !created && native_dirty.contains_key(&key);
                 view.update(
                     parent,
@@ -1284,31 +1267,17 @@ impl Surface {
                             .transpose()?,
                         label: node.attr("label").unwrap_or("").into(),
                         hide_label: node.attr("label-visibility") == Some("accessible-only"),
-                        placeholder: node.attr("placeholder").unwrap_or("").into(),
                         enabled: node.attr("enabled").is_none_or(enabled_flag),
-                        window_default: node.attr("window-default").is_some_and(enabled_flag),
                         emphasis: ButtonEmphasis::parse(node.attr("emphasis")),
                         command_icon: node.attr("command-icon").unwrap_or("").into(),
-                        editable: node.attr("editable").is_some_and(enabled_flag),
-                        password: kind == Control::Edit
-                            && node.attr("input-mode") == Some("password"),
-                        feedback: node.attr("feedback").unwrap_or("").into(),
                         ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
                         tabular: node.attr("text-numerals") == Some("tabular"),
-                        icon_size,
                     },
                     is_dirty,
                 )?;
-                if view.props.window_default {
-                    self.default_buttons.insert(key);
-                } else {
-                    self.default_buttons.remove(&key);
-                }
                 self.tooltips
                     .set(view.handle, node.attr("tooltip").unwrap_or(""));
-                if matches!(kind, Control::Image | Control::Icon | Control::ShaderView)
-                    || tag == "ui-status-text"
-                {
+                if matches!(kind, Control::Image | Control::ShaderView) || tag == "ui-status-text" {
                     let role = if tag == "ui-status-text" {
                         Role::Status {
                             polite: node.attr("announcement") == Some("polite"),
@@ -1363,6 +1332,9 @@ impl Surface {
                         }
                         let _ = host.present();
                     }
+                    self.default_buttons
+                        .retain(|&k| k != key && !is_descendant_of(tree, k, key));
+                    collect_window_defaults(tree, key, &mut self.default_buttons);
                     return Ok((Below::Nothing, false));
                 }
                 if kind == Control::MenuButton {
@@ -1461,6 +1433,36 @@ impl Surface {
             _ => None,
         }
     }
+}
+
+/// Collect all primitive nodes under `key` marked `window-default="true"`.
+fn collect_window_defaults(tree: &Tree, key: Key, out: &mut BTreeSet<Key>) {
+    if !tree.contains(key) {
+        return;
+    }
+    let node = tree.node(key);
+    let Kind::Element(tag) = &node.kind else {
+        return;
+    };
+    if tag == "ui-dialog" {
+        return;
+    }
+    if node.attr("window-default").is_some_and(enabled_flag) {
+        out.insert(key);
+    }
+    for &child in &node.children {
+        collect_window_defaults(tree, child, out);
+    }
+}
+
+fn is_descendant_of(tree: &Tree, mut key: Key, ancestor: Key) -> bool {
+    while let Some(parent) = tree.parent(key) {
+        if parent == ancestor {
+            return true;
+        }
+        key = parent;
+    }
+    false
 }
 
 /// Decode a `ui-panel`'s surface, border and corner radius in DIPs, keeping

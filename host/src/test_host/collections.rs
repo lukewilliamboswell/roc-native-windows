@@ -139,9 +139,9 @@ fn mount(build: impl FnOnce(&mut Commands, &mut Ids)) -> TestHost {
     let mut ids = Ids(100);
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack")
-            .element(SLIDER, STACK, 0, "ui-text-field")
+            .element(SLIDER, STACK, 0, "ui-date-picker")
             .attr(SLIDER, "label", Some("Hue"))
-            .attr(SLIDER, "value", Some("10"));
+            .attr(SLIDER, "value", Some("2026-01-10"));
         build(c, &mut ids);
     });
     host.resync();
@@ -196,7 +196,7 @@ fn unrelated_change_does_no_collection_work() {
         choices(c, ids, "ui-tabs", 5);
     });
     let work = host.apply(|c| {
-        c.attr(SLIDER, "value", Some("11"));
+        c.attr(SLIDER, "value", Some("2026-01-11"));
     });
     work.at_most(&none(&COLLECTION_WORK));
     // Layout still asks the list for its row and header height
@@ -219,7 +219,7 @@ fn unrelated_change_scans_no_collection() {
         report(c, ids, "ui-list-view", 1000, 3);
     });
     host.apply(|c| {
-        c.attr(SLIDER, "value", Some("11"));
+        c.attr(SLIDER, "value", Some("2026-01-11"));
     })
     .at_most(&[(Op::CollectionScan, 0)]);
 }
@@ -1234,7 +1234,8 @@ fn tall(c: &mut Commands, n: u32) {
     c.element(3, CONTENT, 0, "ui-vstack");
     for i in 0..n {
         let id = 10 + 2 * i;
-        c.element(id, 3, 0, "ui-button").text(id + 1, id, 0, "Act");
+        c.element(id, 3, 0, "ui-file-button")
+            .text(id + 1, id, 0, "Act");
     }
 }
 

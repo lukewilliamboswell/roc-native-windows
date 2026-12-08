@@ -13,10 +13,12 @@ fn column(c: &mut Commands, n: u32) {
         let id = 10 + 2 * i;
         match i % 3 {
             0 => c.element(id, 3, 0, "ui-text").text(id + 1, id, 0, "Row"),
-            1 => c.element(id, 3, 0, "ui-button").text(id + 1, id, 0, "Act"),
+            1 => c
+                .element(id, 3, 0, "ui-file-button")
+                .text(id + 1, id, 0, "Act"),
             _ => c
-                .element(id, 3, 0, "ui-text-field")
-                .attr(id, "value", Some("Pick")),
+                .element(id, 3, 0, "ui-date-picker")
+                .attr(id, "value", Some("2026-01-10")),
         };
     }
 }
@@ -29,7 +31,7 @@ fn nested_rows(c: &mut Commands, depth: u32) {
         c.element(row, parent, 0, "ui-hstack")
             .element(row + 1, row, 0, "ui-text")
             .text(row + 2, row + 1, 0, "Cell")
-            .element(row + 3, row, 0, "ui-button");
+            .element(row + 3, row, 0, "ui-file-button");
         parent = row;
     }
 }
@@ -95,9 +97,9 @@ fn unchanged_resync_measures_nothing() {
 fn one_field_change_touches_one_control() {
     let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
     host.resync();
-    // Row 2 is the first text field, at wire id 14.
+    // Row 2 is the first date field, at wire id 14.
     let work = host.apply(|c| {
-        c.attr(14, "value", Some("Picked"));
+        c.attr(14, "value", Some("2026-01-11"));
     });
     work.at_most(&[
         (Op::SetText, 1),
@@ -145,7 +147,7 @@ fn hue_change_invalidates_only_accent_controls() {
         c.element(200, 3, 0, "ui-text")
             .attr(200, "text-tone", Some("accent"))
             .text(201, 200, 0, "Hue")
-            .element(202, 3, 0, "ui-button")
+            .element(202, 3, 0, "ui-file-button")
             .attr(202, "emphasis", Some("accent"))
             .text(203, 202, 0, "Save");
     });
@@ -336,10 +338,10 @@ fn rows(c: &mut Commands, n: u32) {
         c.element(row, 3, 0, "ui-hstack")
             .element(row + 1, row, 0, "ui-text")
             .text(row + 2, row + 1, 0, "Item")
-            .element(row + 3, row, 0, "ui-button")
+            .element(row + 3, row, 0, "ui-file-button")
             .text(row + 4, row + 3, 0, "Open")
-            .element(row + 5, row, 0, "ui-icon")
-            .attr(row + 5, "glyph", Some("check"));
+            .element(row + 5, row, 0, "prim-box")
+            .attr(row + 5, "spec-kind", Some("icon"));
     }
 }
 
@@ -444,8 +446,8 @@ fn remounted_panels_style_each_node_once() {
                 .element(panel + 1, panel, 0, "ui-hstack")
                 .element(panel + 2, panel + 1, 0, "ui-text")
                 .text(panel + 3, panel + 2, 0, "Item")
-                .element(panel + 4, panel + 1, 0, "ui-text-field")
-                .attr(panel + 4, "value", Some("Keep"));
+                .element(panel + 4, panel + 1, 0, "ui-date-picker")
+                .attr(panel + 4, "value", Some("2026-01-10"));
         }
     };
     for n in [32, 64] {
@@ -519,12 +521,12 @@ fn sections(c: &mut Commands, inserted: bool) {
         .text(21, 20, 0, "Intro")
         .element(30, 3, 0, "ui-panel")
         .element(31, 30, 0, "ui-vstack")
-        .element(32, 31, 0, "ui-button")
+        .element(32, 31, 0, "ui-file-button")
         .text(33, 32, 0, "One")
-        .element(34, 31, 0, "ui-button")
+        .element(34, 31, 0, "ui-file-button")
         .text(35, 34, 0, "Two")
-        .element(40, 3, 0, "ui-text-field")
-        .attr(40, "value", Some("Last"));
+        .element(40, 3, 0, "ui-date-picker")
+        .attr(40, "value", Some("2026-01-10"));
     if inserted {
         inserted_sections(c);
     }
@@ -534,9 +536,9 @@ fn sections(c: &mut Commands, inserted: bool) {
 /// inside the existing panel, and a text appended.
 fn inserted_sections(c: &mut Commands) {
     c.element(50, 3, 20, "ui-panel")
-        .element(51, 50, 0, "ui-button")
+        .element(51, 50, 0, "ui-file-button")
         .text(52, 51, 0, "Early")
-        .element(53, 31, 32, "ui-button")
+        .element(53, 31, 32, "ui-file-button")
         .text(54, 53, 0, "Zero")
         .element(55, 3, 0, "ui-text")
         .text(56, 55, 0, "Outro");
@@ -698,9 +700,9 @@ fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
     });
     host.surface_mut().set_assets(assets);
     host.apply(|c| {
-        c.element(10, 3, 0, "ui-button")
-            .attr(10, "emphasis", Some("subtle"))
-            .text(11, 10, 0, "Formats & Leading Zeroes")
+        c.element(10, 3, 0, "prim-box")
+            .attr(10, "spec-kind", Some("button"))
+            .attr(10, "a11y-name", Some("Formats & Leading Zeroes"))
             .element(12, 3, 0, "ui-file-button")
             .attr(12, "emphasis", Some("accent"))
             .attr(12, "command-icon", Some("reading-list.ico"))
@@ -728,7 +730,6 @@ fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
     });
 
     // Native BUTTON window text escapes `&` to `&&` so Win32/UIA render literal `&`.
-    assert_eq!(window_text(host.handle(10)), "Formats && Leading Zeroes");
     assert_eq!(window_text(host.handle(12)), "Open && Inspect");
     assert_eq!(window_text(host.handle(14)), "Choose && Scan");
     assert_eq!(window_text(host.handle(19)), "Drop && Load");
@@ -813,15 +814,15 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
 
     let build_controls = |c: &mut Commands| {
         c.element(3, CONTENT, 0, "ui-vstack")
-            .element(10, 3, 0, "ui-button")
-            .text(11, 10, 0, "Apply")
+            .element(10, 3, 0, "ui-menu-button")
+            .attr(10, "title", Some("Apply"))
             .element(12, 3, 0, "ui-file-button")
             .text(13, 12, 0, "Open")
             .element(14, 3, 0, "ui-folder-button")
             .text(15, 14, 0, "Folder")
-            .element(16, 3, 0, "ui-text-field")
-            .attr(16, "label", Some("Name"))
-            .attr(16, "value", Some("Ada"))
+            .element(16, 3, 0, "ui-date-picker")
+            .attr(16, "label", Some("Date"))
+            .attr(16, "value", Some("2026-01-15"))
             .element(18, 3, 0, "ui-list-box")
             .attr(18, "label", Some("List"))
             .attr(18, "selected", Some("k1"))
@@ -1222,12 +1223,10 @@ fn mounting_styled_text_icons_and_panels_avoids_redundant_set_font() {
             .element(36, 10, 0, "ui-text")
             .attr(36, "text-style", Some("monospace"))
             .text(37, 36, 0, "Mono")
-            .element(40, 10, 0, "ui-icon")
-            .attr(40, "glyph", Some("check"))
-            .attr(40, "size", Some("16"))
-            .element(41, 10, 0, "ui-icon")
-            .attr(41, "glyph", Some("info"))
-            .attr(41, "size", Some("24"));
+            .element(40, 10, 0, "prim-box")
+            .attr(40, "spec-kind", Some("icon"))
+            .element(41, 10, 0, "prim-box")
+            .attr(41, "spec-kind", Some("icon"));
     });
-    work.at_most(&[(Op::SetFont, 6)]);
+    work.at_most(&[(Op::SetFont, 4)]);
 }

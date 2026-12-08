@@ -1211,7 +1211,7 @@ impl App {
         use crate::view::Control;
         let code = u32::from(notification);
         let focus_notif = match view_kind {
-            Control::Edit | Control::TextArea | Control::DatePicker | Control::TimePicker => {
+            Control::DatePicker | Control::TimePicker => {
                 matches!(code, EN_SETFOCUS | EN_KILLFOCUS)
             }
             kind if kind.is_button_class() => matches!(code, BN_SETFOCUS | BN_KILLFOCUS),
@@ -1223,20 +1223,6 @@ impl App {
             self.dirty.bump_focus();
         }
         let (event_name, value) = match (view_kind, code) {
-            (Control::Edit | Control::TextArea, EN_CHANGE) => ("input", surface.input(key)),
-            (Control::Button, BN_CLICKED) => {
-                if let Some(text) = self.tree.node(key).attr("host-copy") {
-                    if surface.spec_disabled(&self.tree, key)? || self.window_blocked(selected) {
-                        return Ok(());
-                    }
-                    let Some(owner) = self.surface.handle(selected) else {
-                        return Ok(());
-                    };
-                    let report = self.effects.copy_from_button(owner, text);
-                    return self.control_event(key, "host-copy-result", report.into());
-                }
-                ("click", String::new())
-            }
             (Control::MenuButton, BN_CLICKED) => {
                 self.open_menu_button(key);
                 return Ok(());
@@ -1642,10 +1628,57 @@ impl App {
         Ok(())
     }
 
+    fn find_scene_host_copy(
+        &self,
+        mut key: crate::wire::Key,
+    ) -> Option<(crate::wire::Key, String)> {
+        loop {
+            if !self.tree.contains(key) {
+                return None;
+            }
+            let node = self.tree.node(key);
+            if !matches!(&node.kind, crate::wire::Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+            {
+                return None;
+            }
+            if let Some(text) = node.attr("host-copy") {
+                return Some((key, text.to_owned()));
+            }
+            key = self.tree.parent(key)?;
+        }
+    }
+
+    fn invoke_scene_click(&mut self, key: crate::wire::Key) -> Result<()> {
+        if let Some((copy_key, text)) = self.find_scene_host_copy(key) {
+            let owner = self
+                .surface
+                .for_key(&self.tree, copy_key)
+                .unwrap_or_else(|| self.surface.selected());
+            if self.window_blocked(owner)
+                || self
+                    .surface
+                    .at(owner)
+                    .is_some_and(|s| s.spec_disabled(&self.tree, copy_key).unwrap_or(false))
+            {
+                return Ok(());
+            }
+            let Some(hwnd) = self.surface.handle(owner) else {
+                return Ok(());
+            };
+            let report = self.effects.copy_from_button(hwnd, &text);
+            return self.deliver_control_event(copy_key, "host-copy-result", report.into());
+        }
+        self.deliver_control_event(key, "click", String::new())
+    }
+
     fn deliver_scene_events(&mut self, events: Vec<crate::scene::SceneWireEvent>) -> Result<()> {
         for ev in events {
             if self.tree.contains(ev.node) {
-                self.deliver_control_event(ev.node, ev.event, ev.payload)?;
+                if ev.event == "click" {
+                    self.invoke_scene_click(ev.node)?;
+                } else {
+                    self.deliver_control_event(ev.node, ev.event, ev.payload)?;
+                }
             }
         }
         Ok(())
@@ -1699,16 +1732,25 @@ impl App {
     }
 
     fn enter(&mut self, focus: HWND, message: Option<&MSG>) -> Result<bool> {
-        let Some(button) = self
+        let Some(target) = self
             .surface
             .current()
-            .and_then(|s| s.default_button(focus, message))
+            .and_then(|s| s.default_button_target(&self.tree, focus, message))
         else {
             return Ok(false);
         };
         // Suppress auto-repeat; normal key release still goes to the focused control.
         if message.is_none_or(|msg| msg.lParam & (1 << 30) == 0) {
-            self.command(button, BN_CLICKED as u16)?;
+            match target {
+                crate::view::DefaultButtonTarget::Native(button) => {
+                    self.command(button, BN_CLICKED as u16)?;
+                }
+                crate::view::DefaultButtonTarget::Scene(button_key) => {
+                    let click_key = crate::view::spec_scene_click_target(&self.tree, button_key)
+                        .unwrap_or(button_key);
+                    self.invoke_scene_click(click_key)?;
+                }
+            }
         }
         Ok(true)
     }
@@ -4640,9 +4682,13 @@ mod turn_tests {
             .element(407, 3, 0, "ui-folder-button")
             .listen(407, 22, "change")
             .text(408, 407, 0, "Output Folder")
-            .element(409, 3, 0, "ui-button")
+            .element(409, 3, 0, "prim-box")
+            .attr(409, "spec-kind", Some("button"))
+            .attr(409, "a11y-role", Some("button"))
+            .attr(409, "a11y-name", Some("Regular"))
             .listen(409, 31, "click")
-            .text(410, 409, 0, "Regular");
+            .element(410, 409, 0, "prim-text")
+            .attr(410, "text", Some("Regular"));
         let mut batch = vec![0];
         batch.extend_from_slice(cmds.bytes());
         app.apply(&batch).unwrap();
@@ -4922,10 +4968,14 @@ mod turn_tests {
             .element(503, 3, 0, "ui-folder-button")
             .listen(503, 12, "change")
             .text(504, 503, 0, "Choose Folder")
-            .element(505, 3, 0, "ui-button")
+            .element(505, 3, 0, "prim-box")
+            .attr(505, "spec-kind", Some("button"))
+            .attr(505, "a11y-role", Some("button"))
+            .attr(505, "a11y-name", Some("Save"))
             .attr(505, "window-default", Some("true"))
             .listen(505, 13, "click")
-            .text(506, 505, 0, "Save");
+            .element(506, 505, 0, "prim-text")
+            .attr(506, "text", Some("Save"));
         let mut batch = vec![0];
         batch.extend_from_slice(cmds.bytes());
         app.apply(&batch).unwrap();
@@ -5560,22 +5610,17 @@ mod turn_tests {
 
         let mut mount = Commands::new();
         mount
-            .element(420, 3, 0, "ui-text-field")
-            .attr(420, "value", Some("init-edit"))
-            .element(421, 3, 0, "textarea")
-            .attr(421, "value", Some("init-area"))
-            .attr(421, "editable", Some("true"))
+            .element(420, 3, 0, "ui-time-picker")
+            .attr(420, "value", Some("09:30"))
             .element(422, 3, 0, "ui-date-picker")
             .attr(422, "value", Some("2026-04-05"));
         apply_cmds(&mut app, mount);
 
         let root = crate::wire::ROOT;
         let root_hwnd = app.surface.handle(root).unwrap();
-        let edit_key = app.tree.key(420).unwrap();
-        let area_key = app.tree.key(421).unwrap();
+        let time_key = app.tree.key(420).unwrap();
         let date_key = app.tree.key(422).unwrap();
-        let edit_hwnd = app.surface.at(root).unwrap().spec_handle(edit_key).unwrap();
-        let area_hwnd = app.surface.at(root).unwrap().spec_handle(area_key).unwrap();
+        let time_hwnd = app.surface.at(root).unwrap().spec_handle(time_key).unwrap();
         let date_hwnd = app.surface.at(root).unwrap().spec_handle(date_key).unwrap();
 
         let take_apply_pending = |expected: HWND| -> bool {
@@ -5599,63 +5644,40 @@ mod turn_tests {
             saw
         };
 
-        // 1. Control::Edit: controlled value sync, restore_controlled_value, and ApplyValue
+        // 1. CivilEdit (TimePicker): controlled value sync and restore_controlled_value
         //    must not clobber active IME composition, and must settle on WM_IME_ENDCOMPOSITION.
         // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
-        unsafe { SendMessageW(edit_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
-        assert!(composing(edit_hwnd));
-        set_text(edit_hwnd, "composing-edit");
+        unsafe { SendMessageW(time_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
+        assert!(composing(time_hwnd));
+        set_text(time_hwnd, "composing-time");
 
-        let mut update_edit = Commands::new();
-        update_edit.attr(420, "value", Some("server-edit"));
-        apply_cmds(&mut app, update_edit);
-        assert_eq!(window_text(edit_hwnd), "composing-edit");
-
-        app.surface
-            .at_mut(root)
-            .unwrap()
-            .restore_controlled_value(edit_key)
-            .unwrap();
-        assert_eq!(window_text(edit_hwnd), "composing-edit");
+        let mut update_time = Commands::new();
+        update_time.attr(420, "value", Some("14:45"));
+        apply_cmds(&mut app, update_time);
+        assert_eq!(window_text(time_hwnd), "composing-time");
 
         app.surface
             .at_mut(root)
             .unwrap()
-            .reference(&app.tree, 4, edit_key)
+            .restore_controlled_value(time_key)
             .unwrap();
-        assert_eq!(window_text(edit_hwnd), "composing-edit");
+        assert_eq!(window_text(time_hwnd), "composing-time");
 
         // SAFETY: Ending IME composition on this thread's live child HWND.
-        unsafe { SendMessageW(edit_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
-        assert!(!composing(edit_hwnd));
+        unsafe { SendMessageW(time_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
+        assert!(!composing(time_hwnd));
         assert!(
-            take_apply_pending(edit_hwnd),
-            "Control::Edit must post APPLY_PENDING_EDIT when IME composition ends"
+            take_apply_pending(time_hwnd),
+            "CivilEdit (TimePicker) must post APPLY_PENDING_EDIT when IME composition ends"
         );
-        app.surface.at_mut(root).unwrap().settle_edit(edit_hwnd);
-        assert_eq!(window_text(edit_hwnd), "server-edit");
+        app.surface.at_mut(root).unwrap().settle_edit(time_hwnd);
+        assert_ne!(window_text(time_hwnd), "composing-time");
+        assert!(
+            window_text(time_hwnd).contains("45"),
+            "CivilEdit (TimePicker) should reconcile to the deferred controlled time after IME ends"
+        );
 
-        // 2. Control::TextArea: becoming read-only during IME composition defers until end.
-        // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
-        unsafe { SendMessageW(area_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
-        assert!(composing(area_hwnd));
-        set_text(area_hwnd, "composing-area");
-
-        let mut lock_area = Commands::new();
-        lock_area
-            .attr(421, "editable", Some("false"))
-            .attr(421, "value", Some("locked-area"));
-        apply_cmds(&mut app, lock_area);
-        assert_eq!(window_text(area_hwnd), "composing-area");
-
-        // SAFETY: Ending IME composition on this thread's live child HWND.
-        unsafe { SendMessageW(area_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
-        assert!(!composing(area_hwnd));
-        assert!(take_apply_pending(area_hwnd));
-        app.surface.at_mut(root).unwrap().settle_edit(area_hwnd);
-        assert_eq!(window_text(area_hwnd), "locked-area");
-
-        // 3. CivilEdit (DatePicker): controlled value sync defers during IME composition.
+        // 2. CivilEdit (DatePicker): controlled value sync defers during IME composition.
         // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
         unsafe { SendMessageW(date_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
         assert!(composing(date_hwnd));
@@ -5779,7 +5801,7 @@ mod turn_tests {
             "hello"
         );
         assert_eq!(
-            crate::view::spec_search_box_edit(&app.tree, search_key),
+            crate::view::spec_scene_text_edit(&app.tree, search_key),
             Some(edit_key)
         );
         app.deliver_control_event(edit_key, "input", "rust".into())
@@ -6071,10 +6093,14 @@ mod turn_tests {
         });
 
         let mut cmds = Commands::new();
-        cmds.element(430, 3, 0, "ui-button")
+        cmds.element(430, 3, 0, "prim-box")
+            .attr(430, "spec-kind", Some("button"))
+            .attr(430, "a11y-role", Some("button"))
+            .attr(430, "a11y-name", Some("Go"))
             .attr(430, "window-default", Some("true"))
             .listen_with(430, 77, "click", 10, 0)
-            .text(431, 430, 0, "Go");
+            .element(431, 430, 0, "prim-text")
+            .attr(431, "text", Some("Go"));
         let mut batch = vec![0];
         batch.extend_from_slice(cmds.bytes());
         app.apply(&batch).unwrap();
@@ -6235,7 +6261,7 @@ mod turn_tests {
 
     #[test]
     fn native_dirty_guard_skips_stale_writes_and_focus_counter_skips_stale_focus() {
-        use crate::win32::{set_text, window_text};
+        use crate::win32::set_text;
         use crate::wire_builder::{Commands, HoleSpec, HoleValue, TemplateNode, TemplateSpec};
 
         let (gate_tx, gate_rx) = channel::<()>();
@@ -6248,10 +6274,10 @@ mod turn_tests {
             {
                 match handler {
                     // Turn 1 (stale relative to user's in-flight edit & focus change):
-                    // tries to write stale text "stale-1" to edit 440 AND move focus to 441.
+                    // tries to write stale date "2026-01-01" to date picker 440 AND move focus to 441.
                     1 => {
-                        cmds.attr(440, "value", Some("stale-1"));
-                        // Opcode 18: focus reference id=99 (bound to edit 441).
+                        cmds.attr(440, "value", Some("2026-01-01"));
+                        // Opcode 18: focus reference id=99 (bound to date picker 441).
                         let mut out = vec![0];
                         out.extend_from_slice(cmds.bytes());
                         out.push(18);
@@ -6259,10 +6285,10 @@ mod turn_tests {
                         out.extend(99u32.to_le_bytes());
                         return Ok(out);
                     }
-                    // Turn 2 (reporting the user's edit): uppercases the payload.
+                    // Turn 2 (reporting the user's edit): advances to the confirmed date.
                     20 => {
-                        let typed = std::str::from_utf8(&payload).unwrap().to_uppercase();
-                        cmds.attr(440, "value", Some(&typed));
+                        assert_eq!(std::str::from_utf8(&payload).unwrap(), "2026-05-10");
+                        cmds.attr(440, "value", Some("2026-07-04"));
                     }
                     _ => {}
                 }
@@ -6274,8 +6300,8 @@ mod turn_tests {
 
         let other_template = TemplateSpec {
             root: TemplateNode::Element {
-                tag: "ui-text-field".into(),
-                attrs: vec![("value".into(), "other".into())],
+                tag: "ui-date-picker".into(),
+                attrs: vec![("value".into(), "2026-06-01".into())],
                 children: Vec::new(),
             },
             holes: vec![(HoleSpec::Ref, Vec::new())],
@@ -6284,9 +6310,9 @@ mod turn_tests {
 
         let mut mount = Commands::new();
         mount
-            .element(440, 3, 0, "ui-text-field")
-            .attr(440, "value", Some("init"))
-            .listen_with(440, 20, "input", 1, 0)
+            .element(440, 3, 0, "ui-date-picker")
+            .attr(440, "value", Some("2026-04-05"))
+            .listen_with(440, 20, "change", 1, 0)
             .template(1, &other_template)
             .instantiate(441, 3, 0, 1, &[HoleValue::Ref(99)]);
         let mut batch = vec![0];
@@ -6326,14 +6352,14 @@ mod turn_tests {
         APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
 
         // While Turn 1 is InFlight:
-        // 1) `set_text` sends synchronous `WM_COMMAND(EN_CHANGE)` through `window_proc`,
-        //    which marks edit 440 native-dirty and queues its reporting event without
-        //    starting a second turn.
+        // 1) User commits a typed date on date picker 440, which marks it native-dirty
+        //    and queues its reporting event without starting a second turn.
         // 2) Sent focus notification bumps focus_counter.
-        set_text(edit_hwnd, "hello");
+        set_text(edit_hwnd, "2026-05-10");
         APP.with(|state| {
             let mut state = state.borrow_mut();
             let app = state.as_mut().unwrap();
+            assert!(app.commit_civil(edit_hwnd).unwrap());
             assert!(app.dirty.is_dirty(edit_key));
             assert_eq!(app.pump_state, PumpState::InFlight);
             assert_eq!(app.pending_events.len(), 1);
@@ -6345,30 +6371,47 @@ mod turn_tests {
         wait_turn_complete(pump);
         unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
 
-        // Turn 1's stale write "stale-1" MUST be skipped (edit still holds "hello"),
+        // Turn 1's stale write "2026-01-01" MUST be skipped (edit still holds "2026-05-10"),
         // programmatic focus move to other_hwnd MUST be skipped, and Turn 2 is now InFlight!
-        assert_eq!(window_text(edit_hwnd), "hello");
         assert_ne!(unsafe { GetFocus() }, other_hwnd);
         APP.with(|state| {
             let state = state.borrow();
             let app = state.as_ref().unwrap();
+            assert_eq!(
+                app.surface
+                    .at(root)
+                    .unwrap()
+                    .spec_text(&app.tree, edit_key)
+                    .unwrap(),
+                "2026-05-10"
+            );
             assert!(app.dirty.is_dirty(edit_key));
             assert_eq!(app.pump_state, PumpState::InFlight);
         });
 
-        // Release Turn 2 (which saw "hello" and returns "HELLO").
+        // Release Turn 2 (which saw "2026-05-10" and returns "2026-07-04").
         gate_tx.send(()).unwrap();
         wait_turn_complete(pump);
         unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
 
-        // Dirty mark is cleared after the reporting turn applies, and "HELLO" lands!
+        // Dirty mark is cleared after the reporting turn applies, and "2026-07-04" lands!
         APP.with(|state| {
             let state = state.borrow();
             let app = state.as_ref().unwrap();
             assert_eq!(app.pump_state, PumpState::Idle);
             assert!(!app.dirty.is_dirty(edit_key));
+            let actual = app
+                .surface
+                .at(root)
+                .unwrap()
+                .spec_text(&app.tree, edit_key)
+                .unwrap();
+            assert_ne!(actual, "2026-05-10");
+            assert!(
+                actual.contains("2026") && actual.contains('7') && actual.contains('4'),
+                "expected formatted 2026-07-04, got {actual:?}"
+            );
         });
-        assert_eq!(window_text(edit_hwnd), "HELLO");
     }
 
     #[test]
@@ -6504,5 +6547,313 @@ mod turn_tests {
         APP.with(|state| {
             state.borrow_mut().as_mut().unwrap().pump_state = PumpState::Idle;
         });
+    }
+
+    #[test]
+    fn wave2b_scene_controls_default_button_host_copy_text_area_height_and_apply_value() {
+        use crate::spec::plan::Step;
+        use crate::wire_builder::{Commands, HoleSpec, HoleValue, TemplateNode, TemplateSpec};
+
+        crate::effects::register_clipboard_for_tests();
+        let (mut app, _send) = scripted_app();
+        let spec_dir = std::env::temp_dir().join("roc-wave2b-spec-test");
+        app.effects
+            .configure_spec(SpecOptions {
+                storage: spec_dir.join("storage"),
+                output: spec_dir.join("output"),
+                local: Vec::new(),
+                session: Vec::new(),
+                initial_time: 0,
+                live_time: false,
+                live_http: false,
+                live_entropy: false,
+                regional: crate::spec::regional::Regional::default(),
+                machine_id: None,
+                worker_limit: 4,
+            })
+            .unwrap();
+        let received = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u32, String)>::new()));
+        app.script = Some(Box::new({
+            let received = received.clone();
+            move |event| {
+                let mut cmds = Commands::new();
+                if let Event::Turn {
+                    handler, payload, ..
+                } = event
+                {
+                    let text = String::from_utf8_lossy(payload).into_owned();
+                    received.borrow_mut().push((*handler, text.clone()));
+                    if *handler == 102 {
+                        cmds.attr(711, "edit-value", Some(&text));
+                    } else if *handler == 104 {
+                        cmds.attr(741, "edit-value", Some(&text));
+                    }
+                }
+                let mut out = vec![0];
+                out.extend_from_slice(cmds.bytes());
+                out
+            }
+        }));
+
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch)
+        };
+        let step = |command: &'static str, args: Vec<&'static str>| Step {
+            line: 1,
+            column: 1,
+            command,
+            args,
+        };
+
+        // Template for a Ref-bound editable text-area (Ref 77) so we can test ApplyValue (op 4).
+        let ref_area_template = TemplateSpec {
+            root: TemplateNode::Element {
+                tag: "prim-box".into(),
+                attrs: vec![
+                    ("spec-kind".into(), "text-area".into()),
+                    ("a11y-role".into(), "multiline-text-input".into()),
+                    ("a11y-name".into(), "Ref Notes".into()),
+                    ("editable".into(), "true".into()),
+                ],
+                children: vec![TemplateNode::Element {
+                    tag: "prim-text-edit".into(),
+                    attrs: vec![
+                        ("edit-multiline".into(), "true".into()),
+                        ("edit-value".into(), "controlled\nvalue".into()),
+                    ],
+                    children: Vec::new(),
+                }],
+            },
+            holes: vec![(HoleSpec::Ref, Vec::new())],
+        }
+        .encode();
+
+        let mut mount = Commands::new();
+        mount
+            // 1. Default button (Control::Scene)
+            .element(700, 3, 0, "prim-box")
+            .attr(700, "spec-kind", Some("button"))
+            .attr(700, "a11y-role", Some("button"))
+            .attr(700, "a11y-name", Some("Submit"))
+            .attr(700, "window-default", Some("true"))
+            .listen(700, 101, "click")
+            .element(701, 700, 0, "prim-text")
+            .attr(701, "text", Some("Submit"))
+            // 2. Text field (Control::Scene)
+            .element(710, 3, 0, "prim-box")
+            .attr(710, "spec-kind", Some("text-field"))
+            .attr(710, "a11y-role", Some("text-input"))
+            .attr(710, "a11y-name", Some("Email"))
+            .element(711, 710, 0, "prim-text-edit")
+            .attr(711, "edit-value", Some("alice@example.com"))
+            .listen(711, 102, "input")
+            // 3. Copy button (Control::Scene with host-copy)
+            .element(720, 3, 0, "prim-box")
+            .attr(720, "spec-kind", Some("button"))
+            .attr(720, "a11y-role", Some("button"))
+            .attr(720, "a11y-name", Some("Copy Token"))
+            .attr(720, "host-copy", Some("tok_12345"))
+            .listen(720, 103, "host-copy-result")
+            .element(721, 720, 0, "prim-text")
+            .attr(721, "text", Some("Copy Token"))
+            // 4. Read-only text area (Control::Scene with height="fill")
+            .element(730, 3, 0, "prim-box")
+            .attr(730, "spec-kind", Some("text-area"))
+            .attr(730, "a11y-role", Some("multiline-text-input"))
+            .attr(730, "a11y-name", Some("Log"))
+            .attr(730, "editable", Some("false"))
+            .attr(730, "height", Some("fill"))
+            .element(731, 730, 0, "prim-text-edit")
+            .attr(731, "edit-multiline", Some("true"))
+            .attr(731, "edit-read-only", Some("true"))
+            .attr(731, "edit-value", Some("line 1\nline 2"))
+            // 5. Editable text area with height="fixed:180"
+            .element(740, 3, 0, "prim-box")
+            .attr(740, "spec-kind", Some("text-area"))
+            .attr(740, "a11y-role", Some("multiline-text-input"))
+            .attr(740, "a11y-name", Some("Notes"))
+            .attr(740, "editable", Some("true"))
+            .attr(740, "height", Some("fixed:180"))
+            .element(741, 740, 0, "prim-text-edit")
+            .attr(741, "edit-multiline", Some("true"))
+            .attr(741, "edit-value", Some("initial\nnotes"))
+            .listen(741, 104, "input")
+            // 6. Ref-bound text area for ApplyValue (op 4)
+            .template(7, &ref_area_template)
+            .instantiate(745, 3, 0, 7, &[HoleValue::Ref(77)])
+            // 7. Icon (Control::Scene)
+            .element(750, 3, 0, "prim-box")
+            .attr(750, "spec-kind", Some("icon"))
+            .attr(750, "a11y-role", Some("image"))
+            .attr(750, "a11y-name", Some("Warning"));
+        apply_cmds(&mut app, mount).unwrap();
+
+        // A. Text-field expect-text, fill, and press-enter -> invokes unique window-default button.
+        app.spec_step(&step(
+            "expect-text",
+            vec!["1", "text-field", "Email", "alice@example.com"],
+        ))
+        .unwrap();
+        app.spec_step(&step(
+            "fill",
+            vec!["1", "text-field", "Email", "bob@example.com"],
+        ))
+        .unwrap();
+        app.spec_step(&step(
+            "expect-text",
+            vec!["1", "text-field", "Email", "bob@example.com"],
+        ))
+        .unwrap();
+        app.spec_step(&step("press-enter", vec!["1", "text-field", "Email"]))
+            .unwrap();
+        assert_eq!(
+            *received.borrow(),
+            vec![(102, "bob@example.com".to_owned()), (101, String::new()),]
+        );
+        received.borrow_mut().clear();
+
+        // Disabled window-default button is not invoked by press-enter on text-field.
+        let mut disable_default = Commands::new();
+        disable_default.attr(700, "a11y-disabled", Some("true"));
+        apply_cmds(&mut app, disable_default).unwrap();
+        app.spec_step(&step(
+            "expect-disabled",
+            vec!["1", "button", "Submit", "true"],
+        ))
+        .unwrap();
+        app.spec_step(&step("press-enter", vec!["1", "text-field", "Email"]))
+            .unwrap();
+        assert!(received.borrow().is_empty());
+
+        // Re-enable default button, then verify a second window-default fails uniqueness check.
+        let mut two_defaults = Commands::new();
+        two_defaults
+            .attr(700, "a11y-disabled", None)
+            .attr(720, "window-default", Some("true"));
+        let err = apply_cmds(&mut app, two_defaults)
+            .expect_err("mounting two window-default Control::Scene buttons must fail");
+        assert!(err.contains("default"), "{err}");
+
+        // Restore unique default button.
+        let mut one_default = Commands::new();
+        one_default.attr(720, "window-default", None);
+        apply_cmds(&mut app, one_default).unwrap();
+
+        // B. Copy button (host-copy + host-copy-result): copied, unavailable, invalid, too-large.
+        app.spec_step(&step("click", vec!["1", "button", "Copy Token"]))
+            .unwrap();
+        assert_eq!(*received.borrow(), vec![(103, "copied".to_owned())]);
+        app.spec_step(&step("expect-clipboard", vec!["1", "tok_12345"]))
+            .unwrap();
+        received.borrow_mut().clear();
+
+        app.spec_step(&step("clipboard-busy", vec![])).unwrap();
+        app.spec_step(&step("click", vec!["1", "button", "Copy Token"]))
+            .unwrap();
+        assert_eq!(*received.borrow(), vec![(103, "unavailable".to_owned())]);
+        received.borrow_mut().clear();
+
+        let mut bad_nul = Commands::new();
+        bad_nul.attr(720, "host-copy", Some("bad\0nul"));
+        apply_cmds(&mut app, bad_nul).unwrap();
+        app.spec_step(&step("click", vec!["1", "button", "Copy Token"]))
+            .unwrap();
+        assert_eq!(*received.borrow(), vec![(103, "invalid".to_owned())]);
+        received.borrow_mut().clear();
+
+        let huge = "a".repeat(32 * 1024 + 1);
+        let mut too_big = Commands::new();
+        too_big.attr(720, "host-copy", Some(&huge));
+        apply_cmds(&mut app, too_big).unwrap();
+        app.spec_step(&step("click", vec!["1", "button", "Copy Token"]))
+            .unwrap();
+        assert_eq!(*received.borrow(), vec![(103, "too-large".to_owned())]);
+        received.borrow_mut().clear();
+
+        // C. Read-only text area refuses fill and preserves LF newlines in expect-text.
+        app.spec_step(&step(
+            "expect-text",
+            vec!["1", "text-area", "Log", "line 1\nline 2"],
+        ))
+        .unwrap();
+        let ro_err = app
+            .spec_step(&step("fill", vec!["1", "text-area", "Log", "nope"]))
+            .expect_err("fill on read-only text-area must fail");
+        assert!(
+            ro_err.contains("cannot fill a read-only text area"),
+            "{ro_err}"
+        );
+
+        // D. Editable text area canonicalizes CRLF -> LF, dispatches input, and supports ApplyValue (op 4).
+        app.spec_step(&step(
+            "fill",
+            vec!["1", "text-area", "Notes", "alpha\r\nbeta"],
+        ))
+        .unwrap();
+        assert_eq!(*received.borrow(), vec![(104, "alpha\nbeta".to_owned())]);
+        app.spec_step(&step(
+            "expect-text",
+            vec!["1", "text-area", "Notes", "alpha\nbeta"],
+        ))
+        .unwrap();
+
+        // ApplyValue (opcode 18, op=4, ref=77) restores controlled edit-value ("controlled\nvalue").
+        app.spec_step(&step(
+            "fill",
+            vec!["1", "text-area", "Ref Notes", "draft\ntext"],
+        ))
+        .unwrap();
+        app.spec_step(&step(
+            "expect-text",
+            vec!["1", "text-area", "Ref Notes", "draft\ntext"],
+        ))
+        .unwrap();
+        let mut apply_val_batch = vec![0, 18, 4];
+        apply_val_batch.extend_from_slice(&77u32.to_le_bytes());
+        app.apply(&apply_val_batch).unwrap();
+        app.spec_step(&step(
+            "expect-text",
+            vec!["1", "text-area", "Ref Notes", "controlled\nvalue"],
+        ))
+        .unwrap();
+
+        // E. Layout sizing: height="fixed:180" and height="fill" both lay out with positive heights,
+        //    and height="fixed:180" matches 180 DIP (scaled by DPI).
+        let root = crate::wire::ROOT;
+        let fixed_key = app.tree.key(740).unwrap();
+        let fill_key = app.tree.key(730).unwrap();
+        let fixed_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(fixed_key)
+            .unwrap();
+        let fill_hwnd = app.surface.at(root).unwrap().spec_handle(fill_key).unwrap();
+        let mut fixed_rect = RECT::default();
+        let mut fill_rect = RECT::default();
+        // SAFETY: Both HWNDs are live child windows on this thread.
+        unsafe {
+            GetWindowRect(fixed_hwnd, &mut fixed_rect);
+            GetWindowRect(fill_hwnd, &mut fill_rect);
+        }
+        assert!(
+            fixed_rect.bottom - fixed_rect.top >= 170,
+            "expected fixed:180 height >= 170px, got {}",
+            fixed_rect.bottom - fixed_rect.top
+        );
+        assert!(
+            fill_rect.bottom - fill_rect.top > 0,
+            "expected fill text-area to have positive height, got {}",
+            fill_rect.bottom - fill_rect.top
+        );
+
+        // F. Icon is discoverable via spec controls_in / expect-text.
+        app.spec_step(&step(
+            "expect-text",
+            vec!["1", "icon", "Warning", "Warning"],
+        ))
+        .unwrap();
     }
 }

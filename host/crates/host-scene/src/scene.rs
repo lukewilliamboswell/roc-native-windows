@@ -168,6 +168,13 @@ impl SceneNode {
         true
     }
 
+    /// Whether this node is read-only (blocks text mutation while allowing focus,
+    /// selection, and clipboard copy).
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.a11y.read_only || (self.kind == NodeKind::TextEdit && self.text_edit_props.read_only)
+    }
+
     /// Whether this node can currently hold keyboard focus.
     #[must_use]
     pub fn is_focus_eligible(&self) -> bool {
@@ -614,6 +621,9 @@ impl Scene {
             if key == "a11y-disabled" {
                 input_policy_changed = true;
             }
+            if key == "a11y-read-only" && node.kind == NodeKind::TextEdit {
+                apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
+            }
             // A11y metadata does not alter geometry, only semantic tree.
             if input_policy_changed {
                 self.reconcile_input_state();
@@ -899,13 +909,7 @@ impl Scene {
                 }
                 if node.text_edit_props.font_family != family {
                     node.text_edit_props.font_family = family;
-                    if let Some(edit) = node.text_edit.as_mut() {
-                        edit.apply_props(
-                            &node.text_edit_props,
-                            &mut self.font_cx,
-                            &mut self.layout_cx,
-                        );
-                    }
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
                     layout_changed = true;
                 }
             }
@@ -919,13 +923,7 @@ impl Scene {
                     }
                     if (node.text_edit_props.font_size - sz).abs() > f32::EPSILON {
                         node.text_edit_props.font_size = sz;
-                        if let Some(edit) = node.text_edit.as_mut() {
-                            edit.apply_props(
-                                &node.text_edit_props,
-                                &mut self.font_cx,
-                                &mut self.layout_cx,
-                            );
-                        }
+                        apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
                         layout_changed = true;
                     }
                 }
@@ -956,13 +954,7 @@ impl Scene {
                     }
                     if node.text_edit_props.color != c {
                         node.text_edit_props.color = c;
-                        if let Some(edit) = node.text_edit.as_mut() {
-                            edit.apply_props(
-                                &node.text_edit_props,
-                                &mut self.font_cx,
-                                &mut self.layout_cx,
-                            );
-                        }
+                        apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
                         visual_changed = true;
                     }
                 }
@@ -1048,7 +1040,7 @@ impl Scene {
             }
 
             // --- Text-edit attrs ---
-            "value" => {
+            "value" | "edit-value" => {
                 node.text_edit_props.value = value.to_owned();
                 if let Some(edit) = node.text_edit.as_mut()
                     && edit.sync_controlled_value(value, &mut self.font_cx, &mut self.layout_cx)
@@ -1056,56 +1048,47 @@ impl Scene {
                     visual_changed = true;
                 }
             }
-            "placeholder" => {
+            "placeholder" | "edit-placeholder" => {
                 if node.text_edit_props.placeholder != value {
                     node.text_edit_props.placeholder = value.to_owned();
                     visual_changed = true;
                 }
             }
-            "input-mode" => {
+            "input-mode" | "edit-input-mode" => {
                 let mode = match value.trim() {
                     "password" => InputMode::Password,
                     _ => InputMode::Plain,
                 };
                 if node.text_edit_props.input_mode != mode {
                     node.text_edit_props.input_mode = mode;
-                    if let Some(edit) = node.text_edit.as_mut() {
-                        edit.apply_props(
-                            &node.text_edit_props,
-                            &mut self.font_cx,
-                            &mut self.layout_cx,
-                        );
-                    }
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
                     visual_changed = true;
                 }
             }
-            "multiline" => {
+            "multiline" | "edit-multiline" => {
                 if let Some(m) = parse_bool(value)
                     && node.text_edit_props.multiline != m
                 {
                     node.text_edit_props.multiline = m;
-                    if let Some(edit) = node.text_edit.as_mut() {
-                        edit.apply_props(
-                            &node.text_edit_props,
-                            &mut self.font_cx,
-                            &mut self.layout_cx,
-                        );
-                    }
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
                     layout_changed = true;
                 }
             }
-            "enabled" => {
+            "read-only" | "edit-read-only" => {
+                if let Some(ro) = parse_bool(value)
+                    && node.text_edit_props.read_only != ro
+                {
+                    node.text_edit_props.read_only = ro;
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
+                    visual_changed = true;
+                }
+            }
+            "enabled" | "edit-enabled" => {
                 if let Some(e) = parse_bool(value)
                     && node.text_edit_props.enabled != e
                 {
                     node.text_edit_props.enabled = e;
-                    if let Some(edit) = node.text_edit.as_mut() {
-                        edit.apply_props(
-                            &node.text_edit_props,
-                            &mut self.font_cx,
-                            &mut self.layout_cx,
-                        );
-                    }
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
                     input_policy_changed = true;
                     visual_changed = true;
                 }
@@ -1974,7 +1957,7 @@ impl Scene {
         let Some(node) = self.nodes.get_mut(&focused) else {
             return;
         };
-        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return;
         }
         if let Some(edit) = node.text_edit.as_mut()
@@ -1990,6 +1973,89 @@ impl Scene {
         }
     }
 
+    /// Return the currently selected plain text of the focused `prim-text-edit`
+    /// for clipboard copy (allowed on read-only editors, blocked on password fields).
+    #[must_use]
+    pub fn copy_selected_text(&self) -> Option<String> {
+        let focused = self.focused?;
+        let node = self.nodes.get(&focused)?;
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+            return None;
+        }
+        let selected = node.text_edit.as_ref()?.selected_text();
+        (!selected.is_empty()).then_some(selected)
+    }
+
+    /// Cut the currently selected plain text of the focused `prim-text-edit`
+    /// (blocked on read-only and password editors). Emits `SceneEvent::TextInput`.
+    pub fn cut_selected_text(&mut self) -> Option<String> {
+        if !self.input_open() {
+            return None;
+        }
+        let focused = self.focused?;
+        let node = self.nodes.get_mut(&focused)?;
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
+            return None;
+        }
+        let edit = node.text_edit.as_mut()?;
+        let cut = edit.cut_selected_text(&mut self.font_cx, &mut self.layout_cx)?;
+        let committed = edit.committed_text();
+        let bounds = node.damage_bounds();
+        self.damage.mark_rect(bounds);
+        self.events.push(SceneEvent::TextInput {
+            node: focused,
+            text: committed,
+        });
+        Some(cut)
+    }
+
+    /// Paste `text` into the focused `prim-text-edit` (blocked on read-only editors).
+    /// Emits `SceneEvent::TextInput` and returns `true` if modified.
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        if !self.input_open() || text.is_empty() {
+            return false;
+        }
+        let Some(focused) = self.focused else {
+            return false;
+        };
+        let Some(node) = self.nodes.get_mut(&focused) else {
+            return false;
+        };
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
+            return false;
+        }
+        if let Some(edit) = node.text_edit.as_mut()
+            && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
+        {
+            let committed = edit.committed_text();
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+            self.events.push(SceneEvent::TextInput {
+                node: focused,
+                text: committed,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Select all text in `id` if it is an enabled `prim-text-edit`.
+    pub fn select_all_text(&mut self, id: NodeId) -> bool {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return false;
+        };
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+            return false;
+        }
+        if let Some(edit) = node.text_edit.as_mut() {
+            edit.select_all(&mut self.font_cx, &mut self.layout_cx);
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+            return true;
+        }
+        false
+    }
+
     /// Begin an IME composition session on the currently focused `prim-text-edit`.
     pub fn ime_start_composition(&mut self) {
         let Some(focused) = self.focused else {
@@ -1998,7 +2064,7 @@ impl Scene {
         let Some(node) = self.nodes.get_mut(&focused) else {
             return;
         };
-        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return;
         }
         if let Some(edit) = node.text_edit.as_mut() {
@@ -2017,7 +2083,7 @@ impl Scene {
         let Some(node) = self.nodes.get_mut(&target) else {
             return;
         };
-        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return;
         }
         if let Some(edit) = node.text_edit.as_mut() {
@@ -2041,7 +2107,7 @@ impl Scene {
         let Some(node) = self.nodes.get_mut(&target) else {
             return;
         };
-        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return;
         }
         if let Some(edit) = node.text_edit.as_mut() {
@@ -2566,4 +2632,16 @@ pub(crate) fn build_parley_text_layout(
     layout.set_alignment(alignment, AlignmentOptions::default());
     layout.break_all_lines(max_advance);
     layout
+}
+
+fn apply_node_text_edit_props(
+    node: &mut SceneNode,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+) {
+    if let Some(edit) = node.text_edit.as_mut() {
+        let mut effective = node.text_edit_props.clone();
+        effective.read_only = effective.read_only || node.a11y.read_only;
+        edit.apply_props(&effective, font_cx, layout_cx);
+    }
 }

@@ -375,9 +375,10 @@ fn leaf(rng: &mut Rng) -> Shape {
             rows: rng.range(0, 25),
             height: height_spec(rng),
         },
-        7 => Natural::TextArea {
-            rows: rng.range(0, 8),
-            height: height_spec(rng),
+        7 => Natural::Scene {
+            width: rng.chance(50).then(|| rng.range(40, 300)),
+            height: rng.range(24, 160),
+            height_spec: height_spec(rng),
         },
         8 => Natural::Toolbar,
         9 => {
@@ -2522,9 +2523,10 @@ fn split_pane_and_scroll_view_match_reference_with_viewport_height() {
             key: 3,
             parent: Some(0),
             shape: Shape::Leaf {
-                natural: Natural::TextArea {
-                    rows: 5,
-                    height: HeightSpec::Fill,
+                natural: Natural::Scene {
+                    width: None,
+                    height: 120,
+                    height_spec: HeightSpec::Fill,
                 },
                 caption: String::new(),
                 label: None,

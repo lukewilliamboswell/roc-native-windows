@@ -265,7 +265,9 @@ impl A11yTree {
         if !enabled {
             ak_node.set_disabled();
         }
-        if a11y.read_only {
+        let is_read_only =
+            a11y.read_only || (kind == NodeKind::TextEdit && text_edit_props.read_only);
+        if is_read_only {
             ak_node.set_read_only();
         }
         if let Some(expanded) = a11y.expanded {
@@ -339,9 +341,11 @@ impl A11yTree {
                 ak_node.set_placeholder(text_edit_props.placeholder.clone());
             }
             if enabled {
-                ak_node.add_action(Action::SetValue);
+                if !is_read_only {
+                    ak_node.add_action(Action::SetValue);
+                    ak_node.add_action(Action::ReplaceSelectedText);
+                }
                 ak_node.add_action(Action::SetTextSelection);
-                ak_node.add_action(Action::ReplaceSelectedText);
             }
 
             let mut run_nodes = Vec::new();
@@ -461,10 +465,13 @@ impl A11yTree {
                 }
             }
             SceneAction::SetValue { node, value } => {
+                let is_writable_text_edit = scene.node(*node).is_some_and(|n| {
+                    n.kind == NodeKind::TextEdit && n.is_enabled() && !n.is_read_only()
+                });
                 let is_text_edit = scene
                     .node(*node)
-                    .is_some_and(|n| n.kind == NodeKind::TextEdit && n.is_enabled());
-                if is_text_edit {
+                    .is_some_and(|n| n.kind == NodeKind::TextEdit);
+                if is_writable_text_edit {
                     scene.set_text(*node, value);
                     let committed = scene
                         .node(*node)
@@ -474,7 +481,8 @@ impl A11yTree {
                         node: *node,
                         text: committed,
                     });
-                } else if scene.is_live_in_tree(*node)
+                } else if !is_text_edit
+                    && scene.is_live_in_tree(*node)
                     && scene.node(*node).is_some_and(|n| n.is_enabled())
                 {
                     scene.push_a11y_action(*node, format!("set-value:{value}"));
@@ -561,6 +569,7 @@ fn resolve_role(
         Some(A11yRole::RadioGroup) => Role::RadioGroup,
         Some(A11yRole::Slider) => Role::Slider,
         Some(A11yRole::TextInput) => text_input_role(input_mode, multiline),
+        Some(A11yRole::MultilineTextInput) => text_input_role(input_mode, true),
         Some(A11yRole::Search) => {
             if kind == NodeKind::TextEdit {
                 Role::SearchInput
@@ -574,6 +583,7 @@ fn resolve_role(
         Some(A11yRole::Progress) => Role::ProgressIndicator,
         Some(A11yRole::Disclosure) => Role::DisclosureTriangle,
         Some(A11yRole::Separator) => Role::Splitter,
+        Some(A11yRole::Image) => Role::Image,
         Some(A11yRole::Label) => Role::Label,
         Some(A11yRole::Generic) => Role::GenericContainer,
         None => match kind {

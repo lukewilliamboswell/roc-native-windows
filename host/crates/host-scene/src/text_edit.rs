@@ -225,6 +225,7 @@ pub struct TextEditState {
     editor: PlainEditor<ColorBrush>,
     mode: InputMode,
     multiline: bool,
+    read_only: bool,
     enabled: bool,
     mask_char: char,
     /// Real secret text when `mode == InputMode::Password`.
@@ -232,6 +233,8 @@ pub struct TextEditState {
     /// Character-index `(anchor, focus)` selection mirror for `Password` mode
     /// (ensures password editing stays exact even in zero-font headless tests).
     password_sel: (usize, usize),
+    /// Fallback full-buffer selection flag for zero-font headless `select_all()`.
+    fallback_select_all: bool,
     /// Active IME session flag (true from `ime_start_composition` until `ime_end_composition`,
     /// or while `editor.is_composing()`).
     ime_active: bool,
@@ -253,6 +256,7 @@ impl std::fmt::Debug for TextEditState {
         f.debug_struct("TextEditState")
             .field("mode", &self.mode)
             .field("multiline", &self.multiline)
+            .field("read_only", &self.read_only)
             .field("enabled", &self.enabled)
             .field("is_composing", &self.is_composing())
             .field(
@@ -279,10 +283,12 @@ impl TextEditState {
             editor,
             mode: props.input_mode,
             multiline: props.multiline,
+            read_only: props.read_only,
             enabled: props.enabled,
             mask_char: DEFAULT_PASSWORD_MASK,
             secret: String::new(),
             password_sel: (0, 0),
+            fallback_select_all: false,
             ime_active: false,
             pending_controlled_value: None,
             ime_deferred_count: 0,
@@ -308,6 +314,7 @@ impl TextEditState {
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
         self.multiline = props.multiline;
+        self.read_only = props.read_only;
         self.enabled = props.enabled;
 
         let style_changed = self.font_family != props.font_family
@@ -367,6 +374,12 @@ impl TextEditState {
     #[must_use]
     pub const fn is_multiline(&self) -> bool {
         self.multiline
+    }
+
+    /// Whether this editor blocks user mutations while allowing focus, selection, and copy.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Whether this editor is currently enabled.
@@ -456,6 +469,7 @@ impl TextEditState {
     }
 
     fn set_value_immediate(&mut self, value: &str) {
+        self.fallback_select_all = false;
         let sanitized = self.sanitize_input(value);
         match self.mode {
             InputMode::Plain => {
@@ -491,9 +505,10 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) -> bool {
-        if !self.enabled || text.is_empty() {
+        if !self.enabled || self.read_only || text.is_empty() {
             return false;
         }
+        self.fallback_select_all = false;
         let sanitized = self.sanitize_input(text);
         if sanitized.is_empty() {
             return false;
@@ -532,9 +547,10 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) -> bool {
-        if !self.enabled {
+        if !self.enabled || self.read_only {
             return false;
         }
+        self.fallback_select_all = false;
         let sanitized = self.sanitize_input(text);
         match self.mode {
             InputMode::Plain => {
@@ -568,9 +584,10 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) -> bool {
-        if !self.enabled {
+        if !self.enabled || self.read_only {
             return false;
         }
+        self.fallback_select_all = false;
         let before = self.committed_text();
         match self.mode {
             InputMode::Plain => {
@@ -612,9 +629,10 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) -> bool {
-        if !self.enabled {
+        if !self.enabled || self.read_only {
             return false;
         }
+        self.fallback_select_all = false;
         let before = self.committed_text();
         match self.mode {
             InputMode::Plain => {
@@ -654,6 +672,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         if self.mode == InputMode::Password {
             let (anchor, focus) = self.password_sel;
             let next_focus = focus.saturating_sub(1);
@@ -678,6 +697,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         if self.mode == InputMode::Password {
             let max_chars = self.secret.chars().count();
             let (anchor, focus) = self.password_sel;
@@ -707,6 +727,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         if self.mode == InputMode::Password {
             let anchor_chars = self.password_sel.0;
             self.password_sel = if extend { (anchor_chars, 0) } else { (0, 0) };
@@ -742,6 +763,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         if self.mode == InputMode::Password {
             let max_chars = self.secret.chars().count();
             let anchor_chars = self.password_sel.0;
@@ -779,6 +801,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.select_up();
@@ -794,6 +817,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.select_down();
@@ -809,6 +833,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.select_to_line_start();
@@ -824,6 +849,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.select_to_line_end();
@@ -842,6 +868,8 @@ impl TextEditState {
             self.password_sel = (0, self.secret.chars().count());
         }
         self.editor.driver(font_cx, layout_cx).select_all();
+        self.fallback_select_all = self.editor.raw_selection().text_range().is_empty()
+            && !self.editor.raw_text().is_empty();
     }
 
     /// Select a UTF-8 byte range inside `displayed_text()`.
@@ -852,6 +880,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         let text_len = self.editor.raw_text().len();
         let a = clamp_char_boundary(self.editor.raw_text(), anchor.min(text_len));
         let f = clamp_char_boundary(self.editor.raw_text(), focus.min(text_len));
@@ -876,6 +905,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
+        self.fallback_select_all = false;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.extend_selection_to_point(x, y);
@@ -886,7 +916,7 @@ impl TextEditState {
 
     /// Handle `WM_IME_STARTCOMPOSITION`.
     pub fn ime_start_composition(&mut self) {
-        if self.mode == InputMode::Password || !self.enabled {
+        if self.mode == InputMode::Password || !self.enabled || self.read_only {
             return;
         }
         self.ime_active = true;
@@ -903,7 +933,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        if self.mode == InputMode::Password || !self.enabled {
+        if self.mode == InputMode::Password || !self.enabled || self.read_only {
             return;
         }
         self.ime_active = true;
@@ -930,7 +960,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) -> String {
-        if self.mode == InputMode::Password || !self.enabled {
+        if self.mode == InputMode::Password || !self.enabled || self.read_only {
             return self.committed_text();
         }
         let sanitized = self.sanitize_input(result);
@@ -1036,7 +1066,41 @@ impl TextEditState {
     /// Return the current UTF-8 byte range of the active selection in `displayed_text()`.
     #[must_use]
     pub fn selection_byte_range(&self) -> Range<usize> {
-        self.editor.raw_selection().text_range()
+        let range = self.editor.raw_selection().text_range();
+        if range.is_empty() && self.fallback_select_all {
+            0..self.editor.raw_text().len()
+        } else {
+            range
+        }
+    }
+
+    /// Return the currently selected plain text (empty in `Password` mode so
+    /// secrets are never copied to the clipboard).
+    #[must_use]
+    pub fn selected_text(&self) -> String {
+        if self.mode == InputMode::Password {
+            return String::new();
+        }
+        let range = self.selection_byte_range();
+        self.editor.raw_text().get(range).unwrap_or("").to_owned()
+    }
+
+    /// Cut the currently selected plain text, returning `Some(cut)` if the
+    /// editor is enabled, writable, non-password, and had a non-empty selection.
+    pub fn cut_selected_text(
+        &mut self,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> Option<String> {
+        if !self.enabled || self.read_only || self.mode == InputMode::Password {
+            return None;
+        }
+        let selected = self.selected_text();
+        if selected.is_empty() {
+            return None;
+        }
+        self.replace_selected_text("", font_cx, layout_cx);
+        Some(selected)
     }
 
     /// Return the count of selected Unicode scalar values.

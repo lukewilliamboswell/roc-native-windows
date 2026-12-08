@@ -769,22 +769,16 @@ mod tests {
     }
 
     #[test]
-    fn vector_glyphs_paint_on_buttons_toolbars_tabs_and_standalone_icon_without_gdi_leaks() {
+    fn vector_glyphs_paint_on_buttons_toolbars_and_tabs_without_gdi_leaks() {
         use crate::style::{Appearance, ButtonEmphasis, native::Fonts};
         use crate::test_host::{CONTENT, TestHost};
 
         let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
             c.element(3, CONTENT, 0, "ui-vstack")
-                .element(10, 3, 0, "ui-button")
+                .element(10, 3, 0, "ui-file-button")
                 .attr(10, "emphasis", Some("critical"))
                 .attr(10, "command-icon", Some("glyph:E74D"))
                 .text(11, 10, 0, "Delete")
-                .element(12, 3, 0, "ui-icon")
-                .attr(12, "glyph", Some("E713"))
-                .attr(12, "size", Some("24"))
-                .attr(12, "tone", Some("critical"))
-                .attr(12, "graphic-kind", Some("described"))
-                .attr(12, "label", Some("Settings"))
                 .element(20, 3, 0, "ui-toolbar")
                 .attr(20, "label", Some("Actions"))
                 .element(21, 20, 0, "ui-toolbar-button")
@@ -807,17 +801,8 @@ mod tests {
         });
 
         let btn_hwnd = host.handle(10);
-        let icon_hwnd = host.handle(12);
         let tb_hwnd = host.handle(20);
         let tab_hwnd = host.handle(30);
-
-        // Standalone `Ui.icon` paints with zero GDI allocations.
-        let (w, h, _, work) = capture_control(icon_hwnd);
-        assert!(w >= 24 && h >= 24, "icon size {w}x{h}");
-        work.at_most(&[
-            (crate::work::Op::CreateBrush, 0),
-            (crate::work::Op::DeleteObject, 0),
-        ]);
 
         // Tab with vector glyph paints with zero GDI allocations.
         let (_, _, _, work) = capture_control(tab_hwnd);
@@ -997,41 +982,25 @@ mod tests {
     }
 
     #[test]
-    fn fluent_text_field_and_text_area_password_feedback_and_rounded_frame() {
+    fn fluent_civil_edit_invalid_feedback_and_rounded_frame() {
         use crate::test_host::{CONTENT, TestHost};
 
         for appearance in [
             "light;0,120,215;system;system",
             "dark;0,120,215;system;system",
         ] {
-            let mut host = TestHost::mount(appearance, |c| {
+            let host = TestHost::mount(appearance, |c| {
                 c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-text-field")
-                    .attr(10, "label", Some("Password"))
-                    .attr(10, "value", Some("secret"))
-                    .attr(10, "input-mode", Some("password"))
-                    .attr(10, "feedback", Some("Must be 12 characters"))
-                    .element(11, 3, 0, "textarea")
-                    .attr(11, "label", Some("Notes"))
-                    .attr(11, "value", Some("Draft"))
-                    .attr(11, "feedback", Some("Required"));
+                    .element(10, 3, 0, "ui-date-picker")
+                    .attr(10, "label", Some("Date"))
+                    .attr(10, "value", Some("2026-01-15"));
             });
             let edit = host.handle(10);
-            let area = host.handle(11);
-            // Password mode sets ES_PASSWORD and masking glyph.
-            // SAFETY: Live edit control on this thread.
-            unsafe {
-                assert_ne!(
-                    GetWindowLongPtrW(edit, GWL_STYLE) as u32 & ES_PASSWORD as u32,
-                    0
-                );
-                assert_eq!(SendMessageW(edit, EM_GETPASSWORDCHAR, 0, 0), 0x25CF);
-            }
             let fc = props::field_colors(edit).expect("fluent edit colors");
-            assert!(props::field_invalid(edit));
-            assert!(props::field_invalid(area));
+            assert!(!props::field_invalid(edit));
 
-            // Invalid state paints critical border + 2px critical bottom bar with zero GDI leaks.
+            set_field_invalid(edit, true);
+            assert!(props::field_invalid(edit));
             let (_, _, invalid_pixels, work) = capture_window_frame(edit);
             work.at_most(&[
                 (crate::work::Op::CreateBrush, 0),
@@ -1042,23 +1011,8 @@ mod tests {
                 "expected critical border/bar pixels for {appearance}"
             );
 
-            // Clearing feedback & switching back to PlainText removes ES_PASSWORD and critical border.
-            host.apply(|c| {
-                c.attr(10, "input-mode", Some("plain"))
-                    .attr(10, "feedback", Some(""))
-                    .attr(11, "feedback", Some(""));
-            });
-            // SAFETY: Live edit control on this thread.
-            unsafe {
-                assert_eq!(
-                    GetWindowLongPtrW(edit, GWL_STYLE) as u32 & ES_PASSWORD as u32,
-                    0
-                );
-                assert_eq!(SendMessageW(edit, EM_GETPASSWORDCHAR, 0, 0), 0);
-            }
+            set_field_invalid(edit, false);
             assert!(!props::field_invalid(edit));
-            assert!(!props::field_invalid(area));
-
             let (_, _, rest_pixels, work) = capture_window_frame(edit);
             work.at_most(&[
                 (crate::work::Op::CreateBrush, 0),
