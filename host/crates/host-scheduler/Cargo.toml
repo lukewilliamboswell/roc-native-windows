@@ -1,0 +1,9 @@
+[package]
+name = "host-scheduler"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Worker admission, waiting and eviction for the Windows host: a pure core with no Win32"
+
+[dev-dependencies]
+proptest = { workspace = true }

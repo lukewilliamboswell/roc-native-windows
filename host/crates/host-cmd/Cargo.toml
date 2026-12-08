@@ -1,0 +1,9 @@
+[package]
+name = "host-cmd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Command-line quoting and pipe buffering for the Windows host: a pure core with no Win32"
+
+[dev-dependencies]
+proptest = { workspace = true }

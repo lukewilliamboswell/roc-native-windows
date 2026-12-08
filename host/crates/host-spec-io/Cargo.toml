@@ -1,0 +1,9 @@
+[package]
+name = "host-spec-io"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Simulated connections and processes for the spec runner: a pure core with no Win32"
+
+[dev-dependencies]
+proptest = { workspace = true }

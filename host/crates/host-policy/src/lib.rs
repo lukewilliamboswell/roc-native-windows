@@ -1,0 +1,7 @@
+//! Grants and caller context for the Windows host.
+//!
+//! This crate canonicalises and matches HTTP origins and TCP endpoints,
+//! holds the sealed, write-once grant table, and states which caller
+//! contexts may call which effects. It is a pure core: it has no Win32, starts
+//! no thread, reads no clock and owns no global. Reading registrations from
+//! Roc is its shell, in the host crate.

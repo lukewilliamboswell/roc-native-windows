@@ -142,7 +142,7 @@ jobs:
           name: platform-bundle
           path: dist/platform
       - name: Run Windows host unit tests
-        run: cargo test --locked --manifest-path host/Cargo.toml
+        run: cargo test --locked --manifest-path host/Cargo.toml --workspace
       - name: Run Windows installer tests
         run: cargo test --locked --manifest-path packaging/Cargo.toml
       - name: Run native Windows scenarios

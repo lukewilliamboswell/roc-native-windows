@@ -1,0 +1,17 @@
+[package]
+name = "host-handles"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Typed host-owned handle slots for the Windows host: a pure core with no Win32"
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+# `loom` checks the lock-free protocols. It runs only with `--cfg loom`
+# (docs/contributing.adoc, "Host crates").
+[target.'cfg(loom)'.dev-dependencies]
+loom = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

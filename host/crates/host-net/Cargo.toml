@@ -1,0 +1,9 @@
+[package]
+name = "host-net"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "TCP and TLS connection state for the Windows host: a pure core with no Win32"
+
+[dev-dependencies]
+proptest = { workspace = true }

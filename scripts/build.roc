@@ -94,14 +94,15 @@ check! = |roc| {
 		step!("roc-stable", ["test", file])?
 	}
 	check_glue!(roc)?
-	step!("cargo", ["fmt", "--manifest-path", "host/Cargo.toml", "--check"])?
-	step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings"])?
-	step!("cargo", ["test", "--manifest-path", "host/Cargo.toml", "--locked"])?
+	# The host is a workspace: the host crate and its pure cores in host/crates.
+	step!("cargo", ["fmt", "--manifest-path", "host/Cargo.toml", "--all", "--check"])?
+	step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"])?
+	step!("cargo", ["test", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace"])?
 	step!("cargo", ["fmt", "--manifest-path", "packaging/Cargo.toml", "--check"])?
 	step!("cargo", ["clippy", "--manifest-path", "packaging/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings"])?
 	step!("cargo", ["test", "--manifest-path", "packaging/Cargo.toml", "--locked"])?
 	for target in windows_targets {
-		step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--target", target.rust, "--", "-D", "warnings"])?
+		step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace", "--target", target.rust, "--", "-D", "warnings"])?
 	}
 	for file in ["platform/main.roc", "cli/windows.roc"] {
 		step!(roc, ["check", file])?

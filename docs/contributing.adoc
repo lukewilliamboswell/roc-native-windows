@@ -975,6 +975,48 @@ cd examples/counter
 roc ../../cli/windows.roc -- package --target x64mingw
 ----
 
+[#host-crates]
+=== Host crates
+
+`host/` is a Cargo workspace. The host crate, `roc-native-windows`, is
+the root package, so `cargo build --manifest-path host/Cargo.toml` still
+writes `libroc_native_windows.a`. Pure cores live under `host/crates/`,
+each named with a `host-` prefix: `host-policy`, `host-scheduler`,
+`host-reactor`, `host-handles`, `host-net`, `host-cmd` and `host-spec-io`.
+The gates run `cargo fmt --all` and `cargo clippy` and `cargo test` with
+`--workspace`.
+
+Follow these rules when you add host code to a crate:
+
+* A crate under `host/crates/` has no `windows-sys` in its manifest, starts
+no thread, reads no clock and owns no global. Time arrives as a number,
+and the operating system sits behind a small trait that the host crate
+implements. Check it with `cargo tree -p <crate>`.
+* Exported `roc_*` functions and feature registrations stay in the host
+crate and call into the others. After a crate split, run `blueprint run
+build`, whose linked-feature assertion checks what an app without a
+feature still links.
+* A crate does not import the host's `observe`, `abi` or `wire` modules.
+It returns typed results, and the host crate adapts them.
+* Move code into a crate in a commit of its own, with no behaviour change
+and the existing tests unaltered. Change it in later commits.
+* A model of a crate names that crate, and its actions share names with
+the crate's public transitions. A property test in the crate drives it
+with those names and asserts the model's invariants by name.
+
+`proptest` and `loom` are pinned once under `[workspace.dependencies]`;
+a crate refers to them with `workspace = true`. `loom` checks lock-free
+protocols in `host-handles` and `host-reactor`. It runs only with
+`--cfg loom`, in a target directory of its own, because ordinary threaded
+and property tests do not run under it. `loom`'s own dependencies reach
+`windows-sys` on Windows; they are test-only and never part of a build.
+
+[source,sh]
+----
+RUSTFLAGS="--cfg loom" cargo test --manifest-path host/Cargo.toml \
+  --release --target-dir host/target/loom -p host-handles -p host-reactor
+----
+
 [#publish-a-packager-release]
 == Publish an MSI packager release
 

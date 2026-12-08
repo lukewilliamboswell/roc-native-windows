@@ -4,6 +4,20 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# The host crate stays the root package, so the build's manifest path and
+# the archive it produces do not change. Pure cores live in `crates/`, and
+# none of them depends on `windows-sys` (docs/contributing.adoc, "Host
+# crates").
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+# Pinned once for every member, so no crate edits the workspace manifest
+# or the lockfile to use them. `loom` runs only under `--cfg loom`.
+[workspace.dependencies]
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+loom = "=0.7.3"
+
 [lib]
 crate-type = ["staticlib", "rlib"]
 
@@ -61,7 +75,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
-proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+proptest = { workspace = true }
 
 [profile.release]
 panic = "abort"
