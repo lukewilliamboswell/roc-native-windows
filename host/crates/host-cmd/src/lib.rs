@@ -6,9 +6,11 @@
 //! (`CreateProcessW`, the handle list, pipes and job objects) is in the host
 //! crate. Nothing here starts a process.
 
+pub mod pipes;
 pub mod program;
 pub mod quote;
 
+pub use pipes::{Consumer, Pipes, Stderr, StderrTarget, Stream, Taken};
 pub use program::{ProgramRefusal, check_program, search_name};
 pub use quote::{QuoteError, command_line};
 
