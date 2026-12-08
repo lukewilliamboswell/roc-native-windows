@@ -133,21 +133,10 @@ impl Target {
 }
 
 fn valid_host(host: &str) -> bool {
-    if host
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
-        return host.parse::<Ipv4Addr>().is_ok();
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
     }
-    host.len() <= 253
-        && host.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
+    crate::tcp::valid_dns_name(host)
 }
 
 fn decode_origins(bytes: &[u8]) -> Option<Vec<String>> {
@@ -233,6 +222,14 @@ mod tests {
             "https://@example.com",
             "https://example.com\\attacker.test",
             "http://127.1",
+            "http://127.0.0.1.",
+            "http://0177.0.0.1",
+            "http://0x7f000001",
+            "http://0x7f.0.0.1",
+            "http://127.0.0.0x1",
+            "http://0177.0x0.0.1",
+            "http://example.123",
+            "http://example.0x1",
         ] {
             assert!(Target::parse(invalid).is_err(), "{invalid}");
         }

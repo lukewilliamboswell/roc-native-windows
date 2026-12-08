@@ -22,8 +22,13 @@ fn hostile_text() -> impl Strategy<Value = String> {
         Just("EXAMPLE.com.".to_string()),
         Just("api.example.com".to_string()),
         Just("127.0.0.1".to_string()),
+        Just("127.0.0.1.".to_string()),
         Just("127.1".to_string()),
         Just("0177.0.0.1".to_string()),
+        Just("0x7f000001".to_string()),
+        Just("0x7f.0.0.1".to_string()),
+        Just("127.0.0.0x1".to_string()),
+        Just("0177.0x0.0.1".to_string()),
         Just("256.0.0.1".to_string()),
         Just("[::1]".to_string()),
         Just("user:pass@example.com".to_string()),
@@ -146,5 +151,32 @@ proptest! {
             Policy::from_origins(&many),
             Err(GrantError::TooMany(MAX_ORIGINS + extra))
         );
+    }
+
+    /// Non-decimal / hex / octal / shorthand IPv4 forms and trailing-dot IPv4
+    /// addresses are refused in HTTP URLs and origins.
+    #[test]
+    fn non_canonical_ipv4_hosts_are_rejected(
+        a in 0u8..=255,
+        b in 0u8..=255,
+        c in 0u8..=255,
+        d in 0u8..=255,
+    ) {
+        let ipv4 = (u32::from(a) << 24) | (u32::from(b) << 16) | (u32::from(c) << 8) | u32::from(d);
+        for host in [
+            format!("{a}.{b}.{c}.{d}."),
+            format!("0x{ipv4:08x}"),
+            format!("0x{a:x}.{b}.{c}.{d}"),
+            format!("{a}.{b}.{c}.0x{d:x}"),
+            format!("0{a:o}.0x{b:x}.{c}.{d}"),
+            format!("{a}.{d}"),
+            format!("example.{d}"),
+            format!("example.0x{d:x}"),
+        ] {
+            let url = format!("http://{host}/");
+            prop_assert!(Target::parse(&url).is_err(), "{}", url);
+            let origin = format!("http://{host}");
+            prop_assert!(Origin::parse(&origin).is_err(), "{}", origin);
+        }
     }
 }

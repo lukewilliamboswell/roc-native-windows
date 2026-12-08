@@ -10,8 +10,8 @@
 /// Why a variable could not be set. Nothing was started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvRefusal {
-    /// The name is empty, holds a `=` after its first character, or holds a
-    /// NUL. Windows could not read it back.
+    /// The name is empty, `"="`, holds a `=` after its first character, or
+    /// holds a NUL. Windows could not read it back.
     BadName { index: usize },
     /// The value holds a NUL, which would end it early.
     BadValue { index: usize },
@@ -19,20 +19,26 @@ pub enum EnvRefusal {
 
 /// A name's key for comparison: Windows folds case.
 fn fold(name: &[u16]) -> Vec<u16> {
-    char::decode_utf16(name.iter().copied())
-        .flat_map(|c| match c {
-            Ok(c) => c.to_uppercase().collect::<Vec<char>>(),
-            Err(e) => vec![char::from_u32(u32::from(e.unpaired_surrogate())).unwrap_or('\u{fffd}')],
-        })
-        .flat_map(|c| {
-            let mut buf = [0u16; 2];
-            c.encode_utf16(&mut buf).to_vec()
-        })
-        .collect()
+    let mut out = Vec::with_capacity(name.len());
+    let mut buf = [0u16; 2];
+    for decoded in char::decode_utf16(name.iter().copied()) {
+        match decoded {
+            Ok(c) => {
+                for upper in c.to_uppercase() {
+                    out.extend_from_slice(upper.encode_utf16(&mut buf));
+                }
+            }
+            Err(e) => out.push(e.unpaired_surrogate()),
+        }
+    }
+    out
 }
 
 fn check_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains('\0') && !name.chars().skip(1).any(|c| c == '=')
+    !name.is_empty()
+        && name != "="
+        && !name.contains('\0')
+        && !name.chars().skip(1).any(|c| c == '=')
 }
 
 /// The block for `CreateProcessW` with `CREATE_UNICODE_ENVIRONMENT`:
@@ -132,6 +138,7 @@ mod tests {
     fn bad_names_and_values_are_refused() {
         for (name, value, refusal) in [
             ("", "x", EnvRefusal::BadName { index: 0 }),
+            ("=", "x", EnvRefusal::BadName { index: 0 }),
             ("A=B", "x", EnvRefusal::BadName { index: 0 }),
             ("A\0", "x", EnvRefusal::BadName { index: 0 }),
             ("A", "x\0y", EnvRefusal::BadValue { index: 0 }),

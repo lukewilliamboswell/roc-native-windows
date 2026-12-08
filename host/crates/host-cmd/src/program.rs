@@ -11,8 +11,7 @@
 //!
 //! The platform promises that arguments reach the child exactly as given.
 //! Through `cmd.exe` that promise cannot be kept, only approximated, so the
-//! platform refuses to launch a batch file directly. The reasoning and the
-//! alternatives are in `docs/internal/p-cmd-quoting.md`.
+//! platform refuses to launch a batch file directly.
 
 /// Why a program was refused before anything was started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,10 +68,13 @@ pub fn search_name(name: &str) -> String {
     }
 }
 
-/// The last component of a path, after any drive prefix such as `C:`.
+/// The last component of a path, after any drive prefix at the start of a
+/// path with no directory separator (such as `C:tool.exe`).
 fn file_name(path: &str) -> &str {
-    let after_separator = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    strip_drive(after_separator)
+    match path.rsplit_once(['\\', '/']) {
+        Some((_, after_separator)) => after_separator,
+        None => strip_drive(path),
+    }
 }
 
 /// Removes a leading drive specifier (`C:`), which is part of a path and
@@ -150,9 +152,26 @@ mod tests {
             Err(ProgramRefusal::StreamName)
         );
         assert_eq!(
+            check_program(r"C:\dir\a:hidden.exe"),
+            Err(ProgramRefusal::StreamName)
+        );
+        assert_eq!(
+            check_program(r"C:\dir\a:hidden.bat"),
+            Err(ProgramRefusal::StreamName)
+        );
+        assert_eq!(
+            check_program("C:/dir/a:hidden.exe"),
+            Err(ProgramRefusal::StreamName)
+        );
+        assert_eq!(
+            check_program("C:a:hidden.exe"),
+            Err(ProgramRefusal::StreamName)
+        );
+        assert_eq!(
             check_program(r"C:\s\tool.exe::$DATA"),
             Err(ProgramRefusal::StreamName)
         );
+        assert_eq!(check_program("C:"), Err(ProgramRefusal::NoFileName));
         assert_eq!(check_program(r"C:\s\"), Err(ProgramRefusal::NoFileName));
         assert_eq!(check_program(r"C:\s\. ."), Err(ProgramRefusal::NoFileName));
         assert_eq!(check_program(""), Err(ProgramRefusal::NoFileName));

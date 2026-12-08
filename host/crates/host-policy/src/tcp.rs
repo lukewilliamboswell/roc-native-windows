@@ -21,7 +21,8 @@
 //!   addresses (RFC 6761, section 6.3), so a resolver cannot send a
 //!   `localhost` grant elsewhere.
 //! - **IPv4.** Four decimal parts with no leading zeros, as `Ipv4Addr`
-//!   parses them; `127.1` and `0177.0.0.1` are refused.
+//!   parses them; `127.0.0.1.`, `127.1`, `0177.0.0.1`, `0x7f000001`, and
+//!   any DNS name whose rightmost label is numeric or `0x...` hex are refused.
 //! - **IPv6.** Written bare (`::1`) or in brackets (`[::1]`), compared as
 //!   the address (so `[0:0::1]` is `::1`). A zone (`fe80::1%3`) is refused.
 //!
@@ -66,12 +67,14 @@ impl Host {
         if written.contains(':') {
             return written.parse::<Ipv6Addr>().ok().map(Host::V6);
         }
+        // Check strict IPv4 before stripping any trailing dot so `"127.0.0.1."`
+        // is refused rather than accepted as an IPv4 address.
+        if let Ok(ip) = written.parse::<Ipv4Addr>() {
+            return Some(Host::V4(ip));
+        }
         let name = written.strip_suffix('.').unwrap_or(written);
         let name = name.to_ascii_lowercase();
-        if name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            return name.parse::<Ipv4Addr>().ok().map(Host::V4);
-        }
-        valid_name(&name).then_some(Host::Name(name))
+        valid_dns_name(&name).then_some(Host::Name(name))
     }
 
     /// The canonical text: what a TLS handshake names (SNI and the name
@@ -101,16 +104,35 @@ impl fmt::Display for Host {
     }
 }
 
-fn valid_name(name: &str) -> bool {
-    name.len() <= 253
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
+/// Whether `name` (already lowercased, trailing dot removed if allowed) is a
+/// valid ASCII DNS name whose rightmost label cannot be interpreted as a
+/// numeric/hex IPv4 part under WHATWG URL / BSD `inet_aton` rules.
+pub(crate) fn valid_dns_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let mut last = "";
+    for label in name.split('.') {
+        if !(1..=63).contains(&label.len())
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return false;
+        }
+        last = label;
+    }
+    !is_numeric_or_hex_label(last)
+}
+
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    !label.is_empty()
+        && (label.bytes().all(|b| b.is_ascii_digit())
+            || label
+                .strip_prefix("0x")
+                .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 
 /// One entry of a TCP grant, in canonical form.
@@ -337,8 +359,28 @@ mod tests {
             Host::parse("127.0.0.1"),
             Some(Host::V4(Ipv4Addr::LOCALHOST))
         );
+        assert_eq!(Host::parse("127.0.0.1."), None);
         assert_eq!(Host::parse("127.1"), None);
+        assert_eq!(Host::parse("127.1."), None);
         assert_eq!(Host::parse("0177.0.0.1"), None);
+        assert_eq!(Host::parse("0x7f000001"), None);
+        assert_eq!(Host::parse("0X7F000001"), None);
+        assert_eq!(Host::parse("0x7f.0.0.1"), None);
+        assert_eq!(Host::parse("127.0.0.0x1"), None);
+        assert_eq!(Host::parse("0177.0x0.0.1"), None);
+        assert_eq!(Host::parse("0x7f.0x0.0x0.0x1."), None);
+        assert_eq!(Host::parse("2130706433"), None);
+        assert_eq!(Host::parse("example.123"), None);
+        assert_eq!(Host::parse("example.0x1"), None);
+        assert_eq!(Host::parse("example.0x"), None);
+        assert_eq!(
+            Host::parse("123.example.com"),
+            Some(Host::Name("123.example.com".into()))
+        );
+        assert_eq!(
+            Host::parse("0x1.example.com"),
+            Some(Host::Name("0x1.example.com".into()))
+        );
         assert_eq!(Host::parse("::1"), Some(Host::V6(Ipv6Addr::LOCALHOST)));
         assert_eq!(Host::parse("[::1]"), Some(Host::V6(Ipv6Addr::LOCALHOST)));
         assert_eq!(Host::parse("[0:0::1]"), Some(Host::V6(Ipv6Addr::LOCALHOST)));
