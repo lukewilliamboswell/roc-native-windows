@@ -22,8 +22,20 @@ import pf.TypeInfo
 import pf.TypeTable
 import pf.RocName
 
+GluePlanError : [PlatformPlanError(Str), UndeclarableHelperSymbol(Str)]
+
+format_glue_plan_error : GluePlanError -> Str
+format_glue_plan_error = |err| match err {
+	PlatformPlanError(msg) => msg
+	UndeclarableHelperSymbol(symbol) => TypeNamePlan.symbol_error(symbol)
+}
+
+# The Roc compiler's `platform glue` requires `make_glue` to return `Try(List(File), Str)`.
 make_glue : List(Types) -> Try(List(File), Str)
-make_glue = |types_list| {
+make_glue = |types_list| make_glue_files(types_list).map_err(format_glue_plan_error)
+
+make_glue_files : List(Types) -> Try(List(File), GluePlanError)
+make_glue_files = |types_list| {
 	input = GlueInput.from_types(types_list)
 	type_table = TypeTable.from_list(input.types)
 	symbols = TypeNamePlan.platform_symbols(input.hosted_functions, input.provides_entries)
@@ -201,7 +213,7 @@ type_repr_to_rust = |type_table, duplicate_names, preferred_names, type_id, type
 					} else {
 						"RocListWith<${type_id_to_rust(type_table, duplicate_names, preferred_names, elem_id)}, false>"
 					}
-				}
+			}
 		RocRecord(rec) =>
 			if rec.name == "" {
 				"*mut c_void"
@@ -231,7 +243,7 @@ resolve_tag_union_type_rust = |type_table, duplicate_names, preferred_names, typ
 			} else {
 				"*mut c_void"
 			}
-		}
+	}
 
 ## Determine whether a type is refcounted (heap-allocated).
 ## Refcounted types need 2*ptr_width header space in list allocations.
@@ -375,13 +387,14 @@ expect name_to_struct_name("__AnonStruct10") == "AnonStruct10"
 ## shape-derived names. `renamed_roots` are the hosted functions and provided
 ## entries that take index-derived names. The result is computed once per glue
 ## run and reused while rendering names.
-duplicate_type_names : List(HostedFunctionInfo), TypeTable, List(Str), List(Str) -> Try(List(Str), Str)
+duplicate_type_names : List(HostedFunctionInfo), TypeTable, List(Str), List(Str) -> Try(List(Str), GluePlanError)
 duplicate_type_names = |hosted_functions, type_table, symbols, renamed_roots|
 	TypeNamePlan.disambiguated(
 		List.concat(reserved_type_names_rust(hosted_functions, type_table, renamed_roots), symbols),
 		List.concat(renamed_roots, List.concat(type_table.duplicate_tag_union_names(), type_table.duplicate_record_names())),
 		|renamed| declared_types_rust(type_table, renamed),
 	)
+		.map_err(|err| PlatformPlanError(err))
 
 ## Return the default Rust struct name for a multi-variant tag union.
 ##
@@ -601,15 +614,15 @@ keywords_rust = [
 ## symbols under its own name: the name is a keyword, belongs to the runtime
 ## support, or belongs to a family of helper names the file derives from type
 ## ids, list item types, and other symbols.
-undeclarable_symbol_rust : List(Str) -> Try({}, Str)
+undeclarable_symbol_rust : List(Str) -> Try({}, GluePlanError)
 undeclarable_symbol_rust = |symbols| {
-	TypeNamePlan.undeclarable_symbol(symbols, List.concat(runtime_value_names_rust, keywords_rust))?
+	TypeNamePlan.undeclarable_symbol(symbols, List.concat(runtime_value_names_rust, keywords_rust)) ? |err| PlatformPlanError(err)
 
 	for symbol in symbols {
 		is_helper = Str.starts_with(symbol, "decref_box_payload_type") or Str.starts_with(symbol, "decref_list_of_")
 		is_owned_wrapper = Str.ends_with(symbol, "_owned") and List.contains(symbols, Str.drop_suffix(symbol, "_owned"))
 		if is_helper or is_owned_wrapper {
-			return Err(TypeNamePlan.symbol_error(symbol))
+			return Err(UndeclarableHelperSymbol(symbol))
 		}
 	}
 
@@ -679,13 +692,14 @@ declared_roots_rust = |hosted_functions, provides_list, type_table, renamed| {
 
 ## The hosted functions and provided entries whose derived names take
 ## index-derived names, because they would collide with another declaration.
-renamed_roots_rust : List(HostedFunctionInfo), List(ProvidesEntry), TypeTable, List(Str) -> Try(List(Str), Str)
+renamed_roots_rust : List(HostedFunctionInfo), List(ProvidesEntry), TypeTable, List(Str) -> Try(List(Str), GluePlanError)
 renamed_roots_rust = |hosted_functions, provides_list, type_table, symbols|
 	TypeNamePlan.disambiguated(
 		List.concat(runtime_type_names_rust, symbols),
 		[],
 		|renamed| declared_roots_rust(hosted_functions, provides_list, type_table, renamed),
 	)
+		.map_err(|err| PlatformPlanError(err))
 
 ## Type names the generated file declares whatever the type table's own types
 ## are named: the runtime support and each hosted function's argument and
@@ -1038,7 +1052,7 @@ generate_platform_type_aliases_rust = |hosted_functions, provides_list, type_tab
 					RocTagUnion(_) => add_tag_union_aliases_rust($state, plan.alias, target, type_table.layout(plan.type_id))
 					_ => add_type_alias_rust($state, plan.alias, target)
 				}
-			}
+		}
 	}
 
 	if $state.content == "" {
@@ -3062,7 +3076,7 @@ release_policy_for_type_id_rust = |type_table, duplicate_names, preferred_names,
 					} else {
 						"${tag_union_struct_name(type_table, preferred_names, duplicate_names, type_id, tu)}Release"
 					}
-				}
+			}
 		RocErasedCallable(_) => "RocErasedCallableRelease"
 		_ => ""
 	}
@@ -3101,7 +3115,7 @@ type_ident_rust = |type_table, duplicate_names, preferred_names, type_id|
 					} else {
 						"type${U64.to_str(type_id)}"
 					}
-				}
+			}
 		RocErasedCallable(_) => "erased_callable"
 		_ => "type${U64.to_str(type_id)}"
 	}
@@ -3174,7 +3188,7 @@ decref_stmt_for_repr_rust = |type_table, duplicate_names, preferred_names, type_
 					} else {
 						""
 					}
-				}
+			}
 		RocErasedCallable(_) => "    unsafe { decref_erased_callable(${expr}, roc_host); }\n"
 		_ => ""
 	}
@@ -3216,7 +3230,7 @@ incref_stmt_for_repr_rust = |type_table, duplicate_names, preferred_names, type_
 					} else {
 						""
 					}
-				}
+			}
 		RocErasedCallable(_) => "    unsafe { incref_erased_callable(${expr}, amount); }\n"
 		_ => ""
 	}

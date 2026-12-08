@@ -18,7 +18,7 @@ ProgramCore := [].{
 			combined = held.workers.concat(registrations)
 			catalogue = match WorkerRuntime.catalogue(combined) {
 				Ok(task_names) => task_names
-				Err(reason) => crash reason
+				Err(err) => crash WorkerRuntime.format_catalogue_error(err)
 			}
 			{ ..held, workers: combined, worker_names: catalogue }
 		}
@@ -32,7 +32,7 @@ ProgramCore := [].{
 		with_worker_budget = |held, budget| {
 			mib = match validate_worker_budget(budget) {
 				Ok(value) => value
-				Err(reason) => crash reason
+				Err(err) => crash format_worker_budget_error(err)
 			}
 			{ ..held, worker_budget_mib: mib }
 		}
@@ -101,9 +101,10 @@ ProgramCore := [].{
 			shared,
 			{ section: 15, bytes: ServiceWire.put_u32([], worker_budget_mib), entries: [] },
 		)
+		# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
 		checked = EngineHost.with_service_check(
 			with_budget,
-			|kind, bytes| WorkerRuntime.check(worker_names, kind, bytes),
+			|kind, bytes| WorkerRuntime.check(worker_names, kind, bytes).map_err(WorkerRuntime.format_check_error),
 		)
 		plain = EngineHost.driver(checked)
 		do_init = plain.init
@@ -156,7 +157,7 @@ wrap = |props, shared| {
 	}
 	media = match Boot.media_catalogue(props.media) {
 		Ok(queries) => queries
-		Err(reason) => crash reason
+		Err(err) => crash Boot.format_media_catalogue_error(err)
 	}
 	declarations = [
 		{ section: 2, bytes: names(props.storage_keys), entries: [] },
@@ -165,26 +166,46 @@ wrap = |props, shared| {
 		{ section: 11, bytes: names(props.session_keys), entries: [] },
 	]
 	declared = declarations.fold(shared, EngineHost.with_declaration)
+	# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
 	checked = EngineHost.with_service_check(
 		declared,
-		|kind, bytes| {
-			if kind == Environment.media_kind {
-				query = Environment.media_query(bytes)?
-				if !media.contains(query) {
-					return Err("media query ${Str.inspect(query)} is not declared")
-				}
-			}
-			Ok({})
-		},
+		|kind, bytes| check_media_service(media, kind, bytes).map_err(format_media_check_error),
 	)
 	ProgramCore.Program.({ shared: checked, snapshot_declarations: Environment.snapshot_declarations(props), workers: [], worker_names: [], worker_budget_mib: 0 })
 }
 
-validate_worker_budget : [Auto, Mib(U32)] -> Try(U32, Str)
+MediaCheckError : [InvalidPayload(Environment.MediaQueryError), UndeclaredQuery(Str)]
+
+check_media_service : List(Str), U16, List(U8) -> Try({}, MediaCheckError)
+check_media_service = |media, kind, bytes| {
+	if kind == Environment.media_kind {
+		query = Environment.media_query(bytes) ? |err| InvalidPayload(err)
+		if !media.contains(query) {
+			return Err(UndeclaredQuery(query))
+		}
+	}
+	Ok({})
+}
+
+format_media_check_error : MediaCheckError -> Str
+format_media_check_error = |err| match err {
+	InvalidPayload(query_err) => Environment.format_media_query_error(query_err)
+	UndeclaredQuery(query) => "media query ${Str.inspect(query)} is not declared"
+}
+
+WorkerBudgetError : [ZeroMib, ExceedsLimit(U32)]
+
+format_worker_budget_error : WorkerBudgetError -> Str
+format_worker_budget_error = |err| match err {
+	ZeroMib => "contract: with_worker_budget Mib(0) would be read as Auto; write Auto instead"
+	ExceedsLimit(n) => "contract: with_worker_budget Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)"
+}
+
+validate_worker_budget : [Auto, Mib(U32)] -> Try(U32, WorkerBudgetError)
 validate_worker_budget = |budget| match budget {
 	Auto => Ok(0)
-	Mib(0) => Err("contract: with_worker_budget Mib(0) would be read as Auto; write Auto instead")
-	Mib(n) if n > 1048576 => Err("contract: with_worker_budget Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)")
+	Mib(0) => Err(ZeroMib)
+	Mib(n) if n > 1048576 => Err(ExceedsLimit(n))
 	Mib(n) => Ok(n)
 }
 
@@ -195,11 +216,11 @@ boot_facts : Boot.ProgramProps, List(U8) -> Boot.Facts
 boot_facts = |props, bytes| {
 	facts = match Boot.read_environment(bytes, props.media) {
 		Ok(boot) => boot
-		Err(reason) => crash reason
+		Err(err) => crash Boot.format_environment_error(err)
 	}
 	match Boot.check_keys(facts, { local_keys: props.storage_keys, session_keys: props.session_keys }) {
 		Ok(_) => facts
-		Err(reason) => crash reason
+		Err(err) => crash Boot.format_key_check_error(err)
 	}
 }
 

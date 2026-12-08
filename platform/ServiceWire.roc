@@ -77,15 +77,29 @@ ServiceWire := [].{
 		ServiceWire.put_u32(bytes, count).concat(text)
 	}
 
+	## Binary wire decoding error for service operands.
+	WireError : [ShortOperand, ShortText, InvalidUtf8]
+
+	## HTTP response header decoding error.
+	ResponseHeadError : [ShortStatus, Wire(WireError)]
+
+	## Format a [WireError] for a contract diagnostic.
+	format_wire_error : WireError -> Str
+	format_wire_error = |err| match err {
+		ShortOperand => "short service operand"
+		ShortText => "short service text"
+		InvalidUtf8 => "invalid service UTF-8"
+	}
+
 	## Read a little-endian 32-bit unsigned integer at the byte offset.
-	get_u32 : List(U8), U64 -> Try(U32, Str)
+	get_u32 : List(U8), U64 -> Try(U32, [ShortOperand])
 	get_u32 = |bytes, at| match bytes.sublist({ start: at, len: 4 }) {
 		[a, b, c, d] => Ok(a.to_u32() + b.to_u32().shl_wrap(8) + c.to_u32().shl_wrap(16) + d.to_u32().shl_wrap(24))
-		_ => Err("short service operand")
+		_ => Err(ShortOperand)
 	}
 
 	## Read a little-endian 64-bit unsigned integer at the byte offset.
-	get_u64 : List(U8), U64 -> Try(U64, Str)
+	get_u64 : List(U8), U64 -> Try(U64, [ShortOperand])
 	get_u64 = |bytes, at| {
 		low = ServiceWire.get_u32(bytes, at)?.to_u64()
 		high = ServiceWire.get_u32(bytes, at + 4)?.to_u64()
@@ -93,18 +107,18 @@ ServiceWire := [].{
 	}
 
 	## Read a little-endian 64-bit signed integer at the byte offset.
-	get_i64 : List(U8), U64 -> Try(I64, Str)
+	get_i64 : List(U8), U64 -> Try(I64, [ShortOperand])
 	get_i64 = |bytes, at| ServiceWire.get_u64(bytes, at).map_ok(|bits| bits.to_i64_wrap())
 
 	## Read a length-prefixed UTF-8 string and the offset after it.
-	get_str : List(U8), U64 -> Try((Str, U64), Str)
+	get_str : List(U8), U64 -> Try((Str, U64), WireError)
 	get_str = |bytes, at| {
-		count = ServiceWire.get_u32(bytes, at)?.to_u64()
+		count = (ServiceWire.get_u32(bytes, at) ? |_| ShortOperand).to_u64()
 		start = at + 4
 		if start > bytes.len() or count > bytes.len() - start {
-			return Err("short service text")
+			return Err(ShortText)
 		}
-		text = Str.from_utf8(bytes.sublist({ start, len: count })) ? |_| "invalid service UTF-8"
+		text = Str.from_utf8(bytes.sublist({ start, len: count })) ? |_| InvalidUtf8
 		Ok((text, start + count))
 	}
 
@@ -142,17 +156,17 @@ ServiceWire := [].{
 	}
 
 	## Decode an HTTP status and ordered headers, returning the body offset.
-	response_head : List(U8) -> Try({ status : U16, headers : List((Str, Str)), end : U64 }, Str)
+	response_head : List(U8) -> Try({ status : U16, headers : List((Str, Str)), end : U64 }, ResponseHeadError)
 	response_head = |bytes| {
-		low = bytes.get(0) ? |_| "short HTTP status"
-		high = bytes.get(1) ? |_| "short HTTP status"
+		low = bytes.get(0) ? |_| ShortStatus
+		high = bytes.get(1) ? |_| ShortStatus
 		status = low.to_u16() + high.to_u16().shl_wrap(8)
-		count = ServiceWire.get_u32(bytes, 2)?.to_u64()
+		count = (ServiceWire.get_u32(bytes, 2) ? |_| Wire(ShortOperand)).to_u64()
 		var $at = 6.U64
 		var $headers = []
 		while $headers.len() < count {
-			(name, after_name) = ServiceWire.get_str(bytes, $at)?
-			(value, after_value) = ServiceWire.get_str(bytes, after_name)?
+			(name, after_name) = ServiceWire.get_str(bytes, $at) ? |err| Wire(err)
+			(value, after_value) = ServiceWire.get_str(bytes, after_name) ? |err| Wire(err)
 			$headers = $headers.append((name, value))
 			$at = after_value
 		}

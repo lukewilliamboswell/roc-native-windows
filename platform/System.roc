@@ -241,12 +241,14 @@ read_regional = |outcome| match outcome {
 	_ => crash "contract: regional settings received an unrelated result"
 }
 
-decode_regional : List(U8) -> Try(System.RegionalSettings, Str)
+WireDecodeError : [Wire(ServiceWire.WireError), TrailingBytes]
+
+decode_regional : List(U8) -> Try(System.RegionalSettings, WireDecodeError)
 decode_regional = |bytes| {
-	(locale, after_locale) = ServiceWire.get_str(bytes, 0)?
-	(zone, end) = ServiceWire.get_str(bytes, after_locale)?
+	(locale, after_locale) = ServiceWire.get_str(bytes, 0) ? |err| Wire(err)
+	(zone, end) = ServiceWire.get_str(bytes, after_locale) ? |err| Wire(err)
 	if end != bytes.len() {
-		return Err("trailing regional settings bytes")
+		return Err(TrailingBytes)
 	}
 	Ok({ format_locale: locale, zone: if (zone.is_empty()) UnnamedZone else WindowsZone(zone) })
 }
@@ -263,19 +265,19 @@ read_formatted_times = |outcome| match outcome {
 	_ => crash "contract: timestamp formatting received an unrelated result"
 }
 
-decode_formatted_times : List(U8) -> Try(List(System.FormattedTime), Str)
+decode_formatted_times : List(U8) -> Try(List(System.FormattedTime), WireDecodeError)
 decode_formatted_times = |bytes| {
-	count = ServiceWire.get_u32(bytes, 0)?.to_u64()
+	count = (ServiceWire.get_u32(bytes, 0) ? |_| Wire(ShortOperand)).to_u64()
 	var $at = 4.U64
 	var $parts = []
 	while $parts.len() < count {
-		(date, after_date) = ServiceWire.get_str(bytes, $at)?
-		(time, after_time) = ServiceWire.get_str(bytes, after_date)?
+		(date, after_date) = ServiceWire.get_str(bytes, $at) ? |err| Wire(err)
+		(time, after_time) = ServiceWire.get_str(bytes, after_date) ? |err| Wire(err)
 		$parts = $parts.append({ date, time })
 		$at = after_time
 	}
 	if $at != bytes.len() {
-		return Err("trailing formatted timestamp bytes")
+		return Err(TrailingBytes)
 	}
 	Ok($parts)
 }
@@ -298,11 +300,11 @@ read_machine_id = |outcome| match outcome {
 	_ => crash "contract: machine id received an unrelated result"
 }
 
-decode_machine_id : List(U8) -> Try(Str, Str)
+decode_machine_id : List(U8) -> Try(Str, WireDecodeError)
 decode_machine_id = |bytes| {
-	(fingerprint, end) = ServiceWire.get_str(bytes, 0)?
+	(fingerprint, end) = ServiceWire.get_str(bytes, 0) ? |err| Wire(err)
 	if end != bytes.len() {
-		return Err("trailing machine id bytes")
+		return Err(TrailingBytes)
 	}
 	Ok(fingerprint)
 }

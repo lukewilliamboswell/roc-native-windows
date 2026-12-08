@@ -61,11 +61,21 @@ Environment := [].{
 		},
 	)
 
+	## Decoding error for a media query request payload.
+	MediaQueryError : [Wire(ServiceWire.WireError), TrailingBytes]
+
+	## Format a [MediaQueryError] for the engine service-check boundary.
+	format_media_query_error : MediaQueryError -> Str
+	format_media_query_error = |err| match err {
+		Wire(wire_err) => ServiceWire.format_wire_error(wire_err)
+		TrailingBytes => "media request has trailing bytes"
+	}
+
 	## Decode the single query in a media request.
-	media_query : List(U8) -> Try(Str, Str)
+	media_query : List(U8) -> Try(Str, MediaQueryError)
 	media_query = |bytes| {
-		(query, end) = ServiceWire.get_str(bytes, 0)?
-		if (end == bytes.len()) Ok(query) else Err("media request has trailing bytes")
+		(query, end) = ServiceWire.get_str(bytes, 0) ? |err| Wire(err)
+		if (end == bytes.len()) Ok(query) else Err(TrailingBytes)
 	}
 
 	## Sample declared environment facts in an ordinary result turn.
@@ -108,9 +118,11 @@ Environment := [].{
 named_list : List(U8), List(Str) -> List(U8)
 named_list = |bytes, names| names.fold(ServiceWire.put_u32(bytes, names.len().to_u32_wrap()), ServiceWire.put_str)
 
-take_names : List(U8), U64 -> Try((List(Str), U64), Str)
+SnapshotError : [Wire(ServiceWire.WireError), MissingBody, Boot(Boot.EnvironmentError), Keys(Boot.KeyCheckError)]
+
+take_names : List(U8), U64 -> Try((List(Str), U64), ServiceWire.WireError)
 take_names = |bytes, at| {
-	count = ServiceWire.get_u32(bytes, at)?.to_u64()
+	count = (ServiceWire.get_u32(bytes, at) ? |_| ShortOperand).to_u64()
 	var $next = at + 4
 	var $names = []
 	while $names.len() < count {
@@ -134,16 +146,16 @@ read_snapshot_outcome = |outcome| match outcome {
 	_ => crash "contract: environment snapshot received an unrelated result"
 }
 
-read_snapshot : List(U8) -> Try(Boot.Facts, Str)
+read_snapshot : List(U8) -> Try(Boot.Facts, SnapshotError)
 read_snapshot = |payload| {
-	(media, after_media) = take_names(payload, 0)?
-	(local_keys, after_local) = take_names(payload, after_media)?
-	(session_keys, after_session) = take_names(payload, after_local)?
+	(media, after_media) = take_names(payload, 0) ? |err| Wire(err)
+	(local_keys, after_local) = take_names(payload, after_media) ? |err| Wire(err)
+	(session_keys, after_session) = take_names(payload, after_local) ? |err| Wire(err)
 	if after_session == payload.len() {
-		return Err("missing environment snapshot body")
+		return Err(MissingBody)
 	}
-	facts = Boot.read_environment(payload.drop_first(after_session), media)?
-	Boot.check_keys(facts, { local_keys, session_keys })?
+	facts = Boot.read_environment(payload.drop_first(after_session), media) ? |err| Boot(err)
+	Boot.check_keys(facts, { local_keys, session_keys }) ? |err| Keys(err)
 	Ok(facts)
 }
 

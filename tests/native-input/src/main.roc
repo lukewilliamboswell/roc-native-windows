@@ -76,15 +76,17 @@ run = Worker.task({
 	},
 })
 
+FollowError : [Run(Win.Cmd.RunError), Line(Win.Cmd.LineError)]
+
 ## A streaming task that follows a program's output line by line: each
 ## line is an update as it arrives. In a spec, a fixture paces the lines on
 ## virtual time.
-follow : Worker.StreamTask({}, Str, Str)
+follow : Worker.StreamTask({}, Str, FollowError)
 follow = Worker.stream({
 	name: "roc-native-windows.test/native-input/follow",
 	run!: |{}| match Win.Cmd.new("tool").args(["--paced"]).spawn!() {
-		Ok(process) => Ok(process.stdout_lines().map(|line| line.map_err(|problem| Str.inspect(problem))))
-		Err(problem) => Err(Str.inspect(problem))
+		Ok(process) => Ok(process.stdout_lines().map(|line| line.map_err(|problem| Line(problem))))
+		Err(problem) => Err(Run(problem))
 	},
 })
 
@@ -122,8 +124,14 @@ stop = Worker.task({
 	},
 })
 
+format_follow_error : FollowError -> Str
+format_follow_error = |err| match err {
+	Run(problem) => Str.inspect(problem)
+	Line(problem) => Str.inspect(problem)
+}
+
 ## A line stream's view as text.
-following : Worker.Streaming(Str, Str) -> Str
+following : Worker.Streaming(Str, FollowError) -> Str
 following = |stream| {
 	latest = match stream.latest {
 		Ok(line) => "Line ${line}"
@@ -133,8 +141,8 @@ following = |stream| {
 		Unasked => "unasked"
 		Open => "open"
 		Ended => "ended"
-		NotStarted(why) => "not started: ${why}"
-		Failed(why) => "failed: ${why}"
+		NotStarted(why) => "not started: ${format_follow_error(why)}"
+		Failed(why) => "failed: ${format_follow_error(why)}"
 		_ => "stopped"
 	}
 	"${latest} after ${stream.updates.to_str()} lines, ${state}"
@@ -154,15 +162,23 @@ count = Worker.task({
 	run!: |{}| Ok("Counted"),
 })
 
+TickError : [NoTicksAsked, BrokeAt(U64)]
+
+format_tick_error : TickError -> Str
+format_tick_error = |err| match err {
+	NoTicksAsked => "no ticks asked for"
+	BrokeAt(n) => "broke at ${n.to_str()}"
+}
+
 ## A streaming task: `wanted` updates, paced by sleeps, then the end. The
 ## fourth tick is an item error, so asking for more fails part way, and
 ## asking for none never starts.
-ticks : Worker.StreamTask(U64, U64, Str)
+ticks : Worker.StreamTask(U64, U64, TickError)
 ticks = Worker.stream({
 	name: "roc-native-windows.test/native-input/ticks",
 	run!: |wanted| {
 		if wanted == 0 {
-			return Err("no ticks asked for")
+			return Err(NoTicksAsked)
 		}
 		paced = Stream.custom(
 			0.U64,
@@ -177,11 +193,11 @@ ticks = Worker.stream({
 	},
 })
 
-checked : U64 -> Try(U64, Str)
-checked = |n| if (n == 4) Err("broke at 4") else Ok(n)
+checked : U64 -> Try(U64, TickError)
+checked = |n| if (n == 4) Err(BrokeAt(4)) else Ok(n)
 
 ## A stream's view as text.
-ticking : Worker.Streaming(U64, Str) -> Str
+ticking : Worker.Streaming(U64, TickError) -> Str
 ticking = |stream| {
 	latest = match stream.latest {
 		Ok(n) => "Tick ${n.to_str()}"
@@ -191,8 +207,8 @@ ticking = |stream| {
 		Unasked => "unasked"
 		Open => "open"
 		Ended => "ended"
-		NotStarted(why) => "not started: ${why}"
-		Failed(why) => "failed: ${why}"
+		NotStarted(why) => "not started: ${format_tick_error(why)}"
+		Failed(why) => "failed: ${format_tick_error(why)}"
 		_ => "stopped"
 	}
 	"${latest} after ${stream.updates.to_str()} updates, ${state}"

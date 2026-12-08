@@ -165,19 +165,41 @@ WorkerRuntime := [].{
 	answer_file_limit : U64
 	answer_file_limit = WorkerRuntime.message_handle_limit
 
+	## Validation errors for the worker task catalogue.
+	CatalogueError : [TooManyTasks(Str), DuplicateTask(Str)]
+
+	## Format a [CatalogueError] for a contract diagnostic.
+	format_catalogue_error : CatalogueError -> Str
+	format_catalogue_error = |err| match err {
+		TooManyTasks(name) => "contract: with_workers registers more than ${(64.U64).to_str()} worker tasks (task \"${name}\" is over the bound)"
+		DuplicateTask(name) => "contract: worker task \"${name}\" is registered twice in with_workers"
+	}
+
+	## Validation errors for a worker service request check.
+	CheckError : [TruncatedPayload, TruncatedName, InvalidNameUtf8, UnregisteredTask(Str)]
+
+	## Format a [CheckError] for the engine service-check boundary.
+	format_check_error : CheckError -> Str
+	format_check_error = |err| match err {
+		TruncatedPayload => "truncated worker payload"
+		TruncatedName => "truncated worker name"
+		InvalidNameUtf8 => "invalid UTF-8 in worker name"
+		UnregisteredTask(name) => "worker task ${Str.inspect(name)} is not registered; add its registration to with_workers"
+	}
+
 	## For test platforms and harnesses: the catalogue rule `with_workers`
 	## enforces, as a value: the registered names in order, or the contract
-	## diagnostic for a duplicate name or more than 64 registrations.
-	catalogue : List(Registration) -> Try(List(Str), Str)
+	## error for a duplicate name or more than 64 registrations.
+	catalogue : List(Registration) -> Try(List(Str), CatalogueError)
 	catalogue = |registrations| {
 		var $names = []
 		for r in registrations {
 			for name in [r.name].concat(r.tasks) {
 				if $names.len() >= 64 {
-					return Err("contract: with_workers registers more than ${(64.U64).to_str()} worker tasks (task \"${name}\" is over the bound)")
+					return Err(TooManyTasks(name))
 				}
 				if $names.contains(name) {
-					return Err("contract: worker task \"${name}\" is registered twice in with_workers")
+					return Err(DuplicateTask(name))
 				}
 				$names = $names.append(name)
 			}
@@ -240,11 +262,15 @@ WorkerRuntime := [].{
 	## Service framing gives this adapter the name first (after a streaming
 	## request's keep byte). Construction checks it against the current Web
 	## program's task catalogue before the engine publishes an effect.
-	check : List(Str), U16, List(U8) -> Try({}, Str)
+	check : List(Str), U16, List(U8) -> Try({}, CheckError)
 	check = |names, kind, payload| {
 		at = if (kind == WorkerRuntime.service_kind) 0 else if (kind == WorkerRuntime.stream_kind) 1 else return Ok({})
-		(name, _) = read_text(payload, at)?
-		if (names.contains(name)) Ok({}) else Err("worker task ${Str.inspect(name)} is not registered; add its registration to with_workers")
+		(name, _) = read_text(payload, at) ? |err| match err {
+			TruncatedPayload => TruncatedPayload
+			TruncatedName => TruncatedName
+			InvalidNameUtf8 => InvalidNameUtf8
+		}
+		if (names.contains(name)) Ok({}) else Err(UnregisteredTask(name))
 	}
 
 	# -- Streaming tasks ------------------------------------------------------
@@ -401,17 +427,17 @@ put_u64 = ServiceWire.put_u64
 put_str : List(U8), Str -> List(U8)
 put_str = ServiceWire.put_str
 
-read_text : List(U8), U64 -> Try((Str, U64), Str)
+read_text : List(U8), U64 -> Try((Str, U64), [TruncatedPayload, TruncatedName, InvalidNameUtf8])
 read_text = |bytes, at| match bytes.drop_first(at) {
 	[a, b, c, d, .. as rest] => {
 		count = a.to_u64() + b.to_u64().shl_wrap(8) + c.to_u64().shl_wrap(16) + d.to_u64().shl_wrap(24)
 		if count > rest.len() {
-			return Err("truncated worker name")
+			return Err(TruncatedName)
 		}
-		name = Str.from_utf8(rest.take_first(count)) ? |_| "invalid UTF-8 in worker name"
+		name = Str.from_utf8(rest.take_first(count)) ? |_| InvalidNameUtf8
 		Ok((name, at + 4 + count))
 	}
-	_ => Err("truncated worker payload")
+	_ => Err(TruncatedPayload)
 }
 
 get_str : List(U8), U64, Str -> (Str, U64)
@@ -474,9 +500,9 @@ expect {
 	}
 	actual = [
 		Str.inspect(WorkerRuntime.catalogue([reg("a"), reg("b")])),
-		Str.inspect(WorkerRuntime.catalogue([reg("a"), reg("b"), reg("a")])),
+		Str.inspect(WorkerRuntime.catalogue([reg("a"), reg("b"), reg("a")]).map_err(WorkerRuntime.format_catalogue_error)),
 		Str.inspect(WorkerRuntime.catalogue($many.take_first(64)).is_ok()),
-		Str.inspect(WorkerRuntime.catalogue($many)),
+		Str.inspect(WorkerRuntime.catalogue($many).map_err(WorkerRuntime.format_catalogue_error)),
 	]
 	expected = [
 		"Ok([\"a\", \"b\"])",

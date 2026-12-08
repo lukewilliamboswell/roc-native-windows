@@ -38,46 +38,134 @@ windows_targets = [
 	{ roc: "arm64mingw", rust: "aarch64-pc-windows-gnullvm", zig: "aarch64-windows-gnu" },
 ]
 
+PeImportError : [
+	InvalidTable,
+	ImportsOutsideSections,
+	TruncatedTable,
+	NameOutsideSections,
+	UnterminatedName,
+	MissingTerminator,
+]
+
+format_pe_import_error : PeImportError -> Str
+format_pe_import_error = |err| match err {
+	InvalidTable => "invalid PE import or section table"
+	ImportsOutsideSections => "PE imports are outside the image sections"
+	TruncatedTable => "truncated PE import table"
+	NameOutsideSections => "PE import name is outside the image sections"
+	UnterminatedName => "unterminated PE import name"
+	MissingTerminator => "missing PE import terminator"
+}
+
+BuildError : [
+	Usage([General, TestNative, TestNativeVerify]),
+	WindowsOnly([TestNative, TestAccessibility]),
+	CommandRunFailed({ label : Str, detail : Str }),
+	CommandExited({ label : Str, status : Str }),
+	FsFailed({ action : Str, detail : Str }),
+	PureCrateDepsFailed(Str),
+	PureCrateViolations(List(Str)),
+	ListTrackedFilesFailed(Str),
+	RepoHygieneFailed(List(Str)),
+	ReadPeFailed({ path : Str, detail : Str }),
+	InvalidShippingPe(Str),
+	PeImportsFailed({ path : Str, error : PeImportError }),
+	UnexpectedWinHttpImports(Str),
+	UnexpectedD3dImports(Str),
+	UnexpectedTcpImports({ dll : Str, path : Str }),
+	UnexpectedProcessImports({ name : Str, path : Str }),
+	ZigVersionReadFailed(Str),
+	WrongZigVersion,
+	ZigProbeRunFailed(Str),
+	ZigProbeInvalidUtf8,
+	ZigProbeFailed(Str),
+	MissingLldLink,
+	MissingStartupObject,
+	MissingRequiredArchive(Str),
+	CreateRuntimeLibFailed(Str),
+	RuntimeLibExited(Str),
+	ForgedCheckRunFailed({ file : Str, detail : Str }),
+	ForgedRegistrationAccepted(Str),
+	ForgedUnexpectedDiagnostic({ file : Str, expected : Str, report : Str }),
+]
+
+format_build_error : BuildError -> Str
+format_build_error = |err| match err {
+	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]"
+	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
+	Usage(General) => "Usage: scripts/build.roc -- check | build | bundle | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
+	WindowsOnly(TestNative) => "Run the test-native task on Windows"
+	WindowsOnly(TestAccessibility) => "Run test-accessibility in an interactive Windows desktop session"
+	CommandRunFailed({ label, detail }) => "${label}: ${detail}"
+	CommandExited({ label, status }) => "${label}: ${status}"
+	FsFailed({ action, detail }) => "${action}: ${detail}"
+	PureCrateDepsFailed(detail) => "Could not inspect pure crate dependencies: ${detail}"
+	PureCrateViolations(bad) => "Pure workspace crates must not depend on Windows bindings: ${Str.join_with(bad, ", ")}"
+	ListTrackedFilesFailed(detail) => "Could not list tracked files: ${detail}"
+	RepoHygieneFailed(problems) => "Repository hygiene check failed:\n${Str.join_with(problems, "\n")}"
+	ReadPeFailed({ path, detail }) => "Could not read ${path}: ${detail}"
+	InvalidShippingPe(path) => "Expected a shipping PE without a COFF symbol table: ${path}"
+	PeImportsFailed({ path, error }) => "${path}: ${format_pe_import_error(error)}"
+	UnexpectedWinHttpImports(path) => "Unexpected WinHTTP import configuration: ${path}"
+	UnexpectedD3dImports(path) => "Unexpected Direct3D import configuration: ${path}"
+	UnexpectedTcpImports({ dll, path }) => "Unexpected TCP import configuration (${dll}): ${path}"
+	UnexpectedProcessImports({ name, path }) => "Unexpected process launcher configuration (${name}): ${path}"
+	ZigVersionReadFailed(detail) => "Could not determine the Zig version: ${detail}"
+	WrongZigVersion => "Use Zig ${zig_version} for the Windows runtime"
+	ZigProbeRunFailed(detail) => "Could not run the Zig link probe: ${detail}"
+	ZigProbeInvalidUtf8 => "The Zig link probe emitted invalid UTF-8"
+	ZigProbeFailed(trace) => "Zig link probe failed: ${trace}"
+	MissingLldLink => "No lld-link invocation in Zig output"
+	MissingStartupObject => "Zig's startup object is missing from the link probe"
+	MissingRequiredArchive(required) => "Zig's ${required} is missing from the link probe"
+	CreateRuntimeLibFailed(detail) => "Could not create runtime.lib: ${detail}"
+	RuntimeLibExited(status) => "Creating runtime.lib failed: ${status}"
+	ForgedCheckRunFailed({ file, detail }) => "${file}: ${detail}"
+	ForgedRegistrationAccepted(file) => "${file}: app code built or ran a feature registration"
+	ForgedUnexpectedDiagnostic({ file, expected, report }) => "${file}: expected \"${expected}\", got:\n${report}"
+}
+
 main! = |args| {
 	values = args.map(OsStr.display).drop_if(|arg| arg == "--")
 	roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
 	match dispatch!(values, roc) {
 		Ok({}) => Ok({})
-		Err(message) => {
-			Stderr.line!(message)?
+		Err(problem) => {
+			Stderr.line!(format_build_error(problem))?
 			Err(Exit(1))
 		}
 	}
 }
 
+dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
 	["build"] => build!(roc)
 	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
 		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.False)
-		_ => Err("Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]")
+		_ => Err(Usage(TestNative))
 	}
 	["test-native-verify", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
 		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.True)
-		_ => Err("Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]")
+		_ => Err(Usage(TestNativeVerify))
 	}
 	["test-accessibility", .. as options] => test_accessibility!(roc, options)
 	["bundle"] => {
 		hosts!()?
 		bundle!(roc)
 	}
-	_ => Err("Usage: scripts/build.roc -- check | build | bundle | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility")
+	_ => Err(Usage(General))
 }
 
 bundle! = |roc| {
 	stage = "build/platform-bundle"
 	if Path.exists!(Path.utf8(stage)) ?? Bool.False {
-		Path.delete_all!(Path.utf8(stage)) ? |error| "Could not refresh ${stage}: ${Str.inspect(error)}"
+		Path.delete_all!(Path.utf8(stage)) ? |error| FsFailed({ action: "Could not refresh ${stage}", detail: Str.inspect(error) })
 	}
 	mkdir!(stage)?
 	mkdir!("dist/platform")?
-	out = Path.absolute!(Path.utf8("dist/platform")) ? |error| "Invalid platform output directory: ${Str.inspect(error)}"
-	entries = Path.list!(Path.utf8("platform")) ? |error| "Could not list platform source: ${Str.inspect(error)}"
+	out = Path.absolute!(Path.utf8("dist/platform")) ? |error| FsFailed({ action: "Invalid platform output directory", detail: Str.inspect(error) })
+	entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
 	modules = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc"))
 	inputs = ["crt2.obj", "libhost.a", "windows.res", "runtime.lib"]
 	for target in windows_targets {
@@ -190,7 +278,7 @@ test_native! = |roc, options, verify| {
 	system = System.target!()
 	match system.os() {
 		Windows(_) => {}
-		_ => return Err("Run the test-native task on Windows")
+		_ => return Err(WindowsOnly(TestNative))
 	}
 	cmd_tool!({})?
 	mode = if (verify) "fresh" else ""
@@ -215,7 +303,7 @@ test_accessibility! = |roc, options| {
 	system = System.target!()
 	match system.os() {
 		Windows(_) => step!("powershell.exe", ["-NoProfile", "-File", "tests/accessibility/run.ps1", "-Roc", roc].concat(options))
-		_ => Err("Run test-accessibility in an interactive Windows desktop session")
+		_ => Err(WindowsOnly(TestAccessibility))
 	}
 }
 
@@ -232,9 +320,9 @@ check_pure_crates! = || {
 	_ = Stdout.line!("+ pure workspace crates do not depend on windows or windows-sys")
 	pkg_args = pure_crates.fold([], |acc, crate| acc.concat(["-p", crate]))
 	args = ["tree", "--manifest-path", "host/Cargo.toml", "--locked"].concat(pkg_args).concat(["--edges", "normal", "--prefix", "none"])
-	output = command("cargo", args).capture!() ? |error| "Could not inspect pure crate dependencies: ${Str.inspect(error)}"
+	output = command("cargo", args).capture!() ? |error| PureCrateDepsFailed(Str.inspect(error))
 	bad = pure_crate_violations(output)
-	if (bad.is_empty()) Ok({}) else Err("Pure workspace crates must not depend on Windows bindings: ${Str.join_with(bad, ", ")}")
+	if (bad.is_empty()) Ok({}) else Err(PureCrateViolations(bad))
 }
 
 pure_crate_violations : Str -> List(Str)
@@ -265,7 +353,7 @@ synthetic_users = ["alice", "bob", "me", "user", "example", "yourname"]
 # unconditionally.)
 check_repo_hygiene! = || {
 	_ = Stdout.line!("+ repo hygiene (no leaked personal paths or stale internal refs)")
-	listed = command("git", ["ls-files"]).capture!() ? |error| "Could not list tracked files: ${Str.inspect(error)}"
+	listed = command("git", ["ls-files"]).capture!() ? |error| ListTrackedFilesFailed(Str.inspect(error))
 	internal_removed = !(Path.exists!(Path.utf8(Str.concat("docs/", "internal"))) ?? Bool.False)
 	files = listed
 		.split_on("\n")
@@ -277,7 +365,7 @@ check_repo_hygiene! = || {
 		check_internal = internal_removed or file.starts_with("platform/") or file.starts_with("cli/")
 		$problems = $problems.concat(hygiene_issues(file, contents, check_internal))
 	}
-	if ($problems.is_empty()) Ok({}) else Err("Repository hygiene check failed:\n${Str.join_with($problems, "\n")}")
+	if ($problems.is_empty()) Ok({}) else Err(RepoHygieneFailed($problems))
 }
 
 hygiene_issues : Str, Str, Bool -> List(Str)
@@ -377,18 +465,18 @@ build! = |roc| {
 }
 
 check_linked_features! = |path, example| {
-	bytes = Path.read_bytes!(Path.utf8(path)) ? |error| "Could not read ${path}: ${Str.inspect(error)}"
+	bytes = Path.read_bytes!(Path.utf8(path)) ? |error| ReadPeFailed({ path, detail: Str.inspect(error) })
 	pe = pe_number(bytes, 60, 4)
 	header = pe + 24
 	if bytes.sublist({ start: pe, len: 4 }) != [80, 69, 0, 0] or pe_number(bytes, pe + 12, 8) != 0 {
-		return Err("Expected a shipping PE without a COFF symbol table: ${path}")
+		return Err(InvalidShippingPe(path))
 	}
-	dlls = pe_imports(bytes, pe, pe_number(bytes, header + 120, 4)) ? |detail| "${path}: ${detail}"
+	dlls = pe_imports(bytes, pe, pe_number(bytes, header + 120, 4)) ? |error| PeImportsFailed({ path, error })
 	if dlls.contains("winhttp.dll") != (example == "http") {
-		return Err("Unexpected WinHTTP import configuration: ${path}")
+		return Err(UnexpectedWinHttpImports(path))
 	}
 	if dlls.contains("d3d11.dll") != ["files", "workers", "bench"].contains(example) {
-		return Err("Unexpected Direct3D import configuration: ${path}")
+		return Err(UnexpectedD3dImports(path))
 	}
 	# Sockets and TLS are reached only from `Win.Tcp` (D11): only the apps
 	# that use it (the TCP example and `tests/native-input`) import Winsock,
@@ -396,7 +484,7 @@ check_linked_features! = |path, example| {
 	tcp = ["native-input", "tcp"].contains(example)
 	for dll in ["ws2_32.dll", "secur32.dll", "crypt32.dll"] {
 		if dlls.contains(dll) != tcp {
-			return Err("Unexpected TCP import configuration (${dll}): ${path}")
+			return Err(UnexpectedTcpImports({ dll, path }))
 		}
 	}
 	# Starting a process is reached only from the Cmd registration and
@@ -407,7 +495,7 @@ check_linked_features! = |path, example| {
 	cmd = ["native-input", "programs"].contains(example)
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
 		if text.contains(name) != cmd {
-			return Err("Unexpected process launcher configuration (${name}): ${path}")
+			return Err(UnexpectedProcessImports({ name, path }))
 		}
 	}
 	Ok({})
@@ -421,12 +509,12 @@ cmd_tool! = |_| {
 	step!("zig", ["cc", "-target", "x86_64-windows-gnu", "-Os", "-s", "examples/programs/tool/progress.c", "-o", "examples/programs/assets/progress.exe"])
 }
 
-pe_imports : List(U8), U64, U64 -> Try(List(Str), Str)
+pe_imports : List(U8), U64, U64 -> Try(List(Str), PeImportError)
 pe_imports = |bytes, pe, imports_rva| {
 	count = pe_number(bytes, pe + 6, 2)
 	table = pe + 24 + pe_number(bytes, pe + 20, 2)
 	if count == 0 or count > 96 or table + 40 * count > bytes.len() or imports_rva == 0 {
-		return Err("invalid PE import or section table")
+		return Err(InvalidTable)
 	}
 	var $sections = []
 	for index in (0.U64).until(count) {
@@ -435,19 +523,19 @@ pe_imports = |bytes, pe, imports_rva| {
 	}
 	sections = $sections
 	locate = |rva| sections.find_first(|section| rva >= section.rva and rva - section.rva < section.size).map_ok(|section| section.offset + rva - section.rva)
-	start = locate(imports_rva) ? |_| "PE imports are outside the image sections"
+	start = locate(imports_rva) ? |_| ImportsOutsideSections
 	var $dlls = []
 	for index in (0.U64).until(128) {
 		descriptor = start + 20 * index
-		if (descriptor + 20 > bytes.len()) return Err("truncated PE import table")
+		if (descriptor + 20 > bytes.len()) return Err(TruncatedTable)
 		name = pe_number(bytes, descriptor + 12, 4)
 		if (name == 0) return Ok($dlls)
-		offset = locate(name) ? |_| "PE import name is outside the image sections"
+		offset = locate(name) ? |_| NameOutsideSections
 		field = bytes.sublist({ start: offset, len: 128 })
-		if (!field.contains(0)) return Err("unterminated PE import name")
+		if (!field.contains(0)) return Err(UnterminatedName)
 		$dlls = $dlls.append(Str.from_utf8_lossy(field.split_on(0).first() ?? []))
 	}
-	Err("missing PE import terminator")
+	Err(MissingTerminator)
 }
 
 pe_number : List(U8), U64, U64 -> U64
@@ -455,8 +543,8 @@ pe_number = |bytes, at, width|
 	bytes.sublist({ start: at, len: width }).fold({ value: 0.U64, shift: 0.U8 }, |acc, byte| { value: acc.value + byte.to_u64().shl_wrap(acc.shift), shift: acc.shift + 8 }).value
 
 hosts! = || {
-	version = command("zig", ["version"]).capture!() ? |error| "Could not determine the Zig version: ${Str.inspect(error)}"
-	if (Str.trim(version) != zig_version) return Err("Use Zig ${zig_version} for the Windows runtime")
+	version = command("zig", ["version"]).capture!() ? |error| ZigVersionReadFailed(Str.inspect(error))
+	if (Str.trim(version) != zig_version) return Err(WrongZigVersion)
 	for target in windows_targets {
 		stage!(target)?
 	}
@@ -480,16 +568,16 @@ stage! = |target| {
 		.stdout(Null)
 		.stderr(Capture)
 		.output_limit(MaxBytes(16_000_000))
-		.run!() ? |error| "Could not run the Zig link probe: ${Str.inspect(error)}"
-	trace = Str.from_utf8(probe.stderr_bytes) ? |_| "The Zig link probe emitted invalid UTF-8"
-	if (probe.status != Exited(0)) return Err("Zig link probe failed: ${trace}")
-	link = trace.split_on("\n").find_first(|line| line.starts_with("lld-link ")) ? |_| "No lld-link invocation in Zig output"
+		.run!() ? |error| ZigProbeRunFailed(Str.inspect(error))
+	trace = Str.from_utf8(probe.stderr_bytes) ? |_| ZigProbeInvalidUtf8
+	if (probe.status != Exited(0)) return Err(ZigProbeFailed(trace))
+	link = trace.split_on("\n").find_first(|line| line.starts_with("lld-link ")) ? |_| MissingLldLink
 	files = link_files(link)
-	crt = files.find_first(|file| file.name == "crt2.obj") ? |_| "Zig's startup object is missing from the link probe"
+	crt = files.find_first(|file| file.name == "crt2.obj") ? |_| MissingStartupObject
 	copy!(crt.path, "${dir}/crt2.obj")?
 	archives = files.keep_if(|file| file.name.ends_with(".lib"))
 	for required in ["libmingw32.lib", "unwind.lib"] {
-		if (!archives.any(|file| file.name == required)) return Err("Zig's ${required} is missing from the link probe")
+		if (!archives.any(|file| file.name == required)) return Err(MissingRequiredArchive(required))
 	}
 	for library in archives {
 		copy!(library.path, "${scratch}/${library.name}")?
@@ -498,8 +586,8 @@ stage! = |target| {
 	commands = archives.fold([], |all, file| ["ADDLIB ${file.name}"].concat(all))
 	mri = Str.join_with(["CREATE runtime.lib"].concat(commands).concat(["SAVE", "END", ""]), "\n")
 	archive = command("zig", ["ar", "-M"]).cwd(Path.utf8(scratch)).stdin(Bytes(Str.to_utf8(mri)))
-	outcome = archive.stdout(Inherit).stderr(Inherit).run!() ? |error| "Could not create runtime.lib: ${Str.inspect(error)}"
-	if (outcome.status != Exited(0)) return Err("Creating runtime.lib failed: ${Str.inspect(outcome.status)}")
+	outcome = archive.stdout(Inherit).stderr(Inherit).run!() ? |error| CreateRuntimeLibFailed(Str.inspect(error))
+	if (outcome.status != Exited(0)) return Err(RuntimeLibExited(Str.inspect(outcome.status)))
 	copy!("${scratch}/runtime.lib", "${dir}/runtime.lib")
 }
 
@@ -539,23 +627,23 @@ forged_registrations = [
 
 refused! = |roc, file, diagnostic| {
 	_ = Stdout.line!("+ ${roc} check ${file} (must fail: ${diagnostic})")
-	outcome = command(roc, ["check", file]).stdout(Capture).stderr(Capture).run!() ? |error| "${file}: ${Str.inspect(error)}"
+	outcome = command(roc, ["check", file]).stdout(Capture).stderr(Capture).run!() ? |error| ForgedCheckRunFailed({ file, detail: Str.inspect(error) })
 	report = Str.concat(Str.from_utf8_lossy(outcome.stdout_bytes), Str.from_utf8_lossy(outcome.stderr_bytes))
 	if outcome.status == Exited(0) {
-		Err("${file}: app code built or ran a feature registration")
+		Err(ForgedRegistrationAccepted(file))
 	} else if report.contains(diagnostic) {
 		Ok({})
 	} else {
-		Err("${file}: expected \"${diagnostic}\", got:\n${report}")
+		Err(ForgedUnexpectedDiagnostic({ file, expected: diagnostic, report }))
 	}
 }
 
 run! = |cmd, label| {
 	_ = Stdout.line!("+ ${label}")
-	result = cmd.inherit_stdio().run!() ? |error| "${label}: ${Str.inspect(error)}"
-	if (result.status == Exited(0)) Ok({}) else Err("${label}: ${Str.inspect(result.status)}")
+	result = cmd.inherit_stdio().run!() ? |error| CommandRunFailed({ label, detail: Str.inspect(error) })
+	if (result.status == Exited(0)) Ok({}) else Err(CommandExited({ label, status: Str.inspect(result.status) }))
 }
 
-mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| "Could not create ${dir}: ${Str.inspect(error)}")
+mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| FsFailed({ action: "Could not create ${dir}", detail: Str.inspect(error) }))
 
-copy! = |source, destination| Path.copy!(Path.utf8(source), Path.utf8(destination)).map_ok(|_| {}).map_err(|error| "Could not copy ${source} to ${destination}: ${Str.inspect(error)}")
+copy! = |source, destination| Path.copy!(Path.utf8(source), Path.utf8(destination)).map_ok(|_| {}).map_err(|error| FsFailed({ action: "Could not copy ${source} to ${destination}", detail: Str.inspect(error) }))

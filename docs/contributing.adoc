@@ -1311,3 +1311,38 @@ Use the https://github.com/lukewilliamboswell/roc-automation/blob/main/docs/plat
 for the release matrix and the
 https://github.com/lukewilliamboswell/roc-automation/blob/main/docs/software-bill-of-materials.adoc[SBOM contract]
 for release evidence.
+
+[#roc-error-handling]
+== Structure Roc errors as tag unions
+
+Return structured error tag unions (`Try(value, MyError)`) from Roc
+functions instead of `Try(value, Str)`. Tag unions let callers match
+failure cases exhaustively, attach typed payloads, and test specific
+conditions without matching prose.
+
+* Define a focused tag union for each decoder, validator, or task boundary
+  (for example `DecodeError`, `PeStripError`, or `CheckError`).
+* Propagate matching errors with `?` and wrap child errors with context
+  using `? |err| Context(err)`.
+* Supply fallback defaults with `??` when the error case needs no
+  distinction.
+* Format structured errors to `Str` only at the final display, CLI,
+  `crash`, or foreign-platform boundary (such as an `EngineHost` callback
+  or the compiler's `platform glue` entry point, commenting why the
+  boundary requires `Str`).
+
+[source,roc]
+----
+DecodeError : [
+	WrongFieldCount(U64),
+	InvalidAccent(RgbaError),
+	InvalidUiFont(UnescapeError),
+]
+
+decode : Str -> Try(SystemFacts, DecodeError)
+decode = |wire| {
+	accent = parse_rgba(accent_part) ? |err| InvalidAccent(err)
+	ui_font = unescape_field(font_part) ? |err| InvalidUiFont(err)
+	...
+}
+----

@@ -17,19 +17,25 @@ native = Win.Features.use([Win.Features.workers, Win.Features.cmd, Win.Features.
 ## code.
 Progress : [Line(Str), Exited(I32)]
 
+FollowError : [Run(Win.Cmd.RunError), Read(Win.Cmd.LineError), Wait(Win.Cmd.IoError)]
+
+ReportError : [Run(Win.Cmd.RunError), ScriptExited({ exit_code : I32, stderr : Str })]
+
+HashError : [Run(Win.Cmd.RunError), NoDigest, CertutilExited({ exit_code : I32, stdout : Str })]
+
 ## Runs `assets/progress.exe` (declared as `progress` in assets.json) and
 ## sends each line it prints as it arrives, then its exit code. Stopping
 ## the job, which the page does for Stop, ends the tool.
-follow_tool : Worker.StreamTask({}, Progress, Str)
+follow_tool : Worker.StreamTask({}, Progress, FollowError)
 follow_tool = Worker.stream({
 	name: "roc-native-windows.example/cmd/progress",
 	run!: |{}| match Win.Cmd.asset("progress").args(["6", "400"]).stderr(MergeStdout).spawn!() {
 		Ok(process) => {
 			# `Stream.map` takes a lambda, not a named function.
-			lines = process.stdout_lines().map(|line| line.map_ok(|text| Line(text)).map_err(|problem| "Reading the tool's output failed: ${Str.inspect(problem)}"))
+			lines = process.stdout_lines().map(|line| line.map_ok(|text| Line(text)).map_err(|problem| Read(problem)))
 			Ok(Stream.custom({ rest: lines, exited: Bool.False }, Err(Unknown), |state| then_exit!(process, state)))
 		}
-		Err(problem) => Err(could_not_run(problem))
+		Err(problem) => Err(Run(problem))
 	},
 })
 
@@ -42,7 +48,7 @@ then_exit! = |process, { rest, exited }| {
 		One({ item, rest: more }) => Ok((item, { rest: more, exited: Bool.False }))
 		Skip({ rest: more }) => then_exit!(process, { rest: more, exited })
 		Done => {
-			exit = process.wait!().map_ok(|code| Exited(code)).map_err(|problem| "Waiting for the tool failed: ${Str.inspect(problem)}")
+			exit = process.wait!().map_ok(|code| Exited(code)).map_err(|problem| Wait(problem))
 			Ok((exit, { rest, exited: Bool.True }))
 		}
 	}
@@ -54,7 +60,7 @@ then_exit! = |process, { rest, exited }| {
 ## lines it printed. `-File` runs the script and passes no code;
 ## `-ExecutionPolicy Bypass` applies to this one PowerShell process and
 ## changes no setting on the machine.
-report : Worker.Task({}, List(Str), Str)
+report : Worker.Task({}, List(Str), ReportError)
 report = Worker.task({
 	name: "roc-native-windows.example/cmd/report",
 	run!: |{}| {
@@ -63,8 +69,8 @@ report = Worker.task({
 			.arg_asset("system-report")
 		match command.output!() {
 			Ok({ exit_code: 0, stdout, stderr: _ }) => Ok(text_lines(stdout))
-			Ok({ exit_code, stdout: _, stderr }) => Err("The script exited with code ${exit_code.to_str()}. ${Str.from_utf8_lossy(stderr).trim()}")
-			Err(problem) => Err(could_not_run(problem))
+			Ok({ exit_code, stdout: _, stderr }) => Err(ScriptExited({ exit_code, stderr: Str.from_utf8_lossy(stderr).trim() }))
+			Err(problem) => Err(Run(problem))
 		}
 	},
 })
@@ -73,13 +79,13 @@ report = Worker.task({
 
 ## Runs Windows' `certutil.exe -hashfile FILE SHA256` on the picked file
 ## and answers the digest it printed.
-hash_file : Worker.Task(Engine.File, Str, Str)
+hash_file : Worker.Task(Engine.File, Str, HashError)
 hash_file = Worker.task({
 	name: "roc-native-windows.example/cmd/hash",
 	run!: |file| match Win.Cmd.new("certutil.exe").args(["-hashfile"]).arg_file(file).args(["SHA256"]).output!() {
-		Ok({ exit_code: 0, stdout, stderr: _ }) => text_lines(stdout).keep_oks(|line| sha256_digest(line)).first().map_err(|_| "certutil printed no SHA-256 digest.")
-		Ok({ exit_code, stdout, stderr: _ }) => Err("certutil exited with code ${exit_code.to_str()}. ${Str.from_utf8_lossy(stdout).trim()}")
-		Err(problem) => Err(could_not_run(problem))
+		Ok({ exit_code: 0, stdout, stderr: _ }) => text_lines(stdout).keep_oks(|line| sha256_digest(line)).first().map_err(|_| NoDigest)
+		Ok({ exit_code, stdout, stderr: _ }) => Err(CertutilExited({ exit_code, stdout: Str.from_utf8_lossy(stdout).trim() }))
+		Err(problem) => Err(Run(problem))
 	},
 })
 
@@ -111,17 +117,37 @@ could_not_run = |problem| match problem {
 	other => "The program could not run: ${Str.inspect(other)}"
 }
 
+format_follow_error : FollowError -> Str
+format_follow_error = |err| match err {
+	Run(problem) => could_not_run(problem)
+	Read(problem) => "Reading the tool's output failed: ${Str.inspect(problem)}"
+	Wait(problem) => "Waiting for the tool failed: ${Str.inspect(problem)}"
+}
+
+format_report_error : ReportError -> Str
+format_report_error = |err| match err {
+	Run(problem) => could_not_run(problem)
+	ScriptExited({ exit_code, stderr }) => "The script exited with code ${exit_code.to_str()}. ${stderr}"
+}
+
+format_hash_error : HashError -> Str
+format_hash_error = |err| match err {
+	Run(problem) => could_not_run(problem)
+	NoDigest => "certutil printed no SHA-256 digest."
+	CertutilExited({ exit_code, stdout }) => "certutil exited with code ${exit_code.to_str()}. ${stdout}"
+}
+
 ## What the page says about a task that ended without an answer.
-task_problem : Worker.Error(Str) -> Str
-task_problem = |problem| match problem {
-	Failed(message) => message
+task_problem : Worker.Error(err), (err -> Str) -> Str
+task_problem = |problem, format_err| match problem {
+	Failed(err) => format_err(err)
 	other => "The task stopped: ${Str.inspect(other)}"
 }
 
-stream_problem : Worker.StreamError(Str) -> Str
+stream_problem : Worker.StreamError(FollowError) -> Str
 stream_problem = |problem| match problem {
-	NotStarted(message) => message
-	Failed(message) => message
+	NotStarted(err) => format_follow_error(err)
+	Failed(err) => format_follow_error(err)
 	other => "The stream stopped: ${Str.inspect(other)}"
 }
 
@@ -299,7 +325,7 @@ report_card = |design| {
 							cells.report_lines.set(keyed(lines)),
 							cells.report_status.set("The script printed ${count(lines.len(), "line")}."),
 						]
-						Err(problem) => [cells.report.update(finish), cells.report_status.set(task_problem(problem))]
+						Err(problem) => [cells.report.update(finish), cells.report_status.set(task_problem(problem, format_report_error))]
 					},
 				),
 			),
@@ -351,7 +377,7 @@ hash_card = |design| card(
 					}
 					match result {
 						Ok(digest) => [cells.hash_status.set("SHA-256 of ${name}"), cells.hash_digest.set(digest)]
-						Err(problem) => [cells.hash_status.set(task_problem(problem))]
+						Err(problem) => [cells.hash_status.set(task_problem(problem, format_hash_error))]
 					}
 				},
 			),

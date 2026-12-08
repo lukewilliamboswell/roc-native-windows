@@ -954,23 +954,40 @@ timeout_ms_of = |timeout| match timeout {
 max_memory_mib : U32
 max_memory_mib = 1048576
 
+MemoryBudgetError : [
+	ZeroExpect,
+	ExpectExceedsLimit(U32),
+	ZeroLimit,
+	LimitExceedsLimit(U32),
+	LimitBelowExpect({ limit : U32, expected : U32 }),
+]
+
+format_memory_budget_error : MemoryBudgetError -> Str
+format_memory_budget_error = |err| match err {
+	ZeroExpect => "contract: memory_expect of Mib(0) would be read as Auto; write Auto instead"
+	ExpectExceedsLimit(n) => "contract: memory_expect of Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)"
+	ZeroLimit => "contract: memory_limit of Mib(0) would be read as Unlimited; write Unlimited instead"
+	LimitExceedsLimit(n) => "contract: memory_limit of Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)"
+	LimitBelowExpect({ limit, expected }) => "contract: memory_limit of Mib(${limit.to_str()}) cannot be below memory_expect of Mib(${expected.to_str()})"
+}
+
 ## Validate and encode `memory_expect` and `memory_limit` to wire MiB (0 = Auto / Unlimited).
-validate_memory_mib : [Auto, Mib(U32)], [Unlimited, Mib(U32)] -> Try((U32, U32), Str)
+validate_memory_mib : [Auto, Mib(U32)], [Unlimited, Mib(U32)] -> Try((U32, U32), MemoryBudgetError)
 validate_memory_mib = |expect_mem, limit_mem| {
 	expect_mib = match expect_mem {
 		Auto => 0
-		Mib(0) => return Err("contract: memory_expect of Mib(0) would be read as Auto; write Auto instead")
-		Mib(n) if n > max_memory_mib => return Err("contract: memory_expect of Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)")
+		Mib(0) => return Err(ZeroExpect)
+		Mib(n) if n > max_memory_mib => return Err(ExpectExceedsLimit(n))
 		Mib(n) => n
 	}
 	limit_mib = match limit_mem {
 		Unlimited => 0
-		Mib(0) => return Err("contract: memory_limit of Mib(0) would be read as Unlimited; write Unlimited instead")
-		Mib(n) if n > max_memory_mib => return Err("contract: memory_limit of Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)")
+		Mib(0) => return Err(ZeroLimit)
+		Mib(n) if n > max_memory_mib => return Err(LimitExceedsLimit(n))
 		Mib(n) => n
 	}
 	if expect_mib > 0 and limit_mib > 0 and limit_mib < expect_mib {
-		return Err("contract: memory_limit of Mib(${limit_mib.to_str()}) cannot be below memory_expect of Mib(${expect_mib.to_str()})")
+		return Err(LimitBelowExpect({ limit: limit_mib, expected: expect_mib }))
 	}
 	Ok((expect_mib, limit_mib))
 }
@@ -978,7 +995,7 @@ validate_memory_mib = |expect_mem, limit_mem| {
 checked_memory_mib : [Auto, Mib(U32)], [Unlimited, Mib(U32)] -> (U32, U32)
 checked_memory_mib = |expect_mem, limit_mem| match validate_memory_mib(expect_mem, limit_mem) {
 	Ok(pair) => pair
-	Err(reason) => crash reason
+	Err(err) => crash format_memory_budget_error(err)
 }
 
 read_capacity_outcome : EngineHost.ServiceOutcome -> Try(Worker.Capacity, [Refused])
@@ -989,22 +1006,24 @@ read_capacity_outcome = |outcome| match outcome {
 	_ => crash "contract: worker capacity received an unrelated result"
 }
 
-decode_capacity : List(U8) -> Try(Worker.Capacity, Str)
+CapacityDecodeError : [WrongLength(U64), ShortOperand, InvalidLowMemoryFlag(U8)]
+
+decode_capacity : List(U8) -> Try(Worker.Capacity, CapacityDecodeError)
 decode_capacity = |payload| {
 	if payload.len() != 41 {
-		return Err("worker capacity payload must be 41 bytes")
+		return Err(WrongLength(payload.len()))
 	}
-	budget = ServiceWire.get_u64(payload, 0)?
-	reserved = ServiceWire.get_u64(payload, 8)?
-	committed = ServiceWire.get_u64(payload, 16)?
-	running = ServiceWire.get_u32(payload, 24)?
-	waiting_cpu = ServiceWire.get_u32(payload, 28)?
-	waiting_memory = ServiceWire.get_u32(payload, 32)?
-	flag = payload.get(36) ? |_| "short worker capacity payload"
+	budget = ServiceWire.get_u64(payload, 0) ? |_| ShortOperand
+	reserved = ServiceWire.get_u64(payload, 8) ? |_| ShortOperand
+	committed = ServiceWire.get_u64(payload, 16) ? |_| ShortOperand
+	running = ServiceWire.get_u32(payload, 24) ? |_| ShortOperand
+	waiting_cpu = ServiceWire.get_u32(payload, 28) ? |_| ShortOperand
+	waiting_memory = ServiceWire.get_u32(payload, 32) ? |_| ShortOperand
+	flag = payload.get(36) ? |_| ShortOperand
 	if flag > 1 {
-		return Err("invalid low_memory flag in worker capacity payload")
+		return Err(InvalidLowMemoryFlag(flag))
 	}
-	waiting_io = ServiceWire.get_u32(payload, 37)?
+	waiting_io = ServiceWire.get_u32(payload, 37) ? |_| ShortOperand
 	Ok({ budget, reserved, committed, running, waiting_cpu, waiting_memory, low_memory: flag == 1, waiting_io })
 }
 
@@ -1137,15 +1156,15 @@ expect {
 }
 
 ## The numbers below `n`, as a stream that never fails.
-counting : U64 -> Stream(Try(U64, Str))
+counting : U64 -> Stream(Try(U64, Worker.Never))
 counting = |n| Stream.custom(0.U64, Ok(n), |at| if (at >= n) Err(NoMore) else Ok((Ok(at), at + 1)))
 
 ## A streaming request is the same through ask and request, and says what
 ## it keeps.
 expect {
-	all : Worker.StreamTask(U64, U64, Str)
+	all : Worker.StreamTask(U64, U64, Worker.Never)
 	all = Worker.stream({ name: "test/count", run!: |n| Ok(counting(n)) })
-	latest : Worker.StreamTask(U64, U64, Str)
+	latest : Worker.StreamTask(U64, U64, Worker.Never)
 	latest = Worker.stream({ name: "test/count", run!: |n| Ok(counting(n)), keep: Latest })
 	all.ask(3).sent() == all.request(3) and all.request(3) != latest.request(3)
 }
