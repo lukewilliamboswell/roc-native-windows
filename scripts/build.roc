@@ -261,7 +261,8 @@ synthetic_users = ["alice", "bob", "me", "user", "example", "yourname"]
 
 # Tracked source and doc files must not leak personal Windows user paths,
 # and once the internal scratch directory is removed, must not reference it
-# or `wip/`. (`platform/` and `cli/` are enforced unconditionally.)
+# or the untracked scratch directory. (`platform/` and `cli/` are enforced
+# unconditionally.)
 check_repo_hygiene! = || {
 	_ = Stdout.line!("+ repo hygiene (no leaked personal paths or stale internal refs)")
 	listed = command("git", ["ls-files"]).capture!() ? |error| "Could not list tracked files: ${Str.inspect(error)}"
