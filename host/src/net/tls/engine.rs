@@ -13,8 +13,10 @@ use std::sync::Arc;
 
 use host_net::conn::{Connection, StartTlsRefusal};
 use host_net::io::EndKind;
+#[cfg(test)]
+use host_net::tls::Protocol;
 use host_net::tls::{
-    Ciphertext, Framing, Handshake, Phase, Protocol, Step, TlsFailure, Token, classify, status,
+    Ciphertext, Framing, Handshake, Phase, Step, TlsFailure, Token, classify, status,
 };
 use windows_sys::Win32::Foundation::{
     SEC_E_INCOMPLETE_MESSAGE, SEC_E_OK, SEC_I_CONTEXT_EXPIRED, SEC_I_CONTINUE_NEEDED,
@@ -48,9 +50,6 @@ const REQUESTS: u32 = ISC_REQ_CONFIDENTIALITY
     | ISC_REQ_STREAM
     | ISC_REQ_USE_SUPPLIED_CREDS;
 
-/// `E_INVALIDARG`: a server name SChannel cannot take.
-const E_INVALIDARG: u32 = 0x8007_0057;
-
 /// What the session asks of its caller.
 pub(crate) enum TlsEvent {
     /// Validate the peer's chain with [`super::validate`], on any thread,
@@ -58,7 +57,7 @@ pub(crate) enum TlsEvent {
     /// sent or processed until then.
     NeedValidation(ValidationRequest),
     /// The handshake completed and the chain was accepted.
-    Established(Protocol),
+    Established,
     /// Decrypted application data, in order.
     Plaintext(Vec<u8>),
     /// The peer sent `close_notify`. Nothing more will be decrypted.
@@ -183,6 +182,7 @@ pub(crate) struct TlsClient {
     /// A post-handshake step is due even with no new input.
     step_due: bool,
     /// TLS 1.3 post-handshake messages processed (session tickets).
+    #[cfg(test)]
     post_handshake: u32,
     local_closed: bool,
 }
@@ -200,7 +200,7 @@ impl TlsClient {
         roots: Option<Arc<TrustAnchors>>,
     ) -> Result<TlsClient, TlsFailure> {
         if server_name.is_empty() || server_name.contains('\0') {
-            return Err(TlsFailure::HandshakeFailed(E_INVALIDARG));
+            return Err(TlsFailure::HandshakeFailed(status::E_INVALIDARG));
         }
         let mut target: Vec<u16> = server_name.encode_utf16().collect();
         target.push(0);
@@ -217,6 +217,7 @@ impl TlsClient {
             events: VecDeque::new(),
             sizes: None,
             step_due: true,
+            #[cfg(test)]
             post_handshake: 0,
             local_closed: false,
         };
@@ -245,10 +246,7 @@ impl TlsClient {
         Ok(client)
     }
 
-    pub(crate) fn phase(&self) -> Phase {
-        self.handshake.phase()
-    }
-
+    #[cfg(test)]
     pub(crate) fn protocol(&self) -> Option<Protocol> {
         self.handshake.protocol()
     }
@@ -309,7 +307,7 @@ impl TlsClient {
                 self.after(step);
             }
             // No validation pending: a contract violation by the caller.
-            Err(_) => return Err(self.fail(TlsFailure::HandshakeFailed(E_INVALIDARG))),
+            Err(_) => return Err(self.fail(TlsFailure::HandshakeFailed(status::E_INVALIDARG))),
         }
         self.advance();
         self.check()
@@ -447,7 +445,7 @@ impl TlsClient {
         unsafe { Certificate::from_owned(certificate) }
     }
 
-    fn negotiated(&self) -> Option<Protocol> {
+    fn negotiated(&self) -> Option<host_net::tls::Protocol> {
         let context = self.context.as_ref()?;
         let mut info: SecPkgContext_ConnectionInfo = unsafe { mem::zeroed() };
         let status = unsafe {
@@ -458,7 +456,7 @@ impl TlsClient {
             )
         };
         (status == SEC_E_OK)
-            .then(|| Protocol::from_sp_prot(info.dwProtocol))
+            .then(|| host_net::tls::Protocol::from_sp_prot(info.dwProtocol))
             .flatten()
     }
 
@@ -501,7 +499,9 @@ impl TlsClient {
                 let step = self
                     .handshake
                     .on_token(token, certificate.is_some(), protocol)
-                    .unwrap_or(Step::Failed(TlsFailure::HandshakeFailed(E_INVALIDARG)));
+                    .unwrap_or(Step::Failed(TlsFailure::HandshakeFailed(
+                        status::E_INVALIDARG,
+                    )));
                 if let (Step::Validate, Some(certificate)) = (step, certificate) {
                     self.events
                         .push_back(TlsEvent::NeedValidation(ValidationRequest {
@@ -541,8 +541,8 @@ impl TlsClient {
                         ));
                         return false;
                     }
-                    if let Some(protocol) = self.handshake.protocol() {
-                        self.events.push_back(TlsEvent::Established(protocol));
+                    if self.handshake.protocol().is_some() {
+                        self.events.push_back(TlsEvent::Established);
                     }
                 }
                 self.flush_queued();
@@ -619,7 +619,10 @@ impl TlsClient {
                 self.input.consume(consumed);
                 let step = self.handshake.on_renegotiate();
                 self.step_due = true;
-                self.post_handshake += 1;
+                #[cfg(test)]
+                {
+                    self.post_handshake += 1;
+                }
                 self.after(step)
             }
             SEC_E_INCOMPLETE_MESSAGE => false,

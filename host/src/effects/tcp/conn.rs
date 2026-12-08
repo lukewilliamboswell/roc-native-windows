@@ -44,7 +44,7 @@ use host_net::conn::{CloseStep, Connection, PeerSignal, StartTlsRefusal, Transpo
 use host_net::io::{
     EndKind, Inbound, IoFailure, LineStep, Outbound, READ_LIMIT, ReadStep, WriteStep,
 };
-use host_net::tls::TlsFailure;
+use host_net::tls::{TlsFailure, status as tls_status};
 use host_reactor::wait::{AttemptKey, WaitToken, WakeCause};
 use host_spec_io::net::SimConnection;
 use std::collections::VecDeque;
@@ -64,10 +64,6 @@ pub(crate) const GLOBAL_CAP: u32 = 16_384;
 pub(crate) const PER_OWNER_CAP: u32 = 256;
 /// The most ciphertext or bytes taken from the socket at once.
 const TAKE: usize = 64 * 1024;
-/// `SEC_E_INCOMPLETE_MESSAGE`: the peer ended the stream mid-handshake.
-const ENDED_MID_HANDSHAKE: u32 = 0x8009_0318;
-/// `E_INVALIDARG`.
-pub(super) const E_INVALIDARG: u32 = 0x8007_0057;
 
 /// Why an effect on a connection failed, before it is encoded for Roc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,24 +458,21 @@ pub(crate) fn mint(opening: &Opening, sim: Option<Box<SimConnection>>) -> Result
             record: opening.record.clone(),
         }),
     });
-    workers::with_job_run(|run| {
-        run.publish();
-        let owner = run.owner();
-        match TABLE.mint(owner, ConnRes(conn)) {
-            Ok(token) => {
-                #[cfg(test)]
-                super::tests::touched(super::tests::Touch::Slot);
-                run.minted(token);
-                Ok(token)
-            }
-            Err(Refused::AtCap { pending: true, .. }) => Err(MintError::Pending(owner)),
-            Err(Refused::AtCap {
-                pending: false,
-                limit,
-                ..
-            }) => Err(MintError::Full(limit)),
+    workers::with_job_run(workers::JobRun::publish);
+    let owner = workers::with_job_run(|run| run.owner());
+    match workers::mint_for_job(&TABLE, ConnRes(conn)) {
+        Ok(token) => {
+            #[cfg(test)]
+            super::tests::touched(super::tests::Touch::Slot);
+            Ok(token)
         }
-    })
+        Err(Refused::AtCap { pending: true, .. }) => Err(MintError::Pending(owner)),
+        Err(Refused::AtCap {
+            pending: false,
+            limit,
+            ..
+        }) => Err(MintError::Full(limit)),
+    }
 }
 
 /// Publish pending drops and check whether a slot is immediately available.
@@ -984,19 +977,21 @@ fn handshake(token: u64, limit: Limit) -> Result<(), Failure> {
                                 pending.set(tls::validate(&request));
                             });
                             if started.is_err() {
-                                verdict.set(Err(TlsFailure::HandshakeFailed(E_INVALIDARG)));
+                                verdict.set(Err(TlsFailure::HandshakeFailed(
+                                    tls_status::E_INVALIDARG,
+                                )));
                             }
                             step = Some(Step::Validate);
                             break;
                         }
-                        TlsEvent::Established(_) => established = true,
+                        TlsEvent::Established => established = true,
                         TlsEvent::Plaintext(bytes) => state.early.extend_from_slice(&bytes),
                         TlsEvent::CloseNotify => {
                             if established || tls.is_established() {
                                 peer_closed = true;
                             } else {
                                 return Err(Failure::Tls(TlsFailure::HandshakeFailed(
-                                    ENDED_MID_HANDSHAKE,
+                                    tls_status::SEC_E_INCOMPLETE_MESSAGE,
                                 )));
                             }
                         }
@@ -1046,7 +1041,7 @@ fn handshake(token: u64, limit: Limit) -> Result<(), Failure> {
                     .verdict
                     .take()
                     .and_then(|v| v.take())
-                    .unwrap_or(Err(TlsFailure::HandshakeFailed(E_INVALIDARG)));
+                    .unwrap_or(Err(TlsFailure::HandshakeFailed(tls_status::E_INVALIDARG)));
                 let tls = state.tls.as_mut().ok_or(Failure::Dead)?;
                 tls.on_verdict(verdict).map_err(Failure::Tls)?;
             }
@@ -1066,7 +1061,7 @@ fn handshake(token: u64, limit: Limit) -> Result<(), Failure> {
                     None => {}
                     Some(bytes) if bytes.is_empty() => {
                         return Err(Failure::Tls(TlsFailure::HandshakeFailed(
-                            ENDED_MID_HANDSHAKE,
+                            tls_status::SEC_E_INCOMPLETE_MESSAGE,
                         )));
                     }
                     Some(bytes) => {
@@ -1143,7 +1138,7 @@ fn drive_post_handshake(token: u64, deadline: Option<u64>) -> Result<(), Failure
                 match event {
                     TlsEvent::Plaintext(bytes) => state.early.extend_from_slice(&bytes),
                     TlsEvent::CloseNotify => close_notify = true,
-                    TlsEvent::NeedValidation(_) | TlsEvent::Established(_) => {}
+                    TlsEvent::NeedValidation(_) | TlsEvent::Established => {}
                 }
             }
             if let Some(failure) = tls.failure() {
@@ -1206,7 +1201,7 @@ fn drive_post_handshake(token: u64, deadline: Option<u64>) -> Result<(), Failure
                             tls.on_fin();
                         }
                         let _ = state.conn.on_peer(PeerSignal::Fin);
-                        abort_tls_locked(state, ENDED_MID_HANDSHAKE);
+                        abort_tls_locked(state, tls_status::SEC_E_INCOMPLETE_MESSAGE);
                         return Err(Failure::Io(IoFailure::Truncated));
                     }
                     Some(bytes) => {
@@ -1259,7 +1254,7 @@ pub(crate) fn read(token: u64, kind: ReadKind) -> Result<Vec<u8>, Failure> {
                     LineStep::Receive { .. } => Err(None),
                 }),
             }
-            .map_err(|_| Failure::Io(IoFailure::Unavailable(E_INVALIDARG)))?;
+            .map_err(|_| Failure::Io(IoFailure::Unavailable(tls_status::E_INVALIDARG)))?;
             match step {
                 Ok(bytes) => return Ok(bytes),
                 Err(Some(failure)) => return Err(Failure::Io(failure)),
@@ -1372,7 +1367,7 @@ fn receive(token: u64, deadline: Option<u64>) -> Result<(), Failure> {
                 match event {
                     TlsEvent::Plaintext(bytes) => state.early.extend_from_slice(&bytes),
                     TlsEvent::CloseNotify => state.early_close_notify = true,
-                    TlsEvent::NeedValidation(_) | TlsEvent::Established(_) => {}
+                    TlsEvent::NeedValidation(_) | TlsEvent::Established => {}
                 }
             }
             // Post-handshake replies (e.g. a TLS 1.3 KeyUpdate response) are
@@ -1496,8 +1491,10 @@ pub(crate) fn write(token: u64, bytes: &[u8]) -> Result<(), Failure> {
                             })?;
                             let outgoing = tls.take_outgoing();
                             if !chunk.is_empty() && (outgoing.is_empty() || tls.has_queued()) {
-                                abort_tls_locked(state, E_INVALIDARG);
-                                return Err(Failure::Io(IoFailure::Unavailable(E_INVALIDARG)));
+                                abort_tls_locked(state, tls_status::E_INVALIDARG);
+                                return Err(Failure::Io(IoFailure::Unavailable(
+                                    tls_status::E_INVALIDARG,
+                                )));
                             }
                             let res = socket.send(&conn.send, &outgoing);
                             if let Err(code) = res {
@@ -1512,7 +1509,7 @@ pub(crate) fn write(token: u64, bytes: &[u8]) -> Result<(), Failure> {
                 finish_send(token, Limit::Deadline(chunk_deadline))?;
                 outbound
                     .on_sent(end - start)
-                    .map_err(|_| Failure::Io(IoFailure::Unavailable(E_INVALIDARG)))?;
+                    .map_err(|_| Failure::Io(IoFailure::Unavailable(tls_status::E_INVALIDARG)))?;
             }
         }
     }
@@ -1599,7 +1596,6 @@ mod unit_tests {
         GateDecision, GateHook, JobBody, JobOutcome, WorkerPool, WorkerPoolConfig,
     };
     use crate::effects::workers::JobRun;
-    use host_net::tls::Protocol;
     use std::io::Write;
     use std::net::TcpListener;
     use std::sync::OnceLock;
@@ -1753,7 +1749,7 @@ mod unit_tests {
 
         run_in_job(move || {
             let mut tls = TlsClient::for_test_established_tls13();
-            tls.for_test_push_event(TlsEvent::Established(Protocol::Tls13));
+            tls.for_test_push_event(TlsEvent::Established);
             tls.for_test_push_event(TlsEvent::Plaintext(b"hello\r\nworld".to_vec()));
             tls.for_test_push_event(TlsEvent::CloseNotify);
 

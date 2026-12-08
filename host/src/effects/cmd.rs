@@ -90,50 +90,12 @@ pub(crate) fn grant_for_test(on: bool) {
     TEST_GRANT.set(on);
 }
 
-#[cfg(test)]
-thread_local! {
-    /// A spec's simulation that host tests on this thread stand in for.
-    /// Tests install no process-wide spec.
-    static TEST_SPEC: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<crate::spec::io::SpecIo>>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 /// Stand in for a spec without `(live-effects cmd)` on this thread.
 #[cfg(test)]
 pub(crate) fn simulate_for_test(
     io: Option<std::sync::Arc<std::sync::Mutex<crate::spec::io::SpecIo>>>,
 ) {
-    TEST_SPEC.with(|spec| *spec.borrow_mut() = io);
-}
-
-/// The time a simulated child runs on, in milliseconds. Tests' simulations
-/// run on real time: the spec's clocks are process-wide, and another test
-/// that runs a spec may leave them virtual.
-fn simulation_now() -> u64 {
-    #[cfg(test)]
-    if TEST_SPEC.with(|spec| spec.borrow().is_some()) {
-        return crate::spec::io::live_now();
-    }
-    crate::spec::io::simulation_now()
-}
-
-/// With real clocks, the instant a simulated child's millisecond `at`
-/// falls on; `None` on the spec's virtual clock.
-fn simulation_instant(at: u64) -> Option<std::time::Instant> {
-    #[cfg(test)]
-    if TEST_SPEC.with(|spec| spec.borrow().is_some()) {
-        return Some(crate::spec::io::live_instant(at));
-    }
-    crate::spec::io::real_instant(at)
-}
-
-/// Runs `f` on the spec's simulation, if this process runs a spec.
-fn with_spec_io<R>(f: impl FnOnce(&mut crate::spec::io::SpecIo) -> R) -> Option<R> {
-    #[cfg(test)]
-    if let Some(io) = TEST_SPEC.with(|spec| spec.borrow().clone()) {
-        return Some(f(&mut io.lock().unwrap_or_else(|p| p.into_inner())));
-    }
-    crate::spec::io::with(f)
+    crate::spec::io::stand_in_for_test(io);
 }
 
 /// Whether the app registered `Win.Features.cmd`.
@@ -262,7 +224,7 @@ fn admit() -> Result<Admitted, u8> {
 
 /// Whether this process runs a spec that simulates `Cmd`.
 fn simulated() -> bool {
-    with_spec_io(|io| !io.live_cmd).unwrap_or(false)
+    crate::spec::io::with(|io| !io.live_cmd).unwrap_or(false)
 }
 
 /// Start `request` for real, or in a spec that simulates `Cmd`, as the

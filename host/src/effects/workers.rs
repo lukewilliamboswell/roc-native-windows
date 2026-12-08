@@ -478,6 +478,7 @@ impl JobRun {
     /// The path of a file this attempt holds, for `Cmd.arg_file`. `None`
     /// for a builder, a file a job built (it lives in temporary storage and
     /// has no path of its own), or a token that names no file here.
+    #[allow(dead_code)]
     pub(super) fn file_path(&self, token: u64) -> Option<std::path::PathBuf> {
         match self.handles.get(&token) {
             Some(Resource::File(entry)) => entry.path.clone(),

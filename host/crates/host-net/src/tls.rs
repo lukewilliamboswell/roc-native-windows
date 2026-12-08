@@ -54,6 +54,10 @@ pub mod status {
     /// `SEC_E_UNSUPPORTED_FUNCTION`: used here for a refused TLS 1.2
     /// renegotiation and a protocol below the floor.
     pub const SEC_E_UNSUPPORTED_FUNCTION: u32 = 0x8009_0302;
+    /// `E_INVALIDARG`: invalid caller argument (e.g. bad server name or contract violation).
+    pub const E_INVALIDARG: u32 = 0x8007_0057;
+    /// `SEC_E_INCOMPLETE_MESSAGE`: the peer ended the stream mid-handshake.
+    pub const SEC_E_INCOMPLETE_MESSAGE: u32 = 0x8009_0318;
     /// `SEC_E_CONTEXT_EXPIRED`: the session is closed.
     pub const SEC_E_CONTEXT_EXPIRED: u32 = 0x8009_0317;
 }

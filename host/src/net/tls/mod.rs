@@ -14,8 +14,7 @@
 //! the typed failures are `host-net`'s pure core (`host_net::tls`); this
 //! module is the SSPI and CryptoAPI calls around it. The SSPI buffer
 //! handling follows `schannel-rs`'s `tls_stream.rs` (MIT; see
-//! `THIRD_PARTY_LICENSES.md` and `docs/internal/n-schannel-spike.md` for
-//! why the crate itself is not used).
+//! `THIRD_PARTY_LICENSES.md`).
 //!
 //! Protocols. TLS 1.2 and 1.3 only, through `SCH_CREDENTIALS` with every
 //! other protocol disabled. There is no fallback to `SCHANNEL_CRED` (which
@@ -37,4 +36,6 @@ mod validate;
 mod tests;
 
 pub(crate) use engine::{SendError, StartTlsError, TlsClient, TlsEvent};
-pub(crate) use validate::{RootsError, TrustAnchors, ValidationRequest, validate};
+#[cfg(test)]
+pub(crate) use validate::ValidationRequest;
+pub(crate) use validate::{RootsError, TrustAnchors, validate};

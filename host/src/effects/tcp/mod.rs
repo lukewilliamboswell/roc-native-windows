@@ -1,4 +1,4 @@
-//! TCP and TLS for worker tasks: `Win.Tcp` (`docs/internal/n-tcp.md`).
+//! TCP and TLS for worker tasks: `Win.Tcp`.
 //!
 //! The hosted functions here are bound only to `platform/TcpHost.roc`,
 //! which only `platform/Tcp.roc` imports, so an app that never names
@@ -34,13 +34,13 @@ use crate::observe::EffectEvent;
 use conn::{Failure, MintError, Opening, ReadKind};
 use host_net::budget::IoTimeout;
 use host_net::io::IoFailure;
-use host_net::tls::TlsFailure;
+use host_net::tls::{TlsFailure, status as tls_status};
 use host_policy::context::{Effect, WrongContext};
 use host_policy::grants::{Feature, Grant};
 use host_policy::tcp::{Policy, Target};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Answer codes (N's range of effect codes, 64–111; `docs/internal/allocations.adoc`).
+/// Answer codes (N's range of effect codes, 64–111).
 pub(crate) mod code {
     /// H's dead handle: sent away, closed by a stop, not the job's.
     pub(crate) const DEAD: u8 = 48;
@@ -68,7 +68,7 @@ pub(crate) mod code {
     /// Then the bytes, a `u64`.
     pub(crate) const UNREAD_PLAINTEXT: u8 = 85;
     pub(crate) const ALREADY_TLS: u8 = 86;
-    /// The shared `NotPermitted` (`docs/internal/allocations.adoc`).
+    /// The shared `NotPermitted`.
     pub(crate) const NOT_PERMITTED: u8 = 253;
     pub(crate) const WRONG_CONTEXT: u8 = super::WrongContext::CODE;
 }
@@ -311,7 +311,7 @@ impl From<Failure> for AdmitError {
 /// connection's, or in a spec that simulates TCP, the simulation's.
 fn admit(request: &[u8]) -> Result<Admission, AdmitError> {
     context()?;
-    let request = decode(request).ok_or(Failure::ConnectUnavailable(conn_invalid()))?;
+    let request = decode(request).ok_or(Failure::ConnectUnavailable(tls_status::E_INVALIDARG))?;
     let target = Target::parse(request.host, request.port).ok_or(Failure::NotPermitted)?;
     let policy = policy().ok_or(Failure::NotPermitted)?;
     if !policy.admits(&target) {
@@ -333,7 +333,7 @@ fn admit(request: &[u8]) -> Result<Admission, AdmitError> {
         Some(pem) => Some(TrustAnchors::from_pem(pem).map_err(|error| {
             let status = match error {
                 RootsError::Certificate { status, .. } | RootsError::Unavailable(status) => status,
-                RootsError::Pem(_) => conn_invalid(),
+                RootsError::Pem(_) => tls_status::E_INVALIDARG,
             };
             if request.tls {
                 Failure::Tls(TlsFailure::HandshakeFailed(status))
@@ -375,11 +375,6 @@ fn admit(request: &[u8]) -> Result<Admission, AdmitError> {
         port: opening.port,
         connect_timeout_ms: opening.connect_timeout_ms,
     })
-}
-
-/// `E_INVALIDARG`, for a request the platform encoded wrongly.
-const fn conn_invalid() -> u32 {
-    0x8007_0057
 }
 
 fn connect(request: &[u8]) -> Result<u64, Failure> {

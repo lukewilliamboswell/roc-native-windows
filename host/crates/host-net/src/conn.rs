@@ -19,7 +19,7 @@
 //! abortively. A plain connection closes abortively at once. The reaper
 //! runs this; it never waits on the peer.
 
-use crate::budget::{CLOSE_NOTIFY_MS, expired};
+use crate::budget::CLOSE_NOTIFY_MS;
 use crate::io::{EndKind, Inbound, IoFailure, LineStep, ReadStep};
 
 /// What carries the connection's bytes.
@@ -72,19 +72,10 @@ pub enum ConnError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseStep {
     /// Send a TLS `close_notify`, giving up at `deadline`; then report
-    /// [`Connection::on_close_notify_sent`] or [`Connection::on_tick`].
+    /// [`Connection::on_close_notify_sent`].
     SendCloseNotify { deadline: u64 },
     /// Close the socket abortively. The connection is closed.
     Abort,
-    /// Nothing: the close is waiting for the `close_notify` send.
-    Wait,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CloseState {
-    Open,
-    SendingCloseNotify { deadline: u64 },
-    Closed,
 }
 
 /// One connection's state, apart from its socket and TLS context, which
@@ -94,8 +85,7 @@ pub struct Connection {
     transport: Transport,
     inbound: Inbound,
     receiving: bool,
-    close_notify_seen: bool,
-    close: CloseState,
+    closed: bool,
 }
 
 impl Connection {
@@ -106,8 +96,7 @@ impl Connection {
             transport,
             inbound,
             receiving: false,
-            close_notify_seen: false,
-            close: CloseState::Open,
+            closed: false,
         }
     }
 
@@ -120,7 +109,7 @@ impl Connection {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.close == CloseState::Closed
+        self.closed
     }
 
     pub fn receiving(&self) -> bool {
@@ -128,7 +117,7 @@ impl Connection {
     }
 
     fn closed_failure(&self) -> Option<IoFailure> {
-        (self.close != CloseState::Open).then_some(IoFailure::Closed)
+        self.closed.then_some(IoFailure::Closed)
     }
 
     /// `read!(n)`. On [`ReadStep::Receive`] the shell posts a receive and
@@ -194,12 +183,10 @@ impl Connection {
         let end = match (signal, self.transport) {
             (PeerSignal::Reset, _) => EndKind::Reset,
             (PeerSignal::CloseNotify, Transport::Plain) => return Err(ConnError::NotTls),
-            (PeerSignal::CloseNotify, _) => {
-                self.close_notify_seen = true;
-                EndKind::Clean
-            }
+            (PeerSignal::CloseNotify, _) => EndKind::Clean,
             (PeerSignal::Fin, Transport::Plain) => EndKind::Clean,
-            (PeerSignal::Fin, _) if self.close_notify_seen => EndKind::Clean,
+            // `Inbound::on_end` keeps the first end, so a `Fin` after
+            // `CloseNotify` preserves `EndKind::Clean`.
             (PeerSignal::Fin, _) => EndKind::Truncated,
         };
         self.inbound.on_end(end);
@@ -208,7 +195,7 @@ impl Connection {
 
     /// Whether `start_tls!` may begin, without changing anything.
     pub fn start_tls_check(&self) -> Result<(), StartTlsRefusal> {
-        if self.close != CloseState::Open {
+        if self.closed {
             return Err(StartTlsRefusal::Closed);
         }
         if self.transport != Transport::Plain {
@@ -245,19 +232,16 @@ impl Connection {
 
     /// `close!`, a stop, or the handle's last reference dropped.
     pub fn begin_close(&mut self, now: u64) -> CloseStep {
-        match self.close {
-            CloseState::Closed => return CloseStep::Abort,
-            CloseState::SendingCloseNotify { .. } => return CloseStep::Wait,
-            CloseState::Open => {}
+        if self.closed {
+            return CloseStep::Abort;
         }
+        self.closed = true;
         let can_notify =
             self.transport == Transport::Tls && self.inbound.end() != Some(EndKind::Reset);
         if can_notify {
             let deadline = now.saturating_add(CLOSE_NOTIFY_MS);
-            self.close = CloseState::SendingCloseNotify { deadline };
             CloseStep::SendCloseNotify { deadline }
         } else {
-            self.close = CloseState::Closed;
             CloseStep::Abort
         }
     }
@@ -265,21 +249,8 @@ impl Connection {
     /// The `close_notify` was sent, or its send failed. Either way the
     /// socket now closes abortively.
     pub fn on_close_notify_sent(&mut self) -> CloseStep {
-        self.close = CloseState::Closed;
+        self.closed = true;
         CloseStep::Abort
-    }
-
-    /// Time passed while closing: past the deadline the send is abandoned.
-    pub fn on_tick(&mut self, now: u64) -> CloseStep {
-        match self.close {
-            CloseState::SendingCloseNotify { deadline } if expired(now, deadline) => {
-                self.close = CloseState::Closed;
-                CloseStep::Abort
-            }
-            CloseState::SendingCloseNotify { .. } => CloseStep::Wait,
-            CloseState::Closed => CloseStep::Abort,
-            CloseState::Open => CloseStep::Wait,
-        }
     }
 
     /// Whether `write!` may send now.
@@ -382,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn tls_close_sends_close_notify_with_a_deadline() {
+    fn tls_close_sends_close_notify_once_and_marks_closed() {
         let mut t = tls();
         assert_eq!(
             t.begin_close(1_000),
@@ -390,14 +361,9 @@ mod tests {
                 deadline: 1_000 + CLOSE_NOTIFY_MS
             }
         );
-        assert_eq!(t.begin_close(1_001), CloseStep::Wait);
-        assert_eq!(t.on_tick(1_100), CloseStep::Wait);
-        assert_eq!(t.read(1), Ok(ReadStep::Failed(IoFailure::Closed)));
-        assert_eq!(t.on_tick(1_000 + CLOSE_NOTIFY_MS), CloseStep::Abort);
         assert!(t.is_closed());
-
-        let mut t = tls();
-        t.begin_close(0);
+        assert_eq!(t.begin_close(1_001), CloseStep::Abort);
+        assert_eq!(t.read(1), Ok(ReadStep::Failed(IoFailure::Closed)));
         assert_eq!(t.on_close_notify_sent(), CloseStep::Abort);
         assert!(t.is_closed());
     }

@@ -63,7 +63,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 
 /// The longest one URL fetch during chain building may take.
-pub(crate) const URL_RETRIEVAL_TIMEOUT_MS: u32 = 5_000;
+const URL_RETRIEVAL_TIMEOUT_MS: u32 = 5_000;
 
 const CHAIN_FLAGS: u32 =
     CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY;
@@ -122,6 +122,7 @@ pub(crate) enum RootsError {
 pub(crate) struct TrustAnchors {
     store: HCERTSTORE,
     engine: HCERTCHAINENGINE,
+    #[cfg(test)]
     count: usize,
 }
 
@@ -150,6 +151,7 @@ impl TrustAnchors {
         let mut anchors = TrustAnchors {
             store,
             engine: ptr::null_mut(),
+            #[cfg(test)]
             count: 0,
         };
         for (index, der) in ders.iter().enumerate() {
@@ -169,7 +171,10 @@ impl TrustAnchors {
                     status: last_error(),
                 });
             }
-            anchors.count += 1;
+            #[cfg(test)]
+            {
+                anchors.count += 1;
+            }
         }
         let mut config: CERT_CHAIN_ENGINE_CONFIG = unsafe { std::mem::zeroed() };
         config.cbSize = size_of::<CERT_CHAIN_ENGINE_CONFIG>() as u32;
@@ -184,6 +189,7 @@ impl TrustAnchors {
         Ok(Arc::new(anchors))
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.count
     }

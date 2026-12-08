@@ -82,9 +82,6 @@ pub(crate) struct Launched {
     pub(crate) stdout: Option<OwnedHandle>,
     pub(crate) stderr: Option<OwnedHandle>,
     pub(crate) pipes: Pipes,
-    /// The child's process id, for tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) pid: u32,
 }
 
 /// Serialises launches: while one holds it, the child's inheritable pipe
@@ -210,6 +207,27 @@ pub(super) fn validate_cwd(cwd: Option<&str>) -> Result<(), Refused> {
     Ok(())
 }
 
+/// Map a `ProgramRefusal` from `host_cmd::check_program` to its effect refusal.
+pub(super) fn check_program_rules(name: &str) -> Result<(), Refused> {
+    host_cmd::check_program(name).map_err(|refusal| match refusal {
+        ProgramRefusal::BatchFile => Refused::from(BATCH_FILE),
+        _ => Refused::from(INVALID_PROGRAM),
+    })
+}
+
+/// Validate `env` variables shared by real and simulated launches.
+pub(super) fn check_env(
+    inherited: &[(Vec<u16>, Vec<u16>)],
+    env: &[(String, String)],
+) -> Result<Option<Vec<u16>>, Refused> {
+    if env.is_empty() {
+        return Ok(None);
+    }
+    host_cmd::env::block(inherited, env)
+        .map(Some)
+        .map_err(|_| Refused::from(INVALID_SETTING))
+}
+
 /// The file `CreateProcessW` will run, as a full path.
 fn resolve_program(program: &Program) -> Result<PathBuf, u8> {
     let found = match program {
@@ -309,14 +327,7 @@ fn start(request: Request, consumer: Consumer) -> Result<Launched, Refused> {
         LaunchError::Quote(_) => Refused::from(INVALID_PROGRAM),
     })?;
     command_line.push(0);
-    let environment = if request.env.is_empty() {
-        None
-    } else {
-        Some(
-            host_cmd::env::block(&STARTUP_ENV, &request.env)
-                .map_err(|_| Refused::from(INVALID_SETTING))?,
-        )
-    };
+    let environment = check_env(&STARTUP_ENV, &request.env)?;
     validate_cwd(request.cwd.as_deref())?;
     let cwd = request.cwd.as_deref().map(|dir| wide(OsStr::new(dir)));
     let application = wide(OsStr::new(&program));
@@ -463,7 +474,6 @@ fn start(request: Request, consumer: Consumer) -> Result<Launched, Refused> {
         stdout: Some(stdout_ours),
         stderr: stderr_ours,
         pipes: Pipes::new(consumer, stderr),
-        pid: info.dwProcessId,
     })
 }
 

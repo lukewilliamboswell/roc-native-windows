@@ -576,6 +576,49 @@ pub(crate) fn live_instant(at: u64) -> std::time::Instant {
     *REAL_ORIGIN + std::time::Duration::from_millis(at)
 }
 
+/// The time a simulated connection or process runs on, in milliseconds. Tests'
+/// simulations run on real time: the spec's clocks are process-wide, and
+/// another test that runs a spec may leave them virtual.
+pub(crate) fn sim_now() -> u64 {
+    #[cfg(test)]
+    if standing_in_for_test() {
+        return live_now();
+    }
+    simulation_now()
+}
+
+/// With real clocks, the instant a simulation's millisecond `at` falls on;
+/// `None` on the spec's virtual clock.
+pub(crate) fn sim_instant(at: u64) -> Option<std::time::Instant> {
+    #[cfg(test)]
+    if standing_in_for_test() {
+        return Some(live_instant(at));
+    }
+    real_instant(at)
+}
+
+/// Park the active worker job until the simulation's millisecond `deadline`,
+/// or with `None` until a stop, using the caller's wait primitives.
+pub(crate) fn park_simulation<E>(
+    deadline: Option<u64>,
+    sleep_until: impl FnOnce(std::time::Instant) -> std::result::Result<(), E>,
+    park_virtual: impl FnOnce(Option<u64>) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    match deadline.and_then(sim_instant) {
+        Some(at) => sleep_until(at),
+        None => park_virtual(deadline),
+    }
+}
+
+/// Record a simulator failure that means the spec no longer describes the app,
+/// and return its deterministic effect code.
+pub(crate) fn record_sim_failure(failure: host_spec_io::codes::SimFailure) -> u8 {
+    if failure.fails_spec() {
+        fail(failure.to_string());
+    }
+    failure.code()
+}
+
 /// What a job's clock or random effect reads now.
 pub(crate) fn job_simulation() -> JobSimulation {
     *job_simulation_lock()

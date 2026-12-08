@@ -75,6 +75,11 @@ fn status_codes_match_windows() {
             status::SEC_E_CONTEXT_EXPIRED,
             Foundation::SEC_E_CONTEXT_EXPIRED,
         ),
+        (
+            status::SEC_E_INCOMPLETE_MESSAGE,
+            Foundation::SEC_E_INCOMPLETE_MESSAGE,
+        ),
+        (status::E_INVALIDARG, Foundation::E_INVALIDARG),
     ];
     for (ours, windows) in pairs {
         assert_eq!(ours, windows as u32);
@@ -233,8 +238,8 @@ fn drive(
                     client.on_verdict(verdict)?;
                     waiting = true;
                 }
-                TlsEvent::Established(protocol) => {
-                    outcome.protocol = Some(protocol);
+                TlsEvent::Established => {
+                    outcome.protocol = client.protocol();
                     if !sent_request {
                         client.send(request).unwrap();
                         sent_request = true;
