@@ -36,7 +36,7 @@ PackageOptions : { target : Str, optimization : Optimization, format : PackageFo
 
 MsiMetadata : { id : Str, version : Str, publisher : Str }
 
-AppMetadata : { installer : MsiMetadata, icon : Try(Str, [Missing]), display_name : Try(Str, [Missing]), origins : List(Str) }
+AppMetadata : { installer : MsiMetadata, icon : Try(Str, [Missing]), display_name : Try(Str, [Missing]) }
 
 app_manifest = "windows.json"
 
@@ -1372,11 +1372,10 @@ stage_build! = |entry, name, target, stage, dir, settings, profile| {
 		Ok(title) => icon_resources.append(display_name_resource(title))
 	}
 	asset_resources = if (catalog.keys().is_empty()) app_resources else app_resources.append(asset_catalog_resource(catalog))
-	policy_resources = if (settings.origins.is_empty()) asset_resources else asset_resources.append(capability_resource(settings.origins))
 	resources = match profile {
-		ScenarioRunner(_) => policy_resources.append(execution_resource("roc-windows-scenario-1"))
-		Development => policy_resources.append(execution_resource("roc-windows-development-1"))
-		Shipping(_) => policy_resources
+		ScenarioRunner(_) => asset_resources.append(execution_resource("roc-windows-scenario-1"))
+		Development => asset_resources.append(execution_resource("roc-windows-development-1"))
+		Shipping(_) => asset_resources
 	}
 	updated = if resources.is_empty() {
 		binary
@@ -1718,12 +1717,15 @@ empty_metadata : MsiMetadata
 empty_metadata = { id: "", version: "", publisher: "" }
 
 empty_app_metadata : AppMetadata
-empty_app_metadata = { installer: empty_metadata, icon: Err(Missing), display_name: Err(Missing), origins: [] }
+empty_app_metadata = { installer: empty_metadata, icon: Err(Missing), display_name: Err(Missing) }
 
 parse_metadata : Str -> Try(AppMetadata, Str)
 parse_metadata = |source| {
 	fields = manifest_fields(source)?
-	known_fields(fields, ["id", "version", "publisher", "icon", "display_name", "capabilities"])?
+	if fields.contains("capabilities") {
+		return Err(moved_capabilities)
+	}
+	known_fields(fields, ["id", "version", "publisher", "icon", "display_name"])?
 	display_name = optional_manifest_text(fields, "display_name")?
 	match display_name {
 		Ok(title) if !valid_display_name(title) => return Err("display_name must be a Windows-safe ASCII name of at most 64 bytes")
@@ -1733,11 +1735,7 @@ parse_metadata = |source| {
 	version = optional_manifest_text(fields, "version")?
 	publisher = optional_manifest_text(fields, "publisher")?
 	icon = optional_manifest_text(fields, "icon")?
-	origins = match fields.get("capabilities") {
-		Ok(policy) => parse_capabilities(policy)?
-		Err(_) => []
-	}
-	Ok({ installer: { id: id ?? "", version: version ?? "", publisher: publisher ?? "" }, icon, display_name, origins })
+	Ok({ installer: { id: id ?? "", version: version ?? "", publisher: publisher ?? "" }, icon, display_name })
 }
 
 optional_manifest_text : Dict(Str, Str), Str -> Try(Try(Str, [Missing]), Str)
@@ -1835,62 +1833,10 @@ manifest_value_end = |bytes, start| {
 	Err("unterminated JSON value")
 }
 
-parse_capabilities : Str -> Try(List(Str), Str)
-parse_capabilities = |source| {
-	fields = manifest_fields(source)?
-	known_fields(fields, ["version", "http"])?
-	version : U64
-	version = Json.parse(fields.get("version") ?? "") ? |_| "capabilities requires version 1"
-	if (version != 1) return Err("capabilities requires version 1")
-	http = match fields.get("http") {
-		Ok(value) => manifest_fields(value)?
-		Err(_) => return Ok([])
-	}
-	known_fields(http, ["origins"])?
-	declared : List(Str)
-	declared = Json.parse(http.get("origins") ?? "") ? |_| "http.origins must be an array of strings"
-	if (declared.len() > 64) return Err("declare at most 64 HTTP origins")
-	var $origins = []
-	for value in declared {
-		origin = canonical_origin(value)?
-		if ($origins.contains(origin)) return Err("duplicate HTTP origin ${origin}")
-		$origins = $origins.append(origin)
-	}
-	Ok($origins.sort_with(compare_name_text))
-}
-
-canonical_origin : Str -> Try(Str, Str)
-canonical_origin = |value| {
-	error = "expected an exact HTTP or HTTPS origin with an ASCII DNS name or IPv4 address"
-	parts = value.split_first("://") ? |_| error
-	scheme = ascii_lower(parts.before)
-	default = match scheme {
-		"http" => 80.U16
-		"https" => 443.U16
-		_ => return Err(error)
-	}
-	(host, port) = match parts.after.split_on(":") {
-		[name] => (ascii_lower(name), default)
-		[name, text] if text.to_utf8().all(|byte| byte >= '0' and byte <= '9') => (ascii_lower(name), U16.from_str(text) ? |_| error)
-		_ => return Err(error)
-	}
-	labels = host.split_on(".")
-	if port == 0 or host.count_utf8_bytes() > 253 or !labels.all(valid_dns_label) {
-		return Err(error)
-	}
-	if host.to_utf8().all(|byte| byte == '.' or (byte >= '0' and byte <= '9')) {
-		if labels.len() != 4 or !labels.all(|label| U8.from_str(label).map_ok(U8.to_str) == Ok(label)) {
-			return Err(error)
-		}
-	}
-	Ok("${scheme}://${host}:${port.to_str()}")
-}
-
-valid_dns_label : Str -> Bool
-valid_dns_label = |label| {
-	bytes = label.to_utf8()
-	!bytes.is_empty() and bytes.len() <= 63 and !label.starts_with("-") and !label.ends_with("-") and bytes.all(|byte| (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or byte == '-')
-}
+# windows.json says what the package is. What the app uses and may reach is
+# stated in Roc, in the app's `native` features, and checked by the host.
+moved_capabilities : Str
+moved_capabilities = "capabilities no longer belong here; grant HTTP origins in the app's native export instead, as in native = Win.Features.use([Win.Features.http({ origins: [\"https://api.example.com\"] })]) (see \"Select native features\" in docs/apps.adoc)"
 
 valid_display_name : Str -> Bool
 valid_display_name = |name|
@@ -2346,17 +2292,13 @@ expect {
 }
 expect parse_text(["package"]) == Ok(Package({ target: "", optimization: Speed, format: Msi, id: "", version: "", publisher: "" }))
 expect parse_text(["package", "--format", "zip", "--profile=size", "--target=arm64mingw"]) == Ok(Package({ target: "arm64mingw", optimization: Size, format: Zip, id: "", version: "", publisher: "" }))
-expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing), origins: [] })
-expect parse_metadata("{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"HTTPS://Example.COM\",\"http://127.0.0.1:8000\"]}}}").map_ok(|settings| settings.origins) ==
-	Ok(["http://127.0.0.1:8000", "https://example.com:443"])
+expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing) })
+expect parse_metadata("{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"https://example.com\"]}}}") == Err(moved_capabilities)
+expect parse_metadata("{\"id\":\"com.example.app\",\"capabilities\":{}}") == Err(moved_capabilities)
 expect [
 	"{\"id\":\"a\",\"id\":\"b\"}",
 	"{\"id\":\"a\",}",
-	"{\"capabilities\":{\"version\":2}}",
-	"{\"capabilities\":{\"version\":1,\"processes\":[]}}",
-	"{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"https://example.com\",\"https://example.com:443\"]}}}",
 ].all(|source| parse_metadata(source).is_err())
-expect ["https://user@example.com", "http://example.com/a", "ftp://example.com", "http://127.1", "http://example.com:0"].all(|origin| canonical_origin(origin).is_err())
 expect parse_metadata("{\"icon\":\"app.ico\"}").map_ok(|settings| settings.icon) == Ok(Ok("app.ico"))
 expect parse_metadata("{\"id\": 1}").is_err()
 expect parse_metadata("{\"product\":\"App\"}").is_err()
@@ -2624,13 +2566,6 @@ asset_catalog_resource = |catalog| {
 	lines = catalog.keys().sort_with(compare_name_text).map(|name| "${name}\t${catalog.get(name) ?? ""}")
 	bytes = Str.join_with(["roc-windows-assets 1"].concat(lines), "\n").to_utf8()
 	{ id: 10, names: [{ id: 502, languages: [{ id: 0, code_page: 65001, bytes }] }] }
-}
-
-# Keep resource 503 and its version header in sync with the Windows host.
-capability_resource : List(Str) -> ResourceType
-capability_resource = |origins| {
-	bytes = Str.join_with(["roc-windows-capabilities 1"].concat(origins), "\n").to_utf8()
-	{ id: 10, names: [{ id: 503, languages: [{ id: 0, code_page: 65001, bytes }] }] }
 }
 
 # Keep this neutral RT_RCDATA marker in sync with host startup and the MSI packager.

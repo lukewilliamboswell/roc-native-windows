@@ -31,3 +31,6 @@ the origins from the old `capabilities.http.origins`, and remove
 startup: a malformed or repeated origin, or more than 64, stops the app
 with a message naming the entry. A refused request's message now names
 `Win.Features.http`.
+* The launcher no longer reads or embeds grants. A `windows.json` that
+still has `capabilities` is rejected with a message that says where the
+grant now goes. `windows.json` holds the package identity only.
