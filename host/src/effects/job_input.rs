@@ -84,14 +84,14 @@ fn value(bytes: &[u8]) -> Vec<u8> {
     answer
 }
 
-fn answer(result: Result<Vec<u8>, u8>) -> Vec<u8> {
-    result.unwrap_or_else(|code| vec![code])
-}
-
 /// `random_bytes!(count)`, with what the spec simulates.
 fn random(count: u64, simulation: JobSimulation) -> Result<Vec<u8>, u8> {
-    admitted()?;
+    if let Err(code) = admitted() {
+        preempt::gate_reserve(reserve_bytes_for_list(1));
+        return Err(code);
+    }
     if count > regional::MAX_RANDOM {
+        preempt::gate_reserve(reserve_bytes_for_list(1));
         return Err(TOO_LARGE);
     }
     let count = count as usize;
@@ -121,7 +121,10 @@ fn random(count: u64, simulation: JobSimulation) -> Result<Vec<u8>, u8> {
 
 /// `now_ms!`, with what the spec simulates.
 fn now(simulation: JobSimulation) -> Result<Vec<u8>, u8> {
-    admitted()?;
+    if let Err(code) = admitted() {
+        preempt::gate_reserve(reserve_bytes_for_list(1));
+        return Err(code);
+    }
     preempt::gate_reserve(reserve_bytes_for_list(9));
     let millis = match simulation.clocks {
         Some((now, _)) => draws(|draws| draws.now(now)),
@@ -133,7 +136,10 @@ fn now(simulation: JobSimulation) -> Result<Vec<u8>, u8> {
 
 /// `monotonic_ms!`, with what the spec simulates.
 fn monotonic(simulation: JobSimulation) -> Result<Vec<u8>, u8> {
-    admitted()?;
+    if let Err(code) = admitted() {
+        preempt::gate_reserve(reserve_bytes_for_list(1));
+        return Err(code);
+    }
     preempt::gate_reserve(reserve_bytes_for_list(9));
     let millis = match simulation.clocks {
         Some((_, mono)) => draws(|draws| draws.monotonic(mono)),
@@ -143,9 +149,14 @@ fn monotonic(simulation: JobSimulation) -> Result<Vec<u8>, u8> {
     Ok(value(&millis.to_le_bytes()))
 }
 
-/// The answer as a fresh Roc list.
-fn owned(answer: Vec<u8>) -> RocList {
-    match RocList::try_owned_bytes(&answer) {
+/// The answer as a fresh Roc list. Every caller path has already reserved
+/// arena credit for `result` (Rule R3).
+fn owned(result: Result<Vec<u8>, u8>) -> RocList {
+    let bytes = match &result {
+        Ok(bytes) => bytes.as_slice(),
+        Err(code) => std::slice::from_ref(code),
+    };
+    match RocList::try_owned_bytes(bytes) {
         Some(list) => list,
         None => {
             preempt::set_pending_fate(StopCause::OutOfMemory);
@@ -156,17 +167,17 @@ fn owned(answer: Vec<u8>) -> RocList {
 
 #[unsafe(no_mangle)]
 pub(super) extern "C" fn roc_job_random_bytes(count: u64) -> RocList {
-    job_effect(|| owned(answer(random(count, crate::spec::io::job_simulation()))))
+    job_effect(|| owned(random(count, crate::spec::io::job_simulation())))
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_job_clock_now() -> RocList {
-    job_effect(|| owned(answer(now(crate::spec::io::job_simulation()))))
+    job_effect(|| owned(now(crate::spec::io::job_simulation())))
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_job_clock_monotonic() -> RocList {
-    job_effect(|| owned(answer(monotonic(crate::spec::io::job_simulation()))))
+    job_effect(|| owned(monotonic(crate::spec::io::job_simulation())))
 }
 
 #[cfg(test)]

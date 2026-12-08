@@ -241,10 +241,13 @@ fn sleep(ms: u64) -> Result<(), u8> {
 extern "C" fn roc_wait_sleep(ms: u64) -> RocList {
     job_effect(|| match sleep(ms) {
         Ok(()) => RocList::EMPTY,
-        Err(code) => RocList::try_owned_bytes(&[code]).unwrap_or_else(|| {
-            preempt::set_pending_fate(StopCause::OutOfMemory);
-            RocList::EMPTY
-        }),
+        Err(code) => {
+            preempt::gate_reserve(super::workers::reserve_bytes_for_list(1));
+            RocList::try_owned_bytes(&[code]).unwrap_or_else(|| {
+                preempt::set_pending_fate(StopCause::OutOfMemory);
+                RocList::EMPTY
+            })
+        }
     })
 }
 

@@ -1172,6 +1172,11 @@ extern "C" fn roc_task_open(
 ) -> RocList {
     job_effect(|| {
         if let Err(refusal) = job_file_context() {
+            // SAFETY: Caller transferred one reference to `name` and `mime`.
+            unsafe {
+                name.release_bytes();
+                mime.release_bytes();
+            }
             return wrong_context(refusal);
         }
         let name_len = name.bytes().len();
@@ -1421,6 +1426,8 @@ fn append(token: u64, bytes: &[u8]) -> std::result::Result<(), Refusal> {
 extern "C" fn roc_task_append(token: u64, bytes: RocList) -> RocList {
     job_effect(|| {
         if let Err(refusal) = job_file_context() {
+            // SAFETY: Caller transferred one reference to `bytes`.
+            unsafe { bytes.release_bytes() };
             return wrong_context(refusal);
         }
         let extra = bytes.bytes().len() as u64;
@@ -3182,6 +3189,37 @@ mod tests {
         drop(request);
         handles::heap().retire_owned(Token(h3).slot_ref(), Owner::Page);
         wait_destroyed(&destroyed, 3);
+    }
+
+    #[test]
+    fn wrong_context_releases_input_lists_in_open_and_append() {
+        let leaked = std::thread::spawn(|| {
+            let _guard = crate::context::stand_in(Context::PageTurn);
+            let account = super::super::heap::Account::open().expect("a free ledger");
+            let _charging = account.enter();
+
+            let open_ans = roc_task_open(
+                0,
+                RocList::owned_bytes(b"report.txt"),
+                RocList::owned_bytes(b"text/plain"),
+                0,
+                0,
+                0,
+            );
+            assert_eq!(open_ans.bytes(), [WrongContext::CODE]);
+            // SAFETY: Sole reference to the returned list.
+            unsafe { open_ans.release_bytes() };
+
+            let append_ans = roc_task_append(0, RocList::owned_bytes(b"payload bytes"));
+            assert_eq!(append_ans.bytes(), [WrongContext::CODE]);
+            // SAFETY: Sole reference to the returned list.
+            unsafe { append_ans.release_bytes() };
+
+            account.live()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(leaked, 0, "RocList inputs leaked on WrongContext");
     }
 }
 

@@ -105,12 +105,28 @@ impl Channel {
     }
 }
 
+/// Refusal from [`emit`]: `Copy` so no owned heap value lives on the fiber
+/// stack across [`preempt::gate_reserve`] (Rule R2).
+#[derive(Clone, Copy)]
+enum EmitError {
+    WrongContext,
+    NotAStream,
+    TooLarge,
+}
+
+fn too_large_code() -> [u8; 5] {
+    let limit = u32::try_from(Limits::DEFAULT.bytes)
+        .unwrap_or(u32::MAX)
+        .to_le_bytes();
+    [TOO_LARGE, limit[0], limit[1], limit[2], limit[3]]
+}
+
 /// `roc_stream_emit` on the job's fiber: queue `update`, waiting while the
 /// buffer is full.
-fn emit(update: Vec<u8>) -> Result<(), Vec<u8>> {
-    crate::context::check(Effect::Wait).map_err(|_| vec![WrongContext::CODE])?;
+fn emit(update: Vec<u8>) -> Result<(), EmitError> {
+    crate::context::check(Effect::Wait).map_err(|_| EmitError::WrongContext)?;
     let Some(channel) = workers::active_stream() else {
-        return Err(vec![NOT_A_STREAM]);
+        return Err(EmitError::NotAStream);
     };
     // The page may see this update: the job must never run again (D7).
     preempt::mark_active_run();
@@ -123,19 +139,14 @@ fn emit(update: Vec<u8>) -> Result<(), Vec<u8>> {
         }
         Emit::Replaced | Emit::Closed => Ok(()),
         Emit::TooLarge => {
-            let mut code = vec![TOO_LARGE];
-            code.extend(
-                u32::try_from(Limits::DEFAULT.bytes)
-                    .unwrap_or(u32::MAX)
-                    .to_le_bytes(),
-            );
-            Err(code)
+            drop(channel);
+            Err(EmitError::TooLarge)
         }
         Emit::Held => {
             // Nothing owned may live on this frame across the park, and a
             // stop that already fired ends the job inside `wait_register`.
             drop(channel);
-            let registration = preempt::wait_register().map_err(|_| vec![WrongContext::CODE])?;
+            let registration = preempt::wait_register().map_err(|_| EmitError::WrongContext)?;
             let seq = registration.seq;
             let waiter = Waiter {
                 latch: registration.latch,
@@ -169,22 +180,44 @@ fn emit(update: Vec<u8>) -> Result<(), Vec<u8>> {
 #[unsafe(no_mangle)]
 extern "C" fn roc_stream_emit(update: RocList) -> RocList {
     job_effect(|| {
+        if crate::context::check(Effect::Wait).is_err() {
+            // SAFETY: The caller transferred one reference to `update`.
+            unsafe { update.release_bytes() };
+            return error_answer(EmitError::WrongContext);
+        }
+        if update.bytes().len() > Limits::DEFAULT.bytes {
+            // SAFETY: The caller transferred one reference to `update`.
+            unsafe { update.release_bytes() };
+            return error_answer(EmitError::TooLarge);
+        }
+        if workers::active_stream().is_none() {
+            // SAFETY: The caller transferred one reference to `update`.
+            unsafe { update.release_bytes() };
+            return error_answer(EmitError::NotAStream);
+        }
         // The copy lives on the host heap, where the queue keeps it.
         let bytes = update.bytes().to_vec();
         // SAFETY: The caller transferred one reference to `update`.
         unsafe { update.release_bytes() };
-        answer(emit(bytes))
+        match emit(bytes) {
+            Ok(()) => RocList::EMPTY,
+            Err(err) => error_answer(err),
+        }
     })
 }
 
-fn answer(emitted: Result<(), Vec<u8>>) -> RocList {
-    match emitted {
-        Ok(()) => RocList::EMPTY,
-        Err(code) => RocList::try_owned_bytes(&code).unwrap_or_else(|| {
-            preempt::set_pending_fate(preempt::StopCause::OutOfMemory);
-            RocList::EMPTY
-        }),
-    }
+fn error_answer(err: EmitError) -> RocList {
+    let too_large = too_large_code();
+    let code: &[u8] = match err {
+        EmitError::WrongContext => &[WrongContext::CODE],
+        EmitError::NotAStream => &[NOT_A_STREAM],
+        EmitError::TooLarge => &too_large,
+    };
+    preempt::gate_reserve(workers::reserve_bytes_for_list(code.len()));
+    RocList::try_owned_bytes(code).unwrap_or_else(|| {
+        preempt::set_pending_fate(preempt::StopCause::OutOfMemory);
+        RocList::EMPTY
+    })
 }
 
 /// The page side: the open streams, by effect id.
@@ -579,5 +612,50 @@ mod tests {
         wire[0] = 2;
         let bad = effects.start(5, STREAM_KIND, 0, &[], &mut Reader::new(&wire));
         assert!(bad.is_err(), "an unknown keep byte is a broken request");
+    }
+
+    #[test]
+    fn roc_stream_emit_refuses_wrong_context_non_stream_and_oversized_updates() {
+        use host_policy::context::{Context, WrongContext};
+
+        // Wrong context (page turn) refuses and releases the input list.
+        let wrong = std::thread::spawn(|| {
+            let _guard = crate::context::stand_in(Context::PageTurn);
+            let answer = super::roc_stream_emit(RocList::owned_bytes(b"hello"));
+            let bytes = answer.bytes().to_vec();
+            // SAFETY: A fresh list only this test holds.
+            unsafe { answer.release_bytes() };
+            bytes
+        })
+        .join()
+        .unwrap();
+        assert_eq!(wrong, vec![WrongContext::CODE]);
+
+        // Task without a stream channel refuses with NOT_A_STREAM.
+        let no_stream = std::thread::spawn(|| {
+            let _guard = crate::context::stand_in(Context::Task);
+            let answer = super::roc_stream_emit(RocList::owned_bytes(b"hello"));
+            let bytes = answer.bytes().to_vec();
+            // SAFETY: A fresh list only this test holds.
+            unsafe { answer.release_bytes() };
+            bytes
+        })
+        .join()
+        .unwrap();
+        assert_eq!(no_stream, vec![super::NOT_A_STREAM]);
+
+        // Oversized update is rejected before copying to the host heap.
+        let oversized = std::thread::spawn(|| {
+            let _guard = crate::context::stand_in(Context::Task);
+            let big = vec![0u8; Limits::DEFAULT.bytes + 1];
+            let answer = super::roc_stream_emit(RocList::owned_bytes(&big));
+            let bytes = answer.bytes().to_vec();
+            // SAFETY: A fresh list only this test holds.
+            unsafe { answer.release_bytes() };
+            bytes
+        })
+        .join()
+        .unwrap();
+        assert_eq!(oversized, super::too_large_code().to_vec());
     }
 }
