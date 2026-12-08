@@ -180,6 +180,13 @@ impl Connection {
         Ok(())
     }
 
+    /// The receive was abandoned at the read's `io_timeout` (its cancelled
+    /// completion has arrived). Nothing arrived, and nothing was lost: the
+    /// connection stays usable, and the next read receives again.
+    pub fn on_receive_timed_out(&mut self) -> Result<(), ConnError> {
+        self.finish_receive()
+    }
+
     /// The peer ended or reset the connection, or sent `close_notify`.
     /// Ends the receive in flight, if there is one.
     pub fn on_peer(&mut self, signal: PeerSignal) -> Result<(), ConnError> {
@@ -332,6 +339,19 @@ mod tests {
         assert_eq!(c.transport(), Transport::Tls);
         assert_eq!(c.write_check(), Ok(()));
         assert_eq!(c.start_tls(), Err(StartTlsRefusal::AlreadyTls));
+    }
+
+    #[test]
+    fn a_timed_out_receive_leaves_the_connection_usable() {
+        let mut c = plain();
+        assert!(matches!(c.read(4), Ok(ReadStep::Receive { .. })));
+        c.on_receive_timed_out().unwrap();
+        assert!(!c.receiving());
+        assert_eq!(c.on_receive_timed_out(), Err(ConnError::NoReceiveInFlight));
+        assert!(matches!(c.read(4), Ok(ReadStep::Receive { .. })));
+        c.on_received(b"late").unwrap();
+        assert_eq!(c.read(4), Ok(ReadStep::Bytes(b"late".to_vec())));
+        assert_eq!(c.write_check(), Ok(()));
     }
 
     #[test]
