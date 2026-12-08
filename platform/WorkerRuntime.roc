@@ -146,9 +146,14 @@ WorkerRuntime := [].{
 		$b.concat(bytes)
 	}
 
-	## For the worker layer: how many files one job's answer may hold (16).
+	## How many handles one worker message may carry, a request or an
+	## answer alike (64).
+	message_handle_limit : U64
+	message_handle_limit = 64
+
+	## For the worker layer: how many files one job's answer may hold.
 	answer_file_limit : U64
-	answer_file_limit = 16
+	answer_file_limit = WorkerRuntime.message_handle_limit
 
 	## For test platforms and harnesses: the catalogue rule `with_workers`
 	## enforces, as a value: the registered names in order, or the contract
@@ -210,7 +215,7 @@ WorkerRuntime := [].{
 	request : RequestProps -> Engine.Request
 	request = |props| {
 		local_refusal = match props.refusal {
-			None if props.files.len() > 192 => Refused([3])
+			None if props.files.len() > WorkerRuntime.message_handle_limit => Refused([3])
 			None => None
 			TooDeep => Refused([1])
 			NanKeys => Refused([2])

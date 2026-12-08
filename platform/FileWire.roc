@@ -92,10 +92,10 @@ expect {
 ## Each file a payload holds is one entry of the list beside its bytes, in
 ## a record with an absent optional field too: the encoder that came before
 ## CBOR listed such a record's files twice, so 9 of them made 18 entries and
-## an answer of 9 to 16 was refused at the 16-file bound. Now 9 and 16 files
-## make 9 and 16 entries, an answer of 16 is within the bound (17 is past
-## it, which the worker layer answers as `TooManyFiles`), and two
-## occurrences of one file are still two entries.
+## an answer of 9 to 16 was refused at the 16-file bound of the time. Now
+## 9 and 64 files make 9 and 64 entries, an answer of 64 is within the
+## bound (65 is past it, which the worker layer answers as
+## `TooManyFiles`), and two occurrences of one file are still two entries.
 expect {
 	file = |token| match FileInternal.placed_file(FileInternal.held_file(Box.box(0x1010000.U64 + token)), { name: "f${token.to_str()}", mime: "", size: 8, start: 0, len: 8 }) {
 		Ok(f) => f
@@ -117,8 +117,8 @@ expect {
 		if (back == Ok(value)) sent.files else []
 	}
 	twice = held([file(1), file(1)])
-	answered = WorkerRuntime.task_answer("wire unit", [], listed(16))
-	listed(9).len() == 9 and listed(16).len() == 16 and listed(17).len() == 17 and twice.files.len() == 2 and answered.len() == 4 + 8 * 16
+	answered = WorkerRuntime.task_answer("wire unit", [], listed(64))
+	listed(9).len() == 9 and listed(64).len() == 64 and listed(65).len() == 65 and twice.files.len() == 2 and answered.len() == 4 + 8 * 64
 }
 
 ## An attached resource counts as one level of its own. It fits inside

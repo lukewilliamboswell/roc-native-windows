@@ -351,7 +351,7 @@ FileInternal := [].{
 	decode_worker_answer : List(U8), List(EngineHost.HostHandle) -> Try({ output : List(U8), files : List(File) }, Str)
 	decode_worker_answer = |bytes, handles| {
 		count = get_u32({ bytes, offset: 0 })?
-		if count.value.to_u64() != handles.len() or handles.len() > 16 {
+		if count.value.to_u64() != handles.len() or handles.len() > 64 {
 			return Err("worker answer's file count does not match its handles")
 		}
 		var $rest = count.rest

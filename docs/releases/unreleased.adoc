@@ -18,6 +18,10 @@ declared primary chord, not the Ctrl chord it matched.
 background job 256. A file closes once every copy of its handle is
 dropped and the update that dropped it has been applied; closing it no
 longer holds up the app's update.
+* A worker request and a worker answer may each carry up to 64 files. A
+request of more is refused before it is sent (`Lost(ResourceLimit)`)
+instead of being sent and refused by the host, and an answer of 17 to 64
+files is now delivered instead of being answered as `TooManyFiles`.
 
 == Simulated connections and processes in specs
 

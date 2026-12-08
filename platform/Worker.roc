@@ -74,7 +74,7 @@ Worker := [].{
 	## worker and its prepared state are kept), its input or its answer
 	## held a dictionary with more than one NaN key, which a payload cannot
 	## tell apart (`NanKeys`, likewise), its answer held more than
-	## 16 files (`TooManyFiles`: nothing was answered, the worker is kept, and
+	## 64 files (`TooManyFiles`: nothing was answered, the worker is kept, and
 	## the files stay the job's), or the worker could not run
 	## it or failed running it (`Lost`, with the fault class; the diagnostic
 	## goes to the page's console). `Lost(ResourceLimit)` includes a request
@@ -727,7 +727,7 @@ expect {
 	deep : Try(Chain, Worker.Never)
 	deep = Ok(chain(129))
 	files : Try(List(FileInternal.File), Worker.Never)
-	files = Ok((0.U64).until(17).fold([], |held, i| held.append(FileInternal.held_file(Box.box(0x1010001 + i)))))
+	files = Ok((0.U64).until(65).fold([], |held, i| held.append(FileInternal.held_file(Box.box(0x1010001 + i)))))
 	keys : Try(Dict(F64, U8), Worker.Never)
 	keys = Ok(Dict.empty().insert(F64.nan, 1).insert(F64.nan, 2))
 	{ at_bound: sent("chain", chain(128)).is_ok(), past_bound: sent("chain", chain(129)).is_err(), deep: answer_of("chain", deep), many: answer_of("files", files), nan: answer_of("keys", keys) } == {

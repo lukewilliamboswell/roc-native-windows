@@ -28,7 +28,8 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL,
 };
 
-const MAX_HANDLES: usize = 64;
+/// Handles one worker message may carry, a request or an answer alike (H6).
+const MAX_MESSAGE_HANDLES: usize = 64;
 const CONTRACT: u8 = 1;
 const RESOURCE_LIMIT: u8 = 2;
 const OUT_OF_MEMORY: u8 = 3;
@@ -110,7 +111,7 @@ impl JobRequest {
         let len = reader.u32()? as usize;
         let input = reader.raw(len)?.to_vec();
         let count = reader.u32()? as usize;
-        if count > MAX_HANDLES {
+        if count > MAX_MESSAGE_HANDLES {
             return Err("too many worker file handles".into());
         }
         if count != handles.len() {
@@ -437,7 +438,7 @@ fn call_request_on_fiber(request: &JobRequest) -> JobCallResult {
 fn expected_output_len(bytes: &[u8]) -> std::result::Result<usize, u8> {
     let mut reader = Reader::new(bytes);
     let count = reader.u32().map_err(|_| CONTRACT)? as usize;
-    if count > MAX_HANDLES {
+    if count > MAX_MESSAGE_HANDLES {
         return Err(RESOURCE_LIMIT);
     }
     let header_bytes = 4usize
@@ -449,7 +450,7 @@ fn expected_output_len(bytes: &[u8]) -> std::result::Result<usize, u8> {
 fn decode_answer_into_run(bytes: &[u8]) -> std::result::Result<(), u8> {
     let mut reader = Reader::new(bytes);
     let count = reader.u32().map_err(|_| CONTRACT)? as usize;
-    if count > MAX_HANDLES {
+    if count > MAX_MESSAGE_HANDLES {
         return Err(RESOURCE_LIMIT);
     }
     let mut tokens = Vec::with_capacity(count);
