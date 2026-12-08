@@ -99,6 +99,14 @@ the outside world, so the host does not run it again. If your app matches
 on `WorkFault` exhaustively, add a branch for it. When the host must stop
 jobs for memory, it now stops jobs that can be run again before jobs that
 cannot.
+* On Windows ARM64 the host still switches worker jobs only when they
+allocate, wait or call an effect. A job that loops without doing any of
+these is not stopped or timed out until it next does, and can keep other
+ready jobs on its worker thread from running. Clock preemption for ARM64
+is now built but off by default until it has been tested on ARM64
+hardware. To try it, set `ROC_WINDOWS_ARM64_PREEMPT=1` in the app's
+environment; the host checks at startup that it works and otherwise stays
+cooperative.
 
 == Breaking: native features in `native`
 

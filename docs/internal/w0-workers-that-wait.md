@@ -514,29 +514,38 @@ balance is lost, and that is reported, not hidden.
 
 ## 11. Clock preemption on ARM64 (W7)
 
-Tier 1 only; Tier 3 stays x64-only.
+Tier 1 only; Tier 3 stays x64-only. As built:
 
-- **TEB.** `x18` holds the TEB on Windows ARM64. Read it with
-  `mov {}, x18` (`options(nostack, pure, readonly)`). The `NT_TIB` fields used
-  (`StackBase` 0x08, `StackLimit` 0x10, `FiberData` 0x20) are pointer-sized at the
-  start of the TEB on both architectures, so the offsets are the same
-  **(unverified on hardware)**. That also fixes `current_committed_stack_bytes`
-  and `current_fiber` on ARM64.
-- **Context.** The Tier 1 routine reads the interrupted program counter from
-  `windows_sys::Win32::System::Diagnostics::Debug::CONTEXT` for `aarch64` (`Pc`),
-  so the layout is the crate's, not hand-written. `ApcCallbackData` is the same
-  shape. This needs the `Win32_System_Diagnostics_Debug` feature of `windows-sys`
-  (a manifest change; the lockfile does not change for a feature).
-- **Enable** `deliver_tier1_slot`, `probe_tier1_apc` and `tier1_apc_routine` for
-  `aarch64`; the self-test probes Tier 1 and otherwise stays cooperative.
-- **Off by default.** A `const ARM64_CLOCK_PREEMPTION: bool = false` keeps the
-  self-test returning `SpecCooperative` on ARM64 unless a test or an opt-in
-  environment variable (`ROC_WINDOWS_ARM64_PREEMPT=1`, read by the host crate)
-  switches it on, until the host's preemption tests have run once on real ARM64.
-- **Where it runs.** O5 is settled: a hosted `windows-11-arm` CI job runs the host
-  crate's unit tests (not benchmarks), with the opt-in set, so the preemption
-  tests execute there. When it has passed once, the default flips in its own
-  commit. Until then the report says ARM64 Tier 1 is cross-built only.
+- **TEB.** `x18` holds the TEB on Windows ARM64: `winnt.h` (Windows SDK
+  10.0.26100.0) defines `NtCurrentTeb()` for `_M_ARM64` as `__getReg(18)`, and
+  `GetCurrentFiber()` as a read of `FIELD_OFFSET(NT_TIB, FiberData)` from it. The
+  TEB starts with `NT_TIB` on both architectures, and `NT_TIB` is all
+  pointer-sized fields, so `StackBase` 0x08, `StackLimit` 0x10 and `FiberData`
+  0x20 hold on both. `current_teb` reads `x18` (`mov {}, x18`); `current_fiber`
+  and `current_committed_stack_bytes` read through `windows-sys`'s `NT_TIB`, and a
+  compile-time assertion checks its offsets against those numbers on both
+  targets. A host test checks the helpers against the thread's real stack and
+  `ConvertThreadToFiberEx`'s fiber (run on x64 here; on ARM64 only in CI).
+- **Context.** `context_pc` reads `Pc` from
+  `windows_sys::Win32::System::Diagnostics::Debug::CONTEXT` on `aarch64`, so the
+  layout is the crate's; a compile-time assertion checks size 0x390 and `Pc` at
+  0x108 (`winnt.h`), and an x64 test checks the same on `ARM64_NT_CONTEXT`.
+  `ApcCallbackData` is declared once for every architecture in
+  `processthreadsapi.h`. The manifest gains the `Win32_System_Diagnostics_Debug`
+  and `Win32_System_Kernel` features (the lockfile does not change).
+- **Enabled** for `aarch64`: `tier1_apc_routine`, `probe_tier1_apc`,
+  `deliver_tier1_slot`, `ip_in_image`, and a `queue_user_apc2` resolver that
+  loads only `QueueUserAPC2`.
+- **Off by default.** `ARM64_CLOCK_PREEMPTION_DEFAULT = false`. The environment
+  variable `ROC_WINDOWS_ARM64_PREEMPT` overrides it: `1` on, `0` off, anything
+  else keeps the default. It is read once, by the startup self-test, which then
+  probes Tier 1 and falls back to `SpecCooperative` if the probe fails. Host tests
+  that force Tier 1 on a pool exercise it whatever the variable says.
+- **Where it runs.** O5 is settled: the hosted `windows-11-arm` CI job
+  (`windows-arm-host`) runs `cargo test --workspace` with the variable set, so
+  `startup_self_test_and_pe_sections` requires the probe to pass and the forced
+  Tier 1 tests run. When it has passed, the default flips in its own commit.
+  Until then ARM64 Tier 1 is cross-built only.
 - **The docs say** what cooperative ARM64 cannot do: preempt a loop that never
   allocates, waits or calls the host; with pinned fibers such a loop can starve
   ready jobs on its thread. I/O jobs are served, since every wait yields.

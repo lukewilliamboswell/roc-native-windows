@@ -17,6 +17,28 @@ that waits on the outside world parks its fiber and holds no thread
 while it waits. A Roc crash in a job ends that job with
 `Lost(AppCrash)`; the process goes on.
 
+[#clock-preemption]
+=== Stopping a job that never yields
+
+A job yields to the host whenever it allocates, waits or calls an effect.
+To stop or time-slice a job between those points, a ticker thread
+interrupts its worker thread on a clock. On Windows 11 x64 the host
+queues a special user APC that carries the interrupted context
+(`QueueUserAPC2`); where that is missing it suspends the thread and
+redirects it. A startup self-test picks the tier that works.
+
+On Windows ARM64 the host is cooperative by default: it switches jobs
+only at those yield points. Waiting jobs are served as on x64, since every
+wait yields. What it cannot do is interrupt a loop that never allocates,
+waits or calls an effect. Such a job is not stopped or timed out until it
+next yields, and because a job stays on the worker thread it started on,
+it can keep ready jobs on that thread from running. The special-APC
+tier is built for ARM64 but off until the host's preemption tests have
+passed on real ARM64 hardware. Set `ROC_WINDOWS_ARM64_PREEMPT=1` in the
+app's environment to opt in; the startup self-test then probes it and
+falls back to cooperative if it fails. The suspend-and-redirect tier
+stays x64-only.
+
 Windows Imaging Component decodes bounded images off the window thread.
 The image worker resamples large images to their display size and keeps
 the immutable source available for shader input. A separate Direct3D 11

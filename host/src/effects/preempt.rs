@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -70,10 +70,21 @@ pub(crate) const TICKER_RETRY_MS: u64 = 1;
 
 const FIBER_FLAG_FLOAT_SWITCH: u32 = 1;
 const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC: u32 = 0x0000_0001;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const QUEUE_USER_APC_CALLBACK_DATA_CONTEXT: u32 = 0x0001_0000;
+
+/// Turns clock preemption (Tier 1) on or off on ARM64: `1` on, `0` off,
+/// unset leaves [`ARM64_CLOCK_PREEMPTION_DEFAULT`]. Read once, by the
+/// startup self-test (W7, `docs/internal/w0-workers-that-wait.md`).
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) const ARM64_PREEMPT_ENV: &str = "ROC_WINDOWS_ARM64_PREEMPT";
+/// ARM64 stays on the cooperative tier until the host's preemption tests
+/// have passed on real ARM64 hardware (D27). Flip this in its own commit
+/// once the hosted `windows-11-arm` CI job has run them with the opt-in.
+#[cfg(any(target_arch = "aarch64", test))]
+const ARM64_CLOCK_PREEMPTION_DEFAULT: bool = false;
 
 const STATE_FREE: u8 = 0;
 const STATE_LIVE: u8 = 1;
@@ -540,7 +551,7 @@ unsafe fn parse_pe_sections(base: usize, out: &mut ImageSections) {
 
 /// Lock-free, async-signal-safe check whether `ip` lies in an executable
 /// section of this image (`.text`, `.roctext`, etc.; §4.3).
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 #[inline]
 pub(crate) fn ip_in_image(ip: usize) -> bool {
     let count = CODE_RANGE_COUNT.load(Ordering::Acquire);
@@ -581,7 +592,7 @@ pub(crate) fn scan_roc_static_data_for_arena_ptrs() {
 // Dynamic Win32 APIs + x64 CONTEXT / XState support
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 type QueueUserApc2Fn = unsafe extern "system" fn(
     pfn_apc: unsafe extern "system" fn(usize),
     h_thread: HANDLE,
@@ -646,7 +657,7 @@ struct Win32PreemptApis {
 #[cfg(target_arch = "x86_64")]
 static WIN32_APIS: OnceLock<Win32PreemptApis> = OnceLock::new();
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn load_proc(module: *mut c_void, name: &[u8]) -> Option<*const c_void> {
     if module.is_null() {
         return None;
@@ -718,8 +729,9 @@ fn win32_apis() -> &'static Win32PreemptApis {
 }
 
 /// `APC_CALLBACK_DATA` passed to `QueueUserAPC2` callbacks when
-/// `QUEUE_USER_APC_CALLBACK_DATA_CONTEXT` is set.
-#[cfg(target_arch = "x86_64")]
+/// `QUEUE_USER_APC_CALLBACK_DATA_CONTEXT` is set. The SDK declares it once for
+/// every architecture (`processthreadsapi.h`); `windows-sys` does not have it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[repr(C)]
 struct ApcCallbackData {
     parameter: usize,
@@ -727,6 +739,62 @@ struct ApcCallbackData {
     reserved0: usize,
     reserved1: usize,
 }
+
+/// `QueueUserAPC2`, resolved at runtime because Windows 10 lacks it.
+#[cfg(target_arch = "x86_64")]
+fn queue_user_apc2() -> Option<QueueUserApc2Fn> {
+    win32_apis().queue_user_apc2
+}
+
+/// `QueueUserAPC2`, resolved at runtime because Windows 10 lacks it. ARM64
+/// needs nothing else from [`Win32PreemptApis`]: Tier 3 stays x64-only (W7).
+#[cfg(target_arch = "aarch64")]
+fn queue_user_apc2() -> Option<QueueUserApc2Fn> {
+    static QUEUE_USER_APC2: OnceLock<Option<QueueUserApc2Fn>> = OnceLock::new();
+    *QUEUE_USER_APC2.get_or_init(|| {
+        // SAFETY: `kernel32.dll` is loaded in every Win32 process.
+        let k32 = unsafe { GetModuleHandleW(windows_sys::core::w!("kernel32.dll")) };
+        // SAFETY: The transmute matches the documented `QueueUserAPC2` signature.
+        load_proc(k32, b"QueueUserAPC2\0")
+            .map(|p| unsafe { std::mem::transmute::<*const c_void, QueueUserApc2Fn>(p) })
+    })
+}
+
+/// The interrupted program counter in the `CONTEXT` a context-carrying
+/// special user APC receives.
+///
+/// # Safety
+/// `context` points to a valid `CONTEXT` for this architecture.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn context_pc(context: *const c_void) -> usize {
+    // SAFETY: Caller guarantees a valid x64 `CONTEXT`.
+    unsafe { (*context.cast::<X64Context>()).rip as usize }
+}
+
+/// The interrupted program counter in the `CONTEXT` a context-carrying
+/// special user APC receives. The layout is `windows-sys`'s, checked below
+/// against `winnt.h`.
+///
+/// # Safety
+/// `context` points to a valid ARM64 `CONTEXT`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn context_pc(context: *const c_void) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
+    // SAFETY: Caller guarantees a valid ARM64 `CONTEXT`.
+    unsafe { (*context.cast::<CONTEXT>()).Pc as usize }
+}
+
+// `winnt.h` (SDK 10.0.26100.0): the ARM64 `CONTEXT` is 0x390 bytes, `Pc` at
+// 0x108 after `ContextFlags`, `Cpsr`, `X0`-`X28`, `Fp`, `Lr` and `Sp`.
+#[cfg(target_arch = "aarch64")]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
+    assert!(size_of::<CONTEXT>() == 0x390);
+    assert!(offset_of!(CONTEXT, Pc) == 0x108);
+};
 
 #[cfg(target_arch = "x86_64")]
 const CONTEXT_AMD64: u32 = 0x0010_0000;
@@ -968,10 +1036,70 @@ fn current_teb() -> *mut c_void {
     teb
 }
 
+/// Current thread's TEB address (`x18` on ARM64: `NtCurrentTeb()` is
+/// `__getReg(18)` in `winnt.h`). Rust reserves `x18` on Windows, so it is
+/// only ever read here.
 #[inline]
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn current_teb() -> *mut c_void {
+    let teb: *mut c_void;
+    // SAFETY: `x18` holds the current thread's TEB on Windows ARM64.
+    unsafe {
+        core::arch::asm!("mov {}, x18", out(reg) teb, options(nomem, nostack, pure));
+    }
+    teb
+}
+
+#[inline]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn current_teb() -> *mut c_void {
     null_mut()
+}
+
+// The TEB starts with `NT_TIB` on x64 and ARM64 alike (`winnt.h`, SDK
+// 10.0.26100.0): pointer-sized fields, so `StackBase` 0x08, `StackLimit`
+// 0x10 and `FiberData` 0x20, the offsets the x64 helpers above and below
+// read through `gs`. `GetCurrentFiber()` on ARM64 reads
+// `FIELD_OFFSET(NT_TIB, FiberData)` from `x18`. Checked against
+// `windows-sys`'s `NT_TIB`, which the ARM64 helpers read directly.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const _: () = {
+    use std::mem::offset_of;
+    use windows_sys::Win32::System::Kernel::NT_TIB;
+    assert!(offset_of!(NT_TIB, StackBase) == 0x08);
+    assert!(offset_of!(NT_TIB, StackLimit) == 0x10);
+    assert!(offset_of!(NT_TIB, Anonymous) == 0x20);
+};
+
+/// The current thread's `NT_TIB`, at the start of its TEB.
+#[inline]
+#[cfg(target_arch = "aarch64")]
+fn current_tib() -> *const windows_sys::Win32::System::Kernel::NT_TIB {
+    current_teb().cast()
+}
+
+/// Current fiber pointer (`GetCurrentFiber()`, `NT_TIB.FiberData` on ARM64).
+#[inline]
+#[cfg(target_arch = "aarch64")]
+fn current_fiber() -> *mut c_void {
+    // SAFETY: The TEB is live for the current thread; `FiberData` is
+    // pointer-sized and written only by this thread's fiber switches.
+    unsafe { std::ptr::addr_of!((*current_tib()).Anonymous.FiberData).read_volatile() }
+}
+
+/// Current fiber's committed stack size (`StackBase - StackLimit`) on ARM64.
+#[inline]
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn current_committed_stack_bytes() -> usize {
+    let tib = current_tib();
+    // SAFETY: The TEB is live for the current thread.
+    let (base, limit) = unsafe {
+        (
+            std::ptr::addr_of!((*tib).StackBase).read_volatile() as usize,
+            std::ptr::addr_of!((*tib).StackLimit).read_volatile() as usize,
+        )
+    };
+    base.saturating_sub(limit)
 }
 
 /// Current fiber pointer (`GetCurrentFiber()`, `gs:[0x20]` on x64).
@@ -1012,7 +1140,7 @@ pub(crate) fn current_committed_stack_bytes() -> usize {
 }
 
 #[inline]
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn current_committed_stack_bytes() -> usize {
     0
 }
@@ -1276,7 +1404,7 @@ pub(crate) fn region_contains(ptr: *const u8) -> bool {
 // Tier 1 APC routine & Tier 3 trampoline + startup self-test (§4.3)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe extern "system" fn tier1_apc_routine(data_ptr: usize) {
     if data_ptr == 0 {
         return;
@@ -1318,8 +1446,8 @@ unsafe extern "system" fn tier1_apc_routine(data_ptr: usize) {
         ctrl.in_flight.store(false, Ordering::Release);
         return;
     }
-    // SAFETY: `data.context_record` points to a valid x64 `CONTEXT`.
-    let rip = unsafe { (*(data.context_record as *const X64Context)).rip as usize };
+    // SAFETY: `data.context_record` points to a valid `CONTEXT` for this target.
+    let rip = unsafe { context_pc(data.context_record) };
     if !ip_in_image(rip) {
         TICKER_COUNTERS
             .refused_outside_image
@@ -1341,7 +1469,8 @@ unsafe extern "system" fn tier1_apc_routine(data_ptr: usize) {
     unsafe { SwitchToFiber(sched) };
 
     // Resumed by scheduler: lower depth with the `want` re-check before returning
-    // to the kernel, which restores the full interrupted context (including YMM).
+    // to the kernel, which restores the full interrupted context (including YMM
+    // on x64 and the NEON registers on ARM64).
     enter_roc_for_slot(slot, ACTIVE_JOB.get());
 }
 
@@ -1465,13 +1594,38 @@ fn run_startup_self_test() -> PreemptTier {
     PreemptTier::SpecCooperative
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+/// ARM64 has Tier 1 only (W7); Tier 3 is not ported. Tier 1 is probed only
+/// when [`ARM64_PREEMPT_ENV`] opts in, until it has run on real ARM64.
+#[cfg(target_arch = "aarch64")]
+fn run_startup_self_test() -> PreemptTier {
+    init_image_sections();
+    if arm64_clock_preemption(std::env::var_os(ARM64_PREEMPT_ENV).as_deref())
+        && let Some(queue_apc2) = queue_user_apc2()
+        && probe_tier1_apc(queue_apc2)
+    {
+        return PreemptTier::Tier1ApcContext;
+    }
+    PreemptTier::SpecCooperative
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn run_startup_self_test() -> PreemptTier {
     init_image_sections();
     PreemptTier::SpecCooperative
 }
 
-#[cfg(target_arch = "x86_64")]
+/// Whether ARM64 tries clock preemption, given [`ARM64_PREEMPT_ENV`]'s value:
+/// `1` turns it on and `0` off; anything else, or unset, keeps the default.
+#[cfg(any(target_arch = "aarch64", test))]
+fn arm64_clock_preemption(setting: Option<&std::ffi::OsStr>) -> bool {
+    match setting.and_then(std::ffi::OsStr::to_str) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => ARM64_CLOCK_PREEMPTION_DEFAULT,
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn probe_tier1_apc(queue_apc2: QueueUserApc2Fn) -> bool {
     static PROBE_OK: AtomicBool = AtomicBool::new(false);
     static PROBE_DONE: AtomicBool = AtomicBool::new(false);
@@ -1481,8 +1635,8 @@ fn probe_tier1_apc(queue_apc2: QueueUserApc2Fn) -> bool {
             // SAFETY: Windows passes `APC_CALLBACK_DATA` when context flag is set.
             let data = unsafe { &*(data_ptr as *const ApcCallbackData) };
             if data.parameter == 0x5052_4F42 && !data.context_record.is_null() {
-                // SAFETY: `context_record` points to a valid x64 `CONTEXT`.
-                let rip = unsafe { (*(data.context_record as *const X64Context)).rip as usize };
+                // SAFETY: `context_record` points to a valid `CONTEXT` for this target.
+                let rip = unsafe { context_pc(data.context_record) };
                 if ip_in_image(rip) {
                     PROBE_OK.store(true, Ordering::Release);
                 }
@@ -1698,9 +1852,9 @@ fn ticker_loop(wake_event: HANDLE) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn deliver_tier1_slot(slot: usize) {
-    let Some(queue_apc2) = win32_apis().queue_user_apc2 else {
+    let Some(queue_apc2) = queue_user_apc2() else {
         return;
     };
     let ctrl = &CONTROL_BLOCKS[slot];
@@ -1745,7 +1899,7 @@ fn deliver_tier1_slot(slot: usize) {
     ctrl.ticker_busy.store(false, Ordering::Release);
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn deliver_tier1_slot(_slot: usize) {}
 
 #[cfg(target_arch = "x86_64")]
@@ -4807,6 +4961,7 @@ mod tests {
     #[test]
     fn startup_self_test_and_pe_sections() {
         let tier = active_tier();
+        #[cfg(target_arch = "x86_64")]
         assert!(
             matches!(
                 tier,
@@ -4814,10 +4969,76 @@ mod tests {
             ),
             "expected Tier 1 or Tier 3 on Windows 11 x64, got {tier:?}"
         );
+        // ARM64 probes Tier 1 only when opted in; the hosted ARM64 CI job
+        // opts in, so there the probe itself must pass (W7).
+        #[cfg(target_arch = "aarch64")]
+        if arm64_clock_preemption(std::env::var_os(ARM64_PREEMPT_ENV).as_deref()) {
+            assert_eq!(tier, PreemptTier::Tier1ApcContext, "Tier 1 probe failed");
+        } else {
+            assert_eq!(tier, PreemptTier::SpecCooperative);
+        }
         assert!(ip_in_image(
             startup_self_test_and_pe_sections as *const () as usize
         ));
         assert!(!ip_in_image(0));
+    }
+
+    /// ARM64 clock preemption stays off unless `ROC_WINDOWS_ARM64_PREEMPT`
+    /// is exactly `1` (W7, D27).
+    #[test]
+    fn arm64_clock_preemption_is_an_explicit_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!arm64_clock_preemption(None));
+        assert!(arm64_clock_preemption(Some(OsStr::new("1"))));
+        assert!(!arm64_clock_preemption(Some(OsStr::new("0"))));
+        assert!(!arm64_clock_preemption(Some(OsStr::new(""))));
+        assert!(!arm64_clock_preemption(Some(OsStr::new("true"))));
+    }
+
+    /// `windows-sys`'s ARM64 `CONTEXT` puts `Pc` where `winnt.h` does. The
+    /// ARM64 build asserts the same on its own `CONTEXT` at compile time;
+    /// this checks the crate's definition from an x64 test run too.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn arm64_context_layout_matches_winnt() {
+        use std::mem::{offset_of, size_of};
+        use windows_sys::Win32::System::Diagnostics::Debug::ARM64_NT_CONTEXT;
+        assert_eq!(size_of::<ARM64_NT_CONTEXT>(), 0x390);
+        assert_eq!(offset_of!(ARM64_NT_CONTEXT, Sp), 0x100);
+        assert_eq!(offset_of!(ARM64_NT_CONTEXT, Pc), 0x108);
+    }
+
+    /// The TEB helpers read this thread's real stack bounds and fiber.
+    #[test]
+    fn teb_helpers_read_this_threads_stack_and_fiber() {
+        let local = 0u8;
+        let here = std::ptr::addr_of!(local) as usize;
+        let teb = current_teb();
+        assert!(!teb.is_null());
+        // SAFETY: The TEB starts with `NT_TIB`, live for this thread.
+        let (base, limit) = unsafe {
+            let tib = teb.cast::<windows_sys::Win32::System::Kernel::NT_TIB>();
+            ((*tib).StackBase as usize, (*tib).StackLimit as usize)
+        };
+        assert!(
+            limit < here && here < base,
+            "{limit:#x} < {here:#x} < {base:#x}"
+        );
+        assert_eq!(current_committed_stack_bytes(), base - limit);
+
+        let fiber_matches = std::thread::spawn(|| {
+            // SAFETY: This new thread is not yet a fiber; it converts back
+            // before it exits.
+            let fiber = unsafe { ConvertThreadToFiberEx(null(), FIBER_FLAG_FLOAT_SWITCH) };
+            assert!(!fiber.is_null());
+            let seen = current_fiber();
+            // SAFETY: The thread was converted above.
+            unsafe { ConvertFiberToThread() };
+            seen == fiber
+        })
+        .join()
+        .unwrap();
+        assert!(fiber_matches, "current_fiber() is not GetCurrentFiber()");
     }
 
     #[test]

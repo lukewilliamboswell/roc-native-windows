@@ -44,7 +44,11 @@ import engine.WireCodec
 ## the task says `on_dispose: Keep`), when a `watch_latest` or `resource` site moves
 ## on to a newer input, or when its timeout expires: a job still waiting
 ## for a worker is dropped, and a running one is stopped promptly at an
-## arbitrary point in the job with no cooperation API to write. No code of
+## arbitrary point in the job with no cooperation API to write. On Windows
+## ARM64 the host does not yet interrupt a job by the clock: a job looping
+## without allocating, waiting or calling an effect is stopped only when it
+## next does one, and holds its worker thread until then (see
+## "Stopping a job that never yields" in the architecture guide). No code of
 ## the job runs afterwards (Roc has no finalizers to skip), and the files it
 ## was building are discarded. A task that says `on_cancel: Finish` instead
 ## lets a cancelled job complete at background priority and drops its answer,
