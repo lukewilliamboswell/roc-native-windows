@@ -366,10 +366,10 @@ impl LayerProps {
             ),
             "layer-fill" => set!(fill, parse_color_column(v)),
             "layer-stroke" => set!(stroke, parse_color_column(v)),
-            // Positions are always per mark (or per vertex): one number is a
-            // one-element list, never a constant.
+            // `x` gives the mark (or vertex) count, so one number is a
+            // one-element list; `y` may be one constant (a shared baseline).
             "layer-x" => set!(x, as_per_mark(parse_float_column(v))),
-            "layer-y" => set!(y, as_per_mark(parse_float_column(v))),
+            "layer-y" => set!(y, parse_float_column(v)),
             "layer-w" => set!(w, parse_float_column(v)),
             "layer-h" => set!(h, parse_float_column(v)),
             "layer-opacity" => set!(opacity, parse_float_column(v)),
@@ -1229,6 +1229,13 @@ mod tests {
         assert_eq!(resolved.mismatched, [slot::Y]);
         layer.set_attr("layer-y", "0");
         assert_eq!(layer.resolve().count, 1);
+    }
+
+    #[test]
+    fn rects_take_a_constant_baseline_but_count_marks_by_x() {
+        assert_eq!(rects("0,5", "0", "1", "1").resolve().count, 2);
+        let one = rects("3", "0", "1", "1").resolve();
+        assert_eq!((one.count, one.mismatched.len()), (1, 0));
     }
 
     #[test]
