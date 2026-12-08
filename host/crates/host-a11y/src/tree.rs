@@ -145,7 +145,7 @@ impl A11yTree {
 
         let mut active_text_edits = Vec::new();
         if let Some(root_id) = scene.root()
-            && scene.node(root_id).is_some()
+            && scene.node(root_id).is_some_and(|n| !n.a11y.hidden)
         {
             window_node.set_children(vec![scene_to_a11y_id(root_id)]);
             self.build_subtree(
@@ -288,6 +288,9 @@ impl A11yTree {
         }
         if let Some(desc) = a11y.description.as_deref() {
             ak_node.set_description(desc);
+        }
+        if let Some(role_description) = a11y.role_description.as_deref() {
+            ak_node.set_role_description(role_description);
         }
         match a11y.live {
             A11yLive::Off => {}
@@ -447,15 +450,21 @@ impl A11yTree {
                 out.insert(run_id, run_node);
             }
         } else if kind != NodeKind::Text {
-            let child_ak_ids: Vec<AkNodeId> = children
+            // Decorative (`a11y-hidden`) subtrees are left out entirely.
+            let exposed: Vec<NodeId> = children
                 .iter()
-                .filter(|&&cid| scene.node(cid).is_some())
-                .map(|&cid| scene_to_a11y_id(cid))
+                .copied()
+                .filter(|&cid| scene.node(cid).is_some_and(|n| !n.a11y.hidden))
                 .collect();
-            if !child_ak_ids.is_empty() {
-                ak_node.set_children(child_ak_ids);
+            if !exposed.is_empty() {
+                ak_node.set_children(
+                    exposed
+                        .iter()
+                        .map(|&cid| scene_to_a11y_id(cid))
+                        .collect::<Vec<_>>(),
+                );
             }
-            for cid in children {
+            for cid in exposed {
                 self.build_subtree(scene, cid, id_lookup, out, active_text_edits);
             }
         }
@@ -621,6 +630,9 @@ fn collect_a11y_ids(scene: &Scene, node_id: NodeId, out: &mut HashMap<String, Ak
     let Some(node) = scene.node(node_id) else {
         return;
     };
+    if node.a11y.hidden {
+        return;
+    }
     if let Some(ref a11y_id) = node.a11y.id {
         out.insert(a11y_id.clone(), scene_to_a11y_id(node_id));
     }
@@ -686,6 +698,12 @@ fn resolve_role(
         Some(A11yRole::ListBox) => Role::ListBox,
         Some(A11yRole::ListBoxOption) => Role::ListBoxOption,
         Some(A11yRole::Toolbar) => Role::Toolbar,
+        Some(A11yRole::GraphicsDocument) => Role::GraphicsDocument,
+        Some(A11yRole::GraphicsObject) => Role::GraphicsObject,
+        Some(A11yRole::GraphicsSymbol) => Role::GraphicsSymbol,
+        Some(A11yRole::Figure) => Role::Figure,
+        Some(A11yRole::List) => Role::List,
+        Some(A11yRole::ListItem) => Role::ListItem,
         Some(A11yRole::Generic) => Role::GenericContainer,
         None => match kind {
             NodeKind::Text => Role::Label,

@@ -477,6 +477,15 @@ pub enum A11yRole {
     ListBox,
     ListBoxOption,
     Toolbar,
+    /// WAI-ARIA `graphics-document`: an interactive canvas.
+    GraphicsDocument,
+    /// WAI-ARIA `graphics-object`: a labelled group inside a graphic.
+    GraphicsObject,
+    /// WAI-ARIA `graphics-symbol`: one meaningful mark.
+    GraphicsSymbol,
+    Figure,
+    List,
+    ListItem,
     Generic,
 }
 
@@ -551,6 +560,12 @@ pub struct A11yProps {
     pub modal: bool,
     /// Column-header sort direction (`a11y-sort`).
     pub sort: Option<A11ySort>,
+    /// Decorative: the node and its subtree are omitted from the
+    /// accessibility tree (`a11y-hidden`).
+    pub hidden: bool,
+    /// Localized role name announced instead of the default
+    /// (`a11y-role-description`).
+    pub role_description: Option<String>,
 }
 
 /// Events emitted by `Scene` back to the host / Roc application.

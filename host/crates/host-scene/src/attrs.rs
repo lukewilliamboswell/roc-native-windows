@@ -923,6 +923,12 @@ pub fn parse_a11y_role(value: &str) -> Option<A11yRole> {
         "list-box" | "listbox" => Some(A11yRole::ListBox),
         "list-box-option" | "option" => Some(A11yRole::ListBoxOption),
         "toolbar" => Some(A11yRole::Toolbar),
+        "graphics-document" => Some(A11yRole::GraphicsDocument),
+        "graphics-object" => Some(A11yRole::GraphicsObject),
+        "graphics-symbol" => Some(A11yRole::GraphicsSymbol),
+        "figure" => Some(A11yRole::Figure),
+        "list" => Some(A11yRole::List),
+        "list-item" | "listitem" => Some(A11yRole::ListItem),
         "generic" => Some(A11yRole::Generic),
         _ => None,
     }
@@ -997,6 +1003,8 @@ pub fn apply_a11y_attr(a11y: &mut A11yProps, key: &str, value: &str) -> bool {
         "a11y-level" => a11y.level = parse_usize(value).filter(|&l| l > 0),
         "a11y-modal" => a11y.modal = parse_bool(value).unwrap_or(false),
         "a11y-sort" => a11y.sort = parse_a11y_sort(value),
+        "a11y-hidden" => a11y.hidden = parse_bool(value).unwrap_or(false),
+        "a11y-role-description" => a11y.role_description = opt_str(value),
         _ => return false,
     }
     true

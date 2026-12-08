@@ -982,3 +982,67 @@ fn bounds_are_absolute_and_transforms_reach_accesskit() {
     assert_eq!(coeffs[4], 30.0);
     assert_eq!(coeffs[5], 0.0);
 }
+
+#[test]
+fn hidden_subtrees_are_omitted_and_graphics_roles_map() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "200"), ("layout-h", "100")]);
+    let chart = add_node(
+        &mut scene,
+        2,
+        &[
+            ("a11y-role", "graphics-document"),
+            ("a11y-name", "Sales"),
+            ("a11y-role-description", "chart"),
+        ],
+    );
+    let series = add_node(&mut scene, 3, &[("a11y-role", "graphics-object")]);
+    let point = add_node(&mut scene, 4, &[("a11y-role", "graphics-symbol")]);
+    let decoration = add_node(
+        &mut scene,
+        5,
+        &[("a11y-hidden", "true"), ("a11y-id", "deco")],
+    );
+    let inner = add_node(&mut scene, 6, &[("focusable", "true")]);
+    let figure = add_node(&mut scene, 7, &[("a11y-role", "figure")]);
+    let list = add_node(&mut scene, 8, &[("a11y-role", "list")]);
+    let item = add_node(&mut scene, 9, &[("a11y-role", "list-item")]);
+    scene.set_children(series, &[point]);
+    scene.set_children(chart, &[series]);
+    scene.set_children(decoration, &[inner]);
+    scene.set_children(list, &[item]);
+    scene.set_children(root, &[chart, decoration, figure, list]);
+    scene.set_root(Some(root));
+    scene.layout(200.0, 100.0, 1.0);
+    let mut tree = A11yTree::new();
+    let _initial = tree.build_initial_update(&mut scene, "Test Window");
+
+    assert_eq!(ak_node(&tree, chart).role(), Role::GraphicsDocument);
+    assert_eq!(ak_node(&tree, chart).role_description(), Some("chart"));
+    assert_eq!(ak_node(&tree, series).role(), Role::GraphicsObject);
+    assert_eq!(ak_node(&tree, point).role(), Role::GraphicsSymbol);
+    assert_eq!(ak_node(&tree, figure).role(), Role::Figure);
+    assert_eq!(ak_node(&tree, list).role(), Role::List);
+    assert_eq!(ak_node(&tree, item).role(), Role::ListItem);
+    assert!(tree.emitted_node(scene_to_a11y_id(decoration)).is_none());
+    assert!(tree.emitted_node(scene_to_a11y_id(inner)).is_none());
+    assert!(
+        !ak_node(&tree, root)
+            .children()
+            .contains(&scene_to_a11y_id(decoration))
+    );
+
+    // Focus inside a hidden subtree falls back to the window.
+    assert!(scene.set_focus(Some(inner)));
+    let diff = tree.diff(&mut scene, "Test Window");
+    assert!(diff.is_none_or(|d| d.focus == WINDOW_NODE_ID));
+
+    // Un-hiding exposes the subtree again.
+    scene.set_attr(decoration, "a11y-hidden", "false");
+    let diff = tree.diff(&mut scene, "Test Window").expect("subtree shown");
+    assert!(
+        diff.nodes
+            .iter()
+            .any(|(id, _)| *id == scene_to_a11y_id(inner))
+    );
+}

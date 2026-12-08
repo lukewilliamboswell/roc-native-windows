@@ -217,6 +217,12 @@ Primitive := [].{
 		Dialog,
 		Tooltip,
 		Splitter,
+		GraphicsDocument,
+		GraphicsObject,
+		GraphicsSymbol,
+		Figure,
+		List,
+		ListItem,
 	]
 
 	## Live-region announcement politeness (`a11y-live`).
@@ -249,6 +255,12 @@ Primitive := [].{
 		labelled_by : Str ?? "",
 		described_by : Str ?? "",
 		actions : List(A11yActionKind) ?? [],
+
+		## Decorative: omit this node and its subtree from assistive technology.
+		hidden : Bool ?? Bool.False,
+
+		## Localized role name announced instead of the default.
+		role_description : Str ?? "",
 	}.{
 		is_eq : _
 	}
@@ -704,6 +716,12 @@ Primitive := [].{
 		Dialog => "dialog"
 		Tooltip => "tooltip"
 		Splitter => "splitter"
+		GraphicsDocument => "graphics-document"
+		GraphicsObject => "graphics-object"
+		GraphicsSymbol => "graphics-symbol"
+		Figure => "figure"
+		List => "list"
+		ListItem => "list-item"
 	}
 
 	encode_live : Live -> Str
@@ -1095,6 +1113,8 @@ a11y_attrs = |sig| [
 		"a11y-actions",
 		sig.map(|a| if (a.actions.is_empty()) Absent else Present(Primitive.encode_a11y_actions(a.actions))),
 	),
+	Engine.attr_presence("a11y-hidden", sig.map(|a| if (a.hidden) Present("true") else Absent)),
+	Engine.attr_presence("a11y-role-description", sig.map(|a| optional_str(a.role_description))),
 ]
 
 input_attrs : Primitive.Input(ctx) -> List(Attr(ctx))
@@ -1211,6 +1231,12 @@ expect {
 		Dialog,
 		Tooltip,
 		Splitter,
+		GraphicsDocument,
+		GraphicsObject,
+		GraphicsSymbol,
+		Figure,
+		List,
+		ListItem,
 	].map(Primitive.encode_role)
 	actions = Primitive.encode_a11y_actions([Click, Focus, SetValue, Increment, Decrement])
 	axes = [Y, X, Both].map(Primitive.encode_scroll_axis)
@@ -1253,6 +1279,12 @@ expect {
 			"dialog",
 			"tooltip",
 			"splitter",
+			"graphics-document",
+			"graphics-object",
+			"graphics-symbol",
+			"figure",
+			"list",
+			"list-item",
 		]
 		and actions == "click,focus,set-value,increment,decrement"
 		and axes == ["y", "x", "both"]
