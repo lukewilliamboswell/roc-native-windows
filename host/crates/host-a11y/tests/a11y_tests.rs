@@ -4,9 +4,10 @@ use accesskit::{
     Action, ActionData, ActionRequest, Live, Role, SortDirection, TextSelection, Toggled, TreeId,
 };
 use host_a11y::{
-    A11yTree, ParleyAccessBridge, SceneAction, WINDOW_NODE_ID, a11y_to_scene_id, scene_to_a11y_id,
+    A11yTree, ParleyAccessBridge, SceneAction, WINDOW_NODE_ID, a11y_to_mark_id, a11y_to_scene_id,
+    mark_node_id, scene_to_a11y_id,
 };
-use host_scene::{ColorBrush, NodeId, NodeKind, Scene, SceneEvent};
+use host_scene::{ColorBrush, Key, Modifiers, NodeId, NodeKind, Scene, SceneEvent};
 use parley::{FontContext, LayoutContext, PlainEditor};
 use proptest::prelude::*;
 
@@ -1087,5 +1088,132 @@ fn canvases_are_images_or_graphics_documents_and_only_labelled_layers_show() {
         ak_node(&tree, chart).children(),
         [scene_to_a11y_id(series)],
         "unlabelled layers are not exposed"
+    );
+}
+
+/// A focusable 300x100 chart (world 0..3 x 0..1) with a labelled layer of
+/// three bars.
+fn bar_chart(threshold: Option<&str>) -> (Scene, NodeId, NodeId) {
+    let mut scene = Scene::new();
+    let chart = NodeId(1);
+    let bars = NodeId(2);
+    scene.create_node(chart, NodeKind::Canvas);
+    for (k, v) in [
+        ("layout-w", "300"),
+        ("layout-h", "100"),
+        ("canvas-world", "0,0,3,1"),
+        ("canvas-fit", "fill"),
+        ("focusable", "true"),
+        ("a11y-name", "Sales"),
+    ] {
+        scene.set_attr(chart, k, v);
+    }
+    if let Some(t) = threshold {
+        scene.set_attr(chart, "canvas-a11y-threshold", t);
+    }
+    scene.create_node(bars, NodeKind::Layer);
+    for (k, v) in [
+        ("layer-key", "q"),
+        ("layer-kind", "rects"),
+        ("layer-x", "0,1,2"),
+        ("layer-y", "0"),
+        ("layer-w", "1"),
+        ("layer-h", "1"),
+        ("layer-ids", "10,11,12"),
+        ("layer-fill", "#FF0000FF"),
+        ("layer-a11y-labels", "Q1\nQ2\nQ3"),
+        ("a11y-name", "Revenue"),
+    ] {
+        scene.set_attr(bars, k, v);
+    }
+    scene.set_children(chart, &[bars]);
+    scene.set_root(Some(chart));
+    scene.layout(300.0, 100.0, 1.0);
+    (scene, chart, bars)
+}
+
+#[test]
+fn labelled_marks_are_graphics_symbols_with_bounds_and_set_positions() {
+    let (mut scene, _, bars) = bar_chart(None);
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Test Window");
+    assert_eq!(
+        ak_node(&tree, bars).children(),
+        [
+            mark_node_id(bars, 10),
+            mark_node_id(bars, 11),
+            mark_node_id(bars, 12)
+        ]
+    );
+    let q2 = tree.emitted_node(mark_node_id(bars, 11)).unwrap();
+    assert_eq!(q2.role(), Role::GraphicsSymbol);
+    assert_eq!(q2.label(), Some("Q2"));
+    assert_eq!(q2.position_in_set(), Some(2));
+    assert_eq!(q2.size_of_set(), Some(3));
+    let b = q2.bounds().unwrap();
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (100.0, 0.0, 200.0, 100.0));
+    assert_eq!(a11y_to_mark_id(mark_node_id(bars, 11)), Some((bars, 11)));
+    assert_eq!(a11y_to_scene_id(mark_node_id(bars, 11)), None);
+}
+
+#[test]
+fn mark_actions_focus_and_click_through_the_scene_and_report_mark_payloads() {
+    let (mut scene, chart, bars) = bar_chart(None);
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Test Window");
+    let request = |action| ActionRequest {
+        action,
+        target_tree: TreeId::ROOT,
+        target_node: mark_node_id(bars, 12),
+        data: None,
+    };
+    let focus = tree.translate_action(&request(Action::Focus)).unwrap();
+    assert_eq!(
+        focus,
+        SceneAction::MarkFocus {
+            layer: bars,
+            mark_id: 12
+        }
+    );
+    tree.apply_action(&mut scene, &focus);
+    assert_eq!(scene.focused_mark(), Some((bars, 12)));
+    let update = tree.diff(&mut scene, "Test Window").unwrap();
+    assert_eq!(
+        update.focus,
+        mark_node_id(bars, 12),
+        "UIA focus is on the mark"
+    );
+    let click = tree.translate_action(&request(Action::Click)).unwrap();
+    tree.apply_action(&mut scene, &click);
+    let payloads: Vec<String> = scene
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            SceneEvent::A11yAction { node, payload } if node == chart => Some(payload),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(payloads, ["mark:q:12:focus", "mark:q:12:click"]);
+}
+
+#[test]
+fn large_layers_expose_a_window_around_the_focused_mark() {
+    let (mut scene, chart, bars) = bar_chart(Some("2"));
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Test Window");
+    assert_eq!(
+        ak_node(&tree, bars).children(),
+        [mark_node_id(bars, 10), mark_node_id(bars, 11)]
+    );
+    assert_eq!(
+        ak_node(&tree, bars).description(),
+        Some("3 items; use arrow keys or companion data table")
+    );
+    scene.set_focus(Some(chart));
+    scene.key_down(Key::End, Modifiers::default());
+    let _ = tree.diff(&mut scene, "Test Window");
+    assert_eq!(
+        ak_node(&tree, bars).children(),
+        [mark_node_id(bars, 11), mark_node_id(bars, 12)]
     );
 }

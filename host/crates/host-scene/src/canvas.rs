@@ -91,7 +91,16 @@ pub struct CanvasProps {
     pub cache: bool,
     /// Most `GraphicsSymbol` children exposed per labelled layer.
     pub a11y_threshold: usize,
+    /// Focused-mark outline: outer and inner colour (`canvas-focus-ring`,
+    /// `<outer>;<inner>`, Fluent `focus_outer` / `focus_inner`).
+    pub focus_ring: (Color, Color),
 }
+
+/// Default focused-mark outline: Fluent light `focus_outer` / `focus_inner`.
+pub const FOCUS_RING_DEFAULT: (Color, Color) = (
+    Color::from_rgba8(0x24, 0x24, 0x24, 0xFF),
+    Color::from_rgba8(0xFF, 0xFF, 0xFF, 0xFF),
+);
 
 /// Default `canvas-a11y-threshold`.
 pub const A11Y_THRESHOLD_DEFAULT: usize = 500;
@@ -109,6 +118,7 @@ impl Default for CanvasProps {
             interaction: Interaction::NONE,
             cache: true,
             a11y_threshold: A11Y_THRESHOLD_DEFAULT,
+            focus_ring: FOCUS_RING_DEFAULT,
         }
     }
 }
@@ -142,6 +152,12 @@ impl CanvasProps {
             }
             "canvas-interaction" => self.interaction = Interaction::parse(value),
             "canvas-cache" => self.cache = value.trim() != "off",
+            "canvas-focus-ring" => {
+                self.focus_ring = value
+                    .split_once(';')
+                    .and_then(|(o, i)| Some((parse_color(o.trim())?, parse_color(i.trim())?)))
+                    .unwrap_or(FOCUS_RING_DEFAULT);
+            }
             "canvas-a11y-threshold" => {
                 self.a11y_threshold = value
                     .trim()

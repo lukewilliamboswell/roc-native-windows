@@ -501,6 +501,32 @@ fn paint_canvas_layers(
             ctx.pop_layer();
         }
     }
+    // The focused mark's 2-DIP outline: outer colour outside, inner inside.
+    let ring = scene
+        .focused_mark()
+        .filter(|&(layer, _)| {
+            scene
+                .nodes
+                .get(&layer)
+                .is_some_and(|l| l.parent == Some(canvas_id))
+        })
+        .and_then(|(layer, id)| scene.mark_dip_bounds(layer, id));
+    if let (Some(bounds), Some(canvas)) = (ring, scene.nodes.get(&canvas_id)) {
+        let (outer, inner) = canvas.canvas_props.focus_ring;
+        let world_affine = canvas.world_affine();
+        let local = if world_affine.determinant().abs() > 1e-12 {
+            world_affine.inverse().transform_rect_bbox(bounds)
+        } else {
+            bounds
+        };
+        ctx.set_transform(transform);
+        ctx.set_stroke(Stroke::new(2.0));
+        ctx.set_paint(outer);
+        ctx.stroke_rect(&local.inflate(3.0, 3.0));
+        ctx.set_stroke(Stroke::new(1.0));
+        ctx.set_paint(inner);
+        ctx.stroke_rect(&local.inflate(1.5, 1.5));
+    }
     ctx.pop_layer();
 }
 

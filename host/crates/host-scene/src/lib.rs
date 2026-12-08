@@ -31,7 +31,7 @@ pub use render::{
     DamageRender, FULL_FRAME_DAMAGE_RATIO, PixelRect, RenderedFrame, SceneRenderer,
     flip_upload_rects,
 };
-pub use scene::{Scene, SceneNode};
+pub use scene::{A11yMark, Scene, SceneNode};
 pub use spatial::{PackedRTree, SpatialIndex, UniformGridIndex};
 pub use text_edit::{
     DEFAULT_PASSWORD_MASK, DefaultWordBreaker, TextEditState, WordBreaker, clamp_char_boundary,

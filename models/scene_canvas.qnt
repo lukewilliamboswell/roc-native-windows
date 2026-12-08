@@ -11,11 +11,10 @@
  * host-side live preview, clamping, inertia and reconciliation, the
  * world-layer raster cache, and keyboard / UIA mark focus.
  *
- * The buffer, visibility, hover and pick actions describe `Scene`, and the
- * viewport actions `ViewportState` (`viewport.rs`), as built; the property
- * test mirrors them. The mark-focus actions (named after their planned
- * entry points) and the cache actions specify the canvas ahead of its
- * implementation.
+ * The buffer, visibility, hover, pick and mark-focus actions describe
+ * `Scene`, and the viewport actions `ViewportState` (`viewport.rs`), as
+ * built; the property test mirrors them. The cache actions specify the
+ * world-layer raster cache ahead of its implementation.
  *
  * Abstractions:
  * - Only the horizontal pan `tx` is modelled; `ty` is symmetric.

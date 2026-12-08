@@ -37,9 +37,9 @@ use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12, VK_HOME,
-    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_ADD, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12,
+    VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, IDC_ARROW, IDC_HAND,
@@ -1411,13 +1411,15 @@ impl SceneHost {
                 SceneEvent::A11yAction { node, payload } => {
                     // `platform/Primitive.roc::decode_a11y_action` accepts
                     // `click`, `increment`, `decrement`, `expand`, `collapse`,
-                    // and `set-value:<f64>`.
+                    // and `set-value:<f64>`; canvases take
+                    // `mark:<layer_key>:<mark_id>:<click|focus>`.
                     let valid_wire_action = payload == "click"
                         || payload == "increment"
                         || payload == "decrement"
                         || payload == "expand"
                         || payload == "collapse"
-                        || payload.starts_with("set-value:");
+                        || payload.starts_with("set-value:")
+                        || payload.starts_with("mark:");
                     if valid_wire_action && !is_effectively_disabled(&self.scene, node) {
                         self.pending_wire_events.push(SceneWireEvent {
                             node: node.0 as WireKey,
@@ -1720,6 +1722,7 @@ fn vk_to_key(vk: u16) -> Option<SceneKey> {
         VK_OEM_PLUS | VK_ADD => Some(SceneKey::Character("+".to_owned())),
         VK_OEM_MINUS | VK_SUBTRACT => Some(SceneKey::Character("-".to_owned())),
         VK_F1..=VK_F12 => Some(SceneKey::Named(format!("F{}", vk - VK_F1 + 1))),
+        VK_APPS => Some(SceneKey::Named("ContextMenu".to_owned())),
         // ASCII letters (`A`..=`Z`) and digits (`0`..=`9`) for shortcuts like Ctrl+A.
         0x30..=0x39 => Some(SceneKey::Character(((vk as u8) as char).to_string())),
         0x41..=0x5A => Some(SceneKey::Character(

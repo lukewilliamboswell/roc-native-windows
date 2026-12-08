@@ -1809,3 +1809,26 @@ fn canvas_drags_report_viewport_changes_on_the_wire() {
         Some("end,30,0,1,pointer,false")
     );
 }
+
+#[test]
+fn uia_mark_actions_reach_the_wire() {
+    use host_a11y::SceneAction;
+
+    let (mut host, bars) = canvas_host();
+    let tree = host_a11y::A11yTree::new();
+    tree.apply_action(
+        host.scene_mut(),
+        &SceneAction::MarkClick {
+            layer: bars,
+            mark_id: 4,
+        },
+    );
+    host.collect_scene_events();
+    let actions: Vec<String> = host
+        .drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "a11y-action")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(actions, ["mark:q:4:click"]);
+}

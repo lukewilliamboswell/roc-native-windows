@@ -20,6 +20,34 @@ pub const WINDOW_NODE_ID: AkNodeId = AkNodeId(1);
 /// for generated `Role::TextRun` children so they never collide with scene nodes.
 const TEXT_RUN_TAG: u64 = 1 << 63;
 
+/// Tag (`0b11` in bits 63..62) of virtual `GraphicsSymbol` mark children;
+/// text runs use `0b10`.
+const MARK_TAG: u64 = 0b11 << 62;
+
+/// Layer summary for layers with more labelled marks than are exposed.
+fn too_many_marks(total: usize) -> String {
+    format!("{total} items; use arrow keys or companion data table")
+}
+
+/// `accesskit::NodeId` of mark `mark_id` of `layer`.
+#[must_use]
+pub const fn mark_node_id(layer: NodeId, mark_id: u32) -> AkNodeId {
+    AkNodeId(MARK_TAG | ((layer.0 & 0x3FFF_FFFF) << 32) | (mark_id as u64))
+}
+
+/// The `(layer, mark id)` of a virtual mark node.
+#[must_use]
+pub const fn a11y_to_mark_id(id: AkNodeId) -> Option<(NodeId, u32)> {
+    if id.0 & MARK_TAG == MARK_TAG {
+        Some((
+            NodeId((id.0 >> 32) & 0x3FFF_FFFF),
+            (id.0 & 0xFFFF_FFFF) as u32,
+        ))
+    } else {
+        None
+    }
+}
+
 /// Convert a `host_scene::NodeId` into its deterministic `accesskit::NodeId`.
 #[must_use]
 pub const fn scene_to_a11y_id(id: NodeId) -> AkNodeId {
@@ -79,6 +107,16 @@ pub enum SceneAction {
     /// Collapse a tree item, expander, or other node exposing `a11y-expanded`.
     Collapse {
         node: NodeId,
+    },
+    /// Click a canvas mark (`GraphicsSymbol`).
+    MarkClick {
+        layer: NodeId,
+        mark_id: u32,
+    },
+    /// Focus a canvas mark (`GraphicsSymbol`).
+    MarkFocus {
+        layer: NodeId,
+        mark_id: u32,
     },
 }
 
@@ -164,9 +202,15 @@ impl A11yTree {
             .retain(|nid, _| active_text_edits.contains(nid));
 
         let focus_ak = scene
-            .focused()
-            .map(scene_to_a11y_id)
+            .focused_mark()
+            .map(|(layer, id)| mark_node_id(layer, id))
             .filter(|id| current_nodes.contains_key(id))
+            .or_else(|| {
+                scene
+                    .focused()
+                    .map(scene_to_a11y_id)
+                    .filter(|id| current_nodes.contains_key(id))
+            })
             .unwrap_or(WINDOW_NODE_ID);
 
         if !self.initialized {
@@ -475,12 +519,55 @@ impl A11yTree {
             }
         }
 
+        if kind == NodeKind::Layer {
+            // Labelled marks become virtual `GraphicsSymbol` children, at
+            // most `canvas-a11y-threshold` of them around the focused mark.
+            let (marks, total) = scene.layer_a11y_marks(node_id);
+            if marks.len() < total && a11y.description.is_none() {
+                ak_node.set_description(too_many_marks(total));
+            }
+            if !marks.is_empty() {
+                ak_node.set_children(
+                    marks
+                        .iter()
+                        .map(|m| mark_node_id(node_id, m.id))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            for m in marks {
+                let mut mark = Node::new(Role::GraphicsSymbol);
+                mark.set_label(m.label);
+                if let Some(b) = m.bounds {
+                    mark.set_bounds(AkRect {
+                        x0: b.x0,
+                        y0: b.y0,
+                        x1: b.x1,
+                        y1: b.y1,
+                    });
+                }
+                mark.set_position_in_set(m.position);
+                mark.set_size_of_set(total);
+                if enabled {
+                    mark.add_action(Action::Click);
+                    mark.add_action(Action::Focus);
+                }
+                out.insert(mark_node_id(node_id, m.id), mark);
+            }
+        }
+
         out.insert(scene_to_a11y_id(node_id), ak_node);
     }
 
     /// Translate an incoming `accesskit::ActionRequest` into a `SceneAction`.
     #[must_use]
     pub fn translate_action(&self, request: &ActionRequest) -> Option<SceneAction> {
+        if let Some((layer, mark_id)) = a11y_to_mark_id(request.target_node) {
+            return match request.action {
+                Action::Click => Some(SceneAction::MarkClick { layer, mark_id }),
+                Action::Focus => Some(SceneAction::MarkFocus { layer, mark_id }),
+                _ => None,
+            };
+        }
         let node = a11y_to_scene_id(request.target_node)?;
         match request.action {
             Action::Click => Some(SceneAction::Click { node }),
@@ -526,6 +613,25 @@ impl A11yTree {
     /// corresponding `SceneEvent`s (`Click`, `FocusChange`, `TextInput`, `A11yAction`).
     pub fn apply_action(&self, scene: &mut Scene, action: &SceneAction) {
         match action {
+            SceneAction::MarkClick { layer, mark_id }
+            | SceneAction::MarkFocus { layer, mark_id } => {
+                let click = matches!(action, SceneAction::MarkClick { .. });
+                let Some((canvas, key)) = scene
+                    .node(*layer)
+                    .and_then(|n| Some((n.parent?, n.layer_props.as_ref()?.key.clone())))
+                else {
+                    return;
+                };
+                let done = if click {
+                    scene.click_mark(*layer, *mark_id)
+                } else {
+                    scene.focus_mark(*layer, *mark_id)
+                };
+                if done {
+                    let verb = if click { "click" } else { "focus" };
+                    scene.push_a11y_action(canvas, format!("mark:{key}:{mark_id}:{verb}"));
+                }
+            }
             SceneAction::Click { node } => {
                 if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
                 {

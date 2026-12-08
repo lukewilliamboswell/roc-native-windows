@@ -413,6 +413,38 @@ pub struct Scene {
     pan_drag: Option<(NodeId, Point)>,
     /// Canvases whose `canvas-viewport` changed in the current wire sync.
     viewport_commits: Vec<NodeId>,
+    /// The keyboard-focused mark of the focused canvas.
+    mark_focus: Option<FocusedMark>,
+}
+
+/// A keyboard- or UIA-focused mark, with its place in navigation order so
+/// focus can move to a neighbour when it disappears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FocusedMark {
+    canvas: NodeId,
+    layer: NodeId,
+    id: u32,
+    /// `(layer position, draw position)`.
+    pos: (usize, usize),
+}
+
+/// A labelled mark exposed to accessibility (`GraphicsSymbol`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct A11yMark {
+    pub id: u32,
+    pub label: String,
+    /// Bounds in the canvas's layout space (DIPs), clipped to its content.
+    pub bounds: Option<Rect>,
+    /// 1-based position among the layer's labelled shown marks.
+    pub position: usize,
+}
+
+/// One entry of a canvas's mark navigation order.
+#[derive(Clone, Copy, Debug)]
+struct NavMark {
+    layer: NodeId,
+    id: u32,
+    pos: (usize, usize),
 }
 
 /// A mark of one layer of one canvas, as reported in mark events.
@@ -472,6 +504,7 @@ impl Scene {
             reduced_motion: false,
             pan_drag: None,
             viewport_commits: Vec::new(),
+            mark_focus: None,
         }
     }
 
@@ -720,7 +753,7 @@ impl Scene {
         if self.pending_move.as_ref().is_some_and(|m| m.node == id) {
             self.pending_move = None;
         }
-        self.validate_mark_hover();
+        self.validate_marks();
         self.layout_dirty = true;
         self.damage.mark_full();
     }
@@ -869,7 +902,7 @@ impl Scene {
                         before != state.preview
                     });
                 }
-                self.validate_mark_hover();
+                self.validate_marks();
             }
             return;
         }
@@ -882,7 +915,7 @@ impl Scene {
                 let parent = node.parent;
                 self.damage.mark_rect(old_bounds);
                 self.touch_canvas(parent);
-                self.validate_mark_hover();
+                self.validate_marks();
             }
             return;
         }
@@ -2083,6 +2116,9 @@ impl Scene {
         if self.focused == target {
             return true;
         }
+        if self.mark_focus.is_some_and(|m| Some(m.canvas) != target) {
+            self.set_mark_focus(None);
+        }
         if let Some(old) = self.focused {
             if let Some(old_node) = self.nodes.get(&old) {
                 self.damage.mark_rect(old_node.damage_bounds());
@@ -2458,7 +2494,7 @@ impl Scene {
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
             self.touch_canvas(parent);
-            self.validate_mark_hover();
+            self.validate_marks();
         }
         Ok(())
     }
@@ -2828,6 +2864,396 @@ impl Scene {
         }
     }
 
+    /// Labelled marks of `layer` for accessibility: at most the canvas's
+    /// `canvas-a11y-threshold`, in a window around the focused mark (or from
+    /// the first). Returns the window and the number of labelled shown marks.
+    pub fn layer_a11y_marks(&mut self, layer: NodeId) -> (Vec<A11yMark>, usize) {
+        let Some(canvas_id) = self.nodes.get(&layer).and_then(|n| n.parent) else {
+            return (Vec::new(), 0);
+        };
+        let Some(resolved) = self.resolved_layer(layer) else {
+            return (Vec::new(), 0);
+        };
+        let Some(labels) = resolved.labels.clone() else {
+            return (Vec::new(), 0);
+        };
+        let (Some(canvas), Some(props)) = (
+            self.nodes.get(&canvas_id),
+            self.nodes
+                .get(&layer)
+                .and_then(|n| n.layer_props.as_deref()),
+        ) else {
+            return (Vec::new(), 0);
+        };
+        let content = canvas.content_rect();
+        let to_layout = match props.space {
+            crate::canvas::LayerSpace::World => canvas.canvas_transform().world_to_dip,
+            crate::canvas::LayerSpace::Screen => Affine::translate(content.origin().to_vec2()),
+        };
+        let labelled: Vec<usize> = resolved
+            .draw_order()
+            .into_iter()
+            .filter(|&i| labels.get(i).is_some_and(|l| !l.is_empty()))
+            .collect();
+        let total = labelled.len();
+        let cap = canvas.canvas_props.a11y_threshold;
+        let focused = self
+            .mark_focus
+            .filter(|m| m.layer == layer)
+            .and_then(|m| resolved.index_of(m.id))
+            .and_then(|i| labelled.iter().position(|&j| j == i));
+        let start = focused.map_or(0, |f| {
+            f.saturating_sub(cap / 2).min(total.saturating_sub(cap))
+        });
+        let marks = labelled
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(cap)
+            .map(|(pos, &i)| A11yMark {
+                id: resolved.mark_id(i),
+                label: labels[i].clone(),
+                bounds: resolved
+                    .mark_bounds(i)
+                    .map(|b| to_layout.transform_rect_bbox(b).intersect(content)),
+                position: pos + 1,
+            })
+            .collect();
+        (marks, total)
+    }
+
+    /// Hover and focus follow marks that disappear.
+    fn validate_marks(&mut self) {
+        self.validate_mark_hover();
+        self.validate_mark_focus();
+    }
+
+    // -------------------------------------------------------------------------
+    // Mark Focus & Keyboard Navigation
+    // -------------------------------------------------------------------------
+
+    /// The focused mark as `(layer, mark id)`.
+    #[must_use]
+    pub fn focused_mark(&self) -> Option<(NodeId, u32)> {
+        self.mark_focus.map(|m| (m.layer, m.id))
+    }
+
+    /// Marks of canvas `canvas` that keyboard navigation visits: shown marks
+    /// of pickable or labelled layers, by layer then draw order.
+    fn nav_marks(&mut self, canvas: NodeId) -> Vec<NavMark> {
+        let layers = self
+            .nodes
+            .get(&canvas)
+            .filter(|n| n.kind == NodeKind::Canvas)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (li, layer) in layers.into_iter().enumerate() {
+            let navigable = self
+                .nodes
+                .get(&layer)
+                .and_then(|n| n.layer_props.as_deref())
+                .is_some_and(|p| p.pick != crate::canvas::LayerPick::None || p.labels.is_some());
+            if !navigable {
+                continue;
+            }
+            let Some(resolved) = self.resolved_layer(layer) else {
+                continue;
+            };
+            for (di, i) in resolved.draw_order().into_iter().enumerate() {
+                out.push(NavMark {
+                    layer,
+                    id: resolved.mark_id(i),
+                    pos: (li, di),
+                });
+            }
+        }
+        out
+    }
+
+    /// Focus mark `id` of `layer` (UIA `Focus` on a `GraphicsSymbol`), and its
+    /// canvas. Returns whether the mark is shown and took focus.
+    pub fn focus_mark(&mut self, layer: NodeId, id: u32) -> bool {
+        let Some(canvas) = self.nodes.get(&layer).and_then(|n| n.parent) else {
+            return false;
+        };
+        let Some(target) = self
+            .nav_marks(canvas)
+            .into_iter()
+            .find(|m| m.layer == layer && m.id == id)
+        else {
+            return false;
+        };
+        if !self.set_focus(Some(canvas)) {
+            return false;
+        }
+        self.set_mark_focus(Some(FocusedMark {
+            canvas,
+            layer,
+            id,
+            pos: target.pos,
+        }));
+        true
+    }
+
+    /// Move mark focus of the focused `canvas` to the next (`dir > 0`) or
+    /// previous shown mark, without wrapping; from the canvas itself, to the
+    /// first or last. Returns whether a mark is focused.
+    pub fn key_nav(&mut self, canvas: NodeId, dir: i32) -> bool {
+        let order = self.nav_marks(canvas);
+        if order.is_empty() {
+            return false;
+        }
+        let cur = self
+            .mark_focus
+            .filter(|m| m.canvas == canvas)
+            .and_then(|m| {
+                order
+                    .iter()
+                    .position(|n| n.layer == m.layer && n.id == m.id)
+            });
+        let next = match (cur, dir > 0) {
+            (None, true) => 0,
+            (None, false) => order.len() - 1,
+            (Some(i), true) => (i + 1).min(order.len() - 1),
+            (Some(i), false) => i.saturating_sub(1),
+        };
+        let n = order[next];
+        self.set_mark_focus(Some(FocusedMark {
+            canvas,
+            layer: n.layer,
+            id: n.id,
+            pos: n.pos,
+        }));
+        true
+    }
+
+    /// Jump to the first mark of the next (`dir > 0`) or previous layer.
+    fn layer_nav(&mut self, canvas: NodeId, dir: i32) -> bool {
+        let order = self.nav_marks(canvas);
+        let cur_layer = self.mark_focus.map_or(usize::MAX, |m| m.pos.0);
+        let target = if dir > 0 {
+            order
+                .iter()
+                .find(|n| cur_layer == usize::MAX || n.pos.0 > cur_layer)
+        } else {
+            let before: Vec<&NavMark> = order
+                .iter()
+                .filter(|n| cur_layer != usize::MAX && n.pos.0 < cur_layer)
+                .collect();
+            let layer = before.last().map(|n| n.pos.0);
+            before.into_iter().find(|n| Some(n.pos.0) == layer)
+        };
+        let Some(&n) = target else {
+            return false;
+        };
+        self.set_mark_focus(Some(FocusedMark {
+            canvas,
+            layer: n.layer,
+            id: n.id,
+            pos: n.pos,
+        }));
+        true
+    }
+
+    /// Arrows move mark focus, `Ctrl`+`Up` / `Down` switch layers, `Enter` /
+    /// `Space` click the focused mark, `Shift`+`F10` / the context-menu key
+    /// open its context, and `Escape` returns focus to the canvas.
+    fn mark_key(&mut self, canvas: NodeId, key: &Key, mods: Modifiers) -> bool {
+        if self
+            .nodes
+            .get(&canvas)
+            .is_none_or(|n| n.kind != NodeKind::Canvas)
+        {
+            return false;
+        }
+        let focused = self.mark_focus.filter(|m| m.canvas == canvas);
+        match key {
+            Key::ArrowUp | Key::ArrowDown if mods.ctrl => {
+                self.layer_nav(canvas, if *key == Key::ArrowDown { 1 } else { -1 })
+            }
+            Key::ArrowRight | Key::ArrowDown => self.key_nav(canvas, 1),
+            Key::ArrowLeft | Key::ArrowUp => self.key_nav(canvas, -1),
+            Key::Home | Key::End => {
+                let order = self.nav_marks(canvas);
+                let end = if *key == Key::Home {
+                    order.first()
+                } else {
+                    order.last()
+                };
+                let Some(&n) = end else {
+                    return false;
+                };
+                self.set_mark_focus(Some(FocusedMark {
+                    canvas,
+                    layer: n.layer,
+                    id: n.id,
+                    pos: n.pos,
+                }));
+                true
+            }
+            Key::Escape if focused.is_some() => {
+                self.set_mark_focus(None);
+                true
+            }
+            Key::Enter | Key::Space => focused.is_some_and(|m| {
+                self.emit_mark_key_event(m, MarkEventKind::Click, PointerButton::Primary);
+                true
+            }),
+            Key::Named(name) if (name == "F10" && mods.shift) || name == "ContextMenu" => focused
+                .is_some_and(|m| {
+                    self.emit_mark_key_event(m, MarkEventKind::Context, PointerButton::Secondary);
+                    true
+                }),
+            _ => false,
+        }
+    }
+
+    /// World centre of mark `id` of `layer` and where it is drawn, in DIPs.
+    fn mark_centre(&mut self, canvas: NodeId, layer: NodeId, id: u32) -> Option<(Point, Point)> {
+        let resolved = self.resolved_layer(layer)?;
+        let i = resolved.index_of(id)?;
+        let centre = resolved.mark_bounds(i)?.center();
+        let node = self.nodes.get(&canvas)?;
+        let space = self
+            .nodes
+            .get(&layer)
+            .and_then(|n| n.layer_props.as_deref())
+            .map(|p| p.space)?;
+        let local = match space {
+            crate::canvas::LayerSpace::World => node.canvas_transform().world_to_dip * centre,
+            crate::canvas::LayerSpace::Screen => centre + node.content_rect().origin().to_vec2(),
+        };
+        Some((centre, node.world_affine() * local))
+    }
+
+    /// Window-space bounds of mark `id` of `layer`, in DIPs.
+    #[must_use]
+    pub fn mark_dip_bounds(&self, layer: NodeId, id: u32) -> Option<Rect> {
+        let node = self.nodes.get(&layer)?;
+        let canvas = self.nodes.get(&node.parent?)?;
+        let resolved = node.layer_resolved.as_ref()?;
+        let bounds = resolved.mark_bounds(resolved.index_of(id)?)?;
+        let local = match node.layer_props.as_deref()?.space {
+            crate::canvas::LayerSpace::World => canvas
+                .canvas_transform()
+                .world_to_dip
+                .transform_rect_bbox(bounds),
+            crate::canvas::LayerSpace::Screen => bounds + canvas.content_rect().origin().to_vec2(),
+        };
+        Some(canvas.world_affine().transform_rect_bbox(local))
+    }
+
+    fn mark_ref(&mut self, m: FocusedMark) -> Option<MarkRef> {
+        let (world, dip) = self.mark_centre(m.canvas, m.layer, m.id)?;
+        let layer_key = self
+            .nodes
+            .get(&m.layer)
+            .and_then(|n| n.layer_props.as_deref())
+            .map(|p| p.key.clone())?;
+        Some(MarkRef {
+            canvas: m.canvas,
+            layer: m.layer,
+            layer_key,
+            id: m.id,
+            world,
+            dip: (dip.x as f32, dip.y as f32),
+        })
+    }
+
+    fn emit_mark_key_event(&mut self, m: FocusedMark, kind: MarkEventKind, button: PointerButton) {
+        if let Some(mark) = self.mark_ref(m) {
+            let event = self.mark_event(kind, &mark, button);
+            self.events.push(event);
+        }
+    }
+
+    /// Click mark `id` of `layer` (UIA `Click` on a `GraphicsSymbol`),
+    /// focusing it when its canvas takes focus.
+    pub fn click_mark(&mut self, layer: NodeId, id: u32) -> bool {
+        let Some(canvas) = self.nodes.get(&layer).and_then(|n| n.parent) else {
+            return false;
+        };
+        if !self.is_live_in_tree(canvas)
+            || !self.nodes.get(&canvas).is_some_and(SceneNode::is_enabled)
+        {
+            return false;
+        }
+        let Some(n) = self
+            .nav_marks(canvas)
+            .into_iter()
+            .find(|m| m.layer == layer && m.id == id)
+        else {
+            return false;
+        };
+        self.focus_mark(layer, id);
+        let mark = FocusedMark {
+            canvas,
+            layer,
+            id,
+            pos: n.pos,
+        };
+        self.emit_mark_key_event(mark, MarkEventKind::Click, PointerButton::Primary);
+        true
+    }
+
+    fn set_mark_focus(&mut self, next: Option<FocusedMark>) {
+        let same = match (self.mark_focus, next) {
+            (Some(a), Some(b)) => a.canvas == b.canvas && a.layer == b.layer && a.id == b.id,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            self.mark_focus = next;
+            return;
+        }
+        if let Some(old) = self.mark_focus.take() {
+            self.touch_focus_ring(old.canvas);
+        }
+        if let Some(new) = next {
+            self.mark_focus = Some(new);
+            self.touch_focus_ring(new.canvas);
+            self.emit_mark_key_event(new, MarkEventKind::Focus, PointerButton::None);
+        }
+    }
+
+    fn touch_focus_ring(&mut self, canvas: NodeId) {
+        if let Some(node) = self.nodes.get(&canvas) {
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+        }
+    }
+
+    /// Move focus off a mark that is gone or hidden: to the next shown mark
+    /// after it, else the one before, else the canvas itself.
+    fn validate_mark_focus(&mut self) {
+        let Some(m) = self.mark_focus else {
+            return;
+        };
+        if self.focused != Some(m.canvas) || !self.is_live_in_tree(m.canvas) {
+            self.set_mark_focus(None);
+            return;
+        }
+        let order = self.nav_marks(m.canvas);
+        if let Some(n) = order.iter().find(|n| n.layer == m.layer && n.id == m.id) {
+            // Still shown; its position may have moved.
+            self.mark_focus = Some(FocusedMark { pos: n.pos, ..m });
+            return;
+        }
+        // Marks after it moved up into its (now stale) position.
+        let next = order
+            .iter()
+            .find(|n| n.pos >= m.pos)
+            .or_else(|| order.iter().rev().find(|n| n.pos < m.pos))
+            .copied();
+        self.set_mark_focus(next.map(|n| FocusedMark {
+            canvas: m.canvas,
+            layer: n.layer,
+            id: n.id,
+            pos: n.pos,
+        }));
+    }
+
     /// Leave the hovered mark when its canvas, layer or mark is gone or
     /// hidden, so a `mark-enter` is always followed by a `mark-leave`.
     fn validate_mark_hover(&mut self) {
@@ -2882,7 +3308,7 @@ impl Scene {
             self.reconcile_input_state();
             return;
         }
-        if self.canvas_key(focused, &key, mods) {
+        if self.canvas_key(focused, &key, mods) || self.mark_key(focused, &key, mods) {
             return;
         }
 
@@ -3416,7 +3842,7 @@ impl Scene {
     }
 
     fn reconcile_input_state(&mut self) {
-        self.validate_mark_hover();
+        self.validate_marks();
         if let Some(cap) = self.captured
             && !self.is_capture_eligible(cap)
         {

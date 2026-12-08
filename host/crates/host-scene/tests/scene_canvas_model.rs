@@ -1,14 +1,14 @@
 //! Property-test mirror of `models/scene_canvas.qnt` for the parts of the
 //! model `host-scene` implements: prepared buffers per `(layer, slot,
-//! revision)`, mark visibility and removal, restyling, and mark hover,
-//! press and click. Each action drives the real `Scene` under the model's
-//! action name; after each step the emitted `mark-*` events must equal the
-//! model's, and `invBufferRevisionsMonotonic`, `invHoverPairing` and
-//! `invPickConsistency` must hold.
-//!
+//! revision)`, mark visibility and removal, restyling, mark hover, press and
+//! click, and mark focus and keyboard navigation. Each action drives the
+//! real `Scene` under the model's action name; after each step the emitted
+//! `mark-*` events must equal the model's, and `invBufferRevisionsMonotonic`,
+//! `invHoverPairing`, `invPickConsistency` and `invMarkFocusValid` must hold.
 //! The viewport actions drive `ViewportState` (module `viewport` below).
-//! The model's layer-cache and mark-focus actions describe later work and
-//! are not mirrored here.
+//!
+//! The model's layer-cache actions describe later work and are not mirrored
+//! here.
 //!
 //! Concrete layout: a 400x100 DIP canvas shows world `0..4 x 0..1`, so model
 //! position `p` is DIP `(100 p + 50, 50)`. Marks 1 and 2 belong to layer 1
@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use host_scene::buffer::slot;
 use host_scene::{
-    MarkEventKind, NodeId, NodeKind, PointerButton, PreparedBuffer, Scene, SceneEvent,
-    prepare_layer_buffer,
+    Key, MarkEventKind, Modifiers, NodeId, NodeKind, PointerButton, PreparedBuffer, Scene,
+    SceneEvent, prepare_layer_buffer,
 };
 use proptest::prelude::*;
 
@@ -106,6 +106,8 @@ enum Action {
     PointerLeave,
     PointerDown(u8),
     PointerUp(u8),
+    FocusMark(u32),
+    KeyNav(bool),
 }
 
 fn action() -> impl Strategy<Value = Action> {
@@ -124,6 +126,8 @@ fn action() -> impl Strategy<Value = Action> {
         Just(Action::PointerLeave),
         (0u8..4).prop_map(Action::PointerDown),
         (0u8..4).prop_map(Action::PointerUp),
+        (1u32..=3).prop_map(Action::FocusMark),
+        any::<bool>().prop_map(Action::KeyNav),
     ]
 }
 
@@ -136,6 +140,7 @@ struct Model {
     mark_hidden: BTreeMap<u32, bool>,
     hovered: Option<u32>,
     pressed: Option<Option<u32>>,
+    focused: Option<u32>,
 }
 
 impl Model {
@@ -164,7 +169,8 @@ impl Model {
         cover(pos).iter().copied().find(|&m| self.shown(m))
     }
 
-    /// `reconcileInputAfterTreeChange`: leave a hovered mark no longer shown.
+    /// `reconcileInputAfterTreeChange`: leave a hovered mark no longer
+    /// shown, and move focus off one (`refocus`).
     fn reconcile(&mut self, events: &mut Vec<(MarkEventKind, u32)>) {
         if let Some(h) = self.hovered
             && !self.shown(h)
@@ -172,6 +178,49 @@ impl Model {
             events.push((MarkEventKind::Leave, h));
             self.hovered = None;
         }
+        if let Some(f) = self.focused
+            && !self.shown(f)
+        {
+            let next = MARKS
+                .iter()
+                .copied()
+                .find(|&m| m > f && self.shown(m))
+                .or_else(|| {
+                    MARKS
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&m| m < f && self.shown(m))
+                });
+            self.focus(next, events);
+        }
+    }
+
+    /// `focusEvents`: `mark-focus` when focus lands on a different mark.
+    fn focus(&mut self, next: Option<u32>, events: &mut Vec<(MarkEventKind, u32)>) {
+        if self.focused != next
+            && let Some(m) = next
+        {
+            events.push((MarkEventKind::Focus, m));
+        }
+        self.focused = next;
+    }
+
+    /// `navTarget`.
+    fn nav(&self, forward: bool) -> Option<u32> {
+        let order: Vec<u32> = MARKS.iter().copied().filter(|&m| self.shown(m)).collect();
+        let (first, last) = (order.first().copied()?, order.last().copied()?);
+        Some(match self.focused {
+            None => {
+                if forward {
+                    first
+                } else {
+                    last
+                }
+            }
+            Some(f) if forward => order.iter().copied().find(|&m| m > f).unwrap_or(f),
+            Some(f) => order.iter().rev().copied().find(|&m| m < f).unwrap_or(f),
+        })
     }
 
     fn hover(&mut self, next: Option<u32>, events: &mut Vec<(MarkEventKind, u32)>) {
@@ -204,6 +253,7 @@ impl Harness {
         scene.set_attr(CANVAS, "layout-h", "100");
         scene.set_attr(CANVAS, "canvas-world", "0,0,4,1");
         scene.set_attr(CANVAS, "canvas-fit", "fill");
+        scene.set_attr(CANVAS, "focusable", "true");
         let layers: Vec<NodeId> = LAYERS.iter().map(|&l| layer_node(l)).collect();
         for &id in &layers {
             scene.create_node(id, NodeKind::Layer);
@@ -215,6 +265,7 @@ impl Harness {
         scene.set_children(CANVAS, &layers);
         scene.set_root(Some(CANVAS));
         scene.layout(400.0, 100.0, 1.0);
+        scene.set_focus(Some(CANVAS));
         scene.drain_events();
         Self {
             scene,
@@ -370,6 +421,25 @@ impl Harness {
                 }
                 self.model.pressed = Some(picked);
             }
+            Action::FocusMark(mark) => {
+                if !self.model.shown(mark) {
+                    return None;
+                }
+                assert!(self.scene.focus_mark(layer_node(mark_layer(mark)), mark));
+                self.model.focus(Some(mark), &mut expected);
+            }
+            Action::KeyNav(forward) => {
+                let key = if forward {
+                    Key::ArrowRight
+                } else {
+                    Key::ArrowLeft
+                };
+                self.scene.key_down(key, Modifiers::default());
+                let next = self.model.nav(forward);
+                if next.is_some() {
+                    self.model.focus(next, &mut expected);
+                }
+            }
             Action::PointerUp(pos) => {
                 let pressed = self.model.pressed.take()?;
                 let (x, y) = Self::dip(pos);
@@ -434,6 +504,12 @@ proptest! {
             }
             prop_assert_eq!(h.open, h.model.hovered);
             if let Some(m) = h.model.hovered {
+                prop_assert!(h.model.shown(m));
+            }
+            // `invMarkFocusValid`: focus is on a shown mark, as in the model.
+            let focused = h.scene.focused_mark().map(|(_, id)| id);
+            prop_assert_eq!(focused, h.model.focused);
+            if let Some(m) = focused {
                 prop_assert!(h.model.shown(m));
             }
             // `invBufferRevisionsMonotonic`: a removed layer holds no revisions.
