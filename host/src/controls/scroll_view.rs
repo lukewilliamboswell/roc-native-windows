@@ -461,12 +461,6 @@ unsafe extern "system" fn scroll_view_proc(
                     return 1;
                 }
             }
-            WM_DRAWITEM if lparam != 0 => {
-                if let Some(result) = crate::theme::draw_item(lparam) {
-                    return result;
-                }
-            }
-            WM_MEASUREITEM => return 1,
             WM_NOTIFY if lparam != 0 => {
                 let header = &*(lparam as *const NMHDR);
                 if header.code == NM_CUSTOMDRAW

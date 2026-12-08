@@ -107,7 +107,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
             } => 1,
             Item::SplitPane { .. } => 0,
             Item::Leaf(leaf) => u32::from(leaf.natural.is_height_fill()),
-            Item::Tabs { panel, .. } => u32::from(self.vflex_weight(panel) > 0),
             Item::DropTarget { children, .. } => {
                 u32::from(children.iter().any(|&c| self.vflex_weight(c) > 0))
             }
@@ -757,41 +756,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 });
                 (max_width, height)
             }
-            Item::Tabs { font, label, panel } => {
-                let (left, top, right) = self.measure.tab_page(key, max_width, self.dip(256));
-                let label_height = self.label_height(key, font, label.as_deref(), max_width);
-                let header = top.max(self.measure.line_height(font) + self.dip(5));
-                let inset = self.dip(8);
-                placements.push(Placement {
-                    key,
-                    x,
-                    y,
-                    width: max_width,
-                    height: label_height + header,
-                    label_height,
-                    detail_height: 0,
-                    chooser_width: 0,
-                    chooser_height: 0,
-                    content_width: 0,
-                    content_height: 0,
-                });
-                let page_width = (right - left - inset * 2).max(1);
-                let page_avail_h = if self.vflex_weight(panel) > 0 {
-                    avail_height.map(|ah| (ah - label_height - header - inset * 2).max(0))
-                } else {
-                    None
-                };
-                let (_, page_height) = self.layout(
-                    panel,
-                    page_width,
-                    x + left + inset,
-                    y + label_height + header + inset,
-                    Stretch::default(),
-                    page_avail_h,
-                    placements,
-                );
-                (max_width, label_height + header + page_height + inset * 2)
-            }
             Item::Leaf(leaf) => {
                 let font = leaf.font;
                 let fill_label_height = avail_height
@@ -1407,23 +1371,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 single_line,
             ),
             Natural::Field => (max_width, single_line),
-            Natural::ListBox { rows, height } => {
-                let h = match height {
-                    HeightSpec::Auto => {
-                        let row_height = m.list_row_height(key).unwrap_or(dip(20));
-                        rows.clamp(1, 20) * row_height + dip(4)
-                    }
-                    HeightSpec::Fixed(h) => dip(h.clamp(0, 4096)).max(1),
-                    HeightSpec::Fill => match avail_height {
-                        Some(ah) => ah.max(dip(44)),
-                        None => {
-                            let row_height = m.list_row_height(key).unwrap_or(dip(20));
-                            rows.clamp(1, 20) * row_height + dip(4)
-                        }
-                    },
-                };
-                (max_width, h)
-            }
             Natural::Scene {
                 width,
                 height,
@@ -1443,7 +1390,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 };
                 (w, h)
             }
-            Natural::Toolbar => (max_width, m.toolbar_height(key, max_width, dpi)),
             Natural::Report { rows, height } => {
                 let h = match height {
                     HeightSpec::Auto => m.report_height(key, rows, dpi) + detail_height,

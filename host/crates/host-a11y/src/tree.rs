@@ -283,6 +283,9 @@ impl A11yTree {
                 ak_node.set_selected(checked == A11yChecked::True);
             }
         }
+        if let Some(selected) = a11y.selected {
+            ak_node.set_selected(selected);
+        }
         if a11y.invalid {
             ak_node.set_invalid(Invalid::True);
         }
@@ -585,6 +588,12 @@ fn resolve_role(
         Some(A11yRole::Separator) => Role::Splitter,
         Some(A11yRole::Image) => Role::Image,
         Some(A11yRole::Label) => Role::Label,
+        Some(A11yRole::TabList) => Role::TabList,
+        Some(A11yRole::Tab) => Role::Tab,
+        Some(A11yRole::ComboBox) => Role::ComboBox,
+        Some(A11yRole::ListBox) => Role::ListBox,
+        Some(A11yRole::ListBoxOption) => Role::ListBoxOption,
+        Some(A11yRole::Toolbar) => Role::Toolbar,
         Some(A11yRole::Generic) => Role::GenericContainer,
         None => match kind {
             NodeKind::Text => Role::Label,

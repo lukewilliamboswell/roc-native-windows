@@ -257,6 +257,12 @@ pub enum A11yRole {
     Separator,
     Image,
     Label,
+    TabList,
+    Tab,
+    ComboBox,
+    ListBox,
+    ListBoxOption,
+    Toolbar,
     Generic,
 }
 
@@ -307,6 +313,7 @@ pub struct A11yProps {
     pub read_only: bool,
     pub expanded: Option<bool>,
     pub checked: Option<A11yChecked>,
+    pub selected: Option<bool>,
     pub invalid: bool,
     pub value_now: Option<f64>,
     pub value_min: Option<f64>,

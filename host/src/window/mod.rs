@@ -28,17 +28,16 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HDC};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
-    ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_STATE, LVIS_SELECTED,
-    LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
-    NM_KILLFOCUS, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
-    NMTREEVIEWW, NMTTDISPINFOW, TCN_SELCHANGE, TTN_GETDISPINFOW, TVN_ITEMEXPANDEDW,
+    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES,
+    INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_STATE, LVIS_SELECTED, LVN_COLUMNCLICK,
+    LVN_ENDSCROLL, LVN_ITEMCHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS, NM_RETURN,
+    NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMTREEVIEWW, TVN_ITEMEXPANDEDW,
     TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW, WM_MOUSEHOVER, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState,
     VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -462,14 +461,6 @@ impl App {
             }
             match action {
                 PostTurn::None => {}
-                PostTurn::RestoreControlled(key) => {
-                    if !self.dirty.is_dirty(key)
-                        && self.select_key(key)
-                        && let Some(surface) = self.surface.current_mut()
-                    {
-                        surface.restore_controlled_value(key)?;
-                    }
-                }
                 PostTurn::RestoreTree { key, branch } => {
                     if !self.dirty.is_dirty(key)
                         && self.select_key(key)
@@ -1136,29 +1127,6 @@ impl App {
         Ok(())
     }
 
-    fn toolbar_command(&mut self, handle: HWND, command: u16) -> Result<()> {
-        let Some(key) = self
-            .surface
-            .current()
-            .and_then(|surface| surface.toolbar(handle))
-            .and_then(|toolbar| toolbar.dispatch(handle, command))
-        else {
-            return Ok(());
-        };
-        if let Some((node, listener)) = self.tree.mounted_event(key, "click") {
-            if listener.kind != 10 {
-                return Err("toolbar commands require a click listener".into());
-            }
-            self.deliver(Event::Turn {
-                node,
-                handler: listener.handler,
-                payload: vec![modifiers(), 0],
-            })?;
-            self.drain_private()?;
-        }
-        Ok(())
-    }
-
     /// Hand raster inputs to their surfaces. The caller syncs once after,
     /// and reports whether any surface took one.
     fn publish_rasters(&mut self, images: Vec<RasterUpdate>) -> bool {
@@ -1215,27 +1183,15 @@ impl App {
                 matches!(code, EN_SETFOCUS | EN_KILLFOCUS)
             }
             kind if kind.is_button_class() => matches!(code, BN_SETFOCUS | BN_KILLFOCUS),
-            Control::ComboBox => matches!(code, CBN_SETFOCUS | CBN_KILLFOCUS),
-            Control::ListBox => matches!(code, LBN_SETFOCUS | LBN_KILLFOCUS),
             _ => false,
         };
         if focus_notif {
             self.dirty.bump_focus();
         }
-        let (event_name, value) = match (view_kind, code) {
+        match (view_kind, code) {
             (Control::MenuButton, BN_CLICKED) => {
                 self.open_menu_button(key);
-                return Ok(());
-            }
-            (kind, code) if kind.is_choice() && kind != Control::Tabs => {
-                let Some(value) = self
-                    .surface
-                    .at_mut(selected)
-                    .and_then(|surface| surface.choice_event(key, control, code))
-                else {
-                    return Ok(());
-                };
-                ("change", value)
+                Ok(())
             }
             (Control::FileButton, BN_CLICKED) => {
                 if let Some((node, listener)) = self.tree.event(key, "change") {
@@ -1262,7 +1218,7 @@ impl App {
                         filters,
                     })?;
                 }
-                return Ok(());
+                Ok(())
             }
             (Control::FolderButton, BN_CLICKED) => {
                 if let Some((node, listener)) = self.tree.event(key, "change") {
@@ -1276,11 +1232,10 @@ impl App {
                         handler: listener.handler,
                     })?;
                 }
-                return Ok(());
+                Ok(())
             }
-            _ => return Ok(()),
-        };
-        self.control_event(key, event_name, value)
+            _ => Ok(()),
+        }
     }
 
     /// Queue a real modal shell dialog. A driven (spec or scenario) app never
@@ -1553,22 +1508,6 @@ impl App {
         Ok(changed)
     }
 
-    fn notify(&mut self, source: HWND, code: u32) -> Result<()> {
-        if code != TCN_SELCHANGE {
-            return Ok(());
-        }
-        let Some(surface) = self.surface.current_mut() else {
-            return Ok(());
-        };
-        if let Some(key) = surface.key(source)
-            && surface.kind(key) == crate::view::Control::Tabs
-            && let Some(value) = surface.choice_event(key, source, code)
-        {
-            self.control_event(key, "change", value)?;
-        }
-        Ok(())
-    }
-
     fn tree_event(&mut self, key: crate::wire::Key, intent: TreeIntent) -> Result<()> {
         let branch = match &intent {
             TreeIntent::Expand { key, .. } => Some(key.clone()),
@@ -1693,42 +1632,6 @@ impl App {
             }
         }
         out
-    }
-
-    fn control_event(
-        &mut self,
-        key: crate::wire::Key,
-        event_name: &str,
-        value: String,
-    ) -> Result<()> {
-        let mut dirty_mark = None;
-        if self.pump_state != PumpState::Idle {
-            dirty_mark = Some((key, self.dirty.mark_dirty(key)));
-        }
-        if let Some((node, listener)) = self.tree.event(key, event_name) {
-            let payload = match listener.kind {
-                1 => value.into_bytes(),
-                5 => vec![u8::from(value == "true")],
-                10 => vec![modifiers(), 0],
-                kind => return Err(format!("unsupported {event_name} listener kind {kind}")),
-            };
-            self.enqueue_and_step(QueuedEvent::with_post(
-                Event::Turn {
-                    node,
-                    handler: listener.handler,
-                    payload,
-                },
-                dirty_mark,
-                PostTurn::RestoreControlled(key),
-            ))?;
-        } else if let Some((key, seq)) = dirty_mark {
-            self.dirty.defer_clear_after_inflight(key, seq);
-        } else if self.select_key(key)
-            && let Some(surface) = self.surface.current_mut()
-        {
-            surface.restore_controlled_value(key)?;
-        }
-        Ok(())
     }
 
     fn enter(&mut self, focus: HWND, message: Option<&MSG>) -> Result<bool> {
@@ -2333,7 +2236,6 @@ fn register_class() -> Result<()> {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_STANDARD_CLASSES
                 | ICC_LISTVIEW_CLASSES
-                | ICC_TAB_CLASSES
                 | ICC_BAR_CLASSES
                 | ICC_TREEVIEW_CLASSES,
         };
@@ -2834,10 +2736,6 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 && surface
                     .key(message.hwnd)
                     .is_some_and(|view| surface.report(view).is_some()))
-                || (matches!(
-                    key,
-                    VK_RETURN | VK_SPACE | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN
-                ) && surface.toolbar(message.hwnd).is_some())
                 || (matches!(key, VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_HOME | VK_END)
                     && surface.is_split_bar(message.hwnd))
         });
@@ -3067,17 +2965,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             crate::work::touch(crate::work::Op::RedrawBulk, hwnd as usize);
             debug_assert!(false, "WM_SETREDRAW received by top-level HWND during sync");
         }
-        if message == WM_DRAWITEM
-            && lparam != 0
-            && let Some(result) = crate::theme::draw_item(lparam)
-        {
-            return result;
-        }
-        if message == WM_MEASUREITEM {
-            // Owner-drawn lists keep the default height until their font
-            // arrives, which then sets native heights.
-            return 1;
-        }
         let theme_change = matches!(
             message,
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED
@@ -3089,25 +2976,6 @@ pub(crate) unsafe extern "system" fn window_proc(
         }
         if message == WM_NOTIFY && lparam != 0 {
             let header = &*(lparam as *const NMHDR);
-            if header.code == TTN_GETDISPINFOW {
-                let filled = APP.with(|state| {
-                    let state = state.try_borrow().ok()?;
-                    let app = state.as_ref()?;
-                    let id = app.surface.for_handle(hwnd)?;
-                    let surface = app.surface.at(id)?;
-                    let tip = surface.toolbar_tooltip(header.idFrom as u16)?;
-                    let info = &mut *(lparam as *mut NMTTDISPINFOW);
-                    let encoded = wide(tip);
-                    let max_len = info.szText.len().saturating_sub(1);
-                    let copy_len = encoded.len().saturating_sub(1).min(max_len);
-                    info.szText[..copy_len].copy_from_slice(&encoded[..copy_len]);
-                    info.szText[copy_len] = 0;
-                    Some(())
-                });
-                if filled.is_some() {
-                    return 0;
-                }
-            }
             if header.code == NM_CUSTOMDRAW
                 && let Some(result) = crate::theme::custom_draw(lparam)
             {
@@ -3270,13 +3138,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                         WM_COMMAND if lparam != 0 && !app.driven => {
                             let source = lparam as HWND;
                             let notification = (wparam >> 16) as u16;
-                            if u32::from(notification) == BN_CLICKED
-                                && app.surface.at(id).and_then(|s| s.toolbar(source)).is_some()
-                            {
-                                app.toolbar_command(source, wparam as u16)?;
-                            } else {
-                                app.command(source, notification)?;
-                            }
+                            app.command(source, notification)?;
                         }
                         WM_CONTEXTMENU if !app.driven => {
                             let target = wparam as HWND;
@@ -3326,7 +3188,6 @@ pub(crate) unsafe extern "system" fn window_proc(
                                         }
                                     }
                                 }
-                                TCN_SELCHANGE => app.notify(header.hwndFrom, header.code)?,
                                 _ => {
                                     app.report_notify(lparam)?;
                                     app.grid_notify(lparam)?;
@@ -5656,13 +5517,6 @@ mod turn_tests {
         apply_cmds(&mut app, update_time);
         assert_eq!(window_text(time_hwnd), "composing-time");
 
-        app.surface
-            .at_mut(root)
-            .unwrap()
-            .restore_controlled_value(time_key)
-            .unwrap();
-        assert_eq!(window_text(time_hwnd), "composing-time");
-
         // SAFETY: Ending IME composition on this thread's live child HWND.
         unsafe { SendMessageW(time_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
         assert!(!composing(time_hwnd));
@@ -5740,13 +5594,16 @@ mod turn_tests {
             .attr(541, "menu-key", Some("rename"))
             .attr(541, "label", Some("Rename"))
             .listen_with(541, 1007, "select", 1, 0)
-            // Toolbar with tooltip (550)
-            .element(550, 3, 0, "ui-toolbar")
-            .attr(550, "label", Some("Main"))
-            .element(551, 550, 0, "ui-toolbar-button")
-            .attr(551, "command-key", Some("run"))
-            .attr(551, "tooltip", Some("Run build"))
-            .text(552, 551, 0, "Run");
+            // Control::Scene Toolbar with toolbar-button (550)
+            .element(550, 3, 0, "prim-box")
+            .attr(550, "spec-kind", Some("toolbar"))
+            .attr(550, "a11y-role", Some("toolbar"))
+            .attr(550, "a11y-name", Some("Main"))
+            .element(551, 550, 0, "prim-box")
+            .attr(551, "spec-kind", Some("toolbar-button"))
+            .attr(551, "a11y-role", Some("button"))
+            .attr(551, "a11y-name", Some("Run"))
+            .listen_with(551, 1008, "click", 10, 0);
         let mut batch = vec![0];
         batch.extend_from_slice(mount.bytes());
         app.apply(&batch).unwrap();
@@ -5778,18 +5635,18 @@ mod turn_tests {
             .spec_handle(app.tree.key(540).unwrap())
             .unwrap();
         let tb_btn_key = app.tree.key(551).unwrap();
-        let (_, tb_cmd_id) = app
-            .surface
-            .at(root)
-            .unwrap()
-            .toolbar_command(tb_btn_key)
-            .unwrap();
 
-        // 1. Toolbar tooltip lookup works for command ID.
+        // 1. Control::Scene Toolbar button spec introspection & click dispatch.
         assert_eq!(
-            app.surface.at(root).unwrap().toolbar_tooltip(tb_cmd_id),
-            Some("Run build")
+            app.surface
+                .at(root)
+                .unwrap()
+                .spec_text(&app.tree, tb_btn_key)
+                .unwrap(),
+            "Run"
         );
+        app.invoke_scene_click(tb_btn_key).unwrap();
+        assert!(received.borrow().iter().any(|(h, _)| *h == 1008));
 
         // 2. Control::Scene SearchBox spec introspection: read text, dispatch input & key-down.
         assert_eq!(

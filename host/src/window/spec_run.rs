@@ -21,7 +21,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
-use windows_sys::Win32::UI::Controls::{TCN_SELCHANGE, WM_MOUSEHOVER, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -1368,9 +1368,6 @@ impl App {
                             }
                             return self.invoke_scene_click(target);
                         }
-                        if let Some((toolbar, id)) = self.surface.active()?.toolbar_command(key) {
-                            return self.toolbar_command(toolbar, id);
-                        }
                         return Err("click requires a push button".into());
                     }
                     ("fill", [value]) => {
@@ -1401,20 +1398,39 @@ impl App {
                         }
                         (self.surface.active()?.spec_input(key, value)?, EN_CHANGE)
                     }
-                    ("select", [value]) => {
-                        if matches!(
-                            &self.tree.node(key).kind,
-                            Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
-                        ) {
-                            if self.tree.node(key).attr("spec-kind") != Some("radio-group") {
-                                return Err("select requires a choice control".into());
-                            }
+                    ("select", [value]) => match self.tree.node(key).attr("spec-kind") {
+                        Some("tabs") => {
+                            let target =
+                                crate::view::spec_tabs_choice_target(&self.tree, key, value)?;
+                            return self.deliver_control_event(target, "click", String::new());
+                        }
+                        Some("radio-group")
+                            if matches!(
+                                &self.tree.node(key).kind,
+                                Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                            ) =>
+                        {
                             let target =
                                 crate::view::spec_radio_choice_target(&self.tree, key, value)?;
                             return self.deliver_control_event(target, "click", String::new());
                         }
-                        self.surface.active()?.spec_choice(key, value)?
-                    }
+                        Some("list-box" | "combo-box")
+                            if matches!(
+                                &self.tree.node(key).kind,
+                                Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                            ) =>
+                        {
+                            if !value.is_empty()
+                                && !crate::scene::choice::wire_choice_has_key(
+                                    &self.tree, key, value,
+                                )
+                            {
+                                return Err(format!("no option has key {value:?}"));
+                            }
+                            return self.deliver_control_event(key, "select", (*value).to_owned());
+                        }
+                        _ => return Err("select requires a choice control".into()),
+                    },
                     ("toggle", []) => {
                         if matches!(
                             &self.tree.node(key).kind,
@@ -1437,11 +1453,7 @@ impl App {
                     }
                     _ => return Err("invalid control arguments".into()),
                 };
-                if notification == TCN_SELCHANGE {
-                    self.notify(handle, notification)
-                } else {
-                    self.command(handle, notification as u16)
-                }
+                self.command(handle, notification as u16)
             }
             ("expect-sort", [expected]) => {
                 let observed = match self.surface.active()?.report_sort(key)? {
@@ -1734,6 +1746,9 @@ impl App {
                                 || (tag == "prim-box"
                                     && (node.attr("spec-kind") == Some("info-bar")
                                         || node.attr("a11y-role") == Some("status")))))
+                        || (kind == "tabs"
+                            && tag == "ui-vstack"
+                            && node.attr("spec-kind") == Some("tabs"))
                         || (crate::scene::is_primitive_tag(tag)
                             && matches!(
                                 kind,
@@ -1752,6 +1767,11 @@ impl App {
                                     | "text-field"
                                     | "text-area"
                                     | "icon"
+                                    | "toolbar"
+                                    | "toolbar-button"
+                                    | "list-box"
+                                    | "combo-box"
+                                    | "tabs"
                             )
                             && node.attr("spec-kind") == Some(kind)))
                         && (label.is_empty()

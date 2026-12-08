@@ -94,6 +94,51 @@ pub(crate) fn spec_radio_choice_target(tree: &Tree, key: Key, wanted: &str) -> R
     Err(format!("no option has key {wanted:?}"))
 }
 
+/// Find the tab item node inside a `tabs` (`ui-vstack` with `spec-kind="tabs"`)
+/// matching `spec-choice-key == wanted`, preferring its `spec-kind="tabs-strip"`
+/// child so nested controls inside the active tab page never collide.
+pub(crate) fn spec_tabs_choice_target(tree: &Tree, key: Key, wanted: &str) -> Result<Key> {
+    let strip_root = find_tabs_strip(tree, key).unwrap_or(key);
+    let mut stack = vec![strip_root];
+    while let Some(cur) = stack.pop() {
+        if !tree.contains(cur) {
+            continue;
+        }
+        let node = tree.node(cur);
+        if cur != strip_root && matches!(node.attr("spec-kind"), Some("tabs" | "radio-group")) {
+            continue;
+        }
+        if node.attr("spec-choice-key") == Some(wanted) {
+            if node.attr("a11y-disabled") == Some("true") {
+                return Err(format!("the tab with key {wanted:?} is disabled"));
+            }
+            return Ok(cur);
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    Err(format!("no option has key {wanted:?}"))
+}
+
+fn find_tabs_strip(tree: &Tree, root: Key) -> Option<Key> {
+    let mut stack: Vec<Key> = tree.node(root).children.iter().rev().copied().collect();
+    while let Some(cur) = stack.pop() {
+        if !tree.contains(cur) {
+            continue;
+        }
+        let node = tree.node(cur);
+        if node.attr("spec-kind") == Some("tabs-strip") {
+            return Some(cur);
+        }
+        if node.attr("spec-kind") == Some("tabs") {
+            continue;
+        }
+        stack.extend(node.children.iter().rev().copied());
+    }
+    None
+}
+
 /// Find the descendant `prim-text-edit` inside a `Control::Scene` subtree
 /// (e.g. `search-box`, `text-field`, `text-area`).
 pub(crate) fn spec_scene_text_edit(tree: &Tree, key: Key) -> Option<Key> {
@@ -133,17 +178,13 @@ pub(crate) fn spec_scene_key_target(tree: &Tree, key: Key) -> Option<Key> {
 }
 
 impl Surface {
-    pub(crate) fn spec_choice(&self, key: Key, selected: &str) -> Result<(HWND, u32)> {
-        let view = self
-            .views
-            .get(&key)
-            .filter(|view| view.kind.is_choice())
-            .ok_or("select requires a choice control")?;
-        view.choices.propose(view.handle, view.kind, selected)
-    }
-
     pub(crate) fn spec_selection<'a>(&'a self, tree: &'a Tree, key: Key) -> Result<&'a str> {
-        if is_scene_node(tree, key) && tree.node(key).attr("spec-kind") == Some("radio-group") {
+        if tree.contains(key)
+            && matches!(
+                tree.node(key).attr("spec-kind"),
+                Some("radio-group" | "tabs" | "list-box" | "combo-box")
+            )
+        {
             return Ok(tree.node(key).attr("spec-selected").unwrap_or(""));
         }
         let view = self
@@ -153,10 +194,7 @@ impl Surface {
         if view.kind == Control::TreeView {
             return Ok(view.tree.selected(view.handle));
         }
-        if !view.kind.is_choice() {
-            return Err("expect-selection requires a choice control".into());
-        }
-        Ok(view.choices.selected_key(view.handle, view.kind))
+        Err("expect-selection requires a choice control".into())
     }
 
     pub(crate) fn spec_drop_point(&self, tree: &Tree, target: Option<Key>) -> Result<POINT> {
@@ -289,6 +327,13 @@ impl Surface {
         kind: &str,
         label: &str,
     ) -> bool {
+        if tree.contains(key) && tree.node(key).attr("spec-kind") == Some("tabs") {
+            let node = tree.node(key);
+            return node
+                .attr("spec-label")
+                .or_else(|| node.attr("a11y-name"))
+                .is_some_and(|name| name == label);
+        }
         if is_scene_node(tree, key) {
             let node = tree.node(key);
             if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
@@ -322,6 +367,14 @@ impl Surface {
     }
 
     pub(crate) fn spec_label(&self, tree: &Tree, key: Key, kind: &str) -> Option<String> {
+        if tree.contains(key) && tree.node(key).attr("spec-kind") == Some("tabs") {
+            let node = tree.node(key);
+            return node
+                .attr("spec-label")
+                .or_else(|| node.attr("a11y-name"))
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned);
+        }
         if is_scene_node(tree, key) {
             let node = tree.node(key);
             if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
@@ -335,10 +388,6 @@ impl Surface {
             let mut texts = Vec::new();
             collect_prim_texts(tree, key, &mut texts);
             return (!texts.is_empty()).then(|| texts.join(" "));
-        }
-        if kind == "toolbar-button" {
-            let (handle, id) = self.toolbar_command(key)?;
-            return self.toolbar(handle)?.text(handle, id);
         }
         let view = self.views.get(&key)?;
         if matches!(
@@ -499,12 +548,6 @@ impl Surface {
             collect_prim_texts(tree, key, &mut texts);
             return Ok(texts.join(" "));
         }
-        if let Some((handle, id)) = self.toolbar_command(key) {
-            return self
-                .toolbar(handle)
-                .and_then(|toolbar| toolbar.text(handle, id))
-                .ok_or("toolbar button has no caption".into());
-        }
         let view = self
             .views
             .get(&key)
@@ -516,6 +559,12 @@ impl Surface {
     }
 
     pub(crate) fn spec_disabled(&self, tree: &Tree, key: Key) -> Result<bool> {
+        if tree.contains(key) && tree.node(key).attr("spec-kind") == Some("tabs") {
+            let node = tree.node(key);
+            return Ok(
+                node.attr("a11y-disabled") == Some("true") || node.attr("enabled") == Some("false")
+            );
+        }
         if is_scene_node(tree, key) {
             let node = tree.node(key);
             if node.attr("a11y-disabled") == Some("true")
@@ -543,11 +592,6 @@ impl Surface {
     }
 
     fn spec_disabled_view(&self, key: Key) -> Result<bool> {
-        if let Some((handle, id)) = self.toolbar_command(key) {
-            return Ok(self
-                .toolbar(handle)
-                .is_none_or(|toolbar| toolbar.dispatch(handle, id).is_none()));
-        }
         let handle = self
             .spec_handle(key)
             .ok_or("locator is not a native control")?;

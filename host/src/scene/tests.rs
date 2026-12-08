@@ -19,11 +19,13 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
     TextUnit_Character, ToggleState_Indeterminate, ToggleState_Off, TreeScope_Descendants,
-    UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_EditControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsPasswordPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
     UIA_LiveSettingPropertyId, UIA_NamePropertyId, UIA_ProgressBarControlTypeId,
     UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId, UIA_SelectionItemPatternId,
-    UIA_SliderControlTypeId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_SliderControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ValuePatternId,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -781,6 +783,62 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(icon_img, "a11y-role", "image");
                 s.set_attr(icon_img, "a11y-name", "Status Icon");
 
+                // Wave 2C: TabList + Tab items (ControlType.Tab + ControlType.TabItem + ISelectionItemProvider).
+                let tab_list = NodeId(100);
+                s.create_node(tab_list, NodeKind::Box);
+                s.set_attr(tab_list, "layout-h", "36");
+                s.set_attr(tab_list, "a11y-role", "tab-list");
+                s.set_attr(tab_list, "a11y-name", "Workspace Sections");
+                let tab_files = NodeId(101);
+                s.create_node(tab_files, NodeKind::Box);
+                s.set_attr(tab_files, "layout-w", "80");
+                s.set_attr(tab_files, "layout-h", "32");
+                s.set_attr(tab_files, "a11y-role", "tab");
+                s.set_attr(tab_files, "a11y-name", "Files");
+                s.set_attr(tab_files, "a11y-selected", "true");
+                let tab_settings = NodeId(102);
+                s.create_node(tab_settings, NodeKind::Box);
+                s.set_attr(tab_settings, "layout-w", "80");
+                s.set_attr(tab_settings, "layout-h", "32");
+                s.set_attr(tab_settings, "a11y-role", "tab");
+                s.set_attr(tab_settings, "a11y-name", "Settings");
+                s.set_attr(tab_settings, "a11y-selected", "false");
+                s.set_children(tab_list, &[tab_files, tab_settings]);
+
+                // Wave 2C: ComboBox (ControlType.ComboBox).
+                let combo = NodeId(110);
+                s.create_node(combo, NodeKind::Box);
+                s.set_attr(combo, "layout-h", "32");
+                s.set_attr(combo, "a11y-role", "combo-box");
+                s.set_attr(combo, "a11y-name", "Region Picker");
+
+                // Wave 2C: ListBox + ListBoxOption (ControlType.List + ControlType.ListItem + ISelectionItemProvider).
+                let list_box = NodeId(120);
+                s.create_node(list_box, NodeKind::Box);
+                s.set_attr(list_box, "layout-h", "64");
+                s.set_attr(list_box, "a11y-role", "list-box");
+                s.set_attr(list_box, "a11y-name", "Priority List");
+                let opt_high = NodeId(121);
+                s.create_node(opt_high, NodeKind::Box);
+                s.set_attr(opt_high, "layout-h", "32");
+                s.set_attr(opt_high, "a11y-role", "list-box-option");
+                s.set_attr(opt_high, "a11y-name", "High");
+                s.set_attr(opt_high, "a11y-selected", "true");
+                let opt_low = NodeId(122);
+                s.create_node(opt_low, NodeKind::Box);
+                s.set_attr(opt_low, "layout-h", "32");
+                s.set_attr(opt_low, "a11y-role", "list-box-option");
+                s.set_attr(opt_low, "a11y-name", "Low");
+                s.set_attr(opt_low, "a11y-selected", "false");
+                s.set_children(list_box, &[opt_high, opt_low]);
+
+                // Wave 2C: Toolbar (ControlType.ToolBar).
+                let toolbar = NodeId(130);
+                s.create_node(toolbar, NodeKind::Box);
+                s.set_attr(toolbar, "layout-h", "36");
+                s.set_attr(toolbar, "a11y-role", "toolbar");
+                s.set_attr(toolbar, "a11y-name", "Document Actions");
+
                 s.set_children(
                     root,
                     &[
@@ -796,6 +854,10 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                         ro_text_area,
                         password_edit,
                         icon_img,
+                        tab_list,
+                        combo,
+                        list_box,
+                        toolbar,
                     ],
                 );
                 s.set_root(Some(root));
@@ -1092,6 +1154,105 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
             i32::try_from(&img_type).expect("Image ControlType i32"),
             UIA_ImageControlTypeId.0
         );
+
+        // 12. Role::TabList (ControlType.Tab) + Role::Tab (ControlType.TabItem + ISelectionItemProvider).
+        let tab_list_el = find_uia_by_name(&uia, &root, "Workspace Sections");
+        let tab_list_type = tab_list_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on TabList");
+        assert_eq!(
+            i32::try_from(&tab_list_type).expect("TabList ControlType i32"),
+            UIA_TabControlTypeId.0
+        );
+        let tab_files_el = find_uia_by_name(&uia, &root, "Files");
+        let tab_files_type = tab_files_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on Tab");
+        assert_eq!(
+            i32::try_from(&tab_files_type).expect("Tab ControlType i32"),
+            UIA_TabItemControlTypeId.0
+        );
+        let tab_files_sel: IUIAutomationSelectionItemPattern = tab_files_el
+            .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+            .expect("IUIAutomationSelectionItemPattern on Files Tab");
+        assert!(
+            tab_files_sel
+                .CurrentIsSelected()
+                .expect("CurrentIsSelected on Files Tab")
+                .as_bool(),
+            "expected Files Tab CurrentIsSelected == true"
+        );
+        let tab_settings_el = find_uia_by_name(&uia, &root, "Settings");
+        let tab_settings_sel: IUIAutomationSelectionItemPattern = tab_settings_el
+            .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+            .expect("IUIAutomationSelectionItemPattern on Settings Tab");
+        assert!(
+            !tab_settings_sel
+                .CurrentIsSelected()
+                .expect("CurrentIsSelected on Settings Tab")
+                .as_bool(),
+            "expected Settings Tab CurrentIsSelected == false"
+        );
+        tab_settings_sel.Select().expect("Select() on Settings Tab");
+        assert!(
+            wait_for_event(&events_log, |e| e.node == 102 && e.event == "click"),
+            "expected click from UIA Select() on Tab, got {:?}",
+            events_log.lock().ok()
+        );
+
+        // 13. Role::ComboBox -> ControlType.ComboBox.
+        let combo_el = find_uia_by_name(&uia, &root, "Region Picker");
+        let combo_type = combo_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on ComboBox");
+        assert_eq!(
+            i32::try_from(&combo_type).expect("ComboBox ControlType i32"),
+            UIA_ComboBoxControlTypeId.0
+        );
+
+        // 14. Role::ListBox (ControlType.List) + Role::ListBoxOption (ControlType.ListItem + ISelectionItemProvider).
+        let list_el = find_uia_by_name(&uia, &root, "Priority List");
+        let list_type = list_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on ListBox");
+        assert_eq!(
+            i32::try_from(&list_type).expect("ListBox ControlType i32"),
+            UIA_ListControlTypeId.0
+        );
+        let opt_low_el = find_uia_by_name(&uia, &root, "Low");
+        let opt_low_type = opt_low_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on ListBoxOption");
+        assert_eq!(
+            i32::try_from(&opt_low_type).expect("ListBoxOption ControlType i32"),
+            UIA_ListItemControlTypeId.0
+        );
+        let opt_low_sel: IUIAutomationSelectionItemPattern = opt_low_el
+            .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+            .expect("IUIAutomationSelectionItemPattern on ListBoxOption");
+        assert!(
+            !opt_low_sel
+                .CurrentIsSelected()
+                .expect("CurrentIsSelected on Low option")
+                .as_bool(),
+            "expected Low ListBoxOption CurrentIsSelected == false"
+        );
+        opt_low_sel.Select().expect("Select() on Low ListBoxOption");
+        assert!(
+            wait_for_event(&events_log, |e| e.node == 122 && e.event == "click"),
+            "expected click from UIA Select() on ListBoxOption, got {:?}",
+            events_log.lock().ok()
+        );
+
+        // 15. Role::Toolbar -> ControlType.ToolBar.
+        let toolbar_el = find_uia_by_name(&uia, &root, "Document Actions");
+        let toolbar_type = toolbar_el
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("GetCurrentPropertyValue(ControlType) on Toolbar");
+        assert_eq!(
+            i32::try_from(&toolbar_type).expect("Toolbar ControlType i32"),
+            UIA_ToolBarControlTypeId.0
+        );
     });
 
     // Always close the test window and join the UI thread cleanly.
@@ -1171,4 +1332,250 @@ fn direct_composition_and_capture_hook_bypass_wm_print() {
         drop(handle);
         DestroyWindow(hwnd);
     }
+}
+
+#[test]
+fn scene_popup_rect_clamps_and_flips_within_work_area() {
+    use super::popup::compute_popup_rect;
+    use windows_sys::Win32::Foundation::RECT;
+
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 720,
+    };
+
+    // Fits comfortably below anchor.
+    let anchor = RECT {
+        left: 100,
+        top: 200,
+        right: 300,
+        bottom: 232,
+    };
+    let placed = compute_popup_rect(anchor, work, 200, 180, 2);
+    assert_eq!(placed.x, 100);
+    assert_eq!(placed.y, 234);
+    assert_eq!(placed.width, 200);
+    assert_eq!(placed.height, 180);
+
+    // Near bottom edge: flips cleanly above the anchor.
+    let bottom_anchor = RECT {
+        left: 100,
+        top: 660,
+        right: 300,
+        bottom: 692,
+    };
+    let flipped = compute_popup_rect(bottom_anchor, work, 200, 180, 2);
+    assert_eq!(flipped.y, 660 - 2 - 180);
+    assert_eq!(flipped.height, 180);
+
+    // Near right edge: clamps horizontally inside the work area.
+    let right_anchor = RECT {
+        left: 1180,
+        top: 100,
+        right: 1260,
+        bottom: 132,
+    };
+    let clamped = compute_popup_rect(right_anchor, work, 240, 150, 2);
+    assert_eq!(clamped.x, 1280 - 240);
+    assert_eq!(clamped.width, 240);
+}
+
+#[test]
+fn scene_popup_opens_renders_and_dismisses_on_escape() {
+    use super::popup::{DismissReason, PopupConfig, ScenePopup};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    // SAFETY: Temporary top-level owner window and popup window on this UI thread.
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(uia_test_wndproc),
+            hInstance: instance,
+            lpszClassName: UIA_TEST_CLASS,
+            ..WNDCLASSEXW::default()
+        };
+        let _ = RegisterClassExW(&wc);
+        let owner = CreateWindowExW(
+            0,
+            UIA_TEST_CLASS,
+            w!("ScenePopup Owner"),
+            WS_OVERLAPPEDWINDOW,
+            80,
+            80,
+            320,
+            240,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        assert!(!owner.is_null());
+
+        let dismissed = Rc::new(Cell::new(None));
+        let dismissed_cb = Rc::clone(&dismissed);
+        let popup = ScenePopup::new(
+            PopupConfig {
+                owner,
+                anchor_screen_rect: RECT {
+                    left: 100,
+                    top: 120,
+                    right: 280,
+                    bottom: 152,
+                },
+                desired_width_px: 180,
+                desired_height_px: 120,
+                gap_px: 2,
+                title: "Options Popup".to_owned(),
+                focusable: false,
+                dark_mode: false,
+                transient_backdrop: true,
+                allow_dcomp: true,
+            },
+            None,
+            Some(Box::new(move |reason| {
+                dismissed_cb.set(Some(reason));
+            })),
+        )
+        .expect("ScenePopup::new");
+
+        {
+            let mut host = popup.scene_handle().borrow_mut();
+            let s = host.scene_mut();
+            s.create_node(NodeId(1), NodeKind::Box);
+            s.set_attr(NodeId(1), "layout-w", "100%");
+            s.set_attr(NodeId(1), "layout-h", "100%");
+            s.set_attr(NodeId(1), "fill", "#224466FF");
+            s.set_root(Some(NodeId(1)));
+        }
+        popup.show().expect("ScenePopup::show");
+
+        let (w, h, bgra) = crate::capture::print_window(popup.hwnd()).expect("popup capture");
+        assert!(w >= 180 && h >= 120);
+        let center = ((h as usize / 2) * (w as usize) + (w as usize / 2)) * 4;
+        assert_eq!(&bgra[center..center + 4], &[0x66, 0x44, 0x22, 0xFF]);
+
+        SendMessageW(popup.hwnd(), WM_KEYDOWN, usize::from(VK_ESCAPE), 1);
+        assert_eq!(dismissed.get(), Some(DismissReason::Escape));
+
+        drop(popup);
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn choice_wire_projection_handles_theme_child_validation_and_large_combo() {
+    use crate::wire::Tree;
+    use crate::wire_builder::Commands;
+
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_END};
+
+    let mut host = SceneHost::new(null_mut(), false, "Choice Test");
+
+    // 1. ComboBox with `choice-theme` reactive child and 1,000 `ui-choice` options:
+    //    must ignore `choice-theme` during option validation, pick up live palette attrs,
+    //    and keep closed scene node count O(1).
+    let mut tree = Tree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("combo-box"))
+        .attr(1, "a11y-role", Some("combo-box"))
+        .attr(1, "a11y-name", Some("Carrier"))
+        .attr(1, "spec-selected", Some("k500"))
+        .attr(1, "choice-bg", Some("#FFFFFFFF"))
+        .element(2, 1, 0, "prim-box")
+        .attr(2, "spec-kind", Some("choice-theme"))
+        .attr(2, "layout-w", Some("0"))
+        .attr(2, "layout-h", Some("0"))
+        .attr(2, "choice-bg", Some("#2B2B2BFF"))
+        .attr(2, "choice-text", Some("#F5F5F5FF"));
+    for i in 0..1000u32 {
+        let id = 100 + i;
+        c.element(id, 1, 0, "ui-choice")
+            .attr(id, "key", Some(&format!("k{i}")))
+            .attr(id, "label", Some(&format!("Option {i}")));
+    }
+    c.apply(&mut tree).expect("apply 1000-option combo");
+    let root_key = tree.key(1).unwrap();
+    host.sync_wire_tree(&tree, root_key)
+        .expect("sync 1000-option combo");
+    assert!(
+        host.scene().node_count() <= 10,
+        "closed 1,000-option combo-box must stay O(1) in Scene nodes, got {}",
+        host.scene().node_count()
+    );
+    // Keyboard ArrowDown on the focused combo-box advances selection from k500 -> k501.
+    let _ = host.focus_node_or_first(NodeId(1));
+    host.handle_message(WM_KEYDOWN, usize::from(VK_DOWN), 1);
+    let events = host.drain_wire_events();
+    assert_eq!(
+        events,
+        vec![SceneWireEvent {
+            node: 1,
+            event: "select",
+            payload: "k501".to_owned(),
+        }]
+    );
+
+    // 2. Duplicate option key is rejected cleanly.
+    let mut dup_tree = Tree::new();
+    let mut dup = Commands::new();
+    dup.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("list-box"))
+        .element(2, 1, 0, "ui-choice")
+        .attr(2, "key", Some("dup"))
+        .attr(2, "label", Some("First"))
+        .element(3, 1, 0, "ui-choice")
+        .attr(3, "key", Some("dup"))
+        .attr(3, "label", Some("Second"));
+    dup.apply(&mut dup_tree).unwrap();
+    let dup_err = match host.sync_wire_tree(&dup_tree, dup_tree.key(1).unwrap()) {
+        Ok(_) => panic!("duplicate key must error"),
+        Err(err) => err,
+    };
+    assert!(dup_err.contains("duplicate"), "unexpected error: {dup_err}");
+
+    // 3. ListBox with `choice-theme` child: keyboard End emits `"select"`.
+    let mut list_host = SceneHost::new(null_mut(), false, "ListBox Test");
+    let mut list_tree = Tree::new();
+    let mut lc = Commands::new();
+    lc.element(10, 0, 0, "prim-box")
+        .attr(10, "spec-kind", Some("list-box"))
+        .attr(10, "a11y-role", Some("list-box"))
+        .attr(10, "a11y-name", Some("Fruits"))
+        .attr(10, "spec-selected", Some("apple"))
+        .attr(10, "visible-rows", Some("3"))
+        .element(11, 10, 0, "prim-box")
+        .attr(11, "spec-kind", Some("choice-theme"))
+        .attr(11, "choice-accent", Some("#0078D4FF"))
+        .element(12, 10, 0, "ui-choice")
+        .attr(12, "key", Some("apple"))
+        .attr(12, "label", Some("Apple"))
+        .element(13, 10, 0, "ui-choice")
+        .attr(13, "key", Some("banana"))
+        .attr(13, "label", Some("Banana"))
+        .element(14, 10, 0, "ui-choice")
+        .attr(14, "key", Some("cherry"))
+        .attr(14, "label", Some("Cherry"));
+    lc.apply(&mut list_tree).unwrap();
+    let list_key = list_tree.key(10).unwrap();
+    list_host
+        .sync_wire_tree(&list_tree, list_key)
+        .expect("sync list-box");
+    let _ = list_host.focus_node_or_first(NodeId(list_key as u64));
+    list_host.handle_message(WM_KEYDOWN, usize::from(VK_END), 1);
+    assert_eq!(
+        list_host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: list_key,
+            event: "select",
+            payload: "cherry".to_owned(),
+        }]
+    );
 }

@@ -103,7 +103,6 @@ impl BatchState {
 pub(super) enum PostTurn {
     #[default]
     None,
-    RestoreControlled(Key),
     RestoreTree {
         key: Key,
         branch: Option<String>,

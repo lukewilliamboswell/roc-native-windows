@@ -647,16 +647,15 @@ fn tab_switch_paints_like_a_fresh_repaint() {
 fn tab_switch(pixels: bool) {
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack")
-            .element(TABS, STACK, 0, "ui-tabs")
-            .attr(TABS, "label", Some("Sections"))
-            .attr(TABS, "selected", Some("t0"));
-        for tab in 0..2 {
-            let choice = TABS + 1 + tab;
-            c.element(choice, TABS, 0, "ui-choice")
-                .attr(choice, "key", Some(&format!("t{tab}")))
-                .attr(choice, "label", Some(&format!("Tab {tab}")));
-        }
-        c.element(TAB_PANEL, TABS, 0, "ui-tab-panel");
+            .element(TABS, STACK, 0, "ui-vstack")
+            .attr(TABS, "spec-kind", Some("tabs"))
+            .attr(TABS, "spec-label", Some("Sections"))
+            .attr(TABS, "spec-selected", Some("t0"))
+            .element(TABS + 1, TABS, 0, "prim-box")
+            .attr(TABS + 1, "spec-kind", Some("tabs-strip"))
+            .attr(TABS + 1, "a11y-role", Some("tab-list"))
+            .attr(TABS + 1, "a11y-name", Some("Sections"))
+            .element(TAB_PANEL, TABS, 0, "ui-vstack");
         tab_content(c, 0);
         buttons(c);
     });
@@ -669,7 +668,7 @@ fn tab_switch(pixels: bool) {
     let window = host.window() as usize;
     for (from, to) in [(0, 1), (1, 0), (0, 1)] {
         let work = timed(&mut host, &format!("tab switch {from} to {to}"), |c| {
-            c.attr(TABS, "selected", Some(&format!("t{to}")))
+            c.attr(TABS, "spec-selected", Some(&format!("t{to}")))
                 .remove(tab_page(from));
             tab_content(c, to);
         });
@@ -689,13 +688,6 @@ fn tab_switch(pixels: bool) {
         assert!(
             !host.touched(Op::SetRedraw).contains(&window),
             "tab switch must never send WM_SETREDRAW to the top-level window: {work}"
-        );
-        let tabs = host.handle(TABS) as usize;
-        assert!(
-            host.touched(Op::Invalidate)
-                .iter()
-                .all(|&hwnd| hwnd == tabs),
-            "only the tab strip is invalidated: {work}"
         );
         if pixels {
             assert_painted(&host);
@@ -765,16 +757,14 @@ fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
 
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack")
-            .element(TABS, STACK, 0, "ui-tabs")
-            .attr(TABS, "label", Some("Workbench"))
-            .attr(TABS, "selected", Some("t1"));
-        for tab in 0..2 {
-            let choice = TABS + 1 + tab;
-            c.element(choice, TABS, 0, "ui-choice")
-                .attr(choice, "key", Some(&format!("t{tab}")))
-                .attr(choice, "label", Some(&format!("Tab {tab}")));
-        }
-        c.element(TAB_PANEL, TABS, 0, "ui-tab-panel");
+            .element(TABS, STACK, 0, "ui-vstack")
+            .attr(TABS, "spec-kind", Some("tabs"))
+            .attr(TABS, "spec-label", Some("Workbench"))
+            .attr(TABS, "spec-selected", Some("t1"))
+            .element(TABS + 1, TABS, 0, "prim-box")
+            .attr(TABS + 1, "spec-kind", Some("tabs-strip"))
+            .attr(TABS + 1, "a11y-role", Some("tab-list"))
+            .element(TAB_PANEL, TABS, 0, "ui-vstack");
         build_heavy_page(c, 1);
         buttons(c);
     });
@@ -795,7 +785,7 @@ fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
             &mut host,
             &format!("heavy tab switch {from} to {to}"),
             |c| {
-                c.attr(TABS, "selected", Some(&format!("t{to}")))
+                c.attr(TABS, "spec-selected", Some(&format!("t{to}")))
                     .remove(tab_page(from));
                 build_heavy_page(c, to);
             },

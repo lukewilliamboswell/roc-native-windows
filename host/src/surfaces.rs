@@ -195,11 +195,17 @@ impl CachedPlan {
 /// tree items, or options (never nested windows, dialogs, or independently
 /// mounted views). Skipping them during window planning avoids thousands of
 /// redundant plan visits and `scopes` entries on large tables.
-fn is_data_collection(tag: &str) -> bool {
-    matches!(
-        tag,
-        "ui-list-view" | "ui-data-grid" | "ui-tree-view" | "ui-combo-box" | "ui-list-box"
-    )
+fn is_data_collection(node: &crate::wire::Node) -> bool {
+    match &node.kind {
+        Kind::Element(tag) => {
+            matches!(
+                tag.as_str(),
+                "ui-list-view" | "ui-data-grid" | "ui-tree-view"
+            ) || (tag == "prim-box"
+                && matches!(node.attr("spec-kind"), Some("combo-box" | "list-box")))
+        }
+        _ => false,
+    }
 }
 
 /// Resolve the window scope that owns `key`: direct lookup in `scopes`, or
@@ -212,9 +218,7 @@ pub(crate) fn scope_of(tree: &Tree, scopes: &BTreeMap<Key, Key>, key: Key) -> Op
     }
     let mut at = tree.parent(key)?;
     loop {
-        if let Kind::Element(tag) = &tree.node(at).kind
-            && is_data_collection(tag)
-        {
+        if is_data_collection(tree.node(at)) {
             return scopes.get(&at).copied();
         }
         at = tree.parent(at)?;
@@ -247,7 +251,7 @@ fn rescope(
                     .iter()
                     .any(|declaration| declaration.id == key && declaration.owner == Some(owner));
             }
-            tag if is_data_collection(tag) => {
+            _ if is_data_collection(node) => {
                 scopes.insert(key, owner);
                 return true;
             }
@@ -474,7 +478,7 @@ impl WindowPlan {
             _ => {}
         }
         self.scopes.insert(key, owner);
-        if matches!(&node.kind, Kind::Element(tag) if is_data_collection(tag)) {
+        if is_data_collection(node) {
             return Ok(());
         }
         for &child in &node.children {

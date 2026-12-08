@@ -19,7 +19,6 @@ pub(crate) const DURATION_MS: u64 = 120;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Value {
-    Span(f32, f32),
     Color(COLORREF),
 }
 
@@ -51,11 +50,7 @@ impl Track {
         }
         let progress = ease_out_cubic(elapsed as f32 / DURATION_MS as f32);
         let value = match (self.from, self.to) {
-            (Value::Span(al, ar), Value::Span(bl, br)) => {
-                Value::Span(al + (bl - al) * progress, ar + (br - ar) * progress)
-            }
             (Value::Color(a), Value::Color(b)) => Value::Color(mix_color(a, b, progress)),
-            (_, target) => target,
         };
         (value, true)
     }
@@ -119,20 +114,10 @@ pub(crate) fn enabled(high_contrast: bool) -> bool {
     result
 }
 
-/// Animate a horizontal span `(left, right)` (e.g., underline tab indicator).
-pub(crate) fn span(hwnd: HWND, left: f32, right: f32, high_contrast: bool) -> (f32, f32) {
-    match step(hwnd, Value::Span(left, right), high_contrast) {
-        Value::Span(l, r) => (l, r),
-        _ => (left, right),
-    }
-}
-
 /// Animate a `COLORREF` fill blend (e.g., Fluent push button hover/pressed).
 pub(crate) fn color(hwnd: HWND, target: COLORREF, high_contrast: bool) -> COLORREF {
-    match step(hwnd, Value::Color(target), high_contrast) {
-        Value::Color(c) => c,
-        _ => target,
-    }
+    let Value::Color(c) = step(hwnd, Value::Color(target), high_contrast);
+    c
 }
 
 fn step(hwnd: HWND, target: Value, high_contrast: bool) -> Value {

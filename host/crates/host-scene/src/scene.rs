@@ -2206,20 +2206,32 @@ impl Scene {
         let Some(scroll_id) = self.find_ancestor(hit, |n| n.kind == NodeKind::Scroll) else {
             return;
         };
+        let Some((cur_x, cur_y)) = self.nodes.get(&scroll_id).map(|n| (n.scroll_x, n.scroll_y))
+        else {
+            return;
+        };
+        self.set_scroll_offset(scroll_id, cur_x + delta_x, cur_y + delta_y);
+    }
+
+    /// Set the scroll offset of a `NodeKind::Scroll` node, clamping to its content bounds.
+    pub fn set_scroll_offset(&mut self, scroll_id: NodeId, target_x: f32, target_y: f32) {
         let Some(node) = self.nodes.get_mut(&scroll_id) else {
             return;
         };
+        if node.kind != NodeKind::Scroll {
+            return;
+        }
         let view_w = node.abs_rect.width() as f32;
         let view_h = node.abs_rect.height() as f32;
         let max_x = (node.content_w - view_w).max(0.0);
         let max_y = (node.content_h - view_h).max(0.0);
 
         let next_x = match node.scroll_props.axis {
-            ScrollAxis::X | ScrollAxis::Both => (node.scroll_x + delta_x).clamp(0.0, max_x),
+            ScrollAxis::X | ScrollAxis::Both => target_x.clamp(0.0, max_x),
             ScrollAxis::Y => node.scroll_x,
         };
         let next_y = match node.scroll_props.axis {
-            ScrollAxis::Y | ScrollAxis::Both => (node.scroll_y + delta_y).clamp(0.0, max_y),
+            ScrollAxis::Y | ScrollAxis::Both => target_y.clamp(0.0, max_y),
             ScrollAxis::X => node.scroll_y,
         };
 

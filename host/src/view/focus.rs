@@ -213,12 +213,6 @@ impl Surface {
         // SAFETY: Read this thread's active child, including composite descendants.
         let handle = unsafe { GetFocus() };
         let key = self.focus_key(handle)?;
-        let mut owners = Vec::new();
-        let mut owner = self.views[&key].tab_owner;
-        while let Some(key) = owner {
-            owners.push(key);
-            owner = self.views[&key].tab_owner;
-        }
         let order: Vec<_> = self
             .tab_order()
             .into_iter()
@@ -242,7 +236,6 @@ impl Surface {
             handle,
             was_in_view,
             key,
-            owners,
             nearby,
         })
     }
@@ -264,9 +257,8 @@ impl Surface {
                 }
             }
             focus
-                .owners
+                .nearby
                 .into_iter()
-                .chain(focus.nearby)
                 .find_map(|key| by_key.get(&key).copied())
                 .or_else(|| order.first().copied())
                 .unwrap_or(self.window)
@@ -335,18 +327,17 @@ pub(super) struct FocusSnapshot {
     handle: HWND,
     pub(super) was_in_view: bool,
     key: Key,
-    owners: Vec<Key>,
     nearby: Vec<Key>,
 }
 
 /// Sort `targets` into tree preorder in O(sum of touched parents' children + K * depth * log K)
 /// by indexing each touched parent's children once instead of scanning child lists per target.
-pub(super) fn sort_by_preorder(tree: &Tree, targets: &mut [(Key, Option<Key>)]) {
+pub(super) fn sort_by_preorder(tree: &Tree, targets: &mut [Key]) {
     if targets.len() <= 1 {
         return;
     }
     let mut positions: HashMap<Key, HashMap<Key, usize>> = HashMap::new();
-    for &(key, _) in targets.iter() {
+    for &key in targets.iter() {
         let mut at = key;
         while let Some(parent) = tree.parent(at) {
             positions.entry(parent).or_insert_with(|| {
@@ -360,7 +351,7 @@ pub(super) fn sort_by_preorder(tree: &Tree, targets: &mut [(Key, Option<Key>)]) 
             at = parent;
         }
     }
-    targets.sort_by_cached_key(|&(key, _)| {
+    targets.sort_by_cached_key(|&key| {
         let mut path = Vec::new();
         let mut at = key;
         while let Some(parent) = tree.parent(at) {

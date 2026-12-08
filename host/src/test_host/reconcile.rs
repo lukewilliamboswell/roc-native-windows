@@ -823,23 +823,6 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
             .element(16, 3, 0, "ui-date-picker")
             .attr(16, "label", Some("Date"))
             .attr(16, "value", Some("2026-01-15"))
-            .element(18, 3, 0, "ui-list-box")
-            .attr(18, "label", Some("List"))
-            .attr(18, "selected", Some("k1"))
-            .element(19, 18, 0, "ui-choice")
-            .attr(19, "key", Some("k1"))
-            .attr(19, "label", Some("One"))
-            .element(20, 3, 0, "ui-combo-box")
-            .attr(20, "label", Some("Combo"))
-            .attr(20, "selected", Some("c1"))
-            .element(21, 20, 0, "ui-choice")
-            .attr(21, "key", Some("c1"))
-            .attr(21, "label", Some("Alpha"))
-            .element(24, 3, 0, "ui-toolbar")
-            .attr(24, "label", Some("Actions"))
-            .element(25, 24, 0, "ui-toolbar-button")
-            .attr(25, "command-key", Some("run"))
-            .text(26, 25, 0, "Run")
             .element(30, 3, 0, "ui-text")
             .text(31, 30, 0, "Body text")
             .element(32, 3, 0, "ui-text")
@@ -868,7 +851,7 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
         c.attr(WINDOW, "appearance", Some(packaged));
     });
 
-    for id in [10, 12, 14, 16, 18, 20, 24, 30, 32] {
+    for id in [10, 12, 14, 16, 30, 32] {
         assert_eq!(
             face_of(host.handle(id)),
             "IBM Plex Sans",
@@ -923,14 +906,6 @@ fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() 
 
     let build = |c: &mut Commands, visibility: &str| {
         c.element(3, CONTENT, 0, "ui-vstack")
-            .element(10, 3, 0, "ui-tabs")
-            .attr(10, "label", Some("Workspace tabs"))
-            .attr(10, "label-visibility", Some(visibility))
-            .attr(10, "selected", Some("t0"))
-            .element(11, 10, 0, "ui-choice")
-            .attr(11, "key", Some("t0"))
-            .attr(11, "label", Some("Home"))
-            .element(12, 10, 0, "ui-tab-panel")
             .element(20, 3, 0, "ui-list-view")
             .attr(20, "label", Some("Recent files"))
             .attr(20, "label-visibility", Some(visibility))
@@ -960,7 +935,7 @@ fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() 
     let visible = TestHost::mount(LIGHT, |c| build(c, "visible"));
     let mut incremental = TestHost::mount(LIGHT, |c| build(c, "visible"));
     incremental.apply(|c| {
-        for id in [10, 20, 30, 40, 50] {
+        for id in [20, 30, 40, 50] {
             c.attr(id, "label-visibility", Some("accessible-only"));
         }
     });
@@ -969,7 +944,6 @@ fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() 
     // Every separate-label control reserves zero label height when accessible-only,
     // while keeping spec_label (and UIA NativeName annotation) intact.
     for (id, kind, expected) in [
-        (10, "tabs", "Workspace tabs"),
         (20, "list-view", "Recent files"),
         (30, "tree-view", "Project tree"),
         (40, "data-grid", "Metrics grid"),
@@ -1033,7 +1007,7 @@ fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() 
 
     // Toggling back accessible-only -> visible matches a fresh visible mount identically.
     incremental.apply(|c| {
-        for id in [10, 20, 30, 40, 50] {
+        for id in [20, 30, 40, 50] {
             c.attr(id, "label-visibility", Some("visible"));
         }
     });
@@ -1170,9 +1144,8 @@ fn status_bar_update_defers_painting_out_of_sync() {
     work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 0)]);
 }
 
-// Mounting a new ComboBox with >8 options suppresses per-item redraw during
-// insertion (one off/on pair, resumed after arrange) and never paints inside
-// the sync.
+// Mounting a Scene ComboBox with many options syncs O(N) option metadata with
+// zero synchronous WM_PAINT or WM_SETREDRAW calls inside the sync.
 #[test]
 fn mounting_large_combo_box_does_not_paint_inside_sync() {
     let mut host = TestHost::mount(LIGHT, |c| {
@@ -1181,8 +1154,10 @@ fn mounting_large_combo_box_does_not_paint_inside_sync() {
     host.show();
     host.repaint();
     let work = host.apply(|c| {
-        c.element(20, 10, 0, "ui-combo-box")
-            .attr(20, "label", Some("Carrier"));
+        c.element(20, 10, 0, "prim-box")
+            .attr(20, "spec-kind", Some("combo-box"))
+            .attr(20, "a11y-role", Some("combo-box"))
+            .attr(20, "a11y-name", Some("Carrier"));
         for i in 0..20u32 {
             let opt = 100 + i;
             c.element(opt, 20, 0, "ui-choice")
@@ -1190,7 +1165,7 @@ fn mounting_large_combo_box_does_not_paint_inside_sync() {
                 .attr(opt, "label", Some(&format!("Carrier {i}")));
         }
     });
-    work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 2)]);
+    work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 0)]);
 }
 
 // perf: mounting styled texts, icons, and non-text custom-painted controls

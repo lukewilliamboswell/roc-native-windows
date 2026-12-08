@@ -5,8 +5,6 @@
 pub(crate) mod collection;
 
 #[cfg(windows)]
-pub(crate) mod choice;
-#[cfg(windows)]
 pub(crate) mod command_icon;
 #[cfg(windows)]
 pub(crate) mod grid;
@@ -22,8 +20,6 @@ pub(crate) mod progress;
 pub(crate) mod scroll_view;
 #[cfg(windows)]
 pub(crate) mod split_pane;
-#[cfg(any(test, windows))]
-pub(crate) mod toolbar;
 #[cfg(windows)]
 pub(crate) mod tooltip;
 #[cfg(any(test, windows))]

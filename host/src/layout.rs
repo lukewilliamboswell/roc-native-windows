@@ -66,14 +66,8 @@ pub(crate) trait Measure {
     fn wrap_height(&mut self, id: TextId, font: Font, text: &str, width: i32) -> i32;
     /// The font's line height.
     fn line_height(&mut self, font: Font) -> i32;
-    /// The page rectangle `(left, top, right)` a tab control of this size
-    /// leaves for its page.
-    fn tab_page(&mut self, key: Key, width: i32, height: i32) -> (i32, i32, i32);
-    /// A list box's row height, if it reports a positive one.
-    fn list_row_height(&mut self, key: Key) -> Option<i32>;
     /// A tree view's row height.
     fn tree_row_height(&mut self, key: Key) -> i32;
-    fn toolbar_height(&mut self, key: Key, width: i32, dpi: u32) -> i32;
     /// A list or grid report's height showing `rows` rows.
     fn report_height(&mut self, key: Key, rows: i32, dpi: u32) -> i32;
     /// Width of a vertical scrollbar at `dpi`.
@@ -295,19 +289,14 @@ pub(crate) enum Natural {
     },
     /// A dropdown menu button with trailing chevron.
     MenuButton,
-    /// Edits, combo boxes and civil pickers fill the width.
+    /// Edits and civil pickers fill the width.
     Field,
-    ListBox {
-        rows: i32,
-        height: HeightSpec,
-    },
     /// Embedded composable UI scene (`prim-*`), with optional width/height fill or fixed DIP override.
     Scene {
         width: Option<i32>,
         height: i32,
         height_spec: HeightSpec,
     },
-    Toolbar,
     Report {
         rows: i32,
         height: HeightSpec,
@@ -321,7 +310,7 @@ pub(crate) enum Natural {
         width: Option<i32>,
         height: i32,
     },
-    /// A container with nothing to contain, such as tabs without a page.
+    /// A container with nothing to contain.
     Container,
 }
 
@@ -329,10 +318,7 @@ impl Natural {
     pub(crate) const fn is_height_fill(self) -> bool {
         matches!(
             self,
-            Self::ListBox {
-                height: HeightSpec::Fill,
-                ..
-            } | Self::Scene {
+            Self::Scene {
                 height_spec: HeightSpec::Fill,
                 ..
             } | Self::Report {
@@ -461,12 +447,6 @@ pub(crate) enum Item<'a> {
         borderless: bool,
         show_label: bool,
         children: &'a [Key],
-    },
-    /// A tab strip above its page.
-    Tabs {
-        font: Font,
-        label: Option<Cow<'a, str>>,
-        panel: Key,
     },
     Leaf(Leaf<'a>),
     /// A row (`ui-hstack`) or column of children. Numbers are in DIPs;
@@ -741,10 +721,6 @@ impl Memo {
                     self.collect(source, child, out);
                 }
                 out.extend(own);
-            }
-            Item::Tabs { panel, .. } => {
-                out.extend(own);
-                self.collect(source, panel, out);
             }
             Item::Stack { children, .. }
             | Item::Wrap { children, .. }
@@ -1094,7 +1070,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             } => 1,
             Item::SplitPane { .. } => 0,
             Item::Leaf(leaf) => u32::from(leaf.natural.is_height_fill()),
-            Item::Tabs { panel, .. } => u32::from(self.vflex_weight(panel) > 0),
             Item::DropTarget { children, .. } => {
                 u32::from(children.iter().any(|&c| self.vflex_weight(c) > 0))
             }
@@ -1319,7 +1294,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             Item::Panel { child, .. }
             | Item::ScrollView { child, .. }
             | Item::Flex { child, .. } => [*child, None],
-            Item::Tabs { panel, .. } => [Some(*panel), None],
             Item::SplitPane {
                 primary, secondary, ..
             } => [*primary, *secondary],
@@ -1901,62 +1875,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                         height_rigid,
                     },
                     none,
-                    own,
-                )
-            }
-            Item::Tabs { font, label, panel } => {
-                let (font, panel) = (*font, *panel);
-                let (left, top, right) = self.measure.tab_page(key, max_width, self.dip(256));
-                let label_height = self.label_height(key, font, label.as_deref(), max_width);
-                let header = top.max(self.measure.line_height(font) + self.dip(5));
-                let inset = self.dip(8);
-                let own = out.as_deref_mut().map(|out| {
-                    let placement = Placement {
-                        key,
-                        x,
-                        y,
-                        width: max_width,
-                        height: label_height + header,
-                        label_height,
-                        detail_height: 0,
-                        chooser_width: 0,
-                        chooser_height: 0,
-                        content_width: 0,
-                        content_height: 0,
-                    };
-                    self.emit(key, placement, force, out)
-                });
-                let page_width = (right - left - inset * 2).max(1);
-                let page_avail_h = if self.vflex_weight(panel) > 0 {
-                    avail_height.map(|ah| (ah - label_height - header - inset * 2).max(0))
-                } else {
-                    None
-                };
-                let link = Link {
-                    parent: Some(key),
-                    index: 0,
-                };
-                let page = self.child(
-                    panel,
-                    link,
-                    page_width,
-                    x + left + inset,
-                    y + label_height + header + inset,
-                    Stretch::default(),
-                    page_avail_h,
-                    &mut out,
-                );
-                (
-                    Size {
-                        width: max_width,
-                        height: label_height + header + page.height + inset * 2,
-                        rigid: false,
-                        height_rigid: page.height_rigid && page_avail_h.is_none(),
-                    },
-                    Parts {
-                        label_height,
-                        ..none
-                    },
                     own,
                 )
             }
@@ -3363,26 +3281,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 true,
             ),
             Natural::Field => (max_width, single_line(m), false),
-            Natural::ListBox { rows, height } => {
-                let h = match height {
-                    HeightSpec::Auto => {
-                        let row_height = m.list_row_height(key).unwrap_or(dip(20));
-                        rows.clamp(1, 20) * row_height + dip(4)
-                    }
-                    HeightSpec::Fixed(h) => dip(h.clamp(0, 4096)).max(1),
-                    HeightSpec::Fill => {
-                        height_rigid = false;
-                        match avail_height {
-                            Some(ah) => ah.max(dip(44)),
-                            None => {
-                                let row_height = m.list_row_height(key).unwrap_or(dip(20));
-                                rows.clamp(1, 20) * row_height + dip(4)
-                            }
-                        }
-                    }
-                };
-                (max_width, h, false)
-            }
             Natural::Scene {
                 width,
                 height,
@@ -3405,7 +3303,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 };
                 (w, h, w_rigid)
             }
-            Natural::Toolbar => (max_width, m.toolbar_height(key, max_width, dpi), false),
             Natural::Report { rows, height } => {
                 let h = match height {
                     HeightSpec::Auto => m.report_height(key, rows, dpi) + detail_height,
@@ -3768,20 +3665,8 @@ impl<M: Measure> Measure for Cached<'_, M> {
         height
     }
 
-    fn tab_page(&mut self, key: Key, width: i32, height: i32) -> (i32, i32, i32) {
-        self.inner.tab_page(key, width, height)
-    }
-
-    fn list_row_height(&mut self, key: Key) -> Option<i32> {
-        self.inner.list_row_height(key)
-    }
-
     fn tree_row_height(&mut self, key: Key) -> i32 {
         self.inner.tree_row_height(key)
-    }
-
-    fn toolbar_height(&mut self, key: Key, width: i32, dpi: u32) -> i32 {
-        self.inner.toolbar_height(key, width, dpi)
     }
 
     fn report_height(&mut self, key: Key, rows: i32, dpi: u32) -> i32 {

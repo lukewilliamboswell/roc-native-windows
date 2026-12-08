@@ -43,8 +43,6 @@ const LEAVES: &[&str] = &[
     "ui-status-text",
     "ui-file-button",
     "prim-box",
-    "ui-combo-box",
-    "ui-list-box",
     "ui-list-view",
     "ui-tree-view",
     "ui-image",
@@ -141,8 +139,6 @@ impl Gen {
         let container = depth < 3 && self.rng.chance(30);
         let tag = if container {
             *self.rng.pick(CONTAINERS)
-        } else if depth < 2 && self.rng.chance(5) {
-            "ui-tabs"
         } else {
             *self.rng.pick(LEAVES)
         };
@@ -249,40 +245,9 @@ impl Gen {
                     }),
                 ));
             }
-            "ui-combo-box" | "ui-list-box" | "ui-tabs" => {
-                for index in 0..1 + self.rng.below(3) {
-                    let id = self.id();
-                    shape
-                        .children
-                        .push((id, Child::Element(self.choice(index))));
-                }
-                shape.attrs.push(("selected", "k0".into()));
-                if tag == "ui-tabs" {
-                    let page = Shape {
-                        tag: "ui-tab-panel",
-                        attrs: Vec::new(),
-                        children: (0..self.rng.below(3))
-                            .map(|_| {
-                                let id = self.id();
-                                (id, Child::Element(self.shape(depth + 1)))
-                            })
-                            .collect(),
-                    };
-                    let id = self.id();
-                    shape.children.push((id, Child::Element(page)));
-                }
-            }
             _ => {}
         }
         shape
-    }
-
-    fn choice(&mut self, index: u64) -> Shape {
-        Shape {
-            tag: "ui-choice",
-            attrs: vec![("key", format!("k{index}")), ("label", self.word())],
-            children: Vec::new(),
-        }
     }
 
     /// An attribute this tag reads, with a valid value or none.
@@ -325,11 +290,6 @@ impl Gen {
             ("ui-file-button", 0) => ("emphasis", pick(rng, &["", "accent", "subtle"])),
             ("prim-box", 0) => ("a11y-name", Some(self.word())),
             ("prim-box", 1) => ("a11y-disabled", flag(rng)),
-            ("ui-combo-box" | "ui-list-box", 1) => ("label", Some(self.word())),
-            ("ui-combo-box" | "ui-list-box" | "ui-tabs", 0) => {
-                ("selected", pick(rng, &["k0", "k1", "k2"]))
-            }
-            ("ui-choice", 0 | 1) => ("label", Some(self.word())),
             ("ui-tree-node", 0) => ("expanded", flag(rng)),
             ("ui-tree-node", 1) => ("label", Some(self.word())),
             ("ui-tree-view", 0) => ("selected", pick(rng, &["", "b0", "l0"])),
@@ -375,7 +335,7 @@ fn forget(live: &mut Live, id: u32) {
 fn holds_children(tag: Option<&str>) -> bool {
     matches!(
         tag,
-        Some("ui-vstack" | "ui-hstack" | "ui-panel" | "ui-tab-panel" | "ui-window-content")
+        Some("ui-vstack" | "ui-hstack" | "ui-panel" | "ui-window-content")
     )
 }
 
@@ -407,7 +367,7 @@ fn generate(maker: &mut Gen, live: &mut Live) -> Edit {
                     node,
                 };
             }
-            5 | 6 if id != CONTENT && tag != Some("ui-tab-panel") => {
+            5 | 6 if id != CONTENT => {
                 forget(live, id);
                 return Edit::Remove(id);
             }
@@ -539,7 +499,7 @@ fn encode(tree: &Tree, edit: &Edit, c: &mut Commands) -> bool {
             insert(c, *id, *parent, *before, &child);
         }
         Edit::Remove(id) => {
-            if key(*id).is_none() || *id == CONTENT || tag(*id).as_deref() == Some("ui-tab-panel") {
+            if key(*id).is_none() || *id == CONTENT {
                 return false;
             }
             c.remove(*id);
