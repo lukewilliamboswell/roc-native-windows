@@ -878,6 +878,120 @@ to inspect individual findings.
   as a `.PML` file. Check the filtered trace before sharing it because paths
   and process details can contain local information.
 
+[#add-an-effect-that-waits]
+== Add an effect that waits
+
+An effect that waits on the outside world is a job effect: a worker
+task calls it, and its job parks until the answer comes. Read
+xref:architecture.adoc#effects-that-wait[Effects that wait] for the
+rules it must keep, and xref:architecture.adoc#host-structure[Host
+structure] for where its code goes. If the host can run the whole
+exchange itself and no app code acts between its steps, make a service
+request from the page instead, as HTTP does.
+
+The steps below follow the two effects built this way: `Win.Tcp` and
+`Win.Cmd`. Take every name and number (hosted function prefix, feature
+number, handle kind, answer codes, spec codes, loopback ports) from
+your range in `docs/internal/allocations.adoc`.
+
+. *A pure crate.* Put the feature's policy, protocol and buffer state in
+  a crate of its own under `host/crates/`, with no Win32. Where it is a
+  state machine, write a Quint model in `models/` whose actions are the
+  crate's public transitions, and a property test that drives the crate
+  with those names. Write property tests either way.
+  TCP: `host-net` holds the read bound, write chunks, budgets, the
+  StartTLS guard, close states and TLS framing, with property tests in
+  `host-net/tests/`; its policy is `host-policy/src/tcp.rs`, modelled by
+  `models/tcp_policy.qnt` and checked by
+  `host-policy/tests/tcp_policy_model.rs`.
+  Cmd: `host-cmd` holds quoting, the batch-file rule, the `PATH` name,
+  the request wire, the environment block and the pipe buffers, with
+  property tests in `host-cmd/tests/`. It has no model: none of it is a
+  state machine worth one.
+. *The grant.* Add the feature to `host_policy::grants::Feature`, a
+  registration to `platform/Features.roc` with its hosted function in
+  `platform/FeatureHost.roc`, and its `roc_windows_register_<feature>`
+  entry point in the host crate. The registration goes through
+  `host/src/grants.rs`, which checks the grant in the startup pass and
+  seals it. A grant that a worker thread reads goes in the sealed
+  process-wide table.
+  TCP: `Win.Features.tcp({ endpoints })` encodes its list in
+  `Features.roc` (`tcp_grant`), and `roc_windows_register_tcp` in
+  `host/src/effects/tcp/mod.rs` parses it with `host_policy::tcp`.
+  Cmd: `Win.Features.cmd` carries no grant; `roc_windows_register_cmd`
+  is in `host/src/effects/cmd.rs`.
+. *The policy.* Every hosted function checks, in order: the caller
+  context (`host_policy::context::Effect`, through `host/src/context.rs`),
+  then the grant, then anything else. A denial answers `WrongContext`
+  (254) or `NotPermitted` (253), and touches nothing: no lookup, no
+  socket, no process, no slot, no fixture. Write a host test that proves
+  it.
+  TCP: `admit` in `host/src/effects/tcp/mod.rs` checks `Effect::Tcp`,
+  decodes the request, then `Policy::admits` on the name as written; the
+  test is `without_a_grant_nothing_is_resolved_opened_or_taken`.
+  Cmd: `host/src/effects/cmd.rs` checks `Effect::Wait`, then
+  `Feature::Cmd`; a host test proves the echo fixture's trace file is
+  never written without the grant.
+. *A resource kind in the heap.* Whatever the job opens is a slot of a
+  kind of its own in `host-handles`: a `KindSpec` with its caps and its
+  sharing, a resource type implementing `slot::Destroy`, and a table
+  made lazily so an app without the feature registers no kind. The
+  destructor must not block. An operation in flight keeps its own
+  reference until its completion arrives.
+  TCP: kind 24, `Exclusive`, 16,384 and 256, in
+  `host/src/effects/tcp/conn.rs`.
+  Cmd: kind 40, `Exclusive`, 1,024 and 64, in
+  `host/src/effects/cmd/process.rs`.
+. *A thin shell of host calls that wait through the primitive.* Each
+  call checks its state under a lock. If nothing is ready, it registers
+  with `preempt::wait_register` (which marks the run), starts or
+  re-checks the operation, and parks with `preempt::wait_park`. Nothing
+  owned may sit on the job's stack across a park, because a stopped
+  job's fiber is deleted without running destructors. Overlapped I/O
+  goes through the reactor (`host/src/effects/reactor.rs`): an `IoOp`
+  whose target is your operation, and an `OpCell` the job parks on. A
+  call that may block for long, such as certificate validation, runs on
+  a thread of its own while the job parks.
+  TCP: `host/src/effects/tcp/conn.rs` (`park`), `socket.rs` and
+  `lookup.rs`.
+  Cmd: `host/src/effects/cmd/process.rs` (pipe reads and writes, the
+  process-exit bridge) and `launch.rs`.
+. *The exported functions in the host crate.* Declare each hosted
+  function in a Roc module of its own that only the feature's API module
+  imports, bind it in `platform/main.roc`, and regenerate
+  `host/src/roc_platform_abi.rs` with `scripts/check_glue.roc` (never
+  edit it by hand). The `extern "C"` functions stay in the host crate.
+  Then extend `check_linked_features!` in `scripts/build.roc` so it
+  shows that an app without the feature does not link it.
+  TCP: `platform/TcpHost.roc`, `roc_tcp_*`; an app without `Win.Tcp`
+  imports neither `secur32` nor `crypt32`.
+  Cmd: `platform/CmdHost.roc`, `roc_cmd_*`; an app without `Win.Cmd`
+  contains no `CreateProcessW`.
+. *Roc decoding at the door.* The API module turns each answer into a
+  typed result in one place, with an `expect` for every code, and
+  crashes on an answer the contract does not allow. Document the
+  contract in the module's doc comments.
+  TCP: `platform/Tcp.roc`. Cmd: `platform/Cmd.roc`.
+. *Spec simulation.* Put the simulator in `host-spec-io`, built on the
+  pure crate so it decides what the real code decides. It is reached
+  only after the policy check: its entry points take a proof that only
+  the host's check makes. A spec runs the real effect only with
+  `live-effects`.
+  Cmd: `host_spec_io::process`, reached from
+  `host/src/effects/cmd/simulated.rs`, with `process-fixture` specs in
+  `tests/native-input` and `tests/cmd-ungranted`.
+  TCP: `host_spec_io::net` reads connection fixtures; the hosted
+  functions do not play them yet, and a granted connect answers
+  `Unavailable(160)` in a spec.
+. *Security discussion.* Add the feature's section to
+  xref:architecture.adoc#feature-security[Security of each feature], as
+  <<review-host-authority>> describes.
+. *Docs.* The app's guide in `docs/apps.adoc`, the spec forms in
+  `docs/spec-runner.adoc`, a design note in `docs/internal/`, the model
+  in `models/README.md`, and the change in
+  `docs/releases/unreleased.adoc`. TCP's note is
+  `docs/internal/n-tcp.md`; Cmd's is `docs/internal/p-cmd.md`.
+
 [#review-host-authority]
 == Review each feature's security model
 
