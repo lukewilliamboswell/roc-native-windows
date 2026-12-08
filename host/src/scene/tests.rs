@@ -1659,3 +1659,40 @@ fn scene_host_delivers_expand_and_collapse_a11y_actions_on_wire() {
         ]
     );
 }
+
+#[test]
+fn compositor_rasterizes_only_damaged_pixels_after_the_first_frame() {
+    use crate::work::{self, Op};
+    let mut scene = host_scene::Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+    scene.set_attr(root, "layout-w", "100%");
+    scene.set_attr(root, "layout-h", "100%");
+    scene.set_attr(root, "layout-dir", "stack");
+    let dot = NodeId(2);
+    scene.create_node(dot, NodeKind::Box);
+    scene.set_attr(dot, "layout-pos", "absolute");
+    scene.set_attr(dot, "layout-inset", "10,,,10");
+    scene.set_attr(dot, "layout-w", "16");
+    scene.set_attr(dot, "layout-h", "16");
+    scene.set_attr(dot, "fill", "#FF0000FF");
+    scene.set_children(root, &[dot]);
+    scene.set_root(Some(root));
+
+    let mut comp = Compositor::new(false);
+    let (w, h) = (400, 300);
+    let ((), first) = work::measure(|| {
+        comp.present(null_mut(), &mut scene, w, h, 1.0)
+            .expect("present");
+    });
+    assert_eq!(first.get(Op::SceneRaster), u64::from(w * h), "{first}");
+
+    scene.set_attr(dot, "fill", "#00FF00FF");
+    let ((), partial) = work::measure(|| {
+        comp.present(null_mut(), &mut scene, w, h, 1.0)
+            .expect("present");
+    });
+    let raster = partial.get(Op::SceneRaster);
+    assert!(raster > 0 && raster <= 24 * 24, "{partial}");
+    assert!(!scene.damage().is_dirty());
+}

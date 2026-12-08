@@ -6,15 +6,17 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use host_scene::{RenderedFrame, Scene, SceneRenderer};
-use windows::Win32::Foundation::{HMODULE, HWND as WinRsHwnd};
+#[cfg(test)]
+use host_scene::RenderedFrame;
+use host_scene::{DamageRender, PixelRect, Scene, SceneRenderer, flip_upload_rects};
+use windows::Win32::Foundation::{HMODULE, HWND as WinRsHwnd, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
     D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -23,9 +25,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISwapChain1,
+    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows_core::{GUID, HRESULT, Interface};
 use windows_sys::Win32::Foundation::HWND;
@@ -36,6 +38,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::core::w;
 
 use crate::Result;
+use crate::work::{self, Op, Span};
 
 type D3D11CreateDeviceFn = unsafe extern "system" fn(
     p_adapter: *mut c_void,
@@ -110,6 +113,11 @@ struct DirectCompSurface {
     swap_chain: IDXGISwapChain1,
     width: u32,
     height: u32,
+    /// Rectangles changed by the previous present: the flip-model back
+    /// buffer still lacks them.
+    prev_dirty: Vec<PixelRect>,
+    /// The back buffers hold no frame yet (new or resized swap chain).
+    needs_full: bool,
 }
 
 impl DirectCompSurface {
@@ -172,48 +180,104 @@ impl DirectCompSurface {
                 swap_chain,
                 width: w,
                 height: h,
+                prev_dirty: Vec::new(),
+                needs_full: true,
             })
         }
     }
 
-    fn present(&mut self, frame: &RenderedFrame) -> bool {
-        let w = frame.width.max(1);
-        let h = frame.height.max(1);
+    /// Upload the changed parts of `pixels` (a `w * h` BGRA frame) and
+    /// present them. Returns the bytes uploaded, or `None` on failure.
+    fn present(&mut self, w: u32, h: u32, pixels: &[u8], damage: &DamageRender) -> Option<u64> {
+        let w = w.max(1);
+        let h = h.max(1);
         let expected_len = (w as usize)
             .checked_mul(h as usize)
             .and_then(|p| p.checked_mul(4));
-        if expected_len != Some(frame.pixels.len()) {
-            return false;
+        if expected_len != Some(pixels.len()) {
+            return None;
         }
         // SAFETY: Swap chain and device context belong to this UI thread; pixel
-        // buffer length was verified to match `w * h * 4` bytes.
+        // buffer length was verified to match `w * h * 4` bytes, and every
+        // upload box lies inside the frame.
         unsafe {
             if self.width != w || self.height != h {
-                if self
-                    .swap_chain
+                self.swap_chain
                     .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))
-                    .is_err()
-                {
-                    return false;
-                }
+                    .ok()?;
                 self.width = w;
                 self.height = h;
+                self.needs_full = true;
             }
-            let Ok(backbuffer) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) else {
-                return false;
+            if damage.dirty.is_empty() && !self.needs_full {
+                return Some(0);
+            }
+            let backbuffer = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0).ok()?;
+            let stride = w * 4;
+            let uploaded = match flip_upload_rects(damage, &self.prev_dirty, self.needs_full, w, h)
+            {
+                None => {
+                    self.context.UpdateSubresource(
+                        &backbuffer,
+                        0,
+                        None,
+                        pixels.as_ptr().cast(),
+                        stride,
+                        0,
+                    );
+                    self.swap_chain.Present(0, DXGI_PRESENT(0)).ok().ok()?;
+                    self.prev_dirty = vec![PixelRect { x: 0, y: 0, w, h }];
+                    u64::from(stride) * u64::from(h)
+                }
+                Some(uploads) => {
+                    let mut bytes = 0;
+                    for rect in &uploads {
+                        let target = D3D11_BOX {
+                            left: rect.x,
+                            top: rect.y,
+                            front: 0,
+                            right: rect.x + rect.w,
+                            bottom: rect.y + rect.h,
+                            back: 1,
+                        };
+                        let origin = (rect.y as usize * w as usize + rect.x as usize) * 4;
+                        self.context.UpdateSubresource(
+                            &backbuffer,
+                            0,
+                            Some(&target),
+                            pixels[origin..].as_ptr().cast(),
+                            stride,
+                            0,
+                        );
+                        bytes += rect.area() * 4;
+                    }
+                    let mut dirty: Vec<RECT> = damage
+                        .dirty
+                        .iter()
+                        .map(|r| RECT {
+                            left: r.x as i32,
+                            top: r.y as i32,
+                            right: (r.x + r.w) as i32,
+                            bottom: (r.y + r.h) as i32,
+                        })
+                        .collect();
+                    let params = DXGI_PRESENT_PARAMETERS {
+                        DirtyRectsCount: dirty.len() as u32,
+                        pDirtyRects: dirty.as_mut_ptr(),
+                        pScrollRect: null_mut(),
+                        pScrollOffset: null_mut(),
+                    };
+                    self.swap_chain
+                        .Present1(0, DXGI_PRESENT(0), &params)
+                        .ok()
+                        .ok()?;
+                    self.prev_dirty.clone_from(&damage.dirty);
+                    bytes
+                }
             };
-            self.context.UpdateSubresource(
-                &backbuffer,
-                0,
-                None,
-                frame.pixels.as_ptr().cast(),
-                w * 4,
-                0,
-            );
-            if self.swap_chain.Present(0, DXGI_PRESENT(0)).is_err() {
-                return false;
-            }
-            self.dcomp.Commit().is_ok()
+            self.needs_full = false;
+            self.dcomp.Commit().ok()?;
+            Some(uploaded)
         }
     }
 }
@@ -256,7 +320,6 @@ pub(crate) struct Compositor {
     dcomp: Option<DirectCompSurface>,
     dcomp_attempted: bool,
     use_dcomp: bool,
-    last_frame: Option<RenderedFrame>,
 }
 
 impl Compositor {
@@ -271,7 +334,6 @@ impl Compositor {
             dcomp: None,
             dcomp_attempted: false,
             use_dcomp: allow_dcomp,
-            last_frame: None,
         }
     }
 
@@ -301,19 +363,27 @@ impl Compositor {
 
         let w = width_px.min(u32::from(u16::MAX)) as u16;
         let h = height_px.min(u32::from(u16::MAX)) as u16;
-        let frame = self.renderer.render_bgra_premul(scene, w, h);
+        let damage = self.render_damage(scene, w, h);
 
         if self.use_dcomp && !self.dcomp_attempted && !hwnd.is_null() {
             self.dcomp_attempted = true;
             self.dcomp = DirectCompSurface::create(hwnd, u32::from(w), u32::from(h));
         }
 
-        let presented_dcomp = self
-            .dcomp
-            .as_mut()
-            .is_some_and(|surface| surface.present(&frame));
+        let Some((fw, fh, pixels)) = self.renderer.bgra_frame() else {
+            scene.clear_damage();
+            return Ok(());
+        };
+        let uploaded = {
+            let _span = work::span(Span::SceneUpload);
+            self.dcomp
+                .as_mut()
+                .and_then(|surface| surface.present(fw, fh, pixels, &damage))
+        };
 
-        if !presented_dcomp && !hwnd.is_null() {
+        if let Some(bytes) = uploaded {
+            work::add(Op::SceneUpload, bytes);
+        } else if !hwnd.is_null() {
             // If DirectComposition lost device or failed, drop it and blit via GDI.
             if self.dcomp.is_some() {
                 self.dcomp = None;
@@ -321,15 +391,23 @@ impl Compositor {
             // SAFETY: `hwnd` is a live window on this UI thread.
             let hdc = unsafe { GetDC(hwnd) };
             if !hdc.is_null() {
-                blit_frame_to_dc(hdc, &frame);
+                blit_frame_to_dc(hdc, fw, fh, pixels);
+                work::add(Op::SceneUpload, u64::from(fw) * u64::from(fh) * 4);
                 // SAFETY: Matches the `GetDC` call above.
                 unsafe { ReleaseDC(hwnd, hdc) };
             }
         }
 
-        self.last_frame = Some(frame);
         scene.clear_damage();
         Ok(())
+    }
+
+    /// Bring the retained frame up to date, rasterizing only the damage.
+    fn render_damage(&mut self, scene: &mut Scene, w: u16, h: u16) -> DamageRender {
+        let _span = work::span(Span::SceneRaster);
+        let damage = self.renderer.render_damage_bgra(scene, w, h);
+        work::add(Op::SceneRaster, damage.rasterized_px);
+        damage
     }
 
     /// Paint the scene synchronously into `hdc` (used for `WM_PAINT` GDI fallback
@@ -351,9 +429,10 @@ impl Compositor {
         scene.layout(logical_w, logical_h, scale);
         let w = width_px.min(u32::from(u16::MAX)) as u16;
         let h = height_px.min(u32::from(u16::MAX)) as u16;
-        let frame = self.renderer.render_bgra_premul(scene, w, h);
-        blit_frame_to_dc(hdc, &frame);
-        self.last_frame = Some(frame);
+        self.render_damage(scene, w, h);
+        if let Some((fw, fh, pixels)) = self.renderer.bgra_frame() {
+            blit_frame_to_dc(hdc, fw, fh, pixels);
+        }
         scene.clear_damage();
     }
 
@@ -368,11 +447,11 @@ impl Compositor {
         scale: f32,
     ) {
         if !scene.damage().is_dirty()
-            && let Some(ref frame) = self.last_frame
-            && frame.width == width_px
-            && frame.height == height_px
+            && let Some((fw, fh, pixels)) = self.renderer.bgra_frame()
+            && fw == width_px
+            && fh == height_px
         {
-            blit_frame_to_dc(hdc, frame);
+            blit_frame_to_dc(hdc, fw, fh, pixels);
             return;
         }
         self.paint_to_dc(hdc, scene, width_px, height_px, scale);
@@ -440,22 +519,22 @@ impl Compositor {
     }
 }
 
-fn blit_frame_to_dc(hdc: HDC, frame: &RenderedFrame) {
-    if hdc.is_null() || frame.width == 0 || frame.height == 0 {
+fn blit_frame_to_dc(hdc: HDC, width: u32, height: u32, pixels: &[u8]) {
+    if hdc.is_null() || width == 0 || height == 0 {
         return;
     }
-    let expected = (frame.width as usize)
-        .saturating_mul(frame.height as usize)
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
         .saturating_mul(4);
-    if frame.pixels.len() != expected {
+    if pixels.len() != expected {
         return;
     }
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: frame.width as i32,
+            biWidth: width as i32,
             // Negative height selects a top-down DIB matching `vello_cpu` row order.
-            biHeight: -(frame.height as i32),
+            biHeight: -(height as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -463,20 +542,20 @@ fn blit_frame_to_dc(hdc: HDC, frame: &RenderedFrame) {
         },
         bmiColors: Default::default(),
     };
-    // SAFETY: `frame.pixels` has exact length `width * height * 4` and lives for
+    // SAFETY: `pixels` has exact length `width * height * 4` and lives for
     // the duration of `SetDIBitsToDevice`.
     unsafe {
         SetDIBitsToDevice(
             hdc,
             0,
             0,
-            frame.width,
-            frame.height,
+            width,
+            height,
             0,
             0,
             0,
-            frame.height,
-            frame.pixels.as_ptr().cast(),
+            height,
+            pixels.as_ptr().cast(),
             &bmi,
             DIB_RGB_COLORS,
         );

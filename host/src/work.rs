@@ -98,6 +98,8 @@ ops! {
     RasterQueued = "raster-queued",
     RasterDropped = "raster-dropped",
     RasterBacklog = "raster-backlog",
+    SceneRaster = "scene-raster",
+    SceneUpload = "scene-upload",
 }
 
 const N: usize = Op::ALL.len();
@@ -384,6 +386,8 @@ spans! {
     SyncView = "sync-view",
     Style = "style",
     Ground = "ground",
+    SceneRaster = "scene-raster",
+    SceneUpload = "scene-upload",
 }
 
 const S: usize = Span::ALL.len();
@@ -657,6 +661,8 @@ pub(crate) mod sentry {
                 | Op::RasterQueued
                 | Op::RasterDropped
                 | Op::RasterBacklog
+                | Op::SceneRaster
+                | Op::SceneUpload
                 | Op::Paint
                 | Op::Erase
                 | Op::NcPaint

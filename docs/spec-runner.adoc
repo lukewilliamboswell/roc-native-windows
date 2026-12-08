@@ -580,7 +580,8 @@ child-list searches and moves, `plan-visit` for window plan rebuilds and
 `bridge-visit` for the nodes the raster bridge checks. Use `roc-turn` for
 Roc turns, `command-bytes` for the view command bytes they returned, and
 `raster-queued`, `raster-dropped` and `raster-backlog` for image jobs and
-queue pressure. Use
+queue pressure, and `scene-raster` and `scene-upload` for the pixels the
+primitive scene rasterized and the bytes it uploaded. Use
 `invalidate-rect` for partial invalidations, and the `list-*`,
 `choice-*`, `tree-*`, `uia-*` and `collection-scan` counters for list
 views, data grids, option lists, tab strips and tree views. The

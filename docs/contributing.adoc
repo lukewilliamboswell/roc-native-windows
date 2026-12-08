@@ -330,6 +330,8 @@ Some counters measure host work beyond Win32 calls:
 |`command-bytes` |bytes of view commands the turns returned
 |`raster-queued`, `raster-dropped` |image jobs queued for the image worker, and pending jobs a newer input for the same image replaced
 |`raster-backlog` |image jobs queued while 64 jobs or 64 MiB were already pending
+|`scene-raster` |pixels the primitive scene rasterized; after the first frame only damaged tiles count
+|`scene-upload` |bytes of scene pixels uploaded to the swap chain or blitted by the GDI fallback
 |===
 
 Native tests that need an app use `window::turn_tests`. They build an

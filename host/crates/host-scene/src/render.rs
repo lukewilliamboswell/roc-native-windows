@@ -7,7 +7,7 @@
 use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, RoundedRectRadii, Shape, Stroke};
 use parley::{Layout, PositionedLayoutItem};
 use peniko::{Color, Fill, Gradient};
-use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
+use vello_cpu::{Glyph, Pixmap, RasterizerSettings, RenderContext, Resources};
 
 use crate::attrs::TextProps;
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
@@ -25,13 +25,72 @@ pub struct RenderedFrame {
     pub pixels: Vec<u8>,
 }
 
-/// Reusable `vello_cpu` rasterizer holding cached glyph/paint resources.
+/// Damage covering more than this fraction of the frame repaints it all:
+/// a single full raster is cheaper than many large tiles.
+pub const FULL_FRAME_DAMAGE_RATIO: f64 = 0.65;
+
+/// An integer rectangle of physical pixels in a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl PixelRect {
+    /// Number of pixels covered.
+    #[must_use]
+    pub const fn area(&self) -> u64 {
+        self.w as u64 * self.h as u64
+    }
+
+    fn touches(&self, other: &Self) -> bool {
+        self.x <= other.x + other.w
+            && other.x <= self.x + self.w
+            && self.y <= other.y + other.h
+            && other.y <= self.y + self.h
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x,
+            y,
+            w: (self.x + self.w).max(other.x + other.w) - x,
+            h: (self.y + self.h).max(other.y + other.h) - y,
+        }
+    }
+}
+
+/// What `SceneRenderer::render_damage_bgra` changed in its retained frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DamageRender {
+    /// The whole frame was rasterized (first frame, resize, full damage or
+    /// damage above `FULL_FRAME_DAMAGE_RATIO`).
+    pub full: bool,
+    /// Disjoint pixel rectangles whose contents changed (the whole frame
+    /// when `full`; empty when nothing was damaged).
+    pub dirty: Vec<PixelRect>,
+    /// Pixels rasterized to produce this frame.
+    pub rasterized_px: u64,
+}
+
+/// Reusable `vello_cpu` rasterizer holding cached glyph/paint resources and
+/// the last rendered frame, so later frames rasterize only their damage.
 pub struct SceneRenderer {
     ctx: RenderContext,
     resources: Resources,
     pixmap: Pixmap,
     width: u16,
     height: u16,
+    /// BGRA mirror of `pixmap` for the presenter.
+    bgra: Vec<u8>,
+    /// `pixmap` and `bgra` hold the complete current frame.
+    retained: bool,
+    /// Reused scratch target for damage tiles.
+    tile: Pixmap,
 }
 
 impl SceneRenderer {
@@ -46,6 +105,9 @@ impl SceneRenderer {
             pixmap: Pixmap::new(w, h),
             width: w,
             height: h,
+            bgra: Vec::new(),
+            retained: false,
+            tile: Pixmap::new(1, 1),
         }
     }
 
@@ -57,6 +119,7 @@ impl SceneRenderer {
             self.pixmap = Pixmap::new(w, h);
             self.width = w;
             self.height = h;
+            self.retained = false;
         }
     }
 
@@ -86,14 +149,7 @@ impl SceneRenderer {
         self.rasterize(scene, width_px, height_px);
         let rgba = self.pixmap.data_as_u8_slice();
         let mut bgra = vec![0u8; rgba.len()];
-        let (dst_chunks, _) = bgra.as_chunks_mut::<4>();
-        let (src_chunks, _) = rgba.as_chunks::<4>();
-        for (dst, src) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
-        }
+        swizzle_rgba_to_bgra(rgba, &mut bgra);
         RenderedFrame {
             width: u32::from(self.width),
             height: u32::from(self.height),
@@ -103,6 +159,15 @@ impl SceneRenderer {
 
     fn rasterize(&mut self, scene: &mut Scene, width_px: u16, height_px: u16) {
         self.ensure_size(width_px, height_px);
+        // One-shot renders replace the pixels without updating the mirror.
+        self.retained = false;
+        self.encode(scene, None);
+        self.ctx.render(&mut self.pixmap, &mut self.resources);
+    }
+
+    /// Record the scene's draw commands, skipping subtrees that cannot paint
+    /// inside `cull` (viewport DIPs) when given.
+    fn encode(&mut self, scene: &mut Scene, cull: Option<Rect>) {
         self.ctx.reset();
         let scale = f64::from(scene.scale());
         if let Some(root_id) = scene.root() {
@@ -113,10 +178,170 @@ impl SceneRenderer {
                 scene,
                 root_id,
                 root_transform,
+                cull,
             );
         }
         self.ctx.flush();
-        self.ctx.render(&mut self.pixmap, &mut self.resources);
+    }
+
+    /// Bring the retained premultiplied BGRA8 frame up to date with `scene`
+    /// at `(width_px, height_px)`, rasterizing only its damage when possible.
+    ///
+    /// Damage-clipped tiles are bit-identical to a full-frame raster: the
+    /// tile renders the full-size scene with a negative rasterizer offset, so
+    /// every pixel sees the same strips and coverage. Read the result with
+    /// `bgra_frame`.
+    pub fn render_damage_bgra(
+        &mut self,
+        scene: &mut Scene,
+        width_px: u16,
+        height_px: u16,
+    ) -> DamageRender {
+        self.ensure_size(width_px, height_px);
+        let (w, h) = (u32::from(self.width), u32::from(self.height));
+        let tiles = if self.retained && !scene.damage().is_full() {
+            damage_tiles(scene, w, h)
+        } else {
+            None
+        };
+        let Some(tiles) = tiles else {
+            self.encode(scene, None);
+            self.ctx.render(&mut self.pixmap, &mut self.resources);
+            self.bgra.resize(self.pixmap.data_as_u8_slice().len(), 0);
+            swizzle_rgba_to_bgra(self.pixmap.data_as_u8_slice(), &mut self.bgra);
+            self.retained = true;
+            let all = PixelRect { x: 0, y: 0, w, h };
+            return DamageRender {
+                full: true,
+                dirty: vec![all],
+                rasterized_px: all.area(),
+            };
+        };
+        let mut rasterized_px = 0;
+        for tile in &tiles {
+            self.render_tile(scene, *tile);
+            rasterized_px += tile.area();
+        }
+        DamageRender {
+            full: false,
+            dirty: tiles,
+            rasterized_px,
+        }
+    }
+
+    /// The retained premultiplied BGRA8 frame `(width, height, pixels)`, if
+    /// `render_damage_bgra` produced one.
+    #[must_use]
+    pub fn bgra_frame(&self) -> Option<(u32, u32, &[u8])> {
+        self.retained.then_some((
+            u32::from(self.width),
+            u32::from(self.height),
+            self.bgra.as_slice(),
+        ))
+    }
+
+    fn render_tile(&mut self, scene: &mut Scene, tile: PixelRect) {
+        let scale = f64::from(scene.scale());
+        let cull = Rect::new(
+            f64::from(tile.x) / scale,
+            f64::from(tile.y) / scale,
+            f64::from(tile.x + tile.w) / scale,
+            f64::from(tile.y + tile.h) / scale,
+        );
+        self.encode(scene, Some(cull));
+        // Tile sizes are clamped to the frame, which fits in u16.
+        let (tw, th) = (tile.w as u16, tile.h as u16);
+        if self.tile.width() != tw || self.tile.height() != th {
+            self.tile = Pixmap::new(tw, th);
+        }
+        self.ctx.render_with(
+            &mut self.tile,
+            &mut self.resources,
+            RasterizerSettings {
+                offset: (-(tile.x as i32), -(tile.y as i32)),
+                ..RasterizerSettings::default()
+            },
+        );
+        let stride = usize::from(self.width) * 4;
+        let row_len = usize::from(tw) * 4;
+        let src = self.tile.data_as_u8_slice();
+        let dst = self.pixmap.data_as_u8_slice_mut();
+        for row in 0..usize::from(th) {
+            let from = row * row_len;
+            let to = (tile.y as usize + row) * stride + tile.x as usize * 4;
+            dst[to..to + row_len].copy_from_slice(&src[from..from + row_len]);
+            swizzle_rgba_to_bgra(&src[from..from + row_len], &mut self.bgra[to..to + row_len]);
+        }
+    }
+}
+
+/// Convert each damaged DIP rect to clamped, merged physical-pixel tiles.
+/// `None` asks for a full-frame raster (damage too large); an empty list
+/// means nothing changed.
+fn damage_tiles(scene: &Scene, width: u32, height: u32) -> Option<Vec<PixelRect>> {
+    let scale = f64::from(scene.scale());
+    let mut tiles: Vec<PixelRect> = Vec::new();
+    for rect in scene.damage().rects() {
+        let x0 = (rect.x0 * scale).floor().clamp(0.0, f64::from(width)) as u32;
+        let y0 = (rect.y0 * scale).floor().clamp(0.0, f64::from(height)) as u32;
+        let x1 = (rect.x1 * scale).ceil().clamp(0.0, f64::from(width)) as u32;
+        let y1 = (rect.y1 * scale).ceil().clamp(0.0, f64::from(height)) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let mut tile = PixelRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        };
+        // Merge until disjoint, so no pixel is rasterized or uploaded twice.
+        while let Some(i) = tiles.iter().position(|t| t.touches(&tile)) {
+            tile = tile.union(&tiles.swap_remove(i));
+        }
+        tiles.push(tile);
+    }
+    let area: u64 = tiles.iter().map(PixelRect::area).sum();
+    let frame = u64::from(width) * u64::from(height);
+    (area as f64 <= frame as f64 * FULL_FRAME_DAMAGE_RATIO).then_some(tiles)
+}
+
+/// Rectangles to upload into a flip-model back buffer before presenting.
+///
+/// A two-buffer `FLIP_SEQUENTIAL` swap chain hands back the buffer presented
+/// two frames ago, so it must receive both this frame's and the previous
+/// frame's changes. `None` asks for a full upload: after creation or a
+/// resize (`needs_full`), on a full-frame render, or when the union would
+/// cover more than `FULL_FRAME_DAMAGE_RATIO` of the frame.
+#[must_use]
+pub fn flip_upload_rects(
+    current: &DamageRender,
+    previous: &[PixelRect],
+    needs_full: bool,
+    width: u32,
+    height: u32,
+) -> Option<Vec<PixelRect>> {
+    if needs_full || current.full {
+        return None;
+    }
+    let mut rects: Vec<PixelRect> = Vec::new();
+    for rect in current.dirty.iter().chain(previous) {
+        let mut rect = *rect;
+        while let Some(i) = rects.iter().position(|r| r.touches(&rect)) {
+            rect = rect.union(&rects.swap_remove(i));
+        }
+        rects.push(rect);
+    }
+    let area: u64 = rects.iter().map(PixelRect::area).sum();
+    let frame = u64::from(width) * u64::from(height);
+    (area as f64 <= frame as f64 * FULL_FRAME_DAMAGE_RATIO).then_some(rects)
+}
+
+fn swizzle_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
+    let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+    let (src_chunks, _) = src.as_chunks::<4>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+        *d = [s[2], s[1], s[0], s[3]];
     }
 }
 
@@ -140,8 +365,9 @@ fn paint_subtree(
     scene: &mut Scene,
     node_id: NodeId,
     parent_transform: Affine,
+    cull: Option<Rect>,
 ) {
-    let Some((opacity, local_affine, rect, radius, clip, kind, children)) =
+    let Some((opacity, local_affine, rect, radius, clip, kind, children, bounds)) =
         scene.nodes.get(&node_id).map(|n| {
             (
                 n.effective_opacity(),
@@ -151,11 +377,18 @@ fn paint_subtree(
                 n.paint_props.clip || n.kind == NodeKind::Scroll || n.kind == NodeKind::TextEdit,
                 n.kind,
                 n.children.clone(),
+                n.damage_bounds(),
             )
         })
     else {
         return;
     };
+    // `damage_bounds` covers everything the node itself paints; a clipping
+    // node also bounds its children.
+    let paints_into_cull = cull.is_none_or(|c| c.overlaps(bounds));
+    if !paints_into_cull && (clip || children.is_empty()) {
+        return;
+    }
 
     if opacity <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
@@ -170,7 +403,9 @@ fn paint_subtree(
     }
 
     // Paint node's own background / shape / text / text-edit content.
-    paint_node_self(ctx, resources, scene, node_id, node_transform);
+    if paints_into_cull {
+        paint_node_self(ctx, resources, scene, node_id, node_transform);
+    }
 
     // Clip children if requested or scroll container.
     let pushed_clip = clip && !children.is_empty();
@@ -182,7 +417,7 @@ fn paint_subtree(
 
     if kind != NodeKind::Text && kind != NodeKind::TextEdit {
         for cid in children {
-            paint_subtree(ctx, resources, scene, cid, node_transform);
+            paint_subtree(ctx, resources, scene, cid, node_transform, cull);
         }
     }
 

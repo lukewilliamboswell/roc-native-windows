@@ -249,7 +249,30 @@ impl SceneNode {
                 .max_side()
                 .max(self.shape_props.stroke_width),
         ) + 2.0;
-        let mut bounds = r.inflate(pad, pad);
+        let mut paint_rect = r;
+        // Path data and unwrapped text may paint outside the layout box.
+        if self.kind == NodeKind::Shape
+            && self.shape_props.kind == ShapeKind::Path
+            && let Some(path) = self.shape_path.as_ref()
+        {
+            let path_box = path.bounding_box() + kurbo::Vec2::new(r.x0, r.y0);
+            if path_box.is_finite() {
+                paint_rect = paint_rect.union(path_box);
+            }
+        }
+        if self.kind == NodeKind::Text
+            && let Some(layout) = self.cached_text_layout.as_ref()
+        {
+            let pad_box = self.layout_props.pad;
+            let text_box = Rect::new(
+                r.x0,
+                r.y0,
+                r.x0 + f64::from(pad_box.left + layout.full_width().max(layout.width())),
+                r.y0 + f64::from(pad_box.top + layout.height()),
+            );
+            paint_rect = paint_rect.union(text_box);
+        }
+        let mut bounds = paint_rect.inflate(pad, pad);
         // Drop shadows paint outside the node.
         for layer in &self.paint_props.shadows {
             let extent = f64::from(layer.extent()) + 2.0;
