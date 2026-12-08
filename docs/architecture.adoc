@@ -10,9 +10,12 @@ controls. It translates native notifications into Roc events on the
 window thread.
 
 Worker jobs have their own Roc instances. The UI thread receives their
-results from the host event pump. When an app no longer wants a result,
-the host can discard the reply while a pure computation finishes.
-A Roc crash in a worker stops the process.
+results from the host event pump. Jobs run as fibers on a fixed set of
+worker threads. When an app no longer wants a result, the host stops the
+job at its next safe point and tears it down on a reaper thread. A job
+that waits on the outside world parks its fiber and holds no thread
+while it waits. A Roc crash in a job ends that job with
+`Lost(AppCrash)`; the process goes on.
 
 Windows Imaging Component decodes bounded images off the window thread.
 The image worker resamples large images to their display size and keeps
