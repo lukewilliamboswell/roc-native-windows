@@ -34,3 +34,21 @@ with a message naming the entry. A refused request's message now names
 * The launcher no longer reads or embeds grants. A `windows.json` that
 still has `capabilities` is rejected with a message that says where the
 grant now goes. `windows.json` holds the package identity only.
+
+To migrate an app that fetched HTTP, move its origins from `windows.json`:
+
+[source,json]
+----
+{ "capabilities": { "version": 1, "http": { "origins": ["https://api.example.com"] } } }
+----
+
+into the registration in `src/main.roc`, then delete `capabilities`, or
+the whole file if nothing else is left in it:
+
+[source,roc]
+----
+native = Win.Features.use([Win.Features.http({ origins: ["https://api.example.com"] })])
+----
+
+Keep the origins as literals in committed source. See "Grant HTTP
+origins" and "Keep grants in the source" in the app guide.

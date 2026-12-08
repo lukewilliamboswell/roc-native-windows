@@ -1,7 +1,8 @@
 import FeatureHost
 import ServiceWire
 
-## Native libraries the app asks the host to register before mounting its UI.
+## Native libraries the app asks the host to register before mounting its
+## UI, with the grants that limit what they may reach.
 Features := [].{
 
 	## One feature's registration. Only `Win.Features` builds one, so a

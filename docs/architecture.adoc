@@ -139,9 +139,22 @@ worker. A failed copy shows its error once the copy ends.
 [#native-linking]
 == Link native features at startup
 
-An app's pure `native` configuration carries the registration functions
-it selects. The platform calls them on the UI thread before it mounts
-the first view. Registrations install function pointers or factories.
+An app's pure `native` configuration lists the features it uses. Each
+entry is an opaque registration that only `Win.Features` builds, and a
+registration that grants access carries its grant, such as the origins of
+`Win.Features.http({ origins })`. Before it creates the effect runtime or
+mounts the first view, the host runs the registrations on the UI thread
+in their own startup pass. Each one installs its feature's function
+pointers or factories and hands the host its grant.
+
+The host checks every grant in that pass: its size, its grammar and its
+canonical form. A malformed grant, or a feature listed twice, stops
+startup with a message naming the entry, so the order of the list never
+decides what is granted. When the pass returns, the host seals what it
+registered in one write-once table for the life of the process. A
+registration called after that, or from any thread other than the one
+running the pass, changes nothing and answers `WrongContext`.
+
 The core calls optional native code through those registrations, so a
 direct reference from the core cannot keep the optional implementation
 in every executable. Worker jobs receive the selected function pointers
@@ -149,8 +162,8 @@ when scheduled. Core control accessibility stays enabled, and an editable
 grid brings its accessibility provider with it.
 
 Use xref:apps.adoc#native-features[the feature configuration] to select
-implementations. Registration only supplies code. File choices and the
-manifest HTTP allowlist still control access to external resources.
+implementations and state their grants. File choices and the grants in
+`native` control access to external resources.
 
 [#capability-boundary]
 == Authority at the application boundary
@@ -201,13 +214,28 @@ mechanism can re-establish the grant.
 
 Start with the workflow and show why platform-provided authority or a
 user grant cannot cover it. Then allow an optional, narrowly scoped
-declaration for access that must occur without a fresh user choice.
-The declaration sets an auditable ceiling for the application. Any
-code able to construct a public app-wide request can use that grant.
-Omitting the declaration grants no unattended external authority.
-Malformed or unsupported declarations fail closed. Launch flags,
-environment variables, and mutable files beside the executable do not
-extend policy in a distributed app.
+grant for access that must occur without a fresh user choice. State it
+in Roc, as an argument to the feature that uses it in the app's
+`native` configuration, such as the origins in
+`Win.Features.http({ origins })`. The grant sets an auditable ceiling
+for the application, reviewed with the code that relies on it. Any code
+able to construct a public app-wide request can use that grant.
+Omitting it grants no unattended external authority.
+
+The host validates the grant in the startup pass and seals it before the
+app runs. A malformed or unsupported grant stops startup. Nothing
+extends it afterwards: launch flags, environment variables, the package
+manifest and mutable files beside the executable carry no policy in a
+distributed app.
+
+=== Know where each effect may be called
+
+App code runs in one of four places: the startup pass, a page turn, a
+worker preparation and a worker task. Each effect permits a fixed set of
+them. A registration belongs to the startup pass alone, and the job file
+effects to a preparation or a task. Called anywhere else, an effect does
+nothing and answers the same typed error, `WrongContext`, with the same
+code across the platform.
 
 [#host-enforcement]
 === Enforce the boundary in the host
