@@ -145,9 +145,13 @@ Cmd := [].{
 		}
 	}
 
-	## A running program a task started with `spawn!`. Dropping the last
+	## A running program a task started with `spawn!`. It is an exclusive
+	## host-owned handle (like `Tcp.Connection`): a task may return it in
+	## its answer, the page may keep it in state, and a later task may be
+	## sent it to keep talking to the program. It moves with each send, so
+	## the sender's copy answers `Closed` afterwards. Dropping the last
 	## reference to it ends it and everything it started; so does the end of
-	## the job that holds it. It can travel in a task's answer, like a file.
+	## the job that holds it.
 	Process :: { handle : EngineHost.HostHandle }.{
 
 		## The program's standard output, in chunks as it arrives. The
@@ -175,11 +179,8 @@ Cmd := [].{
 		}
 
 		## Close the program's input: it reads the end of it.
-		close_input! : Process => {}
-		close_input! = |process| {
-			_ = CmdHost.close_input!(process.handle.token())
-			{}
-		}
+		close_input! : Process => Try({}, [WrongContext])
+		close_input! = |process| read_control(CmdHost.close_input!(process.handle.token()), "Process.close_input!")
 
 		## Wait for the program to exit and answer its exit code. Programs it
 		## started may still be running.
@@ -188,11 +189,8 @@ Cmd := [].{
 
 		## End the program and everything it started, without waiting. Its
 		## exit code is then 1.
-		kill! : Process => {}
-		kill! = |process| {
-			_ = CmdHost.kill!(process.handle.token())
-			{}
-		}
+		kill! : Process => Try({}, [WrongContext])
+		kill! = |process| read_control(CmdHost.kill!(process.handle.token()), "Process.kill!")
 
 		encoder_for : encoding -> (Process, state -> Try(state, err))
 			where [encoding.encode_handle : encoding, { attachment : HandleWire.Attachment, metadata : List(WireCodec.Field) }, state -> Try(state, err)]
@@ -229,7 +227,7 @@ Cmd := [].{
 	asset = |name| fresh(Packaged(name))
 }
 
-## The process kind (`docs/internal/allocations.adoc`).
+## The process handle kind (token bits 16-23).
 process_kind : U8
 process_kind = 40
 
@@ -305,7 +303,19 @@ io_error = |answer, what| match answer {
 	[48] => Closed
 	[118, .. as rest] if rest.len() == 4 => Unavailable(u32_at(rest, 0))
 	[118] => Unavailable(0)
+	[code] if code >= 160 and code <= 175 => Unavailable(code.to_u32())
 	[254] => WrongContext
+	_ => crash "contract: ${what} received an unrelated answer"
+}
+
+## Answer of a fire-and-forget control call (`close_input!`, `kill!`): an
+## empty answer, a dead handle (`48`), a simulation mismatch (`160..175`,
+## which has already failed the spec), or `WrongContext`.
+read_control : List(U8), Str -> Try({}, [WrongContext])
+read_control = |answer, what| match answer {
+	[] | [48] => Ok({})
+	[code] if code >= 160 and code <= 175 => Ok({})
+	[254] => Err(WrongContext)
 	_ => crash "contract: ${what} received an unrelated answer"
 }
 
@@ -349,7 +359,8 @@ chunks = |process, stream| Stream.custom(
 		if finished {
 			return Err(NoMore)
 		}
-		match read_chunk_answer(CmdHost.read!(process.handle.token(), stream, read_chunk), "Process.stdout") {
+		what = if (stream == 1) "Process.stderr" else "Process.stdout"
+		match read_chunk_answer(CmdHost.read!(process.handle.token(), stream, read_chunk), what) {
 			Bytes(bytes) => Ok((Ok(bytes), Bool.False))
 			End => Err(NoMore)
 			Failed(error) => Ok((Err(error), Bool.True))
@@ -460,14 +471,20 @@ expect {
 }
 
 ## A running process's answers: an exit code, `Closed`, Windows' error,
-## and `WrongContext`.
+## simulation mismatches, `WrongContext`, and control calls.
 expect {
 	read_exit(ServiceWire.put_u32([0], 3)) == Ok(3)
 		and read_exit([48]) == Err(Closed)
 		and read_exit(ServiceWire.put_u32([118], 6)) == Err(Unavailable(6))
+		and read_exit([162]) == Err(Unavailable(162))
 		and read_exit([254]) == Err(WrongContext)
 		and read_chunk_answer([0, 7], "test") == Bytes([7])
 		and read_chunk_answer([1], "test") == End
+		and read_chunk_answer([162], "test") == Failed(Unavailable(162))
+		and read_control([], "test") == Ok({})
+		and read_control([48], "test") == Ok({})
+		and read_control([162], "test") == Ok({})
+		and read_control([254], "test") == Err(WrongContext)
 }
 
 ## Lines split on `\n`, drop a `\r` before it, keep a last line without

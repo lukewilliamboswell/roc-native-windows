@@ -34,7 +34,7 @@ FeatureHost := [].{
 	## The host's registration functions, one per feature. Each answers 0
 	## when it registered its feature, 1 when the feature was already
 	## registered, 2 when its grant is invalid, and 254 outside the startup
-	## pass (`docs/internal/allocations.adoc`). The host names the entry when
+	## pass. The host names the entry when
 	## it stops startup.
 	clipboard! : () => U8
 	cmd! : () => U8

@@ -7,8 +7,7 @@
 ## Bound in the platform root (`main.roc`) and served by the Windows host
 ## (`host/src/effects/cmd.rs`). Each answers at once, or parks the job's
 ## fiber while it waits: the job holds no worker thread while a program
-## runs. The answer codes are listed in `Cmd.roc` and in
-## `docs/internal/allocations.adoc`.
+## runs. The answer codes are listed in `Cmd.roc` and `host/src/effects/cmd.rs`.
 CmdHost := [].{
 
 	## An empty process slot for `spawn!` to fill, or a box that names no

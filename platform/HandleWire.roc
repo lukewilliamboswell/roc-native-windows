@@ -4,8 +4,8 @@ import engine.WireCodec
 ## Host handles of any kind on the worker wire: what travels beside a
 ## handle in a request or an answer, whatever its kind.
 ##
-## A handle type of a kind (a file is kind 1; the kinds are listed in
-## `docs/internal/allocations.adoc`) is opaque and `Wire.Sendable`. Its
+## A handle type of a kind (a file is kind 1, a connection is kind 24, a
+## process is kind 40) is opaque and `Wire.Sendable`. Its
 ## encoder hands the codec `attach(handle, record)`, where `record` is the
 ## bytes the host reads for that kind in a request (a file's range; most
 ## kinds have none). Its parser checks what it was handed with

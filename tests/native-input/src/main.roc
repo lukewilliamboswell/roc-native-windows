@@ -111,7 +111,7 @@ stop = Worker.task({
 				One({ item: Ok(line), rest: _ }) => line
 				_ => "nothing"
 			}
-			process.kill!()
+			_ = process.kill!()
 			exit = match process.wait!() {
 				Ok(code) => code.to_str()
 				Err(problem) => Str.inspect(problem)
