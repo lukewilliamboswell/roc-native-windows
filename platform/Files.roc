@@ -546,31 +546,65 @@ decode_completeness = |flags|
 		Partial({ limit_reached: flags != 2, skipped_entries: flags != 1 })
 	}
 
+## Contract violations detected while decoding a host file-service answer.
+ContractError : [
+	UnrelatedResult,
+	UnknownOpenErrorCode(U8),
+	UnknownListErrorCode(U8),
+	UnknownWriteErrorCode(U8),
+	UnknownPathErrorCode(U8),
+	ChildrenCountMismatch,
+	UnknownChildKind,
+	InvalidPathPayload,
+	EmptyBookmark,
+	InvalidBookmarkUtf8,
+	InvalidCreatedDirSnapshot,
+	FileWire(FileInternal.WireError),
+	Wire(ServiceWire.WireError),
+]
+
+format_contract_error : ContractError -> Str
+format_contract_error = |err| match err {
+	UnrelatedResult => "an unrelated result"
+	UnknownOpenErrorCode(code) => "unknown folder open error code ${code.to_str()}"
+	UnknownListErrorCode(code) => "unknown folder listing error code ${code.to_str()}"
+	UnknownWriteErrorCode(code) => "unknown folder write error code ${code.to_str()}"
+	UnknownPathErrorCode(code) => "unknown path open error code ${code.to_str()}"
+	ChildrenCountMismatch => "a children count that does not match its handles"
+	UnknownChildKind => "an unknown child kind"
+	InvalidPathPayload => "a path that is empty or not UTF-8"
+	EmptyBookmark => "an empty bookmark"
+	InvalidBookmarkUtf8 => "a bookmark that is not UTF-8"
+	InvalidCreatedDirSnapshot => "a created directory with a size or media type"
+	FileWire(wire_err) => FileInternal.format_wire_error(wire_err)
+	Wire(wire_err) => ServiceWire.format_wire_error(wire_err)
+}
+
 ## Accept a decoded answer, or stop on one outside the service's contract. A
 ## decoder answers `Err(problem)` only for such an answer; every failure the
 ## host can report is an inner `Err` the app handles.
-checked : Str, Try(Try(value, error), Str) -> Try(value, error)
+checked : Str, Try(Try(value, error), ContractError) -> Try(value, error)
 checked = |service, decoded| match decoded {
 	Ok(result) => result
-	Err(problem) => crash "contract: ${service} received ${problem}"
+	Err(problem) => crash "contract: ${service} received ${format_contract_error(problem)}"
 }
 
-decode_open_error : U8 -> Try(Files.FolderOpenError, Str)
+decode_open_error : U8 -> Try(Files.FolderOpenError, [UnknownOpenErrorCode(U8)])
 decode_open_error = |code| match code {
 	1 => Ok(NotFound)
 	2 => Ok(InvalidName)
 	3 => Ok(Unavailable)
 	4 => Ok(TimedOut)
 	5 => Ok(Refused)
-	_ => Err("unknown folder open error code ${code.to_str()}")
+	_ => Err(UnknownOpenErrorCode(code))
 }
 
-decode_list_error : U8 -> Try(Files.FolderListError, Str)
+decode_list_error : U8 -> Try(Files.FolderListError, [UnknownListErrorCode(U8)])
 decode_list_error = |code| match code {
 	1 => Ok(Unavailable)
 	2 => Ok(TimedOut)
 	3 => Ok(Refused)
-	_ => Err("unknown folder listing error code ${code.to_str()}")
+	_ => Err(UnknownListErrorCode(code))
 }
 
 conflict_byte : Files.ConflictPolicy -> U8
@@ -579,7 +613,7 @@ conflict_byte = |policy| match policy {
 	Overwrite => 1
 }
 
-decode_write_error : U8 -> Try(Files.FolderWriteError, Str)
+decode_write_error : U8 -> Try(Files.FolderWriteError, [UnknownWriteErrorCode(U8)])
 decode_write_error = |code| match code {
 	1 => Ok(NotFound)
 	2 => Ok(AlreadyExists)
@@ -589,15 +623,15 @@ decode_write_error = |code| match code {
 	6 => Ok(Unreadable)
 	7 => Ok(Unavailable)
 	8 => Ok(Refused)
-	_ => Err("unknown folder write error code ${code.to_str()}")
+	_ => Err(UnknownWriteErrorCode(code))
 }
 
-decode_write_failure : U16, EngineHost.ServiceOutcome -> Try(Try(value, Files.FolderWriteError), Str)
+decode_write_failure : U16, EngineHost.ServiceOutcome -> Try(Try(value, Files.FolderWriteError), ContractError)
 decode_write_failure = |err_tag, outcome| match outcome {
 	Refused => Ok(Err(Refused))
 	LocalRefused([5]) => Ok(Err(TooLarge))
-	Answered({ tag, payload: [code], handles: [] }) if tag == err_tag => Ok(Err(decode_write_error(code)?))
-	_ => Err("an unrelated result")
+	Answered({ tag, payload: [code], handles: [] }) if tag == err_tag => Ok(Err(decode_write_error(code) ? |UnknownWriteErrorCode(c)| UnknownWriteErrorCode(c)))
+	_ => Err(UnrelatedResult)
 }
 
 encode_pick_files : Files.PickFilesProps -> List(U8)
@@ -626,53 +660,53 @@ encode_pick_files = |props| {
 read_pick_files : EngineHost.ServiceOutcome -> Try(Files.PickFilesResult, [Unavailable, Refused])
 read_pick_files = |outcome| checked("the file picker", decode_pick_files(outcome))
 
-decode_pick_files : EngineHost.ServiceOutcome -> Try(Try(Files.PickFilesResult, [Unavailable, Refused]), Str)
+decode_pick_files : EngineHost.ServiceOutcome -> Try(Try(Files.PickFilesResult, [Unavailable, Refused]), ContractError)
 decode_pick_files = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
-	Answered({ tag: 75, payload, handles }) => Ok(Ok(PickedFiles(FileInternal.decode_received(payload, handles)?)))
+	Answered({ tag: 75, payload, handles }) => Ok(Ok(PickedFiles(FileInternal.decode_received(payload, handles) ? |err| FileWire(err))))
 	Answered({ tag: 76, payload: [], handles: [] }) => Ok(Ok(Canceled))
 	Answered({ tag: 77, payload: [], handles: [] }) => Ok(Err(Unavailable))
-	_ => Err("an unrelated result")
+	_ => Err(UnrelatedResult)
 }
 
 read_pick_folder : EngineHost.ServiceOutcome -> Try(Files.PickFolderResult, [Unavailable, Refused])
 read_pick_folder = |outcome| checked("the folder picker", decode_pick_folder(outcome))
 
-decode_pick_folder : EngineHost.ServiceOutcome -> Try(Try(Files.PickFolderResult, [Unavailable, Refused]), Str)
+decode_pick_folder : EngineHost.ServiceOutcome -> Try(Try(Files.PickFolderResult, [Unavailable, Refused]), ContractError)
 decode_pick_folder = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
 	Answered({ tag: 78, payload, handles: [handle] }) =>
-		Ok(Ok(PickedFolder(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, handle)? })))
+		Ok(Ok(PickedFolder(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, handle) ? |err| FileWire(err) })))
 	Answered({ tag: 79, payload: [], handles: [] }) => Ok(Ok(Canceled))
 	Answered({ tag: 80, payload: [], handles: [] }) => Ok(Err(Unavailable))
-	_ => Err("an unrelated result")
+	_ => Err(UnrelatedResult)
 }
 
 read_folder_files : EngineHost.ServiceOutcome -> Try(Files.FolderListing, Files.FolderListError)
 read_folder_files = |outcome| checked("a folder listing", decode_folder_files(outcome))
 
-decode_folder_files : EngineHost.ServiceOutcome -> Try(Try(Files.FolderListing, Files.FolderListError), Str)
+decode_folder_files : EngineHost.ServiceOutcome -> Try(Try(Files.FolderListing, Files.FolderListError), ContractError)
 decode_folder_files = |outcome| match outcome {
 	Answered({ tag: 40, payload: [flags, .. as rest], handles }) if flags <= 3 =>
-		Ok(Ok({ files: FileInternal.decode_snapshot_list(rest, handles)?, completeness: decode_completeness(flags) }))
-	Answered({ tag: 41, payload: [code], handles: [] }) => Ok(Err(decode_list_error(code)?))
+		Ok(Ok({ files: FileInternal.decode_snapshot_list(rest, handles) ? |err| FileWire(err), completeness: decode_completeness(flags) }))
+	Answered({ tag: 41, payload: [code], handles: [] }) => Ok(Err(decode_list_error(code) ? |UnknownListErrorCode(c)| UnknownListErrorCode(c)))
 	Refused => Ok(Err(Refused))
-	_ => Err("an unrelated result")
+	_ => Err(UnrelatedResult)
 }
 
 read_folder_children : EngineHost.ServiceOutcome -> Try(Files.FolderChildren, Files.FolderListError)
 read_folder_children = |outcome| checked("a folder children listing", decode_folder_children(outcome))
 
-decode_folder_children : EngineHost.ServiceOutcome -> Try(Try(Files.FolderChildren, Files.FolderListError), Str)
+decode_folder_children : EngineHost.ServiceOutcome -> Try(Try(Files.FolderChildren, Files.FolderListError), ContractError)
 decode_folder_children = |outcome| match outcome {
 	Answered({ tag: 51, payload: [flags, .. as rest], handles }) if flags <= 3 => {
-		n = ServiceWire.get_u32(rest, 0)?.to_u64()
+		n = (ServiceWire.get_u32(rest, 0) ? |_| Wire(ShortOperand)).to_u64()
 		if n != handles.len() or n > rest.len() - 4 {
-			return Err("a children count that does not match its handles")
+			return Err(ChildrenCountMismatch)
 		}
 		kinds = rest.sublist({ start: 4, len: n })
 		snapshot_bytes = rest.sublist({ start: 0, len: 4 }).concat(rest.drop_first(4 + n))
-		files = FileInternal.decode_snapshot_list(snapshot_bytes, handles)?
+		files = FileInternal.decode_snapshot_list(snapshot_bytes, handles) ? |err| FileWire(err)
 		var $children = List.with_capacity(files.len())
 		var $index = 0.U64
 		for file in files {
@@ -684,85 +718,85 @@ decode_folder_children = |outcome| match outcome {
 					$children = $children.append(ChildFolder(Files.Folder.{ file }))
 				}
 				_ => {
-					return Err("an unknown child kind")
+					return Err(UnknownChildKind)
 				}
 			}
 			$index = $index + 1
 		}
 		Ok(Ok({ children: $children, completeness: decode_completeness(flags) }))
 	}
-	Answered({ tag: 52, payload: [code], handles: [] }) => Ok(Err(decode_list_error(code)?))
+	Answered({ tag: 52, payload: [code], handles: [] }) => Ok(Err(decode_list_error(code) ? |UnknownListErrorCode(c)| UnknownListErrorCode(c)))
 	Refused => Ok(Err(Refused))
-	_ => Err("an unrelated result")
+	_ => Err(UnrelatedResult)
 }
 
 read_folder_subdirectory : EngineHost.ServiceOutcome -> Try(Files.Folder, Files.FolderOpenError)
 read_folder_subdirectory = |outcome| checked("a subdirectory open", decode_folder_subdirectory(outcome))
 
-decode_folder_subdirectory : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.FolderOpenError), Str)
+decode_folder_subdirectory : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.FolderOpenError), ContractError)
 decode_folder_subdirectory = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
-	Answered({ tag: 47, payload, handles: [blob] }) => Ok(Ok(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, blob)? }))
-	Answered({ tag: 48, payload: [code], handles: [] }) => Ok(Err(decode_open_error(code)?))
-	_ => Err("an unrelated result")
+	Answered({ tag: 47, payload, handles: [blob] }) => Ok(Ok(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, blob) ? |err| FileWire(err) }))
+	Answered({ tag: 48, payload: [code], handles: [] }) => Ok(Err(decode_open_error(code) ? |UnknownOpenErrorCode(c)| UnknownOpenErrorCode(c)))
+	_ => Err(UnrelatedResult)
 }
 
 read_folder_file : EngineHost.ServiceOutcome -> Try(Engine.File, Files.FolderOpenError)
 read_folder_file = |outcome| checked("a folder file open", decode_folder_file(outcome))
 
-decode_folder_file : EngineHost.ServiceOutcome -> Try(Try(Engine.File, Files.FolderOpenError), Str)
+decode_folder_file : EngineHost.ServiceOutcome -> Try(Try(Engine.File, Files.FolderOpenError), ContractError)
 decode_folder_file = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
-	Answered({ tag: 49, payload, handles: [blob] }) => Ok(Ok(FileInternal.decode_single_snapshot(payload, blob)?))
-	Answered({ tag: 50, payload: [code], handles: [] }) => Ok(Err(decode_open_error(code)?))
-	_ => Err("an unrelated result")
+	Answered({ tag: 49, payload, handles: [blob] }) => Ok(Ok(FileInternal.decode_single_snapshot(payload, blob) ? |err| FileWire(err)))
+	Answered({ tag: 50, payload: [code], handles: [] }) => Ok(Err(decode_open_error(code) ? |UnknownOpenErrorCode(c)| UnknownOpenErrorCode(c)))
+	_ => Err(UnrelatedResult)
 }
 
 read_entry_path : EngineHost.ServiceOutcome -> Try(Str, [Unavailable, Refused])
 read_entry_path = |outcome| checked("a path request", decode_entry_path(outcome))
 
-decode_entry_path : EngineHost.ServiceOutcome -> Try(Try(Str, [Unavailable, Refused]), Str)
+decode_entry_path : EngineHost.ServiceOutcome -> Try(Try(Str, [Unavailable, Refused]), ContractError)
 decode_entry_path = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
 	Answered({ tag: 53, payload, handles: [] }) =>
 		match Str.from_utf8(payload) {
 			Ok(path) if !path.is_empty() => Ok(Ok(path))
-			_ => Err("a path that is empty or not UTF-8")
+			_ => Err(InvalidPathPayload)
 		}
 	Answered({ tag: 54, payload: [], handles: [] }) => Ok(Err(Unavailable))
-	_ => Err("an unrelated result")
+	_ => Err(UnrelatedResult)
 }
 
 read_folder_bookmark : EngineHost.ServiceOutcome -> Try(Files.Bookmark, [Unavailable, Refused])
 read_folder_bookmark = |outcome| checked("a bookmark request", decode_folder_bookmark(outcome))
 
-decode_folder_bookmark : EngineHost.ServiceOutcome -> Try(Try(Files.Bookmark, [Unavailable, Refused]), Str)
+decode_folder_bookmark : EngineHost.ServiceOutcome -> Try(Try(Files.Bookmark, [Unavailable, Refused]), ContractError)
 decode_folder_bookmark = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
 	Answered({ tag: 55, payload, handles: [] }) =>
 		match Str.from_utf8(payload) {
-			Ok(token) => Ok(Ok(Files.Bookmark.from_str(token).map_err(|_| "an empty bookmark")?))
-			Err(_) => Err("a bookmark that is not UTF-8")
+			Ok(token) => Ok(Ok(Files.Bookmark.from_str(token).map_err(|_| EmptyBookmark)?))
+			Err(_) => Err(InvalidBookmarkUtf8)
 		}
 	Answered({ tag: 56, payload: [], handles: [] }) => Ok(Err(Unavailable))
-	_ => Err("an unrelated result")
+	_ => Err(UnrelatedResult)
 }
 
 read_open_bookmark : EngineHost.ServiceOutcome -> Try(Files.Folder, Files.BookmarkError)
 read_open_bookmark = |outcome| checked("a bookmark open", decode_open_bookmark(outcome))
 
-decode_open_bookmark : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.BookmarkError), Str)
+decode_open_bookmark : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.BookmarkError), ContractError)
 decode_open_bookmark = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
-	Answered({ tag: 57, payload, handles: [blob] }) => Ok(Ok(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, blob)? }))
+	Answered({ tag: 57, payload, handles: [blob] }) => Ok(Ok(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, blob) ? |err| FileWire(err) }))
 	Answered({ tag: 58, payload: [1], handles: [] }) => Ok(Err(NotFound))
 	Answered({ tag: 58, payload: [2], handles: [] }) => Ok(Err(Unavailable))
 	Answered({ tag: 58, payload: [3], handles: [] }) => Ok(Err(TimedOut))
 	Answered({ tag: 58, payload: [4], handles: [] }) => Ok(Err(Refused))
-	_ => Err("an unrelated result")
+	_ => Err(UnrelatedResult)
 }
 
-decode_path_error : U8, Files.PathOpenError -> Try(Files.PathOpenError, Str)
+decode_path_error : U8, Files.PathOpenError -> Try(Files.PathOpenError, [UnknownPathErrorCode(U8)])
 decode_path_error = |code, wrong_kind| match code {
 	1 => Ok(NotFound)
 	2 => Ok(wrong_kind)
@@ -771,42 +805,42 @@ decode_path_error = |code, wrong_kind| match code {
 	5 => Ok(Unavailable)
 	6 => Ok(TimedOut)
 	7 => Ok(Refused)
-	_ => Err("unknown path open error code ${code.to_str()}")
+	_ => Err(UnknownPathErrorCode(code))
 }
 
 read_open_folder_at : EngineHost.ServiceOutcome -> Try(Files.Folder, Files.PathOpenError)
 read_open_folder_at = |outcome| checked("a folder path open", decode_open_folder_at(outcome))
 
-decode_open_folder_at : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.PathOpenError), Str)
+decode_open_folder_at : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.PathOpenError), ContractError)
 decode_open_folder_at = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
-	Answered({ tag: 59, payload, handles: [blob] }) => Ok(Ok(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, blob)? }))
-	Answered({ tag: 60, payload: [code], handles: [] }) => Ok(Err(decode_path_error(code, NotADirectory)?))
-	_ => Err("an unrelated result")
+	Answered({ tag: 59, payload, handles: [blob] }) => Ok(Ok(Files.Folder.{ file: FileInternal.decode_single_snapshot(payload, blob) ? |err| FileWire(err) }))
+	Answered({ tag: 60, payload: [code], handles: [] }) => Ok(Err(decode_path_error(code, NotADirectory) ? |UnknownPathErrorCode(c)| UnknownPathErrorCode(c)))
+	_ => Err(UnrelatedResult)
 }
 
 read_open_file_at : EngineHost.ServiceOutcome -> Try(Engine.File, Files.PathOpenError)
 read_open_file_at = |outcome| checked("a file path open", decode_open_file_at(outcome))
 
-decode_open_file_at : EngineHost.ServiceOutcome -> Try(Try(Engine.File, Files.PathOpenError), Str)
+decode_open_file_at : EngineHost.ServiceOutcome -> Try(Try(Engine.File, Files.PathOpenError), ContractError)
 decode_open_file_at = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
-	Answered({ tag: 61, payload, handles: [blob] }) => Ok(Ok(FileInternal.decode_single_snapshot(payload, blob)?))
-	Answered({ tag: 62, payload: [code], handles: [] }) => Ok(Err(decode_path_error(code, NotAFile)?))
-	_ => Err("an unrelated result")
+	Answered({ tag: 61, payload, handles: [blob] }) => Ok(Ok(FileInternal.decode_single_snapshot(payload, blob) ? |err| FileWire(err)))
+	Answered({ tag: 62, payload: [code], handles: [] }) => Ok(Err(decode_path_error(code, NotAFile) ? |UnknownPathErrorCode(c)| UnknownPathErrorCode(c)))
+	_ => Err(UnrelatedResult)
 }
 
 read_created_dir : EngineHost.ServiceOutcome -> Try(Files.Folder, Files.FolderWriteError)
 read_created_dir = |outcome| checked("a directory creation", decode_created_dir(outcome))
 
-decode_created_dir : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.FolderWriteError), Str)
+decode_created_dir : EngineHost.ServiceOutcome -> Try(Try(Files.Folder, Files.FolderWriteError), ContractError)
 decode_created_dir = |outcome| match outcome {
 	Answered({ tag: 63, payload, handles: [blob] }) => {
-		file = FileInternal.decode_single_snapshot(payload, blob)?
+		file = FileInternal.decode_single_snapshot(payload, blob) ? |err| FileWire(err)
 		if file.size() == 0 and file.mime() == "" {
 			Ok(Ok(Files.Folder.{ file }))
 		} else {
-			Err("a created directory with a size or media type")
+			Err(InvalidCreatedDirSnapshot)
 		}
 	}
 	other => decode_write_failure(64, other)
@@ -815,16 +849,16 @@ decode_created_dir = |outcome| match outcome {
 read_written_file : U16, U16 -> (EngineHost.ServiceOutcome -> Try(Engine.File, Files.FolderWriteError))
 read_written_file = |ok_tag, err_tag| |outcome| checked("a folder write", decode_written_file(ok_tag, err_tag, outcome))
 
-decode_written_file : U16, U16, EngineHost.ServiceOutcome -> Try(Try(Engine.File, Files.FolderWriteError), Str)
+decode_written_file : U16, U16, EngineHost.ServiceOutcome -> Try(Try(Engine.File, Files.FolderWriteError), ContractError)
 decode_written_file = |ok_tag, err_tag, outcome| match outcome {
-	Answered({ tag, payload, handles: [blob] }) if tag == ok_tag => Ok(Ok(FileInternal.decode_single_snapshot(payload, blob)?))
+	Answered({ tag, payload, handles: [blob] }) if tag == ok_tag => Ok(Ok(FileInternal.decode_single_snapshot(payload, blob) ? |err| FileWire(err)))
 	other => decode_write_failure(err_tag, other)
 }
 
 read_deleted_file : EngineHost.ServiceOutcome -> Try({}, Files.FolderWriteError)
 read_deleted_file = |outcome| checked("a file deletion", decode_deleted_file(outcome))
 
-decode_deleted_file : EngineHost.ServiceOutcome -> Try(Try({}, Files.FolderWriteError), Str)
+decode_deleted_file : EngineHost.ServiceOutcome -> Try(Try({}, Files.FolderWriteError), ContractError)
 decode_deleted_file = |outcome| match outcome {
 	Answered({ tag: 73, payload: [], handles: [] }) => Ok(Ok({}))
 	other => decode_write_failure(74, other)
@@ -832,7 +866,7 @@ decode_deleted_file = |outcome| match outcome {
 
 ## Show a decoded answer in an expect: its result, or `contract` for an answer
 ## outside the service's contract, which the reader turns into a crash.
-decoded_text : Try(Try(value, error), Str), (Try(value, error) -> Str) -> Str
+decoded_text : Try(Try(value, error), ContractError), (Try(value, error) -> Str) -> Str
 decoded_text = |decoded, show| match decoded {
 	Ok(result) => show(result)
 	Err(_) => "contract"
@@ -1069,7 +1103,7 @@ expect {
 	codes : List(U8)
 	codes = [1, 2, 3, 4, 5, 6, 7, 8]
 	actual = codes.map(decode_write_error)
-	expected : List(Try(Files.FolderWriteError, Str))
+	expected : List(Try(Files.FolderWriteError, [UnknownWriteErrorCode(U8)]))
 	expected = [Ok(NotFound), Ok(AlreadyExists), Ok(InvalidPath), Ok(AccessDenied), Ok(TooLarge), Ok(Unreadable), Ok(Unavailable), Ok(Refused)]
 	actual == expected and decode_write_error(0).is_err() and decode_write_error(99).is_err()
 }

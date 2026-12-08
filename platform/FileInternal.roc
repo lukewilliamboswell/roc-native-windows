@@ -273,6 +273,27 @@ FileInternal := [].{
 	## fit in the instance's handle table.
 	Received : { files : List(File), refused : U64 }
 
+	## Wire decoding error for file snapshots, handle events, and worker answers.
+	WireError : [
+		TruncatedRecord,
+		InvalidUtf8,
+		TrailingBytes,
+		WrongHandleKind,
+		HandleCountMismatch,
+		WorkerHandleCountMismatch,
+	]
+
+	## Format a [WireError] for a contract diagnostic or engine callback boundary.
+	format_wire_error : WireError -> Str
+	format_wire_error = |err| match err {
+		TruncatedRecord => "truncated file record"
+		InvalidUtf8 => "a file record contains invalid UTF-8"
+		TrailingBytes => "trailing bytes in a file record"
+		WrongHandleKind => "a file snapshot needs a file handle"
+		HandleCountMismatch => "file event's count does not match its handles"
+		WorkerHandleCountMismatch => "worker answer's handle count does not match its handles"
+	}
+
 	## Listen for files arriving from a file picker, folder picker, or Explorer drop.
 	on_files : [Change, Drop, Paste], Engine.HandlerOf(ctx, Received) -> Engine.Attr(ctx)
 	on_files = |event, handler| {
@@ -282,7 +303,16 @@ FileInternal := [].{
 			Drop => "drop"
 			Paste => "paste"
 		}
-		EngineHost.on_handles({ event: name, kind: FileInternal.event_kind, policy: { prevent: False, stop: False }, decode: decode_files }, handler)
+		# EngineHost.on_handles requires a Str error in its decode callback.
+		EngineHost.on_handles(
+			{
+				event: name,
+				kind: FileInternal.event_kind,
+				policy: { prevent: False, stop: False },
+				decode: |bytes, handles| decode_files(bytes, handles).map_err(FileInternal.format_wire_error),
+			},
+			handler,
+		)
 	}
 
 	## The hosted operations a worker's files and builders carry by value.
@@ -328,11 +358,11 @@ FileInternal := [].{
 	## of any other kind, which has moved to the page. The output itself
 	## carries every fact the page's file uses, so a snapshot is checked and
 	## skipped; the handles come back in order for the output's parser.
-	decode_worker_answer : List(U8), List(EngineHost.HostHandle) -> Try({ output : List(U8), handles : List(EngineHost.HostHandle) }, Str)
+	decode_worker_answer : List(U8), List(EngineHost.HostHandle) -> Try({ output : List(U8), handles : List(EngineHost.HostHandle) }, WireError)
 	decode_worker_answer = |bytes, handles| {
-		count = get_u32({ bytes, offset: 0 })?
+		count = get_u32({ bytes, offset: 0 }) ? |_| TruncatedRecord
 		if count.value.to_u64() != handles.len() or handles.len() > 64 {
-			return Err("worker answer's handle count does not match its handles")
+			return Err(WorkerHandleCountMismatch)
 		}
 		var $rest = count.rest
 		for handle in handles {
@@ -345,11 +375,11 @@ FileInternal := [].{
 
 	## Decode a counted list of file snapshots (`count:u32 (size:u64 name:str mime:str)*count`)
 	## with matching host handles and no trailing bytes.
-	decode_snapshot_list : List(U8), List(EngineHost.HostHandle) -> Try(List(File), Str)
+	decode_snapshot_list : List(U8), List(EngineHost.HostHandle) -> Try(List(File), WireError)
 	decode_snapshot_list = |bytes, handles| {
-		count = get_u32({ bytes, offset: 0 })?
+		count = get_u32({ bytes, offset: 0 }) ? |_| TruncatedRecord
 		if count.value.to_u64() != handles.len() {
-			return Err("file snapshot count does not match handles")
+			return Err(HandleCountMismatch)
 		}
 		var $rest = count.rest
 		var $files = []
@@ -358,22 +388,22 @@ FileInternal := [].{
 			$rest = decoded.rest
 			$files = $files.append(decoded.file)
 		}
-		finish($rest)?
+		finish($rest) ? |_| TrailingBytes
 		Ok($files)
 	}
 
 	## Decode a single file snapshot (`size:u64 name:str mime:str`) with its handle
 	## and no trailing bytes.
-	decode_single_snapshot : List(U8), EngineHost.HostHandle -> Try(File, Str)
+	decode_single_snapshot : List(U8), EngineHost.HostHandle -> Try(File, WireError)
 	decode_single_snapshot = |bytes, blob| {
 		decoded = decode_snapshot({ bytes, offset: 0 }, blob)?
-		finish(decoded.rest)?
+		finish(decoded.rest) ? |_| TrailingBytes
 		Ok(decoded.file)
 	}
 
 	## Decode a file-selection payload (`count:u32 refused:u32 (size:u64 name:str mime:str)*count`)
 	## with matching host handles and no trailing bytes.
-	decode_received : List(U8), List(EngineHost.HostHandle) -> Try(Received, Str)
+	decode_received : List(U8), List(EngineHost.HostHandle) -> Try(Received, WireError)
 	decode_received = decode_files
 
 	## Listener payload kind for files delivered by a native picker or drop event.
@@ -405,10 +435,10 @@ Cursor : { bytes : List(U8), offset : U64 }
 put_range : List(U8), FileInternal.File -> List(U8)
 put_range = |out, file| ServiceWire.put_u64(ServiceWire.put_u64(out, file.start), file.len)
 
-take : Cursor, U64 -> Try({ part : List(U8), rest : Cursor }, Str)
+take : Cursor, U64 -> Try({ part : List(U8), rest : Cursor }, [TruncatedRecord])
 take = |cursor, count| {
 	if cursor.offset > cursor.bytes.len() or count > cursor.bytes.len() - cursor.offset {
-		return Err("truncated file record")
+		return Err(TruncatedRecord)
 	}
 	Ok({
 		part: cursor.bytes.sublist({ start: cursor.offset, len: count }),
@@ -416,39 +446,39 @@ take = |cursor, count| {
 	})
 }
 
-get_u32 : Cursor -> Try({ value : U32, rest : Cursor }, Str)
+get_u32 : Cursor -> Try({ value : U32, rest : Cursor }, [TruncatedRecord])
 get_u32 = |cursor| match cursor.bytes.drop_first(cursor.offset) {
 	[a, b, c, d, ..] => {
 		value = a.to_u32() + b.to_u32().shl_wrap(8) + c.to_u32().shl_wrap(16) + d.to_u32().shl_wrap(24)
 		Ok({ value, rest: { ..cursor, offset: cursor.offset + 4 } })
 	}
-	_ => Err("truncated file record")
+	_ => Err(TruncatedRecord)
 }
 
-get_u64 : Cursor -> Try({ value : U64, rest : Cursor }, Str)
+get_u64 : Cursor -> Try({ value : U64, rest : Cursor }, [TruncatedRecord])
 get_u64 = |cursor| {
 	low = get_u32(cursor)?
 	high = get_u32(low.rest)?
 	Ok({ value: low.value.to_u64() + high.value.to_u64().shl_wrap(32), rest: high.rest })
 }
 
-get_text : Cursor -> Try({ value : Str, rest : Cursor }, Str)
+get_text : Cursor -> Try({ value : Str, rest : Cursor }, [TruncatedRecord, InvalidUtf8])
 get_text = |cursor| {
-	length = get_u32(cursor)?
-	piece = take(length.rest, length.value.to_u64())?
-	value = Str.from_utf8(piece.part) ? |_| "a file record contains invalid UTF-8"
+	length = get_u32(cursor) ? |_| TruncatedRecord
+	piece = take(length.rest, length.value.to_u64()) ? |_| TruncatedRecord
+	value = Str.from_utf8(piece.part) ? |_| InvalidUtf8
 	Ok({ value, rest: piece.rest })
 }
 
-finish : Cursor -> Try({}, Str)
-finish = |cursor| if (cursor.offset == cursor.bytes.len()) Ok({}) else Err("trailing bytes in a file record")
+finish : Cursor -> Try({}, [TrailingBytes])
+finish = |cursor| if (cursor.offset == cursor.bytes.len()) Ok({}) else Err(TrailingBytes)
 
-decode_files : List(U8), List(EngineHost.HostHandle) -> Try(FileInternal.Received, Str)
+decode_files : List(U8), List(EngineHost.HostHandle) -> Try(FileInternal.Received, FileInternal.WireError)
 decode_files = |bytes, handles| {
-	count = get_u32({ bytes, offset: 0 })?
-	refused = get_u32(count.rest)?
+	count = get_u32({ bytes, offset: 0 }) ? |_| TruncatedRecord
+	refused = get_u32(count.rest) ? |_| TruncatedRecord
 	if count.value.to_u64() != handles.len() {
-		return Err("file event's count does not match its handles")
+		return Err(HandleCountMismatch)
 	}
 	var $rest = refused.rest
 	var $files = []
@@ -457,18 +487,24 @@ decode_files = |bytes, handles| {
 		$rest = row.rest
 		$files = $files.append(row.file)
 	}
-	finish($rest)?
+	finish($rest) ? |_| TrailingBytes
 	Ok({ files: $files, refused: refused.value.to_u64() })
 }
 
-decode_snapshot : Cursor, EngineHost.HostHandle -> Try({ file : FileInternal.File, rest : Cursor }, Str)
+decode_snapshot : Cursor, EngineHost.HostHandle -> Try({ file : FileInternal.File, rest : Cursor }, FileInternal.WireError)
 decode_snapshot = |cursor, blob| {
 	if HandleWire.kind(blob) != FileInternal.kind {
-		return Err("a file snapshot needs a file handle")
+		return Err(WrongHandleKind)
 	}
-	size = get_u64(cursor)?
-	name = get_text(size.rest)?
-	mime = get_text(name.rest)?
+	size = get_u64(cursor) ? |_| TruncatedRecord
+	name = get_text(size.rest) ? |err| match err {
+		TruncatedRecord => TruncatedRecord
+		InvalidUtf8 => InvalidUtf8
+	}
+	mime = get_text(name.rest) ? |err| match err {
+		TruncatedRecord => TruncatedRecord
+		InvalidUtf8 => InvalidUtf8
+	}
 	Ok({
 		file: FileInternal.blob_snapshot(blob, { name: name.value, mime: mime.value, size: size.value }),
 		rest: mime.rest,
