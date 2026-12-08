@@ -32,14 +32,14 @@ platform ""
 		"roc_task_open": Hosted.open!,
 		"roc_task_read": Hosted.read!,
 		"roc_task_size": Hosted.size!,
-		"roc_windows_register_clipboard": Features.clipboard!,
-		"roc_windows_register_direct3d": Features.direct3d!,
-		"roc_windows_register_files": Features.files!,
-		"roc_windows_register_grid": Features.grid!,
-		"roc_windows_register_http": Features.http!,
-		"roc_windows_register_image_codecs": Features.image_codecs!,
-		"roc_windows_register_taskbar": Features.taskbar!,
-		"roc_windows_register_workers": Features.workers!,
+		"roc_windows_register_clipboard": FeatureHost.clipboard!,
+		"roc_windows_register_direct3d": FeatureHost.direct3d!,
+		"roc_windows_register_files": FeatureHost.files!,
+		"roc_windows_register_grid": FeatureHost.grid!,
+		"roc_windows_register_http": FeatureHost.http!,
+		"roc_windows_register_image_codecs": FeatureHost.image_codecs!,
+		"roc_windows_register_taskbar": FeatureHost.taskbar!,
+		"roc_windows_register_workers": FeatureHost.workers!,
 	}
 	targets: {
 		inputs_dir: "targets/",
@@ -51,6 +51,7 @@ import engine.EngineHost
 import Clipboard
 import Effects
 import Engine
+import FeatureHost
 import Features
 import Files
 import Hosted
@@ -85,9 +86,7 @@ keys_for_host = || ((ProgramCore.driver(main)).keys)()
 ## Mount with the boot bytes the host read for those declarations.
 init_for_host! : List(U8) => Step
 init_for_host! = |boot| {
-	for register! in native.register {
-		_ = register!()
-	}
+	_ = FeatureHost.run_all!(native)
 	(state, cmds, work) = ((ProgramCore.driver(main)).init)(boot)
 	{ cmds, state: Box.box(state), work }
 }

@@ -8,7 +8,7 @@ import pf.Win
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
-native = Win.Features.use([Win.Features.image_codecs!, Win.Features.direct3d!])
+native = Win.Features.use([Win.Features.image_codecs, Win.Features.direct3d])
 
 ## The choices on the page. One appearance signal is derived from them.
 Choices : {

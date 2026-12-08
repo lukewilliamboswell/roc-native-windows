@@ -6,7 +6,7 @@ import pf.Win
 main : Engine.Program(_)
 main = Engine.program(|| Engine.state(0.I64, view))
 
-native = Win.Features.use([Win.Features.image_codecs!])
+native = Win.Features.use([Win.Features.image_codecs])
 
 ## The plain Windows look: system accent, colors, font and light or dark mode.
 CounterStyle := {

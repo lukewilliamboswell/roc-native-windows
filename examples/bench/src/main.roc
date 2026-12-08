@@ -14,7 +14,7 @@ main = Engine.program_store(
 	|boot| view(Bench.from_boot(boot)),
 )
 
-native = Win.Features.use([Win.Features.image_codecs!, Win.Features.direct3d!, Win.Features.grid!])
+native = Win.Features.use([Win.Features.image_codecs, Win.Features.direct3d, Win.Features.grid])
 
 store = Engine.store(
 	BenchRoom,

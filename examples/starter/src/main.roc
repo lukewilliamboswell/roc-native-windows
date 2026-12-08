@@ -8,7 +8,7 @@ import pf.Win
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
-native = Win.Features.use([Win.Features.image_codecs!])
+native = Win.Features.use([Win.Features.image_codecs])
 
 store = Engine.store(
 	ReadingRoom,

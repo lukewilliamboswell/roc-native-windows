@@ -8,7 +8,7 @@ import pf.Win
 main : Engine.Program(_)
 main = Engine.program_store({}, |_boot| store, |_boot| view())
 
-native = Win.Features.use([Win.Features.direct3d!, Win.Features.files!, Win.Features.clipboard!])
+native = Win.Features.use([Win.Features.direct3d, Win.Features.files, Win.Features.clipboard])
 
 ## The picked files, keyed by the order they were picked in.
 Queue : Engine.Table(U64, File)

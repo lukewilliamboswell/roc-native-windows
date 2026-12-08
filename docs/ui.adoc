@@ -642,8 +642,8 @@ appearance: Engine.const({ backdrop: Mica })
   (client pixels), `aspect` (width over height), `scale` (DPI over 96) and
   `dark` (1 in a dark scheme) when the shader declares them and
   `parameters` leaves them out. Return opaque color: the host composites
-  any transparency over the window color. Apps that use one call
-  `Win.Features.direct3d!`.
+  any transparency over the window color. Apps that use one list
+  `Win.Features.direct3d` in `native`.
 
 The backdrop shows through the window ground and everything on it: text,
 images, `Transparent` panels, the space around rounded corners and

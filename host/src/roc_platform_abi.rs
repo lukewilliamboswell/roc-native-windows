@@ -1604,35 +1604,35 @@ unsafe extern "C" {
     /// Roc signature: U64 => U64
     pub fn roc_task_size(arg0: u64) -> u64;
 
-    /// Hosted symbol for Features.clipboard!
+    /// Hosted symbol for FeatureHost.clipboard!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_clipboard() -> u8;
 
-    /// Hosted symbol for Features.direct3d!
+    /// Hosted symbol for FeatureHost.direct3d!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_direct3d() -> u8;
 
-    /// Hosted symbol for Features.files!
+    /// Hosted symbol for FeatureHost.files!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_files() -> u8;
 
-    /// Hosted symbol for Features.grid!
+    /// Hosted symbol for FeatureHost.grid!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_grid() -> u8;
 
-    /// Hosted symbol for Features.http!
+    /// Hosted symbol for FeatureHost.http!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_http() -> u8;
 
-    /// Hosted symbol for Features.image_codecs!
+    /// Hosted symbol for FeatureHost.image_codecs!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_image_codecs() -> u8;
 
-    /// Hosted symbol for Features.taskbar!
+    /// Hosted symbol for FeatureHost.taskbar!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_taskbar() -> u8;
 
-    /// Hosted symbol for Features.workers!
+    /// Hosted symbol for FeatureHost.workers!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_workers() -> u8;
 

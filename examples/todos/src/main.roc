@@ -11,7 +11,7 @@ import TodoStyle
 main : Engine.Program(_)
 main = Engine.program_store({ zone_days: 366 }, |boot| store.with_initial(cells.clock, { now: boot.now_ms, zone: boot.zone }), |_boot| view())
 
-native = Win.Features.use([Win.Features.image_codecs!])
+native = Win.Features.use([Win.Features.image_codecs])
 
 Clock : { now : I64, zone : Engine.Zone }
 

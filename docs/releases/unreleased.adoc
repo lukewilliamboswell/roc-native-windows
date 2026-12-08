@@ -14,3 +14,11 @@ update it to 0.9.0 when updating the platform.
 * `Chord.primary` now returns one chord instead of Ctrl and Meta alternatives.
 On Windows a primary chord requires Ctrl. A key event's `heard` field is the
 declared primary chord, not the Ctrl chord it matched.
+
+== Breaking: native features in `native`
+
+* A `Win.Features` registration is now an opaque value, not an effectful
+function, so the names lose their `!`. Replace each
+`Win.Features.<name>!` in `native` with `Win.Features.<name>`, for example
+`native = Win.Features.use([Win.Features.direct3d, Win.Features.files])`.
+App code can no longer build a registration of its own or run one.

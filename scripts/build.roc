@@ -108,6 +108,10 @@ check! = |roc| {
 		step!(roc, ["check", file])?
 		step!(roc, ["test", file])?
 	}
+	step!(roc, ["check", "tests/forged-registration/allowed.roc"])?
+	for (file, diagnostic) in forged_registrations {
+		refused!(roc, "tests/forged-registration/${file}", diagnostic)?
+	}
 	system = System.target!()
 	can_fuzz = match (system.os(), system.arch()) {
 		(MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
@@ -318,6 +322,31 @@ expect link_files("lld-link -IMPLIB:C:\\Dev Folder\\probe.lib C:\\Dev Folder\\bu
 command = |program, args| Cmd.new(OsStr.from_str(program)).args(args.map(OsStr.from_str))
 
 step! = |program, args| run!(command(program, args), "${program} ${Str.join_with(args, " ")}")
+
+# App code can neither build nor run a feature registration: each of these
+# apps must fail `roc check` with the diagnostic beside it, while
+# `tests/forged-registration/allowed.roc` checks.
+forged_registrations = [
+	("record.roc", "type mismatch"),
+	("closure.roc", "type mismatch"),
+	("config.roc", "type mismatch"),
+	("field.roc", "does not have any fields"),
+	("register.roc", "missing method"),
+	("run.roc", "missing method"),
+]
+
+refused! = |roc, file, diagnostic| {
+	_ = Stdout.line!("+ ${roc} check ${file} (must fail: ${diagnostic})")
+	outcome = command(roc, ["check", file]).stdout(Capture).stderr(Capture).run!() ? |error| "${file}: ${Str.inspect(error)}"
+	report = Str.concat(Str.from_utf8_lossy(outcome.stdout_bytes), Str.from_utf8_lossy(outcome.stderr_bytes))
+	if outcome.status == Exited(0) {
+		Err("${file}: app code built or ran a feature registration")
+	} else if report.contains(diagnostic) {
+		Ok({})
+	} else {
+		Err("${file}: expected \"${diagnostic}\", got:\n${report}")
+	}
+}
 
 run! = |cmd, label| {
 	_ = Stdout.line!("+ ${label}")

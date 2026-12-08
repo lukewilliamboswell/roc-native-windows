@@ -9,7 +9,7 @@ import pf.Worker
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([reconcile.registration(), export_counts.registration()])
 
-native = Win.Features.use([Win.Features.direct3d!, Win.Features.workers!, Win.Features.grid!])
+native = Win.Features.use([Win.Features.direct3d, Win.Features.workers, Win.Features.grid])
 
 reconcile : Worker.Task(List(Stock.Count), Stock.Summary, Worker.Never)
 reconcile = Worker.task({
