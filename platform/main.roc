@@ -79,6 +79,7 @@ import Engine
 import FeatureHost
 import Features
 import Files
+import FluentControls
 import Hosted
 import JobInputHost
 import Layout
