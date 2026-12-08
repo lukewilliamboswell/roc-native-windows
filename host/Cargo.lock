@@ -143,6 +143,8 @@ dependencies = [
 name = "host-spec-io"
 version = "0.1.0"
 dependencies = [
+ "host-cmd",
+ "host-net",
  "proptest",
 ]
 

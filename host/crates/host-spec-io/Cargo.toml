@@ -5,5 +5,12 @@ edition = "2024"
 publish = false
 description = "Simulated connections and processes for the spec runner: a pure core with no Win32"
 
+# The simulator drives the same pure cores the real effects use, so a
+# simulated read, close or pipe stall is decided by the code that decides
+# the real one.
+[dependencies]
+host-cmd = { path = "../host-cmd" }
+host-net = { path = "../host-net" }
+
 [dev-dependencies]
 proptest = { workspace = true }
