@@ -12,7 +12,7 @@ pub mod types;
 
 pub use attrs::{
     DEFAULT_FONT_FAMILY, InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps,
-    TextEditProps, TextProps, parse_color, resolve_font_stack,
+    TextEditProps, TextProps, parse_color, parse_elevation_border, resolve_font_stack,
 };
 pub use render::{RenderedFrame, SceneRenderer};
 pub use scene::{Scene, SceneNode};
@@ -25,6 +25,7 @@ pub use transition::{
 };
 pub use types::{
     A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, CapturePolicy, ColorBrush, CursorKind,
-    DamageTracker, EdgeWidths, InputMode, Key, LayoutDir, Modifiers, NodeId, NodeKind,
-    PointerButton, SceneEvent, ScrollAxis, ShapeBar, ShapeKind, TextAlign, TextWrap,
+    DamageTracker, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop,
+    InputMode, Key, LayoutDir, Modifiers, NodeId, NodeKind, PointerButton, SceneEvent, ScrollAxis,
+    ShapeBar, ShapeKind, TextAlign, TextWrap,
 };

@@ -10,7 +10,8 @@ use taffy::style_helpers::{auto, length, percent};
 use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
     A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, CapturePolicy, CursorKind, EdgeWidths,
-    InputMode, LayoutDir, ScrollAxis, ShapeBar, ShapeKind, TextAlign, TextWrap,
+    ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, InputMode, LayoutDir,
+    ScrollAxis, ShapeBar, ShapeKind, TextAlign, TextWrap,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -160,6 +161,9 @@ pub struct PaintProps {
     pub scale: f32,
     pub clip: bool,
     pub cursor: CursorKind,
+    /// Fluent 2 gradient border painted instead of `border_color`
+    /// (`paint-elevation-border`).
+    pub elevation_border: Option<ElevationBorder>,
 }
 
 impl Default for PaintProps {
@@ -173,6 +177,7 @@ impl Default for PaintProps {
             scale: 1.0,
             clip: false,
             cursor: CursorKind::Default,
+            elevation_border: None,
         }
     }
 }
@@ -528,6 +533,76 @@ pub fn parse_shape_bars(value: &str) -> Vec<ShapeBar> {
         }
     }
     bars
+}
+
+const fn elevation(mapping: ElevationMapping, stops: [(u32, f32); 2]) -> ElevationBorder {
+    ElevationBorder {
+        mapping,
+        stops: [
+            ElevationStop {
+                position: stops[0].1,
+                color: rgba_hex(stops[0].0),
+            },
+            ElevationStop {
+                position: stops[1].1,
+                color: rgba_hex(stops[1].0),
+            },
+        ],
+    }
+}
+
+const fn rgba_hex(rgba: u32) -> Color {
+    let [r, g, b, a] = rgba.to_be_bytes();
+    Color::from_rgba8(r, g, b, a)
+}
+
+const BOTTOM: ElevationMapping = ElevationMapping::Absolute(ElevationAnchor::Bottom);
+const TOP: ElevationMapping = ElevationMapping::Absolute(ElevationAnchor::Top);
+
+/// Parse `paint-elevation-border`.
+///
+/// Presets follow `docs/design/fluent/tokens.json` `elevationBorder`:
+/// `control-light` / `control-dark`, `accent-light` / `accent-dark`,
+/// `text-light` / `text-dark`, `circle-light` / `circle-dark`, plus
+/// `text-focused:<#accent>,<#base>` (2 DIP hard-edge bottom band in `accent`,
+/// `base` elsewhere). `none` or empty clears the border.
+#[must_use]
+pub fn parse_elevation_border(value: &str) -> Option<ElevationBorder> {
+    let value = value.trim();
+    let preset = match value {
+        "control-light" => elevation(BOTTOM, [(0x0000_0029, 0.99), (0x0000_000F, 3.0)]),
+        "control-dark" => elevation(TOP, [(0xFFFF_FF18, 0.99), (0xFFFF_FF12, 3.0)]),
+        "accent-light" => elevation(BOTTOM, [(0x0000_0066, 0.99), (0xFFFF_FF14, 3.0)]),
+        "accent-dark" => elevation(BOTTOM, [(0x0000_0023, 0.99), (0xFFFF_FF14, 3.0)]),
+        "text-light" => elevation(BOTTOM, [(0x0000_0072, 1.0), (0x0000_000F, 2.0)]),
+        "text-dark" => elevation(BOTTOM, [(0xFFFF_FF8B, 1.0), (0xFFFF_FF12, 2.0)]),
+        "circle-light" => elevation(
+            ElevationMapping::Relative,
+            [(0x0000_000F, 0.5), (0x0000_0029, 0.7)],
+        ),
+        "circle-dark" => elevation(
+            ElevationMapping::Relative,
+            [(0xFFFF_FF12, 0.5), (0xFFFF_FF18, 0.7)],
+        ),
+        _ => {
+            let args = value.strip_prefix("text-focused:")?;
+            let (accent, base) = args.split_once(',')?;
+            return Some(ElevationBorder {
+                mapping: BOTTOM,
+                stops: [
+                    ElevationStop {
+                        position: 2.0,
+                        color: parse_color(accent)?,
+                    },
+                    ElevationStop {
+                        position: 2.0,
+                        color: parse_color(base)?,
+                    },
+                ],
+            });
+        }
+    };
+    Some(preset)
 }
 
 /// Parse `a11y-role`.

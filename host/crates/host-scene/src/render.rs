@@ -4,14 +4,17 @@
 //! (`render_bgra_premul`, matching DirectComposition `DXGI_FORMAT_B8G8R8A8_UNORM`
 //! with `DXGI_ALPHA_MODE_PREMULTIPLIED`).
 
-use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, Shape, Stroke};
+use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, RoundedRectRadii, Shape, Stroke};
 use parley::{Layout, PositionedLayoutItem};
-use peniko::Color;
+use peniko::{Color, Fill, Gradient};
 use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 
 use crate::attrs::TextProps;
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
-use crate::types::{ColorBrush, NodeId, NodeKind, ShapeKind, TextAlign, TextWrap};
+use crate::types::{
+    ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, NodeId, NodeKind,
+    ShapeKind, TextAlign, TextWrap,
+};
 
 /// Rendered premultiplied pixel buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,7 +268,11 @@ fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine
     }
 
     let bw = node.effective_border_width();
-    if let Some(border_color) = node.effective_border_color()
+    if let Some(elevation) = node.paint_props.elevation_border
+        && !bw.is_zero()
+    {
+        paint_elevation_border(ctx, rect, radius, bw, elevation, transform);
+    } else if let Some(border_color) = node.effective_border_color()
         && !bw.is_zero()
     {
         ctx.set_transform(transform);
@@ -339,7 +346,14 @@ fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
                 ctx.set_paint(c);
                 ctx.fill_path(&path);
             }
-            if let Some(sc) = stroke_color
+            if let Some(elevation) = node.paint_props.elevation_border
+                && stroke_width > 0.0
+            {
+                let bounds = Rect::new(cx - r, cy - r, cx + r, cy + r);
+                ctx.set_paint(elevation_gradient(bounds, elevation));
+                ctx.set_stroke(Stroke::new(f64::from(stroke_width)));
+                ctx.stroke_path(&path);
+            } else if let Some(sc) = stroke_color
                 && stroke_width > 0.0
             {
                 ctx.set_paint(sc);
@@ -494,6 +508,88 @@ fn paint_text_edit(
     }
 
     ctx.pop_layer();
+}
+
+/// Paint a Fluent 2 elevation border: the border ring of `rect` (`bw` wide)
+/// filled with the vertical `elevation` gradient.
+fn paint_elevation_border(
+    ctx: &mut RenderContext,
+    rect: Rect,
+    radius: f32,
+    bw: EdgeWidths,
+    elevation: ElevationBorder,
+    transform: Affine,
+) {
+    ctx.set_transform(transform);
+    ctx.set_paint(elevation_gradient(rect, elevation));
+    let uniform = (bw.top - bw.right).abs() <= f32::EPSILON
+        && (bw.top - bw.bottom).abs() <= f32::EPSILON
+        && (bw.top - bw.left).abs() <= f32::EPSILON;
+    if uniform {
+        // Same geometry as the solid uniform border: a stroke centred half a
+        // border width inside the border box.
+        let inset = f64::from(bw.top) * 0.5;
+        let stroke_rect = rect.inset(-inset);
+        if stroke_rect.width() > 0.0 && stroke_rect.height() > 0.0 {
+            ctx.set_stroke(Stroke::new(f64::from(bw.top)));
+            let path = rounded_rect_path(stroke_rect, (radius - bw.top * 0.5).max(0.0));
+            ctx.stroke_path(&path);
+        }
+        return;
+    }
+    // Non-uniform widths (e.g. a focused text field's 2 DIP bottom): fill the ring
+    // between the outer rounded rect and the inner padding-box rounded rect.
+    let outer_r = f64::from(radius)
+        .min(rect.width().min(rect.height()) * 0.5)
+        .max(0.0);
+    let mut ring = rounded_rect_path(rect, radius);
+    let inner = Rect::new(
+        rect.x0 + f64::from(bw.left),
+        rect.y0 + f64::from(bw.top),
+        rect.x1 - f64::from(bw.right),
+        rect.y1 - f64::from(bw.bottom),
+    );
+    if inner.width() > 0.0 && inner.height() > 0.0 {
+        let corner = |a: f32, b: f32| (outer_r - f64::from(a.max(b))).max(0.0);
+        let radii = RoundedRectRadii::new(
+            corner(bw.top, bw.left),
+            corner(bw.top, bw.right),
+            corner(bw.bottom, bw.right),
+            corner(bw.bottom, bw.left),
+        );
+        ring.extend(RoundedRect::from_rect(inner, radii).to_path(0.1));
+    }
+    ctx.set_fill_rule(Fill::EvenOdd);
+    ctx.fill_path(&ring);
+    ctx.set_fill_rule(Fill::NonZero);
+}
+
+/// Vertical linear gradient for `elevation` over the border box `rect`.
+fn elevation_gradient(rect: Rect, elevation: ElevationBorder) -> Gradient {
+    let [first, last] = elevation.stops;
+    let (start, end, length) = match elevation.mapping {
+        ElevationMapping::Relative => ((rect.x0, rect.y0), (rect.x0, rect.y1), 1.0_f32),
+        ElevationMapping::Absolute(anchor) => {
+            // Extend the line 1 DIP past the last stop so a hard edge at the
+            // last stop stays inside the ramp and the pad region beyond it
+            // takes the last colour.
+            let length = first.position.max(last.position).max(0.0) + 1.0;
+            let (y0, dir) = match anchor {
+                ElevationAnchor::Top => (rect.y0, 1.0),
+                ElevationAnchor::Bottom => (rect.y1, -1.0),
+            };
+            (
+                (rect.x0, y0),
+                (rect.x0, y0 + dir * f64::from(length)),
+                length,
+            )
+        }
+    };
+    let offset = |position: f32| (position / length).clamp(0.0, 1.0);
+    let first_offset = offset(first.position);
+    let last_offset = offset(last.position).max(first_offset);
+    Gradient::new_linear(start, end)
+        .with_stops([(first_offset, first.color), (last_offset, last.color)])
 }
 
 fn rounded_rect_path(rect: Rect, radius: f32) -> BezPath {

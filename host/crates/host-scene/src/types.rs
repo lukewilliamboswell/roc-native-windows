@@ -235,6 +235,46 @@ impl EdgeWidths {
     }
 }
 
+/// Vertical edge of the border box an absolute elevation-border band is
+/// measured from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElevationAnchor {
+    Top,
+    Bottom,
+}
+
+/// How elevation-border stop positions map onto the border box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElevationMapping {
+    /// Stop positions are DIPs measured from the `anchor` edge, so the band is
+    /// the same size on every control (WinUI `MappingMode=Absolute`).
+    Absolute(ElevationAnchor),
+    /// Stop positions are fractions of the border-box height from the top
+    /// (WinUI `MappingMode=RelativeToBoundingBox`).
+    Relative,
+}
+
+/// One elevation-border gradient stop: `position` is DIPs (absolute mapping)
+/// or a `0.0..=1.0` fraction (relative mapping).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElevationStop {
+    pub position: f32,
+    pub color: Color,
+}
+
+/// Fluent 2 control elevation border (`paint-elevation-border` wire attr): a
+/// vertical linear gradient painted over the node's border stroke instead of
+/// the solid `border-color`.
+///
+/// The gradient pads: the first colour holds before the first stop and the
+/// last colour after the last stop; equal positions make a hard edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElevationBorder {
+    pub mapping: ElevationMapping,
+    /// Two stops in ascending `position` order.
+    pub stops: [ElevationStop; 2],
+}
+
 /// Accessibility role (`a11y-role` wire attr).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum A11yRole {

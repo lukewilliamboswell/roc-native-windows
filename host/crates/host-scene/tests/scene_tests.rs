@@ -1,8 +1,9 @@
 //! Unit and integration tests for `host-scene`.
 
 use host_scene::{
-    ColorBrush, CursorKind, DefaultWordBreaker, Easing, Key, Modifiers, NodeId, NodeKind,
-    PointerButton, Scene, SceneEvent, WordBreaker, parse_color, resolve_font_stack,
+    ColorBrush, CursorKind, DefaultWordBreaker, Easing, ElevationAnchor, ElevationMapping, Key,
+    Modifiers, NodeId, NodeKind, PointerButton, Scene, SceneEvent, WordBreaker, parse_color,
+    parse_elevation_border, resolve_font_stack,
 };
 use peniko::Color;
 
@@ -250,6 +251,187 @@ fn scroll_container_clamps_and_offsets_children() {
             && (*view_h - 100.0).abs() < 1e-3
             && (*content_h - 350.0).abs() < 1e-3
     )));
+}
+
+#[test]
+fn elevation_border_wire_values_parse() {
+    let control = parse_elevation_border("control-light").unwrap();
+    assert_eq!(
+        control.mapping,
+        ElevationMapping::Absolute(ElevationAnchor::Bottom)
+    );
+    assert_eq!(control.stops[0].position, 0.99);
+    assert_eq!(control.stops[0].color, Color::from_rgba8(0, 0, 0, 0x29));
+    assert_eq!(control.stops[1].position, 3.0);
+    assert_eq!(control.stops[1].color, Color::from_rgba8(0, 0, 0, 0x0F));
+    assert_eq!(
+        parse_elevation_border("control-dark").unwrap().mapping,
+        ElevationMapping::Absolute(ElevationAnchor::Top)
+    );
+    let accent = parse_elevation_border("accent-dark").unwrap();
+    assert_eq!(accent.stops[0].color, Color::from_rgba8(0, 0, 0, 0x23));
+    assert_eq!(
+        accent.stops[1].color,
+        Color::from_rgba8(255, 255, 255, 0x14)
+    );
+    let text = parse_elevation_border("text-dark").unwrap();
+    assert_eq!((text.stops[0].position, text.stops[1].position), (1.0, 2.0));
+    assert_eq!(text.stops[0].color, Color::from_rgba8(255, 255, 255, 0x8B));
+    let circle = parse_elevation_border("circle-light").unwrap();
+    assert_eq!(circle.mapping, ElevationMapping::Relative);
+    assert_eq!(
+        (circle.stops[0].position, circle.stops[1].position),
+        (0.5, 0.7)
+    );
+    let focused = parse_elevation_border("text-focused:#005FB8FF,#0000000F").unwrap();
+    assert_eq!(focused.stops[0].position, 2.0);
+    assert_eq!(focused.stops[1].position, 2.0);
+    assert_eq!(
+        focused.stops[0].color,
+        Color::from_rgba8(0, 0x5F, 0xB8, 0xFF)
+    );
+    assert_eq!(focused.stops[1].color, Color::from_rgba8(0, 0, 0, 0x0F));
+    assert_eq!(parse_elevation_border("none"), None);
+    assert_eq!(parse_elevation_border("text-focused:#005FB8FF"), None);
+    assert_eq!(parse_elevation_border("control-sepia"), None);
+}
+
+/// Render a 40x24 DIP border box carrying `attrs` into a 48x32 frame, twice,
+/// asserting the two renders are bit-identical.
+fn render_box(attrs: &[(&str, &str)]) -> Vec<u8> {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "48", "32");
+    scene.set_attr(root, "layout-dir", "stack");
+    let node = make_box(&mut scene, 2, "40", "24");
+    for (key, value) in attrs {
+        scene.set_attr(node, key, value);
+    }
+    scene.set_children(root, &[node]);
+    scene.set_root(Some(root));
+    scene.layout(48.0, 32.0, 1.0);
+    let first = scene.render_rgba(48, 32);
+    let second = scene.render_rgba(48, 32);
+    assert_eq!(
+        first.pixels, second.pixels,
+        "vello_cpu must be bit-deterministic"
+    );
+    first.pixels
+}
+
+fn px(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+    let i = (y * width + x) * 4;
+    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+}
+
+fn assert_near(actual: u8, expected: u8, what: &str) {
+    assert!(
+        actual.abs_diff(expected) <= 2,
+        "{what}: got {actual}, expected about {expected}"
+    );
+}
+
+fn distinct_alphas(pixels: &[u8]) -> usize {
+    let (chunks, _) = pixels.as_chunks::<4>();
+    let mut alphas: Vec<u8> = chunks.iter().map(|p| p[3]).collect();
+    alphas.sort_unstable();
+    alphas.dedup();
+    alphas.len()
+}
+
+#[test]
+fn elevation_borders_render_fluent_gradients() {
+    let border = [("border-width", "1"), ("radius", "4")];
+
+    // Light control: bottom-anchored 3 DIP band, darker at the bottom.
+    let light = render_box(&[
+        border[0],
+        border[1],
+        ("paint-elevation-border", "control-light"),
+    ]);
+    assert_near(px(&light, 48, 20, 23)[3], 0x29, "light bottom border");
+    assert_near(px(&light, 48, 20, 0)[3], 0x0F, "light top border");
+    assert_near(px(&light, 48, 0, 12)[3], 0x0F, "light side border");
+    assert_eq!(px(&light, 48, 20, 12), [0, 0, 0, 0], "interior untouched");
+    assert_eq!(px(&light, 48, 44, 28), [0, 0, 0, 0], "outside untouched");
+    assert!(
+        distinct_alphas(&light) > 3,
+        "rounded corners are anti-aliased"
+    );
+
+    // A solid border of the same width covers the same pixels in one colour.
+    let solid = render_box(&[border[0], border[1], ("border-color", "#0000000F")]);
+    assert_near(
+        px(&solid, 48, 20, 0)[3],
+        px(&light, 48, 20, 0)[3],
+        "solid top",
+    );
+    assert_near(px(&solid, 48, 20, 23)[3], 0x0F, "solid bottom");
+
+    // Dark control: top-anchored band, lighter at the top.
+    let dark = render_box(&[
+        border[0],
+        border[1],
+        ("paint-elevation-border", "control-dark"),
+    ]);
+    assert_near(px(&dark, 48, 20, 0)[3], 0x18, "dark top border");
+    assert_near(px(&dark, 48, 20, 23)[3], 0x12, "dark bottom border");
+    let top = px(&dark, 48, 20, 0);
+    assert_near(top[0], top[3], "white is premultiplied");
+
+    // Focused text field: 2 DIP bottom border (`t,r,b,l`), hard-edged 2 DIP
+    // accent bottom band.
+    let focused = render_box(&[
+        ("border-width", "1,1,2,1"),
+        ("radius", "2"),
+        ("paint-elevation-border", "text-focused:#005FB8FF,#0000000F"),
+    ]);
+    for y in [22, 23] {
+        let accent = px(&focused, 48, 20, y);
+        for (channel, expected) in accent.into_iter().zip([0, 0x5F, 0xB8, 0xFF]) {
+            assert_near(channel, expected, "focused accent band");
+        }
+    }
+    assert_near(
+        px(&focused, 48, 0, 21)[3],
+        0x0F,
+        "focused side just above band",
+    );
+    assert_near(px(&focused, 48, 0, 12)[3], 0x0F, "focused side");
+    assert_near(px(&focused, 48, 20, 0)[3], 0x0F, "focused top border");
+    assert_eq!(
+        px(&focused, 48, 20, 21),
+        [0, 0, 0, 0],
+        "padding box untouched"
+    );
+    assert!(distinct_alphas(&focused) > 3);
+
+    // Without a border width there is no border to paint.
+    let none = render_box(&[("paint-elevation-border", "control-light")]);
+    assert!(none.iter().all(|&b| b == 0));
+
+    // Slider thumb as a `prim-shape` circle: relative 0.5 -> 0.7 stroke ramp.
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "32", "32");
+    scene.set_attr(root, "layout-dir", "stack");
+    let thumb = NodeId(2);
+    scene.create_node(thumb, NodeKind::Shape);
+    scene.set_attr(thumb, "layout-w", "32");
+    scene.set_attr(thumb, "layout-h", "32");
+    scene.set_attr(thumb, "shape-kind", "circle");
+    scene.set_attr(thumb, "stroke-color", "#FF0000FF");
+    scene.set_attr(thumb, "stroke-width", "2");
+    scene.set_attr(thumb, "paint-elevation-border", "circle-light");
+    scene.set_children(root, &[thumb]);
+    scene.set_root(Some(root));
+    scene.layout(32.0, 32.0, 1.0);
+    let circle = scene.render_rgba(32, 32).pixels;
+    assert_eq!(circle, scene.render_rgba(32, 32).pixels);
+    // The stroke is centred on the r = 16 circle: rows 0 and 31 at x = 16.
+    let top = px(&circle, 32, 16, 0);
+    let bottom = px(&circle, 32, 16, 31);
+    assert_eq!(top[0], 0, "gradient replaces stroke-color");
+    assert_near(top[3], 0x0F, "circle top");
+    assert_near(bottom[3], 0x29, "circle bottom");
 }
 
 #[test]

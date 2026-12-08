@@ -15,9 +15,9 @@ use taffy::prelude::{AvailableSpace, Size, TaffyTree};
 
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
-    apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges, parse_f32,
-    parse_inset, parse_justify, parse_length_pct_auto, parse_shape_bars, parse_signed_edges,
-    parse_transitions, resolve_font_stack,
+    apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
+    parse_elevation_border, parse_f32, parse_inset, parse_justify, parse_length_pct_auto,
+    parse_shape_bars, parse_signed_edges, parse_transitions, resolve_font_stack,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
@@ -879,6 +879,13 @@ impl Scene {
                 {
                     node.paint_props.clip = clip;
                     layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "paint-elevation-border" => {
+                let elevation = parse_elevation_border(value);
+                if node.paint_props.elevation_border != elevation {
+                    node.paint_props.elevation_border = elevation;
                     visual_changed = true;
                 }
             }
