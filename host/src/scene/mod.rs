@@ -8,6 +8,10 @@ pub(crate) mod icu;
 pub(crate) mod ime;
 pub(crate) mod system_facts;
 
+pub(crate) mod overlay;
+#[cfg(test)]
+mod overlay_tests;
+
 #[cfg(test)]
 mod tests;
 
