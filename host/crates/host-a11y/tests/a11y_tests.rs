@@ -1,0 +1,386 @@
+//! Unit and property tests for `host-a11y`.
+
+use accesskit::{Action, ActionData, ActionRequest, Live, Role, TextSelection, Toggled, TreeId};
+use host_a11y::{
+    A11yTree, ParleyAccessBridge, SceneAction, WINDOW_NODE_ID, a11y_to_scene_id, scene_to_a11y_id,
+};
+use host_scene::{ColorBrush, NodeId, NodeKind, Scene, SceneEvent};
+use parley::{FontContext, LayoutContext, PlainEditor};
+use proptest::prelude::*;
+
+fn build_demo_scene() -> (Scene, NodeId, NodeId, NodeId, NodeId, NodeId, NodeId) {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+    scene.set_attr(root, "layout-w", "600");
+    scene.set_attr(root, "layout-h", "400");
+    scene.set_attr(root, "layout-dir", "column");
+    scene.set_attr(root, "layout-gap", "12");
+
+    // Status InfoBar with polite live region + Retry button
+    let status = NodeId(2);
+    scene.create_node(status, NodeKind::Box);
+    scene.set_attr(status, "layout-w", "100%");
+    scene.set_attr(status, "layout-h", "48");
+    scene.set_attr(status, "a11y-role", "status");
+    scene.set_attr(status, "a11y-name", "Connection lost");
+    scene.set_attr(status, "a11y-live", "polite");
+
+    let retry = NodeId(3);
+    scene.create_node(retry, NodeKind::Box);
+    scene.set_attr(retry, "layout-w", "88");
+    scene.set_attr(retry, "layout-h", "32");
+    scene.set_attr(retry, "focusable", "true");
+    scene.set_attr(retry, "a11y-role", "button");
+    scene.set_attr(retry, "a11y-name", "Retry");
+    scene.set_attr(retry, "a11y-description", "Reconnect to LDAP directory");
+    scene.set_attr(retry, "a11y-actions", "click,focus");
+    scene.set_children(status, &[retry]);
+
+    // Label + Description nodes referenced via `a11y-id`
+    let label = NodeId(4);
+    scene.create_node(label, NodeKind::Text);
+    scene.set_text(label, "Base DN");
+    scene.set_attr(label, "a11y-id", "dn-label");
+
+    let hint = NodeId(5);
+    scene.create_node(hint, NodeKind::Text);
+    scene.set_text(hint, "Example: dc=example,dc=com");
+    scene.set_attr(hint, "a11y-id", "dn-hint");
+
+    // Slider
+    let slider = NodeId(6);
+    scene.create_node(slider, NodeKind::Box);
+    scene.set_attr(slider, "layout-w", "100%");
+    scene.set_attr(slider, "layout-h", "32");
+    scene.set_attr(slider, "focusable", "true");
+    scene.set_attr(slider, "a11y-role", "slider");
+    scene.set_attr(slider, "a11y-name", "Price ceiling");
+    scene.set_attr(slider, "a11y-value-now", "250");
+    scene.set_attr(slider, "a11y-value-min", "0");
+    scene.set_attr(slider, "a11y-value-max", "500");
+    scene.set_attr(slider, "a11y-value-step", "10");
+    scene.set_attr(slider, "a11y-value-text", "$250");
+    scene.set_attr(
+        slider,
+        "a11y-actions",
+        "focus,set-value,increment,decrement",
+    );
+
+    // TextInput referencing label & hint via `a11y-labelled-by` / `a11y-described-by`
+    let input = NodeId(7);
+    scene.create_node(input, NodeKind::TextEdit);
+    scene.set_attr(input, "layout-w", "100%");
+    scene.set_attr(input, "layout-h", "36");
+    scene.set_attr(input, "placeholder", "Enter distinguished name");
+    scene.set_attr(input, "a11y-labelled-by", "dn-label");
+    scene.set_attr(input, "a11y-described-by", "dn-hint");
+
+    scene.set_children(root, &[status, label, hint, slider, input]);
+    scene.set_root(Some(root));
+    scene.layout(600.0, 400.0, 1.0);
+
+    (scene, status, retry, label, hint, slider, input)
+}
+
+#[test]
+fn all_control_roles_cross_refs_and_empty_text_input() {
+    let (mut scene, status, retry, label, hint, slider, input) = build_demo_scene();
+    let mut tree = A11yTree::new();
+    let update = tree.build_initial_update(&mut scene, "Test Window");
+
+    assert_eq!(update.tree.as_ref().map(|t| t.root), Some(WINDOW_NODE_ID));
+    assert_eq!(update.focus, WINDOW_NODE_ID);
+
+    // Status role + Live::Polite
+    let ak_status = tree.emitted_node(scene_to_a11y_id(status)).unwrap();
+    assert_eq!(ak_status.role(), Role::Status);
+    assert_eq!(ak_status.label(), Some("Connection lost"));
+    assert_eq!(ak_status.live(), Some(Live::Polite));
+
+    // Button role + description + actions
+    let ak_retry = tree.emitted_node(scene_to_a11y_id(retry)).unwrap();
+    assert_eq!(ak_retry.role(), Role::Button);
+    assert_eq!(ak_retry.label(), Some("Retry"));
+    assert_eq!(ak_retry.description(), Some("Reconnect to LDAP directory"));
+    assert!(ak_retry.supports_action(Action::Click));
+    assert!(ak_retry.supports_action(Action::Focus));
+
+    // Slider role + numeric value range + actions
+    let ak_slider = tree.emitted_node(scene_to_a11y_id(slider)).unwrap();
+    assert_eq!(ak_slider.role(), Role::Slider);
+    assert_eq!(ak_slider.numeric_value(), Some(250.0));
+    assert_eq!(ak_slider.min_numeric_value(), Some(0.0));
+    assert_eq!(ak_slider.max_numeric_value(), Some(500.0));
+    assert_eq!(ak_slider.numeric_value_step(), Some(10.0));
+    assert_eq!(ak_slider.value(), Some("$250"));
+    assert!(ak_slider.supports_action(Action::SetValue));
+    assert!(ak_slider.supports_action(Action::Increment));
+    assert!(ak_slider.supports_action(Action::Decrement));
+
+    // Empty TextInput: placeholder mapped to HelpText, emits 1 empty TextRun child,
+    // and resolves `a11y-labelled-by` / `a11y-described-by`.
+    let ak_input = tree.emitted_node(scene_to_a11y_id(input)).unwrap();
+    assert_eq!(ak_input.role(), Role::TextInput);
+    assert_eq!(ak_input.placeholder(), Some("Enter distinguished name"));
+    assert_eq!(ak_input.labelled_by(), &[scene_to_a11y_id(label)]);
+    assert_eq!(ak_input.described_by(), &[scene_to_a11y_id(hint)]);
+    assert_eq!(ak_input.children().len(), 1);
+    let run_node = tree.emitted_node(ak_input.children()[0]).unwrap();
+    assert_eq!(run_node.role(), Role::TextRun);
+    assert_eq!(run_node.value(), Some(""));
+    assert_eq!(a11y_to_scene_id(ak_input.children()[0]), None);
+    assert_eq!(a11y_to_scene_id(scene_to_a11y_id(input)), Some(input));
+}
+
+#[test]
+fn minimal_diff_emits_only_changed_nodes() {
+    let (mut scene, _status, retry, _label, _hint, slider, _input) = build_demo_scene();
+    let mut tree = A11yTree::new();
+    let _initial = tree.build_initial_update(&mut scene, "Test Window");
+
+    // No changes -> None.
+    assert!(tree.diff(&mut scene, "Test Window").is_none());
+
+    // Mutate only the slider's value -> diff emits ONLY the slider node.
+    scene.set_attr(slider, "a11y-value-now", "310");
+    scene.set_attr(slider, "a11y-value-text", "$310");
+    let diff = tree
+        .diff(&mut scene, "Test Window")
+        .expect("slider change should emit a minimal diff");
+    assert!(diff.tree.is_none());
+    assert_eq!(diff.nodes.len(), 1);
+    assert_eq!(diff.nodes[0].0, scene_to_a11y_id(slider));
+    assert_eq!(diff.nodes[0].1.numeric_value(), Some(310.0));
+
+    // Change focus only -> emits focus update with 0 changed nodes.
+    assert!(scene.set_focus(Some(retry)));
+    let focus_diff = tree
+        .diff(&mut scene, "Test Window")
+        .expect("focus change should emit update");
+    assert_eq!(focus_diff.focus, scene_to_a11y_id(retry));
+    assert!(focus_diff.nodes.is_empty());
+}
+
+#[test]
+fn text_input_ascii_cjk_emoji_and_password_roles() {
+    for (sample, sel_start, sel_end, expected_slice) in [
+        ("dc=example,dc=com", 3usize, 10usize, "example"),
+        ("dc=日本,dc=com", 3, 9, "日本"),
+        ("Hi 👨‍👩‍👧‍👦🎉 ok", 3, 28, "👨‍👩‍👧‍👦"),
+    ] {
+        let mut scene = Scene::new();
+        let input = NodeId(10);
+        scene.create_node(input, NodeKind::TextEdit);
+        scene.set_attr(input, "layout-w", "320");
+        scene.set_attr(input, "layout-h", "36");
+        scene.set_attr(input, "value", sample);
+        scene.set_root(Some(input));
+        scene.layout(320.0, 36.0, 1.0);
+
+        let mut tree = A11yTree::new();
+        let _ = tree.build_initial_update(&mut scene, "Text Test");
+
+        let bridge = tree.text_bridge(input).expect("text bridge exists");
+        let anchor = bridge.byte_to_text_position(sel_start).unwrap();
+        let focus = bridge.byte_to_text_position(sel_end).unwrap();
+
+        let req = ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: TreeId::ROOT,
+            target_node: scene_to_a11y_id(input),
+            data: Some(ActionData::SetTextSelection(TextSelection {
+                anchor,
+                focus,
+            })),
+        };
+        let action = tree.translate_action(&req).expect("translate selection");
+        assert_eq!(
+            action,
+            SceneAction::SetTextSelection {
+                node: input,
+                anchor_byte: sel_start,
+                focus_byte: sel_end,
+            }
+        );
+        tree.apply_action(&mut scene, &action);
+        assert_eq!(&sample[sel_start..sel_end], expected_slice);
+
+        // Replace selected text via Action::ReplaceSelectedText
+        let rep = ActionRequest {
+            action: Action::ReplaceSelectedText,
+            target_tree: TreeId::ROOT,
+            target_node: scene_to_a11y_id(input),
+            data: Some(ActionData::Value("OK".into())),
+        };
+        let rep_action = tree.translate_action(&rep).expect("translate replace");
+        tree.apply_action(&mut scene, &rep_action);
+        let events = scene.drain_events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SceneEvent::TextInput { node, text } if *node == input && text.contains("OK")
+        )));
+    }
+
+    // Password input exposes Role::PasswordInput and masked bullets, never the secret!
+    let mut scene = Scene::new();
+    let pw = NodeId(20);
+    scene.create_node(pw, NodeKind::TextEdit);
+    scene.set_attr(pw, "input-mode", "password");
+    scene.set_attr(pw, "value", "top-secret");
+    scene.set_attr(pw, "a11y-checked", "mixed");
+    scene.set_root(Some(pw));
+    scene.layout(200.0, 36.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "PW");
+    let ak_pw = tree.emitted_node(scene_to_a11y_id(pw)).unwrap();
+    assert_eq!(ak_pw.role(), Role::PasswordInput);
+    assert_eq!(ak_pw.value(), Some("••••••••••"));
+    assert_eq!(ak_pw.toggled(), Some(Toggled::Mixed));
+}
+
+#[test]
+fn action_translation_covers_click_focus_set_value_inc_dec() {
+    let (mut scene, _status, retry, _label, _hint, slider, input) = build_demo_scene();
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Actions");
+
+    let cases = [
+        (
+            ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: scene_to_a11y_id(retry),
+                data: None,
+            },
+            SceneAction::Click { node: retry },
+        ),
+        (
+            ActionRequest {
+                action: Action::Focus,
+                target_tree: TreeId::ROOT,
+                target_node: scene_to_a11y_id(slider),
+                data: None,
+            },
+            SceneAction::Focus { node: slider },
+        ),
+        (
+            ActionRequest {
+                action: Action::Increment,
+                target_tree: TreeId::ROOT,
+                target_node: scene_to_a11y_id(slider),
+                data: None,
+            },
+            SceneAction::Increment { node: slider },
+        ),
+        (
+            ActionRequest {
+                action: Action::Decrement,
+                target_tree: TreeId::ROOT,
+                target_node: scene_to_a11y_id(slider),
+                data: None,
+            },
+            SceneAction::Decrement { node: slider },
+        ),
+        (
+            ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: scene_to_a11y_id(slider),
+                data: Some(ActionData::NumericValue(400.0)),
+            },
+            SceneAction::SetValue {
+                node: slider,
+                value: "400".to_owned(),
+            },
+        ),
+        (
+            ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: scene_to_a11y_id(input),
+                data: Some(ActionData::Value("dc=corp,dc=local".into())),
+            },
+            SceneAction::SetValue {
+                node: input,
+                value: "dc=corp,dc=local".to_owned(),
+            },
+        ),
+    ];
+
+    for (req, expected) in cases {
+        let translated = tree.translate_action(&req).expect("must translate");
+        assert_eq!(translated, expected);
+        tree.apply_action(&mut scene, &translated);
+    }
+
+    let events = scene.drain_events();
+    assert!(events.contains(&SceneEvent::Click { node: retry }));
+    assert!(events.contains(&SceneEvent::A11yAction {
+        node: slider,
+        payload: "increment".to_owned()
+    }));
+    assert!(events.contains(&SceneEvent::A11yAction {
+        node: slider,
+        payload: "decrement".to_owned()
+    }));
+    assert!(events.contains(&SceneEvent::A11yAction {
+        node: slider,
+        payload: "set-value:400".to_owned()
+    }));
+    assert!(events.contains(&SceneEvent::TextInput {
+        node: input,
+        text: "dc=corp,dc=local".to_owned()
+    }));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn parley_bridge_roundtrips_arbitrary_utf8_selections(
+        text in "([a-zA-Z0-9 ,.=!]{0,20}|[日本語テスト]{0,8}|[a-z 🎉👍]{0,12})",
+        raw_a in 0usize..40,
+        raw_b in 0usize..40,
+    ) {
+        let char_boundaries: Vec<usize> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        let a = char_boundaries[raw_a % char_boundaries.len()];
+        let b = char_boundaries[raw_b % char_boundaries.len()];
+
+        let mut font_cx = FontContext::new();
+        let mut layout_cx = LayoutContext::<ColorBrush>::new();
+        let mut editor = PlainEditor::<ColorBrush>::new(14.0);
+        editor.set_width(Some(320.0));
+        editor.set_text(&text);
+        editor.driver(&mut font_cx, &mut layout_cx).select_byte_range(a, b);
+
+        let mut bridge = ParleyAccessBridge::default();
+        let mut input = accesskit::Node::new(Role::TextInput);
+        let mut out_nodes = Vec::new();
+        bridge.build_text_runs(
+            &mut out_nodes,
+            &mut input,
+            &mut editor,
+            &mut font_cx,
+            &mut layout_cx,
+            (4.0, 4.0),
+            |idx| accesskit::NodeId(1000 + u64::from(idx)),
+        );
+
+        // Always emits at least one TextRun child (even for empty text).
+        prop_assert!(!out_nodes.is_empty());
+        prop_assert_eq!(input.children().len(), out_nodes.len());
+
+        let anchor = bridge.byte_to_text_position(a).unwrap();
+        let focus = bridge.byte_to_text_position(b).unwrap();
+        let (ra, rb) = bridge
+            .text_selection_to_bytes(&TextSelection { anchor, focus })
+            .unwrap();
+        prop_assert_eq!((ra, rb), (a, b));
+    }
+}
