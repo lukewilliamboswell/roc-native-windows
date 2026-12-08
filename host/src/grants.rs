@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 /// Answered to a registration made outside the startup pass, including any
-/// made after the table was sealed (`docs/internal/allocations.adoc`).
+/// made after the table was sealed.
 pub(crate) const WRONG_CONTEXT: u8 = WrongContext::CODE;
 
 thread_local! {
@@ -63,6 +63,13 @@ pub(crate) fn in_startup() -> bool {
 /// `registrations` answers the bytes the platform reports, one per entry
 /// of `native`.
 pub(crate) fn run_pass(registrations: impl FnOnce() -> Vec<u8>) -> Result<Grants> {
+    struct StartupGuard;
+    impl Drop for StartupGuard {
+        fn drop(&mut self) {
+            let _ = STARTUP.take();
+        }
+    }
+
     STARTUP.with_borrow_mut(|open| {
         if open.is_some() {
             return Err("a startup pass is already running".to_string());
@@ -70,6 +77,7 @@ pub(crate) fn run_pass(registrations: impl FnOnce() -> Vec<u8>) -> Result<Grants
         *open = Some(Startup::default());
         Ok(())
     })?;
+    let _guard = StartupGuard;
     let codes = registrations();
     let startup = STARTUP.take().ok_or("the startup pass lost its table")?;
     startup.seal(&codes).map_err(|error| error.to_string())
@@ -171,5 +179,20 @@ mod tests {
             Vec::new()
         })
         .unwrap();
+    }
+
+    #[test]
+    fn an_unwinding_registration_clears_startup_state() {
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = run_pass(|| {
+                assert!(in_startup());
+                panic!("boom during registration");
+            });
+        });
+        assert!(panicked.is_err());
+        assert!(!in_startup());
+        assert_eq!(register(Feature::Clipboard, install), WRONG_CONTEXT);
+        let grants = run_pass(|| vec![register(Feature::Clipboard, install)]).unwrap();
+        assert!(grants.has(Feature::Clipboard));
     }
 }
