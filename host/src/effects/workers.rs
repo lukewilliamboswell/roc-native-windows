@@ -1,5 +1,6 @@
 use super::arena::{self, ArenaBuilder, PAGE_SIZE};
-use super::files::{self, Entry};
+use super::files::{self, Entry, MAX_JOB_FILES};
+use super::handles;
 use super::preempt::{self, JobBody, StopCause};
 #[cfg(test)]
 use super::preempt::{BudgetGate, JobOutcome, WorkerPool};
@@ -9,6 +10,9 @@ use crate::abi::{
     try_box_worker_handle,
 };
 use crate::wire::Reader;
+use host_handles::ledger::{Ledger, OwnerLedger};
+use host_handles::slot::{AttemptKey, Owner, RequestKey, SlotState};
+use host_handles::token::Token;
 use host_policy::context::{Context, Effect, WrongContext};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -43,6 +47,9 @@ const MAX_BUILDER_BYTES: usize = arena::BUILDER_MAX_BYTES;
 const WORD: usize = std::mem::size_of::<usize>();
 
 static NEXT_ARRIVAL_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Tells attempts apart process-wide, so an attempt's owner key is never
+/// reused while a slot it owned may still be live.
+static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 fn align_up_page(bytes: usize) -> usize {
@@ -197,9 +204,15 @@ pub(crate) type JobCallResult = std::result::Result<(Vec<u8>, Vec<Entry>), u8>;
 
 /// Mutable per-attempt half of a worker job record (§4.1). Stored inside the
 /// scheduler's `RunPart` on the heap and discarded wholesale on abandon or evict.
-#[derive(Default)]
 pub(crate) struct JobRun {
+    /// The attempt's file handles, by token: each a slot of the handle
+    /// heap the attempt owns, with its builder or file here.
     handles: HashMap<u64, Resource>,
+    /// Who owns the attempt's slots.
+    owner: Owner,
+    /// The attempt's slots. Dropping it (the attempt ended, however) retires
+    /// every one still live.
+    ledger: Ledger,
     pub(crate) output: Vec<u8>,
     pub(super) output_files: Vec<Entry>,
     /// Half-written temporary file during chunked `roc_task_finish` (§4.4, R5).
@@ -208,17 +221,91 @@ pub(crate) struct JobRun {
 }
 
 impl JobRun {
+    /// The state of an attempt outside any request: unit tests that call
+    /// the job effects directly.
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self::for_request(u32::MAX)
+    }
+
+    /// The state of one attempt of the request with effect id `effect_id`.
+    pub(crate) fn for_request(effect_id: u32) -> Self {
+        let owner = Owner::Attempt(AttemptKey {
+            request: RequestKey(effect_id),
+            generation: NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed),
+        });
+        Self {
+            handles: HashMap::new(),
+            owner,
+            ledger: Ledger::new(
+                owner,
+                Arc::clone(handles::heap()),
+                2 * MAX_JOB_FILES as usize,
+            ),
+            output: Vec::new(),
+            output_files: Vec::new(),
+            pending_temp: None,
+        }
     }
 
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
         self.pending_temp = None;
+        self.ledger.retire_all();
         self.handles.clear();
         self.output.clear();
         self.output_files.clear();
     }
+
+    /// Mint a handle of this attempt holding `resource`. `None` at a cap.
+    fn mint(&mut self, resource: Resource) -> Option<u64> {
+        let token = files::mint_job(self.owner)?;
+        self.ledger.minted(token.slot_ref());
+        self.handles.insert(token.0, resource);
+        Some(token.0)
+    }
+
+    /// Mint a handle for each of `files`, or none of them: at a cap the
+    /// job is refused with a resource limit.
+    fn mint_files(&mut self, files: &[Entry]) -> std::result::Result<Vec<u64>, u8> {
+        if !files::has_room(self.owner, files.len()) {
+            return Err(RESOURCE_LIMIT);
+        }
+        files
+            .iter()
+            .map(|file| {
+                self.mint(Resource::File(file.clone()))
+                    .ok_or(RESOURCE_LIMIT)
+            })
+            .collect()
+    }
+
+    /// Publish the drops of this attempt's boxes, and forget the builders
+    /// and files of the handles that retired. Called as each hosted effect
+    /// returns: Roc may free a box just before the effect that makes the
+    /// handle's last use, so not before it.
+    fn publish(&mut self) {
+        if self.ledger.publish() == 0 {
+            return;
+        }
+        let heap = handles::heap();
+        for slot in self.ledger.entries() {
+            if heap.state(*slot) != Some(SlotState::Live) {
+                self.handles.remove(&slot.token().0);
+            }
+        }
+    }
+}
+
+/// A hosted job effect: `f` inside the host-call guard, then publish the
+/// attempt's dropped boxes.
+fn job_effect<R>(f: impl FnOnce() -> R) -> R {
+    preempt::host_call(|| {
+        let answer = f();
+        if handles::heap().job_drops_pending() {
+            with_job_run(JobRun::publish);
+        }
+        answer
+    })
 }
 
 /// Build the heap-stored [`JobBody`] for one attempt of `request`, wired
@@ -438,18 +525,7 @@ fn with_job_run<R>(f: impl FnOnce(&mut JobRun) -> R) -> R {
 }
 
 fn mint_inputs_fallible(files: &[Entry]) -> std::result::Result<RocList, u8> {
-    let tokens = with_job_run(|run| {
-        if run.handles.len() + files.len() > MAX_HANDLES {
-            return Err(RESOURCE_LIMIT);
-        }
-        let mut tokens = Vec::with_capacity(files.len());
-        for file in files {
-            let token = files::next_token();
-            run.handles.insert(token, Resource::File(file.clone()));
-            tokens.push(token);
-        }
-        Ok(tokens)
-    })?;
+    let tokens = with_job_run(|run| run.mint_files(files))?;
     match RocList::try_owned_worker_handles(&tokens) {
         Some(list) => Ok(list),
         None => {
@@ -504,7 +580,7 @@ fn read_file_chunked(token: u64, start: u64, out: &mut [u8]) -> bool {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_size(token: u64) -> u64 {
-    preempt::host_call(|| {
+    job_effect(|| {
         if job_file_context().is_err() {
             return 0;
         }
@@ -517,7 +593,7 @@ extern "C" fn roc_task_size(token: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_read(token: u64, start: u64, len: u64) -> RocList {
-    preempt::host_call(|| {
+    job_effect(|| {
         if job_file_context().is_err() {
             return RocList::EMPTY;
         }
@@ -549,22 +625,21 @@ extern "C" fn roc_task_read(token: u64, start: u64, len: u64) -> RocList {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_mint() -> RocBox {
-    preempt::host_call(|| {
+    job_effect(|| {
         // Reserve the box allocation before touching state (Rule R3).
         preempt::gate_reserve(reserve_bytes_for_handles(1));
-        // Outside a job, mint a handle that names nothing: every effect on
-        // it is refused.
-        let token = if job_file_context().is_ok() {
-            files::next_token()
+        // Outside a job, or at the job's cap, mint a handle that names
+        // nothing: every effect on it is refused, `open!` because the job
+        // holds too many.
+        let minted = if job_file_context().is_ok() {
+            with_job_run(|run| run.mint(Resource::Empty))
         } else {
-            0
+            None
         };
-        with_job_run(|run| {
-            if run.handles.len() < MAX_HANDLES {
-                run.handles.insert(token, Resource::Empty);
-            }
-        });
-        match try_box_worker_handle(token) {
+        if let Some(token) = minted {
+            return handles::slot_box(Token(token));
+        }
+        match try_box_worker_handle(0) {
             Some(boxed) => boxed,
             None => {
                 preempt::set_pending_fate(StopCause::OutOfMemory);
@@ -587,7 +662,7 @@ enum Refusal {
     TooLarge { size: u64, adding: u64 },
     /// The source file could not be read: it changed or went away.
     Unreadable,
-    /// The job already holds [`MAX_HANDLES`] handles.
+    /// The job already holds [`MAX_JOB_FILES`] handles.
     TooManyHandles,
     /// The finished file could not be written to temporary storage.
     Unwritable { problem: u8, code: u32 },
@@ -630,7 +705,7 @@ impl Refusal {
             Self::Unreadable => out.push(UNREADABLE),
             Self::TooManyHandles => {
                 out.push(TOO_MANY_HANDLES);
-                out.extend((MAX_HANDLES as u64).to_le_bytes());
+                out.extend(u64::from(MAX_JOB_FILES).to_le_bytes());
             }
             Self::Unwritable { problem, code } => {
                 out.push(UNWRITABLE);
@@ -735,8 +810,8 @@ fn validate_open_preconditions(
             adding: mime_len as u64,
         });
     }
-    // `mint!` leaves a handle out of the table when the job holds as many
-    // as it may, and `open!` follows it directly.
+    // `mint!` answers a handle that names nothing when the job holds as
+    // many as it may, and `open!` follows it directly.
     with_job_run(|run| match run.handles.get(&token) {
         Some(Resource::Empty) => Ok(()),
         Some(_) => Err(Refusal::NotFresh),
@@ -763,7 +838,7 @@ extern "C" fn roc_task_open(
     start: u64,
     len: u64,
 ) -> RocList {
-    preempt::host_call(|| {
+    job_effect(|| {
         if let Err(refusal) = job_file_context() {
             return wrong_context(refusal);
         }
@@ -1012,7 +1087,7 @@ fn append(token: u64, bytes: &[u8]) -> std::result::Result<(), Refusal> {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_append(token: u64, bytes: RocList) -> RocList {
-    preempt::host_call(|| {
+    job_effect(|| {
         if let Err(refusal) = job_file_context() {
             return wrong_context(refusal);
         }
@@ -1161,7 +1236,7 @@ fn append_file(token: u64, file: u64, start: u64, len: u64) -> std::result::Resu
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_append_file(token: u64, file: u64, start: u64, len: u64) -> RocList {
-    preempt::host_call(|| {
+    job_effect(|| {
         if let Err(refusal) = job_file_context() {
             return wrong_context(refusal);
         }
@@ -1302,7 +1377,7 @@ fn finish(token: u64) -> std::result::Result<(), Refusal> {
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_finish(token: u64) -> RocList {
-    preempt::host_call(|| {
+    job_effect(|| {
         if let Err(refusal) = job_file_context() {
             return wrong_context(refusal);
         }
@@ -1420,6 +1495,80 @@ mod tests {
         assert!(output_file.upgrade().is_none());
     }
 
+    fn slot_state(token: u64) -> Option<SlotState> {
+        handles::heap().state(Token(token).slot_ref())
+    }
+
+    #[test]
+    fn a_dropped_job_box_is_published_when_the_next_effect_returns() {
+        let _task = crate::context::stand_in(Context::Task);
+        let boxed = roc_task_mint();
+        // SAFETY: A fresh handle box holding its token.
+        let token = unsafe { boxed.cast::<u64>().read() };
+        // SAFETY: Roc frees the box at refcount zero; we hold the only one.
+        unsafe { free_box(boxed) };
+        // Roc may free a box just before the effect that uses the handle
+        // last, so the handle stays usable until an effect returns.
+        assert_eq!(slot_state(token), Some(SlotState::Live));
+        assert!(WORKER.with(|worker| worker.borrow().handles.contains_key(&token)));
+        roc_task_size(token);
+        assert_ne!(slot_state(token), Some(SlotState::Live));
+        assert!(WORKER.with(|worker| !worker.borrow().handles.contains_key(&token)));
+    }
+
+    #[test]
+    fn an_answer_reads_a_returned_handle_whose_box_roc_freed() {
+        let _task = crate::context::stand_in(Context::Task);
+        let file = Entry::temporary("out.txt", "text/plain", b"abc").expect("temporary file");
+        let list = mint_inputs(std::slice::from_ref(&file)).expect("room");
+        // SAFETY: The list holds one owned box; Roc frees the box and the
+        // list before the host reads the answer that names it.
+        let token = unsafe {
+            let boxes = list.elements.cast::<RocBox>();
+            let boxed = boxes.read();
+            let token = boxed.cast::<u64>().read();
+            free_box(boxed);
+            crate::roc_platform_abi::roc_dealloc(boxes.cast::<usize>().sub(2).cast(), 8);
+            token
+        };
+        let mut answer = 1u32.to_le_bytes().to_vec();
+        answer.extend(token.to_le_bytes());
+        answer.extend(b"tail");
+        assert_eq!(decode_answer_into_run(&answer), Ok(()));
+        WORKER.with(|worker| {
+            let mut run = worker.borrow_mut();
+            assert_eq!(run.output_files.len(), 1);
+            assert_eq!(run.output, b"tail");
+            run.clear();
+        });
+        assert_ne!(slot_state(token), Some(SlotState::Live));
+    }
+
+    #[test]
+    fn an_attempt_that_ends_retires_its_handles() {
+        let file = Entry::temporary("in.txt", "text/plain", b"abc").expect("temporary file");
+        let mut run = JobRun::for_request(7);
+        let tokens = run.mint_files(&[file.clone(), file]).expect("room");
+        let builder = run.mint(Resource::Empty).expect("room");
+        for &token in tokens.iter().chain([&builder]) {
+            assert_eq!(slot_state(token), Some(SlotState::Live));
+        }
+        drop(run);
+        for &token in tokens.iter().chain([&builder]) {
+            assert_ne!(slot_state(token), Some(SlotState::Live));
+        }
+    }
+
+    #[test]
+    fn an_attempt_is_refused_inputs_past_its_cap_and_mints_none() {
+        let file = Entry::temporary("in.txt", "text/plain", b"abc").expect("temporary file");
+        let mut run = JobRun::for_request(8);
+        let files = vec![file; MAX_JOB_FILES as usize + 1];
+        assert_eq!(run.mint_files(&files), Err(RESOURCE_LIMIT));
+        assert!(run.ledger.entries().is_empty());
+        assert!(run.handles.is_empty());
+    }
+
     #[test]
     fn builders_never_hold_more_than_their_bound() {
         let _task = crate::context::stand_in(Context::Task);
@@ -1499,15 +1648,14 @@ mod tests {
         WORKER.with(|worker| worker.borrow_mut().clear());
     }
 
-    /// The token of a handle from `mint!`, its box freed.
+    /// The token of a handle from `mint!`. The test holds its box, as Roc
+    /// does while it can still name the handle; the thread's job state
+    /// retires it.
     fn minted() -> u64 {
         let _task = crate::context::stand_in(Context::Task);
         let token = roc_task_mint();
         // SAFETY: A fresh handle box holding its token.
-        let id = unsafe { token.cast::<u64>().read() };
-        // SAFETY: We hold the only reference to the box.
-        unsafe { free_box(token) };
-        id
+        unsafe { token.cast::<u64>().read() }
     }
 
     fn builder(data: &[u8]) -> u64 {
@@ -1526,7 +1674,7 @@ mod tests {
         too_large.extend(9u64.to_le_bytes());
         assert_eq!(Refusal::TooLarge { size: 5, adding: 9 }.encode(), too_large);
         let mut handles = vec![TOO_MANY_HANDLES];
-        handles.extend((MAX_HANDLES as u64).to_le_bytes());
+        handles.extend(u64::from(MAX_JOB_FILES).to_le_bytes());
         assert_eq!(Refusal::TooManyHandles.encode(), handles);
         assert_eq!(Refusal::Unreadable.encode(), [UNREADABLE]);
         assert_eq!(Refusal::Finished.encode(), [FINISHED]);
@@ -1571,10 +1719,12 @@ mod tests {
             Entry::temporary("in.txt", "text/plain", b"abc").expect("temporary file"),
         ));
 
-        // `mint!` leaves the handle out of a full table, so `open!` of it
-        // says the job holds too many.
-        let crowded: Vec<u64> = (1..MAX_HANDLES).map(|_| minted()).collect();
+        // At the job's cap `mint!` answers a handle that names nothing, so
+        // `open!` of it says the job holds too many.
+        let crowded: Vec<u64> = (0..MAX_JOB_FILES).map(|_| minted()).collect();
+        assert!(crowded.iter().all(|&token| token != 0));
         let unminted = minted();
+        assert_eq!(unminted, 0);
         assert!(WORKER.with(|worker| !worker.borrow().handles.contains_key(&unminted)));
         assert_eq!(
             open(unminted, name(), String::new(), 0, 0, 0),
@@ -1585,6 +1735,7 @@ mod tests {
             for token in crowded {
                 run.handles.remove(&token);
             }
+            run.ledger.retire_all();
         });
 
         let fresh = hold(Resource::Empty);

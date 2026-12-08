@@ -393,7 +393,7 @@ fn dispatch_one(state: &Arc<CoordinatorState>, submit: PendingSubmit) {
     let handle = pool.submit_with_callback(
         submit.effect_id,
         Some(submit.owner_thread),
-        JobRun::new(),
+        JobRun::for_request(submit.effect_id),
         body,
         limit,
         gate,

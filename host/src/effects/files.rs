@@ -181,10 +181,11 @@ impl Entry {
     }
 
     pub(super) fn temporary(name: &str, mime: &str, bytes: &[u8]) -> io::Result<Self> {
+        static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(1);
         let path = std::env::temp_dir().join(format!(
             "roc-windows-{}-{}.tmp",
             std::process::id(),
-            next_token()
+            NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
         let mut file = OpenOptions::new()
             .read(true)
@@ -300,14 +301,24 @@ fn read_range(file: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// What a file slot holds.
+pub(super) enum FileRes {
+    /// A file: the page's, or one a job was handed.
+    File(Entry),
+    /// A job's own handle. Its builder, or the file it finished, lives in
+    /// the job's table, whose memory is charged to the job; the slot gives
+    /// the handle its token, box, caps and retirement.
+    Job,
+}
+
 /// A file's destructor drops its entry: the last reference closes the
 /// file (and deletes a temporary one). Runs on the reaper thread.
-impl Destroy for Entry {
+impl Destroy for FileRes {
     fn destroy(self: Box<Self>) {}
 }
 
 /// The file kind's slots in the handle heap.
-static TABLE: LazyLock<Arc<KindTable<Entry>>> = LazyLock::new(|| {
+static TABLE: LazyLock<Arc<KindTable<FileRes>>> = LazyLock::new(|| {
     let table = Arc::new(KindTable::new(
         KindSpec {
             kind: KIND,
@@ -326,9 +337,11 @@ static TABLE: LazyLock<Arc<KindTable<Entry>>> = LazyLock::new(|| {
 /// Page mints take this lock, so a promised slot is never taken by another.
 static RESERVED: Mutex<usize> = Mutex::new(0);
 
-/// Worker-local tokens, until jobs mint their files in the heap too.
+/// Tokens that name no slot, for tests.
+#[cfg(test)]
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
 pub(super) fn next_token() -> u64 {
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     // Bits 16..24 carry handle kind 1 (Blob), matching FileInternal.handle_kind.
@@ -349,8 +362,23 @@ fn page_only(owner: Owner) -> bool {
 
 pub(super) fn resolve(token: u64) -> Result<Entry> {
     TABLE
-        .with(Token(token), &page_only, |entry| entry.clone())
-        .map_err(|_| format!("unknown file handle {token}"))
+        .with(Token(token), &page_only, |resource| match resource {
+            FileRes::File(entry) => Some(entry.clone()),
+            FileRes::Job => None,
+        })
+        .ok()
+        .flatten()
+        .ok_or_else(|| format!("unknown file handle {token}"))
+}
+
+/// Mint a job's own handle for `owner`, an attempt. `None` at a cap.
+pub(super) fn mint_job(owner: Owner) -> Option<Token> {
+    TABLE.mint(owner, FileRes::Job).ok()
+}
+
+/// Whether `owner` may take `adding` more file handles now.
+pub(super) fn has_room(owner: Owner, adding: usize) -> bool {
+    u32::try_from(adding).is_ok_and(|adding| TABLE.has_room(owner, adding))
 }
 
 pub(super) struct Selection {
@@ -465,7 +493,7 @@ pub(super) fn selection_record(selection: Selection) -> Option<(Vec<u8>, Vec<u64
 /// room for it: page files leave the table only through the reaper, so
 /// the room cannot shrink meanwhile.
 fn mint_page(entry: Entry) -> u64 {
-    match TABLE.mint(Owner::Page, entry) {
+    match TABLE.mint(Owner::Page, FileRes::File(entry)) {
         Ok(token) => token.0,
         Err(Refused::AtCap { .. }) => unreachable!("page file minted past checked room"),
     }

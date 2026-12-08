@@ -154,35 +154,29 @@ impl RocListWith<u8, false> {
         }
     }
 
-    /// Rule R4 fallible worker-side list of handle boxes (`try_take` on a worker arena).
-    pub(crate) fn try_owned_worker_handles(handles: &[u64]) -> Option<Self> {
-        if handles.is_empty() {
+    /// Rule R4 fallible worker-side list of a job's handle boxes: each box
+    /// is the handle's slot, so only the list is taken from the arena.
+    pub(crate) fn try_owned_worker_handles(tokens: &[u64]) -> Option<Self> {
+        if tokens.is_empty() {
             return Some(Self::EMPTY);
         }
-        let alloc_size = handles.len().checked_add(2)?.checked_mul(WORD)?;
+        let alloc_size = tokens.len().checked_add(2)?.checked_mul(WORD)?;
         let base = try_roc_alloc(alloc_size, WORD)?.cast::<usize>();
         // SAFETY: Box(U64) lists store the element count and initial refcount
         // before the aligned array of owned box pointers.
         unsafe {
-            base.write(handles.len());
+            base.write(tokens.len());
             base.add(1).write(1);
             let elements = base.add(2).cast::<RocBox>();
-            for (index, token) in handles.iter().copied().enumerate() {
-                let Some(boxed) = try_box_worker_handle(token) else {
-                    // Clean up already-allocated handle boxes and the outer array.
-                    for prev in 0..index {
-                        let box_base = elements.add(prev).read().cast::<u8>().sub(WORD);
-                        roc_dealloc(box_base.cast(), align_of::<u64>());
-                    }
-                    roc_dealloc(base.cast(), WORD);
-                    return None;
-                };
-                elements.add(index).write(boxed);
+            for (index, token) in tokens.iter().copied().enumerate() {
+                elements
+                    .add(index)
+                    .write(handles::slot_box(host_handles::token::Token(token)));
             }
             Some(Self {
                 elements: elements.cast(),
-                length: handles.len(),
-                capacity_or_alloc_ptr: handles.len() << 1,
+                length: tokens.len(),
+                capacity_or_alloc_ptr: tokens.len() << 1,
             })
         }
     }
@@ -893,13 +887,27 @@ mod tests {
         let failed_fill = RocList::try_owned_filled(5, |_| false).expect("failed fill");
         assert!(failed_fill.bytes().is_empty());
 
-        let handles = RocList::try_owned_worker_handles(&[11, 22]).expect("handles");
+        let probe = || {
+            handles::probe::TABLE
+                .mint(
+                    host_handles::slot::Owner::Page,
+                    handles::probe::Probe {
+                        destroyed: Default::default(),
+                        linger: std::time::Duration::ZERO,
+                    },
+                )
+                .ok()
+                .expect("room for a probe")
+                .0
+        };
+        let (first, second) = (probe(), probe());
+        let handles = RocList::try_owned_worker_handles(&[first, second]).expect("handles");
         assert_eq!(handles.length, 2);
         // SAFETY: List holds two owned Box(U64) pointers; free boxes and list array.
         unsafe {
             let elems = handles.elements.cast::<RocBox>();
-            assert_eq!(elems.read().cast::<u64>().read(), 11);
-            assert_eq!(elems.add(1).read().cast::<u64>().read(), 22);
+            assert_eq!(elems.read().cast::<u64>().read(), first);
+            assert_eq!(elems.add(1).read().cast::<u64>().read(), second);
             roc_dealloc(
                 elems.read().cast::<u8>().sub(WORD).cast(),
                 align_of::<u64>(),
