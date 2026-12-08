@@ -7,3 +7,6 @@ description = "Command-line quoting and pipe buffering for the Windows host: a p
 
 [dev-dependencies]
 proptest = { workspace = true }
+
+[lints]
+workspace = true

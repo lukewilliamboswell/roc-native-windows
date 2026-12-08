@@ -7,3 +7,6 @@ description = "TCP and TLS connection state for the Windows host: a pure core wi
 
 [dev-dependencies]
 proptest = { workspace = true }
+
+[lints]
+workspace = true
