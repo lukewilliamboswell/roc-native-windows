@@ -12,6 +12,8 @@ use crate::abi::{ThreadRole, register_thread_role};
 use crate::observe;
 use crate::work;
 use host_policy::context::Context;
+use host_reactor::latch::{Latch, ParkCas};
+use host_reactor::wait::{FireCause, WakeCause};
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -118,6 +120,9 @@ pub(crate) enum JobPhase {
     Running,
     Paused,
     Parked,
+    /// Parked on the wait primitive: its latch is `Parked` and a waker or
+    /// a stop will fire it (`docs/internal/w0-workers-that-wait.md`).
+    Waiting,
     Finished,
     Abandoned,
     Evicted,
@@ -159,6 +164,24 @@ pub(crate) trait GateHook: Send + Sync {
 
     /// Report `bytes` decommitted by `purge_free_pages` or a large-block shrink.
     fn note_decommit(&self, _job_id: u64, _bytes: usize) {}
+
+    /// The job called the wait primitive for the first time in this attempt
+    /// (`FiberEvent::MarkRun`, D7). Called on the job fiber at depth >= 1.
+    fn mark_run(&self, _job_id: u64) {}
+
+    /// The job yielded to wait (`FiberEvent::EnterWait`). Called on the
+    /// worker's scheduler fiber. `try_park` CASes the job's latch from
+    /// `Armed` to `Parked`; the implementation calls it under the lock that
+    /// also serialises wakes into the scheduler, so a waker that sees
+    /// `was_parked` always finds the job waiting. Returns what `try_park`
+    /// returned.
+    fn enter_wait(&self, _job_id: u64, try_park: &mut dyn FnMut() -> ParkCas) -> ParkCas {
+        try_park()
+    }
+
+    /// The job's registration fired while it was parked (`FiberEvent::Woken`).
+    /// Called by a waker (the reactor thread), never under the pool lock.
+    fn woken(&self, _job_id: u64) {}
 }
 
 /// Standalone gate enforcing an optional per-job byte limit and granting in
@@ -1838,6 +1861,8 @@ enum YieldReason {
     Park { requested: usize },
     /// Abandoning immediately (crash, OOM, or stop).
     Abandon(StopCause),
+    /// Waiting on the latch armed for registration `seq`.
+    Wait { seq: u32 },
     /// Job body completed normally.
     Completed,
 }
@@ -1887,6 +1912,15 @@ struct RunPart {
     /// The caller context of the app code this job runs: a task until the
     /// job says it is running a preparation (D8).
     context: Context,
+    /// The wait latch of this attempt (`host_reactor::latch`).
+    latch: Arc<Latch>,
+    /// This attempt's key in wait tokens: unique in the process, across
+    /// pools, so the reactor never confuses two attempts.
+    attempt_key: u64,
+    /// The last registration's sequence number.
+    wait_seq: u32,
+    /// The attempt called a waiting effect (D7).
+    marked: bool,
     /// Debug-build owned-values counter (Rule R2).
     #[cfg(debug_assertions)]
     owned_values: Cell<u32>,
@@ -2412,6 +2446,100 @@ pub(crate) unsafe fn try_worker_roc_realloc(
     Some(new_ptr)
 }
 
+/// Why the wait primitive refused a registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitRegister {
+    /// Not on a worker job fiber: the caller waits some other way.
+    NotInJob,
+    /// The job is running a preparation (D8): it may not wait.
+    InPreparation,
+}
+
+/// `WaitPrimitive::register` on the active job: arm a new registration of
+/// its latch and mark the run (D7). Returns the token's sequence number and
+/// a waker's reference on the latch. Called inside a host call.
+pub(crate) fn wait_register() -> Result<WaitRegistration, WaitRegister> {
+    let ptr = ACTIVE_JOB.get();
+    if ptr.is_null() {
+        return Err(WaitRegister::NotInJob);
+    }
+    // SAFETY: `ptr` is the active job's `RunPart` on this fiber.
+    let run = unsafe { &mut *ptr };
+    if run.context == Context::Preparation {
+        return Err(WaitRegister::InPreparation);
+    }
+    let seq = run.wait_seq.wrapping_add(1).max(1);
+    // The previous registration was consumed when its park returned, so the
+    // latch is idle unless a stop fired it, which ends the job below.
+    if run.latch.arm(seq).is_err() {
+        abandon_for_stop(ptr);
+    }
+    run.wait_seq = seq;
+    if !run.marked {
+        run.marked = true;
+        let gate = Arc::clone(&run.gate);
+        gate.mark_run(run.job_id);
+    }
+    Ok(WaitRegistration {
+        attempt_key: run.attempt_key,
+        job_id: run.job_id,
+        seq,
+        latch: Arc::clone(&run.latch),
+        sink: Arc::clone(&run.gate),
+    })
+}
+
+static NEXT_ATTEMPT_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// A registration's waker side: give it to whatever will fire the latch.
+pub(crate) struct WaitRegistration {
+    /// The attempt's process-unique key, for the wait token.
+    pub(crate) attempt_key: u64,
+    /// The pool's job id, for the waker.
+    pub(crate) job_id: u64,
+    pub(crate) seq: u32,
+    pub(crate) latch: Arc<Latch>,
+    /// Told when the latch fires while the job is parked.
+    pub(crate) sink: Arc<dyn GateHook>,
+}
+
+/// `WaitPrimitive::park`: give back free pages and unspent credit, then
+/// yield until the registration `seq` fires. Returns the wake cause; a stop
+/// never returns (the job is torn down). Called at host-call depth with no
+/// owned host values (Rule R2).
+pub(crate) fn wait_park(seq: u32) -> WakeCause {
+    let ptr = ACTIVE_JOB.get();
+    assert!(!ptr.is_null(), "wait_park outside a worker job");
+    assert_no_owned_values();
+    // SAFETY: `ptr` is the active job's `RunPart` on this fiber.
+    unsafe {
+        let run = &mut *ptr;
+        let pending = run.arena.take_pending_decommitted();
+        let freed = run.arena.purge_free_pages();
+        let gate = Arc::clone(&run.gate);
+        if pending + freed > 0 {
+            gate.note_decommit(run.job_id, pending + freed);
+        }
+        drop(gate);
+        run.pre_reserved_credit = 0;
+    }
+    yield_to_scheduler(YieldReason::Wait { seq });
+    // SAFETY: resumed on the job fiber with `ptr` still ours.
+    let cause = unsafe { (*ptr).latch.consume(seq) };
+    match cause {
+        Some(FireCause::Wake(wake)) => wake,
+        Some(FireCause::Stop) | None => abandon_for_stop(ptr),
+    }
+}
+
+/// A stop fired the latch: yield, and the scheduler fiber finds the job's
+/// stop cause and tears it down. The fiber is never resumed.
+fn abandon_for_stop(ptr: *mut RunPart) -> ! {
+    let _ = ptr;
+    yield_to_scheduler(YieldReason::Preempt);
+    unreachable!("a stopped job fiber must never be resumed");
+}
+
 /// Abandon the active job immediately (Rule R2: caller MUST own zero host values).
 pub(crate) fn abandon_active_job(cause: StopCause) -> ! {
     assert_no_owned_values();
@@ -2686,6 +2814,11 @@ struct JobSlot {
     claimed: bool,
     stop_cause: Option<StopCause>,
     pending_park_grant: Option<usize>,
+    /// A wake arrived while the job was still switching into `Waiting`
+    /// (`pending_resume`, mirroring `pending_park_grant`).
+    wake_pending: bool,
+    /// The attempt's wait latch, so a stop can fire it without the run part.
+    latch: Arc<Latch>,
     run: Option<Box<RunPart>>,
     stop_flag: Arc<AtomicBool>,
     stats: JobFinishStats,
@@ -2872,6 +3005,7 @@ impl WorkerPool {
         inner.next_job_id += 1;
 
         let arena = Arena::new(Arc::clone(&self.shared.region), memory_limit);
+        let latch = Arc::new(Latch::new());
         let run = Box::new(RunPart {
             job_id,
             arena,
@@ -2897,6 +3031,10 @@ impl WorkerPool {
             last_stack_bytes: 0,
             spec_yield_every_tail: self.shared.config.spec_yield_every_tail,
             context: Context::Task,
+            latch: Arc::clone(&latch),
+            attempt_key: NEXT_ATTEMPT_KEY.fetch_add(1, Ordering::Relaxed),
+            wait_seq: 0,
+            marked: false,
             #[cfg(debug_assertions)]
             owned_values: Cell::new(0),
         });
@@ -2916,6 +3054,8 @@ impl WorkerPool {
                 claimed: false,
                 stop_cause: None,
                 pending_park_grant: None,
+                wake_pending: false,
+                latch,
                 run: Some(run),
                 stop_flag,
                 stats: JobFinishStats::default(),
@@ -3129,6 +3269,48 @@ impl WorkerPool {
         true
     }
 
+    /// Make a `Waiting` job runnable again on its own thread: its latch
+    /// fired and the scheduler gave it a slot (`Directive::Resume`). A wake
+    /// that arrives while the job is still switching into `Waiting` is kept
+    /// in `wake_pending` and consumed there.
+    pub(crate) fn resume_waiting(&self, job_id: u64) -> bool {
+        let (owner_slot, need_ticker) = {
+            let mut inner = self.shared.lock();
+            let Some(job) = inner.jobs.get_mut(&job_id) else {
+                return false;
+            };
+            if job.claimed || job.fiber_dead || job.stop_cause.is_some() {
+                return false;
+            }
+            if job.phase == JobPhase::Running {
+                job.wake_pending = true;
+                return true;
+            }
+            if job.phase != JobPhase::Waiting {
+                return false;
+            }
+            job.phase = JobPhase::Paused;
+            let Some(owner) = job.owner_slot else {
+                return false;
+            };
+            let need_ticker = if let Some(ws) = inner.workers.get_mut(&owner) {
+                ws.runnable.push_back(job_id);
+                ws.running_job.is_some()
+            } else {
+                false
+            };
+            CONTROL_BLOCKS[owner].want.store(true, Ordering::SeqCst);
+            (owner, need_ticker)
+        };
+        if CONTROL_BLOCKS[owner_slot].sleeping.load(Ordering::Acquire) || !need_ticker {
+            wake_slot(owner_slot);
+        }
+        if need_ticker && !self.shared.config.spec_mode {
+            signal_ticker();
+        }
+        true
+    }
+
     /// Inspect a job's current phase.
     #[cfg(test)]
     pub(crate) fn job_phase(&self, job_id: u64) -> Option<JobPhase> {
@@ -3265,6 +3447,8 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                 if job.stop_cause.is_none() {
                     job.stop_cause = Some(cause);
                 }
+                // A job between registering and parking must not park.
+                let _ = job.latch.fire_stop();
                 if let Some(owner_slot) = job.owner_slot {
                     CONTROL_BLOCKS[owner_slot]
                         .want
@@ -3274,7 +3458,9 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                     Action::None
                 }
             }
-            JobPhase::Parked | JobPhase::Paused => {
+            JobPhase::Parked | JobPhase::Paused | JobPhase::Waiting => {
+                // A later wake of this registration is stale.
+                let _ = job.latch.fire_stop();
                 if job.claimed {
                     // Already claimed by another thread; record stop cause so it finishes stopped.
                     job.stop_flag.store(true, Ordering::Release);
@@ -3584,7 +3770,10 @@ fn worker_thread_main(
                     j.owner_slot == Some(slot)
                         && matches!(
                             j.phase,
-                            JobPhase::Running | JobPhase::Paused | JobPhase::Parked
+                            JobPhase::Running
+                                | JobPhase::Paused
+                                | JobPhase::Parked
+                                | JobPhase::Waiting
                         )
                 });
                 let has_upkeep = inner
@@ -3823,7 +4012,7 @@ fn worker_thread_main(
                         YieldReason::Completed => stop_cause
                             .map_or(observe::SliceEndReason::Finished, slice_reason_for_stop),
                         YieldReason::Abandon(cause) => slice_reason_for_stop(cause),
-                        YieldReason::Park { .. } => stop_cause
+                        YieldReason::Park { .. } | YieldReason::Wait { .. } => stop_cause
                             .map_or(observe::SliceEndReason::Parked, slice_reason_for_stop),
                         YieldReason::Preempt => {
                             if let Some(cause) = stop_cause {
@@ -3920,6 +4109,89 @@ fn worker_thread_main(
                         continue;
                     }
                     break;
+                }
+                YieldReason::Wait { seq } => {
+                    if let Some(cause) = stop_cause {
+                        finalize_owner_stop(
+                            &shared,
+                            slot,
+                            job_id,
+                            fiber_raw,
+                            cause,
+                            &mut recycled_fibers,
+                            false,
+                        );
+                        break;
+                    }
+                    // SAFETY: `run_ptr` is exclusively ours while on the scheduler fiber.
+                    let (latch, gate) =
+                        unsafe { (Arc::clone(&(*run_ptr).latch), Arc::clone(&(*run_ptr).gate)) };
+                    let parked = gate.enter_wait(job_id, &mut || latch.try_park(seq));
+                    drop(gate);
+                    drop(latch);
+                    match parked {
+                        ParkCas::AlreadyFired(FireCause::Wake(_)) => continue,
+                        ParkCas::AlreadyFired(FireCause::Stop) => {
+                            let cause = {
+                                let inner = shared.lock();
+                                inner
+                                    .jobs
+                                    .get(&job_id)
+                                    .and_then(|job| job.stop_cause)
+                                    .unwrap_or(StopCause::Cancelled)
+                            };
+                            finalize_owner_stop(
+                                &shared,
+                                slot,
+                                job_id,
+                                fiber_raw,
+                                cause,
+                                &mut recycled_fibers,
+                                false,
+                            );
+                            break;
+                        }
+                        ParkCas::Parked => {}
+                    }
+                    // Parked: leave the thread, unless a wake or a stop got
+                    // here first.
+                    let next = {
+                        let mut inner = shared.lock();
+                        match inner.jobs.get_mut(&job_id) {
+                            Some(job) if job.stop_cause.is_some() => {
+                                Err(job.stop_cause.unwrap_or(StopCause::Cancelled))
+                            }
+                            Some(job) if job.wake_pending => {
+                                job.wake_pending = false;
+                                Ok(true)
+                            }
+                            Some(job) => {
+                                job.stats.slices += 1;
+                                job.phase = JobPhase::Waiting;
+                                if let Some(ws) = inner.workers.get_mut(&slot) {
+                                    ws.running_job = None;
+                                }
+                                Ok(false)
+                            }
+                            None => Ok(false),
+                        }
+                    };
+                    match next {
+                        Ok(true) => continue,
+                        Ok(false) => break,
+                        Err(cause) => {
+                            finalize_owner_stop(
+                                &shared,
+                                slot,
+                                job_id,
+                                fiber_raw,
+                                cause,
+                                &mut recycled_fibers,
+                                false,
+                            );
+                            break;
+                        }
+                    }
                 }
                 YieldReason::Preempt => {
                     if let Some(cause) = stop_cause {
@@ -4181,6 +4453,138 @@ mod tests {
             forced_tier: tier,
             slice_ms: 5,
         })
+    }
+
+    /// A gate that grants every request and resumes a woken job at once,
+    /// as the coordinator does for a job that waited in its slot.
+    struct ResumeGate {
+        pool: OnceLock<std::sync::Weak<WorkerPool>>,
+    }
+
+    impl GateHook for ResumeGate {
+        fn request(&self, _job_id: u64, bytes: usize) -> GateDecision {
+            GateDecision::Granted(bytes.max(arena::CREDIT_QUANTUM))
+        }
+
+        fn woken(&self, job_id: u64) {
+            if let Some(pool) = self.pool.get().and_then(std::sync::Weak::upgrade) {
+                let _ = pool.resume_waiting(job_id);
+            }
+        }
+    }
+
+    fn resume_gate(pool: &Arc<WorkerPool>) -> Arc<ResumeGate> {
+        let gate = Arc::new(ResumeGate {
+            pool: OnceLock::new(),
+        });
+        let _ = gate.pool.set(Arc::downgrade(pool));
+        gate
+    }
+
+    /// Two jobs on one worker thread: while one sleeps, the other runs.
+    #[test]
+    fn a_sleeping_job_leaves_its_thread_to_another() {
+        let pool = Arc::new(test_pool(1, None));
+        let gate = resume_gate(&pool);
+        let sleep_for = Duration::from_millis(200);
+        let slept = Arc::new(Mutex::new(None::<Duration>));
+        let progress_while_asleep = Arc::new(AtomicU64::new(0));
+        let asleep = Arc::new(AtomicBool::new(false));
+
+        let slept_t = Arc::clone(&slept);
+        let asleep_t = Arc::clone(&asleep);
+        let sleeper = pool.submit(
+            (),
+            FnBody(move || {
+                enter_roc();
+                let t0 = Instant::now();
+                asleep_t.store(true, Ordering::Release);
+                host_call(|| super::super::waits::sleep_until(t0 + sleep_for))
+                    .expect("on a worker job");
+                asleep_t.store(false, Ordering::Release);
+                host_call(|| *slept_t.lock().unwrap() = Some(t0.elapsed()));
+            }),
+            None,
+            gate.clone(),
+        );
+        let progress_t = Arc::clone(&progress_while_asleep);
+        let asleep_r = Arc::clone(&asleep);
+        let slept_r = Arc::clone(&slept);
+        let runner = pool.submit(
+            (),
+            FnBody(move || {
+                enter_roc();
+                let until = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < until {
+                    if asleep_r.load(Ordering::Acquire) {
+                        progress_t.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if host_call(|| slept_r.lock().unwrap().is_some()) {
+                        break;
+                    }
+                }
+            }),
+            None,
+            gate,
+        );
+        let s = sleeper
+            .wait_timeout(Duration::from_secs(5))
+            .expect("sleeper");
+        let r = runner.wait_timeout(Duration::from_secs(5)).expect("runner");
+        assert_eq!(s.outcome, Some(JobOutcome::Ok));
+        assert_eq!(r.outcome, Some(JobOutcome::Ok));
+        let slept = slept.lock().unwrap().expect("the sleeper woke");
+        assert!(slept >= sleep_for, "woke early: {slept:?}");
+        assert!(
+            slept < sleep_for + Duration::from_millis(500),
+            "woke late: {slept:?}"
+        );
+        assert!(
+            progress_while_asleep.load(Ordering::Relaxed) > 0,
+            "the other job made no progress on the shared thread"
+        );
+    }
+
+    /// A stop reaches a sleeping job promptly, and a later deadline is a
+    /// stale fire.
+    #[test]
+    fn a_stop_reaches_a_sleeping_job() {
+        let pool = Arc::new(test_pool(1, None));
+        let gate = resume_gate(&pool);
+        let parked = Arc::new(AtomicBool::new(false));
+        let parked_t = Arc::clone(&parked);
+        let handle = pool.submit(
+            (),
+            FnBody(move || {
+                enter_roc();
+                parked_t.store(true, Ordering::Release);
+                let _ = host_call(|| {
+                    super::super::waits::sleep_until(Instant::now() + Duration::from_secs(30))
+                });
+                unreachable!("a stopped sleeper resumed");
+            }),
+            None,
+            gate,
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        while (!parked.load(Ordering::Acquire)
+            || pool.job_phase(handle.id()) != Some(JobPhase::Waiting))
+            && Instant::now() < until
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(pool.job_phase(handle.id()), Some(JobPhase::Waiting));
+        let t0 = Instant::now();
+        assert!(handle.cancel());
+        let stats = handle
+            .wait_timeout(Duration::from_secs(2))
+            .expect("stopped");
+        assert_eq!(stats.outcome, Some(JobOutcome::Cancelled));
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "stop took {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]

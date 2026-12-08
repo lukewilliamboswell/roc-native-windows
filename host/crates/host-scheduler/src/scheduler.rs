@@ -1866,15 +1866,19 @@ impl Scheduler {
         }
     }
 
-    /// `enterWait`: running job `id` parked on a wait. It detaches from its
+    /// `enterWait`: running job `id` parked on a wait. (`Paused` is
+    /// accepted too: the scheduler's view of which job on a thread runs can
+    /// trail the pool's.) It detaches from its
     /// slot when the waiting set has room by count and by memory and no
     /// budget shrink is pending; otherwise it waits in its slot. Either
     /// way its reservation drops to what it has charged.
     pub fn enter_wait(&mut self, id: u32, now: Instant) -> Option<WaitPlacement> {
-        let index = self
-            .admitted
-            .iter()
-            .position(|job| job.id == id && job.state == JobState::Running)?;
+        let index = self.admitted.iter().position(|job| {
+            job.id == id
+                && matches!(job.state, JobState::Running | JobState::Paused)
+                && job.stopping.is_none()
+                && !job.claimed
+        })?;
         let charged = self.admitted[index].charged;
         let detach = self.waiting.len() < self.limits.waiting_count
             && self.wait_pool.saturating_add(charged) <= self.wait_cap()

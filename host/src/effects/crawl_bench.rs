@@ -88,7 +88,11 @@ fn wait_until(how: WaitHow, deadline: Instant) {
                 }
             });
         }
-        WaitHow::Sleep => unimplemented!("the wait primitive arrives with W2"),
+        WaitHow::Sleep => {
+            // `System.sleep!`'s host side: park the fiber on the reactor.
+            preempt::host_call(|| super::waits::sleep_until(deadline))
+                .expect("the crawl waits on a worker job");
+        }
     }
 }
 
@@ -302,7 +306,8 @@ fn crawl_benchmark() {
     let settle = (hold / 3).min(Duration::from_secs(3));
     ui.beat_for(settle);
     let cap = ui.coord.capacity();
-    let waiting = cap.running;
+    // Blocking waiters run; parked ones wait on the outside world.
+    let waiting = cap.running + cap.waiting_io;
     let c0 = cpu_ns();
     let t0 = Instant::now();
     ui.beat_for(Duration::from_secs(1));

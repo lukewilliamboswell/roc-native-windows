@@ -14,9 +14,14 @@ mod images;
 mod pickers;
 mod pool;
 pub(crate) mod preempt;
+mod reactor;
 pub(crate) mod scheduler;
 mod storage;
 mod system;
+// `System.sleep!` binds here once its Roc side lands; until then only the
+// host tests and the crawl benchmark call it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod waits;
 mod worker_coordinator;
 mod workers;
 

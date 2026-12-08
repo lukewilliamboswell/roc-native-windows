@@ -26,6 +26,7 @@ gif = "=0.14.2"
 host-handles = { path = "crates/host-handles" }
 host-net = { path = "crates/host-net" }
 host-policy = { path = "crates/host-policy" }
+host-reactor = { path = "crates/host-reactor" }
 host-scheduler = { path = "crates/host-scheduler" }
 host-spec-io = { path = "crates/host-spec-io" }
 

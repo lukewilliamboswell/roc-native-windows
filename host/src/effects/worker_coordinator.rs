@@ -13,6 +13,7 @@ use super::{Outcome, WORKER_KIND, note};
 use crate::observe::{self, EffectEvent, ReleasedBy, WaitReason, WorkerJob, WorkerOutcome};
 use crate::wire::service_answer;
 use crate::work;
+use host_reactor::latch::ParkCas;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
@@ -99,6 +100,8 @@ struct PendingSubmit {
 struct DispatchPlan {
     stops: Vec<(u64, StopCause)>,
     wakes: Vec<(u64, usize)>,
+    /// Waiting pool jobs to make runnable again (`Directive::Resume`).
+    resumes: Vec<u64>,
     submits: Vec<PendingSubmit>,
     preempt_threads: Vec<usize>,
     direct_completions: Vec<CompletedWork>,
@@ -190,6 +193,9 @@ impl CoordInner {
                 plan.wakes.push((pool_job_id, granted));
             }
         }
+        for resumed in release.resumed {
+            self.record_resume(resumed.id, plan);
+        }
         for admitted in release.admitted {
             self.prepare_admitted(admitted, plan);
         }
@@ -197,6 +203,14 @@ impl CoordInner {
             if !plan.preempt_threads.contains(&thread) {
                 plan.preempt_threads.push(thread);
             }
+        }
+    }
+
+    fn record_resume(&mut self, effect_id: u32, plan: &mut DispatchPlan) {
+        if let Some(live) = self.requests.get(&effect_id)
+            && let AttemptState::Dispatched { pool_job_id } = live.attempt
+        {
+            plan.resumes.push(pool_job_id);
         }
     }
 
@@ -315,6 +329,69 @@ impl GateHook for SchedulerGateHook {
         decision
     }
 
+    fn mark_run(&self, _pool_job_id: u64) {
+        let mut inner = CoordInner::lock_err_recover(&self.state.inner);
+        if inner
+            .requests
+            .get(&self.effect_id)
+            .is_some_and(|live| live.attempt_gen == self.attempt_gen)
+        {
+            inner.scheduler.mark_run(self.effect_id);
+        }
+    }
+
+    fn enter_wait(&self, _pool_job_id: u64, try_park: &mut dyn FnMut() -> ParkCas) -> ParkCas {
+        let now = Instant::now();
+        let mut plan = DispatchPlan::default();
+        let parked = {
+            let mut inner = CoordInner::lock_err_recover(&self.state.inner);
+            // The CAS runs under the coordinator lock, so a waker that sees
+            // the job parked finds it waiting in the scheduler too.
+            let parked = try_park();
+            let current = inner
+                .requests
+                .get(&self.effect_id)
+                .is_some_and(|live| live.attempt_gen == self.attempt_gen);
+            if parked == ParkCas::Parked && current {
+                match inner.scheduler.enter_wait(self.effect_id, now) {
+                    Some(
+                        scheduler::WaitPlacement::Detached { release }
+                        | scheduler::WaitPlacement::InSlot { release },
+                    ) => inner.apply_release(release, &mut plan),
+                    None => {}
+                }
+                inner.update_gauges();
+            }
+            parked
+        };
+        execute_plan(&self.state, plan);
+        parked
+    }
+
+    fn woken(&self, pool_job_id: u64) {
+        let now = Instant::now();
+        let mut plan = DispatchPlan::default();
+        {
+            let mut inner = CoordInner::lock_err_recover(&self.state.inner);
+            let current = inner
+                .requests
+                .get(&self.effect_id)
+                .is_some_and(|live| live.attempt_gen == self.attempt_gen);
+            if current {
+                match inner.scheduler.woken(self.effect_id, now) {
+                    scheduler::WokenWait::Resume(_, release) => {
+                        plan.resumes.push(pool_job_id);
+                        inner.apply_release(release, &mut plan);
+                    }
+                    scheduler::WokenWait::Ready(release) => inner.apply_release(release, &mut plan),
+                    scheduler::WokenWait::NotWaiting => {}
+                }
+                inner.update_gauges();
+            }
+        }
+        execute_plan(&self.state, plan);
+    }
+
     fn note_decommit(&self, _pool_job_id: u64, bytes: usize) {
         let now = Instant::now();
         let mut plan = DispatchPlan::default();
@@ -351,6 +428,14 @@ fn execute_plan(state: &Arc<CoordinatorState>, plan: DispatchPlan) {
     {
         for (pool_job_id, granted) in plan.wakes {
             let _ = pool.wake_parked_job(pool_job_id, granted);
+        }
+    }
+
+    if !plan.resumes.is_empty()
+        && let Some(pool) = state.pool.get()
+    {
+        for pool_job_id in plan.resumes {
+            let _ = pool.resume_waiting(pool_job_id);
         }
     }
 
