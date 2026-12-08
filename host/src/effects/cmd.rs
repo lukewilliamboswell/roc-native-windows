@@ -1,5 +1,4 @@
-//! `Win.Cmd`: running other programs from worker tasks (plan §10;
-//! `docs/internal/p-cmd.md`).
+//! `Win.Cmd`: running other programs from worker tasks (plan §10).
 //!
 //! The hosted functions are `roc_cmd_*` (`platform/CmdHost.roc`), reached
 //! only from `platform/Cmd.roc`, so an app that does not use `Cmd` links
@@ -26,24 +25,25 @@ mod simulated;
 
 use super::handles;
 use super::preempt::{self, StopCause};
-use super::workers::{job_effect, reserve_bytes_for_list, with_job_run};
+use super::waits;
+use super::workers::{job_effect, reserve_bytes_for_handles, reserve_bytes_for_list, with_job_run};
 use crate::abi::{RocBox, RocList, try_box_worker_handle};
-use host_cmd::request::{self, Malformed, Request};
+use host_cmd::request::{self, Request};
 use host_cmd::{Consumer, Stream};
+use host_handles::table::Refused;
 use host_handles::token::Token;
 use host_policy::context::{Effect, WrongContext};
 use host_policy::grants::Feature;
 use host_spec_io::fixture::StartOutcome;
-use process::Child;
+use process::{Child, ChildKind};
 use std::ptr::null_mut;
 
 /// The answer codes of `Cmd`'s hosted functions: P's range of job effect
-/// answers (112-143), H's `Closed`, and the platform's shared codes
-/// (`docs/internal/allocations.adoc`). `platform/Cmd.roc` decodes them.
+/// answers (112-143), H's `Closed`, and the platform's shared codes.
+/// `platform/Cmd.roc` decodes them.
 /// The program, or a packaged file `arg_asset` names, does not exist.
 pub(crate) const NOT_FOUND: u8 = 112;
-/// The program is a batch file, which the platform refuses to run
-/// directly (`docs/internal/p-cmd-quoting.md`).
+/// The program is a batch file, which the platform refuses to run directly.
 pub(crate) const BATCH_FILE: u8 = 113;
 /// The program's name cannot name a file Windows runs: empty, a NUL, a
 /// `"`, or an alternate data stream.
@@ -90,50 +90,12 @@ pub(crate) fn grant_for_test(on: bool) {
     TEST_GRANT.set(on);
 }
 
-#[cfg(test)]
-thread_local! {
-    /// A spec's simulation that host tests on this thread stand in for.
-    /// Tests install no process-wide spec.
-    static TEST_SPEC: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<crate::spec::io::SpecIo>>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 /// Stand in for a spec without `(live-effects cmd)` on this thread.
 #[cfg(test)]
 pub(crate) fn simulate_for_test(
     io: Option<std::sync::Arc<std::sync::Mutex<crate::spec::io::SpecIo>>>,
 ) {
-    TEST_SPEC.with(|spec| *spec.borrow_mut() = io);
-}
-
-/// The time a simulated child runs on, in milliseconds. Tests' simulations
-/// run on real time: the spec's clocks are process-wide, and another test
-/// that runs a spec may leave them virtual.
-fn simulation_now() -> u64 {
-    #[cfg(test)]
-    if TEST_SPEC.with(|spec| spec.borrow().is_some()) {
-        return crate::spec::io::live_now();
-    }
-    crate::spec::io::simulation_now()
-}
-
-/// With real clocks, the instant a simulated child's millisecond `at`
-/// falls on; `None` on the spec's virtual clock.
-fn simulation_instant(at: u64) -> Option<std::time::Instant> {
-    #[cfg(test)]
-    if TEST_SPEC.with(|spec| spec.borrow().is_some()) {
-        return Some(crate::spec::io::live_instant(at));
-    }
-    crate::spec::io::real_instant(at)
-}
-
-/// Runs `f` on the spec's simulation, if this process runs a spec.
-fn with_spec_io<R>(f: impl FnOnce(&mut crate::spec::io::SpecIo) -> R) -> Option<R> {
-    #[cfg(test)]
-    if let Some(io) = TEST_SPEC.with(|spec| spec.borrow().clone()) {
-        return Some(f(&mut io.lock().unwrap_or_else(|p| p.into_inner())));
-    }
-    crate::spec::io::with(f)
+    crate::spec::io::stand_in_for_test(io);
 }
 
 /// Whether the app registered `Win.Features.cmd`.
@@ -231,11 +193,23 @@ enum Answer {
     Reserved(Vec<u8>),
 }
 
-fn too_many() -> Failure {
+fn too_many(limit: u32) -> Failure {
     Failure {
         code: TOO_MANY,
-        detail: Detail::U64(u64::from(process::APP_CAP)),
+        detail: Detail::U64(u64::from(limit)),
     }
+}
+
+/// Sentinel token carrying a refused cap `limit` from `roc_cmd_mint` to
+/// `roc_cmd_spawn`. Bits 16–23 (the handle kind) are zero, so no valid handle
+/// kind can ever match it and every other operation treats it as `Closed`.
+fn cap_sentinel(limit: u32) -> u64 {
+    u64::from(limit) << 32
+}
+
+fn cap_limit_from_sentinel(token: u64) -> u32 {
+    let limit = (token >> 32) as u32;
+    if limit == 0 { process::APP_CAP } else { limit }
 }
 
 /// The checks before anything happens: context, then grant. The proof
@@ -250,7 +224,7 @@ fn admit() -> Result<Admitted, u8> {
 
 /// Whether this process runs a spec that simulates `Cmd`.
 fn simulated() -> bool {
-    with_spec_io(|io| !io.live_cmd).unwrap_or(false)
+    crate::spec::io::with(|io| !io.live_cmd).unwrap_or(false)
 }
 
 /// Start `request` for real, or in a spec that simulates `Cmd`, as the
@@ -317,15 +291,34 @@ fn done() -> Answer {
     Answer::Small(Small::EMPTY)
 }
 
-/// Mint an empty process slot owned by the running attempt.
-fn mint() -> Option<Token> {
-    with_job_run(|run| {
-        let token = process::TABLE
-            .mint(run.owner(), process::Process::empty())
-            .ok()?;
-        run.minted(token);
-        Some(token)
-    })
+/// Mint an empty process slot owned by the running attempt, publishing pending
+/// drops first and waiting for the reaper when retired slots on their way will
+/// make room (H7). Returns the cap that refused when genuinely full. Call with
+/// no owned host values on the fiber stack (Rule R2).
+fn mint_or_wait() -> Result<Token, u32> {
+    loop {
+        let attempt = with_job_run(|run| {
+            run.publish();
+            match process::TABLE.mint(run.owner(), process::Process::empty()) {
+                Ok(token) => {
+                    run.minted(token);
+                    Ok(token)
+                }
+                Err(Refused::AtCap { pending, limit, .. }) => Err((pending, limit, run.owner())),
+            }
+        });
+        match attempt {
+            Ok(token) => return Ok(token),
+            Err((false, limit, _)) => return Err(limit),
+            Err((true, limit, owner)) => {
+                if waits::wait_for_slot(process::KIND, || !process::TABLE.has_room(owner, 1))
+                    .is_err()
+                {
+                    return Err(limit);
+                }
+            }
+        }
+    }
 }
 
 /// The registration: `Win.Features.cmd`, with no grant. It makes the
@@ -339,18 +332,24 @@ extern "C" fn roc_windows_register_cmd() -> u8 {
 }
 
 /// `roc_cmd_mint`: an empty process slot for `spawn!` to fill, or, when
-/// the call is not admitted or the app is at its cap, a box that names no
-/// process. `roc_cmd_spawn` then answers why.
+/// the call is not admitted or the app/job is at its cap, a box carrying a
+/// kind-0 sentinel (encoding the refusing cap limit). `roc_cmd_spawn` then
+/// answers why.
 #[unsafe(no_mangle)]
 extern "C" fn roc_cmd_mint() -> RocBox {
     job_effect(|| {
-        reserve_small();
-        if admit().is_ok()
-            && let Some(token) = mint()
-        {
-            return handles::slot_box(token);
+        let minted = if admit().is_ok() {
+            Some(mint_or_wait())
+        } else {
+            None
+        };
+        preempt::gate_reserve(reserve_bytes_for_handles(1));
+        match minted {
+            Some(Ok(token)) => return handles::slot_box(token),
+            Some(Err(limit)) => try_box_worker_handle(cap_sentinel(limit)),
+            None => try_box_worker_handle(0),
         }
-        try_box_worker_handle(0).unwrap_or_else(|| {
+        .unwrap_or_else(|| {
             preempt::set_pending_fate(StopCause::OutOfMemory);
             null_mut()
         })
@@ -369,13 +368,12 @@ extern "C" fn roc_cmd_spawn(token: u64, request: RocList) -> RocList {
     })
 }
 
-fn spawn(token: u64, decoded: Result<Request, Malformed>) -> Result<Answer, Failure> {
+fn spawn(token: u64, decoded: Result<Request, request::Malformed>) -> Result<Answer, Failure> {
     let admitted = admit()?;
     let request = decoded.map_err(|_| Failure::from(CONTRACT))?;
     if Token(token).kind() != process::KIND {
-        return Err(too_many());
+        return Err(too_many(cap_limit_from_sentinel(token)));
     }
-    preempt::mark_active_run();
     let child = start(
         &admitted,
         request,
@@ -396,18 +394,22 @@ fn spawn(token: u64, decoded: Result<Request, Malformed>) -> Result<Answer, Fail
 #[unsafe(no_mangle)]
 extern "C" fn roc_cmd_output(request: RocList) -> RocList {
     job_effect(|| {
-        let decoded = request::decode(request.bytes());
+        let result = output(request);
         // SAFETY: The caller transferred one reference to `request`.
         unsafe { request.release_bytes() };
-        respond(output(decoded))
+        respond(result)
     })
 }
 
-fn output(decoded: Result<Request, Malformed>) -> Result<Answer, Failure> {
+fn output(request_list: RocList) -> Result<Answer, Failure> {
     let admitted = admit()?;
-    let request = decoded.map_err(|_| Failure::from(CONTRACT))?;
-    preempt::mark_active_run();
-    let token = mint().ok_or_else(too_many)?;
+    // Check framing before minting, then drop the decoded `Request` so no
+    // owned host value lives on the fiber stack across `mint_or_wait` (Rule R2).
+    if request::decode(request_list.bytes()).is_err() {
+        return Err(Failure::from(CONTRACT));
+    }
+    let token = mint_or_wait().map_err(too_many)?;
+    let request = request::decode(request_list.bytes()).map_err(|_| Failure::from(CONTRACT))?;
     let result = collect(&admitted, token.0, request);
     // The child has ended, or is ended now: the slot goes to the reaper.
     with_job_run(|run| handles::heap().retire_owned(token.slot_ref(), run.owner()));
@@ -441,6 +443,12 @@ fn collect(admitted: &Admitted, token: u64, request: Request) -> Result<Answer, 
                     detail: Detail::U64(limit as u64),
                 });
             }
+            process::Collected::Failed(code) => {
+                return Err(Failure {
+                    code: UNAVAILABLE,
+                    detail: Detail::U32(code),
+                });
+            }
         }
     } else {
         let collected = simulated::collect(token, reserve)?;
@@ -470,10 +478,11 @@ fn read(token: u64, stream: u64, max: u64) -> Result<Answer, Failure> {
         1 => Stream::Stderr,
         _ => return Err(CONTRACT.into()),
     };
+    preempt::mark_active_run();
     let max = usize::try_from(max).unwrap_or(usize::MAX).min(READ_CHUNK);
     let reserve = |n| preempt::gate_reserve(reserve_bytes_for_list(1 + n));
-    if let Child::Simulated(_) = process::lookup_child(token)? {
-        return Ok(match simulated::read(token, stream, max, reserve)? {
+    match process::child_kind(token)? {
+        ChildKind::Simulated => Ok(match simulated::read(token, stream, max, reserve)? {
             simulated::Read::Bytes(bytes) => {
                 let mut out = Vec::with_capacity(1 + bytes.len());
                 out.push(0);
@@ -481,23 +490,23 @@ fn read(token: u64, stream: u64, max: u64) -> Result<Answer, Failure> {
                 Answer::Reserved(out)
             }
             simulated::Read::End => Answer::Small(Small::of(&[1])),
-        });
+        }),
+        ChildKind::Real => Ok(match process::read(token, stream, max, reserve)? {
+            process::Read::Bytes(bytes) => {
+                let mut out = Vec::with_capacity(1 + bytes.len());
+                out.push(0);
+                out.extend(bytes);
+                Answer::Reserved(out)
+            }
+            process::Read::End => Answer::Small(Small::of(&[1])),
+            process::Read::Failed(error) => {
+                return Err(Failure {
+                    code: UNAVAILABLE,
+                    detail: Detail::U32(error),
+                });
+            }
+        }),
     }
-    Ok(match process::read(token, stream, max, reserve)? {
-        process::Read::Bytes(bytes) => {
-            let mut out = Vec::with_capacity(1 + bytes.len());
-            out.push(0);
-            out.extend(bytes);
-            Answer::Reserved(out)
-        }
-        process::Read::End => Answer::Small(Small::of(&[1])),
-        process::Read::Failed(error) => {
-            return Err(Failure {
-                code: UNAVAILABLE,
-                detail: Detail::U32(error),
-            });
-        }
-    })
 }
 
 /// `roc_cmd_write`: write all of `bytes` to the child's input. Answers an
@@ -508,30 +517,40 @@ extern "C" fn roc_cmd_write(token: u64, bytes: RocList) -> RocList {
         let copy = bytes.bytes().to_vec();
         // SAFETY: The caller transferred one reference to `bytes`.
         unsafe { bytes.release_bytes() };
-        respond(in_task().map_err(Failure::from).and_then(|()| {
-            match process::lookup_child(token)? {
-                Child::Simulated(_) => simulated::write(token, &copy)?,
-                Child::Real(_) => process::write(token, copy)?,
-            }
-            Ok(done())
-        }))
+        respond(write(token, copy))
     })
+}
+
+fn write(token: u64, copy: Vec<u8>) -> Result<Answer, Failure> {
+    in_task()?;
+    preempt::mark_active_run();
+    match process::child_kind(token)? {
+        ChildKind::Simulated => simulated::write(token, copy)?,
+        ChildKind::Real => process::write(token, copy)?,
+    }
+    Ok(done())
 }
 
 /// `roc_cmd_close_input`: close the child's input. Answers an empty list,
 /// or `WrongContext`.
 #[unsafe(no_mangle)]
 extern "C" fn roc_cmd_close_input(token: u64) -> RocList {
-    job_effect(|| {
-        respond(in_task().map_err(Failure::from).and_then(|()| {
-            match process::lookup_child(token) {
-                Ok(Child::Real(shared)) => shared.close_input(),
-                Ok(Child::Simulated(_)) => simulated::close_input(token)?,
-                Err(_) => {}
+    job_effect(|| respond(close_input(token)))
+}
+
+fn close_input(token: u64) -> Result<Answer, Failure> {
+    in_task()?;
+    preempt::mark_active_run();
+    match process::child_kind(token) {
+        Ok(ChildKind::Real) => {
+            if let Ok(shared) = process::lookup(token) {
+                shared.close_input();
             }
-            Ok(done())
-        }))
-    })
+        }
+        Ok(ChildKind::Simulated) => simulated::close_input(token)?,
+        Err(_) => {}
+    }
+    Ok(done())
 }
 
 /// `roc_cmd_wait`: wait for the direct child to exit. Answers `[0]` and
@@ -539,20 +558,21 @@ extern "C" fn roc_cmd_close_input(token: u64) -> RocList {
 #[unsafe(no_mangle)]
 extern "C" fn roc_cmd_wait(token: u64) -> RocList {
     job_effect(|| {
-        respond(
-            in_task()
-                .map_err(Failure::from)
-                .and_then(|()| match process::lookup_child(token)? {
-                    Child::Simulated(_) => simulated::wait(token),
-                    Child::Real(_) => process::wait(token).map_err(Failure::from),
-                })
-                .map(|code| {
-                    let mut out = Small::of(&[0]);
-                    out.extend(&code.to_le_bytes());
-                    Answer::Small(out)
-                }),
-        )
+        respond(wait(token).map(|code| {
+            let mut out = Small::of(&[0]);
+            out.extend(&code.to_le_bytes());
+            Answer::Small(out)
+        }))
     })
+}
+
+fn wait(token: u64) -> Result<u32, Failure> {
+    in_task()?;
+    preempt::mark_active_run();
+    match process::child_kind(token)? {
+        ChildKind::Simulated => simulated::wait(token),
+        ChildKind::Real => process::wait(token).map_err(Failure::from),
+    }
 }
 
 /// `roc_cmd_kill`: end the child and everything it started. Does not wait.
@@ -561,6 +581,7 @@ extern "C" fn roc_cmd_wait(token: u64) -> RocList {
 extern "C" fn roc_cmd_kill(token: u64) -> RocList {
     job_effect(|| {
         respond(in_task().map_err(Failure::from).map(|()| {
+            preempt::mark_active_run();
             if let Ok(child) = process::lookup_child(token) {
                 child.kill();
             }

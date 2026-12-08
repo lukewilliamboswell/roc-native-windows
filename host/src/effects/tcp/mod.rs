@@ -1,4 +1,4 @@
-//! TCP and TLS for worker tasks: `Win.Tcp` (`docs/internal/n-tcp.md`).
+//! TCP and TLS for worker tasks: `Win.Tcp`.
 //!
 //! The hosted functions here are bound only to `platform/TcpHost.roc`,
 //! which only `platform/Tcp.roc` imports, so an app that never names
@@ -26,20 +26,21 @@ mod socket;
 mod tests;
 
 use super::preempt::{self, StopCause};
+use super::waits;
 use super::workers::job_effect;
 use crate::abi::{RocBox, RocList, try_box_worker_handle};
 use crate::net::tls::{RootsError, TrustAnchors};
 use crate::observe::EffectEvent;
-use conn::{Failure, Opening, ReadKind};
+use conn::{Failure, MintError, Opening, ReadKind};
 use host_net::budget::IoTimeout;
 use host_net::io::IoFailure;
-use host_net::tls::TlsFailure;
+use host_net::tls::{TlsFailure, status as tls_status};
 use host_policy::context::{Effect, WrongContext};
 use host_policy::grants::{Feature, Grant};
 use host_policy::tcp::{Policy, Target};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Answer codes (N's range of effect codes, 64–111; `docs/internal/allocations.adoc`).
+/// Answer codes (N's range of effect codes, 64–111).
 pub(crate) mod code {
     /// H's dead handle: sent away, closed by a stop, not the job's.
     pub(crate) const DEAD: u8 = 48;
@@ -67,7 +68,7 @@ pub(crate) mod code {
     /// Then the bytes, a `u64`.
     pub(crate) const UNREAD_PLAINTEXT: u8 = 85;
     pub(crate) const ALREADY_TLS: u8 = 86;
-    /// The shared `NotPermitted` (`docs/internal/allocations.adoc`).
+    /// The shared `NotPermitted`.
     pub(crate) const NOT_PERMITTED: u8 = 253;
     pub(crate) const WRONG_CONTEXT: u8 = super::WrongContext::CODE;
 }
@@ -295,15 +296,26 @@ enum Admission {
     },
 }
 
+enum AdmitError {
+    Failed(Failure),
+    WaitSlot(host_handles::slot::Owner),
+}
+
+impl From<Failure> for AdmitError {
+    fn from(failure: Failure) -> Self {
+        AdmitError::Failed(failure)
+    }
+}
+
 /// Decode, check the context and the policy, then take a slot: a real
 /// connection's, or in a spec that simulates TCP, the simulation's.
-fn admit(request: &[u8]) -> Result<Admission, Failure> {
+fn admit(request: &[u8]) -> Result<Admission, AdmitError> {
     context()?;
-    let request = decode(request).ok_or(Failure::ConnectUnavailable(conn_invalid()))?;
+    let request = decode(request).ok_or(Failure::ConnectUnavailable(tls_status::E_INVALIDARG))?;
     let target = Target::parse(request.host, request.port).ok_or(Failure::NotPermitted)?;
     let policy = policy().ok_or(Failure::NotPermitted)?;
     if !policy.admits(&target) {
-        return Err(Failure::NotPermitted);
+        return Err(AdmitError::Failed(Failure::NotPermitted));
     }
     let text = target.host.text();
     let admitted = Admitted { target, text };
@@ -321,7 +333,7 @@ fn admit(request: &[u8]) -> Result<Admission, Failure> {
         Some(pem) => Some(TrustAnchors::from_pem(pem).map_err(|error| {
             let status = match error {
                 RootsError::Certificate { status, .. } | RootsError::Unavailable(status) => status,
-                RootsError::Pem(_) => conn_invalid(),
+                RootsError::Pem(_) => tls_status::E_INVALIDARG,
             };
             if request.tls {
                 Failure::Tls(TlsFailure::HandshakeFailed(status))
@@ -340,12 +352,23 @@ fn admit(request: &[u8]) -> Result<Admission, Failure> {
         record,
     };
     if simulate {
+        if let Err(err) = conn::check_slot_room() {
+            return Err(match err {
+                MintError::Pending(owner) => AdmitError::WaitSlot(owner),
+                MintError::Full(limit) => {
+                    AdmitError::Failed(Failure::TooManyConnections(u64::from(limit)))
+                }
+            });
+        }
         return Ok(Admission::Simulated {
             decided: simulated::open(&admitted, &opening),
             connect_timeout_ms: opening.connect_timeout_ms,
         });
     }
-    let token = conn::mint(&opening, None)?;
+    let token = conn::mint(&opening, None).map_err(|err| match err {
+        MintError::Pending(owner) => AdmitError::WaitSlot(owner),
+        MintError::Full(limit) => AdmitError::Failed(Failure::TooManyConnections(u64::from(limit))),
+    })?;
     Ok(Admission::Real {
         token: token.0,
         tls: opening.tls,
@@ -354,13 +377,19 @@ fn admit(request: &[u8]) -> Result<Admission, Failure> {
     })
 }
 
-/// `E_INVALIDARG`, for a request the platform encoded wrongly.
-const fn conn_invalid() -> u32 {
-    0x8007_0057
-}
-
 fn connect(request: &[u8]) -> Result<u64, Failure> {
-    let (token, tls, port, timeout) = match admit(request)? {
+    let admission = loop {
+        match admit(request) {
+            Ok(admission) => break admission,
+            Err(AdmitError::Failed(failure)) => return Err(failure),
+            Err(AdmitError::WaitSlot(owner)) => {
+                // All owned values from `admit` were dropped before parking (Rule R2).
+                waits::wait_for_slot(conn::KIND, || !conn::TABLE.has_room(owner, 1))
+                    .map_err(|_| Failure::WrongContext)?;
+            }
+        }
+    };
+    let (token, tls, port, timeout) = match admission {
         Admission::Real {
             token,
             tls,

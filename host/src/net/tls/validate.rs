@@ -6,14 +6,17 @@
 //! roots. The handshake waits for the verdict; it does not hold the thread
 //! that runs this.
 //!
-//! The chain is built once against the Windows store (the current user's
-//! chain engine, which includes the machine's roots and an organisation's
-//! own authorities). If that fails only for want of a trusted root
-//! (`CERT_E_UNTRUSTEDROOT`, `CERT_E_CHAINING`) and the app supplied extra
-//! roots, it is built again by an engine whose only roots are those
-//! (`hExclusiveRoot`). Each build is checked with the SSL policy, so the
-//! name, validity, key usage and signature checks run whichever root the
-//! chain reaches. Extra roots therefore add trust and remove no check.
+//! If the app supplied extra roots, the chain is first built against an
+//! exclusive engine whose only roots are those (`hExclusiveRoot`), with
+//! `CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL` so untrusted peer AIA URLs cannot
+//! trigger outbound fetches and local private-CA chains never trigger
+//! unnecessary system-store network fetches. If that fails only for want of a
+//! trusted root (`CERT_E_UNTRUSTEDROOT`, `CERT_E_CHAINING`), or if no extra
+//! roots were supplied, the chain is built against the Windows store (the
+//! current user's chain engine, which includes the machine's roots and an
+//! organisation's own authorities). Each build is checked with the SSL policy,
+//! so the name, validity, key usage and signature checks run whichever root
+//! the chain reaches. Extra roots therefore add trust and remove no check.
 //! They must be self-signed roots; an intermediate given as a root is not
 //! a trust anchor.
 //!
@@ -47,19 +50,20 @@ use host_net::pem::{self, PemError};
 use host_net::tls::{TlsFailure, classify, status};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Security::Cryptography::{
-    AUTHTYPE_SERVER, CERT_CHAIN_CONTEXT, CERT_CHAIN_ENGINE_CONFIG, CERT_CHAIN_PARA,
-    CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS, CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL,
-    CERT_CHAIN_POLICY_STATUS, CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY,
-    CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, CERT_CONTEXT, CERT_STORE_ADD_ALWAYS,
-    CERT_STORE_CREATE_NEW_FLAG, CERT_STORE_PROV_MEMORY, CertAddEncodedCertificateToStore,
-    CertCloseStore, CertCreateCertificateChainEngine, CertFreeCertificateChain,
-    CertFreeCertificateChainEngine, CertFreeCertificateContext, CertGetCertificateChain,
-    CertOpenStore, CertVerifyCertificateChainPolicy, HCERTCHAINENGINE, HCERTSTORE,
-    HTTPSPolicyCallbackData, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
+    AUTHTYPE_SERVER, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_CONTEXT,
+    CERT_CHAIN_ENGINE_CONFIG, CERT_CHAIN_PARA, CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS,
+    CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
+    CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY, CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+    CERT_CONTEXT, CERT_STORE_ADD_ALWAYS, CERT_STORE_CREATE_NEW_FLAG, CERT_STORE_PROV_MEMORY,
+    CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateChainEngine,
+    CertFreeCertificateChain, CertFreeCertificateChainEngine, CertFreeCertificateContext,
+    CertGetCertificateChain, CertOpenStore, CertVerifyCertificateChainPolicy, HCERTCHAINENGINE,
+    HCERTSTORE, HTTPSPolicyCallbackData, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING,
+    szOID_PKIX_KP_SERVER_AUTH,
 };
 
 /// The longest one URL fetch during chain building may take.
-pub(crate) const URL_RETRIEVAL_TIMEOUT_MS: u32 = 5_000;
+const URL_RETRIEVAL_TIMEOUT_MS: u32 = 5_000;
 
 const CHAIN_FLAGS: u32 =
     CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY;
@@ -118,6 +122,7 @@ pub(crate) enum RootsError {
 pub(crate) struct TrustAnchors {
     store: HCERTSTORE,
     engine: HCERTCHAINENGINE,
+    #[cfg(test)]
     count: usize,
 }
 
@@ -146,6 +151,7 @@ impl TrustAnchors {
         let mut anchors = TrustAnchors {
             store,
             engine: ptr::null_mut(),
+            #[cfg(test)]
             count: 0,
         };
         for (index, der) in ders.iter().enumerate() {
@@ -165,11 +171,17 @@ impl TrustAnchors {
                     status: last_error(),
                 });
             }
-            anchors.count += 1;
+            #[cfg(test)]
+            {
+                anchors.count += 1;
+            }
         }
         let mut config: CERT_CHAIN_ENGINE_CONFIG = unsafe { std::mem::zeroed() };
         config.cbSize = size_of::<CERT_CHAIN_ENGINE_CONFIG>() as u32;
         config.hExclusiveRoot = store;
+        // Exclusive extra-root engines never fetch AIA intermediates or CTLs
+        // from the network; their trust anchors are fixed.
+        config.dwFlags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL;
         config.dwUrlRetrievalTimeout = URL_RETRIEVAL_TIMEOUT_MS;
         if unsafe { CertCreateCertificateChainEngine(&config, &mut anchors.engine) } == 0 {
             return Err(RootsError::Unavailable(last_error()));
@@ -177,6 +189,7 @@ impl TrustAnchors {
         Ok(Arc::new(anchors))
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.count
     }
@@ -204,15 +217,20 @@ pub(crate) struct ValidationRequest {
 /// Validates the peer's chain for the name the app connected to. `Ok` if
 /// it reaches a trusted root and passes the SSL policy.
 pub(crate) fn validate(request: &ValidationRequest) -> Result<(), TlsFailure> {
-    // HCCE_CURRENT_USER: the Windows store as this user sees it.
-    let system = verify(ptr::null_mut(), request);
-    let verdict = match (system, &request.roots) {
-        (Err(status::CERT_E_UNTRUSTEDROOT | status::CERT_E_CHAINING), Some(roots)) => {
-            verify(roots.engine, request)
+    if let Some(roots) = &request.roots {
+        // Check the app's extra roots first, strictly offline (cache-only), so
+        // private-CA chains never trigger outbound system-store AIA/CTL fetches.
+        match verify(
+            roots.engine,
+            CHAIN_FLAGS | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+            request,
+        ) {
+            Err(status::CERT_E_UNTRUSTEDROOT | status::CERT_E_CHAINING) => {}
+            verdict => return verdict.map_err(classify),
         }
-        (verdict, _) => verdict,
-    };
-    verdict.map_err(classify)
+    }
+    // HCCE_CURRENT_USER: the Windows store as this user sees it.
+    verify(ptr::null_mut(), CHAIN_FLAGS, request).map_err(classify)
 }
 
 struct Chain(*const CERT_CHAIN_CONTEXT);
@@ -223,7 +241,7 @@ impl Drop for Chain {
     }
 }
 
-fn verify(engine: HCERTCHAINENGINE, request: &ValidationRequest) -> Result<(), u32> {
+fn verify(engine: HCERTCHAINENGINE, flags: u32, request: &ValidationRequest) -> Result<(), u32> {
     let certificate = request.certificate.as_ptr();
     let mut usage = [szOID_PKIX_KP_SERVER_AUTH as *mut u8];
     let mut para: CERT_CHAIN_PARA = unsafe { std::mem::zeroed() };
@@ -242,7 +260,7 @@ fn verify(engine: HCERTCHAINENGINE, request: &ValidationRequest) -> Result<(), u
             // certificate's own store.
             (*certificate).hCertStore,
             &para,
-            CHAIN_FLAGS,
+            flags,
             ptr::null(),
             &mut chain,
         )

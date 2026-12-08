@@ -13,8 +13,10 @@ use std::sync::Arc;
 
 use host_net::conn::{Connection, StartTlsRefusal};
 use host_net::io::EndKind;
+#[cfg(test)]
+use host_net::tls::Protocol;
 use host_net::tls::{
-    Ciphertext, Framing, Handshake, Phase, Protocol, Step, TlsFailure, Token, classify, status,
+    Ciphertext, Framing, Handshake, Phase, Step, TlsFailure, Token, classify, status,
 };
 use windows_sys::Win32::Foundation::{
     SEC_E_INCOMPLETE_MESSAGE, SEC_E_OK, SEC_I_CONTEXT_EXPIRED, SEC_I_CONTINUE_NEEDED,
@@ -25,12 +27,13 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     EncryptMessage, FreeContextBuffer, FreeCredentialsHandle, ISC_REQ_ALLOCATE_MEMORY,
     ISC_REQ_CONFIDENTIALITY, ISC_REQ_INTEGRITY, ISC_REQ_MANUAL_CRED_VALIDATION,
     ISC_REQ_REPLAY_DETECT, ISC_REQ_SEQUENCE_DETECT, ISC_REQ_STREAM, ISC_REQ_USE_SUPPLIED_CREDS,
-    InitializeSecurityContextW, QueryContextAttributesW, SCH_CRED_MANUAL_CRED_VALIDATION,
-    SCH_CRED_NO_DEFAULT_CREDS, SCH_CREDENTIALS, SCH_CREDENTIALS_VERSION, SCH_USE_STRONG_CRYPTO,
-    SCHANNEL_SHUTDOWN, SECBUFFER_ALERT, SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_EXTRA,
-    SECBUFFER_STREAM_HEADER, SECBUFFER_STREAM_TRAILER, SECBUFFER_TOKEN, SECBUFFER_VERSION,
-    SECPKG_ATTR_CONNECTION_INFO, SECPKG_ATTR_REMOTE_CERT_CONTEXT, SECPKG_ATTR_STREAM_SIZES,
-    SECPKG_CRED_OUTBOUND, SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_3_CLIENT, SecBuffer, SecBufferDesc,
+    InitializeSecurityContextW, QueryContextAttributesW, SCH_CRED_DISABLE_RECONNECTS,
+    SCH_CRED_MANUAL_CRED_VALIDATION, SCH_CRED_NO_DEFAULT_CREDS, SCH_CREDENTIALS,
+    SCH_CREDENTIALS_VERSION, SCH_USE_STRONG_CRYPTO, SCHANNEL_SHUTDOWN, SECBUFFER_ALERT,
+    SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_EXTRA, SECBUFFER_STREAM_HEADER,
+    SECBUFFER_STREAM_TRAILER, SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR_CONNECTION_INFO,
+    SECPKG_ATTR_REMOTE_CERT_CONTEXT, SECPKG_ATTR_STREAM_SIZES, SECPKG_CRED_OUTBOUND,
+    SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_3_CLIENT, SecBuffer, SecBufferDesc,
     SecPkgContext_ConnectionInfo, SecPkgContext_StreamSizes, TLS_PARAMETERS, UNISP_NAME_W,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
@@ -47,9 +50,6 @@ const REQUESTS: u32 = ISC_REQ_CONFIDENTIALITY
     | ISC_REQ_STREAM
     | ISC_REQ_USE_SUPPLIED_CREDS;
 
-/// `E_INVALIDARG`: a server name SChannel cannot take.
-const E_INVALIDARG: u32 = 0x8007_0057;
-
 /// What the session asks of its caller.
 pub(crate) enum TlsEvent {
     /// Validate the peer's chain with [`super::validate`], on any thread,
@@ -57,7 +57,7 @@ pub(crate) enum TlsEvent {
     /// sent or processed until then.
     NeedValidation(ValidationRequest),
     /// The handshake completed and the chain was accepted.
-    Established(Protocol),
+    Established,
     /// Decrypted application data, in order.
     Plaintext(Vec<u8>),
     /// The peer sent `close_notify`. Nothing more will be decrypted.
@@ -135,8 +135,10 @@ fn acquire() -> Result<Credentials, TlsFailure> {
     parameters.grbitDisabledProtocols = !(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
     let mut credentials: SCH_CREDENTIALS = unsafe { mem::zeroed() };
     credentials.dwVersion = SCH_CREDENTIALS_VERSION;
-    credentials.dwFlags =
-        SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO;
+    credentials.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION
+        | SCH_CRED_NO_DEFAULT_CREDS
+        | SCH_CRED_DISABLE_RECONNECTS
+        | SCH_USE_STRONG_CRYPTO;
     credentials.cTlsParameters = 1;
     credentials.pTlsParameters = &mut parameters;
     let mut handle: SecHandle = unsafe { mem::zeroed() };
@@ -180,6 +182,7 @@ pub(crate) struct TlsClient {
     /// A post-handshake step is due even with no new input.
     step_due: bool,
     /// TLS 1.3 post-handshake messages processed (session tickets).
+    #[cfg(test)]
     post_handshake: u32,
     local_closed: bool,
 }
@@ -197,7 +200,7 @@ impl TlsClient {
         roots: Option<Arc<TrustAnchors>>,
     ) -> Result<TlsClient, TlsFailure> {
         if server_name.is_empty() || server_name.contains('\0') {
-            return Err(TlsFailure::HandshakeFailed(E_INVALIDARG));
+            return Err(TlsFailure::HandshakeFailed(status::E_INVALIDARG));
         }
         let mut target: Vec<u16> = server_name.encode_utf16().collect();
         target.push(0);
@@ -214,6 +217,7 @@ impl TlsClient {
             events: VecDeque::new(),
             sizes: None,
             step_due: true,
+            #[cfg(test)]
             post_handshake: 0,
             local_closed: false,
         };
@@ -242,16 +246,31 @@ impl TlsClient {
         Ok(client)
     }
 
-    pub(crate) fn phase(&self) -> Phase {
-        self.handshake.phase()
-    }
-
+    #[cfg(test)]
     pub(crate) fn protocol(&self) -> Option<Protocol> {
         self.handshake.protocol()
     }
 
+    pub(crate) fn is_established(&self) -> bool {
+        self.handshake.is_established()
+    }
+
+    pub(crate) fn is_post_handshake(&self) -> bool {
+        self.handshake.phase() == Phase::PostHandshake
+    }
+
+    pub(crate) fn has_queued(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
     pub(crate) fn failure(&self) -> Option<TlsFailure> {
         self.handshake.failure()
+    }
+
+    /// Poison the session after a partial/cancelled transport send so later
+    /// writes cannot emit out-of-sequence records.
+    pub(crate) fn abort_transport(&mut self, code: u32) {
+        self.fail(TlsFailure::HandshakeFailed(code));
     }
 
     #[cfg(test)]
@@ -288,7 +307,7 @@ impl TlsClient {
                 self.after(step);
             }
             // No validation pending: a contract violation by the caller.
-            Err(_) => return Err(self.fail(TlsFailure::HandshakeFailed(E_INVALIDARG))),
+            Err(_) => return Err(self.fail(TlsFailure::HandshakeFailed(status::E_INVALIDARG))),
         }
         self.advance();
         self.check()
@@ -426,7 +445,7 @@ impl TlsClient {
         unsafe { Certificate::from_owned(certificate) }
     }
 
-    fn negotiated(&self) -> Option<Protocol> {
+    fn negotiated(&self) -> Option<host_net::tls::Protocol> {
         let context = self.context.as_ref()?;
         let mut info: SecPkgContext_ConnectionInfo = unsafe { mem::zeroed() };
         let status = unsafe {
@@ -437,7 +456,7 @@ impl TlsClient {
             )
         };
         (status == SEC_E_OK)
-            .then(|| Protocol::from_sp_prot(info.dwProtocol))
+            .then(|| host_net::tls::Protocol::from_sp_prot(info.dwProtocol))
             .flatten()
     }
 
@@ -480,7 +499,9 @@ impl TlsClient {
                 let step = self
                     .handshake
                     .on_token(token, certificate.is_some(), protocol)
-                    .unwrap_or(Step::Failed(TlsFailure::HandshakeFailed(E_INVALIDARG)));
+                    .unwrap_or(Step::Failed(TlsFailure::HandshakeFailed(
+                        status::E_INVALIDARG,
+                    )));
                 if let (Step::Validate, Some(certificate)) = (step, certificate) {
                     self.events
                         .push_back(TlsEvent::NeedValidation(ValidationRequest {
@@ -507,7 +528,7 @@ impl TlsClient {
         match step {
             Step::Continue => {
                 self.outgoing.append(&mut self.held);
-                self.input.buffered() > 0
+                self.step_due || self.input.buffered() > 0
             }
             Step::NeedInput | Step::Validate => false,
             Step::Established => {
@@ -520,8 +541,8 @@ impl TlsClient {
                         ));
                         return false;
                     }
-                    if let Some(protocol) = self.handshake.protocol() {
-                        self.events.push_back(TlsEvent::Established(protocol));
+                    if self.handshake.protocol().is_some() {
+                        self.events.push_back(TlsEvent::Established);
                     }
                 }
                 self.flush_queued();
@@ -598,7 +619,10 @@ impl TlsClient {
                 self.input.consume(consumed);
                 let step = self.handshake.on_renegotiate();
                 self.step_due = true;
-                self.post_handshake += 1;
+                #[cfg(test)]
+                {
+                    self.post_handshake += 1;
+                }
                 self.after(step)
             }
             SEC_E_INCOMPLETE_MESSAGE => false,
@@ -639,5 +663,83 @@ impl TlsClient {
             let len = (buffers[0].cbBuffer + buffers[1].cbBuffer + buffers[2].cbBuffer) as usize;
             self.outgoing.extend_from_slice(&record[..len]);
         }
+    }
+}
+
+#[cfg(test)]
+impl TlsClient {
+    /// Construct a `TlsClient` already in `Phase::Established` (TLS 1.3), for
+    /// deterministic unit tests of post-handshake and stream-handling logic.
+    pub(crate) fn for_test_established_tls13() -> Self {
+        let mut handshake = Handshake::new();
+        assert_eq!(
+            handshake.on_token(Token::Complete, true, Some(Protocol::Tls13)),
+            Ok(Step::Validate)
+        );
+        assert_eq!(handshake.on_verdict(Ok(())), Ok(Step::Established));
+        TlsClient {
+            credentials: acquire().expect("acquire schannel credentials"),
+            context: None,
+            target: "localhost\0".encode_utf16().collect(),
+            roots: None,
+            handshake,
+            input: Ciphertext::new(),
+            outgoing: Vec::new(),
+            held: Vec::new(),
+            queued: Vec::new(),
+            events: VecDeque::new(),
+            sizes: None,
+            step_due: false,
+            post_handshake: 0,
+            local_closed: false,
+        }
+    }
+
+    pub(crate) fn for_test_push_event(&mut self, event: TlsEvent) {
+        self.events.push_back(event);
+    }
+
+    pub(crate) fn for_test_push_outgoing(&mut self, bytes: Vec<u8>) {
+        self.outgoing.extend_from_slice(&bytes);
+    }
+
+    pub(crate) fn for_test_enter_post_handshake(&mut self) -> bool {
+        let step = self.handshake.on_renegotiate();
+        self.step_due = true;
+        self.post_handshake += 1;
+        self.after(step)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn post_handshake_continue_steps_even_with_empty_input_buffer() {
+        let mut client = TlsClient::for_test_established_tls13();
+        assert_eq!(client.input.buffered(), 0);
+        // Simulate DecryptMessage returning SEC_I_RENEGOTIATE after consuming
+        // the entire input buffer: `after(Step::Continue)` MUST return `true`
+        // so `advance()` invokes the post-handshake step instead of stalling.
+        let keep_going = client.for_test_enter_post_handshake();
+        assert!(keep_going);
+        assert!(client.is_post_handshake());
+        assert_eq!(client.post_handshake_messages(), 1);
+    }
+
+    #[test]
+    fn abort_transport_prevents_subsequent_sends_and_close_notify() {
+        let mut client = TlsClient::for_test_established_tls13();
+        client.abort_transport(10060);
+        assert_eq!(client.failure(), Some(TlsFailure::HandshakeFailed(10060)));
+        assert_eq!(
+            client.send(b"hello"),
+            Err(SendError::Failed(TlsFailure::HandshakeFailed(10060)))
+        );
+        assert_eq!(
+            client.close_notify(),
+            Err(TlsFailure::HandshakeFailed(10060))
+        );
     }
 }

@@ -19,15 +19,16 @@
 //! Nothing owned lives on the fiber across a park: output is kept in the
 //! slot's state until the answer's list is reserved (Rule R3).
 
+use super::launch;
 use super::process::{self, Child, KILLED_EXIT_CODE};
 use super::{
-    Admitted, BATCH_FILE, CLOSED, Detail, FILE_ARGUMENT, Failure, INVALID_ARGUMENT,
-    INVALID_PROGRAM, INVALID_SETTING, NOT_FOUND, TOO_LARGE, UNAVAILABLE, WRONG_CONTEXT, too_many,
+    Admitted, CLOSED, Detail, FILE_ARGUMENT, Failure, INVALID_ARGUMENT, NOT_FOUND, TOO_LARGE,
+    UNAVAILABLE, WRONG_CONTEXT, too_many,
 };
-use crate::effects::waits;
-use crate::effects::workers::with_job_run;
+use crate::effects::{preempt, waits};
+use crate::spec::io;
 use host_cmd::request::{Arg, Program, Request};
-use host_cmd::{Consumer, ProgramRefusal, Stream};
+use host_cmd::{Consumer, Stream};
 use host_net::io::IoFailure;
 use host_spec_io::codes::SimFailure;
 use host_spec_io::fixture::SimArg;
@@ -65,10 +66,7 @@ impl Sim {
 /// A simulator failure as the job's answer. One that means the spec no
 /// longer describes the app (a mismatch) also fails the spec.
 fn sim_failure(failure: SimFailure) -> Failure {
-    if failure.fails_spec() {
-        crate::spec::io::fail(failure.to_string());
-    }
-    Failure::from(failure.code())
+    Failure::from(io::record_sim_failure(failure))
 }
 
 /// The checks the shell makes without the machine, in the real launch's
@@ -76,9 +74,7 @@ fn sim_failure(failure: SimFailure) -> Failure {
 fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
     let program = match &request.program {
         Program::Named(name) => {
-            if name.is_empty() || name.contains('\0') {
-                return Err(INVALID_PROGRAM.into());
-            }
+            launch::check_named_program(name)?;
             SimProgram::Named(name.clone())
         }
         Program::Asset(alias) => {
@@ -98,12 +94,17 @@ fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
                 }
                 SimArg::Asset(alias.clone())
             }
-            Arg::File { token, .. } => {
-                let name = arg
-                    .is_whole_file()
-                    .then(|| with_job_run(|run| run.file_path(*token)))
-                    .flatten()
-                    .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+            Arg::File {
+                token,
+                start,
+                len,
+                size,
+            } => {
+                let path = launch::resolve_whole_file(*token, *start, *len, *size, index)?;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
                     .ok_or(Failure {
                         code: FILE_ARGUMENT,
                         detail: Detail::U32(index as u32),
@@ -114,13 +115,9 @@ fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
     }
     let name = match &request.program {
         Program::Named(name) => host_cmd::search_name(name),
-        Program::Asset(alias) => super::launch::asset_relative(alias).unwrap_or_default(),
+        Program::Asset(alias) => launch::asset_relative(alias).unwrap_or_default(),
     };
-    match host_cmd::check_program(&name) {
-        Ok(()) => {}
-        Err(ProgramRefusal::BatchFile) => return Err(BATCH_FILE.into()),
-        Err(_) => return Err(INVALID_PROGRAM.into()),
-    }
+    launch::check_program_rules(&name)?;
     if let Some(index) = args
         .iter()
         .position(|arg| matches!(arg, SimArg::Text(text) if text.contains('\0')))
@@ -130,13 +127,8 @@ fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
             detail: Detail::U32(index as u32),
         });
     }
-    let bad_cwd = request
-        .cwd
-        .as_deref()
-        .is_some_and(|dir| dir.is_empty() || dir.contains('\0'));
-    if bad_cwd || host_cmd::env::block(&[], &request.env).is_err() {
-        return Err(INVALID_SETTING.into());
-    }
+    launch::validate_cwd(request.cwd.as_deref())?;
+    launch::check_env(&[], &request.env)?;
     Ok((program, args))
 }
 
@@ -146,7 +138,7 @@ pub(super) fn recorder_for(
     request: &Request,
 ) -> Result<Option<Arc<Mutex<crate::spec::io::RunLog>>>, Failure> {
     let (program, args) = check(request)?;
-    Ok(super::with_spec_io(|io| io.record(&program, &args)).flatten())
+    Ok(io::with(|io| io.record(&program, &args)).flatten())
 }
 
 /// Start the next scripted run of the request's program.
@@ -156,8 +148,11 @@ pub(super) fn launch(
     consumer: Consumer,
 ) -> Result<Child, Failure> {
     let (program, args) = check(request)?;
-    let now = super::simulation_now();
-    let launched = super::with_spec_io(|io| {
+    // Request validation passed; mark this attempt non-re-runnable before
+    // launching the simulated child (D7).
+    preempt::mark_active_run();
+    let now = io::sim_now();
+    let launched = io::with(|io| {
         io.programs.launch(
             admitted,
             Launch {
@@ -179,7 +174,7 @@ pub(super) fn launch(
             }),
         }))),
         Err(LaunchFailure::NotFound) => Err(NOT_FOUND.into()),
-        Err(LaunchFailure::TooMany) => Err(too_many()),
+        Err(LaunchFailure::TooMany) => Err(too_many(process::APP_CAP)),
         Err(LaunchFailure::Unavailable(code)) => Err(Failure {
             code: UNAVAILABLE,
             detail: Detail::U32(code),
@@ -203,11 +198,8 @@ fn park(until: Until) -> Result<(), Failure> {
         Until::Time(at) => Some(at),
         Until::Input { .. } | Until::InputClosed | Until::Stalled(_) | Until::Running => None,
     };
-    let parked = match deadline.and_then(super::simulation_instant) {
-        Some(at) => waits::sleep_until(at),
-        None => waits::park_on_simulation(deadline),
-    };
-    parked.map_err(|_| Failure::from(WRONG_CONTEXT))
+    io::park_simulation(deadline, waits::sleep_until, waits::park_on_simulation)
+        .map_err(|_| Failure::from(WRONG_CONTEXT))
 }
 
 /// What a finished operation answered, without the bytes it may have
@@ -226,7 +218,7 @@ fn settle<T>(
     mut op: impl FnMut(&mut SimState, u64) -> ProcAnswer<T>,
 ) -> Result<Settled<T>, Failure> {
     loop {
-        let now = super::simulation_now();
+        let now = io::sim_now();
         let answer = {
             let sim = lookup(token)?;
             let mut state = sim.lock();
@@ -303,12 +295,25 @@ pub(super) fn read(
     }
 }
 
-/// `Process.write!`. The simulator takes input at once and never answers
-/// `Pending` to a write, so `bytes` is never held across a park.
-pub(super) fn write(token: u64, bytes: &[u8]) -> Result<(), Failure> {
-    match settle(token, |state, now| state.process.write(bytes, now))? {
-        Settled::Ready(()) | Settled::End => Ok(()),
-        Settled::Failed(failure) => Err(failure),
+/// `Process.write!`. Drops `bytes` before any park so nothing owned lives on
+/// the fiber stack across `wait_park` (Rule R2).
+pub(super) fn write(token: u64, bytes: Vec<u8>) -> Result<(), Failure> {
+    let answer = {
+        let now = io::sim_now();
+        let sim = lookup(token)?;
+        let mut state = sim.lock();
+        state.process.write(&bytes, now)
+    };
+    drop(bytes);
+    match answer {
+        ProcAnswer::Ready(()) | ProcAnswer::End => Ok(()),
+        ProcAnswer::Pending(until) => park(until),
+        ProcAnswer::TooLarge { limit } => Err(Failure {
+            code: TOO_LARGE,
+            detail: Detail::U64(limit as u64),
+        }),
+        ProcAnswer::Failed(failure) => Err(io_failure(failure)),
+        ProcAnswer::Mismatch(mismatch) => Err(sim_failure(SimFailure::Mismatch(mismatch))),
     }
 }
 

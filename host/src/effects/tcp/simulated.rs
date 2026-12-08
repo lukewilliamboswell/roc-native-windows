@@ -24,12 +24,12 @@
 //! the spec, naming the fixture, the connection, the byte offset and the
 //! fixture line.
 
-use super::conn::{self, E_INVALIDARG, Failure, Opening, ReadKind};
-use crate::effects::preempt;
-use crate::effects::waits;
+use super::conn::{self, Failure, MintError, Opening, ReadKind};
+use crate::effects::{preempt, waits};
+use crate::spec::io;
 use host_net::budget::IoTimeout;
 use host_net::io::IoFailure;
-use host_net::tls::TlsFailure;
+use host_net::tls::{TlsFailure, status as tls_status};
 use host_spec_io::codes::SimFailure;
 use host_spec_io::fixture::TlsOutcome;
 use host_spec_io::net::{Answer, ConnectFailure, Connected, Mode, Opening as SimOpening, Upgrade};
@@ -37,53 +37,31 @@ use host_spec_io::transcript::Until;
 
 /// Whether this process runs a spec that simulates TCP.
 pub(super) fn simulates() -> bool {
-    crate::spec::io::with(|io| !io.live_tcp).unwrap_or(false)
+    io::with(|io| !io.live_tcp).unwrap_or(false)
 }
 
-/// The time a simulated connection runs on, in milliseconds. Tests'
-/// simulations run on real time: the spec's clocks are process-wide, and
-/// another test that runs a spec may leave them virtual.
+/// The time a simulated connection runs on, in milliseconds.
 pub(super) fn now() -> u64 {
-    #[cfg(test)]
-    if crate::spec::io::standing_in_for_test() {
-        return crate::spec::io::live_now();
-    }
-    crate::spec::io::simulation_now()
-}
-
-/// With real clocks, the instant a simulation's millisecond `at` falls on;
-/// `None` on the spec's virtual clock.
-fn instant(at: u64) -> Option<std::time::Instant> {
-    #[cfg(test)]
-    if crate::spec::io::standing_in_for_test() {
-        return Some(crate::spec::io::live_instant(at));
-    }
-    crate::spec::io::real_instant(at)
+    io::sim_now()
 }
 
 /// Park the job until the simulation's millisecond `deadline`, or with
 /// `None` until a stop.
 fn park(deadline: Option<u64>) -> Result<(), Failure> {
-    let parked = match deadline.and_then(instant) {
-        Some(at) => waits::sleep_until(at),
-        None => waits::park_on_simulation(deadline),
-    };
-    parked.map_err(|_| Failure::WrongContext)
+    io::park_simulation(deadline, waits::sleep_until, waits::park_on_simulation)
+        .map_err(|_| Failure::WrongContext)
 }
 
 /// A simulator failure as the job's answer. One that means the spec no
 /// longer describes the app (a mismatch) also fails the spec.
 fn sim_failure(failure: SimFailure) -> Failure {
-    if failure.fails_spec() {
-        crate::spec::io::fail(failure.to_string());
-    }
-    Failure::Sim(failure.code())
+    Failure::Sim(io::record_sim_failure(failure))
 }
 
 /// A fixture's TLS failure as the shell's.
 fn failure_of(outcome: TlsOutcome) -> TlsFailure {
     match outcome {
-        TlsOutcome::Ok => TlsFailure::HandshakeFailed(E_INVALIDARG),
+        TlsOutcome::Ok => TlsFailure::HandshakeFailed(tls_status::E_INVALIDARG),
         TlsOutcome::UnknownIssuer => TlsFailure::UnknownIssuer,
         TlsOutcome::Expired => TlsFailure::Expired,
         TlsOutcome::NameMismatch => TlsFailure::NameMismatch,
@@ -132,17 +110,25 @@ pub(super) fn open(admitted: &super::Admitted, opening: &Opening) -> Decided {
             at: None,
         },
         SimOpening::At { at, outcome } => {
-            let result = match outcome {
-                Connected::Ok(sim) => conn::mint(opening, Some(sim)).map(|token| token.0),
-                Connected::Failed(failure) => Err(match failure {
-                    ConnectFailure::Refused => Failure::Refused,
-                    ConnectFailure::Unreachable => Failure::Unreachable,
-                    ConnectFailure::NameNotFound => Failure::NameNotFound,
-                    ConnectFailure::Unavailable(code) => Failure::ConnectUnavailable(code),
-                    ConnectFailure::Tls(outcome) => Failure::Tls(failure_of(outcome)),
-                    ConnectFailure::Sim(failure) => sim_failure(failure),
-                }),
-            };
+            let result =
+                match outcome {
+                    Connected::Ok(sim) => conn::mint(opening, Some(sim))
+                        .map(|token| token.0)
+                        .map_err(|err| match err {
+                            MintError::Full(limit) => Failure::TooManyConnections(u64::from(limit)),
+                            MintError::Pending(_) => {
+                                Failure::TooManyConnections(u64::from(conn::PER_OWNER_CAP))
+                            }
+                        }),
+                    Connected::Failed(failure) => Err(match failure {
+                        ConnectFailure::Refused => Failure::Refused,
+                        ConnectFailure::Unreachable => Failure::Unreachable,
+                        ConnectFailure::NameNotFound => Failure::NameNotFound,
+                        ConnectFailure::Unavailable(code) => Failure::ConnectUnavailable(code),
+                        ConnectFailure::Tls(outcome) => Failure::Tls(failure_of(outcome)),
+                        ConnectFailure::Sim(failure) => sim_failure(failure),
+                    }),
+                };
             Decided {
                 result,
                 at: Some(at),
@@ -229,7 +215,7 @@ pub(super) fn read(token: u64, kind: ReadKind) -> Result<Vec<u8>, Failure> {
             ReadKind::Bytes(n) => sim.read(n, now),
             ReadKind::Line => sim.read_line(now),
         }
-        .map_err(|_| Failure::Io(IoFailure::Unavailable(E_INVALIDARG)))?;
+        .map_err(|_| Failure::Io(IoFailure::Unavailable(tls_status::E_INVALIDARG)))?;
         match answer {
             Answer::Ready(bytes) => Ok(Step::Done(bytes)),
             Answer::Failed(failure) => Err(Failure::Io(failure)),
@@ -255,7 +241,7 @@ pub(super) fn start_tls(token: u64) -> Result<(), Failure> {
     settle(token, |sim, now| {
         match sim
             .start_tls(now)
-            .map_err(|_| Failure::Io(IoFailure::Unavailable(E_INVALIDARG)))?
+            .map_err(|_| Failure::Io(IoFailure::Unavailable(tls_status::E_INVALIDARG)))?
         {
             Upgrade::Upgraded => Ok(Step::Done(())),
             Upgrade::Refused(refusal) => Err(conn::refused(refusal)),

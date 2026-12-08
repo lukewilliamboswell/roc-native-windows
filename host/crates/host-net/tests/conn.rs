@@ -17,7 +17,6 @@ enum Event {
     TlsEstablished,
     BeginClose,
     CloseNotifySent,
-    Tick(u64),
 }
 
 fn event() -> impl Strategy<Value = Event> {
@@ -33,7 +32,6 @@ fn event() -> impl Strategy<Value = Event> {
         2 => Just(Event::TlsEstablished),
         1 => Just(Event::BeginClose),
         1 => Just(Event::CloseNotifySent),
-        1 => (0u64..400).prop_map(Event::Tick),
     ]
 }
 
@@ -51,7 +49,7 @@ proptest! {
     ) {
         let first = if start_tls { Transport::Tls } else { Transport::Plain };
         let mut c = Connection::new(first, Inbound::new(8));
-        let mut now = 0u64;
+        let now = 0u64;
         // Bytes the connection accepted, and bytes the job was given.
         let mut received: Vec<u8> = Vec::new();
         let mut delivered: Vec<u8> = Vec::new();
@@ -139,20 +137,14 @@ proptest! {
                             prop_assert_eq!(c.transport(), Transport::Tls);
                             prop_assert_eq!(deadline, now + CLOSE_NOTIFY_MS);
                             notifies_sent += 1;
+                            aborted = true;
                         }
                         CloseStep::Abort => aborted = true,
-                        CloseStep::Wait => {}
                     }
                 }
                 Event::CloseNotifySent => {
-                    if notifies_sent > 0 && !aborted {
+                    if notifies_sent > 0 {
                         prop_assert_eq!(c.on_close_notify_sent(), CloseStep::Abort);
-                        aborted = true;
-                    }
-                }
-                Event::Tick(dt) => {
-                    now += dt;
-                    if c.on_tick(now) == CloseStep::Abort {
                         aborted = true;
                     }
                 }

@@ -21,8 +21,13 @@ fn hostile_host() -> impl Strategy<Value = String> {
         Just("LocalHost.".to_string()),
         Just("localhost.localdomain".to_string()),
         Just("127.0.0.1".to_string()),
+        Just("127.0.0.1.".to_string()),
         Just("127.1".to_string()),
         Just("0177.0.0.1".to_string()),
+        Just("0x7f000001".to_string()),
+        Just("0x7f.0.0.1".to_string()),
+        Just("127.0.0.0x1".to_string()),
+        Just("0177.0x0.0.1".to_string()),
         Just("256.0.0.1".to_string()),
         Just("::1".to_string()),
         Just("[::1]".to_string()),
@@ -80,8 +85,44 @@ proptest! {
         };
         prop_assert_eq!(Host::parse(&canonical.text()), Some(canonical.clone()));
         prop_assert_eq!(Host::parse(&canonical.to_string()), Some(canonical.clone()));
-        if let Host::Name(_) = canonical {
-            prop_assert_eq!(Host::parse(&variant(&host, upper, dot)), Some(canonical));
+        if let Host::Name(ref name) = canonical {
+            prop_assert_eq!(Host::parse(&variant(&host, upper, dot)), Some(canonical.clone()));
+            let last = name.rsplit('.').next().unwrap_or("");
+            prop_assert!(!last.bytes().all(|b| b.is_ascii_digit()));
+            prop_assert!(
+                !last
+                    .strip_prefix("0x")
+                    .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_hexdigit()))
+            );
+        }
+        if let Host::V4(ip) = canonical {
+            prop_assert_eq!(Host::parse(&format!("{ip}.")), None);
+        }
+    }
+
+    /// Non-decimal / hex / octal / shorthand IPv4 forms and trailing-dot IPv4
+    /// addresses are never accepted as `Host::Name` or `Host::V4`.
+    #[test]
+    fn non_canonical_ipv4_forms_are_rejected(
+        a in 0u8..=255,
+        b in 0u8..=255,
+        c in 0u8..=255,
+        d in 0u8..=255,
+    ) {
+        let ipv4 = (u32::from(a) << 24) | (u32::from(b) << 16) | (u32::from(c) << 8) | u32::from(d);
+        for bad in [
+            format!("{a}.{b}.{c}.{d}."),
+            format!("0x{ipv4:08x}"),
+            format!("0X{ipv4:X}"),
+            format!("{ipv4}"),
+            format!("0x{a:x}.{b}.{c}.{d}"),
+            format!("{a}.{b}.{c}.0x{d:x}"),
+            format!("0{a:o}.0x{b:x}.{c}.{d}"),
+            format!("{a}.{d}"),
+            format!("example.{d}"),
+            format!("example.0x{d:x}"),
+        ] {
+            prop_assert_eq!(Host::parse(&bad), None, "{}", bad);
         }
     }
 
