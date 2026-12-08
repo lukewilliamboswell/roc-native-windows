@@ -30,9 +30,9 @@ BuildProfile : [Shipping(Optimization), Development, ScenarioRunner(Optimization
 
 reload_exit = 82
 
-BuildOptions : { target : Str, optimization : Optimization }
+BuildOptions : { config : Str, target : Str, optimization : Optimization }
 
-PackageOptions : { target : Str, optimization : Optimization, format : PackageFormat, id : Str, version : Str, publisher : Str }
+PackageOptions : { config : Str, target : Str, optimization : Optimization, format : PackageFormat, id : Str, version : Str, publisher : Str }
 
 MsiMetadata : { id : Str, version : Str, publisher : Str }
 
@@ -44,11 +44,11 @@ asset_manifest = "assets.json"
 
 AssetCatalog : Dict(Str, Str)
 
-TestOptions : { check : Bool, failure_screenshot : Bool, observe : Bool, optimization : Optimization, skip_expects : Bool, stage_native : Bool, target : Str }
+TestOptions : { check : Bool, config : Str, failure_screenshot : Bool, observe : Bool, optimization : Optimization, skip_expects : Bool, stage_native : Bool, target : Str }
 
 ## `observe` is "" to leave recording alone, "1" for the default capture
 ## path, or a capture path.
-DevOptions : { observe : Str, target : Str }
+DevOptions : { config : Str, observe : Str, target : Str }
 
 RecordFormat : [Gif, Png]
 
@@ -147,6 +147,11 @@ description =
 	\\
 	\\Add --observe to dev or test to record the app's performance to a
 	\\SQLite capture. docs/observatory.adoc has the queries that read it.
+	\\
+	\\An app with build variants keeps one folder per variant in config/.
+	\\Build, dev, test and package copy one to config/selected/ before Roc
+	\\runs: release, or dev for a dev session, unless --config names another.
+	\\Package refuses dev and dev-* variants.
 
 init_command : SubCmd.SubcommandParserConfig(Command)
 init_command =
@@ -170,7 +175,7 @@ init_command =
 
 build_command : Str, Str, (BuildOptions -> Command) -> SubCmd.SubcommandParserConfig(Command)
 build_command = |name, summary, mapper|
-	SubCmd.finish({ target: target_option, optimization: shipping_profile_option }.Cli, { name, description: summary, mapper })
+	SubCmd.finish({ config: config_option(shipping_config_help), target: target_option, optimization: shipping_profile_option }.Cli, { name, description: summary, mapper })
 
 ## Weaver options either take a value or never do, so dev reads a bare
 ## `--observe` as `--observe=1`, which ROC_HOST_OBSERVE reads as the
@@ -181,6 +186,7 @@ dev_command : SubCmd.SubcommandParserConfig(Command)
 dev_command =
 	SubCmd.finish(
 		{
+			config: config_option("Build variant: a folder under config/ to copy to config/selected/ before every build, including each Ctrl+R rebuild. Defaults to dev when config/dev/ exists, otherwise release. Ignored by apps without config/."),
 			observe: Opt.maybe({
 				short: "",
 				long: "observe",
@@ -190,7 +196,7 @@ dev_command =
 			}),
 			target: target_option,
 		}.Cli,
-		{ name: "dev", description: "Launch a Roc dev build on Windows. Press Ctrl+R in the app to rebuild and relaunch.", mapper: |{ observe, target }| Dev({ observe: observe ?? "", target }) },
+		{ name: "dev", description: "Launch a Roc dev build on Windows. Press Ctrl+R in the app to rebuild and relaunch.", mapper: |{ config, observe, target }| Dev({ config, observe: observe ?? "", target }) },
 	)
 
 test_command : SubCmd.SubcommandParserConfig(Command)
@@ -198,6 +204,7 @@ test_command =
 	SubCmd.finish(
 		{
 			check: Opt.flag({ short: "", long: "check", help: "Check source, expects and spec syntax without launching the app." }),
+			config: config_option("Build variant: a folder under config/ to copy to config/selected/ before checking and building. Defaults to release. Ignored by apps without config/."),
 			failure_screenshot: Opt.flag({ short: "", long: "screenshot-on-failure", help: "Capture the failed step's window under build/specs/ on Windows." }),
 			observe: Opt.flag({ short: "", long: "observe", help: "Record each spec run to observatory.db in its artifact directory under build/specs/. See docs/observatory.adoc." }),
 			optimization: profile_option(Dev, "Roc build optimization for the scenario executable. Use dev (default) for the fastest build, or size or speed."),
@@ -254,6 +261,24 @@ target_option =
 		default: Value(""),
 	})
 
+## A build variant is a folder under config/, named with lowercase ASCII
+## letters, digits and hyphens. `selected` is where the launcher copies it.
+config_option = |help|
+	Opt.single({
+		short: "",
+		long: "config",
+		type: "name",
+		help,
+		parser: |arg| match arg.to_str() {
+			Ok(name) if valid_variant_name(name) => Ok(name)
+			Ok(_) => Err(InvalidValue("expected a folder name under config/: lowercase letters, digits and hyphens, and not selected"))
+			Err(_) => Err(InvalidUtf8)
+		},
+		default: Value(""),
+	})
+
+shipping_config_help = "Build variant: a folder under config/ to copy to config/selected/ before Roc runs. Defaults to release. Ignored by apps without config/."
+
 shipping_profile_option = profile_option(Speed, "Roc build optimization. Use speed (default) for execution speed, size for smaller executables, or dev for the fastest build.")
 
 profile_option = |default, help|
@@ -276,6 +301,7 @@ package_command : SubCmd.SubcommandParserConfig(Command)
 package_command =
 	SubCmd.finish(
 		{
+			config: config_option(shipping_config_help),
 			target: target_option,
 			optimization: shipping_profile_option,
 			format: Opt.single({
@@ -364,16 +390,17 @@ observe_path = |observe, launch|
 	}
 
 dev! : DevOptions => Try({}, _)
-dev! = |{ observe: requested_observe, target: requested }| {
+dev! = |{ config, observe: requested_observe, target: requested }| {
 	own = windows_target!()
 	if (own.is_empty()) return Err(DevRequiresWindows)
 	target = if (requested.is_empty()) own else requested
+	variant = choose_variant!(config, Bool.True)?
 	# The app runs in its build directory, so a relative capture path is
 	# resolved against the directory dev was started in.
 	observe = if (requested_observe == "" or requested_observe == "1") requested_observe else Path.absolute!(Path.utf8(requested_observe))?.display()
 	ensure_dir!("build/dev")?
 	session = Env.create_temp_dir_in!(Path.utf8("build/dev"), ".windows-")?
-	outcome = dev_session!(target, session.display(), observe)
+	outcome = dev_session!(target, variant, session.display(), observe)
 	match outcome {
 		Err(BuildRecovery(_)) => {}
 		_ => Path.delete_all!(session) ?? {}
@@ -381,15 +408,17 @@ dev! = |{ observe: requested_observe, target: requested }| {
 	outcome
 }
 
-dev_session! = |target, parent, observe| {
-	var $built = dev_build!(target, parent)?
+## Each rebuild copies the session's variant again, so Ctrl+R reloads the
+## variant's current files even if another build selected a different one.
+dev_session! = |target, variant, parent, observe| {
+	var $built = dev_build!(target, variant, parent)?
 	Stdout.line!("Press Ctrl+R in the app to rebuild and relaunch. Close the app to finish.")?
 	var $launches = 0.U64
 	while Bool.True {
 		$launches = $launches + 1
 		status = launch!($built, observe_path(observe, $launches))?
 		if (status != Exited(reload_exit)) return check_exit(status, "dev")
-		match dev_build!(target, parent) {
+		match dev_build!(target, variant, parent) {
 			Ok(next) => {
 				$built = next
 			}
@@ -404,9 +433,9 @@ dev_session! = |target, parent, observe| {
 	}
 }
 
-dev_build! = |target, parent| {
+dev_build! = |target, variant, parent| {
 	settings = app_metadata!()?
-	build_in!(target, settings, Development, parent)
+	build_in!(target, settings, Development, variant, parent)
 }
 
 entry! : () => Try(Str, _)
@@ -448,6 +477,147 @@ platform_replacement! = || {
 check_exit = |status, step|
 	if (status == Exited(0)) Ok({}) else Err(ChildFailed(step, Str.inspect(status)))
 
+## Build variants. An app with a config/ folder keeps one folder per variant
+## in it, such as config/release/ and config/dev/. Roc has no conditional
+## import, so before Roc reads the app the launcher copies the chosen
+## variant to config/selected/, which the app imports from and git ignores.
+## An app without config/ is built exactly as before. See "Choose a build
+## variant" in docs/apps.adoc and docs/internal/build-variants.adoc.
+Variant : [NoVariants, Chosen(Str)]
+
+Selection : [NothingSelected, Selected({ name : Str, stamp : Str })]
+
+config_root = "config"
+
+selected_config = "config/selected"
+
+## The launcher's record of the copy in config/selected/: the variant's name
+## and the build that copied it.
+variant_stamp = ".variant"
+
+default_variant = "release"
+
+valid_variant_name : Str -> Bool
+valid_variant_name = |name| {
+	bytes = name.to_utf8()
+	!bytes.is_empty()
+		and bytes.len() <= 32
+		and bytes.first() != Ok('-')
+		and name != "selected"
+		and bytes.all(|byte| (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or byte == '-')
+}
+
+## `dev` and `dev-*` variants are for development: package refuses them.
+development_variant : Str -> Bool
+development_variant = |name| name == "dev" or name.starts_with("dev-")
+
+variant_note : Variant -> Str
+variant_note = |variant| match variant {
+	NoVariants => ""
+	Chosen(name) => " with config ${name} (${config_root}/${name}/)"
+}
+
+## The variant a command uses: the one requested, or `dev` for a dev
+## session when config/dev/ exists, or `release`.
+choose_variant! : Str, Bool => Try(Variant, _)
+choose_variant! = |requested, developing| {
+	root = Path.utf8(config_root)
+	if !Path.exists!(root)? {
+		return if (requested.is_empty()) Ok(NoVariants) else Err(NoConfigFolder(requested))
+	}
+	if (!Path.is_dir!(root)?) return Err(ExpectedDirectory(config_root))
+	var $available = []
+	for entry in Path.list!(root)? {
+		part = Path.filename(entry)?.to_str() ? |_| InvalidVariant(entry.display())
+		if Path.is_dir!(entry)? and part != "selected" and !part.starts_with(".") {
+			if (!valid_variant_name(part)) return Err(InvalidVariant(entry.display()))
+			$available = $available.append(part)
+		}
+	}
+	available = $available.sort_with(compare_name_text)
+	name = if !requested.is_empty() {
+		requested
+	} else if developing and available.contains("dev") {
+		"dev"
+	} else {
+		default_variant
+	}
+	if (!available.contains(name)) return Err(UnknownVariant(name, available))
+	Ok(Chosen(name))
+}
+
+## For `local.example.txt`, the file `local.txt` that a developer fills in
+## from it, when that file is kept out of git.
+example_target : Str -> Try(Str, [NotAnExample])
+example_target = |path| {
+	parts = path.split_on("/")
+	file = parts.last() ?? ""
+	folder = parts.drop_last(1)
+	filled = match file.split_on(".example") {
+		[stem, rest] if !stem.is_empty() and (rest.is_empty() or rest.starts_with(".")) => "${stem}${rest}"
+		_ => return Err(NotAnExample)
+	}
+	Ok(Str.join_with(folder.append(filled), "/"))
+}
+
+## Copy the variant to config/selected/: into the build's own stage first, so
+## config/selected/ is replaced whole, and with a stamp naming this build.
+select_variant! : Variant, Str => Try(Selection, _)
+select_variant! = |variant, stage| match variant {
+	NoVariants => Ok(NothingSelected)
+	Chosen(name) => {
+		source = "${config_root}/${name}"
+		entries = assets!(Path.utf8(source), "")?
+		files = entries.keep_if(|entry| !entry.directory).map(|entry| entry.path)
+		for file in files {
+			match example_target(file) {
+				Ok(filled) if !files.contains(filled) => return Err(MissingVariantFile("${source}${filled}", "${source}${file}"))
+				_ => {}
+			}
+		}
+		staged = "${stage}/config"
+		for entry in entries {
+			next = "${staged}${entry.path}"
+			if entry.directory {
+				ensure_dir!(next)?
+			} else {
+				Path.copy!(entry.source, Path.utf8(next))?
+			}
+		}
+		stamp = "${name}\n${stage}\n"
+		Path.write_utf8!(Path.utf8("${staged}/${variant_stamp}"), stamp)?
+		selected = Path.utf8(selected_config)
+		replaced = match Path.exists!(selected) {
+			Ok(exists) if exists => {
+				match Path.delete_all!(selected) {
+					Ok({}) => Path.rename!(Path.utf8(staged), selected)
+					Err(problem) => Err(problem)
+				}
+			}
+			Ok(_) => Path.rename!(Path.utf8(staged), selected)
+			Err(problem) => Err(problem)
+		}
+		# Another build may be replacing it too, or a program may hold one of
+		# its files open.
+		match replaced {
+			Ok({}) => {}
+			Err(PathErr(error, _)) => return Err(SelectionBlocked(name, Str.inspect(error)))
+		}
+		Stdout.line!("Using config ${name}: copied ${source}/ to ${selected_config}/")?
+		Ok(Selected({ name, stamp }))
+	}
+}
+
+## Fail the build if another build replaced config/selected/ meanwhile.
+verify_variant! : Selection => Try({}, _)
+verify_variant! = |selection| match selection {
+	NothingSelected => Ok({})
+	Selected({ name, stamp }) => {
+		current = Path.read_utf8!(Path.utf8("${selected_config}/${variant_stamp}")) ?? ""
+		if (current == stamp) Ok({}) else Err(VariantReplaced(name))
+	}
+}
+
 test! : TestOptions => Try({}, _)
 test! = |options| {
 	if options.stage_native and (options.check or options.target.is_empty()) {
@@ -468,9 +638,19 @@ test! = |options| {
 		Err(Missing) => {}
 	}
 	entry = entry!()?
-	roc!(["check", entry], "check")?
-	if !options.skip_expects {
-		roc!(["test", entry], "test")?
+	variant = choose_variant!(options.config, Bool.False)?
+	match variant {
+		NoVariants => check_source!(entry, NothingSelected, options.skip_expects)?
+		Chosen(_) => {
+			ensure_dir!("build")?
+			stage = Env.create_temp_dir_in!(Path.utf8("build"), ".windows-")?
+			checked = match select_variant!(variant, stage.display()) {
+				Ok(selection) => check_source!(entry, selection, options.skip_expects)
+				Err(problem) => Err(problem)
+			}
+			Path.delete_all!(stage) ?? {}
+			checked?
+		}
 	}
 	spec_dir = Path.utf8("tests/specs")
 	if (!Path.is_dir!(spec_dir)?) return Ok({})
@@ -488,7 +668,7 @@ test! = |options| {
 	own = windows_target!()
 	if options.stage_native {
 		if (tests.is_empty() and demos.is_empty()) return Ok({})
-		built = build_with_metadata!(options.target, settings, ScenarioRunner(options.optimization))?
+		built = build_with_metadata!(options.target, settings, ScenarioRunner(options.optimization), variant)?
 		# Demos go to their own directory, so a runner of `plans` stays on tests.
 		stage_plans!("${built.dir}/plans", tests)?
 		stage_plans!("${built.dir}/demo-plans", demos)?
@@ -500,7 +680,7 @@ test! = |options| {
 	}
 
 	target = if (options.target.is_empty()) own else options.target
-	program = spec_executable!(target, options.optimization)?
+	program = spec_executable!(target, options.optimization, variant)?
 	var $failed = 0.U64
 	for scenario in tests {
 		match run_scenario!(program, scenario, "", options.failure_screenshot, options.observe) {
@@ -518,6 +698,15 @@ test! = |options| {
 	}
 	Stdout.line!("Executed ${tests.len().to_str()} Win32 scenarios. ${$failed.to_str()} failed.")?
 	if ($failed == 0) Ok({}) else Err(SpecSuiteFailed($failed))
+}
+
+check_source! = |entry, selection, skip_expects| {
+	checked = match roc!(["check", entry], "check") {
+		Ok({}) if !skip_expects => roc!(["test", entry], "test")
+		other => other
+	}
+	verify_variant!(selection)?
+	checked
 }
 
 stage_plans! = |dir, scenarios| {
@@ -539,15 +728,15 @@ record! = |path, format, requested| {
 	own = windows_target!()
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
-	program = spec_executable!(target, Dev)?
+	program = spec_executable!(target, Dev, choose_variant!("", Bool.False)?)?
 	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, Bool.False) ? |detail| SpecProblem(path, detail)
 	Stdout.line!("Recorded ${scenario.name} in ${output}.")
 }
 
-spec_executable! : Str, Optimization => Try(Path.Path, _)
-spec_executable! = |target, optimization| {
+spec_executable! : Str, Optimization, Variant => Try(Path.Path, _)
+spec_executable! = |target, optimization, variant| {
 	settings = app_metadata!()?
-	built = build_with_metadata!(target, settings, ScenarioRunner(optimization))?
+	built = build_with_metadata!(target, settings, ScenarioRunner(optimization), variant)?
 	Path.absolute!(Path.utf8("${built.dir}/${built.name}.exe"))
 }
 
@@ -1295,7 +1484,20 @@ fuzz! = |check| {
 		_ => return Err(FuzzHost)
 	}
 	ensure_dir!("build")?
-	roc!(["build", "--fuzz", target, "--output=build/fuzz"], "build the roc-fuzz suite")?
+	variant = choose_variant!("", Bool.False)?
+	stage = Env.create_temp_dir_in!(Path.utf8("build"), ".windows-")?.display()
+	built = match select_variant!(variant, stage) {
+		Ok(selection) => {
+			compiled = roc!(["build", "--fuzz", target, "--output=build/fuzz"], "build the roc-fuzz suite")
+			match verify_variant!(selection) {
+				Ok({}) => compiled
+				Err(problem) => Err(problem)
+			}
+		}
+		Err(problem) => Err(problem)
+	}
+	Path.delete_all!(Path.utf8(stage)) ?? {}
+	built?
 	program = Path.absolute!(Path.utf8("build/fuzz"))?.to_os_str()
 	listed = Cmd.new(program).args([OsStr.from_str("--list-targets")]).capture!()?
 	for name in listed.split_on("\n").map(Str.trim).drop_if(Str.is_empty) {
@@ -1307,40 +1509,41 @@ fuzz! = |check| {
 	Ok({})
 }
 
-build! : BuildOptions => Try({ dir : Str, name : Str, target : Str }, _)
-build! = |{ target, optimization }| {
+build! : BuildOptions => Try({ dir : Str, name : Str, target : Str, variant : Variant }, _)
+build! = |{ config, target, optimization }| {
 	settings = app_metadata!()?
-	build_with_metadata!(target, settings, Shipping(optimization))
+	variant = choose_variant!(config, Bool.False)?
+	build_with_metadata!(target, settings, Shipping(optimization), variant)
 }
 
-build_with_metadata! = |requested, settings, profile| {
+build_with_metadata! = |requested, settings, profile, variant| {
 	own = windows_target!()
 	target = if (!requested.is_empty()) requested else if (own.is_empty()) "x64mingw" else own
 	parent = match profile {
 		ScenarioRunner(_) => "build/spec-executables"
 		Shipping(_) | Development => "build"
 	}
-	build_in!(target, settings, profile, parent)
+	build_in!(target, settings, profile, variant, parent)
 }
 
-build_in! = |target, settings, profile, parent| {
+build_in! = |target, settings, profile, variant, parent| {
 	entry = entry!()?
 	dir = "${parent}/${target}"
 	name = app_name(Env.cwd!()?.display())
 	ensure_dir!(parent)?
 	stage = Env.create_temp_dir_in!(Path.utf8(parent), ".windows-")?.display()
-	outcome = stage_build!(entry, name, target, stage, dir, settings, profile)
+	outcome = stage_build!(entry, name, target, stage, dir, settings, profile, variant)
 	match outcome {
 		Err(BuildRecovery(_)) => {}
 		_ => Path.delete_all!(Path.utf8(stage)) ?? {}
 	}
 	outcome?
 	Stdout.line!("Built ${dir}/${name}.exe")?
-	Ok({ dir, name, target })
+	Ok({ dir, name, target, variant })
 }
 
-stage_build! : Str, Str, Str, Str, Str, AppMetadata, BuildProfile => Try({}, _)
-stage_build! = |entry, name, target, stage, dir, settings, profile| {
+stage_build! : Str, Str, Str, Str, Str, AppMetadata, BuildProfile, Variant => Try({}, _)
+stage_build! = |entry, name, target, stage, dir, settings, profile, variant| {
 	fresh = "${stage}/candidate"
 	backup = "${stage}/previous"
 	ensure_dir!(fresh)?
@@ -1357,7 +1560,13 @@ stage_build! = |entry, name, target, stage, dir, settings, profile| {
 		Shipping(Size) | ScenarioRunner(Size) => "size"
 		Shipping(Dev) | ScenarioRunner(Dev) | Development => "dev"
 	}
-	roc!(["build", entry, "--target=${target}", "--opt=${optimization}", "--output=${program}"], "build")?
+	# The variant is copied after the assets, just before Roc reads it, and
+	# checked again afterwards: another build in this folder may have
+	# replaced config/selected/ while Roc was reading it.
+	selection = select_variant!(variant, stage)?
+	compiled = roc!(["build", entry, "--target=${target}", "--opt=${optimization}", "--output=${program}"], "build")
+	verify_variant!(selection)?
+	compiled?
 	image = Path.utf8(program)
 	if !Path.is_file!(image)? {
 		return Err(MissingExecutable(program))
@@ -1694,7 +1903,12 @@ package! : PackageOptions => Try({}, _)
 package! = |options| {
 	settings = app_metadata!()?
 	metadata = merge_metadata({ id: options.id, version: options.version, publisher: options.publisher }, settings.installer)
-	built = build_with_metadata!(options.target, settings, Shipping(options.optimization))?
+	variant = choose_variant!(options.config, Bool.False)?
+	match variant {
+		Chosen(chosen) if development_variant(chosen) => return Err(PackageDevelopmentVariant(chosen))
+		_ => {}
+	}
+	built = build_with_metadata!(options.target, settings, Shipping(options.optimization), variant)?
 	extension = if (options.format == Msi) "msi" else "zip"
 	ensure_dir!("dist")?
 	output = "dist/${built.name}-${built.target}.${extension}"
@@ -1710,7 +1924,7 @@ package! = |options| {
 	}
 	Path.delete_all!(stage) ?? {}
 	saved?
-	Stdout.line!("Packaged ${output}")
+	Stdout.line!("Packaged ${output}${variant_note(variant)}")
 }
 
 empty_metadata : MsiMetadata
@@ -2179,6 +2393,13 @@ explain = |problem|
 		InvalidPlatform(path) => "Cannot put ${path} in a Roc app header."
 		DifferentDrive => "Place the app on the same drive as the local platform or use a platform URL."
 		PathErr(error, path) => "Could not access ${path.display()} (${Str.inspect(error)})."
+		NoConfigFolder(name) => "--config ${name} needs build variants in ${config_root}/, and this app has no ${config_root}/ folder."
+		InvalidVariant(path) => "Expected a build variant folder named with lowercase letters, digits and hyphens at ${path}."
+		UnknownVariant(name, available) => if (available.is_empty()) "Expected build variant folders in ${config_root}/, such as ${config_root}/${name}/." else "There is no build variant ${config_root}/${name}/. This app has ${Str.join_with(available, ", ")}. Choose one with --config."
+		MissingVariantFile(path, example) => "${path} is missing. It is kept out of git: copy ${example} to it and fill it in."
+		VariantReplaced(name) => "Another build replaced ${selected_config}/ while this one was using config ${name}. Run one build at a time in an app folder, then build again."
+		SelectionBlocked(name, detail) => "Could not copy config ${name} to ${selected_config}/ (${detail}). Another build in this app folder may be using it, or a program may have one of its files open. Run one build at a time in an app folder, then build again."
+		PackageDevelopmentVariant(name) => "Refusing to package config ${name}: dev and dev-* variants are for development. Choose another with --config."
 		other => Str.inspect(other)
 	}
 
@@ -2249,15 +2470,15 @@ expect {
 	invalid.all(|source| spec_parse("invalid.scm", source).is_err())
 }
 
-expect parse_text(["build", "--target", "arm64mingw"]) == Ok(Build({ target: "arm64mingw", optimization: Speed }))
-expect parse_text(["build", "--profile=size"]) == Ok(Build({ target: "", optimization: Size }))
-expect parse_text(["build", "--profile=dev"]) == Ok(Build({ target: "", optimization: Dev }))
+expect parse_text(["build", "--target", "arm64mingw"]) == Ok(Build({ config: "", target: "arm64mingw", optimization: Speed }))
+expect parse_text(["build", "--profile=size"]) == Ok(Build({ config: "", target: "", optimization: Size }))
+expect parse_text(["build", "--profile=dev"]) == Ok(Build({ config: "", target: "", optimization: Dev }))
 expect parse_text(["run", "--target=x64mingw"]).is_err()
-expect parse_text(["dev"]) == Ok(Dev({ observe: "", target: "" }))
-expect parse_text(["dev", "--target=arm64mingw"]) == Ok(Dev({ observe: "", target: "arm64mingw" }))
-expect parse_text(["dev", "--observe"]) == Ok(Dev({ observe: "1", target: "" }))
-expect parse_text(["dev", "--observe", "--target", "x64mingw"]) == Ok(Dev({ observe: "1", target: "x64mingw" }))
-expect parse_text(["dev", "--observe=build/cap.db"]) == Ok(Dev({ observe: "build/cap.db", target: "" }))
+expect parse_text(["dev"]) == Ok(Dev({ config: "", observe: "", target: "" }))
+expect parse_text(["dev", "--target=arm64mingw"]) == Ok(Dev({ config: "", observe: "", target: "arm64mingw" }))
+expect parse_text(["dev", "--observe"]) == Ok(Dev({ config: "", observe: "1", target: "" }))
+expect parse_text(["dev", "--observe", "--target", "x64mingw"]) == Ok(Dev({ config: "", observe: "1", target: "x64mingw" }))
+expect parse_text(["dev", "--observe=build/cap.db"]) == Ok(Dev({ config: "", observe: "build/cap.db", target: "" }))
 expect {
 	match parse_text(["test", "--observe"]) {
 		Ok(Test(options)) => options.observe
@@ -2268,13 +2489,13 @@ expect parse_text(["test", "--observe=build/cap.db"]).is_err()
 expect observe_path("C:/caps/cap.db", 1) == "C:/caps/cap.db"
 expect observe_path("C:/caps/cap.db", 3) == "C:/caps/cap-3.db"
 expect observe_path("1", 3) == "1"
-expect parse_text(["test"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.True, stage_native: Bool.False, target: "arm64mingw" }))
-expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.True, target: "arm64mingw" }))
-expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Speed, skip_expects: Bool.False, stage_native: Bool.True, target: "x64mingw" }))
+expect parse_text(["test"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.True, stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.True, target: "arm64mingw" }))
+expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Speed, skip_expects: Bool.False, stage_native: Bool.True, target: "x64mingw" }))
 expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record("tests/specs/demo.scm", Png, ""))
-expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
 expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record("tests/specs/demo.scm", Gif, "arm64mingw"))
 expect parse_text(["help"]) == Ok(Help)
 expect parse_text([]) == Ok(Help)
@@ -2290,8 +2511,8 @@ expect {
 		_ => Bool.False
 	}
 }
-expect parse_text(["package"]) == Ok(Package({ target: "", optimization: Speed, format: Msi, id: "", version: "", publisher: "" }))
-expect parse_text(["package", "--format", "zip", "--profile=size", "--target=arm64mingw"]) == Ok(Package({ target: "arm64mingw", optimization: Size, format: Zip, id: "", version: "", publisher: "" }))
+expect parse_text(["package"]) == Ok(Package({ config: "", target: "", optimization: Speed, format: Msi, id: "", version: "", publisher: "" }))
+expect parse_text(["package", "--format", "zip", "--profile=size", "--target=arm64mingw"]) == Ok(Package({ config: "", target: "arm64mingw", optimization: Size, format: Zip, id: "", version: "", publisher: "" }))
 expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing) })
 expect parse_metadata("{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"https://example.com\"]}}}") == Err(moved_capabilities)
 expect parse_metadata("{\"id\":\"com.example.app\",\"capabilities\":{}}") == Err(moved_capabilities)
@@ -2311,6 +2532,24 @@ expect {
 }
 expect parse_text(["init", "--platform", "platform/main.roc", "starter"]) == Ok(Init("starter", "platform/main.roc", Bool.False))
 expect parse_text(["init", "starter", "--simple", "--platform", "platform/main.roc"]) == Ok(Init("starter", "platform/main.roc", Bool.True))
+expect parse_text(["build", "--config", "staging"]) == Ok(Build({ config: "staging", target: "", optimization: Speed }))
+expect parse_text(["dev", "--config=dev-local", "--observe"]) == Ok(Dev({ config: "dev-local", observe: "1", target: "" }))
+expect parse_text(["package", "--config", "release", "--format", "zip"]) == Ok(Package({ config: "release", target: "", optimization: Speed, format: Zip, id: "", version: "", publisher: "" }))
+expect {
+	match parse_text(["test", "--check", "--config", "dev"]) {
+		Ok(Test(options)) => options.config == "dev" and options.check
+		_ => Bool.False
+	}
+}
+expect ["selected", "Dev", "../dev", "dev/x", "-dev", "", "a b", "abcdefghijklmnopqrstuvwxyz0123456"].all(|name| parse_text(["build", "--config", name]).is_err())
+expect ["release", "dev", "dev-2", "staging-eu", "abcdefghijklmnopqrstuvwxyz012345"].all(valid_variant_name)
+expect development_variant("dev") and development_variant("dev-local") and !development_variant("devops") and !development_variant("release")
+expect variant_note(NoVariants) == "" and variant_note(Chosen("release")) == " with config release (config/release/)"
+expect example_target("/local.example.txt") == Ok("/local.txt")
+expect example_target("/keys/server.example") == Ok("/keys/server")
+expect example_target("/build.txt") == Err(NotAnExample)
+expect example_target("/my.examples.txt") == Err(NotAnExample)
+expect example_target("/.example.txt") == Err(NotAnExample)
 expect relative_to("/dev/demo/src", "/dev/platform/main.roc") == Ok("../../platform/main.roc")
 expect relative_to("C:\\dev\\demo\\src", "D:\\platform\\main.roc") == Err(DifferentDrive)
 expect relative_to("C:\\dev\\demo\\src", "C:\\dev\\platform\\main.roc") == Ok("../../platform/main.roc")

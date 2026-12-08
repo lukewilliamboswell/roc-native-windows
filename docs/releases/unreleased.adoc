@@ -15,6 +15,20 @@ update it to 0.9.0 when updating the platform.
 On Windows a primary chord requires Ctrl. A key event's `heard` field is the
 declared primary chord, not the Ctrl chord it matched.
 
+== Build variants
+
+* `build`, `dev`, `test` and `package` take `--config <name>` and copy
+`config/<name>/` to `config/selected/` before Roc runs, printing the
+variant they used. Without `--config` they use `release`, and `dev` uses
+`dev` when it exists. `dev` copies the variant again before each Ctrl+R
+rebuild. `package` refuses `dev` and `dev-*` variants. A missing
+git-ignored file with a committed `.example` beside it stops the build
+before Roc runs, naming both. A build whose `config/selected/` another
+build replaced fails instead of mixing two variants.
+* An app without a `config/` folder builds exactly as before. In an app
+with one, `config/` is now reserved for variants: every folder in it
+except `selected` is one.
+
 == Breaking: native features in `native`
 
 * A `Win.Features` registration is now an opaque value, not an effectful
