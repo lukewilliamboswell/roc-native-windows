@@ -61,14 +61,19 @@ pub enum Effect {
     /// preparation may be cached and re-run, and its answer must depend on
     /// its input alone, so it may not wait on the outside world.
     Wait,
+    /// A TCP connection's effects, `roc_tcp_*` (`Win.Tcp`): a task only.
+    /// Each waits on the outside world, as [`Effect::Wait`] does; the page
+    /// may hold a connection and send it to a task, but not use it.
+    Tcp,
 }
 
 impl Effect {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Registration,
         Self::JobFile,
         Self::JobInput,
         Self::Wait,
+        Self::Tcp,
     ];
 
     /// Whether code running in `context` may call this effect.
@@ -77,7 +82,7 @@ impl Effect {
             (self, context),
             (Self::Registration, Context::Startup)
                 | (Self::JobFile, Context::Preparation | Context::Task)
-                | (Self::JobInput | Self::Wait, Context::Task)
+                | (Self::JobInput | Self::Wait | Self::Tcp, Context::Task)
         )
     }
 
@@ -101,6 +106,7 @@ impl fmt::Display for Effect {
             Self::JobFile => "a job file effect",
             Self::JobInput => "a job clock or random effect",
             Self::Wait => "a waiting effect",
+            Self::Tcp => "a TCP connection effect",
         })
     }
 }
@@ -152,6 +158,7 @@ mod tests {
         );
         assert_eq!(permitted(Effect::JobInput), [Context::Task]);
         assert_eq!(permitted(Effect::Wait), [Context::Task]);
+        assert_eq!(permitted(Effect::Tcp), [Context::Task]);
         for effect in Effect::ALL {
             assert!(!effect.permits(Context::Elsewhere));
         }

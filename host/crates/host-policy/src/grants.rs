@@ -8,6 +8,7 @@
 //! so list order never decides a grant.
 
 use crate::http::{self, Policy};
+use crate::tcp;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -26,6 +27,8 @@ pub enum Grant {
     None,
     /// The encoded origins of `Win.Features.http({ origins })`.
     Http(Vec<u8>),
+    /// The encoded endpoints of `Win.Features.tcp({ endpoints })`.
+    Tcp(Vec<u8>),
 }
 
 /// A native feature an app can register through `Win.Features`. The
@@ -41,13 +44,14 @@ pub enum Feature {
     ImageCodecs = 6,
     Taskbar = 7,
     Workers = 8,
+    Tcp = 16,
     /// Run other programs (`Win.Cmd`). It carries no grant: with it the app,
     /// and every dependency it has, may run any program (D16).
     Cmd = 24,
 }
 
 impl Feature {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
@@ -56,6 +60,7 @@ impl Feature {
         Self::ImageCodecs,
         Self::Taskbar,
         Self::Workers,
+        Self::Tcp,
         Self::Cmd,
     ];
 
@@ -70,6 +75,7 @@ impl Feature {
             Self::ImageCodecs => "image_codecs",
             Self::Taskbar => "taskbar",
             Self::Workers => "workers",
+            Self::Tcp => "tcp",
             Self::Cmd => "cmd",
         }
     }
@@ -116,6 +122,7 @@ pub struct Startup {
     entries: Vec<(Feature, Result<(), Refusal>)>,
     features: BTreeSet<Feature>,
     http: Policy,
+    tcp: tcp::Policy,
 }
 
 impl Startup {
@@ -136,7 +143,13 @@ impl Startup {
                 self.http = Policy::from_grant(&bytes)
                     .map_err(|error: http::GrantError| Refusal::BadGrant(error.to_string()))?;
             }
-            (Feature::Http, Grant::None) | (_, Grant::Http(_)) => {
+            (Feature::Tcp, Grant::Tcp(bytes)) => {
+                self.tcp = tcp::Policy::from_grant(&bytes)
+                    .map_err(|error: tcp::GrantError| Refusal::BadGrant(error.to_string()))?;
+            }
+            (Feature::Http | Feature::Tcp, Grant::None)
+            | (_, Grant::Http(_))
+            | (_, Grant::Tcp(_)) => {
                 return Err(Refusal::BadGrant(
                     "the platform sent the wrong kind of grant".into(),
                 ));
@@ -176,6 +189,7 @@ impl Startup {
         Ok(Grants {
             features: self.features,
             http: self.http,
+            tcp: self.tcp,
         })
     }
 }
@@ -229,6 +243,7 @@ impl fmt::Display for StartupError {
 pub struct Grants {
     features: BTreeSet<Feature>,
     http: Policy,
+    tcp: tcp::Policy,
 }
 
 impl Grants {
@@ -240,6 +255,11 @@ impl Grants {
     /// The HTTP origins the app granted; none without `Win.Features.http`.
     pub fn http(&self) -> &Policy {
         &self.http
+    }
+
+    /// The TCP endpoints the app granted; none without `Win.Features.tcp`.
+    pub fn tcp(&self) -> &tcp::Policy {
+        &self.tcp
     }
 }
 
@@ -393,9 +413,43 @@ mod tests {
     }
 
     #[test]
+    fn the_tcp_grant_is_validated_and_sealed_with_the_feature() {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.push(2);
+        bytes.extend(636u32.to_le_bytes());
+        let mut startup = Startup::default();
+        assert_eq!(startup.register(Feature::Tcp, Grant::Tcp(bytes)), Ok(()));
+        let grants = startup.seal(&[REGISTERED]).unwrap();
+        assert!(grants.has(Feature::Tcp));
+        assert!(
+            grants
+                .tcp()
+                .admits(&tcp::Target::parse("ldap.example.com", 636).unwrap())
+        );
+        assert_eq!(Grants::default().tcp(), &tcp::Policy::default());
+
+        let mut startup = Startup::default();
+        let refusal = startup
+            .register(Feature::Tcp, Grant::Tcp(vec![1, 0, 0, 0, 2, 0, 0, 0, 0]))
+            .unwrap_err();
+        assert_eq!(refusal.code(), BAD_GRANT);
+        assert_eq!(
+            startup.seal(&[BAD_GRANT]).unwrap_err().to_string(),
+            "native entry 1, Win.Features.tcp, cannot be registered: AnyHostOn(0) needs a port from 1 through 65535"
+        );
+        let mut startup = Startup::default();
+        assert!(startup.register(Feature::Tcp, Grant::None).is_err());
+        assert!(
+            startup
+                .register(Feature::Http, Grant::Tcp(Vec::new()))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn feature_numbers_and_names_are_stable() {
         let numbers: Vec<u8> = Feature::ALL.iter().map(|feature| *feature as u8).collect();
-        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 24]);
+        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 16, 24]);
         assert_eq!(Feature::Cmd.to_string(), "Win.Features.cmd");
         assert_eq!(
             Feature::ImageCodecs.to_string(),
