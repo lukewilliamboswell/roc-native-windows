@@ -655,7 +655,7 @@ enum Outcome {
     Raster(Arc<crate::raster::Pixels>),
     Work {
         output: Vec<u8>,
-        files: Vec<files::Entry>,
+        files: Vec<workers::Answered>,
     },
     Folder {
         flags: u8,
@@ -1035,15 +1035,7 @@ impl Effects {
                         answers.push((id, payload))
                     }
                     Outcome::Work { output, files } => {
-                        let prefix = (files.len() as u32).to_le_bytes().to_vec();
-                        self.file_answer(
-                            id,
-                            10,
-                            prefix,
-                            files,
-                            &output,
-                            service_answer(true, 11, 0, &[2]),
-                        );
+                        self.work_answer(id, files, &output);
                     }
                     Outcome::Raster(pixels) => {
                         self.file_answer(
@@ -1129,15 +1121,7 @@ impl Effects {
                     answers.push((done.effect_id, payload));
                 }
                 Outcome::Work { output, files } => {
-                    let prefix = (files.len() as u32).to_le_bytes().to_vec();
-                    self.file_answer(
-                        done.effect_id,
-                        10,
-                        prefix,
-                        files,
-                        &output,
-                        service_answer(true, 11, 0, &[2]),
-                    );
+                    self.work_answer(done.effect_id, files, &output);
                 }
                 _ => {}
             }
@@ -1163,6 +1147,42 @@ impl Effects {
         }
         self.start_queued();
         save_errors
+    }
+
+    /// A job's answer: its files get page handles of their own, each with
+    /// its snapshot; a handle of another kind has already moved to the page
+    /// and has no record. Refused as a resource limit when the page is out of
+    /// file handles, and the moved handles are retired.
+    fn work_answer(&self, id: u32, answered: Vec<workers::Answered>, output: &[u8]) {
+        let mut body = (answered.len() as u32).to_le_bytes().to_vec();
+        // Retires every handle so far if the answer cannot be delivered.
+        let mut tokens = FileHandles(Vec::with_capacity(answered.len()));
+        let mut rest = answered.into_iter();
+        while let Some(item) = rest.next() {
+            match item {
+                workers::Answered::Handle(token) => tokens.0.push(token),
+                workers::Answered::File(entry) => {
+                    let Some(minted) = files::mint_entries(vec![entry], &mut body) else {
+                        tokens.0.extend(rest.filter_map(|item| match item {
+                            workers::Answered::Handle(token) => Some(token),
+                            workers::Answered::File(_) => None,
+                        }));
+                        drop(tokens);
+                        self.answer(id, service_answer(true, 11, 0, &[2]));
+                        return;
+                    };
+                    tokens.0.extend(minted);
+                }
+            }
+        }
+        body.extend_from_slice(output);
+        let tokens = tokens.take();
+        let record = service_answer(true, 10, tokens.len(), &body);
+        if tokens.is_empty() {
+            self.answer(id, record);
+        } else {
+            let _ = self.send_files(EFFECT_NODE, id, record, tokens);
+        }
     }
 
     fn file_answer(
@@ -1660,7 +1680,15 @@ impl Effects {
                 self.answer(id, service_answer(true, 24, 0, &[1]));
             }
             WORKER_KIND => {
-                let request = workers::JobRequest::read(handles, reader)?;
+                let request = match workers::JobRequest::read(handles, reader)? {
+                    Ok(request) => request,
+                    // A handle it carries cannot go (N-H2): a typed fault,
+                    // and nothing moved.
+                    Err(fault) => {
+                        self.answer(id, service_answer(true, 11, 0, &[fault]));
+                        return Ok(());
+                    }
+                };
                 let Some(body_fn) = WORKER_RUN.get() else {
                     self.answer(id, service_answer(true, 11, 0, &[1]));
                     return Ok(());

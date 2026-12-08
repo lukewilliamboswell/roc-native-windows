@@ -14,7 +14,7 @@ WorkerRuntime := [].{
 	JobEffects : FileInternal.JobEffects
 
 	## Worker faults are platform results, apart from a task's own answer.
-	WorkFault : [Contract, ResourceLimit, OutOfMemory, AppCrash, ExpectFailed, Unavailable, Executor]
+	WorkFault : [Contract, ResourceLimit, OutOfMemory, AppCrash, ExpectFailed, Unavailable, Executor, HandleUnavailable, ExclusiveInPreparation]
 
 	## A worker task as the catalogue holds it (design.md, "Workers"): a
 	## namespaced name (`"example.org/search/filter"`) and its effectful
@@ -335,7 +335,15 @@ work_fault = |class| match class {
 	5 => ExpectFailed
 	6 => Unavailable
 	7 => Executor
+	24 => HandleUnavailable
+	25 => ExclusiveInPreparation
 	_ => crash "contract: effect result tag 11 carries unknown fault class ${class.to_str()}"
+}
+
+## A request whose handle could not go answers its fault, and nothing moved.
+expect {
+	lost = |class| outcome_of(Answered({ tag: 11, payload: [class], handles: [] }))
+	lost(24) == Lost(HandleUnavailable) and lost(25) == Lost(ExclusiveInPreparation)
 }
 
 ## The worker catalogue lists its names in order, and a duplicate name or a

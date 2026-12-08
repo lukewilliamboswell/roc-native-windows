@@ -869,9 +869,13 @@ Engine := [].{
 	## and `ExpectFailed`, the fault classes of an instance; `ResourceLimit`
 	## also when the page has no room for the files of an answer), the
 	## browser has no workers or a job running on the page's thread reached a
-	## worker-only effect (`Unavailable`), or the worker itself failed
-	## (`Executor`). The diagnostic goes to the page's console, never into the
-	## result.
+	## worker-only effect (`Unavailable`), the worker itself failed
+	## (`Executor`), a handle the request carried was not the page's to send
+	## (`HandleUnavailable`: it was sent already, closed, or carried twice; a
+	## handle of a kind that moves goes with the request that carries it), or
+	## the request gave a handle of a kind that moves to a preparation, whose
+	## state outlives it (`ExclusiveInPreparation`). The diagnostic goes to
+	## the page's console, never into the result.
 	WorkFault : WorkerRuntime.WorkFault
 
 	## Why an HTTP request did not produce a successful response, as `http_body`

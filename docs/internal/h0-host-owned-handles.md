@@ -351,8 +351,10 @@ model and its property test agree on the version here.
   word, with no lock, and pushes nothing. The owner publishes the drop
   (retires the slot and pushes it on the retire stack) once nothing can
   still name it: the page after the engine's batch has been applied, as
-  before; a job attempt at its next hosted effect and once its answer has
-  been read; and a stop, through the owner's ledger, at once. The reason is
+  before; a job attempt as each hosted effect returns (not as it starts:
+  Roc may free a box just before the effect that makes its handle's last
+  use) and so after its answer has been read; and a stop, through the
+  owner's ledger, at once. The reason is
   a rule point 6 missed, the **answer rule**: Roc frees the box of a handle
   a job returns before the host reads the answer (the token is copied into
   the answer's bytes and the value dropped), so a job-side drop published at
@@ -366,6 +368,31 @@ model and its property test agree on the version here.
   variant added to `host_handles::guard::Dropped`): a re-run is handed the
   same box with its refcount reset, and the request retires the slot when
   it ends (point 9, "a job that is re-run").
+
+- **A job's builders and files stay in the job's own table.** The file
+  kind's slot holds the file for the page, and a marker for a job's own
+  handle: the slot gives the job's handle its token, box, caps and
+  retirement, and the job's table keeps the builder (charged to the job's
+  arena) or the file it finished. Publishing a job's drops forgets the
+  entries of the handles that retired.
+- **The transfer at admission is one added line in the coordinator.**
+  `JobRequest::read` checks every handle (fault 24 for one moved, closed or
+  carried twice, 25 for one given to a preparation, a resource limit past
+  the request's cap) and moves nothing; `JobRequest::admit`, called under
+  the coordinator's lock when the scheduler accepts the request and before
+  any dispatch, moves each exclusive handle to a request-owned slot. A
+  refused request moves nothing. The request's slots are retired when the
+  last reference to the request drops. A request is numbered by a counter
+  of its own, not by its effect id, which the engine may reuse while an
+  abandoned attempt still holds the old request.
+- **`KindOps` gained `check_usable`, `room_for` and `move_to`**, so the
+  host can move a handle of a kind it knows only by number.
+- **The wire is generalised on the host only.** A request's per-handle
+  record follows the token's kind (a file's range for kind 1, nothing for
+  any other), and an answer's handles of other kinds move to the page and
+  reach Roc with no record. Roc still sends and decodes files only: its
+  `Scope`, `decode_worker_answer` and `Outcome` were not generalised, since
+  no kind but files exists in Roc yet.
 
 The reaper is a stand-in thread in the host crate
 (`host/src/effects/handles.rs`) behind `ReaperSignal` and a new `CapWake`

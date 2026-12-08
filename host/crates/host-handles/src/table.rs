@@ -368,6 +368,20 @@ pub trait KindOps: Send + Sync {
     fn reap(&self, index: u32) -> bool;
     /// The kind's counts.
     fn counts(&self) -> Counts;
+    /// Whether `token` is usable by an owner `allowed` accepts.
+    fn check_usable(&self, token: Token, allowed: &dyn Fn(Owner) -> bool) -> Result<(), Unusable>;
+    /// Whether `owner` may take `adding` more slots of this kind now.
+    fn room_for(&self, owner: Owner, adding: u32) -> bool;
+    /// Move the resource behind `token` to a fresh slot owned by `to`, as
+    /// [`KindTable::send`] does for an exclusive kind. A shared kind's
+    /// resource cannot be copied without its type: refused as
+    /// [`Unusable::WrongKind`].
+    fn move_to(
+        &self,
+        token: Token,
+        allowed: &dyn Fn(Owner) -> bool,
+        to: Owner,
+    ) -> Result<Token, SendRefused>;
 }
 
 impl<T: Destroy + Send + 'static> KindOps for KindTable<T> {
@@ -418,6 +432,28 @@ impl<T: Destroy + Send + 'static> KindOps for KindTable<T> {
             }
         }
         destroyed
+    }
+
+    fn check_usable(&self, token: Token, allowed: &dyn Fn(Owner) -> bool) -> Result<(), Unusable> {
+        self.usable(token, allowed)
+    }
+
+    fn room_for(&self, owner: Owner, adding: u32) -> bool {
+        self.has_room(owner, adding)
+    }
+
+    fn move_to(
+        &self,
+        token: Token,
+        allowed: &dyn Fn(Owner) -> bool,
+        to: Owner,
+    ) -> Result<Token, SendRefused> {
+        match self.spec.sharing {
+            Sharing::Exclusive => self.send(token, allowed, to, |_| {
+                unreachable!("an exclusive kind moves its resource")
+            }),
+            Sharing::Shared => Err(SendRefused::Unusable(Unusable::WrongKind)),
+        }
     }
 
     fn counts(&self) -> Counts {

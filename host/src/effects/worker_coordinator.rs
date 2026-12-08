@@ -913,6 +913,7 @@ impl WorkerCoordinator {
             match inner.scheduler.request(sched_req, now) {
                 RequestDecision::Refused => false,
                 RequestDecision::Accepted { ask, admitted, .. } => {
+                    request.admit();
                     inner.requests.insert(
                         effect_id,
                         LiveRequest {

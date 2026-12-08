@@ -11,7 +11,8 @@ use crate::abi::{
 };
 use crate::wire::Reader;
 use host_handles::ledger::{Ledger, OwnerLedger};
-use host_handles::slot::{AttemptKey, Owner, RequestKey, SlotState};
+use host_handles::slot::{AttemptKey, Owner, RequestKey, Sharing, SlotState};
+use host_handles::table::SendRefused;
 use host_handles::token::Token;
 use host_policy::context::{Context, Effect, WrongContext};
 use std::cell::RefCell;
@@ -21,7 +22,7 @@ use std::ptr::null_mut;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(test)]
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
@@ -34,6 +35,12 @@ const CONTRACT: u8 = 1;
 const RESOURCE_LIMIT: u8 = 2;
 const OUT_OF_MEMORY: u8 = 3;
 const UNAVAILABLE: u8 = 6;
+/// A request carried a handle of an exclusive kind that was already moved,
+/// closed, or carried twice (N-H2).
+pub(super) const HANDLE_UNAVAILABLE: u8 = 24;
+/// A request carried a handle of an exclusive kind to a preparation, whose
+/// state outlives the request that made it.
+pub(super) const EXCLUSIVE_IN_PREPARATION: u8 = 25;
 
 /// Maximum declared `memory_expect` or `memory_limit` in MiB (1 TiB, §3.1).
 pub(crate) const MAX_MEMORY_MIB: u32 = 1_048_576;
@@ -51,6 +58,46 @@ static NEXT_ARRIVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Tells attempts apart process-wide, so an attempt's owner key is never
 /// reused while a slot it owned may still be live.
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+/// Numbers requests that carry handles, for the owner of their slots.
+static NEXT_REQUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn page_only(owner: Owner) -> bool {
+    owner == Owner::Page
+}
+
+/// A handle a worker request carries, in the order the request lists them.
+pub(crate) enum Carried {
+    /// A file: each attempt is handed its own handle on the same file.
+    File(Entry),
+    /// A handle of an exclusive kind: it moves from the page to the request
+    /// when the request is admitted, and the request destroys it when it
+    /// ends unless a job answered with it.
+    Moved(MovedHandle),
+}
+
+/// An exclusive handle a request carries: the page's token, and the
+/// request's own slot once the request has been admitted.
+pub(crate) struct MovedHandle {
+    key: RequestKey,
+    page: Token,
+    request: OnceLock<Token>,
+}
+
+impl Drop for MovedHandle {
+    fn drop(&mut self) {
+        if let Some(token) = self.request.get() {
+            handles::heap().retire_owned(token.slot_ref(), Owner::Request(self.key));
+        }
+    }
+}
+
+/// What a job's answer hands the page, in the order the answer lists them.
+pub(crate) enum Answered {
+    /// A file, for the page to mint its own handle on.
+    File(Entry),
+    /// A handle already moved to the page, by its page token.
+    Handle(u64),
+}
 
 #[inline]
 fn align_up_page(bytes: usize) -> usize {
@@ -92,7 +139,8 @@ fn reserve_bytes_for_handles(count: usize) -> usize {
 pub(crate) struct JobRequest {
     pub(crate) task: String,
     pub(crate) input: Vec<u8>,
-    pub(super) files: Vec<Entry>,
+    /// The handles the request carries.
+    pub(super) files: Vec<Carried>,
     pub(crate) prep: Option<(String, usize, usize)>,
     pub(crate) timeout: u32,
     pub(crate) finish_on_cancel: bool,
@@ -106,7 +154,13 @@ pub(crate) struct JobRequest {
 }
 
 impl JobRequest {
-    pub(super) fn read(handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
+    /// Read a request. A malformed one is an error; one whose handles
+    /// cannot be carried answers the fault it gets instead (`Ok(Err)`).
+    /// Nothing moves until [`JobRequest::admit`].
+    pub(super) fn read(
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<std::result::Result<Self, u8>> {
         let task = reader.string()?.to_owned();
         let len = reader.u32()? as usize;
         let input = reader.raw(len)?.to_vec();
@@ -118,17 +172,64 @@ impl JobRequest {
             return Err("worker file handle count mismatch".into());
         }
         let mut files = Vec::with_capacity(count);
-        for &token in handles {
-            let entry = files::resolve(token)?;
-            let start = reader.u64()?;
-            let len = reader.u64()?;
-            if entry.folder.is_some() {
-                return Err("worker file input is a folder capability".into());
+        let mut fault = None;
+        let mut key = None;
+        for (at, &token) in handles.iter().enumerate() {
+            let kind = Token(token).kind();
+            if kind == files::KIND {
+                // A file's record: the range the job may read.
+                let entry = files::resolve(token)?;
+                let start = reader.u64()?;
+                let len = reader.u64()?;
+                if entry.folder.is_some() {
+                    return Err("worker file input is a folder capability".into());
+                }
+                if !start.checked_add(len).is_some_and(|end| end <= entry.size) {
+                    return Err("worker input range is outside its file".into());
+                }
+                files.push(Carried::File(entry));
+                continue;
             }
-            if !start.checked_add(len).is_some_and(|end| end <= entry.size) {
-                return Err("worker input range is outside its file".into());
+            // Any other kind has no record of its own.
+            let Some(table) = handles::heap().kind(kind) else {
+                return Err(format!("worker input handle of unknown kind {}", kind.0));
+            };
+            if table.spec().sharing != Sharing::Exclusive {
+                return Err(format!("worker input handle of shared kind {}", kind.0));
             }
-            files.push(entry);
+            let carried_twice = handles[..at].contains(&token);
+            if carried_twice || table.check_usable(Token(token), &page_only).is_err() {
+                fault.get_or_insert(HANDLE_UNAVAILABLE);
+            }
+            let key = *key
+                .get_or_insert_with(|| RequestKey(NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)));
+            files.push(Carried::Moved(MovedHandle {
+                key,
+                page: Token(token),
+                request: OnceLock::new(),
+            }));
+        }
+        if fault.is_none()
+            && let Some(key) = key
+        {
+            let full = |kind| {
+                let wanted = files
+                    .iter()
+                    .filter(|c| matches!(c, Carried::Moved(m) if m.page.kind() == kind))
+                    .count();
+                handles::heap().kind(kind).is_some_and(|table| {
+                    !table.room_for(
+                        Owner::Request(key),
+                        u32::try_from(wanted).unwrap_or(u32::MAX),
+                    )
+                })
+            };
+            if files
+                .iter()
+                .any(|c| matches!(c, Carried::Moved(m) if full(m.page.kind())))
+            {
+                fault = Some(RESOURCE_LIMIT);
+            }
         }
         let timeout = reader.u32()?.min(MAX_TIMEOUT);
         let policy = reader.u8()?;
@@ -143,6 +244,12 @@ impl JobRequest {
                 let init_files = reader.u32()? as usize;
                 if init_len > input.len() || init_files > files.len() {
                     return Err("invalid worker preparation arguments".into());
+                }
+                if files[..init_files]
+                    .iter()
+                    .any(|c| matches!(c, Carried::Moved(_)))
+                {
+                    fault.get_or_insert(EXCLUSIVE_IN_PREPARATION);
                 }
                 Some((name, init_len, init_files))
             }
@@ -170,7 +277,10 @@ impl JobRequest {
             return Err("truncated worker memory declaration".into());
         };
 
-        Ok(Self {
+        if let Some(fault) = fault {
+            return Ok(Err(fault));
+        }
+        Ok(Ok(Self {
             task,
             input,
             files,
@@ -180,7 +290,26 @@ impl JobRequest {
             memory_expect_mib,
             memory_limit_mib,
             arrival_seq: NEXT_ARRIVAL_SEQ.fetch_add(1, Ordering::Relaxed),
-        })
+        }))
+    }
+
+    /// The request was admitted: move each exclusive handle it carries from
+    /// the page to the request, under the coordinator's lock and before any
+    /// attempt can start. [`JobRequest::read`] checked each could move; one
+    /// that cannot now stays unmoved, and an attempt that needs it ends with
+    /// [`HANDLE_UNAVAILABLE`]. A request refused at admission moves nothing.
+    pub(crate) fn admit(&self) {
+        for carried in &self.files {
+            let Carried::Moved(handle) = carried else {
+                continue;
+            };
+            let Some(table) = handles::heap().kind(handle.page.kind()) else {
+                continue;
+            };
+            if let Ok(token) = table.move_to(handle.page, &page_only, Owner::Request(handle.key)) {
+                let _ = handle.request.set(token);
+            }
+        }
     }
 
     /// Declared memory expectation in bytes (`None` for `Auto`).
@@ -201,7 +330,7 @@ impl JobRequest {
 }
 
 /// Decoded result of a completed worker job run.
-pub(crate) type JobCallResult = std::result::Result<(Vec<u8>, Vec<Entry>), u8>;
+pub(crate) type JobCallResult = std::result::Result<(Vec<u8>, Vec<Answered>), u8>;
 
 /// Mutable per-attempt half of a worker job record (§4.1). Stored inside the
 /// scheduler's `RunPart` on the heap and discarded wholesale on abandon or evict.
@@ -215,7 +344,7 @@ pub(crate) struct JobRun {
     /// every one still live.
     ledger: Ledger,
     pub(crate) output: Vec<u8>,
-    pub(super) output_files: Vec<Entry>,
+    pub(super) output_files: Vec<Answered>,
     /// Half-written temporary file during chunked `roc_task_finish` (§4.4, R5).
     /// Dropped automatically if the job is abandoned or evicted mid-write.
     pending_temp: Option<Entry>,
@@ -278,6 +407,38 @@ impl JobRun {
                     .ok_or(RESOURCE_LIMIT)
             })
             .collect()
+    }
+
+    /// The handles for an attempt of what a request carries: a fresh one
+    /// on each file, and the request's own slot of each moved handle.
+    fn take_carried(&mut self, carried: &[Carried]) -> std::result::Result<Vec<u64>, u8> {
+        let files: Vec<Entry> = carried
+            .iter()
+            .filter_map(|c| match c {
+                Carried::File(entry) => Some(entry.clone()),
+                Carried::Moved(_) => None,
+            })
+            .collect();
+        let mut minted = self.mint_files(&files)?.into_iter();
+        let mut tokens = Vec::with_capacity(carried.len());
+        for c in carried {
+            match c {
+                Carried::File(_) => tokens.push(minted.next().expect("one per file")),
+                Carried::Moved(handle) => {
+                    let token = *handle.request.get().ok_or(HANDLE_UNAVAILABLE)?;
+                    self.handles.insert(token.0, Resource::Held(handle.key));
+                    tokens.push(token.0);
+                }
+            }
+        }
+        Ok(tokens)
+    }
+
+    /// Whether `owner` may use a handle of this attempt: its own, or its
+    /// request's.
+    fn may_use(&self, token: u64, owner: Owner) -> bool {
+        owner == self.owner
+            || matches!(self.handles.get(&token), Some(Resource::Held(key)) if owner == Owner::Request(*key))
     }
 
     /// Publish the drops of this attempt's boxes, and forget the builders
@@ -461,10 +622,21 @@ fn decode_answer_into_run(bytes: &[u8]) -> std::result::Result<(), u8> {
     let tail = reader.raw(tail_len).map_err(|_| CONTRACT)?;
     with_job_run(|run| {
         for token in tokens {
-            let Some(Resource::File(file)) = run.handles.get(&token) else {
-                return Err(CONTRACT);
-            };
-            run.output_files.push(file.clone());
+            if Token(token).kind() == files::KIND {
+                let Some(Resource::File(file)) = run.handles.get(&token) else {
+                    return Err(CONTRACT);
+                };
+                run.output_files.push(Answered::File(file.clone()));
+                continue;
+            }
+            // Any other kind moves to the page, which receives a new handle.
+            let table = handles::heap().kind(Token(token).kind()).ok_or(CONTRACT)?;
+            let allowed = |owner| run.may_use(token, owner);
+            match table.move_to(Token(token), &allowed, Owner::Page) {
+                Ok(page) => run.output_files.push(Answered::Handle(page.0)),
+                Err(SendRefused::Unusable(_)) => return Err(CONTRACT),
+                Err(SendRefused::AtCap) => return Err(RESOURCE_LIMIT),
+            }
         }
         run.output.extend_from_slice(tail);
         preempt::note_host_bytes(tail.len() as isize);
@@ -504,6 +676,8 @@ impl BuilderStorage {
 enum Resource {
     Empty,
     File(Entry),
+    /// A handle of another kind the attempt's request carries.
+    Held(RequestKey),
     Builder {
         name: String,
         mime: String,
@@ -525,8 +699,8 @@ fn with_job_run<R>(f: impl FnOnce(&mut JobRun) -> R) -> R {
     }
 }
 
-fn mint_inputs_fallible(files: &[Entry]) -> std::result::Result<RocList, u8> {
-    let tokens = with_job_run(|run| run.mint_files(files))?;
+fn mint_inputs_fallible(carried: &[Carried]) -> std::result::Result<RocList, u8> {
+    let tokens = with_job_run(|run| run.take_carried(carried))?;
     match RocList::try_owned_worker_handles(&tokens) {
         Some(list) => Ok(list),
         None => {
@@ -538,7 +712,8 @@ fn mint_inputs_fallible(files: &[Entry]) -> std::result::Result<RocList, u8> {
 
 #[cfg(test)]
 fn mint_inputs(files: &[Entry]) -> std::result::Result<RocList, u8> {
-    mint_inputs_fallible(files)
+    let carried: Vec<Carried> = files.iter().cloned().map(Carried::File).collect();
+    mint_inputs_fallible(&carried)
 }
 
 fn entry(token: u64) -> Option<Entry> {
@@ -1545,6 +1720,149 @@ mod tests {
         assert_ne!(slot_state(token), Some(SlotState::Live));
     }
 
+    /// A request carrying `count` handles of a kind without a record, the
+    /// first `init` of them given to a preparation when `init` is set.
+    fn carrying(count: u32, init: Option<u32>) -> Vec<u8> {
+        let mut out = Vec::new();
+        let task = b"demo/task";
+        out.extend((task.len() as u32).to_le_bytes());
+        out.extend(task);
+        out.extend(0u32.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        out.extend(1000u32.to_le_bytes());
+        out.push(1);
+        match init {
+            None => out.push(0),
+            Some(files) => {
+                out.push(1);
+                out.extend(4u32.to_le_bytes());
+                out.extend(b"prep");
+                out.extend(0u32.to_le_bytes());
+                out.extend(files.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn probe(destroyed: &Arc<std::sync::atomic::AtomicUsize>) -> u64 {
+        handles::probe::TABLE
+            .mint(
+                Owner::Page,
+                handles::probe::Probe {
+                    destroyed: destroyed.clone(),
+                    linger: Duration::ZERO,
+                },
+            )
+            .ok()
+            .expect("room for a probe")
+            .0
+    }
+
+    fn read(tokens: &[u64], wire: &[u8]) -> std::result::Result<JobRequest, u8> {
+        JobRequest::read(tokens, &mut Reader::new(wire)).expect("a well-formed request")
+    }
+
+    fn page_may_use(token: u64) -> bool {
+        handles::probe::TABLE
+            .usable(Token(token), &page_only)
+            .is_ok()
+    }
+
+    fn wait_destroyed(destroyed: &std::sync::atomic::AtomicUsize, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while destroyed.load(Ordering::Acquire) != count {
+            assert!(Instant::now() < deadline, "the reaper did not destroy it");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn an_exclusive_handle_moves_to_its_request_only_when_admitted() {
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let token = probe(&destroyed);
+        let request = read(&[token], &carrying(1, None)).expect("no fault");
+        // A request that is read and never admitted moves nothing.
+        assert!(page_may_use(token));
+        request.admit();
+        assert!(!page_may_use(token));
+        // A request cancelled while queued ends, and destroys what it carried.
+        drop(request);
+        wait_destroyed(&destroyed, 1);
+    }
+
+    #[test]
+    fn a_moved_or_duplicated_exclusive_handle_is_unavailable() {
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let token = probe(&destroyed);
+        assert_eq!(
+            read(&[token, token], &carrying(2, None)).err(),
+            Some(HANDLE_UNAVAILABLE)
+        );
+        assert!(page_may_use(token));
+        let first = read(&[token], &carrying(1, None)).expect("no fault");
+        first.admit();
+        assert_eq!(
+            read(&[token], &carrying(1, None)).err(),
+            Some(HANDLE_UNAVAILABLE)
+        );
+        drop(first);
+        wait_destroyed(&destroyed, 1);
+    }
+
+    #[test]
+    fn an_exclusive_handle_cannot_go_to_a_preparation() {
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let token = probe(&destroyed);
+        assert_eq!(
+            read(&[token], &carrying(1, Some(1))).err(),
+            Some(EXCLUSIVE_IN_PREPARATION)
+        );
+        // To the task that reads the preparation's state, it may.
+        let request = read(&[token], &carrying(1, Some(0))).expect("no fault");
+        drop(request);
+        assert!(page_may_use(token));
+        handles::heap().retire_owned(Token(token).slot_ref(), Owner::Page);
+        wait_destroyed(&destroyed, 1);
+    }
+
+    #[test]
+    fn every_attempt_gets_the_request_slot_and_an_answer_moves_it_to_the_page() {
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let token = probe(&destroyed);
+        let request = read(&[token], &carrying(1, None)).expect("no fault");
+        request.admit();
+
+        // An evicted attempt freed its box; the request's slot is kept, and
+        // the next attempt is handed the same slot.
+        let mut evicted = JobRun::for_request(1);
+        let held = evicted.take_carried(&request.files).expect("carried")[0];
+        let payload = handles::slot_box(Token(held));
+        // SAFETY: Roc frees a box at refcount zero through `roc_dealloc`.
+        unsafe { free_box(payload) };
+        drop(evicted);
+        assert_eq!(slot_state(held), Some(SlotState::Live));
+
+        let mut run = JobRun::for_request(1);
+        assert_eq!(run.take_carried(&request.files), Ok(vec![held]));
+        let mut answer = 1u32.to_le_bytes().to_vec();
+        answer.extend(held.to_le_bytes());
+        WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
+        assert_eq!(decode_answer_into_run(&answer), Ok(()));
+        WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
+        let page = match run.output_files.pop() {
+            Some(Answered::Handle(page)) => page,
+            _ => panic!("the answer holds the moved handle"),
+        };
+        assert!(page_may_use(page));
+        assert_ne!(slot_state(held), Some(SlotState::Live));
+        // The request ends; the handle is the page's now, and lives on.
+        drop(request);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(destroyed.load(Ordering::Acquire), 0);
+        handles::heap().retire_owned(Token(page).slot_ref(), Owner::Page);
+        wait_destroyed(&destroyed, 1);
+    }
+
     #[test]
     fn an_attempt_that_ends_retires_its_handles() {
         let file = Entry::temporary("in.txt", "text/plain", b"abc").expect("temporary file");
@@ -1858,7 +2176,9 @@ mod tests {
 
         // Omitted trailing fields default to (0, 0).
         let legacy = build_wire(None, None);
-        let req = JobRequest::read(&[], &mut Reader::new(&legacy)).expect("legacy wire");
+        let req = JobRequest::read(&[], &mut Reader::new(&legacy))
+            .expect("legacy wire")
+            .expect("no fault");
         assert_eq!(req.memory_expect_mib, 0);
         assert_eq!(req.memory_limit_mib, 0);
         assert_eq!(req.memory_expect_bytes(), None);
@@ -1866,7 +2186,9 @@ mod tests {
 
         // Valid expect + limit.
         let valid = build_wire(Some(16), Some(64));
-        let req = JobRequest::read(&[], &mut Reader::new(&valid)).expect("valid wire");
+        let req = JobRequest::read(&[], &mut Reader::new(&valid))
+            .expect("valid wire")
+            .expect("no fault");
         assert_eq!(req.memory_expect_mib, 16);
         assert_eq!(req.memory_limit_mib, 64);
         assert_eq!(req.memory_expect_bytes(), Some(16 << 20));

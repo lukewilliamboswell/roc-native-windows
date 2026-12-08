@@ -22,6 +22,14 @@ longer holds up the app's update.
 request of more is refused before it is sent (`Lost(ResourceLimit)`)
 instead of being sent and refused by the host, and an answer of 17 to 64
 files is now delivered instead of being answered as `TooManyFiles`.
+* `Engine.WorkFault` has two new cases, so a `match` on it needs two more
+arms. `HandleUnavailable`: a handle the request carried was not the
+page's to send, because it was already sent, was closed, or was carried
+twice. Handles of kinds that move, such as connections, go with the
+request that carries them, and the page's own handle stops working.
+`ExclusiveInPreparation`: a handle of a kind that moves was given to a
+preparation, whose state outlives the request. Files are copied, not
+moved, as before.
 
 == Simulated connections and processes in specs
 

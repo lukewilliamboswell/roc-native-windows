@@ -38,7 +38,8 @@ pub enum Owner {
     Attempt(AttemptKey),
 }
 
-/// A worker request, by the engine's effect id.
+/// A worker request: a number the host gives it, unique among requests
+/// that may still own slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequestKey(pub u32);
 
