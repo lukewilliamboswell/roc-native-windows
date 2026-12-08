@@ -84,8 +84,8 @@ pub struct KindSpec {
 
 /// What the reaper calls to destroy one resource. It must not block: a
 /// destructor that needs the operating system to finish something requests
-/// it and lets an operation's reference carry the rest
-/// (`host_reactor::ops`).
+/// it and lets an in-flight operation's reference carry the rest
+/// (`host/src/effects/reactor.rs`).
 pub trait Destroy: Send {
     /// Destroy the resource. Runs on the reaper thread only.
     fn destroy(self: Box<Self>);

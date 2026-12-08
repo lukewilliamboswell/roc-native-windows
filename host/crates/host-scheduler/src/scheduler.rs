@@ -1,8 +1,7 @@
 //! Worker memory, admission, eviction, and slice scheduler.
 //!
-//! Implements `wip/worker-design.md` sections 3.3, 3.4, and 5.1–5.6:
-//! - Pure deterministic state machine (`Scheduler`) plus lockable wrapper
-//!   (`SharedScheduler`).
+//! Pure deterministic state machine (`Scheduler`) plus lockable wrapper
+//! (`SharedScheduler`), modelled by `models/worker_scheduler.qnt`:
 //! - Invariant B: the sum of `hold(j) = max(ask(j), charged(j))` over all
 //!   admitted jobs is at most `budget`, except when at most one job is admitted
 //!   or after a budget shrink (in which case nothing is granted or admitted

@@ -1,12 +1,11 @@
-//! The reaper's door for retired handles: interface 1 of the four fixed in
-//! Stage 0b, seen from the heap.
+//! The reaper's door for retired handles, seen from the heap.
 //!
-//! The reaper is one thread in the host crate. It tears down claimed jobs
-//! (`host_scheduler::reap`) and runs the destructors of retired handles.
-//! The heap only ever needs to tell it there is work. A slot returns to its
-//! kind's free list, with its generation bumped, only when its destructor
-//! has finished; the reaper then wakes any job waiting at that kind's cap
-//! (H7, through `host_reactor::wait::Waker`).
+//! The reaper is one thread in the host crate (`preempt.rs`). It tears down
+//! claimed jobs and runs the destructors of retired handles. The heap only
+//! ever needs to tell it there is work. A slot returns to its kind's free
+//! list, with its generation bumped, only when its destructor has finished;
+//! the reaper then wakes any job waiting at that kind's cap through
+//! [`CapWake`].
 
 /// Telling the reaper that a retire stack went from empty to non-empty.
 /// Implemented by the host crate; never blocks, callable from any thread,

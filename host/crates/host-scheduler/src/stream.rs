@@ -1,5 +1,4 @@
-//! A streaming task's delivery queue (workstream R,
-//! `docs/internal/r-streams.md`).
+//! A streaming task's delivery queue.
 //!
 //! A streaming job emits updates one at a time from its worker fiber; the
 //! page reads them one Roc turn each. The engine has no acknowledgement, so
