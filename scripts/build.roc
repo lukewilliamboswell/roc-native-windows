@@ -194,7 +194,7 @@ build! = |roc| {
 	}
 	# The dev backend links every host feature, so feature gating is checked
 	# on optimized builds: one app without optional features, one with
-	# WinHTTP and one with Direct3D.
+	# WinHTTP and one with Direct3D. None of them may import TLS.
 	for example in ["starter", "http", "files"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
@@ -215,6 +215,13 @@ check_linked_features! = |path, example| {
 	}
 	if dlls.contains("d3d11.dll") != ["files", "workers", "bench"].contains(example) {
 		return Err("Unexpected Direct3D import configuration: ${path}")
+	}
+	# TLS is reached only from the Tcp registration (D11), which none of
+	# these examples uses, so none imports SChannel or CryptoAPI.
+	for dll in ["secur32.dll", "crypt32.dll"] {
+		if dlls.contains(dll) {
+			return Err("Unexpected TLS import ${dll}: ${path}")
+		}
 	}
 	Ok({})
 }
@@ -272,7 +279,7 @@ stage! = |target| {
 	# The resource compiler resolves the manifest relative to the source's directory.
 	run!(resource, "compile the Windows manifest for ${target.roc}")?
 	probe_args = ["cc", "-target", target.zig, "-O2", "-fno-sanitize=all", "-s", "-v", "-mwindows", "host/windows/link_probe.c", "-o", "${scratch}/probe.exe"]
-	libraries = ["unwind", "comctl32", "comdlg32", "ole32", "oleaut32", "shell32", "user32", "gdi32", "winhttp", "bcrypt", "windowscodecs", "d3d11", "uiautomationcore", "oleacc", "dwmapi", "usp10", "shlwapi", "ws2_32", "advapi32", "ntdll", "userenv", "psapi", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0"]
+	libraries = ["unwind", "comctl32", "comdlg32", "ole32", "oleaut32", "shell32", "user32", "gdi32", "winhttp", "bcrypt", "windowscodecs", "d3d11", "uiautomationcore", "oleacc", "dwmapi", "usp10", "shlwapi", "ws2_32", "advapi32", "secur32", "crypt32", "ntdll", "userenv", "psapi", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0"]
 	probe = command("zig", probe_args.concat(libraries.map(|name| "-l${name}")))
 		.env("ZIG_GLOBAL_CACHE_DIR", OsStr.from_str(zig_probe_cache))
 		.stdout(Null)
