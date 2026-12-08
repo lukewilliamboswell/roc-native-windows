@@ -90,6 +90,11 @@ impl Lookup {
             ai_protocol: IPPROTO_TCP,
             ..Default::default()
         };
+        if let Err(error) = super::socket::start() {
+            // No lookup without Winsock: done at once, with its error.
+            lookup.cell.complete(Ok(error as usize));
+            return lookup;
+        }
         let target: Arc<dyn IoTarget> = Arc::clone(&lookup) as Arc<dyn IoTarget>;
         let raw = IoOp::new(1, Vec::new(), target).into_raw();
         let mut cancel: HANDLE = null_mut();

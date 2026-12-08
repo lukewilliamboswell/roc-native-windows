@@ -51,6 +51,12 @@ struct Winsock {
 
 static WINSOCK: OnceLock<Result<Winsock, Code>> = OnceLock::new();
 
+/// Start Winsock, once for the process: before the first socket, and
+/// before the first name lookup, which may come first.
+pub(crate) fn start() -> Result<(), Code> {
+    winsock().map(|_| ())
+}
+
 fn winsock() -> Result<&'static Winsock, Code> {
     WINSOCK
         .get_or_init(|| {
