@@ -10,7 +10,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		native : Features.Config
 	}
-	exposes [Clipboard, Cmd, Engine, Files, Layout, System, Ui, Win, Wire, Worker]
+	exposes [Clipboard, Cmd, Engine, Features, Files, Layout, System, Tcp, Ui, Win, Wire, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.9.0/engine-89c4j6jKR5nMdnByvNgPPwJN8QZZJx22PJq2TpicHTcf.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -85,6 +85,7 @@ import Layout
 import ProgramCore
 import StreamHost
 import System
+import Tcp
 import TcpHost
 import Ui
 import WaitHost

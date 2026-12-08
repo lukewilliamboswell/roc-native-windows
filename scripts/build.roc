@@ -97,7 +97,7 @@ bundle! = |roc| {
 
 check! = |roc| {
 	step!("roc-stable", ["fmt", "--check", "scripts"])?
-	step!(roc, ["fmt", "--check", "platform", "examples", "cli"])?
+	step!(roc, ["fmt", "--check", "platform", "examples", "cli", "tests/forged-registration/allowed.roc"])?
 	for test_app in test_apps {
 		step!(roc, ["fmt", "--check", "${test_app}/src"])?
 	}
@@ -105,6 +105,8 @@ check! = |roc| {
 		step!("roc-stable", ["test", file])?
 	}
 	check_glue!(roc)?
+	check_pure_crates!()?
+	check_repo_hygiene!()?
 	# The host is a workspace: the host crate and its pure cores in host/crates.
 	step!("cargo", ["fmt", "--manifest-path", "host/Cargo.toml", "--all", "--check"])?
 	step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"])?
@@ -114,8 +116,12 @@ check! = |roc| {
 	loom_args = ["test", "--manifest-path", "host/Cargo.toml", "--locked", "--release", "--target-dir", "host/target/loom", "-p", "host-handles", "--test", "loom"]
 	run!(command("cargo", loom_args).env("RUSTFLAGS", OsStr.from_str("--cfg loom")), "loom: host-handles")?
 	# `loom` also checks the reactor's latch and cancel against completion
-	# (about 15 s from a cold target directory).
-	reactor_loom = ["test", "--manifest-path", "host/Cargo.toml", "--locked", "--release", "--target-dir", "host/target/loom", "-p", "host-reactor", "--lib"]
+	# (about 15 s from a cold target directory). Run all targets (including
+	# `--test latch_model`) whenever `host-reactor` declares `loom` under
+	# `[target.'cfg(loom)'.dependencies]`, falling back to `--lib` until then.
+	reactor_manifest = Path.read_utf8!(Path.utf8("host/crates/host-reactor/Cargo.toml")) ?? ""
+	reactor_scope = if (reactor_manifest.contains("[target.'cfg(loom)'.dependencies]")) [] else ["--lib"]
+	reactor_loom = ["test", "--manifest-path", "host/Cargo.toml", "--locked", "--release", "--target-dir", "host/target/loom", "-p", "host-reactor"].concat(reactor_scope)
 	run!(command("cargo", reactor_loom).env("RUSTFLAGS", OsStr.from_str("--cfg loom")), "loom: host-reactor")?
 	step!("cargo", ["fmt", "--manifest-path", "packaging/Cargo.toml", "--check"])?
 	step!("cargo", ["clippy", "--manifest-path", "packaging/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings"])?
@@ -153,6 +159,8 @@ check! = |roc| {
 	for (dir, specs, variant) in variant_specs {
 		app_tool!(roc, dir, ["test", "--check", "--config", variant, "--specs", specs])?
 	}
+	# Check live spec syntax without opening sockets (`--check` only parses).
+	app_tool!(roc, "examples/tcp", ["test", "--check", "--specs", "tests/live"])?
 	Ok({})
 }
 
@@ -215,6 +223,128 @@ check_glue! = |roc| {
 	spec = Env.var_str!("ROC_WINDOWS_GLUE_SPEC") ?? "host/glue/RustGlue.roc"
 	step!("roc-stable", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
 }
+
+pure_crates = ["host-cmd", "host-handles", "host-net", "host-policy", "host-reactor", "host-scheduler", "host-spec-io"]
+
+# Pure workspace cores must never depend on `windows` or `windows-sys`
+# (directly or transitively) so they stay testable on every host OS.
+check_pure_crates! = || {
+	_ = Stdout.line!("+ pure workspace crates do not depend on windows or windows-sys")
+	pkg_args = pure_crates.fold([], |acc, crate| acc.concat(["-p", crate]))
+	args = ["tree", "--manifest-path", "host/Cargo.toml", "--locked"].concat(pkg_args).concat(["--edges", "normal", "--prefix", "none"])
+	output = command("cargo", args).capture!() ? |error| "Could not inspect pure crate dependencies: ${Str.inspect(error)}"
+	bad = pure_crate_violations(output)
+	if (bad.is_empty()) Ok({}) else Err("Pure workspace crates must not depend on Windows bindings: ${Str.join_with(bad, ", ")}")
+}
+
+pure_crate_violations : Str -> List(Str)
+pure_crate_violations = |tree|
+	tree
+		.split_on("\n")
+		.map(|line| line.trim().split_on(" ").first() ?? "")
+		.keep_if(|name| name == "windows" or name == "windows-sys" or name.starts_with("windows-"))
+
+expect pure_crate_violations("host-cmd v0.1.0\nhost-net v0.1.0\n") == []
+expect pure_crate_violations("host-cmd v0.1.0\nwindows-sys v0.61.2\nwindows v0.62.2\n") == ["windows-sys", "windows"]
+
+hygiene_extensions = [".roc", ".rs", ".toml", ".adoc", ".md", ".yml", ".yaml", ".scm", ".qnt", ".ps1", ".c", ".rc", ".json", ".txt"]
+
+internal_dir_prefix = Str.concat("docs/", "internal/")
+
+wip_dir_prefix = Str.concat("wip", "/")
+
+windows_users_bs = Str.concat("c:\\", "users\\")
+
+windows_users_fs = Str.concat("c:/", "users/")
+
+synthetic_users = ["alice", "bob", "me", "user", "example", "yourname"]
+
+# Tracked source and doc files must not leak personal Windows user paths,
+# and once the internal scratch directory is removed, must not reference it
+# or `wip/`. (`platform/` and `cli/` are enforced unconditionally.)
+check_repo_hygiene! = || {
+	_ = Stdout.line!("+ repo hygiene (no leaked personal paths or stale internal refs)")
+	listed = command("git", ["ls-files"]).capture!() ? |error| "Could not list tracked files: ${Str.inspect(error)}"
+	internal_removed = !(Path.exists!(Path.utf8(Str.concat("docs/", "internal"))) ?? Bool.False)
+	files = listed
+		.split_on("\n")
+		.map(Str.trim)
+		.keep_if(|file| !file.is_empty() and !file.starts_with(internal_dir_prefix) and hygiene_extensions.any(|ext| file.ends_with(ext)))
+	var $problems = []
+	for file in files {
+		contents = Path.read_utf8!(Path.utf8(file)) ?? ""
+		check_internal = internal_removed or file.starts_with("platform/") or file.starts_with("cli/")
+		$problems = $problems.concat(hygiene_issues(file, contents, check_internal))
+	}
+	if ($problems.is_empty()) Ok({}) else Err("Repository hygiene check failed:\n${Str.join_with($problems, "\n")}")
+}
+
+hygiene_issues : Str, Str, Bool -> List(Str)
+hygiene_issues = |file, contents, check_internal| {
+	var $issues = []
+	if has_personal_user_path(contents) {
+		$issues = $issues.append("  ${file}: contains a personal Windows user path")
+	}
+	if check_internal and contents.contains(internal_dir_prefix) {
+		$issues = $issues.append("  ${file}: references ${internal_dir_prefix}")
+	}
+	if check_internal and has_wip_ref(contents) {
+		$issues = $issues.append("  ${file}: references ${wip_dir_prefix}")
+	}
+	$issues
+}
+
+ascii_lower : Str -> Str
+ascii_lower = |value|
+	Str.from_utf8_lossy(value.to_utf8().map(|byte| if (byte >= 'A' and byte <= 'Z') byte + 32 else byte))
+
+has_personal_user_path : Str -> Bool
+has_personal_user_path = |contents| {
+	lower = ascii_lower(contents)
+	has_non_synthetic_user(lower, windows_users_bs) or has_non_synthetic_user(lower, windows_users_fs)
+}
+
+has_non_synthetic_user : Str, Str -> Bool
+has_non_synthetic_user = |lower, marker|
+	lower.split_on(marker).drop_first(1).any(
+		|rest| {
+			user = user_segment(rest)
+			!user.is_empty() and !synthetic_users.contains(user)
+		},
+	)
+
+user_segment : Str -> Str
+user_segment = |rest| {
+	var $bytes = []
+	for byte in rest.to_utf8() {
+		if ['\\', '/', '"', '\'', '`', ' ', '\t', '\r', '\n', ')', ']', ',', ';'].contains(byte) {
+			break
+		}
+		$bytes = $bytes.append(byte)
+	}
+	Str.from_utf8_lossy($bytes)
+}
+
+has_wip_ref : Str -> Bool
+has_wip_ref = |contents| {
+	parts = contents.split_on(wip_dir_prefix)
+	if (parts.len() <= 1) return Bool.False
+	parts.drop_last(1).any(
+		|before| match before.to_utf8().last() {
+			Err(_) => Bool.True
+			Ok(byte) => [' ', '\t', '\r', '\n', '`', '"', '\'', '(', '[', '<'].contains(byte)
+		},
+	)
+}
+
+expect !has_personal_user_path("${windows_users_bs}alice\\Docs and ${windows_users_bs}me\\AppData")
+expect has_personal_user_path("${windows_users_bs}jdoe\\Documents\\repo")
+expect has_personal_user_path("${windows_users_fs}jdoe/file.txt")
+expect has_wip_ref("See `${wip_dir_prefix}worker-design.md`")
+expect has_wip_ref("${wip_dir_prefix}notes.md")
+expect !has_wip_ref("equip/tools")
+expect hygiene_issues("platform/Cmd.roc", "clean", Bool.True) == []
+expect hygiene_issues("docs/a.adoc", "See ${internal_dir_prefix}x.md", Bool.True).len() == 1
 
 # Cross-build every app with the Roc dev backend. With a bundle URL in
 # ROC_WINDOWS_PLATFORM_BUNDLE the apps use its hosts, so none are built here.

@@ -7,3 +7,6 @@ description = "Grants and caller context for the Windows host: a pure core with 
 
 [dev-dependencies]
 proptest = { workspace = true }
+
+[lints]
+workspace = true

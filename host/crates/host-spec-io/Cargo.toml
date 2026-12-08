@@ -14,3 +14,6 @@ host-net = { path = "../host-net" }
 
 [dev-dependencies]
 proptest = { workspace = true }
+
+[lints]
+workspace = true

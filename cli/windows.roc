@@ -154,9 +154,9 @@ description =
 	\\SQLite capture. docs/observatory.adoc has the queries that read it.
 	\\
 	\\An app with build variants keeps one folder per variant in config/.
-	\\Build, dev, test and package copy one to config/selected/ before Roc
-	\\runs: release, or dev for a dev session, unless --config names another.
-	\\Package refuses dev and dev-* variants.
+	\\Build, dev, test, record, record-fixtures and package copy one to
+	\\config/selected/ before Roc runs: release, or dev for a dev session,
+	\\unless --config names another. Package refuses dev and dev-* variants.
 
 init_command : SubCmd.SubcommandParserConfig(Command)
 init_command =
@@ -780,12 +780,17 @@ record_fixtures! = |{ path, config, target: requested, allow_host }| {
 	program = spec_executable!(target, Dev, choose_variant!(config, Bool.False)?)?
 	output = run_scenario!(program, scenario, "", Bool.False, Bool.False, Recording(allow_host)) ? |detail| SpecProblem(path, detail)
 	for fixture in fixtures {
-		recorded = Path.utf8(output).join("fixtures").join(fixture)
-		if Path.is_file!(recorded) ?? Bool.False {
-			destination = Path.utf8(fixture)
-			parent = Path.parent(destination) ?? Path.utf8(".")
-			Path.create_all!(parent)?
-			_ = Path.copy!(recorded, destination)?
+		copied = match recorded_fixture_source(output, fixture) {
+			Ok(recorded) if Path.is_file!(recorded) ?? Bool.False => {
+				destination = Path.utf8(fixture)
+				parent = Path.parent(destination) ?? Path.utf8(".")
+				Path.create_all!(parent)?
+				_ = Path.copy!(recorded, destination)?
+				Bool.True
+			}
+			_ => Bool.False
+		}
+		if copied {
 			Stdout.line!("Recorded ${fixture}")?
 		} else {
 			Stdout.line!("Not run, kept ${fixture}")?
@@ -793,6 +798,13 @@ record_fixtures! = |{ path, config, target: requested, allow_host }| {
 	}
 	Ok({})
 }
+
+## The path of a recorded fixture inside a scenario's artifact directory, or
+## `NoArtifacts` when the run wrote no artifacts (and removed its directory)
+## so we never resolve `fixtures/...` against the working directory.
+recorded_fixture_source : Str, Str -> Try(Path.Path, [NoArtifacts])
+recorded_fixture_source = |output, fixture|
+	if (output.is_empty()) Err(NoArtifacts) else Ok(Path.utf8(output).join("fixtures").join(fixture))
 
 ## The fixture paths a spec's `process-fixture`, `tcp-fixture` and
 ## `job-inputs` forms name.
@@ -1488,24 +1500,34 @@ spec_fixture_path = |path, pos| {
 	}
 }
 
+# Normalized relative fixture path for collision checks: Windows treats
+# separators and ASCII case as equivalent, and `./` is a no-op prefix.
+normalized_fixture_path : Str -> Str
+normalized_fixture_path = |path| Str.join_with(components(path).map(ascii_lower), "/")
+
 # Setup forms that only make sense once per target, or not beside each
-# other: a target is scripted once, and a live effect has no fixtures.
+# other: a target is scripted once, each fixture file belongs to one
+# target, and a live effect has no fixtures.
 spec_check_setup : List(SpecStep) -> Try({}, SpecIssue)
 spec_check_setup = |setup| {
 	live = setup.keep_if(|step| step.op == "setup-live-effects").fold([], |scopes, step| scopes.concat(step.fields))
 	var $seen = []
+	var $paths = []
 	for step in setup {
-		(effect, target) = match step.op {
-			"setup-tcp-fixture" => ("tcp", step.fields.take_first(2))
-			"setup-process-fixture" => ("cmd", step.fields.take_first(2))
-			"setup-job-inputs" => ("job-inputs", [])
-			_ => ("", [])
+		(effect, target, path) = match step.op {
+			"setup-tcp-fixture" => ("tcp", step.fields.take_first(2), step.fields.last() ?? "")
+			"setup-process-fixture" => ("cmd", step.fields.take_first(2), step.fields.last() ?? "")
+			"setup-job-inputs" => ("job-inputs", [], step.fields.last() ?? "")
+			_ => ("", [], "")
 		}
 		key = [effect].concat(target)
 		if !effect.is_empty() {
 			if ($seen.contains(key)) return Err(spec_error(step.pos, "This target already has a fixture in this setup"))
+			normalized = normalized_fixture_path(path)
+			if ($paths.contains(normalized)) return Err(spec_error(step.pos, "Another fixture in this setup already uses this path"))
 			if (live.contains(effect)) return Err(spec_error(step.pos, "A spec with (live-effects ${effect}) uses the real effect, so it cannot also script a fixture for it"))
 			$seen = $seen.append(key)
+			$paths = $paths.append(normalized)
 		}
 	}
 	Ok({})
@@ -1671,7 +1693,7 @@ build_in! = |target, settings, profile, variant, parent| {
 		_ => Path.delete_all!(Path.utf8(stage)) ?? {}
 	}
 	outcome?
-	Stdout.line!("Built ${dir}/${name}.exe")?
+	Stdout.line!("Built ${dir}/${name}.exe${variant_note(variant)}")?
 	Ok({ dir, name, target, variant })
 }
 
@@ -2608,8 +2630,14 @@ expect spec_parse("live.scm", "(test \"a\" (setup (live-effects tcp) (live-effec
 	Ok([("setup-live-effects", ["tcp"]), ("setup-live-effects", ["cmd"]), ("await-work", [])])
 
 # The same endpoint on another port, or the same name as a path and as an
-# asset, are different targets.
-expect spec_parse("targets.scm", "(test \"a\" (setup (tcp-fixture \"h\" 1 \"a.tcp\") (tcp-fixture \"h\" 2 \"a.tcp\") (process-fixture \"t\" \"t.run\") (process-fixture (asset \"t\") \"t.run\")) (steps (await-work)))").is_ok()
+# asset, are different targets, each with its own fixture file.
+expect spec_parse("targets.scm", "(test \"a\" (setup (tcp-fixture \"h\" 1 \"a1.tcp\") (tcp-fixture \"h\" 2 \"a2.tcp\") (process-fixture \"t\" \"t-named.run\") (process-fixture (asset \"t\") \"t-asset.run\")) (steps (await-work)))").is_ok()
+
+expect spec_parse("same-path.scm", "(test \"a\"\n  (setup\n    (tcp-fixture \"h\" 1 \"tests/fixtures/a.tcp\")\n    (tcp-fixture \"h\" 2 \"./tests\\\\Fixtures/A.tcp\"))\n  (steps (await-work)))") ==
+	Err({ pos: { line: 4, column: 5 }, message: "Another fixture in this setup already uses this path" })
+
+expect spec_parse("cross-kind-path.scm", "(test \"a\" (setup (tcp-fixture \"h\" 1 \"shared.fix\") (process-fixture \"t\" \"shared.fix\")) (steps (await-work)))") ==
+	Err({ pos: { line: 1, column: 51 }, message: "Another fixture in this setup already uses this path" })
 
 expect spec_parse("twice.scm", "(test \"a\"\n  (setup\n    (tcp-fixture \"h\" 1 \"a.tcp\")\n    (tcp-fixture \"h\" 1 \"b.tcp\"))\n  (steps (await-work)))") ==
 	Err({ pos: { line: 4, column: 5 }, message: "This target already has a fixture in this setup" })
@@ -2699,6 +2727,8 @@ expect
 	spec_parse("tool.scm", "(test \"a\" (setup (process-fixture \"git\" \"tests/fixtures/git.run\") (process-fixture (asset \"tool\") \"tests/fixtures/tool.run\") (tcp-fixture \"localhost\" 389 \"tests/fixtures/bind.tcp\") (job-inputs \"tests/fixtures/bind.inputs\")) (steps (await-work)))")
 		.map_ok(recorded_fixture_paths)
 		== Ok(["tests/fixtures/git.run", "tests/fixtures/tool.run", "tests/fixtures/bind.tcp", "tests/fixtures/bind.inputs"])
+expect recorded_fixture_source("", "tests/fixtures/git.run").is_err()
+expect recorded_fixture_source("build/specs/tool-1", "tests/fixtures/git.run").map_ok(|path| path.display().replace_each("\\", "/")) == Ok("build/specs/tool-1/fixtures/tests/fixtures/git.run")
 expect parse_text(["help"]) == Ok(Help)
 expect parse_text([]) == Ok(Help)
 expect {
