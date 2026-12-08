@@ -12,6 +12,12 @@ try {
     foreach ($planDir in $planDirs) {
         $app = $planDir.Parent
         $relative = $app.FullName.Substring($staged.Length).TrimStart('\', '/')
+        $appDirFile = Join-Path $app.FullName "app-dir.txt"
+        $workingRelative = if (Test-Path -LiteralPath $appDirFile) {
+            (Get-Content -LiteralPath $appDirFile -Raw).Trim()
+        } else {
+            $relative
+        }
         $executables = @(Get-ChildItem -LiteralPath $app.FullName -File -Filter "*.exe")
         $plans = @(Get-ChildItem -LiteralPath $planDir.FullName -File -Filter "*.scm.plan" | Sort-Object Name)
         if ($executables.Count -ne 1 -or $plans.Count -eq 0) {
@@ -23,7 +29,7 @@ try {
             $scenarioPlan = Join-Path $scenarioOut.FullName "plan.bin"
             Copy-Item -LiteralPath $plan.FullName -Destination $scenarioPlan
             $start = [Diagnostics.ProcessStartInfo]::new($executables[0].FullName)
-            $start.WorkingDirectory = Join-Path $repo $relative
+            $start.WorkingDirectory = Join-Path $repo $workingRelative
             $start.UseShellExecute = $false
             $start.CreateNoWindow = $true
             $start.RedirectStandardOutput = $true

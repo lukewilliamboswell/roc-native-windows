@@ -135,6 +135,9 @@ jobs:
           version: nightly
           nightly-tag: nightly-2026-11-26-890d6c8
           cache: 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
       - name: Install the repository Rust toolchain
         run: rustup show
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
@@ -166,8 +169,8 @@ jobs:
 
   # The host's unit tests on Windows on Arm, with ARM64 clock preemption
   # (Tier 1) opted in, so the preemption tests run on real ARM64. ARM64 apps
-  # stay cooperative by default until this job has passed (W7 in
-  # docs/internal/w0-workers-that-wait.md). Unit tests only: no benchmarks or
+  # stay cooperative by default until this job has passed (see
+  # docs/architecture.adoc#clock-preemption). Unit tests only: no benchmarks or
   # long fuzz runs here.
   windows-arm-host:
     name: Windows ARM64 host unit tests
@@ -213,6 +216,9 @@ jobs:
           version: nightly
           nightly-tag: nightly-2026-11-26-890d6c8
           cache: 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
       - name: Install the repository Rust toolchain
         run: rustup show
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
@@ -247,13 +253,20 @@ jobs:
           eval "$(tests/serve-bundle.sh dist/platform)"
           staging="$RUNNER_TEMP/windows-arm64-validation"
           # The Programs example's tool is built, never checked in.
-          zig cc -target x86_64-windows-gnu -Os -s examples/programs/tool/progress.c -o examples/programs/assets/progress.exe
+          zig cc -target aarch64-windows-gnu -Os -s examples/programs/tool/progress.c -o examples/programs/assets/progress.exe
           # Counter currently has a demo and no test-mode scenario.
           for app in examples/{starter,todos,workers,files,http,appearance,variants,programs,tcp} tests/native-input tests/cmd-ungranted; do
             (cd "$app" && roc ../../cli/windows.roc -- test --stage-native --target arm64mingw)
             mkdir -p "$staging/scenarios/$app"
             cp -R "$app/build/spec-executables/arm64mingw/." "$staging/scenarios/$app/"
           done
+          # Stage the TCP example's dev-variant specs separately so they do not
+          # collide with the release-variant executable or plans.
+          rm -rf examples/tcp/build/spec-executables/arm64mingw
+          (cd examples/tcp && roc ../../cli/windows.roc -- test --config dev --specs tests/dev --stage-native --target arm64mingw)
+          mkdir -p "$staging/scenarios/examples/tcp-dev"
+          cp -R examples/tcp/build/spec-executables/arm64mingw/. "$staging/scenarios/examples/tcp-dev/"
+          printf '%s\n' "examples/tcp" > "$staging/scenarios/examples/tcp-dev/app-dir.txt"
 
           if [[ "$ACCESSIBILITY" == true ]]; then
             compiler=$(command -v roc)
