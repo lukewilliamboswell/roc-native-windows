@@ -39,6 +39,15 @@ FluentControls := [].{
 	## Orientation of a hairline divider.
 	DividerOrientation : [Horizontal, Vertical]
 
+	## Row-counted, fixed-DIP, or available-height-filling sizing for multiline editors.
+	ControlHeight : [AutoRows, Fixed(U32), Fill]
+
+	## Editability mode for `FluentControls.text_area`.
+	TextAreaMode(ctx) : [ReadOnly, Editable(HandlerOf(ctx, Str))]
+
+	## Accessibility description for `FluentControls.icon`.
+	IconDescription(ctx) : [Decorative, Described({ label : Signal(ctx, Str), details : Signal(ctx, Str) })]
+
 	## One radio option for `FluentControls.radio_group`.
 	RadioItem(ctx) : {
 		key : Str,
@@ -57,6 +66,18 @@ FluentControls := [].{
 		on_press : HandlerOf(ctx, Engine.Click),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		enter_action : [Standard, WindowDefault] ?? Standard,
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.copy_button`.
+	CopyButtonProps(ctx) := {
+		text : Signal(ctx, Str),
+		on_result : Handler(ctx),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
 		emphasis : ButtonEmphasis ?? Standard,
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
@@ -126,6 +147,27 @@ FluentControls := [].{
 		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.text_area`.
+	TextAreaProps(ctx) := {
+		label : Signal(ctx, Str),
+		rows : U32 ?? 5,
+		height : ControlHeight ?? AutoRows,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		mode : TextAreaMode(ctx) ?? ReadOnly,
+		reference : Str ?? "",
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.icon`.
+	IconProps(ctx) := {
+		glyph : Signal(ctx, IconInternal.Glyph),
+		size : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
+		description : IconDescription(ctx) ?? Decorative,
+		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
 	## Props for `FluentControls.checkbox`.
@@ -212,99 +254,111 @@ FluentControls := [].{
 	)
 
 	## Pure-Roc Fluent 2 push button (`Standard`, `Accent`, `Subtle`, `Critical`)
-	## with hover/pressed/focus states, 83 ms fill transition (`button.md`), and `Role::Button`.
+	## with hover/pressed/focus states, 16 DIP Segoe Fluent glyph support, elevation
+	## border, 83 ms fill transition (`button.md`), and `Role::Button`.
 	button : Signal(ctx, Str), ButtonProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
-	button = |title, props, tokens| Engine.state(
-		{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
-		|local| {
-			title_l = title.lift()
-			enabled_l = props.enabled.lift()
-			tooltip_l = props.tooltip.lift()
-			tokens_l = tokens.lift()
-
-			on_hover = local.set_value(|s, hovered| { ..s, hovered })
-			on_focus = local.set_value(|s, focused| { ..s, focused })
-			on_down = local.set_value(|s, ev| if (ev.is_ok()) { ..s, pressed: Bool.True } else s)
-			on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
-
-			visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
-			paint = visual.map(
-				|{ local: s, enabled, tokens: t }| {
-					state = button_state_tokens(t, props.emphasis, control_visual_state(enabled, s.hovered, s.pressed))
-					is_default_std = props.emphasis == Standard and props.enter_action == WindowDefault and enabled
-					border_color = if s.focused {
-						Color(t.focus_outer)
-					} else if t.high_contrast {
-						Color(state.border)
-					} else if is_default_std {
-						Color(t.accent_fill)
-					} else if state.border.a > 0 {
-						Color(state.border)
-					} else {
-						NoBorder
-					}
-					border_width = if s.focused {
-						Uniform(2.0)
-					} else if t.high_contrast or is_default_std or state.border.a > 0 {
-						Uniform(1.0)
-					} else {
-						Uniform(0.0)
-					}
-					Primitive.Paint.{
-						fill: if (state.fill.a > 0) Color(state.fill) else NoFill,
-						border_color,
-						border_width,
-						radius: 4.0,
-						cursor: if (enabled) Pointer else Default,
-						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
-					}
-				},
-			)
-			text_style = visual.map(
-				|{ local: s, enabled, tokens: t }| {
-					state = button_state_tokens(t, props.emphasis, control_visual_state(enabled, s.hovered, s.pressed))
-					text_paint_from_preset(t.typography.body, state.text, Center, Ellipsis)
-				},
-			)
-			a11y = { title: title_l, enabled: enabled_l, tooltip: tooltip_l }.Engine.Signal.map(
-				|{ title: name, enabled, tooltip }| Primitive.A11y.{
-					role: Role(Button),
-					name,
-					description: tooltip,
-					disabled: !enabled,
-					actions: if (enabled) [Click, Focus] else [],
-				},
-			)
-			Primitive.box(
-				{
-					layout: Engine.const(
-						Primitive.Layout.{
-							dir: Row,
-							gap: 8.0,
-							pad: Primitive.Edges.{ top: 5.0, right: 11.0, bottom: 6.0, left: 11.0 },
-							align: Center,
-							justify: Center,
-							min_h: Px(32.0),
-						},
-					),
-					paint,
-					a11y,
-					input: {
-						focusable: enabled_l,
-						on_click: OnClick(props.on_press.lift()),
-						on_hover_change: Handle(on_hover),
-						on_focus_change: Handle(on_focus),
-						on_pointer_down: Handle(on_down),
-						on_pointer_up: Handle(on_up),
-					},
-					extra_attrs: system_facts_attrs(props.on_system_facts),
-				},
-				[
-					Primitive.text(title_l, { style: text_style }),
-				],
-			)
-		},
+	button = |title, props, tokens| button_view(
+		title,
+		Press(props.on_press),
+		props.enabled,
+		props.enter_action,
+		props.icon,
+		props.emphasis,
+		props.tooltip,
+		props.on_system_facts,
+		Bool.True,
+		tokens,
 	)
+
+	## Self-hosted Fluent 2 push button wrapped in a single outer `prim-box` element
+	## so it satisfies `Engine.table_view` single-element row template contracts.
+	hosted_button : Signal(ctx, Str), ButtonProps(ctx) -> Elem(ctx)
+	hosted_button = |title, props| {
+		outer_a11y = { title, enabled: props.enabled, tooltip: props.tooltip }.Engine.Signal.map(
+			|{ title: name, enabled, tooltip }| Primitive.A11y.{
+				name: if (name.is_empty()) tooltip else name,
+				disabled: !enabled,
+			},
+		)
+		default_attrs = if (props.enter_action == WindowDefault) [Engine.attr("window-default", "true")] else []
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Stack }),
+				a11y: outer_a11y,
+				extra_attrs: [Engine.attr("spec-kind", "button")].concat(default_attrs),
+			},
+			[
+				FluentControls.with_system_facts_handler(
+					|facts, on_facts| button_view(
+						title.lift(),
+						Press(props.on_press.lift()),
+						props.enabled.lift(),
+						props.enter_action,
+						props.icon.lift(),
+						props.emphasis,
+						props.tooltip.lift(),
+						Handle(on_facts),
+						Bool.False,
+						facts.map(FluentTokens.derive),
+					),
+				),
+			],
+		)
+	}
+
+	## Pure-Roc Fluent 2 clipboard copy button using identical `button.md` visuals/states
+	## with `host-copy` and `host-copy-result` wire bindings.
+	copy_button : Signal(ctx, Str), CopyButtonProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	copy_button = |title, props, tokens| button_view(
+		title,
+		HostCopy({ text: props.text, on_result: props.on_result }),
+		props.enabled,
+		Standard,
+		props.icon,
+		props.emphasis,
+		props.tooltip,
+		props.on_system_facts,
+		Bool.True,
+		tokens,
+	)
+
+	## Self-hosted Fluent 2 copy button wrapped in a single outer `prim-box` element.
+	hosted_copy_button : Signal(ctx, Str), CopyButtonProps(ctx) -> Elem(ctx)
+	hosted_copy_button = |title, props| {
+		outer_a11y = { title, enabled: props.enabled, tooltip: props.tooltip }.Engine.Signal.map(
+			|{ title: name, enabled, tooltip }| Primitive.A11y.{
+				name: if (name.is_empty()) tooltip else name,
+				disabled: !enabled,
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Stack }),
+				a11y: outer_a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "button"),
+					Engine.attr_s("host-copy", props.text),
+					Engine.on("host-copy-result", props.on_result),
+				],
+			},
+			[
+				FluentControls.with_system_facts_handler(
+					|facts, on_facts| button_view(
+						title.lift(),
+						HostCopy({ text: props.text.lift(), on_result: props.on_result.lift() }),
+						props.enabled.lift(),
+						Standard,
+						props.icon.lift(),
+						props.emphasis,
+						props.tooltip.lift(),
+						Handle(on_facts),
+						Bool.False,
+						facts.map(FluentTokens.derive),
+					),
+				),
+			],
+		)
+	}
 
 	## Pure-Roc Fluent 2 accessible HyperlinkButton (`link.md`, `Role::Link`, 83 ms fill transition).
 	link : Signal(ctx, Str), LinkProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
@@ -1325,172 +1379,232 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 single-line text field (`text-field.md`) with 8 DIP header gap,
-	## 10/5/6/6 text inset, 2 DIP focus/error bottom underline (2 DIP all sides in HC),
-	## snapped transitions, and `labelled-by`/`described-by` accessibility linkage.
+	## Pure-Roc Fluent 2 single-line text field (`text-field.md`) with optional header
+	## (8 DIP gap), 32 DIP box, 2 DIP focus/error bottom underline (2 DIP all sides in HC),
+	## snapped transitions, focused clear button (`U+E894`), and validation feedback.
 	text_field : Signal(ctx, Str), TextFieldProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
-	text_field = |value, props, tokens| Engine.state(
-		{ hovered: Bool.False, focused: Bool.False },
-		|local| {
-			value_l = value.lift()
-			label_l = props.label.lift()
-			enabled_l = props.enabled.lift()
-			feedback_l = props.feedback.lift()
-			tooltip_l = props.tooltip.lift()
-			tokens_l = tokens.lift()
+	text_field = |value, props, tokens| text_field_view(value, props, Bool.True, tokens)
 
-			on_hover = local.set_value(|s, hovered| { ..s, hovered })
-			on_focus = local.set_value(|s, focused| { ..s, focused })
-
-			label_id = label_l.map(|l| text_field_a11y_id(l, "label"))
-			feedback_id = label_l.map(|l| text_field_a11y_id(l, "feedback"))
-			is_invalid = feedback_l.map(
-				|f| match f {
+	## Self-hosted Fluent 2 single-line text field wrapped in a single outer `prim-box` element.
+	hosted_text_field : Signal(ctx, Str), TextFieldProps(ctx) -> Elem(ctx)
+	hosted_text_field = |value, props| {
+		outer_a11y = { label: props.label, enabled: props.enabled, feedback: props.feedback }.Engine.Signal.map(
+			|{ label: name, enabled, feedback }| Primitive.A11y.{
+				name,
+				disabled: !enabled,
+				invalid: match feedback {
 					Clear => Bool.False
 					Invalid(_) => Bool.True
 				},
-			)
-			feedback_msg = feedback_l.map(
-				|f| match f {
-					Clear => ""
-					Invalid(msg) => msg
-				},
-			)
-
-			field_state = { local: local.signal(), enabled: enabled_l, invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
-				|{ local: s, enabled, invalid, tokens: t }| field_state_tokens(t, enabled, s.hovered, s.focused, invalid),
-			)
-			field_box_paint = { local: local.signal(), invalid: is_invalid, state: field_state, tokens: tokens_l }.Engine.Signal.map(
-				|{ local: s, invalid, state, tokens: t }| {
-					bw = if (t.high_contrast and (s.focused or invalid)) 2.0 else 1.0
-					Primitive.Paint.{
-						fill: Color(state.fill),
-						border_color: Color(state.border),
-						border_width: Uniform(bw),
-						radius: 4.0,
-						clip: Bool.True,
-					}
-				},
-			)
-			bottom_bar_layout = { local: local.signal(), invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
-				|{ local: s, invalid, tokens: t }| Primitive.Layout.{
-					pos: Absolute,
-					inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
-					h: Px(if (t.high_contrast) 0.0 else if (s.focused or invalid) 2.0 else 1.0),
-				},
-			)
-			bottom_bar_paint = field_state.map(|state| Primitive.Paint.{ fill: Color(state.bottom_border) })
-			edit_style = { state: field_state, tokens: tokens_l }.Engine.Signal.map(
-				|{ state, tokens: t }| Primitive.TextEditStyle.{
-					font_family: t.typography.body.font_family,
-					font_size: t.typography.body.font_size,
-					color: state.text,
-					placeholder_color: state.placeholder,
-					selection_color: state.selection,
-					caret_color: state.caret,
-				},
-			)
-			edit_a11y = { label_id, feedback_id, invalid: is_invalid, enabled: enabled_l, tooltip: tooltip_l }.Engine.Signal.map(
-				|{ label_id: lid, feedback_id: fid, invalid, enabled, tooltip }| Primitive.A11y.{
-					role: Role(TextInput),
-					description: tooltip,
-					disabled: !enabled,
-					invalid,
-					labelled_by: lid,
-					described_by: if (invalid) fid else "",
-				},
-			)
-
-			label_elem = Primitive.text(
-				label_l,
-				{
-					style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
-						|{ enabled, tokens: t }|
-							text_paint_from_preset(
-								t.typography.body,
-								if (enabled) t.field.label_text else t.text_disabled,
-								Start,
-								Wrap,
-							),
-					),
-					a11y: label_id.map(|id| Primitive.A11y.{ id }),
-				},
-			)
-			edit_mode : Primitive.TextEditMode
-			edit_mode = match props.input_mode {
-				PlainText => Plain
-				Password => Password
-			}
-			field_box = Primitive.box(
-				{
-					layout: Engine.const(
-						Primitive.Layout.{
-							dir: Stack,
-							w: Pct(100.0),
-							min_w: Px(64.0),
-							min_h: Px(32.0),
-						},
-					),
-					paint: field_box_paint,
-					input: {
-						on_hover_change: Handle(on_hover),
-					},
-				},
-				[
-					Primitive.text_edit({
-						value: value_l,
-						placeholder: props.placeholder,
-						input_mode: edit_mode,
-						multiline: Bool.False,
-						enabled: enabled_l,
-						layout: Engine.const(
-							Primitive.Layout.{
-								pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 10.0 },
-								w: Pct(100.0),
-								min_h: Px(32.0),
-							},
-						),
-						style: edit_style,
-						a11y: edit_a11y,
-						on_input: props.on_input.lift(),
-						on_focus_change: Handle(on_focus),
-					}),
-					Primitive.box(
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				a11y: outer_a11y,
+				extra_attrs: [Engine.attr("spec-kind", "text-field")],
+			},
+			[
+				FluentControls.with_system_facts_handler(
+					|facts, on_facts| text_field_view(
+						value.lift(),
 						{
-							layout: bottom_bar_layout,
-							paint: bottom_bar_paint,
+							on_input: props.on_input.lift(),
+							placeholder: props.placeholder,
+							label: props.label.lift(),
+							enabled: props.enabled.lift(),
+							input_mode: props.input_mode,
+							feedback: props.feedback.lift(),
+							tooltip: props.tooltip.lift(),
+							on_system_facts: Handle(on_facts),
 						},
-						[],
+						Bool.False,
+						facts.map(FluentTokens.derive),
 					),
+				),
+			],
+		)
+	}
+
+	## Pure-Roc Fluent 2 multiline text area (`text-field.md`) supporting `ReadOnly`
+	## and `Editable` modes, `AutoRows` / `Fixed` / `Fill` height sizing, optional
+	## header label, validation feedback, and `reference` forwarding.
+	text_area : Signal(ctx, Str), TextAreaProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	text_area = |value, props, tokens| text_area_view(value, props, Bool.True, tokens)
+
+	## Self-hosted Fluent 2 multiline text area wrapped in a single outer `prim-box` element.
+	hosted_text_area : Signal(ctx, Str), TextAreaProps(ctx) -> Elem(ctx)
+	hosted_text_area = |value, props| {
+		editable = match props.mode {
+			ReadOnly => Bool.False
+			Editable(_) => Bool.True
+		}
+		outer_layout = match props.height {
+			Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_h: Px(60.0) }
+			AutoRows | Fixed(_) => Primitive.Layout.{ dir: Column, w: Pct(100.0) }
+		}
+		outer_a11y = { label: props.label, enabled: props.enabled, feedback: props.feedback }.Engine.Signal.map(
+			|{ label: name, enabled, feedback }| Primitive.A11y.{
+				name,
+				disabled: !enabled,
+				invalid: match feedback {
+					Clear => Bool.False
+					Invalid(_) => Bool.True
+				},
+				read_only: !editable,
+			},
+		)
+		Primitive.box(
+			{
+				reference: props.reference,
+				layout: Engine.const(outer_layout),
+				a11y: outer_a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "text-area"),
+					Engine.attr("editable", if (editable) "true" else "false"),
+					Engine.attr("height", FluentControls.control_height_word(props.height)),
+					Engine.attr("rows", props.rows.to_str()),
 				],
-			)
-			feedback_elem = Engine.when(
-				is_invalid,
-				|| Primitive.text(
-					feedback_msg,
-					{
-						style: tokens_l.map(|t| text_paint_from_preset(t.typography.caption, t.field.error_text, Start, Wrap)),
-						a11y: feedback_id.map(
-							|id| Primitive.A11y.{
-								id,
-								role: Role(Status),
-								live: Polite,
+			},
+			[
+				FluentControls.with_system_facts_handler(
+					|facts, on_facts| {
+						mode = match props.mode {
+							ReadOnly => ReadOnly
+							Editable(on_input) => Editable(on_input.lift())
+						}
+						text_area_view(
+							value.lift(),
+							{
+								label: props.label.lift(),
+								rows: props.rows,
+								height: props.height,
+								enabled: props.enabled.lift(),
+								mode,
+								reference: "",
+								feedback: props.feedback.lift(),
+								on_system_facts: Handle(on_facts),
 							},
-						),
+							Bool.False,
+							facts.map(FluentTokens.derive),
+						)
 					},
 				),
-				|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
-			)
+			],
+		)
+	}
 
-			Primitive.box(
-				{
-					layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 8.0, w: Pct(100.0) }),
-					extra_attrs: system_facts_attrs(props.on_system_facts),
+	## Pure-Roc Fluent 2 standalone Segoe Fluent Icons vector glyph colored by semantic tone.
+	icon : IconProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	icon = |props, tokens| {
+		clamped_size = props.size.max(8).min(256).to_f32()
+		a11y = match props.description {
+			Decorative => Engine.const(Primitive.A11y.{})
+			Described({ label, details }) => { label, details }.Engine.Signal.map(
+				|{ label: name, details: description }| Primitive.A11y.{
+					role: Role(Image),
+					name,
+					description,
 				},
-				[label_elem, field_box, feedback_elem],
 			)
-		},
-	)
+		}
+		glyph_style = { tone: props.tone, tokens }.Engine.Signal.map(
+			|{ tone, tokens: t }| Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: clamped_size,
+				font_weight: 400,
+				color: icon_tone_color(t, tone),
+				align: Center,
+				wrap: NoWrap,
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						align: Center,
+						justify: Center,
+						w: Px(clamped_size),
+						h: Px(clamped_size),
+						shrink: 0.0,
+					},
+				),
+				a11y,
+				extra_attrs: [Engine.attr("spec-kind", "icon")].concat(props.extra_attrs),
+			},
+			[
+				Primitive.text(props.glyph.map(glyph_to_str), { style: glyph_style }),
+			],
+		)
+	}
+
+	## Self-hosted Fluent 2 standalone icon wrapped in a single outer `prim-box` element.
+	hosted_icon : IconProps(ctx) -> Elem(ctx)
+	hosted_icon = |props| {
+		clamped_size = props.size.max(8).min(256).to_f32()
+		a11y = match props.description {
+			Decorative => Engine.const(Primitive.A11y.{})
+			Described({ label, details }) => { label, details }.Engine.Signal.map(
+				|{ label: name, details: description }| Primitive.A11y.{
+					role: Role(Image),
+					name,
+					description,
+				},
+			)
+		}
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						align: Center,
+						justify: Center,
+						w: Px(clamped_size),
+						h: Px(clamped_size),
+						shrink: 0.0,
+					},
+				),
+				a11y,
+				extra_attrs: [Engine.attr("spec-kind", "icon")].concat(props.extra_attrs),
+			},
+			[
+				FluentControls.with_system_facts(
+					|facts, facts_attr| {
+						tokens = facts.map(FluentTokens.derive)
+						glyph_style = { tone: props.tone.lift(), tokens }.Engine.Signal.map(
+							|{ tone, tokens: t }| Primitive.TextPaint.{
+								font_family: "Segoe Fluent Icons",
+								font_size: clamped_size,
+								font_weight: 400,
+								color: FluentControls.icon_tone_color(t, tone),
+								align: Center,
+								wrap: NoWrap,
+							},
+						)
+						Primitive.box(
+							{
+								layout: Engine.const(
+									Primitive.Layout.{
+										dir: Stack,
+										align: Center,
+										justify: Center,
+										w: Px(clamped_size),
+										h: Px(clamped_size),
+										shrink: 0.0,
+									},
+								),
+								extra_attrs: [facts_attr],
+							},
+							[
+								Primitive.text(props.glyph.lift().map(FluentControls.glyph_to_str), { style: glyph_style }),
+							],
+						)
+					},
+				),
+			],
+		)
+	}
 
 	## Pure-Roc Fluent 2 two-state checkbox (`checkbox.md`) with 20x20 box, radius 4,
 	## 1 DIP stroke, accent check SVG path, 8 DIP gap, 32 DIP min-height, and `Role::CheckBox`.
@@ -2689,7 +2803,782 @@ FluentControls := [].{
 		} else {
 			Ignored
 		}
+
+	## Convert a Segoe Fluent Icons `Glyph` into its single-character UTF-8 string.
+	glyph_to_str : IconInternal.Glyph -> Str
+	glyph_to_str = |glyph|
+		hex_to_u32(IconInternal.glyph_code_hex(glyph))
+			.map_ok(codepoint_to_utf8)
+			?? ""
+
+	## Encode a Unicode scalar value (`0..=0x10FFFF`, excluding UTF-16 surrogates) as UTF-8.
+	codepoint_to_utf8 : U32 -> Str
+	codepoint_to_utf8 = |cp|
+		if cp == 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) {
+			""
+		} else if cp <= 0x7F {
+			Str.from_utf8([cp.to_u8_wrap()]) ?? ""
+		} else if cp <= 0x7FF {
+			b0 = (0xC0 + (cp // 64)).to_u8_wrap()
+			b1 = (0x80 + (cp % 64)).to_u8_wrap()
+			Str.from_utf8([b0, b1]) ?? ""
+		} else if cp <= 0xFFFF {
+			b0 = (0xE0 + (cp // 4096)).to_u8_wrap()
+			b1 = (0x80 + ((cp // 64) % 64)).to_u8_wrap()
+			b2 = (0x80 + (cp % 64)).to_u8_wrap()
+			Str.from_utf8([b0, b1, b2]) ?? ""
+		} else {
+			b0 = (0xF0 + (cp // 262144)).to_u8_wrap()
+			b1 = (0x80 + ((cp // 4096) % 64)).to_u8_wrap()
+			b2 = (0x80 + ((cp // 64) % 64)).to_u8_wrap()
+			b3 = (0x80 + (cp % 64)).to_u8_wrap()
+			Str.from_utf8([b0, b1, b2, b3]) ?? ""
+		}
+
+	## Encode `ControlHeight` to the wire word expected by the Win32 layout bridge (`auto`, `<dip>`, or `fill`).
+	control_height_word : ControlHeight -> Str
+	control_height_word = |height| match height {
+		AutoRows => "auto"
+		Fixed(dip) => dip.to_str()
+		Fill => "fill"
+	}
+
+	## Resolve the HC-aware foreground color for a standalone `icon` semantic tone.
+	icon_tone_color : FluentTokens.Tokens, SemanticTone -> FluentTokens.Rgba
+	icon_tone_color = |tokens, tone|
+		if tokens.high_contrast {
+			match tone {
+				Accent => tokens.accent_text
+				_ => tokens.text_primary
+			}
+		} else {
+			match tone {
+				Primary => tokens.text_primary
+				Secondary => tokens.text_secondary
+				Accent => tokens.accent_text
+				Positive => tokens.progress.positive
+				Warning => tokens.progress.warning
+				Critical => tokens.progress.critical
+			}
+		}
 }
+
+hex_to_u32 : Str -> Try(U32, [InvalidHex])
+hex_to_u32 = |raw| {
+	bytes = raw.to_utf8()
+	if bytes.is_empty() or bytes.len() > 8 {
+		return Err(InvalidHex)
+	}
+	var $acc = 0.U32
+	for byte in bytes {
+		digit =
+			if byte >= '0' and byte <= '9' {
+				(byte - '0').to_u32()
+			} else if byte >= 'A' and byte <= 'F' {
+				(byte - 'A' + 10).to_u32()
+			} else if byte >= 'a' and byte <= 'f' {
+				(byte - 'a' + 10).to_u32()
+			} else {
+				return Err(InvalidHex)
+			}
+		$acc = ($acc * 16) + digit
+	}
+	Ok($acc)
+}
+
+button_view : Signal(ctx, Str), [Press(HandlerOf(ctx, Engine.Click)), HostCopy({ text : Signal(ctx, Str), on_result : Handler(ctx) })], Signal(ctx, Bool), [Standard, WindowDefault], Signal(ctx, IconInternal.CommandIcon), FluentControls.ButtonEmphasis, Signal(ctx, Str), [NoHandler, Handle(Handler(ctx))], Bool, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+button_view = |title, action, enabled, enter_action, icon, emphasis, tooltip, on_system_facts, emit_spec_root, tokens| Engine.state(
+	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+	|local| {
+		title_l = title.lift()
+		enabled_l = enabled.lift()
+		icon_l = icon.lift()
+		tooltip_l = tooltip.lift()
+		tokens_l = tokens.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered, pressed: if (hovered) s.pressed else Bool.False })
+		on_focus = local.set_value(|s, focused| { ..s, focused, pressed: if (focused) s.pressed else Bool.False })
+		on_down = local.set_value(
+			|s, ev| match ev {
+				Ok(ptr) if ptr.button == 0 => { ..s, pressed: Bool.True }
+				_ => s
+			},
+		)
+		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+		glyph_text = icon_l.map(
+			|ic| match ic {
+				IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+				_ => ""
+			},
+		)
+		has_glyph = glyph_text.map(|s| !s.is_empty())
+		has_title = title_l.map(|s| !s.is_empty())
+
+		visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
+		paint = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				is_default_std = emphasis == Standard and enter_action == WindowDefault and en
+				border_color = if s.focused {
+					Color(t.focus_outer)
+				} else if t.high_contrast {
+					Color(state.border)
+				} else if is_default_std {
+					Color(t.accent_fill)
+				} else if state.border.a > 0 {
+					Color(state.border)
+				} else {
+					NoBorder
+				}
+				border_width = Uniform(if (s.focused) 2.0 else 1.0)
+				Primitive.Paint.{
+					fill: if (state.fill.a > 0) Color(state.fill) else NoFill,
+					border_color,
+					border_width,
+					radius: 4.0,
+					clip: Bool.True,
+					cursor: if (en) Pointer else Default,
+					transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+				}
+			},
+		)
+		elev_layout = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				show_elev = !t.high_contrast and !s.focused and state.bottom_border != state.border and state.bottom_border.a > 0
+				if !show_elev {
+					Primitive.Layout.{ pos: Absolute, h: Px(0.0) }
+				} else if t.dark and emphasis == Standard {
+					Primitive.Layout.{
+						pos: Absolute,
+						inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), left: Px(0.0) },
+						h: Px(1.0),
+					}
+				} else {
+					Primitive.Layout.{
+						pos: Absolute,
+						inset: Primitive.Insets.{ right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
+						h: Px(1.0),
+					}
+				}
+			},
+		)
+		elev_paint = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				show_elev = !t.high_contrast and !s.focused and state.bottom_border != state.border and state.bottom_border.a > 0
+				Primitive.Paint.{
+					fill: if (show_elev) Color(state.bottom_border) else NoFill,
+				}
+			},
+		)
+		layout = { has_glyph, has_title }.Engine.Signal.map(
+			|{ has_glyph: g, has_title: t }|
+				if g and !t {
+					Primitive.Layout.{
+						dir: Row,
+						gap: 0.0,
+						pad: Primitive.Edges.{ top: 7.0, right: 7.0, bottom: 7.0, left: 7.0 },
+						align: Center,
+						justify: Center,
+						min_w: Px(32.0),
+						min_h: Px(32.0),
+					}
+				} else {
+					Primitive.Layout.{
+						dir: Row,
+						gap: if (g and t) 8.0 else 0.0,
+						pad: Primitive.Edges.{ top: 5.0, right: 11.0, bottom: 6.0, left: 11.0 },
+						align: Center,
+						justify: Center,
+						min_h: Px(32.0),
+					}
+				},
+		)
+		text_style = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				text_paint_from_preset(t.typography.body, state.text, Center, Ellipsis)
+			},
+		)
+		icon_style = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				Primitive.TextPaint.{
+					font_family: "Segoe Fluent Icons",
+					font_size: 16.0,
+					font_weight: 400,
+					color: state.text,
+					align: Center,
+					wrap: NoWrap,
+				}
+			},
+		)
+		a11y = { title: title_l, enabled: enabled_l, tooltip: tooltip_l }.Engine.Signal.map(
+			|{ title: name, enabled: en, tooltip: desc }| Primitive.A11y.{
+				role: Role(Button),
+				name: if (name.is_empty()) desc else name,
+				description: desc,
+				disabled: !en,
+				actions: if (en) [Click, Focus] else [],
+			},
+		)
+		(click_binding, action_attrs) = match action {
+			Press(on_press) => (OnClick(on_press.lift()), [])
+			HostCopy({ text, on_result }) => (
+				OnClickRaw(local.set_value(|s, _| s)),
+				[
+					Engine.attr_s("host-copy", text.lift()),
+					Engine.on("host-copy-result", on_result.lift()),
+				],
+			)
+		}
+		spec_root_attrs = if emit_spec_root {
+			default_attrs = if (enter_action == WindowDefault) [Engine.attr("window-default", "true")] else []
+			[Engine.attr("spec-kind", "button")].concat(default_attrs)
+		} else {
+			[]
+		}
+		asset_icon_attr = Engine.attr_presence(
+			"command-icon",
+			icon_l.map(
+				|ic| match ic {
+					IconAsset(path) if !path.is_empty() => Present(path)
+					_ => Absent
+				},
+			),
+		)
+		icon_elem = Engine.when(
+			has_glyph,
+			|| Primitive.text(glyph_text, { layout: Engine.const(Primitive.Layout.{ shrink: 0.0 }), style: icon_style }),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		label_elem = Engine.when(
+			has_title,
+			|| Primitive.text(title_l, { style: text_style }),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		elev_elem = Primitive.box({ layout: elev_layout, paint: elev_paint }, [])
+
+		Primitive.box(
+			{
+				layout,
+				paint,
+				a11y,
+				input: {
+					focusable: enabled_l,
+					capture_pointer: CaptureOnPress,
+					on_click: click_binding,
+					on_hover_change: Handle(on_hover),
+					on_focus_change: Handle(on_focus),
+					on_pointer_down: Handle(on_down),
+					on_pointer_up: Handle(on_up),
+				},
+				extra_attrs: spec_root_attrs
+					.append(asset_icon_attr)
+					.concat(action_attrs)
+					.concat(system_facts_attrs(on_system_facts)),
+			},
+			[icon_elem, label_elem, elev_elem],
+		)
+	},
+)
+
+text_field_view : Signal(ctx, Str), FluentControls.TextFieldProps(ctx), Bool, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
+	{ hovered: Bool.False, focused: Bool.False, clear_hovered: Bool.False, clear_pressed: Bool.False },
+	|local| {
+		value_l = value.lift()
+		label_l = props.label.lift()
+		enabled_l = props.enabled.lift()
+		feedback_l = props.feedback.lift()
+		tooltip_l = props.tooltip.lift()
+		tokens_l = tokens.lift()
+		on_input_l = props.on_input.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered })
+		on_focus = local.set_value(|s, focused| { ..s, focused })
+		on_clear_hover = local.set_value(|s, clear_hovered| { ..s, clear_hovered, clear_pressed: if (clear_hovered) s.clear_pressed else Bool.False })
+		on_clear_down = local.set_value(
+			|s, ev| match ev {
+				Ok(ptr) if ptr.button == 0 => { ..s, clear_pressed: Bool.True }
+				_ => s
+			},
+		)
+		on_clear_up = local.set_value(|s, _| { ..s, clear_pressed: Bool.False })
+		on_clear_raw = on_input_l.from_payload_by(
+			{ value: value_l, enabled: enabled_l }.Engine.Signal,
+			|{ value: current, enabled }, _| if (enabled) "" else current,
+		)
+
+		has_label = label_l.map(|l| !l.is_empty())
+		label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "label"))
+		feedback_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "feedback"))
+		is_invalid = feedback_l.map(
+			|f| match f {
+				Clear => Bool.False
+				Invalid(_) => Bool.True
+			},
+		)
+		feedback_msg = feedback_l.map(
+			|f| match f {
+				Clear => ""
+				Invalid(msg) => msg
+			},
+		)
+
+		field_state = { local: local.signal(), enabled: enabled_l, invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled, invalid, tokens: t }| field_state_tokens(t, enabled, s.hovered, s.focused, invalid),
+		)
+		field_box_paint = { local: local.signal(), invalid: is_invalid, state: field_state, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, invalid, state, tokens: t }| {
+				bw = if (t.high_contrast and (s.focused or invalid)) 2.0 else 1.0
+				Primitive.Paint.{
+					fill: Color(state.fill),
+					border_color: Color(state.border),
+					border_width: Uniform(bw),
+					radius: 4.0,
+					clip: Bool.True,
+				}
+			},
+		)
+		bottom_bar_layout = { local: local.signal(), invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, invalid, tokens: t }| Primitive.Layout.{
+				pos: Absolute,
+				inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
+				h: Px(if (t.high_contrast) 0.0 else if (s.focused or invalid) 2.0 else 1.0),
+			},
+		)
+		bottom_bar_paint = field_state.map(|state| Primitive.Paint.{ fill: Color(state.bottom_border) })
+		edit_style = { state: field_state, tokens: tokens_l }.Engine.Signal.map(
+			|{ state, tokens: t }| Primitive.TextEditStyle.{
+				font_family: t.typography.body.font_family,
+				font_size: t.typography.body.font_size,
+				color: state.text,
+				placeholder_color: state.placeholder,
+				selection_color: state.selection,
+				caret_color: state.caret,
+			},
+		)
+		edit_a11y = { label: label_l, label_id, feedback_id, invalid: is_invalid, enabled: enabled_l, tooltip: tooltip_l }.Engine.Signal.map(
+			|{ label: name, label_id: lid, feedback_id: fid, invalid, enabled, tooltip }| Primitive.A11y.{
+				role: Role(TextInput),
+				name,
+				description: tooltip,
+				disabled: !enabled,
+				invalid,
+				labelled_by: if (name.is_empty()) "" else lid,
+				described_by: if (invalid) fid else "",
+			},
+		)
+		root_a11y = if emit_spec_root {
+			{ label: label_l, enabled: enabled_l, invalid: is_invalid }.Engine.Signal.map(
+				|{ label: name, enabled, invalid }| Primitive.A11y.{
+					name,
+					disabled: !enabled,
+					invalid,
+				},
+			)
+		} else {
+			Engine.const(Primitive.A11y.{})
+		}
+
+		show_clear = { value: value_l, local: local.signal(), enabled: enabled_l }.Engine.Signal.map(
+			|{ value: v, local: s, enabled }| props.input_mode == PlainText and enabled and s.focused and !v.is_empty(),
+		)
+		clear_visual_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled, tokens: t }| {
+				st = variant_state_tokens(t.inline_button, FluentControls.control_visual_state(enabled, s.clear_hovered, s.clear_pressed))
+				Primitive.Paint.{
+					fill: if (st.fill.a > 0) Color(st.fill) else NoFill,
+					radius: 4.0,
+				}
+			},
+		)
+		clear_icon_style = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled, tokens: t }| {
+				st = variant_state_tokens(t.inline_button, FluentControls.control_visual_state(enabled, s.clear_hovered, s.clear_pressed))
+				Primitive.TextPaint.{
+					font_family: "Segoe Fluent Icons",
+					font_size: 12.0,
+					font_weight: 400,
+					color: st.text,
+					align: Center,
+					wrap: NoWrap,
+				}
+			},
+		)
+		clear_btn = Engine.when(
+			show_clear,
+			|| Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Stack,
+							align: Center,
+							justify: Center,
+							pad: Primitive.Edges.{ top: 3.0, right: 3.0, bottom: 3.0, left: 0.0 },
+							w: Px(31.0),
+							h: Px(30.0),
+							shrink: 0.0,
+						},
+					),
+					paint: Engine.const(Primitive.Paint.{ cursor: Default }),
+					input: {
+						focusable: Engine.const(Bool.False),
+						capture_pointer: CaptureOnPress,
+						on_click: OnClickRaw(on_clear_raw),
+						on_hover_change: Handle(on_clear_hover),
+						on_pointer_down: Handle(on_clear_down),
+						on_pointer_up: Handle(on_clear_up),
+					},
+				},
+				[
+					Primitive.box(
+						{
+							layout: Engine.const(
+								Primitive.Layout.{
+									dir: Stack,
+									align: Center,
+									justify: Center,
+									w: Px(28.0),
+									h: Px(24.0),
+									shrink: 0.0,
+								},
+							),
+							paint: clear_visual_paint,
+						},
+						[Primitive.text(Engine.const("\u(E894)"), { style: clear_icon_style })],
+					),
+				],
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+
+		label_elem = Engine.when(
+			has_label,
+			|| Primitive.text(
+				label_l,
+				{
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 8.0, left: 0.0 } }),
+					style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+						|{ enabled, tokens: t }|
+							text_paint_from_preset(
+								t.typography.body,
+								if (enabled) t.field.label_text else t.text_disabled,
+								Start,
+								Wrap,
+							),
+					),
+					a11y: label_id.map(|id| Primitive.A11y.{ id }),
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		edit_mode : Primitive.TextEditMode
+		edit_mode = match props.input_mode {
+			PlainText => Plain
+			Password => Password
+		}
+		field_box = Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						w: Pct(100.0),
+						min_w: Px(64.0),
+						h: Px(32.0),
+						min_h: Px(32.0),
+					},
+				),
+				paint: field_box_paint,
+				input: {
+					on_hover_change: Handle(on_hover),
+				},
+			},
+			[
+				Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								dir: Row,
+								align: Center,
+								w: Pct(100.0),
+								h: Pct(100.0),
+							},
+						),
+					},
+					[
+						Primitive.text_edit({
+							value: value_l,
+							placeholder: props.placeholder,
+							input_mode: edit_mode,
+							multiline: Bool.False,
+							enabled: enabled_l,
+							layout: Engine.const(
+								Primitive.Layout.{
+									pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 10.0 },
+									grow: 1.0,
+									shrink: 1.0,
+									min_h: Px(30.0),
+								},
+							),
+							style: edit_style,
+							a11y: edit_a11y,
+							on_input: on_input_l,
+							on_focus_change: Handle(on_focus),
+						}),
+						clear_btn,
+					],
+				),
+				Primitive.box(
+					{
+						layout: bottom_bar_layout,
+						paint: bottom_bar_paint,
+					},
+					[],
+				),
+			],
+		)
+		feedback_elem = Engine.when(
+			is_invalid,
+			|| Primitive.text(
+				feedback_msg,
+				{
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }),
+					style: tokens_l.map(|t| text_paint_from_preset(t.typography.caption, t.field.error_text, Start, Wrap)),
+					a11y: feedback_id.map(
+						|id| Primitive.A11y.{
+							id,
+							role: Role(Status),
+							live: Polite,
+						},
+					),
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+
+		spec_attrs = if (emit_spec_root) [Engine.attr("spec-kind", "text-field")] else []
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				a11y: root_a11y,
+				extra_attrs: spec_attrs.concat(system_facts_attrs(props.on_system_facts)),
+			},
+			[label_elem, field_box, feedback_elem],
+		)
+	},
+)
+
+text_area_view : Signal(ctx, Str), FluentControls.TextAreaProps(ctx), Bool, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+text_area_view = |value, props, emit_spec_root, tokens| Engine.state(
+	{ hovered: Bool.False, focused: Bool.False },
+	|local| {
+		value_l = value.lift()
+		label_l = props.label.lift()
+		enabled_l = props.enabled.lift()
+		feedback_l = props.feedback.lift()
+		tokens_l = tokens.lift()
+
+		editable = match props.mode {
+			ReadOnly => Bool.False
+			Editable(_) => Bool.True
+		}
+		on_input_l = match props.mode {
+			ReadOnly => local.set_value(|s, _| s)
+			Editable(handler) => handler.lift()
+		}
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered })
+		on_focus = local.set_value(|s, focused| { ..s, focused })
+
+		has_label = label_l.map(|l| !l.is_empty())
+		label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "area-label"))
+		feedback_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "area-feedback"))
+		is_invalid = feedback_l.map(
+			|f| match f {
+				Clear => Bool.False
+				Invalid(_) => Bool.True
+			},
+		)
+		feedback_msg = feedback_l.map(
+			|f| match f {
+				Clear => ""
+				Invalid(msg) => msg
+			},
+		)
+
+		field_state = { local: local.signal(), enabled: enabled_l, invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled, invalid, tokens: t }| field_state_tokens(t, enabled, s.hovered, s.focused, invalid),
+		)
+		field_box_paint = { local: local.signal(), invalid: is_invalid, state: field_state, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, invalid, state, tokens: t }| {
+				bw = if (t.high_contrast and (s.focused or invalid)) 2.0 else 1.0
+				Primitive.Paint.{
+					fill: Color(state.fill),
+					border_color: Color(state.border),
+					border_width: Uniform(bw),
+					radius: 4.0,
+					clip: Bool.True,
+				}
+			},
+		)
+		bottom_bar_layout = { local: local.signal(), invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, invalid, tokens: t }| Primitive.Layout.{
+				pos: Absolute,
+				inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
+				h: Px(if (t.high_contrast) 0.0 else if (s.focused or invalid) 2.0 else 1.0),
+			},
+		)
+		bottom_bar_paint = field_state.map(|state| Primitive.Paint.{ fill: Color(state.bottom_border) })
+		edit_style = { state: field_state, tokens: tokens_l }.Engine.Signal.map(
+			|{ state, tokens: t }| Primitive.TextEditStyle.{
+				font_family: t.typography.body.font_family,
+				font_size: t.typography.body.font_size,
+				color: state.text,
+				placeholder_color: state.placeholder,
+				selection_color: state.selection,
+				caret_color: state.caret,
+			},
+		)
+		edit_a11y = { label: label_l, label_id, feedback_id, invalid: is_invalid, enabled: enabled_l }.Engine.Signal.map(
+			|{ label: name, label_id: lid, feedback_id: fid, invalid, enabled }| Primitive.A11y.{
+				role: Role(TextInput),
+				name,
+				disabled: !enabled,
+				invalid,
+				read_only: !editable,
+				labelled_by: if (name.is_empty()) "" else lid,
+				described_by: if (invalid) fid else "",
+			},
+		)
+		root_a11y = if emit_spec_root {
+			{ label: label_l, enabled: enabled_l, invalid: is_invalid }.Engine.Signal.map(
+				|{ label: name, enabled, invalid }| Primitive.A11y.{
+					name,
+					disabled: !enabled,
+					invalid,
+					read_only: !editable,
+				},
+			)
+		} else {
+			Engine.const(Primitive.A11y.{})
+		}
+
+		auto_min_h = (props.rows.max(1).to_f32() * 20.0) + 14.0
+		(outer_layout, box_layout, edit_layout) = match props.height {
+			AutoRows => (
+				Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), min_h: Px(auto_min_h) },
+				Primitive.Layout.{ pad: Primitive.Edges.{ top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 }, w: Pct(100.0), min_h: Px(auto_min_h) },
+			)
+			Fixed(h) => {
+				fixed_h = h.max(1).to_f32()
+				(
+					Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+					Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), h: Px(fixed_h) },
+					Primitive.Layout.{ pad: Primitive.Edges.{ top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 }, w: Pct(100.0), h: Pct(100.0) },
+				)
+			}
+			Fill => (
+				Primitive.Layout.{ dir: Column, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_h: Px(60.0) },
+				Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), grow: 1.0, min_h: Px(60.0) },
+				Primitive.Layout.{ pad: Primitive.Edges.{ top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 }, w: Pct(100.0), h: Pct(100.0), min_h: Px(60.0) },
+			)
+		}
+
+		label_elem = Engine.when(
+			has_label,
+			|| Primitive.text(
+				label_l,
+				{
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 8.0, left: 0.0 } }),
+					style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+						|{ enabled, tokens: t }|
+							text_paint_from_preset(
+								t.typography.body,
+								if (enabled) t.field.label_text else t.text_disabled,
+								Start,
+								Wrap,
+							),
+					),
+					a11y: label_id.map(|id| Primitive.A11y.{ id }),
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		field_box = Primitive.box(
+			{
+				layout: Engine.const(box_layout),
+				paint: field_box_paint,
+				input: {
+					on_hover_change: Handle(on_hover),
+				},
+			},
+			[
+				Primitive.text_edit({
+					value: value_l,
+					input_mode: Plain,
+					multiline: Bool.True,
+					read_only: !editable,
+					enabled: enabled_l,
+					layout: Engine.const(edit_layout),
+					style: edit_style,
+					a11y: edit_a11y,
+					on_input: on_input_l,
+					on_focus_change: Handle(on_focus),
+				}),
+				Primitive.box(
+					{
+						layout: bottom_bar_layout,
+						paint: bottom_bar_paint,
+					},
+					[],
+				),
+			],
+		)
+		feedback_elem = Engine.when(
+			is_invalid,
+			|| Primitive.text(
+				feedback_msg,
+				{
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }),
+					style: tokens_l.map(|t| text_paint_from_preset(t.typography.caption, t.field.error_text, Start, Wrap)),
+					a11y: feedback_id.map(
+						|id| Primitive.A11y.{
+							id,
+							role: Role(Status),
+							live: Polite,
+						},
+					),
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+
+		spec_attrs = if emit_spec_root {
+			[
+				Engine.attr("spec-kind", "text-area"),
+				Engine.attr("editable", if (editable) "true" else "false"),
+				Engine.attr("height", FluentControls.control_height_word(props.height)),
+				Engine.attr("rows", props.rows.to_str()),
+			]
+		} else {
+			[]
+		}
+		Primitive.box(
+			{
+				reference: if (emit_spec_root) props.reference else "",
+				layout: Engine.const(outer_layout),
+				a11y: root_a11y,
+				extra_attrs: spec_attrs.concat(system_facts_attrs(props.on_system_facts)),
+			},
+			[label_elem, field_box, feedback_elem],
+		)
+	},
+)
 
 system_facts_attrs : [NoHandler, Handle(Handler(ctx))] -> List(Attr(Engine.In(ctx, local)))
 system_facts_attrs = |binding| match binding {
@@ -3516,8 +4405,44 @@ expect {
 							),
 							FluentControls.divider({}, tokens),
 							FluentControls.divider({ orientation: Vertical }, tokens),
-							FluentControls.button(Engine.const("Save"), { on_press, emphasis: Accent }, tokens),
+							FluentControls.button(Engine.const("Save"), { on_press, emphasis: Accent, enter_action: WindowDefault, icon: Engine.const(IconGlyph(Save)) }, tokens),
 							FluentControls.button(Engine.const("Cancel"), { on_press, emphasis: Subtle }, tokens),
+							FluentControls.copy_button(
+								Engine.const("Copy"),
+								{ text: local.signal().map(|s| s.text), on_result: on_input, icon: Engine.const(IconGlyph(Copy)) },
+								tokens,
+							),
+							FluentControls.text_area(
+								local.signal().map(|s| s.text),
+								{
+									label: Engine.const("Notes"),
+									rows: 4,
+									height: AutoRows,
+									mode: Editable(on_input),
+									reference: "notes-area",
+								},
+								tokens,
+							),
+							FluentControls.text_area(
+								local.signal().map(|s| s.text),
+								{
+									label: Engine.const("Preview"),
+									height: Fill,
+									mode: ReadOnly,
+									feedback: Engine.const(Invalid("Check text")),
+								},
+								tokens,
+							),
+							FluentControls.icon({ glyph: Engine.const(Settings) }, tokens),
+							FluentControls.icon(
+								{
+									glyph: Engine.const(Warning),
+									size: 24,
+									tone: Engine.const(Warning),
+									description: Described({ label: Engine.const("Warning"), details: Engine.const("Disk low") }),
+								},
+								tokens,
+							),
 							FluentControls.link(Engine.const("Learn more"), { on_press: on_press }, tokens),
 						],
 					)
@@ -3526,4 +4451,37 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+## Wave 2B pure helpers convert Segoe Fluent glyphs to UTF-8, encode ControlHeight, and resolve HC-aware icon tones.
+expect {
+	aquatic = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x20, 0x20, 0x20),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
+		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
+		button: SystemFacts.rgb(0x20, 0x20, 0x20),
+		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	}
+	light = FluentTokens.default_light
+	hc = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(aquatic) })
+	FluentControls.glyph_to_str(Add) == "\u(E710)"
+		and FluentControls.glyph_to_str(Close) == "\u(E711)"
+		and FluentControls.glyph_to_str(Refresh) == "\u(E72C)"
+		and FluentControls.glyph_to_str(Codepoint(0xE894)) == "\u(E894)"
+		and FluentControls.codepoint_to_utf8(0x41) == "A"
+		and FluentControls.codepoint_to_utf8(0x00E9) == "\u(00E9)"
+		and FluentControls.codepoint_to_utf8(0x1F600) == "\u(1F600)"
+		and FluentControls.codepoint_to_utf8(0xD800) == ""
+		and FluentControls.codepoint_to_utf8(0x110000) == ""
+		and [AutoRows, Fixed(120), Fill].map(FluentControls.control_height_word) == ["auto", "120", "fill"]
+		and FluentControls.icon_tone_color(light, Primary) == light.text_primary
+		and FluentControls.icon_tone_color(light, Secondary) == light.text_secondary
+		and FluentControls.icon_tone_color(light, Accent) == light.accent_text
+		and FluentControls.icon_tone_color(light, Critical) == light.progress.critical
+		and FluentControls.icon_tone_color(hc, Primary) == aquatic.window_text
+		and FluentControls.icon_tone_color(hc, Critical) == aquatic.window_text
+		and FluentControls.icon_tone_color(hc, Accent) == aquatic.hotlight
 }

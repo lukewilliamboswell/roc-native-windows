@@ -484,15 +484,23 @@ Ui := [].{
 
 	## Render a crisp vector glyph tinted with the palette's semantic tone.
 	icon : IconProps(ctx) -> Elem(ctx)
-	icon = |props| Engine.element(
-		"ui-icon",
-		[
-			Engine.attr_s("glyph", props.glyph.map(IconInternal.glyph_code_hex)),
-			Engine.attr("size", props.size.to_str()),
-			Engine.attr_s("tone", props.tone.map(semantic_tone_word)),
-		].concat(graphic_attributes(props.description)),
-		[],
-	)
+	icon = |props| FluentControls.hosted_icon({
+		glyph: props.glyph,
+		size: props.size,
+		tone: props.tone,
+		description: match props.description {
+			Decorative => Decorative
+			Described(desc) => Described({
+				label: desc.label,
+				details: desc.details.map(
+					|d| match d {
+						NoDetails => ""
+						Details(detail_text) => detail_text
+					},
+				),
+			})
+		},
+	})
 
 	## A button's action and enabled state.
 	ButtonProps(ctx) := {
@@ -508,19 +516,17 @@ Ui := [].{
 	## primary action; Subtle draws a quiet borderless action; contrast themes
 	## draw it natively.
 	button : Signal(ctx, Str), ButtonProps(ctx) -> Elem(ctx)
-	button = |title, props|
-		Engine.element(
-			"ui-button",
-			[
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.attr("window-default", bool_word(props.enter_action == WindowDefault)),
-				Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
-				Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
-				Engine.attr_s("tooltip", props.tooltip),
-				Engine.on_click(props.on_press),
-			],
-			[Engine.text_s(title)],
-		)
+	button = |title, props| FluentControls.hosted_button(
+		title,
+		{
+			on_press: props.on_press,
+			enabled: props.enabled,
+			enter_action: props.enter_action,
+			icon: props.icon,
+			emphasis: props.emphasis,
+			tooltip: props.tooltip,
+		},
+	)
 
 	CopyResult : [Copied, Unavailable, InvalidText, TooLarge]
 
@@ -536,29 +542,28 @@ Ui := [].{
 	## A native command that copies the currently committed plain text once.
 	## The result reports busy, invalid text, or output over 64 KiB in UTF-16.
 	copy_button : Signal(ctx, Str), CopyButtonProps(ctx) -> Elem(ctx)
-	copy_button = |title, props| Engine.element(
-		"ui-button",
-		[
-			Engine.attr_s("enabled", props.enabled.map(bool_word)),
-			Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
-			Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
-			Engine.attr_s("tooltip", props.tooltip),
-			Engine.attr_s("host-copy", props.text),
-			Engine.on(
-				"host-copy-result",
-				props.on_result.from_payload_by(
-					Engine.const({}),
-					|_, report| match report {
-						"copied" => Copied
-						"invalid" => InvalidText
-						"too-large" => TooLarge
-						_ => Unavailable
-					},
-				),
-			),
-		],
-		[Engine.text_s(title)],
-	)
+	copy_button = |title, props| {
+		on_result = props.on_result.from_payload_by(
+			Engine.const({}),
+			|_, report| match report {
+				"copied" => Copied
+				"invalid" => InvalidText
+				"too-large" => TooLarge
+				_ => Unavailable
+			},
+		)
+		FluentControls.hosted_copy_button(
+			title,
+			{
+				text: props.text,
+				on_result,
+				enabled: props.enabled,
+				icon: props.icon,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+			},
+		)
+	}
 
 	## The accessible name of a toolbar.
 	ToolbarProps(ctx) := { label : Signal(ctx, Str) }
@@ -620,21 +625,18 @@ Ui := [].{
 
 	## A single-line editable text field.
 	text_field : Signal(ctx, Str), TextFieldProps(ctx) -> Elem(ctx)
-	text_field = |value, props|
-		Engine.element(
-			"ui-text-field",
-			[
-				Engine.attr_s("value", value),
-				Engine.attr("placeholder", props.placeholder),
-				Engine.attr_s("label", props.label),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.attr("input-mode", input_mode_word(props.input_mode)),
-				Engine.attr_s("feedback", props.feedback.map(feedback_text)),
-				Engine.attr_s("tooltip", props.tooltip),
-				Engine.on("input", props.on_input),
-			],
-			[],
-		)
+	text_field = |value, props| FluentControls.hosted_text_field(
+		value,
+		{
+			on_input: props.on_input,
+			placeholder: props.placeholder,
+			label: props.label,
+			enabled: props.enabled,
+			input_mode: props.input_mode,
+			feedback: props.feedback.map(fluent_feedback),
+			tooltip: props.tooltip,
+		},
+	)
 
 	## A read-only preview or an editor that sends its entire LF-delimited draft.
 	TextAreaProps(ctx) := {
@@ -649,22 +651,18 @@ Ui := [].{
 
 	## A wrapped, selectable multiline edit control. Set a reference to request ApplyValue.
 	text_area : Signal(ctx, Str), TextAreaProps(ctx) -> Elem(ctx)
-	text_area = |value, props| {
-		base = [
-			Engine.prop_s(Engine.Prop.value, value),
-			Engine.attr_s("label", props.label),
-			Engine.attr("rows", props.rows.to_str()),
-			Engine.attr("height", control_height_word(props.height)),
-			Engine.attr_s("enabled", props.enabled.map(bool_word)),
-			Engine.attr_s("feedback", props.feedback.map(feedback_text)),
-			Engine.ref(props.reference),
-		]
-		attrs = match props.mode {
-			ReadOnly => base
-			Editable(on_input) => base.append(Engine.attr("editable", "true")).append(Engine.on("input", on_input))
-		}
-		Engine.element("textarea", attrs, [])
-	}
+	text_area = |value, props| FluentControls.hosted_text_area(
+		value,
+		{
+			label: props.label,
+			rows: props.rows,
+			height: props.height,
+			enabled: props.enabled,
+			mode: props.mode,
+			reference: props.reference,
+			feedback: props.feedback.map(fluent_feedback),
+		},
+	)
 
 	## A checkbox sends its new checked state as a Bool.
 	CheckboxProps(ctx) := {
@@ -2494,6 +2492,12 @@ grid_paste_from_payload = |payload| match payload.split_on("\u(0000)") {
 		Ok({ first_row: row, columns: columns.take_first(actual_width), rows: values })
 	}
 	_ => Err(Malformed)
+}
+
+fluent_feedback : Ui.Feedback -> FluentControls.Feedback
+fluent_feedback = |feedback| match feedback {
+	Clear => Clear
+	Invalid(message) => Invalid(message)
 }
 
 fluent_progress : Ui.Progress -> FluentControls.Progress

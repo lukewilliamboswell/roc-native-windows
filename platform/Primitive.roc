@@ -143,7 +143,7 @@ Primitive := [].{
 	TextEditMode : [Plain, Password]
 
 	## Accessibility role (`a11y-role`).
-	Role : [Status, Button, Link, CheckBox, Radio, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Label, Generic]
+	Role : [Status, Button, Link, CheckBox, Radio, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Label, Generic, Image]
 
 	## Live-region announcement politeness (`a11y-live`).
 	Live : [Off, Polite, Assertive]
@@ -371,6 +371,7 @@ Primitive := [].{
 		placeholder : Str ?? "",
 		input_mode : TextEditMode ?? Plain,
 		multiline : Bool ?? Bool.False,
+		read_only : Bool ?? Bool.False,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		layout : Signal(ctx, Layout) ?? Engine.const({}),
 		style : Signal(ctx, TextEditStyle) ?? Engine.const({}),
@@ -379,12 +380,19 @@ Primitive := [].{
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
 		reference : Str ?? "",
+		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
 	## Emit a `prim-text-edit` native text-editing surface.
 	text_edit : TextEditProps(ctx) -> Elem(ctx)
 	text_edit = |props| {
 		ref_attr = if (props.reference.is_empty()) [] else [Engine.ref(props.reference)]
+		read_only_attr = if (props.read_only) [Engine.attr("edit-read-only", "true")] else []
+		effective_a11y = if props.read_only {
+			props.a11y.map(|a| { ..a, read_only: Bool.True })
+		} else {
+			props.a11y
+		}
 		focus_listener = match props.on_focus_change {
 			NoHandler => []
 			Handle(handler) => [Engine.on("focus-change", handler.from_payload_by(Engine.const({}), |_, payload| payload == "true"))]
@@ -395,6 +403,7 @@ Primitive := [].{
 		}
 		attrs =
 			ref_attr
+				.concat(read_only_attr)
 				.concat([
 					Engine.attr_s("value", props.value),
 					Engine.attr("placeholder", props.placeholder),
@@ -412,7 +421,8 @@ Primitive := [].{
 				.concat(focus_listener)
 				.concat(key_listener)
 				.concat(layout_attrs(props.layout))
-				.concat(a11y_attrs(props.a11y))
+				.concat(a11y_attrs(effective_a11y))
+				.concat(props.extra_attrs)
 		Engine.element("prim-text-edit", attrs, [])
 	}
 
@@ -548,6 +558,7 @@ Primitive := [].{
 		Disclosure => "disclosure"
 		Label => "label"
 		Generic => "generic"
+		Image => "image"
 	}
 
 	encode_live : Live -> Str
@@ -990,7 +1001,7 @@ expect {
 		{ x: 0.0, y: 0.5, w: 0.4, h: 0.5, r: 2.0, color: SystemFacts.rgb(0, 103, 192) },
 		{ x: 0.5, y: 0.25, w: 0.4, h: 0.75, r: 2.0, color: SystemFacts.rgba(255, 255, 255, 128) },
 	])
-	roles = [Status, Button, Link, CheckBox, Radio, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Label, Generic].map(Primitive.encode_role)
+	roles = [Status, Button, Link, CheckBox, Radio, Slider, TextInput, Group, Region, Heading, Progress, Disclosure, Label, Generic, Image].map(Primitive.encode_role)
 	actions = Primitive.encode_a11y_actions([Click, Focus, SetValue, Increment, Decrement])
 	axes = [Y, X, Both].map(Primitive.encode_scroll_axis)
 	captures = [NoCapture, CaptureOnPress].map(Primitive.encode_capture)
@@ -998,7 +1009,7 @@ expect {
 		and cursors == ["default", "pointer", "text", "ew-resize", "ns-resize"]
 		and transitions == "fill:120:ease-out,scale:100:ease-out"
 		and bars == "0,0.5,0.4,0.5,2,#0067C0FF;0.5,0.25,0.4,0.75,2,#FFFFFF80"
-		and roles == ["status", "button", "link", "checkbox", "radio", "slider", "text-input", "group", "region", "heading", "progress", "disclosure", "label", "generic"]
+		and roles == ["status", "button", "link", "checkbox", "radio", "slider", "text-input", "group", "region", "heading", "progress", "disclosure", "label", "generic", "image"]
 		and actions == "click,focus,set-value,increment,decrement"
 		and axes == ["y", "x", "both"]
 		and captures == ["none", "on-press"]
@@ -1087,6 +1098,7 @@ expect {
 							Primitive.text(Engine.const("Hello"), { style: Engine.const({ font_size: 16.0, font_weight: 600 }) }),
 							Primitive.shape({ shape: Engine.const({ kind: Path("M0 0 L10 10 Z"), fill: Color(SystemFacts.rgb(0, 103, 192)) }) }),
 							Primitive.text_edit({ value: local.signal(), placeholder: "Type...", on_input, on_focus_change: Handle(on_focus), on_key_down: Handle(on_key) }),
+							Primitive.text_edit({ value: local.signal(), multiline: Bool.True, read_only: Bool.True, on_input }),
 							Primitive.scroll({ axis: Y, on_scroll: Handle(on_scroll) }, [Primitive.text(Engine.const("Scrollable"), {})]),
 						],
 					)
