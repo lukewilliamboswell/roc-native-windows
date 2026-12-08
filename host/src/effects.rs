@@ -777,7 +777,7 @@ impl Effects {
         Ok(Self {
             started: Instant::now(),
             declarations,
-            http_policy: http_policy::Policy::load()?,
+            http_policy: http_policy::load()?,
             send,
             complete,
             completed,

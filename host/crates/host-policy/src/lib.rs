@@ -5,3 +5,5 @@
 //! contexts may call which effects. It is a pure core: it has no Win32, starts
 //! no thread, reads no clock and owns no global. Reading registrations from
 //! Roc is its shell, in the host crate.
+
+pub mod http;
