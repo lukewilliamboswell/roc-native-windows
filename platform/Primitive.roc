@@ -67,11 +67,14 @@ Primitive := [].{
 	## Transition easing curve.
 	Ease : [Linear, EaseIn, EaseOut, EaseInOut]
 
-	## Property animation transition (`<prop>:<ms>:<ease>`).
+	## Property animation transition (`<prop>:<ms>:<ease>[:loop]`). `Loop`
+	## (`transform` only) repeats forever from the identity transform to the
+	## node's `transform`, so `rotate_deg: 360.0` spins seamlessly.
 	Transition := {
 		prop : Str,
 		duration_ms : U32,
 		ease : Ease ?? EaseOut,
+		repeat : [Once, Loop] ?? Once,
 	}.{
 		is_eq : _
 	}
@@ -642,7 +645,15 @@ Primitive := [].{
 
 	encode_transitions : List(Transition) -> Str
 	encode_transitions = |items| Str.join_with(
-		items.map(|t| "${t.prop}:${t.duration_ms.to_str()}:${encode_ease(t.ease)}"),
+		items.map(
+			|t| {
+				base = "${t.prop}:${t.duration_ms.to_str()}:${encode_ease(t.ease)}"
+				match t.repeat {
+					Once => base
+					Loop => "${base}:loop"
+				}
+			},
+		),
 		",",
 	)
 
@@ -1197,6 +1208,7 @@ expect {
 	transitions = Primitive.encode_transitions([
 		{ prop: "fill", duration_ms: 120, ease: EaseOut },
 		{ prop: "scale", duration_ms: 100, ease: EaseOut },
+		{ prop: "transform", duration_ms: 1600, ease: Linear, repeat: Loop },
 	])
 	bars = Primitive.encode_shape_bars([
 		{ x: 0.0, y: 0.5, w: 0.4, h: 0.5, r: 2.0, color: SystemFacts.rgb(0, 103, 192) },
@@ -1248,7 +1260,7 @@ expect {
 	captures = [NoCapture, CaptureOnPress].map(Primitive.encode_capture)
 	borders == ["1", "1,1,2,1"]
 		and cursors == ["default", "pointer", "text", "ew-resize", "ns-resize"]
-		and transitions == "fill:120:ease-out,scale:100:ease-out"
+		and transitions == "fill:120:ease-out,scale:100:ease-out,transform:1600:linear:loop"
 		and bars == "0,0.5,0.4,0.5,2,#0067C0FF;0.5,0.25,0.4,0.75,2,#FFFFFF80"
 		and roles == [
 			"status",

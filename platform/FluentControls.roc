@@ -158,6 +158,14 @@ FluentControls := [].{
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
+	## Props for `FluentControls.progress_ring`.
+	ProgressRingProps(ctx) := {
+		label : Signal(ctx, Str),
+		size : U32 ?? 32,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
 	## Props for `FluentControls.range_slider`.
 	RangeSliderProps(ctx) := {
 		reference : Str ?? "",
@@ -927,35 +935,7 @@ FluentControls := [].{
 		busy_caption = props.label.map(|label| if (label.is_empty()) "(busy)" else "${label} (busy)")
 
 		a11y = { state, label: props.label, tokens }.Engine.Signal.map(
-			|{ state: p, label, tokens: t }| match p {
-				Idle | Determinate({ total: 0, .. }) => Primitive.A11y.{
-					role: NoRole,
-					name: label,
-				}
-				Determinate({ completed, total }) => {
-					clamped = completed.min(total)
-					Primitive.A11y.{
-						role: Role(Progress),
-						name: label,
-						value_now: Val(clamped.to_f64()),
-						value_min: Val(0.0),
-						value_max: Val(total.to_f64()),
-						read_only: Bool.True,
-					}
-				}
-				Indeterminate =>
-					if t.reduced_motion {
-						Primitive.A11y.{
-							role: Role(Label),
-							name: if (label.is_empty()) "(busy)" else "${label} (busy)",
-						}
-					} else {
-						Primitive.A11y.{
-							role: Role(Progress),
-							name: label,
-						}
-					}
-			},
+			|{ state: p, label, tokens: t }| progress_a11y(p, label, t.reduced_motion),
 		)
 
 		bar_container_paint = { state, tokens }.Engine.Signal.map(
@@ -1100,6 +1080,39 @@ FluentControls := [].{
 					|| busy_label,
 					|| bar_box,
 				),
+			],
+		)
+	}
+
+	## Pure-Roc Fluent 2 progress ring (`progress.md`): a round-capped arc that
+	## sweeps clockwise from 12 o'clock for determinate progress, and a quarter
+	## arc spun by a host-side looping `transform` transition when
+	## indeterminate, so no frame re-sends geometry. Reduced motion holds the
+	## arc still and names it `(busy)`; Idle keeps the box and hides the ring.
+	progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	progress_ring = |state, props, tokens| {
+		size = props.size.max(16).to_f32()
+		a11y = { state, label: props.label, tokens }.Engine.Signal.map(
+			|{ state: p, label, tokens: t }| progress_a11y(p, label, t.reduced_motion),
+		)
+		ring = { state, tone: props.tone, tokens }.Engine.Signal.map(
+			|{ state: p, tone, tokens: t }| progress_ring_paint(p, size, progress_tone_color(t, tone), t.reduced_motion),
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ w: Px(size), h: Px(size) }),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "progress-ring"),
+					Engine.attr_s("spec-progress", state.map(progress_word)),
+				].concat(props.extra_attrs),
+			},
+			[
+				Primitive.shape({
+					layout: Engine.const(Primitive.Layout.{ w: Pct(100.0), h: Pct(100.0) }),
+					shape: ring,
+					input: { pick: Pick(NotPickable) },
+				}),
 			],
 		)
 	}
@@ -4014,6 +4027,85 @@ info_bar_tokens_for = |tokens, severity| match severity {
 	Critical => tokens.info_bar.error
 }
 
+## Progress semantics shared by the bar and the ring: hidden when Idle, a
+## read-only range when determinate, and `(busy)` text under reduced motion.
+progress_a11y : FluentControls.Progress, Str, Bool -> Primitive.A11y
+progress_a11y = |progress, label, reduced_motion| match progress {
+	Idle | Determinate({ total: 0, .. }) => Primitive.A11y.{
+		role: NoRole,
+		name: label,
+	}
+	Determinate({ completed, total }) => {
+		clamped = completed.min(total)
+		Primitive.A11y.{
+			role: Role(Progress),
+			name: label,
+			value_now: Val(clamped.to_f64()),
+			value_min: Val(0.0),
+			value_max: Val(total.to_f64()),
+			read_only: Bool.True,
+		}
+	}
+	Indeterminate =>
+		if reduced_motion {
+			Primitive.A11y.{
+				role: Role(Label),
+				name: if (label.is_empty()) "(busy)" else "${label} (busy)",
+			}
+		} else {
+			Primitive.A11y.{
+				role: Role(Progress),
+				name: label,
+			}
+		}
+}
+
+## One loop of the indeterminate ring, in ms: two turns per 1.6 s, the
+## Lottie's average 450 degrees per second.
+ring_spin_ms : U32
+ring_spin_ms = 1600
+
+## Ring paint for `size` DIPs (`progress.md` geometry): determinate radius
+## 0.4425 S and stroke 0.083125 S; indeterminate radius 0.4375 S and stroke
+## 0.09375 S, a quarter arc spinning unless motion is reduced.
+progress_ring_paint : FluentControls.Progress, F32, FluentTokens.Rgba, Bool -> Primitive.ShapePaint
+progress_ring_paint = |progress, size, color, reduced_motion| match FluentControls.progress_fraction(progress) {
+	Hidden => Primitive.ShapePaint.{ kind: Path(""), opacity: 0.0 }
+	Fraction(fraction) => Primitive.ShapePaint.{
+		kind: Path(progress_ring_path(size, size * 0.4425, fraction)),
+		stroke_color: Color(color),
+		stroke_width: size * 0.083125,
+		stroke_cap: Round,
+	}
+	Indeterminate => Primitive.ShapePaint.{
+		kind: Path(progress_ring_path(size, size * 0.4375, 0.25)),
+		stroke_color: Color(color),
+		stroke_width: size * 0.09375,
+		stroke_cap: Round,
+		transform: Primitive.Transform2D.{ rotate_deg: if (reduced_motion) 0.0 else 720.0 },
+		transitions: motion_transitions(reduced_motion, [{ prop: "transform", duration_ms: ring_spin_ms, ease: Linear, repeat: Loop }]),
+	}
+}
+
+## SVG path of a ring arc in a `size` box: radius `radius`, starting at 12
+## o'clock and sweeping `fraction` of a turn clockwise. A full turn is two
+## half arcs (an SVG arc cannot end where it starts); zero draws nothing.
+progress_ring_path : F32, F32, F32 -> Str
+progress_ring_path = |size, radius, fraction| {
+	c = size.to_f64() / 2.0
+	r = radius.to_f64()
+	start = "M ${c.to_str()} ${(c - r).to_str()}"
+	arc = |large, x, y| "A ${r.to_str()} ${r.to_str()} 0 ${large} 1 ${x.to_str()} ${y.to_str()}"
+	if fraction <= 0.0 {
+		""
+	} else if fraction >= 1.0 {
+		"${start} ${arc("1", c, c + r)} ${arc("1", c, c - r)}"
+	} else {
+		radians = fraction.to_f64() * F64.tau
+		"${start} ${arc(if (fraction > 0.5) "1" else "0", c + r * radians.sin(), c - r * radians.cos())}"
+	}
+}
+
 progress_tone_color : FluentTokens.Tokens, FluentControls.SemanticTone -> FluentTokens.Rgba
 progress_tone_color = |tokens, tone| match tone {
 	Accent => tokens.progress.accent
@@ -5430,4 +5522,34 @@ expect {
 		and FluentControls.selection_word(Selected("alpha")) == "alpha"
 		and FluentControls.selection_from_key("") == NoSelection
 		and FluentControls.selection_from_key("alpha") == Selected("alpha")
+}
+
+## Progress rings draw nothing at zero, split a full turn into two arcs and
+## pick the large-arc flag past half a turn.
+expect {
+	empty = progress_ring_path(32.0, 14.0, 0.0)
+	full = progress_ring_path(32.0, 14.0, 1.0)
+	half = progress_ring_path(32.0, 14.0, 0.5)
+	most = progress_ring_path(32.0, 14.0, 0.75)
+	empty == ""
+		and full == "M 16 2 A 14 14 0 1 1 16 30 A 14 14 0 1 1 16 2"
+		and half.starts_with("M 16 2 A 14 14 0 0 1 ")
+		and most.starts_with("M 16 2 A 14 14 0 1 1 ")
+}
+
+## The indeterminate ring spins via a looping transform unless motion is
+## reduced; Idle hides the ring and its semantics.
+expect {
+	color = SystemFacts.rgb(0, 103, 192)
+	spinning = progress_ring_paint(Indeterminate, 32.0, color, Bool.False)
+	still = progress_ring_paint(Indeterminate, 32.0, color, Bool.True)
+	idle = progress_ring_paint(Idle, 32.0, color, Bool.False)
+	spinning.transform.rotate_deg == 720.0
+		and spinning.transitions == [{ prop: "transform", duration_ms: ring_spin_ms, ease: Linear, repeat: Loop }]
+		and spinning.stroke_width == 3.0
+		and still.transform.rotate_deg == 0.0
+		and still.transitions.is_empty()
+		and idle.opacity == 0.0
+		and progress_a11y(Indeterminate, "Sync", Bool.True).name == "Sync (busy)"
+		and progress_a11y(Idle, "Sync", Bool.False).role == NoRole
 }

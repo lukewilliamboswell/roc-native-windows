@@ -109,12 +109,17 @@ fn sample_cubic_deriv(p1: f32, p2: f32, u: f32) -> f32 {
     3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
 }
 
-/// Parsed transition specification for one property (`<prop>:<ms>:<ease>`).
+/// Parsed transition specification for one property
+/// (`<prop>:<ms>:<ease>[:loop]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransitionSpec {
     pub prop: TransitionProp,
     pub duration_ms: u32,
     pub easing: Easing,
+    /// Repeat forever (`:loop`, `transform` only): the node moves from the
+    /// identity transform to its `transform` and starts again, which spins
+    /// a `rotate(360)` seamlessly.
+    pub looping: bool,
 }
 
 /// Interpolatable property value.
@@ -164,11 +169,22 @@ pub struct ActiveTransition {
     pub start_ms: u64,
     pub duration_ms: u32,
     pub easing: Easing,
+    pub looping: bool,
 }
 
 impl ActiveTransition {
     /// Advance this transition to `now_ms`. Returns `true` if finished.
+    /// A looping transition never finishes: it wraps back to `from`.
     pub fn advance(&mut self, now_ms: u64) -> bool {
+        if self.looping && self.duration_ms > 0 {
+            let dur = u64::from(self.duration_ms);
+            let elapsed = now_ms.saturating_sub(self.start_ms);
+            // Keep the phase on the original timeline so frames never drift.
+            self.start_ms += elapsed / dur * dur;
+            let raw_t = (now_ms.saturating_sub(self.start_ms) as f32) / (dur as f32);
+            self.current = self.from.lerp(self.to, self.easing.sample(raw_t));
+            return false;
+        }
         if self.duration_ms == 0 || now_ms <= self.start_ms {
             if self.duration_ms == 0 {
                 self.current = self.to;
@@ -223,11 +239,16 @@ impl NodeTransitions {
             return false;
         }
         if let Some(existing) = self.active.iter_mut().find(|a| a.prop == prop) {
-            existing.from = existing.current;
+            existing.from = if spec.looping {
+                current_value
+            } else {
+                existing.current
+            };
             existing.to = target;
             existing.start_ms = now_ms;
             existing.duration_ms = spec.duration_ms;
             existing.easing = spec.easing;
+            existing.looping = spec.looping;
         } else {
             self.active.push(ActiveTransition {
                 prop,
@@ -237,9 +258,21 @@ impl NodeTransitions {
                 start_ms: now_ms,
                 duration_ms: spec.duration_ms,
                 easing: spec.easing,
+                looping: spec.looping,
             });
         }
         true
+    }
+
+    /// Replace the transition specs, cancelling animations whose spec was
+    /// removed or whose looping changed (a loop must not outlive `:loop`).
+    pub fn set_specs(&mut self, specs: Vec<TransitionSpec>) {
+        self.active.retain(|anim| {
+            specs
+                .iter()
+                .any(|s| s.prop == anim.prop && s.looping == anim.looping)
+        });
+        self.specs = specs;
     }
 
     /// Return the currently interpolated value for `prop`, if an animation is active.

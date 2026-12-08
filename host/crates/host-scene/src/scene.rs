@@ -712,8 +712,8 @@ impl Scene {
     pub fn set_attr(&mut self, id: NodeId, key: &str, value: &str) {
         let now_ms = self.now_ms;
         // A transform moves the whole subtree, so damage covers all of it.
-        let old_subtree_bounds =
-            matches!(key, "transform" | "scale").then(|| self.subtree_damage_bounds(id));
+        let old_subtree_bounds = matches!(key, "transform" | "scale" | "transition")
+            .then(|| self.subtree_damage_bounds(id));
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
         };
@@ -996,7 +996,16 @@ impl Scene {
             "transform" => {
                 let transform = parse_transform(value).unwrap_or(Transform2D::IDENTITY);
                 if node.paint_props.transform != transform {
-                    let prev = node.effective_transform();
+                    let looping = node
+                        .transitions
+                        .spec_for(TransitionProp::Transform)
+                        .is_some_and(|s| s.looping);
+                    // A loop always restarts from the identity transform.
+                    let prev = if looping {
+                        loop_origin(transform)
+                    } else {
+                        node.effective_transform()
+                    };
                     node.paint_props.transform = transform;
                     node.transitions.start_or_retarget(
                         TransitionProp::Transform,
@@ -1040,7 +1049,28 @@ impl Scene {
                 };
             }
             "transition" => {
-                node.transitions.specs = parse_transitions(value);
+                node.transitions.set_specs(parse_transitions(value));
+                // A transform loop runs whenever its spec and a non-identity
+                // transform are both present, in whichever order they arrive.
+                if node
+                    .transitions
+                    .spec_for(TransitionProp::Transform)
+                    .is_some_and(|s| s.looping)
+                    && node
+                        .transitions
+                        .current_value(TransitionProp::Transform)
+                        .is_none()
+                    && !node.paint_props.transform.is_identity()
+                {
+                    let target = node.paint_props.transform;
+                    node.transitions.start_or_retarget(
+                        TransitionProp::Transform,
+                        AnimValue::Transform(loop_origin(target)),
+                        AnimValue::Transform(target),
+                        now_ms,
+                    );
+                    affine_changed = true;
+                }
             }
 
             // --- Text & shared text-edit font/color attrs ---
@@ -2946,6 +2976,15 @@ fn measure_scene_node(
         }
     };
     taffy::LayoutOutput::from_outer_size(size)
+}
+
+/// Start of a transform loop: the identity, about the target's origin.
+fn loop_origin(target: Transform2D) -> Transform2D {
+    Transform2D {
+        origin_x_frac: target.origin_x_frac,
+        origin_y_frac: target.origin_y_frac,
+        ..Transform2D::IDENTITY
+    }
 }
 
 /// Parse `shape-path` SVG path data once; empty or invalid data draws nothing.

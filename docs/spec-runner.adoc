@@ -52,7 +52,7 @@ keyboard traversal and physical mouse capture checks.
 Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `text`,
 `file-button`, `folder-button`, `file-drop-target`, `image`, `combo-box`, `list-box`, `radio-group`, `list-view`,
 `date-field`, `time-field`, `data-grid`, `tabs`, `toolbar`, `toolbar-button`,
-`progress-bar`, and `tree-view`.
+`progress-bar`, `progress-ring`, and `tree-view`.
 Use `(within OUTER INNER)` to narrow a
 selector to a row or container. An action needs a unique match. Use
 `expect-text`, `expect-visible`, `expect-absent`, `expect-disabled` and
@@ -144,8 +144,8 @@ Use `(expect-shader-pixel LOCATOR X Y "RRGGBB" TOLERANCE)` to check a
 committed frame at an integer pixel coordinate from the upper left.
 
 Use `(expect-progress (progress-bar "Request progress") indeterminate)`
-while a request is held. An assertion can also check `idle` or
-`(determinate COMPLETED TOTAL)`. It reads the native bar's visibility,
+while a request is held. `(progress-ring LABEL)` works the same way. An
+assertion can also check `idle` or `(determinate COMPLETED TOTAL)`. It reads the native bar's visibility,
 mode and determinate position. `(expect-taskbar-progress indeterminate)`
 checks the requested window progress. It works without a Windows
 taskbar button.

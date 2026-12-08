@@ -875,6 +875,28 @@ Ui := [].{
 		),
 	)
 
+	ProgressRingProps(ctx) := {
+		label : Signal(ctx, Str),
+		size : U32 ?? 32,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+	}
+
+	## Show a Fluent 2 progress ring (32 DIPs by default, 16 at least). Idle
+	## keeps its space and hides the ring; Indeterminate spins it.
+	progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx) -> Elem(ctx)
+	progress_ring = |progress, props| FluentControls.with_system_facts(
+		|facts, facts_attr| FluentControls.progress_ring(
+			progress.lift().map(fluent_progress),
+			{
+				label: props.label.lift(),
+				size: props.size,
+				tone: props.tone.lift(),
+				extra_attrs: [facts_attr],
+			},
+			facts.map(FluentTokens.derive),
+		),
+	)
+
 	## Read-only surfaces stay out of keyboard traversal by default.
 	SurfaceInput(ctx) := [ReadOnly, Interactive(SurfaceInputProps(ctx))]
 
@@ -2817,6 +2839,7 @@ expect {
 				Engine.const(Determinate({ completed: 3, total: 4 })),
 				{ label: Engine.const("Upload"), tone: Engine.const(Positive) },
 			)
+			ring = Ui.progress_ring(Engine.const(Indeterminate), { label: Engine.const("Syncing"), size: 16 })
 			table = Ui.list_view(
 				{
 					label: Engine.const("Ledger"),
@@ -2844,7 +2867,7 @@ expect {
 				},
 				Ui.text(Engine.const("Confirm deletion.")),
 			)
-			Ui.vstack({}, [icon_default, icon_custom, strong, subtitle, price, bar, table, dlg_plain, dlg_framed])
+			Ui.vstack({}, [icon_default, icon_custom, strong, subtitle, price, bar, ring, table, dlg_plain, dlg_framed])
 		},
 	)
 	Bool.True

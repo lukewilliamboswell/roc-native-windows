@@ -45,6 +45,7 @@ store = Engine.store(
 		details_open: Engine.cell(Bool.False),
 		banner_visible: Engine.cell(Bool.True),
 		passcode: Engine.cell(""),
+		syncing: Engine.cell(Bool.False),
 	}.Engine.Cells,
 )
 
@@ -374,6 +375,16 @@ components_tab = || {
 							MenuSeparator,
 							MenuAction({ key: "dark", label: Engine.const("Switch to Dark"), on_select: Engine.handle(|_| [cells.choices.update(|c| { ..c, mode: "dark" })]) }),
 						],
+					),
+				],
+			),
+			Win.Ui.hstack(
+				design.row,
+				[
+					Win.Ui.toggle_switch("Sync themes", { checked: cells.syncing.signal(), on_change: Engine.handle(|on| [cells.syncing.set(on)]) }),
+					Win.Ui.progress_ring(
+						cells.syncing.signal().map(|on| if (on) Indeterminate else Determinate({ completed: 3, total: 4 })),
+						{ label: "Theme sync" },
 					),
 				],
 			),

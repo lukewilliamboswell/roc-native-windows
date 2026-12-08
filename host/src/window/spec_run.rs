@@ -1753,6 +1753,7 @@ impl App {
                             && matches!(
                                 kind,
                                 "progress-bar"
+                                    | "progress-ring"
                                     | "range-slider"
                                     | "link"
                                     | "expander"

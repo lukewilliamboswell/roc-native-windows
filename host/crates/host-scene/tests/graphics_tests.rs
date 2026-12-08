@@ -337,3 +337,55 @@ fn fill_rule_dashes_caps_and_screen_strokes_render() {
     assert_eq!(alpha(&screen, 50, 58), 0, "screen stroke stays 6 DIPs");
     assert_eq!(alpha(&screen, 50, 51), 255);
 }
+
+#[test]
+fn looping_transform_transitions_spin_forever_in_either_attribute_order() {
+    for transition_first in [true, false] {
+        let mut scene = Scene::new();
+        let ring = make_box(&mut scene, 1, "32", "32");
+        scene.set_root(Some(ring));
+        scene.layout(32.0, 32.0, 1.0);
+        scene.set_now_ms(1000);
+        let attrs = [
+            ("transition", "transform:800:linear:loop"),
+            ("transform", "rotate(360)"),
+        ];
+        let order: Vec<_> = if transition_first {
+            attrs.to_vec()
+        } else {
+            attrs.iter().rev().copied().collect()
+        };
+        for (key, value) in order {
+            scene.set_attr(ring, key, value);
+        }
+        assert!(scene.has_active_transitions());
+        for (now, degrees) in [
+            (1200, 90.0),
+            (1800, 0.0),
+            (2200, 180.0),
+            (1000 + 800 * 11, 0.0),
+        ] {
+            assert!(scene.step_transitions(now), "a loop never settles");
+            let t = scene.node(ring).unwrap().effective_transform();
+            let got = t.rotate_rad.to_degrees();
+            assert!(
+                (got - degrees).abs() < 0.5,
+                "{transition_first} {now}: {got}"
+            );
+        }
+        // Dropping `:loop` stops the spinner at its transform.
+        scene.set_attr(ring, "transition", "transform:800:linear");
+        assert!(!scene.has_active_transitions());
+        let t = scene.node(ring).unwrap().effective_transform();
+        assert!((t.rotate_rad.to_degrees() - 360.0).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn loop_is_only_accepted_on_transform() {
+    use host_scene::{TransitionProp, attrs::parse_transitions};
+    let specs = parse_transitions("transform:800:linear:loop,fill:100:linear:loop,opacity:50");
+    assert_eq!(specs.len(), 2);
+    assert!(specs[0].prop == TransitionProp::Transform && specs[0].looping);
+    assert!(specs[1].prop == TransitionProp::Opacity && !specs[1].looping);
+}

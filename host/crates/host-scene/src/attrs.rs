@@ -536,17 +536,24 @@ pub fn parse_transitions(value: &str) -> Vec<TransitionSpec> {
         ) else {
             continue;
         };
+        let looping = match parts.next().map(str::trim) {
+            None | Some("") => false,
+            Some("loop") if prop == TransitionProp::Transform => true,
+            Some(_) => continue,
+        };
         if let Some(existing) = specs
             .iter_mut()
             .find(|s: &&mut TransitionSpec| s.prop == prop)
         {
             existing.duration_ms = duration_ms;
             existing.easing = easing;
+            existing.looping = looping;
         } else {
             specs.push(TransitionSpec {
                 prop,
                 duration_ms,
                 easing,
+                looping,
             });
         }
     }
