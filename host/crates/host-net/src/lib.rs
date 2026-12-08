@@ -7,4 +7,5 @@
 //! returns bytes and decisions. Its shell (Winsock overlapped calls,
 //! SChannel, certificate chain building) is in the host crate.
 
+pub mod budget;
 pub mod io;
