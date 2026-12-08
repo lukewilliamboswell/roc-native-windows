@@ -49,8 +49,9 @@ pub const SPEC_BUDGET: u64 = 4096 * MIB;
 /// Default queued-request count backstop, before it is raised to the
 /// waiting cap (`Limits::for_threads`, owner decision N-W1).
 pub const DEFAULT_QUEUE_COUNT_BOUND: usize = 256;
-/// Default cap on jobs waiting detached from a slot (`Cw`, W5). The host
-/// clamps it to the arena segments its region can give.
+/// Default cap on jobs waiting detached from a slot (`Cw`, W5). Nothing
+/// clamps it: the arena's 64 GiB region floor gives 16,384 segments, more
+/// than this default needs.
 pub const DEFAULT_WAITING_CAP: usize = 10_000;
 /// Ready re-admissions in a row while a fresh request that fits waits
 /// (`READY_BURST`, `models/worker_scheduler.qnt`).
