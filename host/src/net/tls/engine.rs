@@ -25,12 +25,13 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     EncryptMessage, FreeContextBuffer, FreeCredentialsHandle, ISC_REQ_ALLOCATE_MEMORY,
     ISC_REQ_CONFIDENTIALITY, ISC_REQ_INTEGRITY, ISC_REQ_MANUAL_CRED_VALIDATION,
     ISC_REQ_REPLAY_DETECT, ISC_REQ_SEQUENCE_DETECT, ISC_REQ_STREAM, ISC_REQ_USE_SUPPLIED_CREDS,
-    InitializeSecurityContextW, QueryContextAttributesW, SCH_CRED_MANUAL_CRED_VALIDATION,
-    SCH_CRED_NO_DEFAULT_CREDS, SCH_CREDENTIALS, SCH_CREDENTIALS_VERSION, SCH_USE_STRONG_CRYPTO,
-    SCHANNEL_SHUTDOWN, SECBUFFER_ALERT, SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_EXTRA,
-    SECBUFFER_STREAM_HEADER, SECBUFFER_STREAM_TRAILER, SECBUFFER_TOKEN, SECBUFFER_VERSION,
-    SECPKG_ATTR_CONNECTION_INFO, SECPKG_ATTR_REMOTE_CERT_CONTEXT, SECPKG_ATTR_STREAM_SIZES,
-    SECPKG_CRED_OUTBOUND, SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_3_CLIENT, SecBuffer, SecBufferDesc,
+    InitializeSecurityContextW, QueryContextAttributesW, SCH_CRED_DISABLE_RECONNECTS,
+    SCH_CRED_MANUAL_CRED_VALIDATION, SCH_CRED_NO_DEFAULT_CREDS, SCH_CREDENTIALS,
+    SCH_CREDENTIALS_VERSION, SCH_USE_STRONG_CRYPTO, SCHANNEL_SHUTDOWN, SECBUFFER_ALERT,
+    SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_EXTRA, SECBUFFER_STREAM_HEADER,
+    SECBUFFER_STREAM_TRAILER, SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR_CONNECTION_INFO,
+    SECPKG_ATTR_REMOTE_CERT_CONTEXT, SECPKG_ATTR_STREAM_SIZES, SECPKG_CRED_OUTBOUND,
+    SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_3_CLIENT, SecBuffer, SecBufferDesc,
     SecPkgContext_ConnectionInfo, SecPkgContext_StreamSizes, TLS_PARAMETERS, UNISP_NAME_W,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
@@ -135,8 +136,10 @@ fn acquire() -> Result<Credentials, TlsFailure> {
     parameters.grbitDisabledProtocols = !(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
     let mut credentials: SCH_CREDENTIALS = unsafe { mem::zeroed() };
     credentials.dwVersion = SCH_CREDENTIALS_VERSION;
-    credentials.dwFlags =
-        SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO;
+    credentials.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION
+        | SCH_CRED_NO_DEFAULT_CREDS
+        | SCH_CRED_DISABLE_RECONNECTS
+        | SCH_USE_STRONG_CRYPTO;
     credentials.cTlsParameters = 1;
     credentials.pTlsParameters = &mut parameters;
     let mut handle: SecHandle = unsafe { mem::zeroed() };
@@ -250,8 +253,26 @@ impl TlsClient {
         self.handshake.protocol()
     }
 
+    pub(crate) fn is_established(&self) -> bool {
+        self.handshake.is_established()
+    }
+
+    pub(crate) fn is_post_handshake(&self) -> bool {
+        self.handshake.phase() == Phase::PostHandshake
+    }
+
+    pub(crate) fn has_queued(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
     pub(crate) fn failure(&self) -> Option<TlsFailure> {
         self.handshake.failure()
+    }
+
+    /// Poison the session after a partial/cancelled transport send so later
+    /// writes cannot emit out-of-sequence records.
+    pub(crate) fn abort_transport(&mut self, code: u32) {
+        self.fail(TlsFailure::HandshakeFailed(code));
     }
 
     #[cfg(test)]
@@ -507,7 +528,7 @@ impl TlsClient {
         match step {
             Step::Continue => {
                 self.outgoing.append(&mut self.held);
-                self.input.buffered() > 0
+                self.step_due || self.input.buffered() > 0
             }
             Step::NeedInput | Step::Validate => false,
             Step::Established => {
@@ -639,5 +660,83 @@ impl TlsClient {
             let len = (buffers[0].cbBuffer + buffers[1].cbBuffer + buffers[2].cbBuffer) as usize;
             self.outgoing.extend_from_slice(&record[..len]);
         }
+    }
+}
+
+#[cfg(test)]
+impl TlsClient {
+    /// Construct a `TlsClient` already in `Phase::Established` (TLS 1.3), for
+    /// deterministic unit tests of post-handshake and stream-handling logic.
+    pub(crate) fn for_test_established_tls13() -> Self {
+        let mut handshake = Handshake::new();
+        assert_eq!(
+            handshake.on_token(Token::Complete, true, Some(Protocol::Tls13)),
+            Ok(Step::Validate)
+        );
+        assert_eq!(handshake.on_verdict(Ok(())), Ok(Step::Established));
+        TlsClient {
+            credentials: acquire().expect("acquire schannel credentials"),
+            context: None,
+            target: "localhost\0".encode_utf16().collect(),
+            roots: None,
+            handshake,
+            input: Ciphertext::new(),
+            outgoing: Vec::new(),
+            held: Vec::new(),
+            queued: Vec::new(),
+            events: VecDeque::new(),
+            sizes: None,
+            step_due: false,
+            post_handshake: 0,
+            local_closed: false,
+        }
+    }
+
+    pub(crate) fn for_test_push_event(&mut self, event: TlsEvent) {
+        self.events.push_back(event);
+    }
+
+    pub(crate) fn for_test_push_outgoing(&mut self, bytes: Vec<u8>) {
+        self.outgoing.extend_from_slice(&bytes);
+    }
+
+    pub(crate) fn for_test_enter_post_handshake(&mut self) -> bool {
+        let step = self.handshake.on_renegotiate();
+        self.step_due = true;
+        self.post_handshake += 1;
+        self.after(step)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn post_handshake_continue_steps_even_with_empty_input_buffer() {
+        let mut client = TlsClient::for_test_established_tls13();
+        assert_eq!(client.input.buffered(), 0);
+        // Simulate DecryptMessage returning SEC_I_RENEGOTIATE after consuming
+        // the entire input buffer: `after(Step::Continue)` MUST return `true`
+        // so `advance()` invokes the post-handshake step instead of stalling.
+        let keep_going = client.for_test_enter_post_handshake();
+        assert!(keep_going);
+        assert!(client.is_post_handshake());
+        assert_eq!(client.post_handshake_messages(), 1);
+    }
+
+    #[test]
+    fn abort_transport_prevents_subsequent_sends_and_close_notify() {
+        let mut client = TlsClient::for_test_established_tls13();
+        client.abort_transport(10060);
+        assert_eq!(client.failure(), Some(TlsFailure::HandshakeFailed(10060)));
+        assert_eq!(
+            client.send(b"hello"),
+            Err(SendError::Failed(TlsFailure::HandshakeFailed(10060)))
+        );
+        assert_eq!(
+            client.close_notify(),
+            Err(TlsFailure::HandshakeFailed(10060))
+        );
     }
 }

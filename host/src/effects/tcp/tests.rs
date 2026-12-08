@@ -90,7 +90,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 /// It also holds the observatory's session lock: these jobs run for
 /// seconds and would otherwise be recorded in another test's capture.
-fn serial() -> (
+pub(super) fn serial() -> (
     MutexGuard<'static, ()>,
     crate::observe::tests::SessionLockGuard,
 ) {
