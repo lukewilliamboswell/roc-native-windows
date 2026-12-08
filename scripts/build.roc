@@ -22,7 +22,7 @@ zig_probe_cache = "build/link-inputs/zig-cache"
 # `bench` is the host benchmark app (scripts/bench.roc). It is checked and
 # built with the examples but not shipped or listed in the README. Its
 # scenarios run only through the local `bench` task, never in test-native.
-examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "bench"]
+examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "bench"]
 
 windows_targets = [
 	{ roc: "x64mingw", rust: "x86_64-pc-windows-gnullvm", zig: "x86_64-windows-gnu" },

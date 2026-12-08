@@ -74,6 +74,192 @@ roc windows.roc -- build --target arm64mingw
 roc windows.roc -- package --profile size
 ----
 
+[#build-values]
+== Build values in at compile time
+
+Roc has no build flags and needs none. A top-level constant is evaluated
+when the app is compiled, and `import "file" as name : Str` builds a
+file's contents into the program. A development build and a release build
+differ in which file was read. Choose where each value belongs.
+
+[cols="1,2,2",options="header"]
+|===
+| | Build time: a file import | Run time
+| Fixed | When Roc compiles the app | When the app starts or acts
+| Change it by | Rebuilding, or Ctrl+R in `dev` | Using the app: settings, pickers, requests
+| Good for | A service address, feature flags, a build label, a public key | What the user chooses or supplies, and anything confidential
+| Visible to | Anyone with the EXE | Only the user's own account
+| A bad value | Fails the build | Is the app's to handle
+|===
+
+[#build-module]
+=== Keep the values in one module
+
+Give one module the files and the parser, so the rest of the app sees only
+typed values. The
+https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/variants[Variants]
+example keeps its values in `src/Build.roc`.
+
+[source,roc]
+----
+import "../config/selected/build.txt" as build_text : Str
+
+Build := [].{
+	Config : { label : Str, service : Str, debug_panel : Bool }
+
+	## Parsed at compile time, so a bad file fails the build, never the app.
+	config : Config
+	config = parse(build_text)
+
+	parse : Str -> Config
+	parse = |text| ...
+}
+----
+
+The path is relative to the importing file. Use `: List(U8)` for data that
+is not text, such as a public key in DER form that the app checks a
+signature against:
+
+[source,roc]
+----
+import "../config/selected/update-key.der" as update_key : List(U8)
+----
+
+Parse in the constant and `crash` on bad input, with a message that names
+the file. Roc evaluates the constant while compiling, so the crash is a
+compile error that stops `build`, `dev`, `package` and `test` before
+anything runs:
+
+[source,roc]
+----
+debug_panel: match value(fields, "debug_panel") {
+	"on" => Bool.True
+	"off" => Bool.False
+	_ => crash "build.txt: debug_panel must be on or off"
+},
+----
+
+A missing file is a compile error too. Two forms do not stop a build. A
+parser that falls back to a default (`?? default`) accepts anything, and a
+top-level `expect` runs only in `roc test` and `test --check`, not in
+`build`. Use `expect` for extra checks of the parser itself.
+
+What the EXE keeps: the values the app uses, not the file. With the tested
+nightly, a value the app does not use, the raw text of a parsed file, and
+code behind a value that is `false` at compile time were all left out of
+the executable. Rely on that for size, not secrecy: see
+<<build-secrets>>.
+
+A file the app opens by name at run time is a packaged asset
+(<<packaged-assets>>): it is installed beside the EXE and the app reads it
+with `Win.asset`. A file import is a value inside the program, so nothing
+is installed and nothing can be swapped after the build.
+
+Known issue: with the tested nightly, when a crashing constant is in a
+module the app imports, such as `Build`, a second build with a warm cache
+can stop with `Access violation in the Roc compiler` instead of the
+message that names the file. The build still fails, so the app never
+runs with the bad value. `roc check --no-cache src/main.roc` prints the
+named message.
+
+[#build-variants]
+=== Choose a build variant
+
+Roc has no conditional import, so the launcher decides which file sits at
+the imported path. Keep each variant in its own folder under `config/`.
+Before Roc reads the app, `build`, `dev`, `test` and `package` copy one
+variant to `config/selected/` and say which:
+
+----
+config/
+  release/build.txt         committed; the default
+  dev/build.txt             committed
+  dev/local.example.txt     committed; copy to local.txt
+  dev/local.txt             git-ignored
+  selected/                 git-ignored; written by the launcher
+----
+
+[source,sh]
+----
+roc windows.roc -- build                  # config/release/
+roc windows.roc -- build --config staging # config/staging/
+roc windows.roc -- dev                    # config/dev/ if it exists
+roc windows.roc -- package                # config/release/
+----
+
+* `build`, `test` and `package` use `release` unless you pass `--config`.
+`dev` uses `dev` when `config/dev/` exists. Each command prints `Using
+config <name>`, and `package` names it again beside the package it wrote.
+* `package` refuses a variant named `dev` or starting with `dev-`. Name
+every variant meant only for your machine that way.
+* Every variant needs every file the app imports. The release variant
+holds release values, not empty gaps.
+* A file named `<name>.example.<ext>` stands for a git-ignored
+`<name>.<ext>` beside it. If that file is missing, the launcher stops
+before Roc runs and says to copy the example.
+* `dev` copies its variant again before each rebuild, so *Ctrl+R* picks up
+an edited file in `config/dev/`. Do not edit `config/selected/`: the next
+build replaces it.
+* Specs and `test --check` use the committed `release` variant unless you
+pass `--config`, so they see the same values on every machine.
+* Add `config/selected/` and every personal file to `.gitignore`.
+* An app without a `config/` folder is built exactly as before. `config/`
+is reserved for variants: every folder in it except `selected` is one.
+
+Tools that do not go through the launcher, such as `roc check`, `roc test`
+and the language server, read `config/selected/` as it is. On a clean
+checkout it does not exist yet, and they report the missing file until a
+launcher command has run once. `roc windows.roc -- test --check` selects
+`release` and checks the app.
+
+Builds in one app folder share `config/selected/`. If another build
+replaces it while Roc is reading it, the launcher fails the build that
+lost and asks you to build again, so an EXE never mixes two variants. Run
+one build at a time in an app folder, including a `dev` session's
+*Ctrl+R*.
+
+A grant may differ by variant, but only between literals in committed
+source. Choose with a value from `Build`, not by reading an origin from a
+file (<<grants-and-variants>>).
+
+[#build-secrets]
+=== Keep secrets out of builds
+
+Anything built into an EXE can be read out of it. A value in a git-ignored
+file is hidden from the repository, not from the people who have the app.
+
+* Good uses: a service address, feature flags, a build label, a public
+key, and an account for a local test server in a `dev` build that is
+never packaged.
+* Wrong uses: a production API key, a signing key, a shared password, or
+any value that must stay confidential. Have the user supply the
+credential at run time, or keep the secret on a server you control and
+have the app call it.
+* Keep personal and secret-bearing files out of git, with a committed
+`.example` file beside each. Do not have CI write a real secret into a
+published build: the published EXE then holds it.
+* Make the build refuse a release that carries a development value. The
+Variants example checks this in the same compile-time constant:
++
+[source,roc]
+----
+checked = |candidate|
+	if candidate.kind == Release and candidate.debug_panel {
+		crash "build.txt: a release build must not show the debug panel"
+	} else {
+		candidate
+	}
+----
++
+A spec run against the release variant can check the same thing from
+outside, as the example's `tests/specs/release.scm` does with
+`expect-absent`.
+
+At run time the platform offers settings storage (<<local-storage>>),
+which keeps plain files under the user's Local App Data folder. It is not
+encrypted, and the platform has no credential store. An app cannot read
+environment variables or command-line arguments.
+
 [#hot-reloading]
 == Reload during development
 
@@ -166,14 +352,24 @@ describes a distinct policy result.
 A grant is an ordinary Roc value, so review it with the code. Write it
 as a literal in `main.roc`. When it must differ between builds, such as
 a staging and a production API, choose between literals from committed
-files only. A grant read from a git-ignored or generated file is
-reviewable nowhere.
+files only, keyed on a value from the build variant
+(<<build-variants>>). A grant read from a git-ignored or generated file
+is reviewable nowhere, and a variant folder can hold git-ignored files,
+so do not read origins from one.
 
 [source,roc]
 ----
 api_origins = ["https://api.example.com"]
 
 native = Win.Features.use([Win.Features.http({ origins: api_origins })])
+----
+
+[source,roc]
+----
+api_origins = match Build.config.kind {
+	Release => ["https://api.example.com"]
+	Development => ["http://127.0.0.1:48080"]
+}
 ----
 
 To move a project to this platform version, add `native` to `app [main,
@@ -385,4 +581,5 @@ the executable, `assets/`, and any top-level `LICENSE` or
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/files[Files] | File selection, text and raster previews, contrast adjustment, image comparison and SHA-256
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/http[HTTP] | WinHTTP requests and bounded response previews
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/variants[Variants] | Values built in at compile time: release and dev variants, a debug panel, a service address and a git-ignored personal value
 |===

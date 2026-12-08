@@ -1,0 +1,3 @@
+# A release build carries no personal values. src/Build.roc fails the
+# build if this file names a test account.
+test_account =

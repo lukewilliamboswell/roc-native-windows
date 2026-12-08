@@ -1,0 +1,6 @@
+/build/
+/dist/
+# The launcher copies the chosen variant here before every build.
+/config/selected/
+# Each developer's own values. Copy local.example.txt to start one.
+/config/dev/local.txt

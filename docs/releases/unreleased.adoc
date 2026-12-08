@@ -17,6 +17,11 @@ declared primary chord, not the Ctrl chord it matched.
 
 == Build variants
 
+* Build values in at compile time with a file import and a top-level
+constant, as described in "Build values in at compile time" in the app
+guide. The new Variants example has a release and a dev variant, a debug
+panel only the dev build shows, a service address, and a git-ignored
+personal value with a committed example file.
 * `build`, `dev`, `test` and `package` take `--config <name>` and copy
 `config/<name>/` to `config/selected/` before Roc runs, printing the
 variant they used. Without `--config` they use `release`, and `dev` uses
@@ -28,6 +33,10 @@ build replaced fails instead of mixing two variants.
 * An app without a `config/` folder builds exactly as before. In an app
 with one, `config/` is now reserved for variants: every folder in it
 except `selected` is one.
+* Known issue: with the tested Roc nightly, a crashing compile-time
+constant in an imported module can stop a warm-cache build with a
+compiler access violation instead of the message naming the file. The
+build still fails. `roc check --no-cache` prints the message.
 
 == Breaking: native features in `native`
 

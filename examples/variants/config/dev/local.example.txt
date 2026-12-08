@@ -1,0 +1,4 @@
+# Copy this file to local.txt in this folder and fill it in. local.txt is
+# git-ignored, so each developer keeps their own. Put nothing here that
+# must stay confidential: anything built into an EXE can be read out of it.
+test_account = your-test-account
