@@ -22,7 +22,12 @@ zig_probe_cache = "build/link-inputs/zig-cache"
 # `bench` is the host benchmark app (scripts/bench.roc). It is checked and
 # built with the examples but not shipped or listed in the README. Its
 # scenarios run only through the local `bench` task, never in test-native.
-examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "cmd", "bench"]
+examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "cmd", "tcp", "bench"]
+
+# Specs that need a build variant other than release: the app, the spec
+# folder and the variant. The TCP example's recorded specs talk to its dev
+# build's loopback test server, which only that variant grants.
+variant_specs = [("examples/tcp", "tests/dev", "dev")]
 
 # Apps that exist only for their specs: checked, built and run with the
 # examples, never shipped. `cmd-ungranted` uses `Win.Cmd` without the grant.
@@ -145,6 +150,9 @@ check! = |roc| {
 	for test_app in test_apps {
 		app_tool!(roc, test_app, ["test", "--check"])?
 	}
+	for (dir, specs, variant) in variant_specs {
+		app_tool!(roc, dir, ["test", "--check", "--config", variant, "--specs", specs])?
+	}
 	Ok({})
 }
 
@@ -180,6 +188,9 @@ test_native! = |roc, options, verify| {
 	mode = if (verify) "fresh" else ""
 	for example in examples.drop_if(|name| name == "bench") {
 		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
+	}
+	for (dir, specs, variant) in variant_specs {
+		spec_tool!(roc, dir, ["test", "--config", variant, "--specs", specs].concat(options), mode)?
 	}
 	for test_app in test_apps {
 		spec_tool!(roc, test_app, ["test"].concat(options), mode)?
@@ -224,8 +235,8 @@ build! = |roc| {
 	# The dev backend links every host feature, so feature gating is checked
 	# on optimized builds: one app without optional features, one with
 	# WinHTTP, one with Direct3D and one with `Win.Cmd`, none of which may
-	# import TLS; and one that uses `Win.Tcp`, which must.
-	for example in ["starter", "http", "files", "cmd"] {
+	# import TLS; and two that use `Win.Tcp`, which must.
+	for example in ["starter", "http", "files", "cmd", "tcp"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
@@ -248,10 +259,10 @@ check_linked_features! = |path, example| {
 	if dlls.contains("d3d11.dll") != ["files", "workers", "bench"].contains(example) {
 		return Err("Unexpected Direct3D import configuration: ${path}")
 	}
-	# Sockets and TLS are reached only from `Win.Tcp` (D11): only the app
-	# that uses it (`tests/native-input`) imports Winsock, SChannel and
-	# CryptoAPI.
-	tcp = example == "native-input"
+	# Sockets and TLS are reached only from `Win.Tcp` (D11): only the apps
+	# that use it (the TCP example and `tests/native-input`) import Winsock,
+	# SChannel and CryptoAPI.
+	tcp = ["native-input", "tcp"].contains(example)
 	for dll in ["ws2_32.dll", "secur32.dll", "crypt32.dll"] {
 		if dlls.contains(dll) != tcp {
 			return Err("Unexpected TCP import configuration (${dll}): ${path}")

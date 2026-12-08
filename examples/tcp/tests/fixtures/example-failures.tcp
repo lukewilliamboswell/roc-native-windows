@@ -1,0 +1,16 @@
+# Handshake outcomes for the release spec's connects, written by hand: a
+# loopback recording cannot produce them. tests/live/badssl.scm checks the
+# same messages against real servers.
+roc-spec-io 1 tcp
+
+connection
+tls expired
+
+connection
+tls unknown-issuer
+
+connection
+tls name-mismatch
+
+connection
+connect refused

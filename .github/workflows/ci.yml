@@ -249,7 +249,7 @@ jobs:
           # The Cmd example's tool is built, never checked in.
           zig cc -target x86_64-windows-gnu -Os -s examples/cmd/tool/progress.c -o examples/cmd/assets/progress.exe
           # Counter currently has a demo and no test-mode scenario.
-          for app in examples/{starter,todos,workers,files,http,appearance,variants,cmd} tests/native-input tests/cmd-ungranted; do
+          for app in examples/{starter,todos,workers,files,http,appearance,variants,cmd,tcp} tests/native-input tests/cmd-ungranted; do
             (cd "$app" && roc ../../cli/windows.roc -- test --stage-native --target arm64mingw)
             mkdir -p "$staging/scenarios/$app"
             cp -R "$app/build/spec-executables/arm64mingw/." "$staging/scenarios/$app/"

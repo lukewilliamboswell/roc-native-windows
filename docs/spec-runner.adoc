@@ -536,8 +536,9 @@ other host unless you name it with `--allow-host`:
 roc windows.roc -- record-fixtures --allow-host dc.test.example tests/live/bind.scm
 ----
 
-Record against the test containers, and keep only their seeded test
-accounts in a fixture. The recorder cannot tell a seeded password from a
+The TCP example's `tests/dev/` specs were recorded this way, against its
+loopback test server. Record against the test containers, and keep only
+their seeded test accounts in a fixture. The recorder cannot tell a seeded password from a
 real one: that part is yours.
 
 A `job-inputs` form in a recorded spec is written, not read: every random

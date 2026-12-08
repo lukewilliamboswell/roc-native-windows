@@ -123,6 +123,12 @@ in the app guide.
 
 == Simulated connections and processes in specs
 
+* The new TCP example (`examples/tcp`) leads with `connect_tls!` to any
+host on port 443, keeps a connection in the page's state and sends it
+with each request, streams a long response line by line, and gives each
+failure its own message. Its dev variant grants a loopback test server,
+and its specs run on fixtures recorded from it.
+
 * Specs accept `(tcp-fixture "host" PORT "path")`,
 `(process-fixture "name" "path")`, `(process-fixture (asset "alias") "path")`
 and `(job-inputs "path")` in `setup`, and `(live-effects tcp)` and

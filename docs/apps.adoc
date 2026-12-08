@@ -810,7 +810,8 @@ program prints and how it ends, and a program with no fixture answers
 
 A worker task opens a connection with `Win.Tcp`, to an endpoint the app
 granted (<<tcp-endpoints>>). Lead with `connect_tls!`: the connection is
-encrypted and verified from the first byte.
+encrypted and verified from the first byte. The TCP example
+(`examples/tcp`) shows each part of this section in one app.
 
 [source,roc]
 ----
@@ -882,12 +883,18 @@ transaction, so it cannot tell which can be shared. A pool is a list of
 connections in the app's state, taken out with a request and put back
 from its answer.
 
+The TCP example opens a connection in one task, keeps it in the page's
+state, sends it with each request and takes it back from the answer, and
+drops it on Disconnect. A streaming task cannot hand a connection back,
+since a stream's updates carry bytes only, so its streamed response uses
+a connection of its own.
+
 In a spec, TCP is simulated: no real socket opens unless the spec names
 `tcp` in `live-effects`. A `tcp-fixture` scripts what an endpoint says,
 and a granted endpoint without one answers `Unavailable(160)`. The grant
 is checked first, so a denied endpoint still answers `NotPermitted`.
 `record-fixtures` writes a fixture from a run against a real loopback
-server. See "Simulate connections and processes" in the spec runner
+server, as the TCP example's `tests/dev/` specs were recorded. See "Simulate connections and processes" in the spec runner
 guide.
 
 [#declare-packaged-assets]
@@ -985,4 +992,5 @@ the executable, `assets/`, and any top-level `LICENSE` or
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/variants[Variants] | Values built in at compile time: release and dev variants, a debug panel, a service address and a git-ignored personal value
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/cmd[Cmd] | Running other programs from worker tasks: a bundled tool's output streamed line by line with Stop, a bundled PowerShell script, and `certutil` on a picked file
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/tcp[TCP] | Connections from worker tasks: `connect_tls!` to any host on port 443, a connection kept in state and reused across requests, a response streamed line by line, a distinct message for each failure, and a dev variant that grants a loopback test server
 |===

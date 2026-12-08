@@ -1,0 +1,4 @@
+/build/
+/dist/
+# The launcher copies the chosen variant here before every build.
+/config/selected/
