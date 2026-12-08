@@ -363,8 +363,8 @@ impl App {
             .ok_or("key input needs a mounted control")?;
         let surface = self.surface.active()?;
         let kind = surface.kind(key);
-        if matches!(kind, Control::Slider | Control::RangeSlider) {
-            if surface.spec_disabled(key)? {
+        if kind == Control::Slider {
+            if surface.spec_disabled(&self.tree, key)? {
                 return Err("control is disabled".into());
             }
             // SAFETY: The live slider handles standard keyboard messages.
@@ -377,11 +377,7 @@ impl App {
                     (1 | (3u32 << 30)) as isize,
                 );
             }
-            return if kind == Control::RangeSlider {
-                self.range_slider_changed(hwnd)
-            } else {
-                self.slider_changed(hwnd)
-            };
+            return self.slider_changed(hwnd);
         }
         if self.input_target(key, Phase::KeyDown).is_none()
             && self.input_target(key, Phase::KeyUp).is_none()

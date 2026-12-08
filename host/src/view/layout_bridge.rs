@@ -387,7 +387,6 @@ impl Surface {
         let gone = self.layout_memo.take_gone();
         let mut arranged = Vec::with_capacity(changes.len());
         let mut arranged_lists = Vec::new();
-        let mut arranged_expanders = Vec::new();
         let mut hidden = Vec::new();
         let mut batch = WindowPosBatch::with_capacity(changes.len());
         for Change {
@@ -423,7 +422,7 @@ impl Surface {
             view.reparent(parent);
             let x = item.x - scroll_x;
             let y = item.y - scroll_y;
-            let visible = view.kind != Control::ProgressBar || view.progress.visible();
+            let visible = true;
             let mut label_height = 0;
             if item.label_height > 0 {
                 label_height = item.label_height;
@@ -432,12 +431,7 @@ impl Surface {
                     set_text(view.label, &title);
                     view.label_text = title;
                 }
-                batch.position_visible(
-                    view.label,
-                    after,
-                    [x, y, item.width, label_height],
-                    visible || view.progress.steady(),
-                );
+                batch.position_visible(view.label, after, [x, y, item.width, label_height], true);
                 after = view.label;
             }
             if !view.label.is_null() && label_height == 0 {
@@ -489,52 +483,6 @@ impl Surface {
                     );
                     view.combo_position = Some(placement);
                 }
-            } else if let Some(bar) = &mut view.info_bar {
-                let dip = |value| scale(self.dpi, value);
-                let rtl = self.palette.rtl();
-                let pad_x = dip(12);
-                let gap = dip(8);
-                let dismiss_sz = dip(28);
-                let action_h = dip(28).min((control_height - dip(12)).max(dip(20)));
-                bar.set_trailing_reserve(item.detail_height);
-                let mut trail_edge = if rtl {
-                    item.x + pad_x
-                } else {
-                    item.x + item.width - pad_x
-                };
-                if let Some(dismiss_btn) = bar.dismiss {
-                    let dx = if rtl {
-                        trail_edge
-                    } else {
-                        trail_edge - dismiss_sz
-                    };
-                    let dy = control_y + (control_height - dismiss_sz) / 2;
-                    batch.position_visible(
-                        dismiss_btn,
-                        after,
-                        [dx, dy, dismiss_sz, dismiss_sz],
-                        visible,
-                    );
-                    after = dismiss_btn;
-                    if rtl {
-                        trail_edge += dismiss_sz + gap;
-                    } else {
-                        trail_edge -= dismiss_sz + gap;
-                    }
-                }
-                if let Some(action_btn) = bar.action {
-                    let aw = item.chooser_width.max(dip(64));
-                    let ax = if rtl { trail_edge } else { trail_edge - aw };
-                    let ay = control_y + (control_height - action_h) / 2;
-                    batch.position_visible(action_btn, after, [ax, ay, aw, action_h], visible);
-                    after = action_btn;
-                }
-                batch.position_visible(
-                    view.handle,
-                    after,
-                    [item.x, control_y, item.width, control_height],
-                    visible,
-                );
             } else if let Some(search) = &view.search_box {
                 let dip = |value| scale(self.dpi, value);
                 let rtl = self.palette.rtl();
@@ -601,15 +549,6 @@ impl Surface {
                     [x, control_y, edit_width, control_height],
                     visible,
                 );
-                if view.expander.is_some() {
-                    arranged_expanders.push((
-                        item.key,
-                        item.x,
-                        control_y + control_height,
-                        item.width,
-                        item.detail_height,
-                    ));
-                }
             }
             if let Some(sv) = &view.scroll_view {
                 batch.flush();
@@ -693,32 +632,6 @@ impl Surface {
             } else {
                 view.handle
             };
-        }
-        batch.flush();
-        for (key, x, body_y, width, body_h) in arranged_expanders {
-            let Some(view) = self.views.get(&key) else {
-                continue;
-            };
-            let Some(expander) = &view.expander else {
-                continue;
-            };
-            if body_h <= 0 {
-                expander.hidden_parts(&mut hidden);
-                continue;
-            }
-            let child = tree
-                .node(key)
-                .children
-                .iter()
-                .copied()
-                .find(|&c| matches!(tree.node(c).kind, Kind::Element(_)));
-            let last_key = child.and_then(|c| self.layout_memo.last_placement(c));
-            let after_hwnd = last_key
-                .and_then(|k| self.views.get(&k))
-                .map(|v| if !v.tail.is_null() { v.tail } else { v.handle })
-                .unwrap_or(view.handle);
-            batch.set_parent(view.parent);
-            batch.position(expander.body_bg, after_hwnd, x, body_y, width, body_h);
         }
         batch.flush();
         for key in arranged_lists {
@@ -908,27 +821,6 @@ impl Source for Nodes<'_> {
                     };
                 }
             }
-            Control::Expander => {
-                let expanded = view
-                    .expander
-                    .as_ref()
-                    .is_some_and(|expander| expander.expanded);
-                let has_subtitle = view
-                    .expander
-                    .as_ref()
-                    .is_some_and(|expander| !expander.subtitle.is_empty());
-                let child = node
-                    .children
-                    .iter()
-                    .copied()
-                    .find(|&c| matches!(self.tree.node(c).kind, Kind::Element(_)));
-                return Item::Expander {
-                    font: surface,
-                    has_subtitle,
-                    expanded,
-                    child,
-                };
-            }
             _ => {}
         }
         let natural = match view.kind {
@@ -942,9 +834,6 @@ impl Source for Nodes<'_> {
                 icon: view.button_icon.width(self.dpi),
             },
             Control::MenuButton => Natural::MenuButton,
-            Control::Badge => Natural::Badge,
-            Control::Link => Natural::Link,
-            Control::InfoBar => Natural::InfoBar,
             Control::Checkbox | Control::AggregateCheckbox => Natural::Checkbox,
             Control::ToggleSwitch => Natural::Toggle,
             Control::Edit
@@ -953,16 +842,6 @@ impl Source for Nodes<'_> {
             | Control::TimePicker
             | Control::ComboBox => Natural::Field,
             Control::Slider => Natural::Slider,
-            Control::RangeSlider => Natural::RangeSlider {
-                has_bins: view
-                    .range_slider
-                    .as_ref()
-                    .is_some_and(RangeSlider::has_bins),
-            },
-            Control::ProgressBar => Natural::Progress {
-                steady: view.progress.steady(),
-                height: number(node, "height", 16),
-            },
             Control::ListBox => Natural::ListBox {
                 rows: number(node, "visible-rows", 6),
                 height: HeightSpec::parse(node.attr("height")),
@@ -1023,23 +902,16 @@ impl Source for Nodes<'_> {
             | Control::Panel
             | Control::ScrollView
             | Control::SplitPane
-            | Control::FileDropTarget
-            | Control::Expander => Natural::Container,
+            | Control::FileDropTarget => Natural::Container,
         };
         let detail = match (view.kind, &view.grid) {
             (Control::RadioGroup, _) => Detail::Radio,
             (Control::DataGrid, Some(grid)) => Detail::Grid(grid.status_text()),
-            (Control::InfoBar, _) => Detail::InfoBar {
-                message: node.attr("message").unwrap_or("").to_owned(),
-                has_action: node.attr("has-action").is_some_and(enabled_flag),
-                action_label: node.attr("action-label").unwrap_or("").to_owned(),
-                dismissible: node.attr("dismissible").is_some_and(enabled_flag),
-            },
             _ => Detail::None,
         };
         Item::Leaf(Leaf {
-            // A text or badge paints and measures in its own resolved font.
-            font: if matches!(view.kind, Control::Text | Control::Badge) {
+            // A text control paints and measures in its own resolved font.
+            font: if view.kind == Control::Text {
                 Font(view.label_font as usize)
             } else {
                 surface

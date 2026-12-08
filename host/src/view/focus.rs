@@ -50,8 +50,6 @@ impl Surface {
                         | Control::MenuButton
                         | Control::FileButton
                         | Control::FolderButton
-                        | Control::Link
-                        | Control::Expander
                 )
             })
             .unwrap_or(default);

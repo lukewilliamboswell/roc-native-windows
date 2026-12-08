@@ -751,10 +751,10 @@ fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
     ] {
         let key = host.tree.key(id).unwrap();
         assert_eq!(
-            host.surface().spec_label(key, kind).as_deref(),
+            host.surface().spec_label(&host.tree, key, kind).as_deref(),
             Some(expected)
         );
-        assert_eq!(host.surface().spec_text(key).unwrap(), expected);
+        assert_eq!(host.surface().spec_text(&host.tree, key).unwrap(), expected);
     }
 
     // FileButton and FolderButton attach command icons and respect enabled state.
@@ -990,11 +990,17 @@ fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() 
     ] {
         let key = fresh.tree.key(id).unwrap();
         assert_eq!(
-            fresh.surface().spec_label(key, kind).as_deref(),
+            fresh
+                .surface()
+                .spec_label(&fresh.tree, key, kind)
+                .as_deref(),
             Some(expected)
         );
         assert_eq!(
-            incremental.surface().spec_label(key, kind).as_deref(),
+            incremental
+                .surface()
+                .spec_label(&incremental.tree, key, kind)
+                .as_deref(),
             Some(expected)
         );
         let vis_place = visible
@@ -1214,9 +1220,6 @@ fn mounting_styled_text_icons_and_panels_avoids_redundant_set_font() {
         c.element(20, 10, 0, "ui-panel")
             .attr(20, "surface", Some("elevated"))
             .element(21, 10, 0, "ui-divider")
-            .element(22, 10, 0, "ui-progress-bar")
-            .attr(22, "value", Some("50"))
-            .attr(22, "label-visibility", Some("accessible-only"))
             .element(23, 10, 0, "ui-slider")
             .attr(23, "value", Some("25"))
             .element(30, 10, 0, "ui-text")

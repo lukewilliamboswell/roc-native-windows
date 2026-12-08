@@ -1,17 +1,17 @@
 //! Live Windows `SystemFacts` reader and wire encoder matching
 //! `platform/SystemFacts.roc` (`scheme;high_contrast;accent;dpi_scale;reduced_motion;ui_font`).
-#![allow(dead_code)] // Phase 3 cutover wires live SystemFacts into Roc environment updates.
 
 use windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows_sys::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
-    GetSysColor,
+    COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
+    COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor,
 };
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
 
 use super::fonts;
 use crate::display_preferences::{DisplayPreferences, DisplaySettings};
+use crate::style::native::Palette;
 
 /// Straight-alpha sRGB color (`#RRGGBBAA` on the wire).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,15 +37,37 @@ impl Rgba {
     }
 }
 
-/// Paired Windows system colors active under a High Contrast theme.
+/// All 8 Win32 `GetSysColor` slots active under a High Contrast theme
+/// (matching `color.highContrast.$win32` in `docs/design/fluent/tokens.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContrastPalette {
     pub(crate) window: Rgba,
-    pub(crate) surface: Rgba,
-    pub(crate) text: Rgba,
-    pub(crate) accent: Rgba,
-    pub(crate) disabled: Rgba,
-    pub(crate) border: Rgba,
+    pub(crate) window_text: Rgba,
+    pub(crate) highlight: Rgba,
+    pub(crate) highlight_text: Rgba,
+    pub(crate) button: Rgba,
+    pub(crate) button_text: Rgba,
+    pub(crate) hotlight: Rgba,
+    pub(crate) gray_text: Rgba,
+}
+
+impl ContrastPalette {
+    /// Read all 8 Win32 High Contrast system color slots via `GetSysColor`.
+    pub(crate) fn read_sys_colors() -> Self {
+        // SAFETY: `GetSysColor` is a documented read-only Win32 query with no preconditions.
+        unsafe {
+            Self {
+                window: Rgba::from_colorref(GetSysColor(COLOR_WINDOW)),
+                window_text: Rgba::from_colorref(GetSysColor(COLOR_WINDOWTEXT)),
+                highlight: Rgba::from_colorref(GetSysColor(COLOR_HIGHLIGHT)),
+                highlight_text: Rgba::from_colorref(GetSysColor(COLOR_HIGHLIGHTTEXT)),
+                button: Rgba::from_colorref(GetSysColor(COLOR_BTNFACE)),
+                button_text: Rgba::from_colorref(GetSysColor(COLOR_BTNTEXT)),
+                hotlight: Rgba::from_colorref(GetSysColor(COLOR_HOTLIGHT)),
+                gray_text: Rgba::from_colorref(GetSysColor(COLOR_GRAYTEXT)),
+            }
+        }
+    }
 }
 
 /// Snapshot of live OS theme, accessibility, DPI, motion, and UI font facts.
@@ -60,6 +82,28 @@ pub(crate) struct SystemFacts {
 }
 
 impl SystemFacts {
+    /// Sample effective `SystemFacts` for a mounted window surface, honoring
+    /// per-window `Ui.window({ appearance: ... })` scheme and custom-accent overrides.
+    pub(crate) fn from_surface(palette: &Palette, prefs: DisplayPreferences, dpi: u32) -> Self {
+        let dark = palette.dark();
+        let high_contrast = palette
+            .high_contrast()
+            .then(ContrastPalette::read_sys_colors);
+        let accent = Rgba::from_colorref(palette.accent());
+        let dpi_scale = ((dpi.max(24) as f32) / 96.0).clamp(0.25, 16.0);
+        let reduced_motion = !prefs.animations;
+        let ui_font = fonts::preferred_ui_font_family().to_owned();
+
+        Self {
+            dark,
+            high_contrast,
+            accent,
+            dpi_scale,
+            reduced_motion,
+            ui_font,
+        }
+    }
+
     /// Sample live Windows system facts using `DisplaySettings` and current `dpi`.
     pub(crate) fn read_live(settings: &DisplaySettings, dpi: u32) -> Self {
         Self::from_preferences(settings.read(), dpi)
@@ -83,14 +127,7 @@ impl SystemFacts {
             ) != 0
                 && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
 
-            let palette = hc_on.then(|| ContrastPalette {
-                window: Rgba::from_colorref(GetSysColor(COLOR_WINDOW)),
-                surface: Rgba::from_colorref(GetSysColor(COLOR_BTNFACE)),
-                text: Rgba::from_colorref(GetSysColor(COLOR_WINDOWTEXT)),
-                accent: Rgba::from_colorref(GetSysColor(COLOR_HIGHLIGHT)),
-                disabled: Rgba::from_colorref(GetSysColor(COLOR_GRAYTEXT)),
-                border: Rgba::from_colorref(GetSysColor(COLOR_BTNTEXT)),
-            });
+            let palette = hc_on.then(ContrastPalette::read_sys_colors);
 
             let accent = if DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
                 let [blue, green, red, _] = argb.to_le_bytes();
@@ -123,13 +160,15 @@ impl SystemFacts {
         let hc = match self.high_contrast {
             None => "off".to_owned(),
             Some(p) => format!(
-                "on:{},{},{},{},{},{}",
+                "on:{},{},{},{},{},{},{},{}",
                 p.window.format_hex(),
-                p.surface.format_hex(),
-                p.text.format_hex(),
-                p.accent.format_hex(),
-                p.disabled.format_hex(),
-                p.border.format_hex(),
+                p.window_text.format_hex(),
+                p.highlight.format_hex(),
+                p.highlight_text.format_hex(),
+                p.button.format_hex(),
+                p.button_text.format_hex(),
+                p.hotlight.format_hex(),
+                p.gray_text.format_hex(),
             ),
         };
         let accent = self.accent.format_hex();

@@ -587,9 +587,8 @@ mod tests {
                 .attr(21, "height", Some("fill"))
                 .attr(21, "padding", Some("8"))
                 .element(22, 21, 0, "ui-vstack")
-                .element(23, 22, 0, "ui-progress-bar")
+                .element(23, 22, 0, "ui-panel")
                 .attr(23, "height", Some("1200"))
-                .attr(23, "progress", Some("1/2"))
                 .element(24, 22, 0, "ui-button")
                 .text(25, 24, 0, "Bottom");
         };

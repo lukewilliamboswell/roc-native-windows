@@ -335,6 +335,40 @@ fn action_translation_covers_click_focus_set_value_inc_dec() {
     }));
 }
 
+#[test]
+fn progress_indicator_exposes_read_only_and_numeric_bounds() {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+    scene.set_attr(root, "layout-w", "320");
+    scene.set_attr(root, "layout-h", "40");
+
+    let progress = NodeId(2);
+    scene.create_node(progress, NodeKind::Box);
+    scene.set_attr(progress, "layout-w", "280");
+    scene.set_attr(progress, "layout-h", "4");
+    scene.set_attr(progress, "a11y-role", "progress");
+    scene.set_attr(progress, "a11y-name", "Transfer progress");
+    scene.set_attr(progress, "a11y-read-only", "true");
+    scene.set_attr(progress, "a11y-min", "0");
+    scene.set_attr(progress, "a11y-max", "4");
+    scene.set_attr(progress, "a11y-value", "1");
+
+    scene.set_children(root, &[progress]);
+    scene.set_root(Some(root));
+    scene.layout(320.0, 40.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Progress Window");
+    let ak_progress = tree.emitted_node(scene_to_a11y_id(progress)).unwrap();
+    assert_eq!(ak_progress.role(), Role::ProgressIndicator);
+    assert_eq!(ak_progress.label(), Some("Transfer progress"));
+    assert!(ak_progress.is_read_only());
+    assert_eq!(ak_progress.min_numeric_value(), Some(0.0));
+    assert_eq!(ak_progress.max_numeric_value(), Some(4.0));
+    assert_eq!(ak_progress.numeric_value(), Some(1.0));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 

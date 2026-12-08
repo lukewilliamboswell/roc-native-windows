@@ -47,7 +47,6 @@ const LEAVES: &[&str] = &[
     "ui-slider",
     "ui-text-field",
     "textarea",
-    "ui-progress-bar",
     "ui-combo-box",
     "ui-list-box",
     "ui-radio-group",
@@ -131,14 +130,11 @@ impl Gen {
         (*self.rng.pick(WORDS)).to_owned()
     }
 
-    /// A progress bar thousands of pixels tall.
+    /// A panel thousands of pixels tall.
     fn tall(&mut self) -> Shape {
         Shape {
-            tag: "ui-progress-bar",
-            attrs: vec![
-                ("height", self.rng.range(1000, 4096).to_string()),
-                ("progress", "3/10".into()),
-            ],
+            tag: "ui-panel",
+            attrs: vec![("height", self.rng.range(1000, 4096).to_string())],
             children: Vec::new(),
         }
     }
@@ -335,18 +331,11 @@ impl Gen {
             ("ui-checkbox" | "ui-toggle-switch", 0) => ("title", Some(self.word())),
             ("ui-checkbox" | "ui-toggle-switch", 1) => ("checked", flag(&mut self.rng)),
             ("ui-slider", 0) => ("value", number(rng, -10, 110)),
-            (
-                "ui-slider" | "ui-text-field" | "textarea" | "ui-progress-bar" | "ui-combo-box"
-                | "ui-list-box",
-                1,
-            ) => ("label", Some(self.word())),
+            ("ui-slider" | "ui-text-field" | "textarea" | "ui-combo-box" | "ui-list-box", 1) => {
+                ("label", Some(self.word()))
+            }
             ("ui-text-field" | "textarea", 0) => ("value", Some(self.word())),
             ("ui-text-field" | "textarea", 2) => ("placeholder", Some(self.word())),
-            ("ui-progress-bar", 2) => ("height", number(rng, 0, 4096)),
-            ("ui-progress-bar", 0) => (
-                "progress",
-                pick(rng, &["", "idle", "indeterminate", "3/10", "10/10"]),
-            ),
             ("ui-combo-box" | "ui-list-box" | "ui-radio-group" | "ui-tabs", 0) => {
                 ("selected", pick(rng, &["k0", "k1", "k2"]))
             }

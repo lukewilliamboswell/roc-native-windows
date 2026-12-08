@@ -64,15 +64,6 @@ pub(crate) fn clear_props(hwnd: HWND) {
     MENU_CHEVRONS.with(|set| {
         set.borrow_mut().remove(&key);
     });
-    BADGES.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
-    LINKS.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
-    EXPANDER_HEADERS.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
     ICON_BUTTONS.with(|map| {
         map.borrow_mut().remove(&key);
     });
@@ -1306,27 +1297,6 @@ pub(super) fn leave_field_hovered_item(hwnd: HWND) -> Option<isize> {
     })
 }
 
-/// Visual configuration for standalone `Ui.badge` pills.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BadgeConfig {
-    pub(crate) outer_bg: COLORREF,
-    pub(crate) fill: COLORREF,
-    pub(crate) text: COLORREF,
-    pub(crate) high_contrast: bool,
-    pub(crate) rtl: bool,
-    pub(crate) square: bool,
-}
-
-/// Visual configuration for a `Ui.expander` header button.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ExpanderHeaderConfig {
-    pub(crate) colors: ExpanderColors,
-    pub(crate) expanded: bool,
-    pub(crate) subtitle: String,
-    pub(crate) strong_font: usize,
-    pub(crate) caption_font: usize,
-}
-
 /// Vector glyph for compact Fluent icon buttons (dismiss/clear).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IconGlyph {
@@ -1349,12 +1319,6 @@ pub(crate) struct IconButtonConfig {
 thread_local! {
     static MENU_CHEVRONS: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
-    static BADGES: std::cell::RefCell<std::collections::HashMap<usize, BadgeConfig>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    static LINKS: std::cell::RefCell<std::collections::HashMap<usize, LinkColors>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    static EXPANDER_HEADERS: std::cell::RefCell<std::collections::HashMap<usize, ExpanderHeaderConfig>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
     static ICON_BUTTONS: std::cell::RefCell<std::collections::HashMap<usize, IconButtonConfig>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
@@ -1377,66 +1341,6 @@ pub(crate) fn set_menu_chevron(hwnd: HWND, enabled: bool) {
 
 pub(super) fn has_menu_chevron(hwnd: HWND) -> bool {
     MENU_CHEVRONS.with(|set| set.borrow().contains(&(hwnd as usize)))
-}
-
-/// Set standalone `Ui.badge` pill configuration.
-pub(crate) fn set_badge(hwnd: HWND, config: Option<BadgeConfig>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let changed = BADGES.with(|map| {
-        let mut map = map.borrow_mut();
-        match config {
-            Some(config) => map.insert(hwnd as usize, config) != Some(config),
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn badge_config(hwnd: HWND) -> Option<BadgeConfig> {
-    BADGES.with(|map| map.borrow().get(&(hwnd as usize)).copied())
-}
-
-/// Set `Ui.link` hyperlink colors.
-pub(crate) fn set_link(hwnd: HWND, colors: Option<LinkColors>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let changed = LINKS.with(|map| {
-        let mut map = map.borrow_mut();
-        match colors {
-            Some(colors) => map.insert(hwnd as usize, colors) != Some(colors),
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn link_colors(hwnd: HWND) -> Option<LinkColors> {
-    LINKS.with(|map| map.borrow().get(&(hwnd as usize)).copied())
-}
-
-/// Set `Ui.expander` header card configuration.
-pub(crate) fn set_expander_header(hwnd: HWND, config: Option<ExpanderHeaderConfig>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let changed = EXPANDER_HEADERS.with(|map| {
-        let mut map = map.borrow_mut();
-        match config {
-            Some(config) => map.insert(hwnd as usize, config.clone()) != Some(config),
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn with_expander_header<R>(
-    hwnd: HWND,
-    f: impl FnOnce(&ExpanderHeaderConfig) -> R,
-) -> Option<R> {
-    EXPANDER_HEADERS.with(|map| map.borrow().get(&(hwnd as usize)).map(f))
 }
 
 /// Set compact icon button configuration (dismiss / clear `×` buttons).

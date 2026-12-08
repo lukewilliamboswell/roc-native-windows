@@ -186,6 +186,13 @@ impl TestHost {
         self.finish(work)
     }
 
+    pub(crate) fn set_display_preferences(&mut self, preferences: DisplayPreferences) {
+        let key = self.window_key();
+        let tree = &self.tree;
+        let surface = self.surfaces.at_mut(key).unwrap();
+        surface.display_preferences(tree, preferences).unwrap();
+    }
+
     /// Show the window without activating it and let it paint. Tests that
     /// don't read screen pixels use this, so a test run never takes the
     /// foreground from whatever the user is doing. Focus and activation

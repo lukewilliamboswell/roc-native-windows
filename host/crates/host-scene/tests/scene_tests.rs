@@ -477,3 +477,48 @@ fn vello_cpu_rendering_is_bit_deterministic_and_swizzles_bgra() {
         Color::from_rgba8(255, 255, 255, 255)
     );
 }
+
+#[test]
+fn negative_layout_margin_centers_thumb_and_parses_a11y_read_only() {
+    let mut scene = Scene::new();
+    let track = NodeId(1);
+    scene.create_node(track, NodeKind::Box);
+    scene.set_attr(track, "layout-w", "200");
+    scene.set_attr(track, "layout-h", "24");
+
+    let thumb = NodeId(2);
+    scene.create_node(thumb, NodeKind::Box);
+    scene.set_attr(thumb, "layout-pos", "absolute");
+    scene.set_attr(thumb, "layout-inset", "1,,,50%");
+    scene.set_attr(thumb, "layout-w", "22");
+    scene.set_attr(thumb, "layout-h", "22");
+    scene.set_attr(thumb, "layout-margin", "0,0,0,-11");
+
+    let progress = NodeId(3);
+    scene.create_node(progress, NodeKind::Box);
+    scene.set_attr(progress, "a11y-role", "progress");
+    scene.set_attr(progress, "a11y-read-only", "true");
+    scene.set_attr(progress, "a11y-min", "0");
+    scene.set_attr(progress, "a11y-max", "4");
+    scene.set_attr(progress, "a11y-value", "1");
+
+    scene.set_children(track, &[thumb, progress]);
+    scene.set_root(Some(track));
+    scene.layout(200.0, 24.0, 1.0);
+
+    let thumb_node = scene.node(thumb).unwrap();
+    assert_eq!(thumb_node.layout_props.margin.left, -11.0);
+    // 50% of 200px = 100px; minus 11px left margin centers the 22px thumb at 89..111.
+    assert!(
+        (thumb_node.abs_rect.x0 - 89.0).abs() < 0.01
+            && (thumb_node.abs_rect.x1 - 111.0).abs() < 0.01,
+        "expected centered thumb rect [89, 111], got {:?}",
+        thumb_node.abs_rect
+    );
+
+    let progress_node = scene.node(progress).unwrap();
+    assert!(progress_node.a11y.read_only);
+    assert_eq!(progress_node.a11y.value_min, Some(0.0));
+    assert_eq!(progress_node.a11y.value_max, Some(4.0));
+    assert_eq!(progress_node.a11y.value_now, Some(1.0));
+}

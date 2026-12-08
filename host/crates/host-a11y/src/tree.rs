@@ -265,6 +265,9 @@ impl A11yTree {
         if !enabled {
             ak_node.set_disabled();
         }
+        if a11y.read_only {
+            ak_node.set_read_only();
+        }
         if let Some(expanded) = a11y.expanded {
             ak_node.set_expanded(expanded);
         }
@@ -556,6 +559,7 @@ fn resolve_role(
         Some(A11yRole::Heading) => Role::Heading,
         Some(A11yRole::Progress) => Role::ProgressIndicator,
         Some(A11yRole::Disclosure) => Role::DisclosureTriangle,
+        Some(A11yRole::Label) => Role::Label,
         Some(A11yRole::Generic) => Role::GenericContainer,
         None => match kind {
             NodeKind::Text => Role::Label,
