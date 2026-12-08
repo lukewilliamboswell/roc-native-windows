@@ -2735,4 +2735,234 @@ mod tests {
             destroyed.load(Ordering::Acquire) == 1
         });
     }
+
+    /// H checklist 578: 10,000 open-and-drop cycles in one job, through the
+    /// real reaper, never find the job at its cap with nothing to wait for:
+    /// every open succeeds (waiting for the reaper when it lags, H7), and
+    /// the attempt's ledger stays short.
+    #[test]
+    fn ten_thousand_open_and_drop_cycles_in_one_job_stay_under_the_cap() {
+        let (_region, pool, gate) = resuming_pool();
+        let longest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let longest_job = Arc::clone(&longest);
+        let job = pool.submit(
+            JobRun::for_request(71),
+            FnBody(move || {
+                preempt::enter_roc();
+                for cycle in 0..10_000 {
+                    let boxed = roc_task_mint();
+                    assert_ne!(token_of(boxed), 0, "open {cycle} found the job at its cap");
+                    // SAFETY: Roc drops the box's one reference.
+                    unsafe { free_box(boxed) };
+                    let entries = with_job_run(|run| run.ledger.entries().len());
+                    longest_job.fetch_max(entries, Ordering::Relaxed);
+                }
+            }),
+            None,
+            gate,
+        );
+        let stats = job
+            .wait_timeout(Duration::from_secs(60))
+            .expect("the job ends");
+        assert_eq!(stats.outcome, Some(JobOutcome::Ok));
+        assert!(
+            longest.load(Ordering::Relaxed) <= 2 * MAX_JOB_FILES as usize,
+            "the ledger grew to {}",
+            longest.load(Ordering::Relaxed)
+        );
+    }
+
+    /// How a job is holding its handles when it is stopped.
+    #[derive(Clone, Copy, Debug)]
+    enum Holding {
+        /// Computing: the stop lands at its next host-call tail.
+        Running,
+        /// Parked on the wait primitive.
+        Waiting,
+    }
+
+    /// H checklist 579: abandon (a cancel), evict and timeout of a job that
+    /// holds handles, while it runs and while it waits, through the pool's
+    /// own stop and reaper: every handle it held is destroyed or freed.
+    #[test]
+    fn abandon_evict_and_timeout_while_holding_leave_nothing_live() {
+        let (_region, pool, gate) = resuming_pool();
+        let causes = [
+            (StopCause::Cancelled, JobOutcome::Cancelled),
+            (StopCause::Evicted, JobOutcome::Evicted),
+            (StopCause::TimedOut, JobOutcome::Timeout),
+        ];
+        for (cause, outcome) in causes {
+            for holding in [Holding::Running, Holding::Waiting] {
+                let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let held = Arc::new(Mutex::new(Vec::<u64>::new()));
+                let (destroyed_job, held_job) = (Arc::clone(&destroyed), Arc::clone(&held));
+                let job = pool.submit(
+                    JobRun::for_request(72),
+                    FnBody(move || {
+                        preempt::enter_roc();
+                        let probes = preempt::host_call(|| {
+                            with_job_run(|run| {
+                                (0..3)
+                                    .map(|_| {
+                                        let token = handles::probe::TABLE
+                                            .mint(
+                                                run.owner,
+                                                handles::probe::Probe {
+                                                    destroyed: Arc::clone(&destroyed_job),
+                                                    linger: Duration::ZERO,
+                                                    hold: None,
+                                                },
+                                            )
+                                            .ok()
+                                            .expect("room for a probe");
+                                        run.ledger.minted(token.slot_ref());
+                                        token.0
+                                    })
+                                    .collect::<Vec<u64>>()
+                            })
+                        });
+                        let files = [roc_task_mint(), roc_task_mint()].map(token_of);
+                        held_job
+                            .lock()
+                            .unwrap()
+                            .extend(probes.into_iter().chain(files));
+                        match holding {
+                            Holding::Running => loop {
+                                preempt::host_call(std::hint::spin_loop);
+                            },
+                            Holding::Waiting => {
+                                let far = Instant::now() + Duration::from_secs(60);
+                                let _ = preempt::host_call(|| waits::sleep_until(far));
+                                unreachable!("a stopped job resumed");
+                            }
+                        }
+                    }),
+                    None,
+                    gate.clone(),
+                );
+                let phase = match holding {
+                    Holding::Running => preempt::JobPhase::Running,
+                    Holding::Waiting => preempt::JobPhase::Waiting,
+                };
+                wait_until("the job holds its handles", || {
+                    held.lock().unwrap().len() == 5 && pool.job_phase(job.id()) == Some(phase)
+                });
+                assert!(pool.stop_job(job.id(), cause), "{cause:?} {holding:?}");
+                let stats = job
+                    .wait_timeout(Duration::from_secs(10))
+                    .expect("the stopped job ends");
+                assert_eq!(stats.outcome, Some(outcome), "{holding:?}");
+                wait_until("every handle it held is gone", || {
+                    destroyed.load(Ordering::Acquire) == 3
+                        && held
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .all(|&token| slot_state(token).is_none())
+                });
+            }
+        }
+    }
+
+    /// H checklist 581, on a job fiber: a destructor that blocks never
+    /// delays `roc_dealloc` of its box, nor the effect that publishes the
+    /// drop. (`handles::tests` times the engine thread's side.)
+    #[test]
+    fn a_blocking_destructor_never_delays_roc_dealloc_on_a_job_fiber() {
+        let (_region, pool, gate) = resuming_pool();
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let took = Arc::new(Mutex::new(None::<(Duration, Duration)>));
+        let (destroyed_job, took_job) = (Arc::clone(&destroyed), Arc::clone(&took));
+        let job = pool.submit(
+            JobRun::for_request(73),
+            FnBody(move || {
+                preempt::enter_roc();
+                let token = preempt::host_call(|| {
+                    with_job_run(|run| {
+                        let token = handles::probe::TABLE
+                            .mint(
+                                run.owner,
+                                handles::probe::Probe {
+                                    destroyed: Arc::clone(&destroyed_job),
+                                    linger: Duration::from_millis(300),
+                                    hold: None,
+                                },
+                            )
+                            .ok()
+                            .expect("room for a probe");
+                        run.ledger.minted(token.slot_ref());
+                        token
+                    })
+                });
+                let boxed = handles::slot_box(token);
+                let started = Instant::now();
+                // SAFETY: Roc frees the box at refcount zero on the job's fiber.
+                unsafe { free_box(boxed) };
+                let dealloc = started.elapsed();
+                // The next effect publishes the drop to the reaper.
+                let started = Instant::now();
+                roc_task_size(0);
+                let publish = started.elapsed();
+                *took_job.lock().unwrap() = Some((dealloc, publish));
+            }),
+            None,
+            gate,
+        );
+        let stats = job.wait_timeout(Duration::from_secs(10)).expect("job");
+        assert_eq!(stats.outcome, Some(JobOutcome::Ok));
+        let (dealloc, publish) = took.lock().unwrap().expect("timed");
+        assert!(
+            dealloc < Duration::from_millis(50),
+            "roc_dealloc took {dealloc:?}"
+        );
+        assert!(
+            publish < Duration::from_millis(50),
+            "the publish took {publish:?}"
+        );
+        wait_until("the reaper destroys it", || {
+            destroyed.load(Ordering::Acquire) == 1
+        });
+    }
+
+    /// H checklist 582: a handle sent to a job comes back in the answer as a
+    /// new page handle; the page then replaces the old value in its state,
+    /// which frees the old box, and the returned handle is undisturbed.
+    #[test]
+    fn dropping_the_old_box_after_the_answer_does_not_disturb_the_returned_handle() {
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = probe(&destroyed);
+        let old_box = handles::slot_box(Token(sent));
+        let request = read(&[sent], &carrying(1, None)).expect("no fault");
+        request.admit();
+        assert!(!page_may_use(sent), "sent: dead on the page for good");
+
+        let mut run = JobRun::for_request(74);
+        let held = run.take_carried(&request.files).expect("carried")[0];
+        let mut answer = 1u32.to_le_bytes().to_vec();
+        answer.extend(held.to_le_bytes());
+        WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
+        assert_eq!(decode_answer_into_run(&answer), Ok(()));
+        WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
+        let returned = match run.output_files.pop() {
+            Some(Answered::Handle(page)) => page,
+            _ => panic!("the answer holds the moved handle"),
+        };
+        drop(run);
+        drop(request);
+        assert_ne!(returned, sent, "the returned handle is a new handle");
+
+        // The page swaps the returned value in and frees the old box, then
+        // its batch ends: only the old slot is released.
+        // SAFETY: The old box holds one reference, which the page drops.
+        unsafe { free_box(old_box) };
+        handles::publish_page();
+        wait_until("the old slot is freed", || slot_state(sent).is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(page_may_use(returned), "the returned handle still works");
+        assert_eq!(destroyed.load(Ordering::Acquire), 0, "nothing destroyed");
+
+        handles::heap().retire_owned(Token(returned).slot_ref(), Owner::Page);
+        wait_destroyed(&destroyed, 1);
+    }
 }
