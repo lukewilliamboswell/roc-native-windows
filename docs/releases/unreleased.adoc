@@ -31,6 +31,41 @@ request that carries them, and the page's own handle stops working.
 preparation, whose state outlives the request. Files are copied, not
 moved, as before.
 
+== Fluent 2 controls built from primitives
+
+* `Ui` controls are being rebuilt as Fluent 2 controls written in Roc
+(`platform/FluentControls.roc`) and drawn by the platform, in place of
+Win32 common controls. Each is composed from five primitive elements:
+`prim-box`, `prim-text`, `prim-shape`, `prim-scroll` and
+`prim-text-edit`. See "Composable UI Primitives" in the architecture
+guide.
+* Their look follows the specs in `docs/design/fluent/`, whose colours,
+sizes, timings, keys and UIA properties were read from WinUI 3's own
+theme resources, templates and automation peers.
+* Controls follow the system as it changes: Light or Dark, High
+Contrast colours, the accent colour, DPI, reduced motion and the UI
+font. The design tokens are derived from these in Roc
+(`platform/FluentTokens.roc`), and the host sends a change as soon as
+Windows reports it.
+* Two new pure crates hold the engine: `host-scene` (layout, text,
+CPU rendering, input, text editing and transitions) and `host-a11y`
+(the UI Automation tree through AccessKit). A thin Win32 layer presents
+frames through DirectComposition, falling back to GDI, routes IME
+composition, and takes word boundaries from Windows' `icu.dll`. Apps
+gain no static import of Direct3D, DirectComposition or ICU.
+* Two new Quint models check the overlays and the collections:
+`models/scene_overlay.qnt` (menus, submenus, flyouts, tooltips and the
+modal dialog's owner) and `models/scene_collections.qnt` (virtualized
+list and tree views and their UIA state).
+* The host is built with fat LTO, one codegen unit and size
+optimisation, with only the layout and rendering features the scene
+uses, so apps are smaller.
+* The platform, the `windows.roc` CLI and the build scripts report
+failures as tag unions instead of `Str` messages, and format a message
+only where it is shown. The one exception is the Roc Signals engine
+callback, which requires a string. See "Structure Roc errors as tag
+unions" in the contributing guide.
+
 == TCP and TLS in worker tasks
 
 * `Win.Tcp` opens TCP connections from worker tasks. `connect_tls!` is
