@@ -6,7 +6,7 @@ import pf.Ui
 import pf.Win
 import pf.Worker
 
-main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration(), run.registration(), ticks.registration(), dial.registration()])
+main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration(), run.registration(), ticks.registration(), dial.registration(), follow.registration(), missing.registration(), stop.registration()])
 
 native = Win.Features.use([
 	Win.Features.workers,
@@ -75,6 +75,70 @@ run = Worker.task({
 		Ok("${ran}; ${lines}")
 	},
 })
+
+## A streaming task that follows a program's output line by line: each
+## line is an update as it arrives. In a spec, a fixture paces the lines on
+## virtual time.
+follow : Worker.StreamTask({}, Str, Str)
+follow = Worker.stream({
+	name: "roc-native-windows.test/native-input/follow",
+	run!: |{}| match Win.Cmd.new("tool").args(["--paced"]).spawn!() {
+		Ok(process) => Ok(process.stdout_lines().map(|line| line.map_err(|problem| Str.inspect(problem))))
+		Err(problem) => Err(Str.inspect(problem))
+	},
+})
+
+## A program that is not there.
+missing : Worker.Task({}, Str, Worker.Never)
+missing = Worker.task({
+	name: "roc-native-windows.test/native-input/missing",
+	run!: |{}| Ok(
+		match Win.Cmd.new("missing-tool").output!() {
+			Ok({ exit_code, .. }) => "Ran, exit ${exit_code.to_str()}"
+			Err(problem) => Str.inspect(problem)
+		},
+	),
+})
+
+## A program that would run until killed: read its first line, kill it,
+## and wait for its exit.
+stop : Worker.Task({}, Str, Worker.Never)
+stop = Worker.task({
+	name: "roc-native-windows.test/native-input/stop",
+	run!: |{}| match Win.Cmd.new("looper").spawn!() {
+		Ok(process) => {
+			first = match Stream.next!(process.stdout_lines()) {
+				One({ item: Ok(line), rest: _ }) => line
+				_ => "nothing"
+			}
+			process.kill!()
+			exit = match process.wait!() {
+				Ok(code) => code.to_str()
+				Err(problem) => Str.inspect(problem)
+			}
+			Ok("Killed after ${first}, exit ${exit}")
+		}
+		Err(problem) => Ok(Str.inspect(problem))
+	},
+})
+
+## A line stream's view as text.
+following : Worker.Streaming(Str, Str) -> Str
+following = |stream| {
+	latest = match stream.latest {
+		Ok(line) => "Line ${line}"
+		Err(NoUpdate) => "No line"
+	}
+	state = match stream.state {
+		Unasked => "unasked"
+		Open => "open"
+		Ended => "ended"
+		NotStarted(why) => "not started: ${why}"
+		Failed(why) => "failed: ${why}"
+		_ => "stopped"
+	}
+	"${latest} after ${stream.updates.to_str()} lines, ${state}"
+}
 
 drain! : Stream(Try(Str, _)), List(Str) => List(Str)
 drain! = |stream, read| match Stream.next!(stream) {
@@ -175,6 +239,9 @@ store = Engine.store(
 		commanding: Engine.cell(Bool.False),
 		ticks_asked: Engine.cell(NotAsked),
 		dialling: Engine.cell(Bool.False),
+		following: Engine.cell(Bool.False),
+		missing: Engine.cell(Bool.False),
+		stopping: Engine.cell(Bool.False),
 	}.Engine.Cells,
 )
 
@@ -239,6 +306,24 @@ view = || {
 					dial,
 					cells.dialling.signal().map(|on| if (on) Run({}) else Skip),
 					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not dialled")),
+				),
+				Ui.button("Lines", { on_press: Engine.handle(|_| [cells.following.set(Bool.True)]) }),
+				Worker.stream_resource_when(
+					follow,
+					cells.following.signal().map(|on| if (on) Run({}) else Skip),
+					|stream| Ui.text(stream.map(|s| following(s))),
+				),
+				Ui.button("Missing", { on_press: Engine.handle(|_| [cells.missing.set(Bool.True)]) }),
+				Worker.resource_when(
+					missing,
+					cells.missing.signal().map(|on| if (on) Run({}) else Skip),
+					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not looked")),
+				),
+				Ui.button("Kill", { on_press: Engine.handle(|_| [cells.stopping.set(Bool.True)]) }),
+				Worker.resource_when(
+					stop,
+					cells.stopping.signal().map(|on| if (on) Run({}) else Skip),
+					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not killed")),
 				),
 				Ui.button("Open modal", { on_press: Engine.handle(|_| [cells.open.set(Bool.True)]) }),
 				Engine.each(cells.row.signal().map(|row| [row]), U64.to_str, |_| pointer_view()),

@@ -10,7 +10,11 @@ random stream and the spec's virtual time without a fixture. A fifth runs
 a sleeping task and another on one worker thread and checks that the
 second answers while the first sleeps. A sixth runs `cmd.exe` from a
 task with `Win.Cmd`, to its end and then line by line, with
-`(live-effects cmd)`, and checks that without it a run is unavailable.
+`(live-effects cmd)`. The `cmd-*` specs run on simulated processes:
+the same task against a fixture with exact arguments and a non-zero exit,
+a streaming task following paced lines on virtual time, a program that
+fails to start, a program killed while it runs, and a program with no
+fixture, which is unavailable.
 Two more follow a streaming task:
 its three paced updates arrive one turn each, in order, before the end;
 a stream that fails part way keeps the updates before the failure; and one

@@ -1,0 +1,10 @@
+roc-spec-io 1 process
+
+process
+arg text "--paced"
+stdout text "one\n"
+wait 100
+stdout text "two\n"
+wait 250
+stdout text "three\n"
+exit 0

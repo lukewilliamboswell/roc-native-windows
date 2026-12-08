@@ -10,6 +10,7 @@
 /examples/*/.roc-fuzz/
 /tests/accessibility/progress/build/
 /tests/native-input/build/
+/tests/cmd-ungranted/build/
 .zig-cache/
 .claude/
 /host/proptest-regressions/

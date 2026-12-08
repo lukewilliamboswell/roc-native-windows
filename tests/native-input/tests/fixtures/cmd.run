@@ -1,0 +1,18 @@
+roc-spec-io 1 process
+
+# output!: echo ran, then exit 7.
+process
+arg text "/d"
+arg text "/c"
+arg text "echo ran& exit 7"
+stdout text "ran\r\n"
+exit 7
+
+# spawn!: two lines, read one at a time.
+process
+arg text "/d"
+arg text "/c"
+arg text "echo one& echo two"
+stdout text "one\r\n"
+stdout text "two\r\n"
+exit 0

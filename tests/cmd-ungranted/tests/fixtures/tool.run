@@ -1,0 +1,6 @@
+roc-spec-io 1 process
+
+# The app was not granted Cmd, so this run is never used.
+process
+stdout text "granted?\n"
+exit 0

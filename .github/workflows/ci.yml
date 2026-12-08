@@ -247,7 +247,7 @@ jobs:
           eval "$(tests/serve-bundle.sh dist/platform)"
           staging="$RUNNER_TEMP/windows-arm64-validation"
           # Counter currently has a demo and no test-mode scenario.
-          for app in examples/{starter,todos,workers,files,http,appearance,variants} tests/native-input; do
+          for app in examples/{starter,todos,workers,files,http,appearance,variants} tests/native-input tests/cmd-ungranted; do
             (cd "$app" && roc ../../cli/windows.roc -- test --stage-native --target arm64mingw)
             mkdir -p "$staging/scenarios/$app"
             cp -R "$app/build/spec-executables/arm64mingw/." "$staging/scenarios/$app/"

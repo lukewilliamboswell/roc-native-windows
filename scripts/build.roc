@@ -24,6 +24,10 @@ zig_probe_cache = "build/link-inputs/zig-cache"
 # scenarios run only through the local `bench` task, never in test-native.
 examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "bench"]
 
+# Apps that exist only for their specs: checked, built and run with the
+# examples, never shipped. `cmd-ungranted` uses `Win.Cmd` without the grant.
+test_apps = ["tests/native-input", "tests/cmd-ungranted"]
+
 windows_targets = [
 	{ roc: "x64mingw", rust: "x86_64-pc-windows-gnullvm", zig: "x86_64-windows-gnu" },
 	{ roc: "arm64mingw", rust: "aarch64-pc-windows-gnullvm", zig: "aarch64-windows-gnu" },
@@ -89,7 +93,9 @@ bundle! = |roc| {
 check! = |roc| {
 	step!("roc-stable", ["fmt", "--check", "scripts"])?
 	step!(roc, ["fmt", "--check", "platform", "examples", "cli"])?
-	step!(roc, ["fmt", "--check", "tests/native-input/src"])?
+	for test_app in test_apps {
+		step!(roc, ["fmt", "--check", "${test_app}/src"])?
+	}
 	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/models.roc", "scripts/release.roc", "scripts/serve.roc", "scripts/bench.roc"] {
 		step!("roc-stable", ["test", file])?
 	}
@@ -135,7 +141,10 @@ check! = |roc| {
 			app_tool!(roc, "examples/${example}", ["fuzz", "--check"])?
 		}
 	}
-	app_tool!(roc, "tests/native-input", ["test", "--check"])
+	for test_app in test_apps {
+		app_tool!(roc, test_app, ["test", "--check"])?
+	}
+	Ok({})
 }
 
 # Every app command fails on Roc warnings (ROC_WINDOWS_STRICT). When
@@ -170,7 +179,10 @@ test_native! = |roc, options, verify| {
 	for example in examples.drop_if(|name| name == "bench") {
 		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
 	}
-	spec_tool!(roc, "tests/native-input", ["test"].concat(options), mode)
+	for test_app in test_apps {
+		spec_tool!(roc, test_app, ["test"].concat(options), mode)?
+	}
+	Ok({})
 }
 
 spec_tool! = |roc, dir, args, mode| {
@@ -202,7 +214,9 @@ build! = |roc| {
 		for example in examples.drop_if(|name| name == "bench" and target.roc != "x64mingw") {
 			app_tool!(roc, "examples/${example}", ["build", "--target", target.roc, "--profile", "dev"])?
 		}
-		app_tool!(roc, "tests/native-input", ["build", "--target", target.roc, "--profile", "dev"])?
+		for test_app in test_apps {
+			app_tool!(roc, test_app, ["build", "--target", target.roc, "--profile", "dev"])?
+		}
 	}
 	# The dev backend links every host feature, so feature gating is checked
 	# on optimized builds: one app without optional features, one with
