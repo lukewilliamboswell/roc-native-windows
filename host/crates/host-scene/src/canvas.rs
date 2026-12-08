@@ -317,6 +317,7 @@ pub struct LayerProps {
     pub stroke_dash: Vec<f64>,
     pub stroke_dash_offset: f64,
     pub fill_rule: FillRule,
+    /// Corner radius of `rects` marks, in DIPs.
     pub rect_radius: f64,
     pub space: LayerSpace,
     pub pick: LayerPick,
@@ -386,6 +387,8 @@ impl LayerProps {
                 visible,
                 if v.is_empty() || v == "all" {
                     Visibility::All
+                } else if v == "none" {
+                    Visibility::Ids(Arc::from([]))
                 } else {
                     parse_u32_list(v).map_or(Visibility::All, Visibility::Ids)
                 }
@@ -770,16 +773,12 @@ impl ResolvedLayer {
 
     /// World-space outline of mark `i` (`None` for empty or invalid marks).
     #[must_use]
-    pub fn mark_path(&self, i: usize, rect_radius: f64) -> Option<BezPath> {
+    pub fn mark_path(&self, i: usize) -> Option<BezPath> {
         match self.kind? {
             LayerKind::Shapes => Some(self.geometry.as_ref()?.features().get(i)?.path.clone()),
             LayerKind::Rects => {
-                let rect = self.mark_rect(i)?;
-                Some(if rect_radius > 0.0 {
-                    rect.to_rounded_rect(rect_radius).to_path(0.1)
-                } else {
-                    rect.to_path(0.1)
-                })
+                // Rounded corners are in DIPs and applied when painting.
+                Some(self.mark_rect(i)?.to_path(0.1))
             }
             LayerKind::Lines => {
                 let runs = self.runs.as_ref()?;
@@ -818,7 +817,7 @@ impl ResolvedLayer {
         match self.kind? {
             LayerKind::Shapes => Some(self.geometry.as_ref()?.features().get(i)?.bbox),
             LayerKind::Rects => self.mark_rect(i),
-            LayerKind::Lines => self.mark_path(i, 0.0).map(|p| p.bounding_box()),
+            LayerKind::Lines => self.mark_path(i).map(|p| p.bounding_box()),
         }
     }
 
@@ -947,8 +946,24 @@ pub fn paint_layer(
         if !bounds.inflate(pad, pad).overlaps(cull_world) {
             continue;
         }
-        let Some(path) = resolved.mark_path(i, props.rect_radius) else {
+        // `layer-rect-radius` is in DIPs: round the bar on the device, so
+        // corners stay round however the world is stretched.
+        let device_rect = (resolved.kind == Some(LayerKind::Rects) && props.rect_radius > 0.0)
+            .then(|| resolved.mark_rect(i))
+            .flatten()
+            .map(|r| {
+                to_device
+                    .transform_rect_bbox(r)
+                    .to_rounded_rect(props.rect_radius * dpi)
+                    .to_path(0.1)
+            });
+        let Some(path) = device_rect.clone().or_else(|| resolved.mark_path(i)) else {
             continue;
+        };
+        let path_to_device = if device_rect.is_some() {
+            Affine::IDENTITY
+        } else {
+            to_device
         };
         let hovered = layer.hovered == Some(i);
         let fill = hovered
@@ -970,7 +985,7 @@ pub fn paint_layer(
         if let Some(c) = fill
             && resolved.kind != Some(LayerKind::Lines)
         {
-            ctx.set_transform(to_device);
+            ctx.set_transform(path_to_device);
             ctx.set_paint(c);
             if props.fill_rule == FillRule::EvenOdd {
                 ctx.set_fill_rule(Fill::EvenOdd);
@@ -983,15 +998,15 @@ pub fn paint_layer(
         {
             ctx.set_paint(c);
             match props.stroke_scaling {
-                StrokeScaling::World => {
+                StrokeScaling::World if device_rect.is_none() => {
                     ctx.set_transform(to_device);
                     ctx.set_stroke(props.stroke_style(props.stroke_width));
                     ctx.stroke_path(&path);
                 }
-                StrokeScaling::Screen => {
+                StrokeScaling::World | StrokeScaling::Screen => {
                     ctx.set_transform(Affine::IDENTITY);
                     ctx.set_stroke(props.stroke_style(props.stroke_width * dpi));
-                    ctx.stroke_path(&(to_device * path));
+                    ctx.stroke_path(&(path_to_device * path));
                 }
             }
         }
@@ -1068,10 +1083,10 @@ pub fn pick_layer(
             LayerPick::None => false,
             LayerPick::Bounds => true,
             LayerPick::Fill => fill_contains(resolved, props, i, pt, radius),
-            LayerPick::Stroke => stroke_near(resolved, props, i, pt, radius.max(half_stroke)),
+            LayerPick::Stroke => stroke_near(resolved, i, pt, radius.max(half_stroke)),
             LayerPick::VisiblePainted => {
                 (has_fill && fill_contains(resolved, props, i, pt, radius))
-                    || (has_stroke && stroke_near(resolved, props, i, pt, radius.max(half_stroke)))
+                    || (has_stroke && stroke_near(resolved, i, pt, radius.max(half_stroke)))
             }
         };
         if hit {
@@ -1099,9 +1114,9 @@ fn fill_contains(
             .is_some_and(|r| r.inflate(radius, radius).contains(pt));
     }
     if resolved.kind == Some(LayerKind::Lines) {
-        return stroke_near(resolved, props, i, pt, radius);
+        return stroke_near(resolved, i, pt, radius);
     }
-    let Some(path) = resolved.mark_path(i, props.rect_radius) else {
+    let Some(path) = resolved.mark_path(i) else {
         return false;
     };
     let winding = path.winding(pt);
@@ -1111,14 +1126,8 @@ fn fill_contains(
     }
 }
 
-fn stroke_near(
-    resolved: &ResolvedLayer,
-    props: &LayerProps,
-    i: usize,
-    pt: Point,
-    reach: f64,
-) -> bool {
-    let Some(path) = resolved.mark_path(i, props.rect_radius) else {
+fn stroke_near(resolved: &ResolvedLayer, i: usize, pt: Point, reach: f64) -> bool {
+    let Some(path) = resolved.mark_path(i) else {
         return false;
     };
     let reach_sq = reach * reach;
@@ -1250,6 +1259,9 @@ mod tests {
         layer.set_attr("layer-visible", "71");
         assert_eq!(pick(&layer, 7.0), Some(71));
         assert_eq!(pick(&layer, 2.0), None, "hidden marks are not picked");
+        layer.set_attr("layer-visible", "none");
+        assert_eq!(pick(&layer, 7.0), None, "`none` hides every mark");
+        layer.set_attr("layer-visible", "all");
         layer.set_attr("layer-pick", "none");
         assert_eq!(pick(&layer, 7.0), None);
     }

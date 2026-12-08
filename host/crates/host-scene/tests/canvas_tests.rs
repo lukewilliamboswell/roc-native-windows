@@ -247,3 +247,17 @@ fn layer_changes_damage_only_the_canvas() {
     let frame = scene.render_rgba(200, 200);
     assert_eq!(rgba_at(&frame.pixels, 200, 70, 100), [0, 255, 0, 255]);
 }
+
+#[test]
+fn rect_corner_radius_is_in_dips_however_the_world_stretches() {
+    let mut scene = bar_scene("up");
+    scene.set_attr(BARS, "layer-rect-radius", "4");
+    let frame = scene.render_rgba(200, 200);
+    let px = |x, y| rgba_at(&frame.pixels, 200, x, y);
+    // Bar 70 covers DIP 50..90 x 50..150; a 4-DIP corner leaves the corner
+    // pixel empty but fills one DIP in from the edge 10 DIPs down (a
+    // 4-world-unit radius would be 40 DIPs and leave it empty too).
+    assert_eq!(px(50, 50)[3], 0, "corner is rounded");
+    assert_eq!(px(51, 60), [255, 0, 0, 255]);
+    assert_eq!(px(70, 100), [255, 0, 0, 255]);
+}
