@@ -58,7 +58,9 @@ pub(crate) const LARGE_MIN: usize = 1 << 20;
 pub(crate) const MAX_ALIGN: usize = SEGMENT_SIZE / 2;
 
 /// Default region reservation lower and upper bounds.
-const DEFAULT_REGION_MIN: usize = 16usize << 30;
+/// The floor is 64 GiB: one 4 MiB segment per live job, so 16,384 jobs, room
+/// for the 10,000 waiters the scheduler allows beside the active set.
+const DEFAULT_REGION_MIN: usize = 64usize << 30;
 const DEFAULT_REGION_MAX: usize = 1usize << 40;
 /// Floor when stepping down a default reservation in constrained environments.
 const REGION_STEPDOWN_MIN: usize = 64usize << 20;

@@ -51,8 +51,10 @@ pub(crate) const MAX_WORKER_THREADS: usize = 32;
 /// Static control-block table capacity across all concurrent pools (e.g. during
 /// pool recreation or parallel host tests) so threads never exhaust slots.
 const CONTROL_SLOT_CAPACITY: usize = 128;
-/// Initial stack commit for each worker job fiber (64 KiB, §4.2).
-pub(crate) const FIBER_COMMIT_BYTES: usize = 64 << 10;
+/// Initial stack commit for each worker job fiber (16 KiB). The stack grows
+/// on demand past it to the reservation; a waiting job holds only what it
+/// used (W2, measured in docs/internal/w-bench-results.md).
+pub(crate) const FIBER_COMMIT_BYTES: usize = 16 << 10;
 /// Virtual stack reservation for each worker job fiber (8 MiB, §4.2).
 pub(crate) const FIBER_RESERVE_BYTES: usize = 8 << 20;
 /// Committed stack ceiling for recycling a fiber on normal completion (256 KiB, §4.2).
@@ -3819,7 +3821,7 @@ fn worker_thread_main(
                     ws.recycled_fibers = recycled_fibers.len();
                 }
             } else {
-                // SAFETY: Create job fiber with 64 KiB commit, 8 MiB reserve, FLOAT_SWITCH (§4.2).
+                // SAFETY: Create job fiber with 16 KiB commit, 8 MiB reserve, FLOAT_SWITCH (§4.2).
                 let created = unsafe {
                     CreateFiberEx(
                         FIBER_COMMIT_BYTES,
