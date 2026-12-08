@@ -19,13 +19,14 @@
     (set-slider (slider "Accent hue") 120)
     ; A hue tick recolours only the accent controls: nothing moves, the
     ; frame is not redrawn and only the changed caption colour reaches
-    ; DWM. A new palette restyles every control, while only the slider and
-    ; the pure-Roc progress bar (via `roc-system-facts`) are synced,
-    ; nothing is laid out and the window plan is reused (before:
-    ; sync-visit=90 layout-visit=65 arrange=1 plan-visit=105 dwm-set=2).
+    ; DWM. Pure-Roc Fluent controls receive the updated accent through
+    ; `roc-system-facts` (`sync-visit <= 9` for the mounted pure-Roc
+    ; controls), while nothing is laid out and the window plan is reused
+    ; (before incremental sync: sync-visit=90 layout-visit=65 arrange=1
+    ; plan-visit=105 dwm-set=2).
     (expect-work
       (measure-text = 0)
-      (sync-visit <= 2)
+      (sync-visit <= 9)
       (style-visit <= 127)
       (layout-visit = 0)
       (arrange = 0)

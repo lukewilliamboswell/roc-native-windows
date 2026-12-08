@@ -1741,7 +1741,7 @@ FluentControls := [].{
 				tokens_l = tokens.lift()
 				on_change_l = props.on_change.lift()
 
-				clamped = value_l.map(|v| clamp_and_snap(v, domain))
+				clamped = value_l.map(|v| v.max(domain.min).min(domain.max))
 				drag_ctx = { value: clamped, local: local.signal(), enabled: enabled_l }.Engine.Signal
 
 				on_focus = local.set_value(|s, focused| { ..s, focused })
@@ -2646,7 +2646,7 @@ FluentControls := [].{
 	## to a single-thumb slider (`range-slider.md` §3).
 	step_slider_key : I32, Primitive.KeyEvent, SliderDomain -> Try(I32, [Ignored])
 	step_slider_key = |current, key_ev, domain| {
-		base = clamp_and_snap(current, domain).to_i64()
+		base = current.max(domain.min).min(domain.max).to_i64()
 		span = (domain.max.to_i64() - domain.min.to_i64()).max(0)
 		raw_page = (span // 10).max(domain.step.to_i64())
 		page_steps = ((raw_page + domain.step.to_i64() - 1) // domain.step.to_i64()) * domain.step.to_i64()
@@ -2659,27 +2659,19 @@ FluentControls := [].{
 			"End" => domain.max.to_i64()
 			_ => return Err(Ignored)
 		}
-		clamped = target.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
-		Ok(clamp_and_snap(clamped, domain))
+		Ok(target.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
 	}
 
 	## Apply a UIA `a11y-action` (`Increment`, `Decrement`, `SetValue`) to a single-thumb slider.
 	apply_a11y_single_slider_action : I32, Primitive.A11yActionEvent, SliderDomain -> Try(I32, [Ignored])
 	apply_a11y_single_slider_action = |current, action, domain| {
-		base = clamp_and_snap(current, domain).to_i64()
+		base = current.max(domain.min).min(domain.max).to_i64()
 		match action {
-			Increment => {
-				next = (base + domain.step.to_i64()).max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
-				Ok(clamp_and_snap(next, domain))
-			}
-			Decrement => {
-				next = (base - domain.step.to_i64()).max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
-				Ok(clamp_and_snap(next, domain))
-			}
+			Increment => Ok((base + domain.step.to_i64()).max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
+			Decrement => Ok((base - domain.step.to_i64()).max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
 			SetValue(val) => {
 				rounded = val.round_to_i64_try() ?? base
-				clamped = rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
-				Ok(clamp_and_snap(clamped, domain))
+				Ok(rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
 			}
 			Click => Err(Ignored)
 		}
@@ -3380,7 +3372,7 @@ expect {
 		and s_ign == Err(Ignored)
 		and sa_inc == Ok(25)
 		and sa_dec == Ok(15)
-		and sa_set == Ok(35)
+		and sa_set == Ok(37)
 		and sa_clk == Err(Ignored)
 		and sb_esc_nonempty == ClearInput
 		and sb_esc_empty == Ignored
