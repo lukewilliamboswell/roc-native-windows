@@ -169,9 +169,9 @@ Worker := [].{
 		on_cancel : [Stop, Finish],
 		memory_expect_mib : U32,
 		memory_limit_mib : U32,
-		send : (input -> Try({ bytes : List(U8), files : List(FileInternal.File) }, [TooDeep, NanKeys])),
-		receive : (List(U8), List(FileInternal.File) -> Answer(output, error)),
-		entry! : (List(U8), List(FileInternal.File) => List(U8)),
+		send : (input -> Try({ bytes : List(U8), handles : List(WorkerRuntime.Held) }, [TooDeep, NanKeys])),
+		receive : (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)),
+		entry! : (List(U8), List(WorkerRuntime.Handle) => List(U8)),
 	}.{
 
 		## The task's entry for `Program.with_workers`. Register each task
@@ -201,8 +201,8 @@ Worker := [].{
 		## result is `NanKeys`.
 		request : Task(input, output, error), input -> Engine.Request
 		request = |t, input| match (t.send)(input) {
-			Ok({ bytes, files }) => WorkerRuntime.request({ task: t.name, input: bytes, files, timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: None })
-			Err(why) => WorkerRuntime.request({ task: t.name, input: [], files: [], timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: refusal_of(why) })
+			Ok({ bytes, handles }) => WorkerRuntime.request({ task: t.name, input: bytes, handles, timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: None })
+			Err(why) => WorkerRuntime.request({ task: t.name, input: [], handles: [], timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: refusal_of(why) })
 		}
 
 		## Read a raw result through the task's declared protocol: the
@@ -232,8 +232,8 @@ Worker := [].{
 			memory_expect_mib,
 			memory_limit_mib,
 			send: |input| sent(name, input),
-			receive: |bytes, files| received(name, bytes, files),
-			entry!: |bytes, files| answer_of(name, run!(held_input(name, bytes, files))),
+			receive: |bytes, handles| received(name, bytes, handles),
+			entry!: |bytes, handles| answer_of(name, run!(held_input(name, bytes, handles))),
 		}
 	}
 
@@ -386,7 +386,7 @@ Worker := [].{
 		{ name, prepare! } = props
 		{
 			name,
-			build!: |bytes, files| prepare!(held_input(name, bytes, files)),
+			build!: |bytes, handles| prepare!(held_input(name, bytes, handles)),
 			send: |init| sent(name, init),
 			fail: |error| encoded_answer(name, error, 1),
 		}
@@ -413,7 +413,7 @@ Worker := [].{
 	## A preparation's task's entry for its preparation's `registration`,
 	## from the task's `registration()`: the task's name and how it runs on
 	## the typed state.
-	PreparedTaskEntry(state) :: { name : Str, run! : (state, List(U8), List(FileInternal.File) => List(U8)) }
+	PreparedTaskEntry(state) :: { name : Str, run! : (state, List(U8), List(WorkerRuntime.Handle) => List(U8)) }
 
 	## A task of a preparation, from a `Question(init, input)` to `output`,
 	## failing with the preparation's `error`. Use it as a [Task] is used:
@@ -427,9 +427,9 @@ Worker := [].{
 		on_cancel : [Stop, Finish],
 		memory_expect_mib : U32,
 		memory_limit_mib : U32,
-		send_init : (init -> Try({ bytes : List(U8), files : List(FileInternal.File) }, [TooDeep, NanKeys])),
-		send_input : (input -> Try({ bytes : List(U8), files : List(FileInternal.File) }, [TooDeep, NanKeys])),
-		receive : (List(U8), List(FileInternal.File) -> Answer(output, error)),
+		send_init : (init -> Try({ bytes : List(U8), handles : List(WorkerRuntime.Held) }, [TooDeep, NanKeys])),
+		send_input : (input -> Try({ bytes : List(U8), handles : List(WorkerRuntime.Held) }, [TooDeep, NanKeys])),
+		receive : (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)),
 		entry : PreparedTaskEntry(state),
 	}.{
 
@@ -454,10 +454,10 @@ Worker := [].{
 		request : PreparedTask(init, state, input, output, error), Question(init, input) -> Engine.Request
 		request = |t, { init, input }| match ((t.send_init)(init), (t.send_input)(input)) {
 			(Ok(initialized), Ok(asked)) => {
-				of = Prepared({ name: t.prep, input_len: initialized.bytes.len(), input_files: initialized.files.len() })
-				WorkerRuntime.request({ task: t.name, input: initialized.bytes.concat(asked.bytes), files: initialized.files.concat(asked.files), timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: of, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: None })
+				of = Prepared({ name: t.prep, input_len: initialized.bytes.len(), input_handles: initialized.handles.len() })
+				WorkerRuntime.request({ task: t.name, input: initialized.bytes.concat(asked.bytes), handles: initialized.handles.concat(asked.handles), timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: of, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: None })
 			}
-			(Err(why), _) | (_, Err(why)) => WorkerRuntime.request({ task: t.name, input: [], files: [], timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Prepared({ name: t.prep, input_len: 0, input_files: 0 }), memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: refusal_of(why) })
+			(Err(why), _) | (_, Err(why)) => WorkerRuntime.request({ task: t.name, input: [], handles: [], timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Prepared({ name: t.prep, input_len: 0, input_handles: 0 }), memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: refusal_of(why) })
 		}
 
 		## The answer to a `request`, as `Task.result`.
@@ -471,8 +471,8 @@ Worker := [].{
 ## bytes, file readers and one captured preparation state.
 WorkerPreparation(init, state, error) :: {
 	name : Str,
-	build! : (List(U8), List(FileInternal.File) => Try(state, error)),
-	send : (init -> Try({ bytes : List(U8), files : List(FileInternal.File) }, [TooDeep, NanKeys])),
+	build! : (List(U8), List(WorkerRuntime.Handle) => Try(state, error)),
+	send : (init -> Try({ bytes : List(U8), handles : List(WorkerRuntime.Held) }, [TooDeep, NanKeys])),
 	fail : (error -> List(U8)),
 }.{
 
@@ -497,10 +497,10 @@ WorkerPreparation(init, state, error) :: {
 			memory_limit_mib,
 			send_init: p.send,
 			send_input: |input| sent(name, input),
-			receive: |bytes, files| received(name, bytes, files),
+			receive: |bytes, handles| received(name, bytes, handles),
 			entry: {
 				name,
-				run!: |state, bytes, files| answer_of(name, run!(state, held_input(name, bytes, files))),
+				run!: |state, bytes, handles| answer_of(name, run!(state, held_input(name, bytes, handles))),
 			},
 		}
 	}
@@ -547,8 +547,8 @@ WorkerPreparation(init, state, error) :: {
 ## value the writer writes (`WireCodec.max_cbor_depth`), so a refusal is
 ## a platform bug, or a handwritten codec whose parser does not read what
 ## its encoder writes: the app's contract error.
-held_input : Str, List(U8), List(FileInternal.File) -> input where [input.Wire.Sendable]
-held_input = |name, bytes, files| match Wire.decode_with_held(bytes, files) {
+held_input : Str, List(U8), List(WorkerRuntime.Handle) -> input where [input.Wire.Sendable]
+held_input = |name, bytes, handles| match Wire.decode_with_held(bytes, handles) {
 	Ok(input) => input
 	Err(_) => crash "contract: worker task \"${name}\" was sent bytes that are not its input type"
 }
@@ -570,9 +570,9 @@ answer_of = |name, answer| match answer {
 
 ## One side of an answer, with its flag byte.
 encoded_answer : Str, value, U8 -> List(U8) where [value.Wire.Sendable]
-encoded_answer = |name, value, flag| match Wire.encode_with_files(name, value) {
-	Ok({ files, .. }) if files.len() > WorkerRuntime.answer_file_limit => WorkerRuntime.task_answer(name, [3], [])
-	Ok({ bytes, files }) => WorkerRuntime.task_answer(name, bytes.append(flag), files)
+encoded_answer = |name, value, flag| match Wire.encode_with_handles(name, value) {
+	Ok({ handles, .. }) if handles.len() > WorkerRuntime.answer_file_limit => WorkerRuntime.task_answer(name, [3], [])
+	Ok({ bytes, handles }) => WorkerRuntime.task_answer(name, bytes.append(flag), handles)
 	Err(TooDeep) => WorkerRuntime.task_answer(name, [2], [])
 	Err(NanKeys) => WorkerRuntime.task_answer(name, [4], [])
 }
@@ -588,15 +588,15 @@ Answer(output, error) : [Value(output), TaskError(error), TooDeep, NanKeys, TooM
 ## (`WireCodec.max_cbor_depth`). The one exception is a handwritten codec
 ## whose parser does not read what its encoder writes, the app's contract
 ## error.
-received : Str, List(U8), List(FileInternal.File) -> Answer(output, error) where [output.Wire.Sendable, error.Wire.Sendable]
-received = |name, bytes, files| {
+received : Str, List(U8), List(WorkerRuntime.Handle) -> Answer(output, error) where [output.Wire.Sendable, error.Wire.Sendable]
+received = |name, bytes, handles| {
 	body = bytes.drop_last(1)
 	match bytes.last() {
-		Ok(0) => match Wire.decode_with_held(body, files) {
+		Ok(0) => match Wire.decode_with_held(body, handles) {
 			Ok(value) => Value(value)
 			Err(_) => crash "contract: worker task \"${name}\" answered with bytes that are not its output type"
 		}
-		Ok(1) => match Wire.decode_with_held(body, files) {
+		Ok(1) => match Wire.decode_with_held(body, handles) {
 			Ok(error) => TaskError(error)
 			Err(_) => crash "contract: worker task \"${name}\" answered with bytes that are not its error type"
 		}
@@ -608,13 +608,13 @@ received = |name, bytes, files| {
 }
 
 ## A worker request's result as a task's: its answer, or why there is none.
-answered : Engine.Result, (List(U8), List(FileInternal.File) -> Answer(output, error)) -> Try(output, [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
+answered : Engine.Result, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
 answered = |res, receive| answer_from(WorkerRuntime.outcome(res), receive)
 
-answer_from : WorkerRuntime.Outcome, (List(U8), List(FileInternal.File) -> Answer(output, error)) -> Try(output, [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
+answer_from : WorkerRuntime.Outcome, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
 answer_from = |outcome, receive| match outcome {
-	Reply({ output, files }) =>
-		match receive(output, files) {
+	Reply({ output, handles }) =>
+		match receive(output, WorkerRuntime.on_page(handles)) {
 			Value(value) => Ok(value)
 			TaskError(error) => Err(Failed(error))
 			TooDeep => Err(TooDeep)
@@ -631,8 +631,8 @@ answer_from = |outcome, receive| match outcome {
 ## A request's payload and the files it refers to, or why it is not sent:
 ## `TooDeep` when the input is nested past the payload bound, `NanKeys` when
 ## a dictionary in it holds two NaN keys.
-sent : Str, input -> Try({ bytes : List(U8), files : List(FileInternal.File) }, [TooDeep, NanKeys]) where [input.Wire.Sendable]
-sent = |name, input| Wire.encode_with_files(name, input)
+sent : Str, input -> Try({ bytes : List(U8), handles : List(WorkerRuntime.Held) }, [TooDeep, NanKeys]) where [input.Wire.Sendable]
+sent = |name, input| Wire.encode_with_handles(name, input)
 
 ## Why a request's input is not sent, as the request's `refusal`.
 refusal_of : [TooDeep, NanKeys] -> [None, TooDeep, NanKeys]
@@ -738,7 +738,7 @@ expect {
 	deep : Try(Chain, Worker.Never)
 	deep = Ok(chain(129))
 	files : Try(List(FileInternal.File), Worker.Never)
-	files = Ok((0.U64).until(65).fold([], |held, i| held.append(FileInternal.held_file(Box.box(0x1010001 + i)))))
+	files = Ok((0.U64).until(65).fold([], |held, i| held.append(FileInternal.held_file(EngineHost.handle_from_box(Box.box(0x1010001 + i))))))
 	keys : Try(Dict(F64, U8), Worker.Never)
 	keys = Ok(Dict.empty().insert(F64.nan, 1).insert(F64.nan, 2))
 	{ at_bound: sent("chain", chain(128)).is_ok(), past_bound: sent("chain", chain(129)).is_err(), deep: answer_of("chain", deep), many: answer_of("files", files), nan: answer_of("keys", keys) } == {
@@ -752,9 +752,9 @@ expect {
 
 ## A task that cannot fail matches its result without a Failed arm.
 expect {
-	receive : List(U8), List(FileInternal.File) -> Answer(U64, Worker.Never)
-	receive = |bytes, files| received("test/double", bytes, files)
-	outcome = Reply({ output: WireCodec.encode(42.U64).append(0), files: [] })
+	receive : List(U8), List(WorkerRuntime.Handle) -> Answer(U64, Worker.Never)
+	receive = |bytes, handles| received("test/double", bytes, handles)
+	outcome = Reply({ output: WireCodec.encode(42.U64).append(0), handles: [] })
 	shown = match answer_from(outcome, receive) {
 		Ok(n) => n.to_str()
 		Err(Timeout) => "late"
@@ -830,7 +830,7 @@ expect {
 
 ## WorkerRuntime.outcome maps Refused through answer_from to Err(Refused).
 expect {
-	receive : List(U8), List(FileInternal.File) -> Answer(U64, Worker.Never)
-	receive = |bytes, files| received("test/refused", bytes, files)
+	receive : List(U8), List(WorkerRuntime.Handle) -> Answer(U64, Worker.Never)
+	receive = |bytes, handles| received("test/refused", bytes, handles)
 	answer_from(Refused, receive) == Err(Refused)
 }

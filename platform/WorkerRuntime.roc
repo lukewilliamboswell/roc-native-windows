@@ -1,14 +1,19 @@
 import engine.Engine
 import engine.EngineHost
 import FileInternal
+import HandleWire
 import ServiceWire
 
 ## Windows worker registration and the adapters at the UI and worker
-## boundaries. It preserves the prepared state's one opaque box.
+## boundaries. It preserves the prepared state's one opaque box. Requests
+## and answers carry host handles of any kind alike (`HandleWire`).
 WorkerRuntime := [].{
 
-	## The Windows platform file whose handle the worker adapter transfers.
-	File : FileInternal.File
+	## A handle a job receives, as its input's parser takes it.
+	Handle : HandleWire.Attachment
+
+	## A handle leaving in a request or an answer, with its kind's request record.
+	Held : HandleWire.Held
 
 	## Hosted file operations supplied by the Windows platform to a running job.
 	JobEffects : FileInternal.JobEffects
@@ -19,7 +24,7 @@ WorkerRuntime := [].{
 	## A worker task as the catalogue holds it (design.md, "Workers"): a
 	## namespaced name (`"example.org/search/filter"`) and its effectful
 	## entry `run!`, from input bytes and the handles the worker's host minted
-	## for the job's files to its answer, `n:u32 (token:u64)* output:rest`.
+	## for the handles its request carried to its answer, `n:u32 (token:u64)* output:rest`.
 	## `Worker` makes one from a typed task; apps list it in `with_workers`.
 	##
 	## A preparation registers under its own name with the names of the
@@ -27,21 +32,21 @@ WorkerRuntime := [].{
 	## [Prepared] value those tasks read; a task that is not a preparation's has no
 	## `tasks`. A preparation's `run!`, and a task's `prepare!`, are contract
 	## errors.
-	Registration :: { name : Str, is_preparation : Bool, tasks : List(Str), run! : (List(U8), List(File) => List(U8)), prepare! : (List(U8), List(File) => Prepared) }
+	Registration :: { name : Str, is_preparation : Bool, tasks : List(Str), run! : (List(U8), List(Handle) => List(U8)), prepare! : (List(U8), List(Handle) => Prepared) }
 
 	## For the worker adapter: the task `name`, whose effectful entry `run!`
-	## turns a request's input bytes and the handles of its files into its
+	## turns a request's input bytes and the handles it carried into its
 	## answer, `n:u32 (token:u64)* output:rest`. It runs in a worker
 	## instance, where it may call the platform's hosted effects on those
 	## handles and on builders it opens.
-	registration : Str, (List(U8), List(File) => List(U8)) -> Registration
+	registration : Str, (List(U8), List(Handle) => List(U8)) -> Registration
 	registration = |name, run!| { name, is_preparation: False, tasks: [], run!, prepare!: not_prepared }
 
 	## For the worker adapter: the preparation `name`, whose state the tasks
 	## `tasks` read. `prepare!` turns the preparation's input bytes and its
 	## files into the [Prepared] value a worker instance may keep between
 	## jobs; every answer must be what preparing afresh and asking would give.
-	registration_prepared : Str, List(Str), (List(U8), List(File) => Prepared) -> Registration
+	registration_prepared : Str, List(Str), (List(U8), List(Handle) => Prepared) -> Registration
 	registration_prepared = |name, tasks, prepare!| { name, is_preparation: True, tasks, run!: |_, _| crash "contract: worker task \"${name}\" is a preparation; ask one of its tasks", prepare! }
 
 	## A preparation's state as the worker adapter builds it: the
@@ -49,10 +54,10 @@ WorkerRuntime := [].{
 	## runs one of its tasks, `ask!(task, input_bytes, files)`, and answers as
 	## a task's entry does. `work_prepare!` turns it into the [Kept] value
 	## the worker's host holds.
-	Prepared :: { prep : Str, ask! : (Str, List(U8), List(File) => List(U8)) }
+	Prepared :: { prep : Str, ask! : (Str, List(U8), List(Handle) => List(U8)) }
 
 	## For the worker adapter: the prepared state of the preparation `prep`.
-	kept : Str, (Str, List(U8), List(File) => List(U8)) -> Prepared
+	kept : Str, (Str, List(U8), List(Handle) => List(U8)) -> Prepared
 	kept = |prep, ask!| { prep, ask! }
 
 	## A preparation's state as a worker instance holds it between jobs
@@ -86,7 +91,7 @@ WorkerRuntime := [].{
 		match registrations.find_first(|r| r.name == name) {
 			Ok(r) if !r.is_preparation => {
 				run! = r.run!
-				owned_bytes(run!(payload.drop_first(at), FileInternal.job_files(handles, effects)))
+				owned_bytes(run!(payload.drop_first(at), HandleWire.in_job(handles, effects)))
 			}
 			Ok(_) => crash "contract: worker task \"${name}\" is a preparation; ask one of its tasks"
 			Err(_) =>
@@ -110,9 +115,9 @@ WorkerRuntime := [].{
 		match registrations.find_first(|r| r.name == prep and r.is_preparation) {
 			Ok(r) => {
 				prepare! = r.prepare!
-				prepared = prepare!(payload.drop_first(at), FileInternal.job_files(handles, effects))
+				prepared = prepare!(payload.drop_first(at), HandleWire.in_job(handles, effects))
 				ask! = prepared.ask!
-				{ prep: prepared.prep, ask!: Box.box(|task, bytes, task_handles| ask!(task, bytes, FileInternal.job_files(task_handles, effects))) }
+				{ prep: prepared.prep, ask!: Box.box(|task, bytes, task_handles| ask!(task, bytes, HandleWire.in_job(task_handles, effects))) }
 			}
 			Err(_) => crash "contract: worker task \"${prep}\" is not a preparation registered in this module"
 		}
@@ -130,18 +135,18 @@ WorkerRuntime := [].{
 
 	## For the worker layer: a job's answer as its entry returns it,
 	## `n:u32 (token:u64)* output:rest`, from the answer's bytes and the
-	## files it holds, in the order the bytes refer to them. Each must be a
-	## handle the job holds. An answer may hold at most `answer_file_limit`
-	## files (design.md, "Boundedness"): the worker layer answers more as
+	## handles it holds, of any kind, in the order the bytes refer to them.
+	## Each must be a handle the job holds. An answer may hold at most
+	## `answer_file_limit` handles (design.md, "Boundedness"): the worker layer answers more as
 	## `TooManyFiles` before it gets here, so more here is a platform bug.
-	task_answer : Str, List(U8), List(File) -> List(U8)
-	task_answer = |name, bytes, files| {
-		if files.len() > WorkerRuntime.answer_file_limit {
-			crash "internal: worker task \"${name}\" answered with ${files.len().to_str()} files past the bound of ${WorkerRuntime.answer_file_limit.to_str()} the worker layer refuses"
+	task_answer : Str, List(U8), List(Held) -> List(U8)
+	task_answer = |name, bytes, handles| {
+		if handles.len() > WorkerRuntime.answer_file_limit {
+			crash "internal: worker task \"${name}\" answered with ${handles.len().to_str()} handles past the bound of ${WorkerRuntime.answer_file_limit.to_str()} the worker layer refuses"
 		}
-		var $b = put_u32(List.with_capacity(4 + 8 * files.len() + bytes.len()), files.len().to_u32_wrap())
-		for f in files {
-			$b = put_u64($b, FileInternal.file_ref(f).token)
+		var $b = put_u32(List.with_capacity(4 + 8 * handles.len() + bytes.len()), handles.len().to_u32_wrap())
+		for h in handles {
+			$b = put_u64($b, h.handle.token())
 		}
 		$b.concat(bytes)
 	}
@@ -151,7 +156,11 @@ WorkerRuntime := [].{
 	message_handle_limit : U64
 	message_handle_limit = 64
 
-	## For the worker layer: how many files one job's answer may hold.
+	## The handles an answer gave the page, for the output's parser.
+	on_page : List(EngineHost.HostHandle) -> List(Handle)
+	on_page = HandleWire.on_page
+
+	## For the worker layer: how many handles one job's answer may hold.
 	answer_file_limit : U64
 	answer_file_limit = WorkerRuntime.message_handle_limit
 
@@ -197,15 +206,16 @@ WorkerRuntime := [].{
 	capacity_answer : U16
 	capacity_answer = 85
 
-	## Encoded task input and its file handles, timeout, lifetime and memory rules.
+	## Encoded task input and the handles it holds (each with its kind's
+	## request record), timeout, lifetime and memory rules.
 	RequestProps : {
 		task : Str,
 		input : List(U8),
-		files : List(File),
+		handles : List(Held),
 		timeout_ms : U32,
 		on_dispose : [Stop, Keep],
 		on_cancel : [Stop, Finish],
-		prepared : [Unprepared, Prepared({ name : Str, input_len : U64, input_files : U64 })],
+		prepared : [Unprepared, Prepared({ name : Str, input_len : U64, input_handles : U64 })],
 		memory_expect_mib : U32,
 		memory_limit_mib : U32,
 		refusal : [None, TooDeep, NanKeys],
@@ -215,7 +225,7 @@ WorkerRuntime := [].{
 	request : RequestProps -> Engine.Request
 	request = |props| {
 		local_refusal = match props.refusal {
-			None if props.files.len() > WorkerRuntime.message_handle_limit => Refused([3])
+			None if props.handles.len() > WorkerRuntime.message_handle_limit => Refused([3])
 			None => None
 			TooDeep => Refused([1])
 			NanKeys => Refused([2])
@@ -223,7 +233,7 @@ WorkerRuntime := [].{
 		payload = if (local_refusal == None) request_payload(props) else ServiceWire.put_str([], props.task)
 		policy : EngineHost.ServicePolicy
 		policy = { dispose: if (props.on_dispose == Keep) Keep else Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
-		EngineHost.service_request({ kind: WorkerRuntime.service_kind, payload, handles: if (local_refusal == None) props.files.map(FileInternal.blob_handle) else [], policy, local_refusal })
+		EngineHost.service_request({ kind: WorkerRuntime.service_kind, payload, handles: if (local_refusal == None) props.handles.map(|h| h.handle) else [], policy, local_refusal })
 	}
 
 	## Service framing gives this adapter the name first. Construction
@@ -238,8 +248,9 @@ WorkerRuntime := [].{
 		if (names.contains(name)) Ok({}) else Err("worker task ${Str.inspect(name)} is not registered; add its registration to with_workers")
 	}
 
-	## A worker completion or the reason no task answer was delivered.
-	Outcome : [Reply({ output : List(U8), files : List(File) }), Timeout, Refused, TooDeep, NanKeys, Lost(WorkFault)]
+	## A worker completion, with the handles its answer gave the page, or
+	## the reason no task answer was delivered.
+	Outcome : [Reply({ output : List(U8), handles : List(EngineHost.HostHandle) }), Timeout, Refused, TooDeep, NanKeys, Lost(WorkFault)]
 
 	## Strictly interpret a worker answer from the generic effect channel.
 	outcome : Engine.Result -> Outcome
@@ -266,16 +277,15 @@ outcome_of = |service| match service {
 }
 
 ## A plain task cannot be called as a preparation.
-not_prepared : List(U8), List(WorkerRuntime.File) => WorkerRuntime.Prepared
+not_prepared : List(U8), List(WorkerRuntime.Handle) => WorkerRuntime.Prepared
 not_prepared = |_, _| crash "internal: a task that is not a preparation was prepared"
 
 request_payload : WorkerRuntime.RequestProps -> List(U8)
 request_payload = |props| {
-	{ task, input, files, timeout_ms, on_cancel, prepared, memory_expect_mib, memory_limit_mib, .. } = props
-	var $bytes = put_u32(put_u32(put_str([], task), input.len().to_u32_wrap()).concat(input), files.len().to_u32_wrap())
-	for file in files {
-		{ start, len, .. } = FileInternal.file_ref(file)
-		$bytes = put_u64(put_u64($bytes, start), len)
+	{ task, input, handles, timeout_ms, on_cancel, prepared, memory_expect_mib, memory_limit_mib, .. } = props
+	var $bytes = put_u32(put_u32(put_str([], task), input.len().to_u32_wrap()).concat(input), handles.len().to_u32_wrap())
+	for held in handles {
+		$bytes = $bytes.concat(held.record)
 	}
 	cancel : U8
 	cancel = match on_cancel {
@@ -285,11 +295,11 @@ request_payload = |props| {
 	next = put_u32($bytes, timeout_ms.min(600000)).append(cancel)
 	with_prep = match prepared {
 		Unprepared => next.append(0)
-		Prepared({ name, input_len, input_files }) => {
-			if input_len > input.len() or input_files > files.len() {
+		Prepared({ name, input_len, input_handles }) => {
+			if input_len > input.len() or input_handles > handles.len() {
 				crash "contract: worker task ${Str.inspect(task)} says its preparation exceeds the request"
 			}
-			put_u32(put_u32(put_str(next.append(1), name), input_len.to_u32_wrap()), input_files.to_u32_wrap())
+			put_u32(put_u32(put_str(next.append(1), name), input_len.to_u32_wrap()), input_handles.to_u32_wrap())
 		}
 	}
 	put_u32(put_u32(with_prep, memory_expect_mib), memory_limit_mib)
@@ -341,6 +351,24 @@ work_fault = |class| match class {
 	_ => crash "contract: effect result tag 11 carries unknown fault class ${class.to_str()}"
 }
 
+## A request writes each handle's request record in order, whatever its
+## kind: a file's range, and nothing for a kind without one. An answer
+## gives the page every handle in order, a file's snapshot skipped.
+expect {
+	file = EngineHost.handle_from_box(Box.box(0x1010001.U64))
+	probe = EngineHost.handle_from_box(Box.box(0x2020001.U64))
+	range = ServiceWire.put_u64(ServiceWire.put_u64([], 4), 3)
+	payload = request_payload({ task: "a", input: [], handles: [{ handle: file, record: range }, { handle: probe, record: [] }], timeout_ms: 0, on_dispose: Stop, on_cancel: Stop, prepared: Unprepared, memory_expect_mib: 0, memory_limit_mib: 0, refusal: None })
+	carried = payload.drop_first(9).take_first(4 + 16)
+	snapshot = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64(ServiceWire.put_u32([], 2), 10), "a.bin"), "")
+	reply = outcome_of(Answered({ tag: 10, payload: snapshot.concat([7]), handles: [file, probe] }))
+	kinds = match reply {
+		Reply({ output, handles }) => (output, handles.len())
+		_ => ([], 0)
+	}
+	carried == ServiceWire.put_u32([], 2).concat(range) and kinds == ([7], 2)
+}
+
 ## A request whose handle could not go answers its fault, and nothing moved.
 expect {
 	lost = |class| outcome_of(Answered({ tag: 11, payload: [class], handles: [] }))
@@ -378,7 +406,7 @@ expect {
 	payload = request_payload({
 		task: "a",
 		input: [9],
-		files: [],
+		handles: [],
 		timeout_ms: 0,
 		on_dispose: Stop,
 		on_cancel: Stop,

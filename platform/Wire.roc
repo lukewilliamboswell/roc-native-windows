@@ -37,7 +37,7 @@ Wire := [].{
 	## A wrong wire value at a byte offset or a missing required field.
 	Error : WireCodec.Error
 
-	## The opaque context a Web codec carries alongside an attached file.
+	## The opaque context a codec carries alongside an attached handle.
 	Scope : FileWire.Scope
 
 	## An attached resource already supplied by the format. Pass it through

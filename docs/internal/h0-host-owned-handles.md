@@ -393,6 +393,31 @@ model and its property test agree on the version here.
   reach Roc with no record. Roc still sends and decodes files only: its
   `Scope`, `decode_worker_answer` and `Outcome` were not generalised, since
   no kind but files exists in Roc yet.
+- **The Roc side of H4 followed (Stage 2, shard H4-Roc/N5).** A new
+  platform module, `HandleWire.roc`, holds what every kind shares: the
+  wire `Scope` (where the receiving value lives, and on the way out the
+  handle's request record), `Held` (a handle leaving with its record),
+  `attach` for a type's encoder, `take(attachment, kind)` for its parser
+  (refusing another kind), `in_job`/`on_page` for the receiving side, and
+  `kind`. `FileWire` encodes to `List(Held)` and decodes from attachments;
+  `WorkerRuntime`'s request props carry `handles : List(Held)` and
+  `request_payload` writes each record verbatim (a file's range; nothing
+  for a kind without one, as `JobRequest::read` expects); `task_answer`
+  writes any handle's token; `decode_worker_answer` skips a file's
+  snapshot and expects no record for any other kind, as `work_answer`
+  writes; `Outcome.Reply` carries the page's handles and the reader turns
+  them into attachments. `JobEffects` moved to `HandleWire` unchanged: it
+  stays the file effects every job is handed, and a new kind does not
+  extend it, because its feature's module calls its own hosted functions
+  (D11). So a new kind (a connection, a process) is an opaque type with
+  an encoder that calls `HandleWire.attach(handle, record)` and a parser
+  that calls `HandleWire.take(attachment, kind)`; nothing else in the
+  platform names it. `FileWire.roc`'s test-only `Probe` (kind 2, the
+  host's probe kind) shows it: it travels beside a file in a request with
+  no record, comes back in an answer with no snapshot, and a parser handed
+  the wrong kind refuses the payload. The engine needed no change.
+  `WorkFault`'s `HandleUnavailable` (24) and `ExclusiveInPreparation` (25)
+  were already decoded.
 
 The reaper is a stand-in thread in the host crate
 (`host/src/effects/handles.rs`) behind `ReaperSignal` and a new `CapWake`

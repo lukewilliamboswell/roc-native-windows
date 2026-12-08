@@ -1,6 +1,7 @@
 import engine.Engine
 import engine.EngineHost
 import engine.WireCodec
+import HandleWire
 import ServiceWire
 
 ## Windows file handles, worker file builders, and their request/answer boundary.
@@ -150,25 +151,26 @@ FileInternal := [].{
 
 		## Carry a file by its read handle across a worker boundary.
 		encoder_for : encoding -> (File, state -> Try(state, err))
-			where [encoding.encode_handle : encoding, { attachment : WireCodec.Attachment(Scope), metadata : List(WireCodec.Field) }, state -> Try(state, err)]
+			where [encoding.encode_handle : encoding, { attachment : HandleWire.Attachment, metadata : List(WireCodec.Field) }, state -> Try(state, err)]
 		encoder_for = |encoding| {
 			Encoding : encoding
 			|file, encoder_state| {
-				attachment = FileInternal.wire_attachment(file)
+				attachment = HandleWire.attach(file.blob, put_range([], file))
 				Encoding.encode_handle(encoding, { attachment, metadata: [Text(file.name), Text(file.mime), Number(file.size), Number(file.start), Number(file.len)] }, encoder_state)
 			}
 		}
 
 		## Decode the original file's metadata and validate its exact range.
 		parser_for : encoding -> (state -> Try({ value : File, rest : state }, err))
-			where [encoding.parse_handle : encoding, { fields : List(WireCodec.FieldKind), state : state } -> Try({ value : { attachment : WireCodec.Attachment(Scope), metadata : List(WireCodec.Field) }, rest : state }, err), encoding.invalid_value : encoding, state -> err]
+			where [encoding.parse_handle : encoding, { fields : List(WireCodec.FieldKind), state : state } -> Try({ value : { attachment : HandleWire.Attachment, metadata : List(WireCodec.Field) }, rest : state }, err), encoding.invalid_value : encoding, state -> err]
 		parser_for = |encoding| {
 			Encoding : encoding
 			|parser_state| {
 				{ value: { attachment, metadata }, rest } = Encoding.parse_handle(encoding, { fields: [Text, Text, Number, Number, Number], state: parser_state })?
 				match metadata {
 					[Text(filename), Text(media_type), Number(total), Number(start), Number(len)] => {
-						file = FileInternal.placed_file(FileInternal.attachment_file(attachment), { name: filename, mime: media_type, size: total, start, len }) ? |_| Encoding.invalid_value(encoding, rest)
+						{ handle, reach } = HandleWire.take(attachment, FileInternal.kind) ? |_| Encoding.invalid_value(encoding, rest)
+						file = FileInternal.placed_file({ ..FileInternal.held_file(handle), reach }, { name: filename, mime: media_type, size: total, start, len }) ? |_| Encoding.invalid_value(encoding, rest)
 						Ok({ value: file, rest })
 					}
 					_ => Err(Encoding.invalid_value(encoding, rest))
@@ -283,53 +285,25 @@ FileInternal := [].{
 	}
 
 	## The hosted operations a worker's files and builders carry by value.
-	JobEffects : {
-		read! : U64, U64, U64 => List(U8),
-		size! : U64 => U64,
-		mint! : () => Box(U64),
-		open! : U64, List(U8), List(U8), U64, U64, U64 => List(U8),
-		append! : U64, List(U8) => List(U8),
-		append_file! : U64, U64, U64, U64 => List(U8),
-		finish! : U64 => List(U8),
-	}
+	JobEffects : HandleWire.JobEffects
 
-	## The attachment scope preserves the receiving instance's authority and metadata.
-	Scope :: ScopeData
-
-	## Metadata a wire attachment carries separately from its host handle.
-	ScopeData : { name : Str, mime : Str, size : U64, start : U64, len : U64, reach : Reach }
-
-	## Reconstruct a file from a worker wire attachment.
-	attachment_file : WireCodec.Attachment(Scope) -> File
-	attachment_file = |attachment| {
-		{ handle, scope: Scope.({ name, mime, size, start, len, reach }) } = WireCodec.attachment_data(attachment)
-		File.{ blob: handle, name, mime, size, start, len, reach }
-	}
-
-	## Package a file's handle and metadata for a worker wire codec.
-	wire_attachment : File -> WireCodec.Attachment(Scope)
-	wire_attachment = |file| WireCodec.hold_attachment({
-		handle: file.blob,
-		scope: Scope.({ name: file.name, mime: file.mime, size: file.size, start: file.start, len: file.len, reach: file.reach }),
-	})
+	## The handle kind of a file or builder (token bits 16-23).
+	kind : U8
+	kind = 1
 
 	## Take a file handle staged by the host with checked metadata.
 	blob_snapshot : EngineHost.HostHandle, { name : Str, mime : Str, size : U64 } -> File
 	blob_snapshot = |blob, { name, mime, size }|
 		File.{ blob, name, mime, size, start: 0, len: size, reach: OnHost }
 
-	## Attach the job's effects to boxes minted in the worker instance.
-	job_files : List(Box(U64)), JobEffects -> List(File)
-	job_files = |handles, effects| handles.map(|handle| { ..FileInternal.held_file(handle), reach: InJob(effects) })
-
-	## An instance's freshly minted file handle. The decoder supplies metadata.
-	held_file : Box(U64) -> File
-	held_file = |handle| { blob: EngineHost.handle_from_box(handle), name: "", mime: "", size: 0, start: 0, len: 0, reach: OnHost }
+	## A file behind `handle` with no metadata yet; its decoder supplies it.
+	held_file : EngineHost.HostHandle -> File
+	held_file = |handle| { blob: handle, name: "", mime: "", size: 0, start: 0, len: 0, reach: OnHost }
 
 	## Fill a receiving file handle with metadata decoded from a payload.
 	placed_file : File, { name : Str, mime : Str, size : U64, start : U64, len : U64 } -> Try(File, [Malformed])
 	placed_file = |source, { name, mime, size, start, len }|
-		if FileInternal.handle_kind(source.blob) != 1 or start > size or len > size - start {
+		if HandleWire.kind(source.blob) != FileInternal.kind or start > size or len > size - start {
 			Err(Malformed)
 		} else {
 			Ok({ ..source, name, mime, size, start, len })
@@ -347,21 +321,25 @@ FileInternal := [].{
 	blob_handle : File -> EngineHost.HostHandle
 	blob_handle = |file| file.blob
 
-	## Decode worker answer file metadata and handles, followed by task output bytes.
-	decode_worker_answer : List(U8), List(EngineHost.HostHandle) -> Try({ output : List(U8), files : List(File) }, Str)
+	## Decode a worker answer: `count:u32`, one record per handle in order,
+	## then the task's output bytes. The host writes a file's snapshot
+	## (`size:u64 name:str mime:str`) for a file, and no record for a handle
+	## of any other kind, which has moved to the page. The output itself
+	## carries every fact the page's file uses, so a snapshot is checked and
+	## skipped; the handles come back in order for the output's parser.
+	decode_worker_answer : List(U8), List(EngineHost.HostHandle) -> Try({ output : List(U8), handles : List(EngineHost.HostHandle) }, Str)
 	decode_worker_answer = |bytes, handles| {
 		count = get_u32({ bytes, offset: 0 })?
 		if count.value.to_u64() != handles.len() or handles.len() > 64 {
-			return Err("worker answer's file count does not match its handles")
+			return Err("worker answer's handle count does not match its handles")
 		}
 		var $rest = count.rest
-		var $files = []
-		for blob in handles {
-			decoded = decode_snapshot($rest, blob)?
-			$rest = decoded.rest
-			$files = $files.append(decoded.file)
+		for handle in handles {
+			if HandleWire.kind(handle) == FileInternal.kind {
+				$rest = decode_snapshot($rest, handle)?.rest
+			}
 		}
-		Ok({ output: bytes.drop_first($rest.offset), files: $files })
+		Ok({ output: bytes.drop_first($rest.offset), handles })
 	}
 
 	## Decode a counted list of file snapshots (`count:u32 (size:u64 name:str mime:str)*count`)
@@ -405,12 +383,9 @@ FileInternal := [].{
 	download_kind : U16
 	download_kind = 63
 
-	## Decode a handle's heap kind (bits 16–23).
-	handle_kind : EngineHost.HostHandle -> U8
-	handle_kind = |handle| handle.token().shr_zf_wrap(16).to_u8_wrap()
 }
 
-Reach : [OnHost, InJob(FileInternal.JobEffects)]
+Reach : HandleWire.Reach
 
 ask_file : FileInternal.File, { kind : U16, payload : List(U8), read : EngineHost.ServiceOutcome -> Try(value, FileInternal.FileError) } -> Engine.Ask(value, FileInternal.FileError)
 ask_file = |file, { kind, payload, read }| EngineHost.service_ask(
@@ -487,7 +462,7 @@ decode_files = |bytes, handles| {
 
 decode_snapshot : Cursor, EngineHost.HostHandle -> Try({ file : FileInternal.File, rest : Cursor }, Str)
 decode_snapshot = |cursor, blob| {
-	if FileInternal.handle_kind(blob) != 1 {
+	if HandleWire.kind(blob) != FileInternal.kind {
 		return Err("a file snapshot needs a file handle")
 	}
 	size = get_u64(cursor)?
@@ -608,7 +583,7 @@ builder_fault = |describe, answer| {
 ## A file's spans cover it in order, the last one shorter; a range's spans are
 ## relative to the range; a zero chunk and an out-of-bounds range are refused.
 expect {
-	file = |len| match FileInternal.placed_file(FileInternal.held_file(Box.box(16842752.U64)), { name: "log", mime: "", size: 10, start: 0, len }) {
+	file = |len| match FileInternal.placed_file(FileInternal.held_file(EngineHost.handle_from_box(Box.box(16842752.U64))), { name: "log", mime: "", size: 10, start: 0, len }) {
 		Ok(placed) => placed
 		Err(Malformed) => crash "spans expect: the file lies within its size"
 	}
@@ -644,8 +619,9 @@ expect {
 		finish!: |_| [],
 	}
 	parts = { name: "a.txt", mime: "text/plain", size: 9, start: 2, len: 5 }
-	in_job = FileInternal.placed_file(FileInternal.job_files([Box.box(16842755.U64)], effects).first() ?? crash "one file", parts) ?? crash "in range"
-	on_host = FileInternal.placed_file(FileInternal.held_file(Box.box(16842755.U64)), parts) ?? crash "in range"
+	handle = EngineHost.handle_from_box(Box.box(16842755.U64))
+	in_job = FileInternal.placed_file({ ..FileInternal.held_file(handle), reach: InJob(effects) }, parts) ?? crash "in range"
+	on_host = FileInternal.placed_file(FileInternal.held_file(handle), parts) ?? crash "in range"
 	actual = { equal: in_job == on_host, inspected: Str.inspect(in_job) == Str.inspect(on_host), wire: FileInternal.file_ref(in_job) == FileInternal.file_ref(on_host), parts: FileInternal.file_parts(in_job) == parts }
 	actual == { equal: Bool.True, inspected: Bool.True, wire: Bool.True, parts: Bool.True }
 }
