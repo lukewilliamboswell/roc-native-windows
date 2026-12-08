@@ -103,6 +103,30 @@ what `preempt.rs` reports, `FiberEvent::{MarkRun, EnterWait { charged }, Woken,
 Reaped}`, each a scheduler transition of the same name. This one vocabulary
 replaces `ReleaseActions`, `EvictVictim`, `CancelAction` and `DeadlineAction`.
 
+*As built, and deferred:* `host_scheduler::directive` exists but nothing
+uses it yet; the scheduler still returns `ReleaseActions` and the
+coordinator applies them (`worker_coordinator.rs`, `apply_release` into a
+`DispatchPlan`). The follow-up shard looked at adopting it and left it,
+because it is not a contained refactor with no behaviour change:
+
+- `Directive::Start { attempt, thread }` has no place for what `AdmittedJob`
+  carries (the admission's `ask` and how long it waited), which the
+  coordinator reports to the job; the vocabulary would have to grow first.
+- `ReleaseActions` is the return type of the scheduler's public transitions
+  (`complete_finish`, `finalize_decommit`, `run_release`, the `EnterWait`
+  and `Ready` outcomes) and is read field by field by the scheduler's own
+  tests, the property tests (`scheduler.rs`, about line 2974) and
+  `wait_model.rs`. Swapping it is a change to every one of those, not a move.
+- `EvictVictim`, `CancelAction` and `DeadlineAction` are applied in a fixed
+  order inside `apply_release` (victims, then grants, then admissions, then
+  resumes). A list of directives makes that order the producer's to keep,
+  which needs its own model check before it replaces a tested path.
+
+It should land as its own move-then-change pair once a shard owns the
+coordinator and can run the scheduler model alongside: first
+`ReleaseActions -> Vec<Directive>` inside the crate with the order kept,
+then `PoolControl` over the pool.
+
 ## 3. Crates and the order of work
 
 - **Move first.** `scheduler.rs` moves to `host-scheduler` unchanged, in its own
@@ -515,6 +539,22 @@ concrete reasons, each fixable:
    observatory's per-thread turn, which the scheduler fiber sets at each
    switch-in; caller context, which is read from the run part
    (`context.rs:24`).
+
+*As built (follow-up shard, checked against the code):* none of the three
+fixes has landed, and migration does not happen. The scheduler resumes a
+waiter on the thread it parked on (`ResumedJob::owner_thread`; the gate
+puts it on that thread's I/O queue), so the herd is balanced per thread and
+SP-4 is not exercised. The three blockers stand, at their current places:
+the slot and `ctrl` cached across `f()` in `host_call_on_slot`
+(`preempt.rs`, about line 2673); the `thread_local!` `CURRENT_SLOT` and
+`ACTIVE_JOB` (about line 1969); and `bind_to_current_thread`, called only
+when a job's fiber is first created (about line 4003). The run part's
+`worker_slot` is already set at every switch-in (about line 4039), which
+fix 1 needs. The fixes were not made here: each is small, but they only
+matter with a scheduler that resumes on another thread, the proof needs a
+release-build test run outside the debug suite, and `preempt.rs` is being
+changed for ARM64 Tier 1 (W7) at the same time. They should land together
+with re-pinning at re-admission and the SP-4 test, as one piece of work.
 
 **Decision.** Pinning stays for paused and memory-parked jobs. A **detached
 waiter** may be re-pinned at re-admission to the least-loaded thread, because its
