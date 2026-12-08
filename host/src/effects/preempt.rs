@@ -11,6 +11,7 @@ use super::arena::{Arena, ArenaError, ArenaReleaseStats, CreditProvider, Region}
 use crate::abi::{ThreadRole, register_thread_role};
 use crate::observe;
 use crate::work;
+use host_policy::context::Context;
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -1883,6 +1884,9 @@ struct RunPart {
     last_stack_bytes: usize,
     /// Spec mode: yield deterministically at every `enter_roc` tail.
     spec_yield_every_tail: bool,
+    /// The caller context of the app code this job runs: a task until the
+    /// job says it is running a preparation (D8).
+    context: Context,
     /// Debug-build owned-values counter (Rule R2).
     #[cfg(debug_assertions)]
     owned_values: Cell<u32>,
@@ -1995,6 +1999,23 @@ pub(crate) fn assert_no_owned_values() {
 #[inline]
 pub(crate) fn has_active_job() -> bool {
     !ACTIVE_JOB.get().is_null()
+}
+
+/// The caller context of the job running on this fiber, if any.
+pub(crate) fn active_job_context() -> Option<Context> {
+    let ptr = ACTIVE_JOB.get();
+    // SAFETY: A non-null `ACTIVE_JOB` is this fiber's own `RunPart`.
+    (!ptr.is_null()).then(|| unsafe { (*ptr).context })
+}
+
+/// Say what app code the job running on this fiber runs next: a
+/// preparation or a task. Outside a job it does nothing.
+pub(crate) fn set_active_job_context(context: Context) {
+    let ptr = ACTIVE_JOB.get();
+    if !ptr.is_null() {
+        // SAFETY: A non-null `ACTIVE_JOB` is this fiber's own `RunPart`.
+        unsafe { (*ptr).context = context };
+    }
 }
 
 /// Whether the current fiber has an active worker arena.
@@ -2840,6 +2861,7 @@ impl WorkerPool {
             yield_reason: YieldReason::Completed,
             last_stack_bytes: 0,
             spec_yield_every_tail: self.shared.config.spec_yield_every_tail,
+            context: Context::Task,
             #[cfg(debug_assertions)]
             owned_values: Cell::new(0),
         });

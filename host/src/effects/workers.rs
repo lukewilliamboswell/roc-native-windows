@@ -9,6 +9,7 @@ use crate::abi::{
     try_box_worker_handle,
 };
 use crate::wire::Reader;
+use host_policy::context::{Context, Effect, WrongContext};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -262,10 +263,12 @@ fn call_request_on_fiber(request: &JobRequest) -> JobCallResult {
         let Some(pay) = RocList::try_owned_worker_payload(name, prep_input) else {
             preempt::abandon_active_job(StopCause::OutOfMemory);
         };
+        preempt::set_active_job_context(Context::Preparation);
         preempt::enter_roc();
         // SAFETY: The instance, its lists and any resulting state belong to this job fiber.
         let held = unsafe { roc_engine_prepare(pay, boxes) };
         preempt::leave_roc();
+        preempt::set_active_job_context(Context::Task);
         (&request.input[*len..], &request.files[*count..], Some(held))
     } else {
         (&request.input[..], &request.files[..], None)
@@ -502,6 +505,9 @@ fn read_file_chunked(token: u64, start: u64, out: &mut [u8]) -> bool {
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_size(token: u64) -> u64 {
     preempt::host_call(|| {
+        if job_file_context().is_err() {
+            return 0;
+        }
         with_job_run(|run| match run.handles.get(&token) {
             Some(Resource::File(file)) => file.size,
             _ => 0,
@@ -512,6 +518,9 @@ extern "C" fn roc_task_size(token: u64) -> u64 {
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_read(token: u64, start: u64, len: u64) -> RocList {
     preempt::host_call(|| {
+        if job_file_context().is_err() {
+            return RocList::EMPTY;
+        }
         // 1. Validate handle & range without holding any Entry across the gate (Rule R3).
         let valid = with_job_run(|run| match run.handles.get(&token) {
             Some(Resource::File(file)) => file.check_range(start, len).is_ok(),
@@ -543,7 +552,13 @@ extern "C" fn roc_task_mint() -> RocBox {
     preempt::host_call(|| {
         // Reserve the box allocation before touching state (Rule R3).
         preempt::gate_reserve(reserve_bytes_for_handles(1));
-        let token = files::next_token();
+        // Outside a job, mint a handle that names nothing: every effect on
+        // it is refused.
+        let token = if job_file_context().is_ok() {
+            files::next_token()
+        } else {
+            0
+        };
         with_job_run(|run| {
             if run.handles.len() < MAX_HANDLES {
                 run.handles.insert(token, Resource::Empty);
@@ -649,6 +664,18 @@ impl Refusal {
 }
 
 /// Rule R4 fallible answer list for a builder effect: empty when it succeeded.
+/// Whether app code running here may call the job file effects: only a
+/// worker preparation or task may (D8).
+fn job_file_context() -> std::result::Result<(), WrongContext> {
+    crate::context::check(Effect::JobFile)
+}
+
+/// The answer a builder effect gives when it is called in the wrong
+/// context: the shared `WrongContext` code alone. It did nothing.
+fn wrong_context(_: WrongContext) -> RocList {
+    RocList::try_owned_bytes(&[WrongContext::CODE]).unwrap_or(RocList::EMPTY)
+}
+
 fn try_answer(result: std::result::Result<(), Refusal>) -> RocList {
     match result {
         Ok(()) => RocList::EMPTY,
@@ -737,6 +764,9 @@ extern "C" fn roc_task_open(
     len: u64,
 ) -> RocList {
     preempt::host_call(|| {
+        if let Err(refusal) = job_file_context() {
+            return wrong_context(refusal);
+        }
         let name_len = name.bytes().len();
         let mime_len = mime.bytes().len();
 
@@ -983,6 +1013,9 @@ fn append(token: u64, bytes: &[u8]) -> std::result::Result<(), Refusal> {
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_append(token: u64, bytes: RocList) -> RocList {
     preempt::host_call(|| {
+        if let Err(refusal) = job_file_context() {
+            return wrong_context(refusal);
+        }
         let extra = bytes.bytes().len() as u64;
         // 1. Check builder bound FIRST (Rule R3).
         let growth_bytes = match check_builder_growth(token, extra) {
@@ -1129,6 +1162,9 @@ fn append_file(token: u64, file: u64, start: u64, len: u64) -> std::result::Resu
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_append_file(token: u64, file: u64, start: u64, len: u64) -> RocList {
     preempt::host_call(|| {
+        if let Err(refusal) = job_file_context() {
+            return wrong_context(refusal);
+        }
         // 1. Check builder bound FIRST, then source range (Rule R3).
         let growth_bytes = match check_builder_growth(token, len) {
             Ok((_, delta)) => delta,
@@ -1267,6 +1303,9 @@ fn finish(token: u64) -> std::result::Result<(), Refusal> {
 #[unsafe(no_mangle)]
 extern "C" fn roc_task_finish(token: u64) -> RocList {
     preempt::host_call(|| {
+        if let Err(refusal) = job_file_context() {
+            return wrong_context(refusal);
+        }
         // Reserve space for potential refusal answer before touching state (Rule R3).
         preempt::gate_reserve(reserve_bytes_for_list(32));
         try_answer(finish(token))
@@ -1288,6 +1327,7 @@ mod tests {
 
     #[test]
     fn worker_reads_fill_lists_and_builders_in_place() {
+        let _task = crate::context::stand_in(Context::Task);
         let source = Entry::temporary("in.bin", "application/octet-stream", b"0123456789")
             .expect("temporary file");
         let file = hold(Resource::File(source));
@@ -1337,6 +1377,7 @@ mod tests {
         let held = files::lock_handles();
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
+            let _task = crate::context::stand_in(Context::Task);
             let source = Entry::temporary("in.bin", "application/octet-stream", b"abc")
                 .expect("temporary file");
             let source_file = source.file_watch().expect("an OS file");
@@ -1384,6 +1425,7 @@ mod tests {
 
     #[test]
     fn builders_never_hold_more_than_their_bound() {
+        let _task = crate::context::stand_in(Context::Task);
         // A starting range past the bound is refused before any read, and
         // the handle stays unopened; one at the bound opens.
         let past = vec![1u8; MAX_BUILDER_BYTES + 1];
@@ -1462,6 +1504,7 @@ mod tests {
 
     /// The token of a handle from `mint!`, its box freed.
     fn minted() -> u64 {
+        let _task = crate::context::stand_in(Context::Task);
         let token = roc_task_mint();
         // SAFETY: A fresh handle box holding its token.
         let id = unsafe { token.cast::<u64>().read() };
@@ -1979,5 +2022,91 @@ mod tests {
         drop(pool);
         let _ = region.drain_segment_cache();
         assert_eq!(region.stats().free_segments, baseline_free);
+    }
+
+    /// What each effect class answers from `context`: the job file effects
+    /// (a builder answers its code; `size` answers 0) and a registration.
+    fn answers_in(context: Context) {
+        use crate::grants::{WRONG_CONTEXT, register};
+        use host_policy::grants::Feature;
+        assert_eq!(crate::context::current(), context);
+        let job_file = Effect::JobFile.permits(context);
+        let refused = [WrongContext::CODE];
+        for answer in [
+            roc_task_finish(u64::MAX),
+            roc_task_append(u64::MAX, RocList::EMPTY),
+            roc_task_append_file(u64::MAX, u64::MAX, 0, 0),
+            roc_task_open(u64::MAX, RocList::EMPTY, RocList::EMPTY, 0, 0, 0),
+        ] {
+            assert_eq!(answer.bytes() == refused, !job_file, "{context:?}");
+            // SAFETY: Each answer is a fresh list only this test holds.
+            unsafe { answer.release_bytes() };
+        }
+        let mut installed = false;
+        let code = register(Feature::Taskbar, || installed = true);
+        if Effect::Registration.permits(context) {
+            assert_ne!(code, WRONG_CONTEXT);
+        } else {
+            assert_eq!(code, WRONG_CONTEXT);
+            assert!(!installed);
+        }
+    }
+
+    #[test]
+    fn the_startup_pass_may_register_but_not_call_job_file_effects() {
+        crate::grants::run_pass(|| {
+            answers_in(Context::Startup);
+            Vec::from([0])
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_page_turn_may_call_neither_registrations_nor_job_file_effects() {
+        std::thread::spawn(|| {
+            crate::abi::register_thread_role(crate::abi::ThreadRole::Engine);
+            answers_in(Context::PageTurn);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_host_thread_that_runs_no_app_code_may_call_neither() {
+        std::thread::spawn(|| answers_in(Context::Elsewhere))
+            .join()
+            .unwrap();
+    }
+
+    /// Run `check` in a real worker job, after the job says it runs
+    /// `context`.
+    fn in_job(context: Context, check: fn(Context)) {
+        let (_region, pool) = worker_test_pool();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_in_job = Arc::clone(&done);
+        let handle = pool.submit(
+            JobRun::new(),
+            FnBody(move || {
+                assert_eq!(preempt::active_job_context(), Some(Context::Task));
+                preempt::set_active_job_context(context);
+                check(context);
+                done_in_job.store(true, Ordering::Release);
+            }),
+            None,
+            Arc::new(BudgetGate::new(None)),
+        );
+        let stats = handle.wait_timeout(Duration::from_secs(5)).expect("job");
+        assert_eq!(stats.outcome, Some(JobOutcome::Ok));
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_worker_preparation_may_call_job_file_effects_but_not_register() {
+        in_job(Context::Preparation, answers_in);
+    }
+
+    #[test]
+    fn a_worker_task_may_call_job_file_effects_but_not_register() {
+        in_job(Context::Task, answers_in);
     }
 }

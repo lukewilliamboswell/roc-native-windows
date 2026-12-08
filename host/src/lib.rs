@@ -21,6 +21,8 @@ mod capture;
 mod civil;
 #[cfg(any(test, windows))]
 mod clipboard;
+#[cfg(windows)]
+mod context;
 #[cfg(any(test, windows))]
 mod controls;
 #[cfg(windows)]

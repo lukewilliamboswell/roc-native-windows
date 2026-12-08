@@ -34,8 +34,10 @@
 ## Codes 16 and above are contract violations, which `FileInternal` turns
 ## into a crash naming the call: 16 `open!` of a handle that is not fresh,
 ## 17 a builder that was finished, 18 a builder (and 19 a source file) that
-## is not one of this job's, from an earlier job, and 20 a range outside its
-## source file.
+## is not one of this job's, from an earlier job, 20 a range outside its
+## source file, and 254 (`WrongContext`) a call from code that is not a
+## worker preparation or task. Called there, `size!` answers 0, `read!`
+## answers no bytes, and `mint!` a token that names nothing.
 Hosted := [].{
 
 	## The `len` bytes at `start` of the file behind `token`: exactly `len`

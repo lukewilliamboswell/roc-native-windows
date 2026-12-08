@@ -600,6 +600,7 @@ builder_fault = |describe, answer| {
 		Violated(17) => crash "contract: ${what} after it was finished"
 		Violated(18) => crash "contract: ${what}, a builder from an earlier job; a builder never leaves the job that opened it, so keep the file it finishes instead"
 		Violated(19) => crash "contract: ${what} copies a file from an earlier job; a job's files are released when it ends"
+		Violated(254) => crash "contract: ${what} outside a worker job (WrongContext); only a worker preparation or task may build files"
 		other => crash "internal: ${what}: the host answered ${Str.inspect(other)}"
 	}
 }

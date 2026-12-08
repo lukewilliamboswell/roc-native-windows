@@ -10,6 +10,7 @@
 //! feature or a grant.
 
 use crate::Result;
+use host_policy::context::{Effect, WrongContext};
 use host_policy::grants::{Feature, Grant, Grants, REGISTERED, Startup};
 use host_policy::http::Policy;
 use std::cell::RefCell;
@@ -17,7 +18,7 @@ use std::sync::OnceLock;
 
 /// Answered to a registration made outside the startup pass, including any
 /// made after the table was sealed (`docs/internal/allocations.adoc`).
-pub(crate) const WRONG_CONTEXT: u8 = 254;
+pub(crate) const WRONG_CONTEXT: u8 = WrongContext::CODE;
 
 thread_local! {
     /// The table of the startup pass running on this thread, if any.
@@ -36,6 +37,9 @@ pub(crate) fn register(feature: Feature, install: impl FnOnce()) -> u8 {
 /// Register `feature` with its `grant`, as [`register`] does. The host
 /// validates the grant; a bad one installs nothing and stops startup.
 pub(crate) fn register_with(feature: Feature, grant: Grant, install: impl FnOnce()) -> u8 {
+    if crate::context::check(Effect::Registration).is_err() {
+        return WRONG_CONTEXT;
+    }
     let admitted = STARTUP.with_borrow_mut(|open| {
         open.as_mut()
             .map(|startup| startup.register(feature, grant))
@@ -48,6 +52,11 @@ pub(crate) fn register_with(feature: Feature, grant: Grant, install: impl FnOnce
             REGISTERED
         }
     }
+}
+
+/// Whether a startup pass is open on this thread.
+pub(crate) fn in_startup() -> bool {
+    STARTUP.with_borrow(Option::is_some)
 }
 
 /// Run `registrations` as a startup pass on this thread, then close it.
