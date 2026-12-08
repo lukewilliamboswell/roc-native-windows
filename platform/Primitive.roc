@@ -1,4 +1,7 @@
+import engine.EngineHost
 import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
+import Geometry
+import ServiceWire
 import SystemFacts
 
 ## Platform-private typed builders and wire codecs for the composable UI
@@ -520,6 +523,339 @@ Primitive := [].{
 		Engine.element("prim-text-edit", attrs, [])
 	}
 
+	# --- Vector canvas (`prim-canvas`, `prim-layer`) ---
+
+	## How `canvas-world` maps into the content box (`canvas-fit`).
+	CanvasFit : [Contain, Cover, Fill, NoFit]
+
+	## Direction of world +Y (`canvas-y`); `YUp` suits charts and maps.
+	CanvasYAxis : [YDown, YUp]
+
+	## Committed viewport relative to the fitted rest view (`canvas-viewport`).
+	Viewport := { tx : F32 ?? 0.0, ty : F32 ?? 0.0, scale : F32 ?? 1.0 }.{
+		is_eq : _
+
+		## The fitted rest view (`0,0,1`).
+		rest : Viewport
+		rest = Viewport.{ tx: 0.0, ty: 0.0, scale: 1.0 }
+	}
+
+	## Pointer device behind a mark event.
+	PointerKind : [Mouse, Pen, Touch]
+
+	## Which `mark-*` event fired on a canvas.
+	MarkEventKind : [Enter, Leave, Press, Click, Context, Focus]
+
+	## Decoded `mark-*` payload
+	## (`layer|id|world_x|world_y|dip_x|dip_y|button|mods|pointer`).
+	MarkEvent := {
+		layer : Str,
+		id : U32,
+		kind : MarkEventKind,
+		world_x : F64,
+		world_y : F64,
+		dip_x : F64,
+		dip_y : F64,
+		button : U8,
+		mods : KeyMods,
+		pointer : PointerKind,
+	}.{
+		is_eq : _
+	}
+
+	## Decoding error for `mark-*` payloads.
+	MarkDecodeError : [
+		WrongFieldCount(U64),
+		EmptyLayer,
+		InvalidMarkId(Str),
+		InvalidCoord(FloatError),
+		InvalidButton(Str),
+		InvalidMods(KeyDecodeError),
+		InvalidPointerKind(Str),
+	]
+
+	## Why the host refused a buffer slot update (`buffer-error` word).
+	BufferError : [TooLarge, InvalidBytes, UnknownSlot, Unsupported, NonFinite, Unreadable]
+
+	## Decoded `buffer-error` payload (`<slot>:<word>`).
+	BufferErrorEvent := { slot : U16, error : BufferError }.{
+		is_eq : _
+	}
+
+	## Decoding error for `buffer-error` payloads.
+	BufferErrorDecodeError : [InvalidFormat(Str), InvalidSlot(Str), UnknownError(Str)]
+
+	## Colour of one mark; `NoColor` paints nothing (`#00000000`).
+	MarkColor : [NoColor, Color(Rgba)]
+
+	## A layer column that is constant across marks or given per mark.
+	##
+	## A per-mark column travels as a string attribute while it has at most
+	## 256 entries and encodes to at most 16 KiB, and otherwise as a binary
+	## buffer slot. A one-entry float or colour list always uses its slot,
+	## because the host reads a lone value without a separator as a constant.
+	Channel(ctx, a) : [Same(Signal(ctx, a)), PerMark(Signal(ctx, List(a)))]
+
+	## Geometry for a `Shapes` layer, always sent through buffer slot 0.
+	GeometrySource : [NoGeometry, InlineGeometry(Geometry), AssetGeometry(Str)]
+
+	## Contents of one `prim-layer` buffer slot (service kind `121`).
+	## `PackagedAsset` names a file under `<exe_dir>/assets/`.
+	BufferData : [ClearSlot, InlineBytes(List(U8)), PackagedAsset(Str)]
+
+	## Which side of the wire carries a per-mark column.
+	Transport : [ViaAttr, ViaSlot]
+
+	## A column's attribute value and slot contents; exactly one side is used
+	## and the other is cleared so stale data never wins.
+	ColumnPlan : { attr : [Absent, Present(Str)], slot : BufferData }
+
+	## The marks a layer draws and their geometric columns. `Rects` draws one
+	## rectangle per `x` entry; `Lines` draws one polyline per `runs` entry
+	## (cumulative end vertex offsets into `x` and `y`).
+	LayerKind(ctx) : [
+		Shapes(Signal(ctx, GeometrySource)),
+		Rects({ x : Signal(ctx, List(F32)), y : Channel(ctx, F32), w : Channel(ctx, F32), h : Channel(ctx, F32) }),
+		Lines({ x : Signal(ctx, List(F32)), y : Signal(ctx, List(F32)), runs : Signal(ctx, List(U32)) }),
+	]
+
+	## Host-side hover preview colours (`layer-hover-fill`, `layer-hover-stroke`).
+	HoverStyle := {
+		fill : [Keep, Color(Rgba)] ?? Keep,
+		stroke : [Keep, Color(Rgba)] ?? Keep,
+	}.{
+		is_eq : _
+	}
+
+	## Whether a layer follows the world transform (`layer-space`).
+	LayerSpace : [WorldSpace, ScreenSpace]
+
+	## Which marks are drawn. `VisibleMask` has one flag per mark (sent as an
+	## LSB-first bitset in slot 11); `OnlyIds` lists visible mark ids.
+	Visibility : [AllVisible, VisibleMask(List(Bool)), OnlyIds(List(U32))]
+
+	## Draw order: natural, or a list of mark indices drawn back to front.
+	MarkOrder : [NaturalOrder, DrawOrder(List(U32))]
+
+	## Mark ids echoed in mark events: the default (geometry feature ids, else
+	## indices) or one id per mark.
+	MarkIds(ctx) : [DefaultIds, Ids(Signal(ctx, List(U32)))]
+
+	## Accessibility of a layer: hidden from assistive technology, or a
+	## `graphics-object` whose marks carry one label each.
+	LayerA11y(ctx) : [Unlabelled, Labelled({ name : Str, role_description : Str, labels : Signal(ctx, List(Str)) })]
+
+	## Props for `Primitive.layer` (`prim-layer`).
+	LayerProps(ctx) := {
+		key : Str,
+		kind : LayerKind(ctx),
+		fill : Channel(ctx, MarkColor) ?? Same(Engine.const(NoColor)),
+		stroke : Channel(ctx, MarkColor) ?? Same(Engine.const(NoColor)),
+		opacity : Channel(ctx, F32) ?? Same(Engine.const(1.0)),
+		stroke_width : F32 ?? 1.0,
+		stroke_scaling : StrokeScaling ?? Screen,
+		join : StrokeJoin ?? Miter,
+		cap : StrokeCap ?? Butt,
+		dash : List(F32) ?? [],
+		dash_offset : F32 ?? 0.0,
+		fill_rule : FillRule ?? NonZero,
+
+		## Corner radius of `Rects` marks, in world units.
+		rect_radius : F32 ?? 0.0,
+		hover : Signal(ctx, HoverStyle) ?? Engine.const(HoverStyle.{}),
+		pick : PickMode ?? NotPickable,
+		visible : Signal(ctx, Visibility) ?? Engine.const(AllVisible),
+		order : Signal(ctx, MarkOrder) ?? Engine.const(NaturalOrder),
+		ids : MarkIds(ctx) ?? DefaultIds,
+		a11y : LayerA11y(ctx) ?? Unlabelled,
+		space : LayerSpace ?? WorldSpace,
+		on_buffer_error : [NoHandler, Handle(HandlerOf(ctx, Try(BufferErrorEvent, BufferErrorDecodeError)))] ?? NoHandler,
+	}
+
+	## Props for `Primitive.canvas` (`prim-canvas`).
+	CanvasProps(ctx) := {
+		world : Signal(ctx, Geometry.WorldRect),
+		fit : CanvasFit ?? Contain,
+		y_axis : CanvasYAxis ?? YDown,
+		viewport : Signal(ctx, Viewport) ?? Engine.const(Viewport.rest),
+		layout : Signal(ctx, Layout) ?? Engine.const({}),
+		paint : Signal(ctx, Paint) ?? Engine.const({}),
+		a11y : Signal(ctx, A11y) ?? Engine.const({}),
+		input : Input(ctx) ?? {},
+
+		## Receives `mark-enter`, `mark-leave`, `mark-press`, `mark-click`
+		## and `mark-context`.
+		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
+	}
+
+	## Emit a `prim-canvas` world-space drawing surface whose children are
+	## `Primitive.layer` elements.
+	canvas : CanvasProps(ctx), List(Elem(ctx)) -> Elem(ctx)
+	canvas = |props, layers| {
+		fit_attr = if (props.fit == Contain) [] else [Engine.attr("canvas-fit", Primitive.encode_canvas_fit(props.fit))]
+		y_attr = if (props.y_axis == YUp) [Engine.attr("canvas-y", "up")] else []
+		mark_listeners = match props.on_mark {
+			NoHandler => []
+			Handle(handler) => [
+				Engine.on("mark-enter", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Enter, p))),
+				Engine.on("mark-leave", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Leave, p))),
+				Engine.on("mark-press", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Press, p))),
+				Engine.on("mark-click", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Click, p))),
+				Engine.on("mark-context", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Context, p))),
+			]
+		}
+		attrs =
+			[
+				Engine.attr_presence("canvas-world", props.world.map(|w| if (w == default_world) Absent else Present(Primitive.encode_world_rect(w)))),
+				Engine.attr_presence("canvas-viewport", props.viewport.map(|v| if (v == Viewport.rest) Absent else Present(Primitive.encode_viewport(v)))),
+			]
+				.concat(fit_attr)
+				.concat(y_attr)
+				.concat(layout_attrs(props.layout))
+				.concat(paint_attrs(props.paint))
+				.concat(a11y_attrs(props.a11y))
+				.concat(input_attrs(props.input))
+				.concat(mark_listeners)
+		Engine.element("prim-canvas", attrs, layers)
+	}
+
+	## Emit a `prim-layer` drawing N marks of one kind from columnar data.
+	## Large columns and geometry travel as binary buffer slots bound through
+	## `with_buffer_binding`.
+	layer : LayerProps(ctx) -> Elem(ctx)
+	layer = |props| {
+		columns = layer_columns(props)
+		hover = props.hover
+		on_buffer_error = props.on_buffer_error
+		a11y = match props.a11y {
+			Unlabelled => A11y.{}
+			Labelled({ name, role_description, .. }) => A11y.{ role: Role(GraphicsObject), name, role_description }
+		}
+		Primitive.with_buffer_binding(
+			|bind, binding| {
+				parts = columns.map(|wire| column_parts(binding, lift_wire(wire)))
+				hover_l = hover.lift()
+				error_listener = match on_buffer_error {
+					NoHandler => []
+					Handle(handler) => [Engine.on("buffer-error", handler.lift().from_payload_by(Engine.const({}), |_, p| Primitive.decode_buffer_error(p)))]
+				}
+				attrs =
+					[
+						bind,
+						Engine.attr_presence("layer-hover-fill", hover_l.map(|h| optional_color(h.fill))),
+						Engine.attr_presence("layer-hover-stroke", hover_l.map(|h| optional_color(h.stroke))),
+					]
+						.concat(layer_static_attrs(props))
+						.concat(a11y_attrs(Engine.const(a11y)))
+						.concat(parts.fold([], |acc, part| acc.concat(part.attrs)))
+						.concat(error_listener)
+				Engine.element("prim-layer", attrs, parts.fold([], |acc, part| acc.concat(part.slots)))
+			},
+		)
+	}
+
+	## Bind an element to buffer slots (service kind `121`). `build` receives
+	## the `roc-buffer-bind` listener to put on the element and the element's
+	## binding (`0` until the host delivers its key); pass the binding to
+	## `buffer_slot` once per slot the element drives.
+	with_buffer_binding : (Attr(Engine.In(ctx, U64)), Signal(Engine.In(ctx, U64), U64) -> Elem(Engine.In(ctx, U64))) -> Elem(ctx)
+	with_buffer_binding = |build| Engine.state(
+		0.U64,
+		|local| build(Engine.on("roc-buffer-bind", local.set_value(|_, token| U64.from_str(token) ?? 0)), local.signal()),
+	)
+
+	## Keep one buffer slot of a bound element in step with `data`: send it
+	## when it holds bytes or an asset, and clear the slot when `data` becomes
+	## `ClearSlot` after holding something. A slot that was never filled sends
+	## nothing. Every update carries revision `0`; the host applies updates for
+	## one slot in arrival order.
+	buffer_slot : Signal(ctx, U64), U16, Signal(ctx, BufferData) -> List(Elem(ctx))
+	buffer_slot = |binding, slot, data| [
+		Engine.watch(
+			{ binding, data }.Engine.Signal,
+			|{ binding: key, data: current }| if (key == 0 or current == ClearSlot) [] else [Engine.command(Primitive.buffer_command(key, slot, current))],
+			Engine.ignore({}),
+		),
+		Engine.when(
+			data.map(|current| current != ClearSlot),
+			|| Engine.on_cleanup("buffer-slot-clear", binding, |key| if (key == 0) [] else [Primitive.buffer_command(key, slot, ClearSlot)]),
+			|| Engine.cleanup("buffer-slot-idle"),
+		),
+	]
+
+	## Service kind `121` command updating one slot of a bound element.
+	buffer_command : U64, U16, BufferData -> Engine.Command
+	buffer_command = |binding, slot, data| EngineHost.service_command({
+		kind: bind_buffer_kind,
+		payload: Primitive.buffer_payload(binding, slot, data),
+		handles: [],
+	})
+
+	## `u64 binding, u16 slot, u32 revision, u8 encoding` then the encoding's
+	## operands: `0` clear, `1` inline (`u32 len` + bytes), `3` packaged asset
+	## (`u32 len` + UTF-8 name). The revision is always `0`.
+	buffer_payload : U64, U16, BufferData -> List(U8)
+	buffer_payload = |binding, slot, data| {
+		header = ServiceWire.put_u32(put_u16(ServiceWire.put_u64([], binding), slot), 0)
+		match data {
+			ClearSlot => header.append(0)
+			InlineBytes(bytes) => ServiceWire.put_u32(header.append(1), bytes.len().to_u32_wrap()).concat(bytes)
+			PackagedAsset(name) => ServiceWire.put_str(header.append(3), name)
+		}
+	}
+
+	## Attribute when a per-mark column has at most 256 entries and encodes to
+	## at most 16 KiB, otherwise the binary slot.
+	column_transport : U64, U64 -> Transport
+	column_transport = |count, text_len| if (count <= 256 and text_len <= 16384) ViaAttr else ViaSlot
+
+	## Plan a per-mark `f32` column (`a,b,c` or `[f32]` LE).
+	f32_column_plan : List(F32) -> ColumnPlan
+	f32_column_plan = |values| plan_column(values.len(), values.len() != 1, || Primitive.encode_f32_list(values), || Primitive.f32_bytes(values))
+
+	## Plan a per-mark colour column (`#RRGGBBAA;...` or `[u32 0xRRGGBBAA]` LE).
+	color_column_plan : List(MarkColor) -> ColumnPlan
+	color_column_plan = |colors| plan_column(colors.len(), colors.len() != 1, || Primitive.encode_color_list(colors), || Primitive.color_bytes(colors))
+
+	## Plan a `u32` list column (`runs`, `ids`): `a,b,c` or `[u32]` LE.
+	u32_column_plan : List(U32) -> ColumnPlan
+	u32_column_plan = |values| plan_column(values.len(), Bool.True, || Primitive.encode_u32_list(values), || Primitive.u32_bytes(values))
+
+	## Plan the per-mark label column (`\n`-separated or the slot 14 arena).
+	## Labels holding a newline, or a single empty label, need the arena.
+	label_column_plan : List(Str) -> ColumnPlan
+	label_column_plan = |labels| {
+		fits_attr = !labels.any(|label| label.contains("\n")) and labels != [""]
+		plan_column(labels.len(), fits_attr, || Primitive.encode_label_list(labels), || Primitive.label_bytes(labels))
+	}
+
+	## Plan `layer-visible` / slot 11. Ids always travel as the attribute
+	## (`none` for an empty list); a mask always travels as the bitset slot.
+	visibility_plan : Visibility -> ColumnPlan
+	visibility_plan = |visibility| match visibility {
+		AllVisible => { attr: Absent, slot: ClearSlot }
+		OnlyIds([]) => { attr: Present("none"), slot: ClearSlot }
+		OnlyIds(ids) => { attr: Present(Primitive.encode_u32_list(ids)), slot: ClearSlot }
+		VisibleMask(flags) => { attr: Absent, slot: InlineBytes(Primitive.visible_bits(flags)) }
+	}
+
+	## Plan `layer-order` / slot 12. An empty order draws nothing, which only
+	## the slot can say.
+	order_plan : MarkOrder -> ColumnPlan
+	order_plan = |order| match order {
+		NaturalOrder => { attr: Absent, slot: ClearSlot }
+		DrawOrder([]) => { attr: Absent, slot: InlineBytes([]) }
+		DrawOrder(indices) => Primitive.u32_column_plan(indices)
+	}
+
+	## Slot 0 contents for a geometry source.
+	geometry_data : GeometrySource -> BufferData
+	geometry_data = |source| match source {
+		NoGeometry => ClearSlot
+		InlineGeometry(geometry) => InlineBytes(Geometry.to_bytes(geometry))
+		AssetGeometry(name) => PackagedAsset(name)
+	}
+
 	# --- Pure wire encoders (exported for testing & introspection) ---
 
 	encode_dir : Direction -> Str
@@ -770,6 +1106,106 @@ Primitive := [].{
 		CaptureOnPress => "on-press"
 	}
 
+	encode_canvas_fit : CanvasFit -> Str
+	encode_canvas_fit = |fit| match fit {
+		Contain => "contain"
+		Cover => "cover"
+		Fill => "fill"
+		NoFit => "none"
+	}
+
+	## `x,y,w,h`.
+	encode_world_rect : Geometry.WorldRect -> Str
+	encode_world_rect = |r| "${r.x.to_str()},${r.y.to_str()},${r.w.to_str()},${r.h.to_str()}"
+
+	## `tx,ty,scale`.
+	encode_viewport : Viewport -> Str
+	encode_viewport = |v| "${v.tx.to_str()},${v.ty.to_str()},${v.scale.to_str()}"
+
+	encode_layer_space : LayerSpace -> Str
+	encode_layer_space = |space| match space {
+		WorldSpace => "world"
+		ScreenSpace => "screen"
+	}
+
+	## Pack a colour as `0xRRGGBBAA`.
+	pack_rgba : Rgba -> U32
+	pack_rgba = |c| c.r.to_u32().shl_wrap(24).bitwise_or(c.g.to_u32().shl_wrap(16)).bitwise_or(c.b.to_u32().shl_wrap(8)).bitwise_or(c.a.to_u32())
+
+	## `#RRGGBBAA`; `NoColor` is `#00000000`.
+	encode_mark_color : MarkColor -> Str
+	encode_mark_color = |color| match color {
+		NoColor => "#00000000"
+		Color(c) => SystemFacts.format_rgba(c)
+	}
+
+	## `;`-separated `#RRGGBBAA` per mark.
+	encode_color_list : List(MarkColor) -> Str
+	encode_color_list = |colors| Str.join_with(colors.map(Primitive.encode_mark_color), ";")
+
+	## `,`-separated `f32` values.
+	encode_f32_list : List(F32) -> Str
+	encode_f32_list = |values| Str.join_with(values.map(|v| v.to_str()), ",")
+
+	## `,`-separated `u32` values.
+	encode_u32_list : List(U32) -> Str
+	encode_u32_list = |values| Str.join_with(values.map(|v| v.to_str()), ",")
+
+	## `\n`-separated labels.
+	encode_label_list : List(Str) -> Str
+	encode_label_list = |labels| Str.join_with(labels, "\n")
+
+	## `[u32 0xRRGGBBAA]` little-endian; `NoColor` is `0`.
+	color_bytes : List(MarkColor) -> List(U8)
+	color_bytes = |colors| colors.fold(
+		List.with_capacity(colors.len() * 4),
+		|bytes, color| match color {
+			NoColor => ServiceWire.put_u32(bytes, 0)
+			Color(c) => ServiceWire.put_u32(bytes, Primitive.pack_rgba(c))
+		},
+	)
+
+	## `[f32]` little-endian.
+	f32_bytes : List(F32) -> List(U8)
+	f32_bytes = |values| values.fold(List.with_capacity(values.len() * 4), |bytes, v| ServiceWire.put_u32(bytes, v.to_bits()))
+
+	## `[u32]` little-endian.
+	u32_bytes : List(U32) -> List(U8)
+	u32_bytes = |values| values.fold(List.with_capacity(values.len() * 4), |bytes, v| ServiceWire.put_u32(bytes, v))
+
+	## One bit per mark, LSB first, `ceil(N / 8)` bytes.
+	visible_bits : List(Bool) -> List(U8)
+	visible_bits = |flags| {
+		var $out = List.with_capacity((flags.len() + 7) // 8)
+		var $byte = 0.U8
+		var $bit = 0.U8
+		for flag in flags {
+			if flag {
+				$byte = $byte.bitwise_or((1.U8).shl_wrap($bit))
+			}
+			$bit = $bit + 1
+			if $bit == 8 {
+				$out = $out.append($byte)
+				$byte = 0
+				$bit = 0
+			}
+		}
+		if ($bit > 0) $out.append($byte) else $out
+	}
+
+	## `u32 count`, `[u32 offset; count + 1]` (first `0`, last the arena
+	## length), then the UTF-8 arena.
+	label_bytes : List(Str) -> List(U8)
+	label_bytes = |labels| {
+		var $offsets = ServiceWire.put_u32(ServiceWire.put_u32([], labels.len().to_u32_wrap()), 0)
+		var $arena = []
+		for label in labels {
+			$arena = $arena.concat(label.to_utf8())
+			$offsets = ServiceWire.put_u32($offsets, $arena.len().to_u32_wrap())
+		}
+		$offsets.concat($arena)
+	}
+
 	# --- Event payload decoders ---
 
 	## Decode `x_frac,y_frac,x_dip,y_dip,button` into a [PointerEvent].
@@ -845,6 +1281,64 @@ Primitive := [].{
 			_ => Err(WrongFieldCount(parts.len()))
 		}
 	}
+
+	## Decode a `mark-*` payload
+	## (`layer|id|world_x|world_y|dip_x|dip_y|button|mods|pointer`).
+	decode_mark : MarkEventKind, Str -> Try(MarkEvent, MarkDecodeError)
+	decode_mark = |kind, payload| {
+		parts = payload.split_on("|")
+		match parts {
+			[layer_key, id_s, wx_s, wy_s, dx_s, dy_s, btn_s, mods_s, pointer_s] => {
+				if layer_key.is_empty() {
+					return Err(EmptyLayer)
+				}
+				id = U32.from_str(id_s) ? |_| InvalidMarkId(id_s)
+				world_x = parse_finite_f64(wx_s) ? |err| InvalidCoord(err)
+				world_y = parse_finite_f64(wy_s) ? |err| InvalidCoord(err)
+				dip_x = parse_finite_f64(dx_s) ? |err| InvalidCoord(err)
+				dip_y = parse_finite_f64(dy_s) ? |err| InvalidCoord(err)
+				button = U8.from_str(btn_s) ? |_| InvalidButton(btn_s)
+				mods = parse_key_mods(mods_s) ? |UnknownModifier(token)| InvalidMods(UnknownModifier(token))
+				pointer = if pointer_s == "mouse" {
+					Mouse
+				} else if pointer_s == "pen" {
+					Pen
+				} else if pointer_s == "touch" {
+					Touch
+				} else {
+					return Err(InvalidPointerKind(pointer_s))
+				}
+				Ok(MarkEvent.{ layer: layer_key, id, kind, world_x, world_y, dip_x, dip_y, button, mods, pointer })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode a `buffer-error` payload (`<slot>:<word>`).
+	decode_buffer_error : Str -> Try(BufferErrorEvent, BufferErrorDecodeError)
+	decode_buffer_error = |payload| match payload.split_on(":") {
+		[slot_s, word] => {
+			slot = U16.from_str(slot_s) ? |_| InvalidSlot(slot_s)
+			error = if word == "too-large" {
+				TooLarge
+			} else if word == "invalid-bytes" {
+				InvalidBytes
+			} else if word == "unknown-slot" {
+				UnknownSlot
+			} else if word == "unsupported" {
+				Unsupported
+			} else if word == "non-finite" {
+				NonFinite
+			} else if word == "unreadable" {
+				Unreadable
+			} else {
+				return Err(UnknownError(word))
+			}
+			Ok(BufferErrorEvent.{ slot, error })
+		}
+		_ => Err(InvalidFormat(payload))
+	}
+
 }
 
 bool_word : Bool -> Str
@@ -1183,6 +1677,154 @@ input_attrs = |input| {
 	}
 }
 
+## Service kind of `prim-layer` buffer slot updates.
+bind_buffer_kind : U16
+bind_buffer_kind = 121
+
+## `canvas-world` when the attribute is absent.
+default_world : Geometry.WorldRect
+default_world = Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+
+put_u16 : List(U8), U16 -> List(U8)
+put_u16 = |bytes, value| bytes.append(value.to_u8_wrap()).append(value.shr_zf_wrap(8).to_u8_wrap())
+
+optional_color : [Keep, Color(Primitive.Rgba)] -> [Absent, Present(Str)]
+optional_color = |color| match color {
+	Keep => Absent
+	Color(c) => Present(SystemFacts.format_rgba(c))
+}
+
+## Choose the attribute or the slot for a per-mark column of `count`
+## entries. `attr_ok` is false when the attribute cannot represent the
+## values; `text` and `bytes` are built only for the side that is used.
+plan_column : U64, Bool, (() -> Str), (() -> List(U8)) -> Primitive.ColumnPlan
+plan_column = |count, attr_ok, text, bytes| {
+	if count == 0 {
+		return { attr: Absent, slot: ClearSlot }
+	}
+	if !attr_ok or Primitive.column_transport(count, 0) == ViaSlot {
+		return { attr: Absent, slot: InlineBytes(bytes()) }
+	}
+	encoded = text()
+	match Primitive.column_transport(count, encoded.count_utf8_bytes()) {
+		ViaAttr => { attr: Present(encoded), slot: ClearSlot }
+		ViaSlot => { attr: Absent, slot: InlineBytes(bytes()) }
+	}
+}
+
+## How one layer column reaches the host: a constant attribute, a per-mark
+## column on either side, or a slot-only resource.
+ColumnWire(ctx) : [
+	AttrOnly(Engine.AttrName, Signal(ctx, [Absent, Present(Str)])),
+	AttrOrSlot(Engine.AttrName, U16, Signal(ctx, Primitive.ColumnPlan)),
+	SlotOnly(U16, Signal(ctx, Primitive.BufferData)),
+]
+
+lift_wire : ColumnWire(ctx) -> ColumnWire(Engine.In(ctx, s))
+lift_wire = |wire| match wire {
+	AttrOnly(name, value) => AttrOnly(name, value.lift())
+	AttrOrSlot(name, slot, plan) => AttrOrSlot(name, slot, plan.lift())
+	SlotOnly(slot, data) => SlotOnly(slot, data.lift())
+}
+
+column_parts : Signal(ctx, U64), ColumnWire(ctx) -> { attrs : List(Attr(ctx)), slots : List(Elem(ctx)) }
+column_parts = |binding, wire| match wire {
+	AttrOnly(name, value) => { attrs: [Engine.attr_presence(name, value)], slots: [] }
+	AttrOrSlot(name, slot, plan) => { attrs: [Engine.attr_presence(name, plan.map(|p| p.attr))], slots: Primitive.buffer_slot(binding, slot, plan.map(|p| p.slot)) }
+	SlotOnly(slot, data) => { attrs: [], slots: Primitive.buffer_slot(binding, slot, data) }
+}
+
+## A float channel; a constant equal to `omit` is left to the host default.
+f32_channel : Engine.AttrName, U16, Primitive.Channel(ctx, F32), [Always, OmitAt(F32)] -> ColumnWire(ctx)
+f32_channel = |name, slot, channel, omit| match channel {
+	Same(value) =>
+		AttrOnly(
+			name,
+			value.map(
+				|v| match omit {
+					OmitAt(default) if v == default => Absent
+					_ => Present(v.to_str())
+				},
+			),
+		)
+	PerMark(values) => AttrOrSlot(name, slot, values.map(Primitive.f32_column_plan))
+}
+
+color_channel : Engine.AttrName, U16, Primitive.Channel(ctx, Primitive.MarkColor) -> ColumnWire(ctx)
+color_channel = |name, slot, channel| match channel {
+	Same(value) =>
+		AttrOnly(
+			name,
+			value.map(
+				|c| match c {
+					NoColor => Absent
+					Color(rgba) => Present(SystemFacts.format_rgba(rgba))
+				},
+			),
+		)
+	PerMark(values) => AttrOrSlot(name, slot, values.map(Primitive.color_column_plan))
+}
+
+## Every column of a layer with its attribute name and slot id.
+layer_columns : Primitive.LayerProps(ctx) -> List(ColumnWire(ctx))
+layer_columns = |props| {
+	geometric = match props.kind {
+		Shapes(source) => [SlotOnly(0, source.map(Primitive.geometry_data))]
+		Rects({ x, y, w, h }) => [
+			AttrOrSlot("layer-x", 3, x.map(Primitive.f32_column_plan)),
+			f32_channel("layer-y", 4, y, Always),
+			f32_channel("layer-w", 5, w, Always),
+			f32_channel("layer-h", 6, h, Always),
+		]
+		Lines({ x, y, runs }) => [
+			AttrOrSlot("layer-x", 3, x.map(Primitive.f32_column_plan)),
+			AttrOrSlot("layer-y", 4, y.map(Primitive.f32_column_plan)),
+			AttrOrSlot("layer-runs", 7, runs.map(Primitive.u32_column_plan)),
+		]
+	}
+	ids = match props.ids {
+		DefaultIds => []
+		Ids(values) => [AttrOrSlot("layer-ids", 13, values.map(Primitive.u32_column_plan))]
+	}
+	labels = match props.a11y {
+		Unlabelled => []
+		Labelled({ labels: values, .. }) => [AttrOrSlot("layer-a11y-labels", 14, values.map(Primitive.label_column_plan))]
+	}
+	geometric
+		.concat([
+			color_channel("layer-fill", 1, props.fill),
+			color_channel("layer-stroke", 2, props.stroke),
+			f32_channel("layer-opacity", 10, props.opacity, OmitAt(1.0)),
+			AttrOrSlot("layer-visible", 11, props.visible.map(Primitive.visibility_plan)),
+			AttrOrSlot("layer-order", 12, props.order.map(Primitive.order_plan)),
+		])
+		.concat(ids)
+		.concat(labels)
+}
+
+attr_when : Bool, Engine.AttrName, Str -> List(Attr(ctx))
+attr_when = |cond, name, value| if (cond) [Engine.attr(name, value)] else []
+
+## Constant `prim-layer` attributes, omitted at their host defaults.
+layer_static_attrs : Primitive.LayerProps(ctx) -> List(Attr(c))
+layer_static_attrs = |props| {
+	kind_word = match props.kind {
+		Shapes(_) => "shapes"
+		Rects(_) => "rects"
+		Lines(_) => "lines"
+	}
+	[Engine.attr("layer-key", props.key), Engine.attr("layer-kind", kind_word)]
+		.concat(attr_when(props.stroke_width != 1.0, "layer-stroke-width", props.stroke_width.to_str()))
+		.concat(attr_when(props.stroke_scaling != Screen, "layer-stroke-scaling", Primitive.encode_stroke_scaling(props.stroke_scaling)))
+		.concat(attr_when(props.join != Miter, "layer-stroke-join", Primitive.encode_stroke_join(props.join)))
+		.concat(attr_when(props.cap != Butt, "layer-stroke-cap", Primitive.encode_stroke_cap(props.cap)))
+		.concat(attr_when(!props.dash.is_empty(), "layer-stroke-dash", Primitive.encode_dash(props.dash, props.dash_offset)))
+		.concat(attr_when(props.fill_rule != NonZero, "layer-fill-rule", Primitive.encode_fill_rule(props.fill_rule)))
+		.concat(attr_when(props.rect_radius > 0.0, "layer-rect-radius", props.rect_radius.to_str()))
+		.concat(attr_when(props.space != WorldSpace, "layer-space", Primitive.encode_layer_space(props.space)))
+		.concat(attr_when(props.pick != NotPickable, "layer-pick", Primitive.encode_pick(props.pick)))
+}
+
 ## Layout attribute encoders match the shared host-scene wire contract.
 expect {
 	dirs = [Row, Column, Stack].map(Primitive.encode_dir)
@@ -1439,6 +2081,207 @@ expect {
 							Primitive.text_edit({ value: local.signal(), placeholder: "Type...", on_input, on_focus_change: Handle(on_focus), on_key_down: Handle(on_key) }),
 							Primitive.text_edit({ value: local.signal(), multiline: Bool.True, read_only: Bool.True, on_input }),
 							Primitive.scroll({ axis: Y, on_scroll: Handle(on_scroll) }, [Primitive.text(Engine.const("Scrollable"), {})]),
+						],
+					)
+				},
+			),
+		),
+	)
+	bytes > 0
+}
+
+## Canvas encoders spell `canvas-fit`, `canvas-world`, `canvas-viewport` and `layer-space` as host-scene parses them.
+expect {
+	fits = [Contain, Cover, Fill, NoFit].map(Primitive.encode_canvas_fit)
+	spaces = [WorldSpace, ScreenSpace].map(Primitive.encode_layer_space)
+	world = Primitive.encode_world_rect(Geometry.WorldRect.{ x: -1.5, y: 0.0, w: 12.0, h: 40.0 })
+	viewport = Primitive.encode_viewport(Primitive.Viewport.{ tx: 4.0, ty: -2.5, scale: 2.0 })
+	fits == ["contain", "cover", "fill", "none"]
+		and spaces == ["world", "screen"]
+		and world == "-1.5,0,12,40"
+		and viewport == "4,-2.5,2"
+		and Primitive.Viewport.rest == Primitive.Viewport.{}
+}
+
+## Per-mark attribute strings join colours with `;` (no colour is `#00000000`) and numbers and ids with `,`.
+expect {
+	c = SystemFacts.rgba(0x12, 0x34, 0x56, 0x78)
+	Primitive.pack_rgba(c) == 0x12345678
+		and Primitive.encode_mark_color(NoColor) == "#00000000"
+		and Primitive.encode_color_list([Color(c), NoColor]) == "#12345678;#00000000"
+		and Primitive.encode_f32_list([0.0, 1.5, -2.0]) == "0,1.5,-2"
+		and Primitive.encode_u32_list([3, 0, 4000000000]) == "3,0,4000000000"
+		and Primitive.encode_label_list(["Tasmania", "", "Victoria"]) == "Tasmania\n\nVictoria"
+}
+
+## Slot byte layouts: packed colours, f32 and u32 words little-endian, an LSB-first bitset and the label arena.
+expect {
+	colors = Primitive.color_bytes([Color(SystemFacts.rgba(0x12, 0x34, 0x56, 0x78)), NoColor])
+	floats = Primitive.f32_bytes([1.0, -2.0])
+	words = Primitive.u32_bytes([1, 0x01020304])
+	bits = Primitive.visible_bits([Bool.True, Bool.False, Bool.True, Bool.False, Bool.False, Bool.False, Bool.False, Bool.False, Bool.True])
+	labels = Primitive.label_bytes(["a", "", "東"])
+	colors == [0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0]
+		and floats == [0, 0, 0x80, 0x3F, 0, 0, 0, 0xC0]
+		and words == [1, 0, 0, 0, 4, 3, 2, 1]
+		and bits == [5, 1]
+		and Primitive.visible_bits([]) == []
+		and Primitive.visible_bits(List.repeat(Bool.True, 8)) == [0xFF]
+		and labels == [3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 'a', 0xE6, 0x9D, 0xB1]
+		and Primitive.label_bytes([]) == [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+## Service kind 121 payloads: binding, slot, revision 0, then clear, inline bytes or a packaged asset name.
+expect {
+	header = [8, 7, 6, 5, 4, 3, 2, 1, 14, 0, 0, 0, 0, 0]
+	binding = 0x0102030405060708
+	clear = Primitive.buffer_payload(binding, 14, ClearSlot)
+	inline = Primitive.buffer_payload(binding, 14, InlineBytes([9, 8]))
+	asset = Primitive.buffer_payload(binding, 14, PackagedAsset("map.rgeo"))
+	clear == header.append(0)
+		and inline == header.concat([1, 2, 0, 0, 0, 9, 8])
+		and asset == header.concat([3, 8, 0, 0, 0]).concat("map.rgeo".to_utf8())
+		and Primitive.buffer_payload(1, 0, InlineBytes([])) == [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+}
+
+## Columns use the attribute up to 256 marks and 16 KiB of text, and the slot past either limit.
+expect {
+	label = |len| Str.repeat("x", len)
+	attr_labels = Primitive.label_column_plan(List.repeat(label(63), 256))
+	slot_labels = Primitive.label_column_plan(List.repeat(label(64), 256))
+	max_floats = Primitive.f32_column_plan(List.repeat(1.0, 256))
+	many_floats = Primitive.f32_column_plan(List.repeat(1.0, 257))
+	Primitive.column_transport(256, 16384) == ViaAttr
+		and Primitive.column_transport(257, 0) == ViaSlot
+		and Primitive.column_transport(256, 16385) == ViaSlot
+		and attr_labels.slot == ClearSlot
+		and attr_labels.attr == Present(Primitive.encode_label_list(List.repeat(label(63), 256)))
+		and slot_labels.attr == Absent
+		and slot_labels.slot == InlineBytes(Primitive.label_bytes(List.repeat(label(64), 256)))
+		and max_floats.slot == ClearSlot
+		and many_floats == { attr: Absent, slot: InlineBytes(Primitive.f32_bytes(List.repeat(1.0, 257))) }
+}
+
+## Column plans clear the unused side, send one-entry float and colour lists and unrepresentable labels through the slot, and keep empty columns unset.
+expect {
+	c = SystemFacts.rgb(0, 103, 192)
+	Primitive.f32_column_plan([]) == { attr: Absent, slot: ClearSlot }
+		and Primitive.f32_column_plan([5.0]) == { attr: Absent, slot: InlineBytes(Primitive.f32_bytes([5.0])) }
+		and Primitive.f32_column_plan([1.0, 2.5]) == { attr: Present("1,2.5"), slot: ClearSlot }
+		and Primitive.color_column_plan([Color(c)]) == { attr: Absent, slot: InlineBytes(Primitive.color_bytes([Color(c)])) }
+		and Primitive.color_column_plan([NoColor, Color(c)]) == { attr: Present("#00000000;#0067C0FF"), slot: ClearSlot }
+		and Primitive.u32_column_plan([7]) == { attr: Present("7"), slot: ClearSlot }
+		and Primitive.u32_column_plan([]) == { attr: Absent, slot: ClearSlot }
+		and Primitive.label_column_plan(["a\nb"]) == { attr: Absent, slot: InlineBytes(Primitive.label_bytes(["a\nb"])) }
+		and Primitive.label_column_plan([""]) == { attr: Absent, slot: InlineBytes(Primitive.label_bytes([""])) }
+		and Primitive.label_column_plan(["x", ""]) == { attr: Present("x\n"), slot: ClearSlot }
+}
+
+## Visibility, draw order and geometry map onto their attribute or slot as the host reads them.
+expect {
+	Primitive.visibility_plan(AllVisible) == { attr: Absent, slot: ClearSlot }
+		and Primitive.visibility_plan(OnlyIds([3, 4])) == { attr: Present("3,4"), slot: ClearSlot }
+		and Primitive.visibility_plan(OnlyIds([])) == { attr: Present("none"), slot: ClearSlot }
+		and Primitive.visibility_plan(VisibleMask([Bool.True, Bool.False])) == { attr: Absent, slot: InlineBytes([1]) }
+		and Primitive.order_plan(NaturalOrder) == { attr: Absent, slot: ClearSlot }
+		and Primitive.order_plan(DrawOrder([])) == { attr: Absent, slot: InlineBytes([]) }
+		and Primitive.order_plan(DrawOrder([1, 0])) == { attr: Present("1,0"), slot: ClearSlot }
+		and Primitive.geometry_data(NoGeometry) == ClearSlot
+		and Primitive.geometry_data(InlineGeometry(Geometry.unit_square)) == InlineBytes(Geometry.to_bytes(Geometry.unit_square))
+		and Primitive.geometry_data(AssetGeometry("regions.rgeo")) == PackagedAsset("regions.rgeo")
+}
+
+## Mark event decoder parses every field and reports each malformed one.
+expect {
+	click = Primitive.decode_mark(Click, "regions|42|10.5|-3|120|48.25|2|ctrl,shift|pen")
+	enter = Primitive.decode_mark(Enter, "bars|0|0|0|1|2|0||mouse")
+	click
+		== Ok(
+			Primitive.MarkEvent.{
+				layer: "regions",
+				id: 42,
+				kind: Click,
+				world_x: 10.5,
+				world_y: -3.0,
+				dip_x: 120.0,
+				dip_y: 48.25,
+				button: 2,
+				mods: Primitive.KeyMods.{ ctrl: Bool.True, shift: Bool.True },
+				pointer: Pen,
+			},
+		)
+		and enter.map_ok(|e| (e.kind, e.pointer, e.mods)) == Ok((Enter, Mouse, Primitive.KeyMods.{}))
+		and Primitive.decode_mark(Leave, "bars|0|0|0|0|0|0||touch").map_ok(|e| e.pointer) == Ok(Touch)
+		and Primitive.decode_mark(Press, "a|b") == Err(WrongFieldCount(2))
+		and Primitive.decode_mark(Press, "|1|0|0|0|0|0||mouse") == Err(EmptyLayer)
+		and Primitive.decode_mark(Press, "l|x|0|0|0|0|0||mouse") == Err(InvalidMarkId("x"))
+		and Primitive.decode_mark(Press, "l|1|abc|0|0|0|0||mouse") == Err(InvalidCoord(InvalidFloat("abc")))
+		and Primitive.decode_mark(Press, "l|1|0|0|0|1e301|0||mouse") == Err(InvalidCoord(NonFinite("1e301")))
+		and Primitive.decode_mark(Press, "l|1|0|0|0|0|300||mouse") == Err(InvalidButton("300"))
+		and Primitive.decode_mark(Press, "l|1|0|0|0|0|0|hyper|mouse") == Err(InvalidMods(UnknownModifier("hyper")))
+		and Primitive.decode_mark(Context, "l|1|0|0|0|0|2||trackball") == Err(InvalidPointerKind("trackball"))
+}
+
+## Buffer error decoder maps every host word and reports malformed payloads.
+expect {
+	words = ["too-large", "invalid-bytes", "unknown-slot", "unsupported", "non-finite", "unreadable"]
+	decoded = words.map(|word| Primitive.decode_buffer_error("11:${word}").map_ok(|e| e.error))
+	decoded == [Ok(TooLarge), Ok(InvalidBytes), Ok(UnknownSlot), Ok(Unsupported), Ok(NonFinite), Ok(Unreadable)]
+		and Primitive.decode_buffer_error("3:non-finite") == Ok(Primitive.BufferErrorEvent.{ slot: 3, error: NonFinite })
+		and Primitive.decode_buffer_error("nope") == Err(InvalidFormat("nope"))
+		and Primitive.decode_buffer_error("x:too-large") == Err(InvalidSlot("x"))
+		and Primitive.decode_buffer_error("70000:too-large") == Err(InvalidSlot("70000"))
+		and Primitive.decode_buffer_error("3:bogus") == Err(UnknownError("bogus"))
+}
+
+## A canvas with shapes, rects and lines layers, mark and buffer-error handlers composes and mounts.
+expect {
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				"",
+				|local| {
+					on_mark = local.set_value(|s, _| s)
+					on_buffer_error = local.set_value(|s, _| s)
+					Primitive.canvas(
+						{
+							world: Engine.const(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 10.0, h: 10.0 }),
+							fit: Fill,
+							y_axis: YUp,
+							viewport: Engine.const(Primitive.Viewport.{ scale: 2.0 }),
+							layout: Engine.const({ h: Px(120.0) }),
+							a11y: Engine.const({ role: Role(GraphicsDocument), name: "Chart" }),
+							on_mark: Handle(on_mark),
+						},
+						[
+							Primitive.layer({
+								key: "regions",
+								kind: Shapes(Engine.const(InlineGeometry(Geometry.unit_square))),
+								fill: Same(Engine.const(Color(SystemFacts.rgb(0, 103, 192)))),
+								hover: Engine.const({ fill: Color(SystemFacts.rgb(0, 0, 0)) }),
+								pick: PickFill,
+								a11y: Labelled({ name: "Regions", role_description: "region", labels: Engine.const(["Square"]) }),
+								on_buffer_error: Handle(on_buffer_error),
+							}),
+							Primitive.layer({
+								key: "bars",
+								kind: Rects({ x: Engine.const([0.0, 1.0, 2.0]), y: Same(Engine.const(0.0)), w: Same(Engine.const(0.8)), h: PerMark(Engine.const([1.0, 3.0, 2.0])) }),
+								fill: PerMark(Engine.const([NoColor, Color(SystemFacts.rgb(1, 2, 3)), NoColor])),
+								rect_radius: 0.1,
+								visible: Engine.const(VisibleMask([Bool.True, Bool.False, Bool.True])),
+								order: Engine.const(DrawOrder([2, 1, 0])),
+							}),
+							Primitive.layer({
+								key: "series",
+								kind: Lines({ x: Engine.const([0.0, 5.0, 10.0]), y: Engine.const([0.0, 8.0, 4.0]), runs: Engine.const([3]) }),
+								stroke: Same(Engine.const(Color(SystemFacts.rgb(200, 0, 0)))),
+								stroke_width: 2.0,
+								join: Round,
+								cap: Round,
+								dash: [4.0, 2.0],
+								ids: Ids(Engine.const([7])),
+								space: ScreenSpace,
+							}),
 						],
 					)
 				},

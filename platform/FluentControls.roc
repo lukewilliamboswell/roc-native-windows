@@ -1,5 +1,6 @@
 import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
 import FluentTokens
+import Geometry
 import IconInternal
 import Primitive
 import SystemFacts
@@ -1225,18 +1226,36 @@ FluentControls := [].{
 
 				histogram_elem = Engine.when(
 					has_bins,
-					|| Primitive.shape({
-						layout: Engine.const(Primitive.Layout.{ w: Pct(100.0), h: Px(36.0) }),
-						shape: { bins: bins_l, value: clamped, enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
-							|{ bins, value: current, enabled, tokens: t }| {
-								active_color = if (enabled) t.slider.histogram_active else t.slider.disabled_active
-								muted_color = if (enabled) t.slider.histogram_muted else t.slider.disabled_track
-								Primitive.ShapePaint.{
-									kind: Bars(histogram_bars(bins, current, domain, active_color, muted_color)),
-								}
-							},
-						),
-					}),
+					|| Primitive.canvas(
+						{
+							layout: Engine.const(Primitive.Layout.{ w: Pct(100.0), h: Px(36.0) }),
+							a11y: Engine.const(Primitive.A11y.{ hidden: Bool.True }),
+							world: bins_l.map(histogram_world),
+							fit: Fill,
+							y_axis: YUp,
+						},
+						[
+							Primitive.layer({
+								key: "histogram",
+								kind: Rects({
+									x: bins_l.map(|bins| histogram_x(bins.len())),
+									y: Same(Engine.const(0.0)),
+									w: Same(Engine.const(histogram_bar_width)),
+									h: PerMark(bins_l.map(histogram_heights)),
+								}),
+								fill: PerMark(
+									{ count: bins_l.map(|bins| bins.len()), value: clamped, enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+										|{ count, value: current, enabled, tokens: t }| {
+											active_color = if (enabled) t.slider.histogram_active else t.slider.disabled_active
+											muted_color = if (enabled) t.slider.histogram_muted else t.slider.disabled_track
+											histogram_fills(count, current, domain, active_color, muted_color)
+										},
+									),
+								),
+								rect_radius: histogram_bar_radius,
+							}),
+						],
+					),
 					|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
 				)
 
@@ -2958,51 +2977,53 @@ FluentControls := [].{
 		}
 	}
 
-	## Generate normalized `0..1` histogram `ShapeBar` geometry from `bins`, coloring
-	## bins inside `[low, high]` with `active_color` and outside bins with `muted_color`.
-	histogram_bars : List(U32), RangeValue, SliderDomain, FluentTokens.Rgba, FluentTokens.Rgba -> List(Primitive.ShapeBar)
-	histogram_bars = |bins, value, domain, active_color, muted_color| {
-		count = bins.len()
-		if count == 0 {
-			return []
-		}
-		max_bin = bins.fold(0.U32, U32.max)
-		if max_bin == 0 {
-			return []
-		}
-		low_f = frac_from_value(value.low, domain)
-		high_f = frac_from_value(value.high, domain)
-		slot : F32
-		slot = 1.0 / count.to_f32()
-		bar_w : F32
-		bar_w = slot * 0.78
-		inset_x : F32
-		inset_x = slot * 0.11
-		var $bars = List.with_capacity(count)
+	## World rectangle of a range-slider histogram: one unit per bin across
+	## and bin counts up (at least `1 x 1`).
+	histogram_world : List(U32) -> Geometry.WorldRect
+	histogram_world = |bins| Geometry.WorldRect.{
+		x: 0.0,
+		y: 0.0,
+		w: bins.len().max(1).to_f32(),
+		h: bins.fold(1.U32, U32.max).to_f32(),
+	}
+
+	## Left edge of each histogram bar: bars span the middle 78% of their bin.
+	histogram_x : U64 -> List(F32)
+	histogram_x = |count| {
+		var $xs = List.with_capacity(count)
 		var $idx = 0.U64
-		for bin in bins {
-			center : F32
-			center = ($idx.to_f32() + 0.5) * slot
-			in_range = center >= low_f and center <= high_f
-			h : F32
-			h = if bin == 0 {
-				0.0
-			} else {
-				(bin.to_f32() / max_bin.to_f32()).max(0.08)
-			}
-			$bars = $bars.append(
-				Primitive.ShapeBar.{
-					x: $idx.to_f32() * slot + inset_x,
-					y: 1.0 - h,
-					w: bar_w,
-					h,
-					r: 2.0,
-					color: if (in_range) active_color else muted_color,
-				},
-			)
+		while $idx < count {
+			$xs = $xs.append($idx.to_f32() + histogram_bar_inset)
 			$idx = $idx + 1
 		}
-		$bars
+		$xs
+	}
+
+	## Bar heights in bin counts; a non-empty bin stays at least 8% of the
+	## tallest so it remains visible.
+	histogram_heights : List(U32) -> List(F32)
+	histogram_heights = |bins| {
+		max_bin = bins.fold(0.U32, U32.max).to_f32()
+		bins.map(|bin| if (bin == 0) 0.0 else bin.to_f32().max(max_bin * 0.08))
+	}
+
+	## Per-bin fill: bins whose centre lies inside `[low, high]` use
+	## `active_color`, the rest `muted_color`. Depends on the bin count only,
+	## so dragging a thumb recolours without touching bar geometry.
+	histogram_fills : U64, RangeValue, SliderDomain, FluentTokens.Rgba, FluentTokens.Rgba -> List(Primitive.MarkColor)
+	histogram_fills = |count, value, domain, active_color, muted_color| {
+		low_f = frac_from_value(value.low, domain)
+		high_f = frac_from_value(value.high, domain)
+		var $fills = List.with_capacity(count)
+		var $idx = 0.U64
+		while $idx < count {
+			center : F32
+			center = ($idx.to_f32() + 0.5) / count.to_f32()
+			in_range = center >= low_f and center <= high_f
+			$fills = $fills.append(Color(if (in_range) active_color else muted_color))
+			$idx = $idx + 1
+		}
+		$fills
 	}
 
 	## Convert `Progress` into `Hidden`, `Indeterminate`, or clamped `Fraction(0.0..=1.0)`.
@@ -4457,6 +4478,19 @@ radio_item_view = |item, selected, group_enabled, items_enabled, on_select, toke
 	},
 )
 
+## Gap before each histogram bar, in bins (11% each side of a 78% bar).
+histogram_bar_inset : F32
+histogram_bar_inset = 0.11
+
+## Width of each histogram bar, in bins.
+histogram_bar_width : F32
+histogram_bar_width = 0.78
+
+## Histogram bar corner radius (`layer-rect-radius`). The host applies it in
+## world units, where it is clamped to half the bar width.
+histogram_bar_radius : F32
+histogram_bar_radius = 2.0
+
 indeterminate_progress_bars : FluentTokens.Rgba, F32 -> List(Primitive.ShapeBar)
 indeterminate_progress_bars = |color, radius| [
 	Primitive.ShapeBar.{ x: 0.08, y: 0.0, w: 0.4, h: 1.0, r: radius, color },
@@ -5095,21 +5129,24 @@ expect {
 		and a_click == Err(Ignored)
 }
 
-## Pure-Roc histogram bar generation normalizes heights to 0..1 and colors active vs muted bins.
+## Histogram columns: bins become unit-wide bars from the baseline, heights in bin counts with an 8% floor, colours by range.
 expect {
 	d = FluentControls.normalize_range({ min: 0, max: 100 }, 1)
 	active = SystemFacts.rgb(0, 95, 184)
 	muted = SystemFacts.rgb(180, 180, 180)
-	bars = FluentControls.histogram_bars([10, 40, 20, 0], { low: 25, high: 75 }, d, active, muted)
-	empty = FluentControls.histogram_bars([], { low: 0, high: 100 }, d, active, muted)
-	zeros = FluentControls.histogram_bars([0, 0, 0], { low: 0, high: 100 }, d, active, muted)
-	colors = bars.map(|b| b.color)
-	heights = bars.map(|b| b.h)
-	empty == []
-		and zeros == []
-		and bars.len() == 4
-		and colors == [muted, active, active, muted]
-		and heights == [0.25, 1.0, 0.5, 0.0]
+	world = FluentControls.histogram_world([10, 40, 20, 0])
+	fills = FluentControls.histogram_fills(4, { low: 25, high: 75 }, d, active, muted)
+	world == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 4.0, h: 40.0 }
+		and FluentControls.histogram_world([]) == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+		and FluentControls.histogram_world([0, 0]) == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 2.0, h: 1.0 }
+		and FluentControls.histogram_x(3) == [0.11, 1.11, 2.11]
+		and FluentControls.histogram_x(0) == []
+		and FluentControls.histogram_heights([10, 40, 20, 0]) == [10.0, 40.0, 20.0, 0.0]
+		and FluentControls.histogram_heights([1, 100]) == [8.0, 100.0]
+		and FluentControls.histogram_heights([0, 0, 0]) == [0.0, 0.0, 0.0]
+		and fills == [Color(muted), Color(active), Color(active), Color(muted)]
+		and FluentControls.histogram_fills(0, { low: 0, high: 100 }, d, active, muted) == []
+		and Primitive.encode_f32_list(FluentControls.histogram_x(3)) == "0.11,1.11,2.11"
 }
 
 ## Control helper functions map Progress, InfoBar a11y names, Expander chevron, visual state, and field a11y IDs.
