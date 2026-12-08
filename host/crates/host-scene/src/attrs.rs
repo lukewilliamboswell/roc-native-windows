@@ -2,7 +2,7 @@
 
 use peniko::Color;
 use taffy::style::{
-    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage,
+    AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
     LengthPercentageAuto, Position, Style,
 };
 use taffy::style_helpers::{auto, length, percent};
@@ -36,6 +36,12 @@ pub struct LayoutProps {
     pub max_height: LengthPercentageAuto,
     pub pos: Position,
     pub inset: [LengthPercentageAuto; 4], // top, right, bottom, left
+    /// Flex items wrap onto new lines (`layout-wrap="wrap"`).
+    pub wrap: bool,
+    /// Responsive breakpoint in DIPs (`layout-stack-below`): a `LayoutDir::Row`
+    /// container whose available width is below this lays out as a column.
+    /// `0` disables the breakpoint.
+    pub stack_below: f32,
 }
 
 impl Default for LayoutProps {
@@ -57,6 +63,8 @@ impl Default for LayoutProps {
             max_height: auto(),
             pos: Position::Relative,
             inset: [auto(), auto(), auto(), auto()],
+            wrap: false,
+            stack_below: 0.0,
         }
     }
 }
@@ -80,6 +88,11 @@ impl LayoutProps {
         let mut style = Style {
             display,
             flex_direction,
+            flex_wrap: if self.wrap {
+                FlexWrap::Wrap
+            } else {
+                FlexWrap::NoWrap
+            },
             gap: taffy::Size {
                 width: length(self.gap),
                 height: length(self.gap),

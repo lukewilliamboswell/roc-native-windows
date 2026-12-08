@@ -778,6 +778,20 @@ impl Scene {
                     layout_changed = true;
                 }
             }
+            "layout-wrap" => {
+                let wrap = value.trim() == "wrap";
+                if node.layout_props.wrap != wrap {
+                    node.layout_props.wrap = wrap;
+                    layout_changed = true;
+                }
+            }
+            "layout-stack-below" => {
+                let stack_below = parse_f32(value).unwrap_or(0.0).max(0.0);
+                if (node.layout_props.stack_below - stack_below).abs() > f32::EPSILON {
+                    node.layout_props.stack_below = stack_below;
+                    layout_changed = true;
+                }
+            }
 
             // --- Paint attrs ---
             "fill" => {
@@ -1235,61 +1249,54 @@ impl Scene {
         let font_cx = &mut self.font_cx;
         let layout_cx = &mut self.layout_cx;
         let nodes = &self.nodes;
+        let available = Size {
+            width: AvailableSpace::Definite(viewport_w.max(0.0)),
+            height: AvailableSpace::Definite(viewport_h.max(0.0)),
+        };
 
-        let _ = taffy.compute_layout_with_measure(
-            root_taffy,
-            Size {
-                width: AvailableSpace::Definite(viewport_w.max(0.0)),
-                height: AvailableSpace::Definite(viewport_h.max(0.0)),
-            },
-            |inputs, _taffy_id, node_ctx, style| {
-                let Some(scene_id) = node_ctx.and_then(|opt| *opt) else {
-                    return taffy::LayoutOutput::from_outer_size(Size::ZERO);
-                };
-                let Some(node) = nodes.get(&scene_id) else {
-                    return taffy::LayoutOutput::from_outer_size(Size::ZERO);
-                };
-                let size = match node.kind {
-                    NodeKind::Text => measure_text_node(
-                        node,
-                        inputs.known_dimensions,
-                        inputs.available_space,
-                        has_fonts,
-                        font_cx,
-                        layout_cx,
-                    ),
-                    NodeKind::TextEdit => measure_text_edit_node(
-                        node,
-                        inputs.known_dimensions,
-                        inputs.available_space,
-                    ),
-                    _ => {
-                        use taffy::MaybeResolve;
-                        let avail_w = match inputs.available_space.width {
-                            AvailableSpace::Definite(w) => Some(w),
-                            _ => None,
-                        };
-                        let avail_h = match inputs.available_space.height {
-                            AvailableSpace::Definite(h) => Some(h),
-                            _ => None,
-                        };
-                        Size {
-                            width: inputs
-                                .known_dimensions
-                                .width
-                                .or_else(|| style.size.width.maybe_resolve(avail_w, |_, _| 0.0))
-                                .unwrap_or(0.0),
-                            height: inputs
-                                .known_dimensions
-                                .height
-                                .or_else(|| style.size.height.maybe_resolve(avail_h, |_, _| 0.0))
-                                .unwrap_or(0.0),
-                        }
-                    }
-                };
-                taffy::LayoutOutput::from_outer_size(size)
-            },
-        );
+        // Responsive `layout-stack-below` rows: lay out, flip every row whose
+        // available width is below its breakpoint to a column, and repeat until
+        // no new row flips. Flips are monotonic, so this ends after at most
+        // one pass per breakpoint row.
+        let mut breakpoint_rows: Vec<(NodeId, f32)> = id_map
+            .keys()
+            .filter_map(|id| {
+                let n = nodes.get(id)?;
+                (n.layout_props.dir == LayoutDir::Row
+                    && n.layout_props.stack_below > 0.0
+                    && !n.children.is_empty())
+                .then_some((*id, n.layout_props.stack_below))
+            })
+            .collect();
+        breakpoint_rows.sort_by_key(|(id, _)| *id);
+        loop {
+            let _ = taffy.compute_layout_with_measure(
+                root_taffy,
+                available,
+                |inputs, _taffy_id, node_ctx, style| {
+                    measure_scene_node(
+                        nodes, has_fonts, font_cx, layout_cx, &inputs, node_ctx, style,
+                    )
+                },
+            );
+            let mut flipped = false;
+            breakpoint_rows.retain(|&(id, stack_below)| {
+                if available_width(&taffy, &id_map, nodes, id, viewport_w) >= stack_below {
+                    return true;
+                }
+                if let Some(&tid) = id_map.get(&id)
+                    && let Ok(mut style) = taffy.style(tid).cloned()
+                {
+                    style.flex_direction = taffy::FlexDirection::Column;
+                    let _ = taffy.set_style(tid, style);
+                    flipped = true;
+                }
+                false
+            });
+            if !flipped {
+                break;
+            }
+        }
 
         self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0);
         self.refresh_text_caches(root_id);
@@ -2517,6 +2524,83 @@ impl Scene {
             self.offset_subtree_rects(cid, dx, dy);
         }
     }
+}
+
+/// Width available to `id` from its parent: the parent's content box (or the
+/// viewport for the root) minus `id`'s own horizontal margins.
+fn available_width(
+    taffy: &TaffyTree<Option<NodeId>>,
+    id_map: &HashMap<NodeId, taffy::NodeId>,
+    nodes: &HashMap<NodeId, SceneNode>,
+    id: NodeId,
+    viewport_w: f32,
+) -> f32 {
+    let parent_inner = nodes
+        .get(&id)
+        .and_then(|n| n.parent)
+        .and_then(|p| id_map.get(&p))
+        .and_then(|&ptid| taffy.layout(ptid).ok())
+        .map_or(viewport_w.max(0.0), taffy::Layout::content_box_width);
+    let margins = id_map
+        .get(&id)
+        .and_then(|&tid| taffy.layout(tid).ok())
+        .map_or(0.0, |l| l.margin.left + l.margin.right);
+    (parent_inner - margins).max(0.0)
+}
+
+/// `taffy` measure function for scene leaves (text, text-edit, and fixed boxes).
+fn measure_scene_node(
+    nodes: &HashMap<NodeId, SceneNode>,
+    has_fonts: bool,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+    inputs: &taffy::LayoutInput,
+    node_ctx: Option<&mut Option<NodeId>>,
+    style: &taffy::Style,
+) -> taffy::LayoutOutput {
+    let Some(scene_id) = node_ctx.and_then(|opt| *opt) else {
+        return taffy::LayoutOutput::from_outer_size(Size::ZERO);
+    };
+    let Some(node) = nodes.get(&scene_id) else {
+        return taffy::LayoutOutput::from_outer_size(Size::ZERO);
+    };
+    let size = match node.kind {
+        NodeKind::Text => measure_text_node(
+            node,
+            inputs.known_dimensions,
+            inputs.available_space,
+            has_fonts,
+            font_cx,
+            layout_cx,
+        ),
+        NodeKind::TextEdit => {
+            measure_text_edit_node(node, inputs.known_dimensions, inputs.available_space)
+        }
+        _ => {
+            use taffy::MaybeResolve;
+            let avail_w = match inputs.available_space.width {
+                AvailableSpace::Definite(w) => Some(w),
+                _ => None,
+            };
+            let avail_h = match inputs.available_space.height {
+                AvailableSpace::Definite(h) => Some(h),
+                _ => None,
+            };
+            Size {
+                width: inputs
+                    .known_dimensions
+                    .width
+                    .or_else(|| style.size.width.maybe_resolve(avail_w, |_, _| 0.0))
+                    .unwrap_or(0.0),
+                height: inputs
+                    .known_dimensions
+                    .height
+                    .or_else(|| style.size.height.maybe_resolve(avail_h, |_, _| 0.0))
+                    .unwrap_or(0.0),
+            }
+        }
+    };
+    taffy::LayoutOutput::from_outer_size(size)
 }
 
 fn unscale_point(pt: Point, rect: Rect, scale: f32) -> Point {

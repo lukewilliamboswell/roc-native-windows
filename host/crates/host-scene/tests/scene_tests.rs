@@ -254,6 +254,86 @@ fn scroll_container_clamps_and_offsets_children() {
 }
 
 #[test]
+fn layout_wrap_moves_overflowing_children_to_a_second_line() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "300", "200");
+    scene.set_attr(root, "layout-dir", "column");
+    scene.set_attr(root, "layout-align", "start");
+
+    let bar = make_box(&mut scene, 2, "200", "auto");
+    scene.set_attr(bar, "layout-dir", "row");
+    scene.set_attr(bar, "layout-align", "start");
+    scene.set_attr(bar, "layout-wrap", "wrap");
+    let c1 = make_box(&mut scene, 3, "80", "20");
+    let c2 = make_box(&mut scene, 4, "80", "20");
+    let c3 = make_box(&mut scene, 5, "80", "20");
+    scene.set_children(bar, &[c1, c2, c3]);
+    scene.set_children(root, &[bar]);
+    scene.set_root(Some(root));
+    scene.layout(300.0, 200.0, 1.0);
+
+    let r1 = scene.node(c1).unwrap().abs_rect;
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    let r3 = scene.node(c3).unwrap().abs_rect;
+    assert_eq!((r1.x0, r1.y0), (0.0, 0.0));
+    assert_eq!((r2.x0, r2.y0), (80.0, 0.0));
+    assert_eq!((r3.x0, r3.y0), (0.0, 20.0), "third child wraps");
+    assert_eq!(r3.width(), 80.0, "wrapped children keep their size");
+    assert_eq!(scene.node(bar).unwrap().abs_rect.height(), 40.0);
+
+    // `nowrap` (or any other value) restores a single shrinking line.
+    scene.set_attr(bar, "layout-wrap", "nowrap");
+    scene.layout(300.0, 200.0, 1.0);
+    let r3 = scene.node(c3).unwrap().abs_rect;
+    assert_eq!(r3.y0, 0.0);
+    assert!(r3.x0 > scene.node(c2).unwrap().abs_rect.x0);
+}
+
+#[test]
+fn layout_stack_below_flips_row_to_column_when_narrow() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "100%", "100%");
+    scene.set_attr(root, "layout-dir", "column");
+    scene.set_attr(root, "layout-pad", "0,10,0,10");
+
+    let row = make_box(&mut scene, 2, "auto", "auto");
+    scene.set_attr(row, "layout-dir", "row");
+    scene.set_attr(row, "layout-align", "start");
+    scene.set_attr(row, "layout-stack-below", "400");
+    let c1 = make_box(&mut scene, 3, "100", "20");
+    let c2 = make_box(&mut scene, 4, "100", "20");
+    scene.set_children(row, &[c1, c2]);
+    scene.set_children(root, &[row]);
+    scene.set_root(Some(root));
+
+    // Wide: 600 - 20 padding = 580 available >= 400, stays a row.
+    scene.layout(600.0, 200.0, 1.0);
+    let r1 = scene.node(c1).unwrap().abs_rect;
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    assert_eq!((r1.x0, r1.y0), (10.0, 0.0));
+    assert_eq!((r2.x0, r2.y0), (110.0, 0.0));
+
+    // Narrow: 405 - 20 padding = 385 available < 400, stacks as a column.
+    scene.layout(405.0, 200.0, 1.0);
+    let r1 = scene.node(c1).unwrap().abs_rect;
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    assert_eq!((r1.x0, r1.y0), (10.0, 0.0));
+    assert_eq!((r2.x0, r2.y0), (10.0, 20.0));
+    assert_eq!(scene.node(row).unwrap().abs_rect.height(), 40.0);
+
+    // Back to wide: the breakpoint is re-evaluated on every layout.
+    scene.layout(420.0, 200.0, 1.0);
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    assert_eq!((r2.x0, r2.y0), (110.0, 0.0));
+
+    // `0` disables the breakpoint.
+    scene.set_attr(row, "layout-stack-below", "0");
+    scene.layout(200.0, 200.0, 1.0);
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    assert_eq!(r2.y0, 0.0);
+}
+
+#[test]
 fn elevation_border_wire_values_parse() {
     let control = parse_elevation_border("control-light").unwrap();
     assert_eq!(
