@@ -128,9 +128,12 @@ module scene_overlay {
   pure def isLightDismiss(k: OverlayKind): bool =
     k != ModalDialog
 
-  /// The stack without its tooltip (the focus-taking overlays).
+  /// The stack without its tooltip (the focus-taking overlays). Every action
+  /// shows the tooltip on top, so dropping it is a slice (cheaper for
+  /// Apalache than a filter); `invTooltipNonFocusable` checks it stays there.
   pure def focusLayers(s: List[OverlayEntry]): List[OverlayEntry] =
-    s.select(e => e.kind != Tooltip)
+    if (s.length() > 0 and s[s.length() - 1].kind == Tooltip) s.slice(0, s.length() - 1)
+    else s
 
   pure def hasKind(s: List[OverlayEntry], k: OverlayKind): bool =
     s.indices().exists(i => s[i].kind == k)
@@ -727,13 +730,16 @@ module scene_overlay {
   // 5. Safety Invariants
   // =========================================================================
 
+  /// The focus layers of the current stack, shared by the invariants.
+  val layersNow: List[OverlayEntry] = focusLayers(stack)
+
   /// Structural sanity: bounded stack, unique ids, saved focus recorded for
   /// every focus layer, nothing open without an owner.
   val invStackWellFormed: bool = and {
-    focusLayers(stack).length() <= MAX_STACK,
+    layersNow.length() <= MAX_STACK,
     stack.indices().forall(i => stack.indices().forall(j => i != j implies stack[i].id != stack[j].id)),
-    focusLayers(stack).indices().forall(i =>
-      lastFocusBeforeOverlay.keys().contains(focusLayers(stack)[i].id)
+    layersNow.indices().forall(i =>
+      lastFocusBeforeOverlay.keys().contains(layersNow[i].id)
     ),
     not(ownerAlive) implies stack.length() == 0,
   }
@@ -766,7 +772,7 @@ module scene_overlay {
     stack.indices().forall(i =>
       stack[i].kind == Submenu implies (i > 0 and isMenuKind(stack[i - 1].kind))
     ),
-    menuChainDepth(focusLayers(stack)) <= MAX_MENU_DEPTH,
+    menuChainDepth(layersNow) <= MAX_MENU_DEPTH,
   }
 
   /// Light-dismiss atomicity: a dismissal never leaves part of a menu chain
@@ -781,11 +787,11 @@ module scene_overlay {
           ownerAlive,
           ownerEnabled,
           OWNER_CONTROLS.contains(c),
-          focusLayers(stack).length() == 0,
+          layersNow.length() == 0,
         }
       | OverlayFocus(id) => and {
-          focusLayers(stack).length() > 0,
-          topId(focusLayers(stack)) == id,
+          layersNow.length() > 0,
+          topId(layersNow) == id,
         }
     },
   }
@@ -793,7 +799,7 @@ module scene_overlay {
   /// Pointer capture release: the owner holds capture only with no focus
   /// layer open, so opening the dialog (or any popup) clears stale capture.
   val invPointerCaptureReleased: bool = and {
-    capturedPointer implies (ownerAlive and focusLayers(stack).length() == 0),
+    capturedPointer implies (ownerAlive and layersNow.length() == 0),
     hasModal(stack) implies not(capturedPointer),
   }
 
