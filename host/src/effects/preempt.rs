@@ -61,6 +61,10 @@ pub(crate) const FIBER_RESERVE_BYTES: usize = 8 << 20;
 pub(crate) const FIBER_RECYCLE_LIMIT_BYTES: usize = 256 << 10;
 /// Default CPU time slice when another job is waiting on the same thread (10 ms, §4.9).
 pub(crate) const DEFAULT_SLICE_MS: u64 = 10;
+/// Woken jobs a thread runs in a row, each ahead of its paused CPU jobs,
+/// before a CPU job gets a slice (W4): a herd cannot starve CPU work, and
+/// CPU work cannot starve the herd.
+pub(crate) const IO_BURST: u32 = 8;
 /// Ticker retry period while any worker thread has `want` set (1 ms, §4.9).
 pub(crate) const TICKER_RETRY_MS: u64 = 1;
 
@@ -2832,6 +2836,12 @@ struct JobSlot {
 struct WorkerSlotState {
     /// Jobs pinned to this worker thread ready to run/resume (`Paused`).
     runnable: VecDeque<u64>,
+    /// Woken waiting jobs (`Paused`), run ahead of `runnable` under
+    /// `IO_BURST`. A woken job that uses a whole slice is demoted to
+    /// `runnable` like any CPU job.
+    io_ready: VecDeque<u64>,
+    /// Woken jobs picked in a row while CPU jobs were runnable.
+    io_streak: u32,
     /// Dead fibers belonging to this worker thread awaiting `DeleteFiber` upkeep (§4.7).
     upkeep_delete_fibers: Vec<usize>,
     /// Currently switched-in job id, if any.
@@ -2848,6 +2858,8 @@ impl WorkerSlotState {
     fn new() -> Self {
         Self {
             runnable: VecDeque::new(),
+            io_ready: VecDeque::new(),
+            io_streak: 0,
             upkeep_delete_fibers: Vec::new(),
             running_job: None,
             live_fibers: 0,
@@ -3296,7 +3308,7 @@ impl WorkerPool {
                 return false;
             };
             let need_ticker = if let Some(ws) = inner.workers.get_mut(&owner) {
-                ws.runnable.push_back(job_id);
+                ws.io_ready.push_back(job_id);
                 ws.running_job.is_some()
             } else {
                 false
@@ -3432,6 +3444,7 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                     && let Some(ws) = inner.workers.get_mut(&slot)
                 {
                     ws.runnable.retain(|&id| id != job_id);
+                    ws.io_ready.retain(|&id| id != job_id);
                 }
                 if let Some(run) = run {
                     Action::ClaimedRelease {
@@ -3489,6 +3502,7 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                 if let Some(slot) = owner_slot {
                     if let Some(ws) = inner.workers.get_mut(&slot) {
                         ws.runnable.retain(|&id| id != job_id);
+                        ws.io_ready.retain(|&id| id != job_id);
                         if fiber != 0 {
                             ws.upkeep_delete_fibers.push(fiber);
                         }
@@ -3723,18 +3737,49 @@ fn worker_thread_main(
             let inner = &mut *guard;
             let mut next_id = None;
             if let Some(ws) = inner.workers.get_mut(&slot) {
-                while let Some(id) = ws.runnable.pop_front() {
+                let cpu_waits = !ws.runnable.is_empty();
+                if ws.io_streak < IO_BURST || !cpu_waits {
+                    while let Some(id) = ws.io_ready.pop_front() {
+                        if let Some(job) = inner.jobs.get(&id)
+                            && !job.claimed
+                            && !job.fiber_dead
+                            && job.phase == JobPhase::Paused
+                        {
+                            next_id = Some((id, false));
+                            if cpu_waits {
+                                ws.io_streak += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if next_id.is_none() {
+                    ws.io_streak = 0;
+                }
+                while next_id.is_none()
+                    && let Some(id) = ws.runnable.pop_front()
+                {
                     if let Some(job) = inner.jobs.get(&id)
                         && !job.claimed
                         && !job.fiber_dead
                     {
                         if job.phase == JobPhase::Paused {
                             next_id = Some((id, false));
-                            break;
                         } else if job.phase == JobPhase::Queued {
                             next_id = Some((id, true));
-                            break;
                         }
+                    }
+                }
+                // A capped burst still runs the herd when no CPU job is left.
+                while next_id.is_none()
+                    && let Some(id) = ws.io_ready.pop_front()
+                {
+                    if let Some(job) = inner.jobs.get(&id)
+                        && !job.claimed
+                        && !job.fiber_dead
+                        && job.phase == JobPhase::Paused
+                    {
+                        next_id = Some((id, false));
                     }
                 }
             }
@@ -3798,7 +3843,9 @@ fn worker_thread_main(
                 let inner = shared.lock();
                 let has_work = !inner.queued.is_empty()
                     || inner.workers.get(&slot).is_some_and(|ws| {
-                        !ws.runnable.is_empty() || !ws.upkeep_delete_fibers.is_empty()
+                        !ws.runnable.is_empty()
+                            || !ws.io_ready.is_empty()
+                            || !ws.upkeep_delete_fibers.is_empty()
                     })
                     || inner.closed;
                 !has_work && !ctrl.want.load(Ordering::SeqCst)
@@ -3957,7 +4004,7 @@ fn worker_thread_main(
             };
 
             // Update slice stats under lock and inspect stop / upkeep reasons.
-            let (stop_cause, dead_for_upkeep, has_other_runnable) = {
+            let (stop_cause, dead_for_upkeep, has_other_runnable, io_first) = {
                 let mut inner = shared.lock();
                 let dead = inner
                     .workers
@@ -3967,8 +4014,13 @@ fn worker_thread_main(
                 let other = inner
                     .workers
                     .get(&slot)
-                    .is_some_and(|ws| !ws.runnable.is_empty())
+                    .is_some_and(|ws| !ws.runnable.is_empty() || !ws.io_ready.is_empty())
                     || !inner.queued.is_empty();
+                // A woken job waits for this one's slice only past its burst.
+                let io_first = inner
+                    .workers
+                    .get(&slot)
+                    .is_some_and(|ws| !ws.io_ready.is_empty() && ws.io_streak < IO_BURST);
                 let stop = if let Some(job) = inner.jobs.get_mut(&job_id) {
                     job.stats.run_ns = job.stats.run_ns.saturating_add(slice_elapsed_ns);
                     job.stats.host_ns = host_ns;
@@ -3984,7 +4036,7 @@ fn worker_thread_main(
                 } else {
                     None
                 };
-                (stop, dead, other)
+                (stop, dead, other, io_first)
             };
 
             // Perform any maintenance upkeep (deleting dead fibers of other claimed jobs)
@@ -4217,6 +4269,7 @@ fn worker_thread_main(
                     }
                     if has_other_runnable
                         && (shared.config.spec_yield_every_tail
+                            || io_first
                             || slice_budget_start.elapsed() >= slice_dur)
                     {
                         // End of time slice: pause job and let next runnable job run.
