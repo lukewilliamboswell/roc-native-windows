@@ -874,8 +874,10 @@ Engine := [].{
 	## (`HandleUnavailable`: it was sent already, closed, or carried twice; a
 	## handle of a kind that moves goes with the request that carries it), or
 	## the request gave a handle of a kind that moves to a preparation, whose
-	## state outlives it (`ExclusiveInPreparation`). The diagnostic goes to
-	## the page's console, never into the result.
+	## state outlives it (`ExclusiveInPreparation`). `Interrupted` is a job
+	## the host stopped for memory after it had called a waiting effect: it
+	## may have acted on the outside world, so it is not run again. The
+	## diagnostic goes to the page's console, never into the result.
 	WorkFault : WorkerRuntime.WorkFault
 
 	## Why an HTTP request did not produce a successful response, as `http_body`
