@@ -3,7 +3,7 @@
 /**
  * Formal model of the TCP grant: the crate `host-policy`
  * (`host/crates/host-policy/src/tcp.rs`, `Policy`, `Endpoint`, `Host`,
- * `Target`). One model, one crate. Its shell is `host/src/net/tcp.rs`
+ * `Target`). One model, one crate. Its shell is `host/src/effects/tcp/mod.rs`
  * (`connect`), which runs the check before it resolves a name, opens a
  * socket, takes a handle slot or asks a spec's simulation.
  *

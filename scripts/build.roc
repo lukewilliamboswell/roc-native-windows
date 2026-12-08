@@ -206,11 +206,14 @@ build! = |roc| {
 	}
 	# The dev backend links every host feature, so feature gating is checked
 	# on optimized builds: one app without optional features, one with
-	# WinHTTP and one with Direct3D. None of them may import TLS.
+	# WinHTTP and one with Direct3D, none of which may import TLS; and one
+	# that uses `Win.Tcp`, which must.
 	for example in ["starter", "http", "files"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
+	app_tool!(roc, "tests/native-input", ["build", "--target", "x64mingw", "--profile", "size"])?
+	check_linked_features!("tests/native-input/build/x64mingw/native-input.exe", "native-input")?
 	Ok({})
 }
 
@@ -228,20 +231,24 @@ check_linked_features! = |path, example| {
 	if dlls.contains("d3d11.dll") != ["files", "workers", "bench"].contains(example) {
 		return Err("Unexpected Direct3D import configuration: ${path}")
 	}
-	# TLS is reached only from the Tcp registration (D11), which none of
-	# these examples uses, so none imports SChannel or CryptoAPI.
-	for dll in ["secur32.dll", "crypt32.dll"] {
-		if dlls.contains(dll) {
-			return Err("Unexpected TLS import ${dll}: ${path}")
+	# Sockets and TLS are reached only from `Win.Tcp` (D11): only the app
+	# that uses it (`tests/native-input`) imports Winsock, SChannel and
+	# CryptoAPI.
+	tcp = example == "native-input"
+	for dll in ["ws2_32.dll", "secur32.dll", "crypt32.dll"] {
+		if dlls.contains(dll) != tcp {
+			return Err("Unexpected TCP import configuration (${dll}): ${path}")
 		}
 	}
 	# Starting a process is reached only from the Cmd registration and
-	# `Win.Cmd` (D11), which none of these examples uses. Its functions are
-	# in kernel32, which every app imports, so look for their names.
+	# `Win.Cmd` (D11), which none of the examples uses (`tests/native-input`
+	# does). Its functions are in kernel32, which every app imports, so look
+	# for their names.
 	text = Str.from_utf8_lossy(bytes)
+	cmd = example == "native-input"
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
-		if text.contains(name) {
-			return Err("Unexpected process launcher import ${name}: ${path}")
+		if text.contains(name) != cmd {
+			return Err("Unexpected process launcher configuration (${name}): ${path}")
 		}
 	}
 	Ok({})

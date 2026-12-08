@@ -123,7 +123,7 @@ pub(super) fn reserve_bytes_for_list(len: usize) -> usize {
 /// Conservative arena commit reservation for `count` worker handle boxes and
 /// their enclosing `List(Box(U64))`.
 #[inline]
-fn reserve_bytes_for_handles(count: usize) -> usize {
+pub(super) fn reserve_bytes_for_handles(count: usize) -> usize {
     if count == 0 {
         return 0;
     }
@@ -754,6 +754,37 @@ pub(super) fn with_job_run<R>(f: impl FnOnce(&mut JobRun) -> R) -> R {
     } else {
         WORKER.with(|worker| f(&mut worker.borrow_mut()))
     }
+}
+
+/// Mint a slot of `table` for the active job's attempt, in its ledger, so
+/// the slot retires when the attempt ends however it ends. A kind outside
+/// this module (a TCP connection) mints through here.
+pub(super) fn mint_for_job<T: host_handles::slot::Destroy + Send + 'static>(
+    table: &host_handles::table::KindTable<T>,
+    resource: T,
+) -> std::result::Result<Token, host_handles::table::Refused<T>> {
+    with_job_run(|run| {
+        let token = table.mint(run.owner, resource)?;
+        run.ledger.minted(token.slot_ref());
+        Ok(token)
+    })
+}
+
+/// Whether the active job may use handle `token` held by `owner`: its
+/// attempt's own, or one its request carried.
+pub(super) fn job_may_use(token: u64, owner: Owner) -> bool {
+    with_job_run(|run| run.may_use(token, owner))
+}
+
+/// Whether `token` is a slot the active job's attempt minted itself.
+pub(super) fn job_owns(owner: Owner) -> bool {
+    with_job_run(|run| owner == run.owner)
+}
+
+/// Retire a slot the active job's attempt minted and never handed to Roc
+/// (a connect that failed after its slot was taken).
+pub(super) fn retire_for_job(token: Token) {
+    with_job_run(|run| handles::heap().retire_owned(token.slot_ref(), run.owner));
 }
 
 fn mint_inputs_fallible(carried: &[Carried]) -> std::result::Result<RocList, u8> {
@@ -3004,5 +3035,47 @@ mod tests {
 
         handles::heap().retire_owned(Token(returned).slot_ref(), Owner::Page);
         wait_destroyed(&destroyed, 1);
+    }
+}
+
+/// The page's side of a job answering with an exclusive handle and a
+/// later request carrying it, for tests of kinds outside this module (a
+/// TCP connection moving from one job to another).
+#[cfg(test)]
+pub(super) mod handoff {
+    use super::*;
+
+    /// In the active job: answer with `token`, as `Worker.roc`'s encoder
+    /// does. Answers the page's token for it.
+    pub(in crate::effects) fn answer(token: u64) -> u64 {
+        let mut answer = 1u32.to_le_bytes().to_vec();
+        answer.extend(token.to_le_bytes());
+        assert_eq!(decode_answer_into_run(&answer), Ok(()));
+        with_job_run(|run| match run.output_files.pop() {
+            Some(Answered::Handle(page)) => page,
+            _ => panic!("the answer moved the handle to the page"),
+        })
+    }
+
+    /// A request carrying the page's `page` handle, admitted, and the
+    /// attempt that runs it with the token it sees. Keep the request until
+    /// the attempt ends.
+    pub(in crate::effects) fn carry(page: u64) -> (JobRequest, JobRun, u64) {
+        let mut wire = Vec::new();
+        let task = b"tcp/task";
+        wire.extend((task.len() as u32).to_le_bytes());
+        wire.extend(task);
+        wire.extend(0u32.to_le_bytes());
+        wire.extend(1u32.to_le_bytes());
+        wire.extend(1000u32.to_le_bytes());
+        wire.push(1);
+        wire.push(0);
+        let request = JobRequest::read(&[page], &mut Reader::new(&wire))
+            .expect("a well-formed request")
+            .expect("the handle can be carried");
+        request.admit();
+        let mut run = JobRun::for_request(u32::MAX);
+        let token = run.take_carried(&request.files).expect("carried")[0];
+        (request, run, token)
     }
 }

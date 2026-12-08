@@ -1,0 +1,744 @@
+//! TCP's host tests: the policy before anything, loopback round trips on
+//! N's ports (47200–47399), a connection moving between jobs, waits that
+//! hold no thread, and memory that outlives a cancelled operation.
+//!
+//! Tests that need the ldap3-roc OpenLDAP container (LDAPS on 47851, plain
+//! LDAP on 47850, its CA named by `ROC_WINDOWS_TLS_TEST_CA`) or that are
+//! long are `#[ignore]`d: local runs only, never CI.
+
+use super::super::arena::Region;
+use super::super::preempt::{
+    GateDecision, GateHook, JobBody, JobHandle, JobOutcome, JobPhase, PreemptTier, WorkerPool,
+    WorkerPoolConfig, enter_roc,
+};
+use super::super::reactor;
+use super::super::workers::{JobRun, handoff};
+use super::conn;
+use super::*;
+use host_policy::tcp::{Policy, Written};
+use std::cell::Cell;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+/// The endpoints a test grants, in place of the sealed process table.
+static POLICY: Mutex<Option<Policy>> = Mutex::new(None);
+
+pub(super) fn policy() -> Option<Policy> {
+    POLICY.lock().unwrap().clone()
+}
+
+/// What a connect touched, counted per thread: a job's calls run on its
+/// worker thread, and each test has its own pool.
+#[derive(Clone, Copy)]
+pub(super) enum Touch {
+    Lookup,
+    Socket,
+    Slot,
+}
+
+thread_local! {
+    static TOUCHED: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+}
+
+pub(super) fn touched(what: Touch) {
+    TOUCHED.with(|cell| {
+        let mut counts = cell.get();
+        counts[what as usize] += 1;
+        cell.set(counts);
+    });
+}
+
+fn touches() -> [usize; 3] {
+    TOUCHED.with(Cell::get)
+}
+
+const ROUND_TRIP: u16 = 47200;
+const LOCALHOST: u16 = 47201;
+const MOVED: u16 = 47202;
+const DELAYED: u16 = 47203;
+const TIMEOUT: u16 = 47204;
+const MANY: u16 = 47205;
+const NOBODY: u16 = 47206;
+const DENIED: u16 = 47207;
+const LOOKUP: u16 = 47208;
+const LDAP: u16 = 47850;
+const LDAPS: u16 = 47851;
+
+/// Tests share the reactor's port; a test that holds its packets must run
+/// alone, so every test here takes this lock.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// It also holds the observatory's session lock: these jobs run for
+/// seconds and would otherwise be recorded in another test's capture.
+fn serial() -> (
+    MutexGuard<'static, ()>,
+    crate::observe::tests::SessionLockGuard,
+) {
+    let session = crate::observe::tests::session_lock();
+    let guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let exact = |host: &str, port: u16| Written::Exact(host.into(), u32::from(port));
+    let policy = Policy::from_entries(&[
+        exact("127.0.0.1", ROUND_TRIP),
+        exact("localhost", LOCALHOST),
+        exact("127.0.0.1", MOVED),
+        exact("127.0.0.1", DELAYED),
+        exact("127.0.0.1", TIMEOUT),
+        exact("127.0.0.1", MANY),
+        exact("127.0.0.1", NOBODY),
+        exact("name.invalid", LOOKUP),
+        exact("localhost", LDAP),
+        exact("localhost", LDAPS),
+        exact("127.0.0.1", LDAPS),
+    ])
+    .expect("a valid grant");
+    *POLICY.lock().unwrap() = Some(policy);
+    (guard, session)
+}
+
+struct FnBody<F: FnMut() + Send>(F);
+
+impl<F: FnMut() + Send> JobBody for FnBody<F> {
+    fn execute(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Grants every request and resumes a woken job at once, as the
+/// coordinator does.
+struct ResumeGate {
+    pool: OnceLock<Weak<WorkerPool>>,
+}
+
+impl GateHook for ResumeGate {
+    fn request(&self, _job_id: u64, bytes: usize) -> GateDecision {
+        GateDecision::Granted(bytes.max(super::super::arena::CREDIT_QUANTUM))
+    }
+
+    fn woken(&self, job_id: u64) {
+        if let Some(pool) = self.pool.get().and_then(Weak::upgrade) {
+            let _ = pool.resume_waiting(job_id);
+        }
+    }
+}
+
+struct Jobs {
+    pool: Arc<WorkerPool>,
+    gate: Arc<ResumeGate>,
+}
+
+impl Jobs {
+    fn new(workers: usize) -> Jobs {
+        let region = Region::with_size(workers.max(2) << 29, false).expect("test region");
+        let pool = Arc::new(WorkerPool::new(WorkerPoolConfig {
+            worker_count: workers,
+            region: Some(region),
+            spec_mode: false,
+            spec_yield_every_tail: false,
+            forced_tier: Some(PreemptTier::Tier1ApcContext),
+            slice_ms: 10,
+        }));
+        let gate = Arc::new(ResumeGate {
+            pool: OnceLock::new(),
+        });
+        let _ = gate.pool.set(Arc::downgrade(&pool));
+        Jobs { pool, gate }
+    }
+
+    fn run(&self, run: JobRun, mut body: impl FnMut() + Send + 'static) -> JobHandle {
+        self.pool.submit(
+            run,
+            FnBody(move || {
+                enter_roc();
+                body();
+            }),
+            None,
+            self.gate.clone(),
+        )
+    }
+
+    fn wait_for_phase(&self, handle: &JobHandle, phase: JobPhase) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.pool.job_phase(handle.id()) != Some(phase) {
+            assert!(Instant::now() < until, "the job never reached {phase:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn finished(handle: &JobHandle) -> JobOutcome {
+    handle
+        .wait_timeout(Duration::from_secs(30))
+        .expect("the job ended")
+        .outcome
+        .expect("an outcome")
+}
+
+/// An answer's bytes, the list released.
+fn bytes_of(answer: RocList) -> Vec<u8> {
+    let bytes = answer.bytes().to_vec();
+    // SAFETY: a fresh answer only this test holds.
+    unsafe { answer.release_bytes() };
+    bytes
+}
+
+/// `TcpHost.connect!`, encoded as `Tcp.roc` does. Answers the token, or
+/// the failure's bytes.
+fn connect(tls: bool, host: &str, port: u16, io_ms: Option<u32>) -> Result<u64, Vec<u8>> {
+    connect_with(tls, host, port, io_ms, None)
+}
+
+fn connect_with(
+    tls: bool,
+    host: &str,
+    port: u16,
+    io_ms: Option<u32>,
+    roots: Option<&[u8]>,
+) -> Result<u64, Vec<u8>> {
+    let mut request = vec![u8::from(tls)];
+    request.extend(port.to_le_bytes());
+    request.extend(5_000u32.to_le_bytes());
+    match io_ms {
+        Some(ms) => {
+            request.push(0);
+            request.extend(ms.to_le_bytes());
+        }
+        None => {
+            request.push(1);
+            request.extend(0u32.to_le_bytes());
+        }
+    }
+    request.extend((host.len() as u32).to_le_bytes());
+    request.extend(host.as_bytes());
+    match roots {
+        None => request.push(0),
+        Some(pem) => {
+            request.push(1);
+            request.extend((pem.len() as u32).to_le_bytes());
+            request.extend(pem);
+        }
+    }
+    let answer = bytes_of(roc_tcp_connect(RocList::owned_bytes(&request)));
+    match answer.split_first() {
+        Some((0, token)) => Ok(u64::from_le_bytes(token.try_into().expect("a token"))),
+        _ => Err(answer),
+    }
+}
+
+fn write(token: u64, bytes: &[u8]) -> Vec<u8> {
+    bytes_of(roc_tcp_write(token, RocList::owned_bytes(bytes)))
+}
+
+fn read(token: u64, max: u64) -> Vec<u8> {
+    bytes_of(roc_tcp_read(token, max))
+}
+
+fn read_line(token: u64) -> Vec<u8> {
+    bytes_of(roc_tcp_read_line(token))
+}
+
+fn ok(payload: &[u8]) -> Vec<u8> {
+    let mut answer = vec![0];
+    answer.extend(payload);
+    answer
+}
+
+/// A loopback server on `port` that answers each line with the line.
+fn echo(port: u16, connections: usize) -> std::thread::JoinHandle<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("the test port is free");
+    std::thread::spawn(move || {
+        for _ in 0..connections {
+            let (stream, _) = listener.accept().expect("a connection");
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    if out.write_all(format!("{line}\n").as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    })
+}
+
+#[test]
+fn without_a_grant_nothing_is_resolved_opened_or_taken() {
+    let _serial = serial();
+    let jobs = Jobs::new(1);
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answers);
+    let handle = jobs.run(JobRun::new(), move || {
+        let before = touches();
+        let mut found = Vec::new();
+        for (host, port) in [
+            ("127.0.0.1", DENIED),
+            ("denied.example", DENIED),
+            ("localhost", ROUND_TRIP),
+            // The name as written: an address the granted name resolves
+            // to is not that name.
+            ("::1", LOCALHOST),
+            ("127.0.0.1", 0),
+            ("not a host", ROUND_TRIP),
+        ] {
+            found.push(connect(false, host, port, None));
+        }
+        found.push(Err(vec![
+            touches()
+                .iter()
+                .zip(before)
+                .map(|(after, before)| (after - before) as u8)
+                .sum(),
+        ]));
+        *seen.lock().unwrap() = found;
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    let answers = answers.lock().unwrap();
+    for answer in &answers[..answers.len() - 1] {
+        assert_eq!(answer, &Err(vec![code::NOT_PERMITTED]));
+    }
+    assert_eq!(
+        answers.last(),
+        Some(&Err(vec![0])),
+        "no lookup, socket or slot"
+    );
+}
+
+#[test]
+fn without_the_registration_a_connect_is_not_permitted() {
+    let _serial = serial();
+    *POLICY.lock().unwrap() = None;
+    let jobs = Jobs::new(1);
+    let answer = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&answer);
+    let handle = jobs.run(JobRun::new(), move || {
+        *seen.lock().unwrap() = Some(connect(false, "127.0.0.1", ROUND_TRIP, None));
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert_eq!(
+        *answer.lock().unwrap(),
+        Some(Err(vec![code::NOT_PERMITTED]))
+    );
+}
+
+#[test]
+fn outside_a_task_every_call_is_the_wrong_context() {
+    let _serial = serial();
+    let _preparation = crate::context::stand_in(host_policy::context::Context::Preparation);
+    assert_eq!(
+        connect(false, "127.0.0.1", ROUND_TRIP, None),
+        Err(vec![code::WRONG_CONTEXT])
+    );
+    assert_eq!(read(1, 1), [code::WRONG_CONTEXT]);
+    assert_eq!(read_line(1), [code::WRONG_CONTEXT]);
+    assert_eq!(write(1, b"x"), [code::WRONG_CONTEXT]);
+    assert_eq!(bytes_of(roc_tcp_start_tls(1)), [code::WRONG_CONTEXT]);
+    assert_eq!(bytes_of(roc_tcp_close(1)), [code::WRONG_CONTEXT]);
+}
+
+#[test]
+fn a_loopback_round_trip() {
+    let _serial = serial();
+    let server = echo(ROUND_TRIP, 1);
+    let jobs = Jobs::new(1);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    let handle = jobs.run(JobRun::new(), move || {
+        let mut log = Vec::new();
+        let token = connect(false, "127.0.0.1", ROUND_TRIP, Some(5_000)).expect("connected");
+        // Roc takes the box once; a second ask names nothing.
+        let boxed = roc_tcp_box(token);
+        // SAFETY: a box's payload is the token.
+        log.push(unsafe { boxed.cast::<u64>().read() } == token);
+        // SAFETY: as above.
+        log.push(unsafe { roc_tcp_box(token).cast::<u64>().read() } == 0);
+        log.push(write(token, b"hello\nworld\n") == ok(&[]));
+        log.push(read_line(token) == ok(b"hello"));
+        log.push(read(token, 3) == ok(b"wor"));
+        log.push(read(token, 64) == ok(b"ld\n"));
+        // A big write goes in chunks and comes back whole.
+        let big: Vec<u8> = (0..300_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut line = big.clone();
+        line.push(b'\n');
+        log.push(write(token, &line) == ok(&[]));
+        log.push(read_line(token) == ok(&big));
+        log.push(bytes_of(roc_tcp_close(token)) == ok(&[]));
+        log.push(read(token, 1) == [code::CLOSED]);
+        log.push(write(token, b"x") == [code::CLOSED]);
+        *seen.lock().unwrap() = log;
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    let log = log.lock().unwrap();
+    assert_eq!(*log, vec![true; 11], "{log:?}");
+    server.join().unwrap();
+}
+
+#[test]
+fn localhost_needs_no_lookup_and_tries_each_loopback() {
+    let _serial = serial();
+    // Only IPv4 listens: the IPv6 attempt is refused, the next one taken.
+    let server = echo(LOCALHOST, 1);
+    let jobs = Jobs::new(1);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    let handle = jobs.run(JobRun::new(), move || {
+        let before = touches();
+        let token = connect(false, "LocalHost.", LOCALHOST, Some(5_000)).expect("connected");
+        let after = touches();
+        let mut log = vec![
+            after[Touch::Lookup as usize] == before[Touch::Lookup as usize],
+            after[Touch::Socket as usize] - before[Touch::Socket as usize] == 2,
+        ];
+        log.push(write(token, b"ping\n") == ok(&[]));
+        log.push(read_line(token) == ok(b"ping"));
+        *seen.lock().unwrap() = log;
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert_eq!(*log.lock().unwrap(), vec![true; 4]);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_refused_connect_and_an_unknown_name_are_typed_and_free_their_slot() {
+    let _serial = serial();
+    let jobs = Jobs::new(1);
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answers);
+    let handle = jobs.run(JobRun::new(), move || {
+        let refused = connect(false, "127.0.0.1", NOBODY, None);
+        let unknown = connect(false, "name.invalid", LOOKUP, None);
+        *seen.lock().unwrap() = vec![refused, unknown];
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    let answers = answers.lock().unwrap();
+    assert_eq!(answers[0], Err(vec![code::REFUSED]));
+    assert_eq!(answers[1], Err(vec![code::NAME_NOT_FOUND]));
+    wait_for_no_connections();
+}
+
+fn wait_for_no_connections() {
+    let until = Instant::now() + Duration::from_secs(10);
+    while conn::live() != 0 {
+        assert!(Instant::now() < until, "{} connections live", conn::live());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_read_times_out_and_the_connection_carries_on() {
+    let _serial = serial();
+    let listener = TcpListener::bind(("127.0.0.1", TIMEOUT)).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = [0u8; 5];
+        stream.read_exact(&mut line).unwrap();
+        stream.write_all(b"late\n").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let jobs = Jobs::new(1);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    let handle = jobs.run(JobRun::new(), move || {
+        let token = connect(false, "127.0.0.1", TIMEOUT, Some(100)).expect("connected");
+        let t0 = Instant::now();
+        let mut log = vec![read(token, 4) == [code::TIMED_OUT]];
+        log.push(t0.elapsed() < Duration::from_secs(2));
+        log.push(write(token, b"next\n") == ok(&[]));
+        log.push(read_line(token) == ok(b"late"));
+        *seen.lock().unwrap() = log;
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert_eq!(*log.lock().unwrap(), vec![true; 4]);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_connection_answered_by_one_job_carries_on_in_another() {
+    let _serial = serial();
+    let server = echo(MOVED, 1);
+    let jobs = Jobs::new(1);
+    let page = Arc::new(Mutex::new(None));
+    let answered = Arc::clone(&page);
+    let first = jobs.run(JobRun::new(), move || {
+        let token = connect(false, "127.0.0.1", MOVED, Some(5_000)).expect("connected");
+        assert_eq!(write(token, b"one\ntwo\n"), ok(&[]));
+        assert_eq!(read_line(token), ok(b"one"));
+        *answered.lock().unwrap() = Some(handoff::answer(token));
+        // Moved away: the first job holds nothing now.
+        assert_eq!(read(token, 1), [code::DEAD]);
+    });
+    assert_eq!(finished(&first), JobOutcome::Ok);
+    let page = page.lock().unwrap().expect("the page's handle");
+    let (request, run, token) = handoff::carry(page);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    let second = jobs.run(run, move || {
+        // Mid-conversation: the second line was already buffered.
+        let log = vec![
+            read_line(token) == ok(b"two"),
+            write(token, b"three\n") == ok(&[]),
+            read_line(token) == ok(b"three"),
+        ];
+        *seen.lock().unwrap() = log;
+    });
+    assert_eq!(finished(&second), JobOutcome::Ok);
+    assert_eq!(*log.lock().unwrap(), vec![true; 3]);
+    drop(request);
+    wait_for_no_connections();
+    server.join().unwrap();
+}
+
+#[test]
+fn a_connection_stopped_mid_read_is_freed_only_after_its_completion() {
+    let _serial = serial();
+    let listener = TcpListener::bind(("127.0.0.1", DELAYED)).unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        // Hold the connection open, sending nothing.
+        let mut sink = [0u8; 1];
+        let _ = (&stream).read(&mut sink);
+    });
+    let jobs = Jobs::new(1);
+    let opened = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&opened);
+    let handle = jobs.run(JobRun::new(), move || {
+        let token = connect(false, "127.0.0.1", DELAYED, None).expect("connected");
+        *seen.lock().unwrap() = Some(token);
+        let _ = read(token, 16);
+        unreachable!("a stopped reader resumed");
+    });
+    jobs.wait_for_phase(&handle, JobPhase::Waiting);
+    let token = opened.lock().unwrap().expect("connected");
+    let op = conn::TABLE
+        .with(host_handles::token::Token(token), &|_| true, |res| {
+            conn::recv_op(res)
+        })
+        .expect("live");
+    reactor::hold_packets();
+    assert!(handle.cancel());
+    assert_eq!(finished(&handle), JobOutcome::Cancelled);
+    // The reaper destroyed the connection and cancelled the receive; its
+    // packet is held, so the operation's memory must still be there.
+    let until = Instant::now() + Duration::from_secs(5);
+    while reactor::held_count() == 0 {
+        assert!(Instant::now() < until, "no cancelled completion came");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    wait_for_no_connections();
+    assert_eq!(op.strong_count(), 1, "the kernel's reference keeps it");
+    reactor::release_packets();
+    assert_eq!(op.strong_count(), 0, "freed once its completion arrived");
+    server.join().unwrap();
+}
+
+/// The CA of the ldap3-roc test containers.
+fn test_ca() -> Vec<u8> {
+    let path = std::env::var("ROC_WINDOWS_TLS_TEST_CA")
+        .expect("ROC_WINDOWS_TLS_TEST_CA names the test containers' CA PEM");
+    std::fs::read(path).unwrap()
+}
+
+/// An anonymous simple bind, message id `id`.
+fn bind(id: u8) -> Vec<u8> {
+    vec![
+        0x30, 0x0C, 0x02, 0x01, id, 0x60, 0x07, 0x02, 0x01, 0x03, 0x04, 0x00, 0x80, 0x00,
+    ]
+}
+
+/// Read one whole short BER message.
+fn ldap_message(token: u64) -> Vec<u8> {
+    let mut message = Vec::new();
+    loop {
+        let answer = read(token, 4096);
+        assert_eq!(answer.first(), Some(&0), "{answer:?}");
+        message.extend(&answer[1..]);
+        if message.len() >= 2 && message.len() >= 2 + message[1] as usize {
+            return message;
+        }
+    }
+}
+
+/// The result code of a bind response: `30 len 02 01 id 61 len 0a 01 code`.
+fn result_code(message: &[u8]) -> Option<u8> {
+    let at = message.iter().position(|&b| b == 0x0A)?;
+    (message.get(at + 1) == Some(&1)).then(|| message[at + 2])
+}
+
+#[test]
+#[ignore = "needs the OpenLDAP test container: local only"]
+fn a_tls_connection_answered_by_one_job_carries_on_in_another() {
+    let _serial = serial();
+    let ca = test_ca();
+    let jobs = Jobs::new(1);
+    let page = Arc::new(Mutex::new(None));
+    let answered = Arc::clone(&page);
+    let first = jobs.run(JobRun::new(), move || {
+        let token = connect_with(true, "localhost", LDAPS, Some(5_000), Some(&ca))
+            .expect("an LDAPS session");
+        assert_eq!(write(token, &bind(1)), ok(&[]));
+        assert_eq!(result_code(&ldap_message(token)), Some(0));
+        *answered.lock().unwrap() = Some(handoff::answer(token));
+    });
+    assert_eq!(finished(&first), JobOutcome::Ok);
+    let page = page.lock().unwrap().expect("the page's handle");
+    let (request, run, token) = handoff::carry(page);
+    let code = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&code);
+    let second = jobs.run(run, move || {
+        assert_eq!(write(token, &bind(2)), ok(&[]));
+        *seen.lock().unwrap() = result_code(&ldap_message(token));
+    });
+    assert_eq!(finished(&second), JobOutcome::Ok);
+    assert_eq!(*code.lock().unwrap(), Some(0), "the same TLS session");
+    drop(request);
+    wait_for_no_connections();
+}
+
+#[test]
+#[ignore = "needs the OpenLDAP test container: local only"]
+fn ldaps_without_the_extra_root_is_an_unknown_issuer() {
+    let _serial = serial();
+    let jobs = Jobs::new(1);
+    let answer = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&answer);
+    let handle = jobs.run(JobRun::new(), move || {
+        *seen.lock().unwrap() = Some(connect(true, "localhost", LDAPS, Some(5_000)));
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert_eq!(
+        *answer.lock().unwrap(),
+        Some(Err(vec![code::UNKNOWN_ISSUER]))
+    );
+    wait_for_no_connections();
+}
+
+#[test]
+#[ignore = "needs the OpenLDAP test container: local only"]
+fn start_tls_upgrades_an_open_ldap_connection() {
+    let _serial = serial();
+    let ca = test_ca();
+    let jobs = Jobs::new(1);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    let handle = jobs.run(JobRun::new(), move || {
+        let token =
+            connect_with(false, "localhost", LDAP, Some(5_000), Some(&ca)).expect("connected");
+        let oid = b"1.3.6.1.4.1.1466.20037";
+        let mut op = vec![0x77, (oid.len() + 2) as u8, 0x80, oid.len() as u8];
+        op.extend_from_slice(oid);
+        let mut message = vec![0x30, (op.len() + 3) as u8, 0x02, 0x01, 0x01];
+        message.extend(op);
+        let mut log = vec![write(token, &message) == ok(&[])];
+        log.push(result_code(&ldap_message(token)) == Some(0));
+        log.push(bytes_of(roc_tcp_start_tls(token)) == ok(&[]));
+        log.push(bytes_of(roc_tcp_start_tls(token)) == [code::ALREADY_TLS]);
+        log.push(write(token, &bind(2)) == ok(&[]));
+        log.push(result_code(&ldap_message(token)) == Some(0));
+        *seen.lock().unwrap() = log;
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert_eq!(*log.lock().unwrap(), vec![true; 6]);
+}
+
+#[test]
+#[ignore = "needs the OpenLDAP test container: local only"]
+fn validation_does_not_hold_the_worker_thread() {
+    let _serial = serial();
+    let ca = test_ca();
+    // One worker thread: the second job runs only if the first, stalled in
+    // validation, gave it back.
+    let jobs = Jobs::new(1);
+    conn::stall::hold();
+    let entered = conn::stall::ENTERED.load(std::sync::atomic::Ordering::Acquire);
+    let tls = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&tls);
+    let validating = jobs.run(JobRun::new(), move || {
+        let answer = connect_with(true, "localhost", LDAPS, Some(30_000), Some(&ca)).is_ok();
+        *seen.lock().unwrap() = Some(answer);
+    });
+    let until = Instant::now() + Duration::from_secs(10);
+    while conn::stall::ENTERED.load(std::sync::atomic::Ordering::Acquire) == entered {
+        assert!(Instant::now() < until, "validation never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    jobs.wait_for_phase(&validating, JobPhase::Waiting);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_in_job = Arc::clone(&ran);
+    let other = jobs.run(JobRun::new(), move || {
+        ran_in_job.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    });
+    assert_eq!(finished(&other), JobOutcome::Ok);
+    assert_eq!(ran.load(std::sync::atomic::Ordering::Acquire), 1);
+    assert_eq!(*tls.lock().unwrap(), None, "still validating");
+    conn::stall::release();
+    assert_eq!(finished(&validating), JobOutcome::Ok);
+    assert_eq!(*tls.lock().unwrap(), Some(true));
+}
+
+/// Local only (plan §8): 1,000 jobs stopped mid-read, half on connections
+/// they opened and half on connections they were sent, leave no
+/// connection in the heap.
+#[test]
+#[ignore = "long: local only"]
+fn a_thousand_jobs_stopped_mid_read_leave_no_connection() {
+    let _serial = serial();
+    const JOBS: usize = 1_000;
+    let listener = TcpListener::bind(("127.0.0.1", MANY)).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..JOBS {
+            held.push(listener.accept().unwrap().0);
+        }
+        held
+    });
+    let jobs = Jobs::new(8);
+    // Half the connections are opened by a job that answers them.
+    let pages = Arc::new(Mutex::new(Vec::new()));
+    let mut openers = Vec::new();
+    for _ in 0..JOBS / 2 {
+        let pages = Arc::clone(&pages);
+        openers.push(jobs.run(JobRun::new(), move || {
+            let token = connect(false, "127.0.0.1", MANY, None).expect("connected");
+            pages.lock().unwrap().push(handoff::answer(token));
+        }));
+    }
+    for opener in &openers {
+        assert_eq!(finished(opener), JobOutcome::Ok);
+    }
+    let mut readers = Vec::new();
+    let mut requests = Vec::new();
+    for page in pages.lock().unwrap().drain(..) {
+        let (request, run, token) = handoff::carry(page);
+        requests.push(request);
+        readers.push(jobs.run(run, move || {
+            let _ = read(token, 16);
+        }));
+    }
+    for _ in 0..JOBS / 2 {
+        readers.push(jobs.run(JobRun::new(), move || {
+            let token = connect(false, "127.0.0.1", MANY, None).expect("connected");
+            let _ = read(token, 16);
+        }));
+    }
+    for reader in &readers {
+        jobs.wait_for_phase(reader, JobPhase::Waiting);
+    }
+    let t0 = Instant::now();
+    for reader in &readers {
+        assert!(reader.cancel());
+    }
+    for reader in &readers {
+        assert_eq!(finished(reader), JobOutcome::Cancelled);
+    }
+    drop(requests);
+    wait_for_no_connections();
+    eprintln!(
+        "{JOBS} jobs stopped mid-read and freed in {:?}",
+        t0.elapsed()
+    );
+    drop(server.join().unwrap());
+}

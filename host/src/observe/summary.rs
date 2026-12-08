@@ -364,6 +364,11 @@ fn effect_name(kind: i64) -> String {
         51 => "open folder",
         52 => "open file",
         61 => "machine id",
+        64 => "TCP connect",
+        65 => "TCP read",
+        66 => "TCP write",
+        67 => "TCP start TLS",
+        68 => "TCP close",
         0 => "unknown kind",
         other => return format!("kind {other}"),
     }

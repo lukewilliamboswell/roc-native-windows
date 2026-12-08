@@ -31,6 +31,36 @@ request that carries them, and the page's own handle stops working.
 preparation, whose state outlives the request. Files are copied, not
 moved, as before.
 
+== TCP and TLS in worker tasks
+
+* `Win.Tcp` opens TCP connections from worker tasks. `connect_tls!` is
+encrypted and verified from the first byte; `connect!` is plain, and
+`start_tls!` upgrades it after a protocol's own negotiation, such as
+LDAP's StartTLS. A `Connection` has `read!`, `write!`, `close!` and the
+lazy `chunks` and `lines` streams. Every call waits without holding a
+worker thread, and a task that has used a connection is never run again
+from the start. See "Open TCP connections" in the app guide.
+* Grant the endpoints with
+`Win.Features.tcp({ endpoints: [Exact("ldap.example.com", 636)] })`, or the
+wider `AnyHostOn(port)` and `AnyEndpoint`. A connect to anything else
+answers `NotPermitted` before any name is looked up or socket made. The
+host checks the list at startup: a malformed or repeated endpoint, or
+more than 64, stops the app with a message naming the entry.
+* TLS uses TLS 1.2 or 1.3 through SChannel and checks the certificate
+against the Windows certificate store and the name connected to, with no
+way to turn the check off. `extra_roots` adds trusted roots (PEM) for one
+connection, such as a private CA, without touching the store.
+* A `Connection` is a host-owned handle: return it from a task, keep it in
+state and send it to a later task, which carries on mid-conversation,
+TLS session included. It moves with each send. Dropping its last copy
+closes it.
+* In a spec TCP is simulated: no real socket opens unless the spec names
+`tcp` in `live-effects`. A granted endpoint answers `Unavailable(160)`
+for now; serving the spec's `tcp-fixture` transcripts to `Win.Tcp` is
+still to come.
+* An app that does not use `Win.Tcp` links none of its code: no Winsock,
+SChannel or CryptoAPI import.
+
 == Clocks and random bytes in worker tasks
 
 * A worker task can call `System.random_bytes!(count)` (up to 65,536

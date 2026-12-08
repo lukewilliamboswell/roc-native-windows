@@ -6,9 +6,13 @@ import pf.Ui
 import pf.Win
 import pf.Worker
 
-main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration(), run.registration(), ticks.registration()])
+main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration(), run.registration(), ticks.registration(), dial.registration()])
 
-native = Win.Features.use([Win.Features.workers, Win.Features.cmd])
+native = Win.Features.use([
+	Win.Features.workers,
+	Win.Features.cmd,
+	Win.Features.tcp({ endpoints: [Exact("echo.test", 7), Exact("unscripted.test", 636)] }),
+])
 
 ## A job that reads its clocks and random bytes, which a spec makes
 ## deterministic: its own random stream or a `job-inputs` fixture, and
@@ -130,6 +134,26 @@ ticking = |stream| {
 	"${latest} after ${stream.updates.to_str()} updates, ${state}"
 }
 
+## A job that dials a granted endpoint the spec scripted nothing for,
+## and one the grant does not list. In a spec no real socket opens: the
+## first answers the simulation's code, and the second is refused by the
+## grant before the simulation is asked.
+dial : Worker.Task({}, Str, Worker.Never)
+dial = Worker.task({
+	name: "roc-native-windows.test/native-input/dial",
+	run!: |{}| {
+		granted = match Win.Tcp.connect_tls!({ host: "unscripted.test", port: 636 }) {
+			Ok(_) => "connected"
+			Err(problem) => Str.inspect(problem)
+		}
+		denied = match Win.Tcp.connect!({ host: "denied.test", port: 7 }) {
+			Ok(_) => "connected"
+			Err(problem) => Str.inspect(problem)
+		}
+		Ok("Dialled ${granted}, ${denied}")
+	},
+})
+
 hex : List(U8) -> Str
 hex = |bytes| {
 	digits = "0123456789abcdef".to_utf8()
@@ -150,6 +174,7 @@ store = Engine.store(
 		counting: Engine.cell(Bool.False),
 		commanding: Engine.cell(Bool.False),
 		ticks_asked: Engine.cell(NotAsked),
+		dialling: Engine.cell(Bool.False),
 	}.Engine.Cells,
 )
 
@@ -208,6 +233,12 @@ view = || {
 						},
 					),
 					|stream| Ui.text(stream.map(|s| ticking(s))),
+				),
+				Ui.button("Dial", { on_press: Engine.handle(|_| [cells.dialling.set(Bool.True)]) }),
+				Worker.resource_when(
+					dial,
+					cells.dialling.signal().map(|on| if (on) Run({}) else Skip),
+					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not dialled")),
 				),
 				Ui.button("Open modal", { on_press: Engine.handle(|_| [cells.open.set(Bool.True)]) }),
 				Engine.each(cells.row.signal().map(|row| [row]), U64.to_str, |_| pointer_view()),

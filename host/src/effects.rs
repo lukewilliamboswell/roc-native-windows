@@ -21,6 +21,7 @@ pub(crate) mod scheduler;
 mod storage;
 mod streams;
 mod system;
+mod tcp;
 // `System.sleep!` binds here once its Roc side lands; until then only the
 // host tests and the crawl benchmark call it.
 #[cfg_attr(not(test), allow(dead_code))]

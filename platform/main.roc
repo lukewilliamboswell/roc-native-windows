@@ -45,6 +45,13 @@ platform ""
 		"roc_task_open": Hosted.open!,
 		"roc_task_read": Hosted.read!,
 		"roc_task_size": Hosted.size!,
+		"roc_tcp_box": TcpHost.boxed!,
+		"roc_tcp_close": TcpHost.close!,
+		"roc_tcp_connect": TcpHost.connect!,
+		"roc_tcp_read": TcpHost.read!,
+		"roc_tcp_read_line": TcpHost.read_line!,
+		"roc_tcp_start_tls": TcpHost.start_tls!,
+		"roc_tcp_write": TcpHost.write!,
 		"roc_wait_sleep": WaitHost.sleep!,
 		"roc_windows_register_clipboard": FeatureHost.clipboard!,
 		"roc_windows_register_cmd": FeatureHost.cmd!,
@@ -54,6 +61,7 @@ platform ""
 		"roc_windows_register_http": FeatureHost.http!,
 		"roc_windows_register_image_codecs": FeatureHost.image_codecs!,
 		"roc_windows_register_taskbar": FeatureHost.taskbar!,
+		"roc_windows_register_tcp": FeatureHost.tcp!,
 		"roc_windows_register_workers": FeatureHost.workers!,
 	}
 	targets: {
@@ -77,6 +85,7 @@ import Layout
 import ProgramCore
 import StreamHost
 import System
+import TcpHost
 import Ui
 import WaitHost
 import Win

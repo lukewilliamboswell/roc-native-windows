@@ -63,4 +63,41 @@ Features := [].{
 	## does not contain the code that could.
 	cmd : Registration
 	cmd = FeatureHost.registration(FeatureHost.cmd!)
+
+	## Let worker tasks open TCP connections (`Win.Tcp`) to the `endpoints`
+	## listed, and no others. Use the narrowest form that fits:
+	##
+	## - `Exact(host, port)`: a server you know. `host` is a DNS name, an
+	##   IPv4 address, an IPv6 address (`"::1"` or `"[::1]"`) or
+	##   `"localhost"`; case and a trailing dot do not matter.
+	## - `AnyHostOn(port)`: any server, on one port, when the user names the
+	##   server and the protocol fixes the port.
+	## - `AnyEndpoint`: anything, for a general network tool.
+	##
+	## A connect is checked against the name as the task wrote it, before
+	## any lookup: granting a name does not grant the addresses it
+	## resolves to. A wildcard lets any code in the app, its dependencies
+	## included, reach any host the machine can, with a target that may
+	## come from untrusted data; `AnyHostOn(443)` lets code speak HTTPS by
+	## hand, past the exact origins of `http`. List at most 64. The host
+	## checks them at startup: a malformed or repeated endpoint stops the
+	## app, naming the entry.
+	tcp : { endpoints : List([Exact(Str, U16), AnyHostOn(U16), AnyEndpoint]) } -> Registration
+	tcp = |{ endpoints }| {
+		grant = tcp_grant(endpoints)
+		FeatureHost.registration(|| FeatureHost.tcp!(grant))
+	}
 }
+
+## The TCP grant as the host's policy reads it (`host-policy`'s `tcp`).
+tcp_grant : List([Exact(Str, U16), AnyHostOn(U16), AnyEndpoint]) -> List(U8)
+tcp_grant = |endpoints| endpoints.fold(
+	ServiceWire.put_u32([], endpoints.len().to_u32_wrap()),
+	|bytes, endpoint| match endpoint {
+		Exact(host, port) => ServiceWire.put_u32(ServiceWire.put_str(bytes.append(1), host), port.to_u32())
+		AnyHostOn(port) => ServiceWire.put_u32(bytes.append(2), port.to_u32())
+		AnyEndpoint => bytes.append(3)
+	},
+)
+
+expect tcp_grant([Exact("a", 389), AnyHostOn(636), AnyEndpoint]) == [3, 0, 0, 0, 1, 1, 0, 0, 0, 97, 133, 1, 0, 0, 2, 124, 2, 0, 0, 3]

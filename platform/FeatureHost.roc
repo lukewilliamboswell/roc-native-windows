@@ -47,5 +47,11 @@ FeatureHost := [].{
 	http! : List(U8) => U8
 	image_codecs! : () => U8
 	taskbar! : () => U8
+
+	## Takes the granted endpoints: a 32-bit count, then each endpoint as a
+	## tag byte (1 `Exact`, then the host as `ServiceWire.put_str` writes
+	## it and the port as a 32-bit number; 2 `AnyHostOn`, then the port; 3
+	## `AnyEndpoint`).
+	tcp! : List(U8) => U8
 	workers! : () => U8
 }

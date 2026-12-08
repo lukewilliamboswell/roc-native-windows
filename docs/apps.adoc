@@ -320,6 +320,7 @@ package and build commands.
 | `Win.Features.http({ origins })` | Native HTTP requests to exactly the origins listed.
 | `Win.Features.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
 | `Win.Features.taskbar` | Progress on the Windows taskbar button.
+| `Win.Features.tcp({ endpoints })` | TCP and TLS connections from worker tasks to the endpoints listed.
 | `Win.Features.workers` | Background Roc workers declared through `with_workers`.
 |===
 
@@ -346,6 +347,44 @@ so the app can issue a fresh request. A destination the app did not
 grant returns the existing `Network` failure. A
 https://gist.github.com/lukewilliamboswell/92c68a01222f8d36c1ddc893762d481d[Signals proposal]
 describes a distinct policy result.
+
+[#tcp-endpoints]
+=== Grant TCP endpoints
+
+Worker tasks can open TCP connections (<<tcp>>) only to the endpoints
+listed in `Win.Features.tcp({ endpoints })`. Use the narrowest form that
+fits.
+
+[cols="1,3",options="header"]
+|===
+| Endpoint | When it fits
+| `Exact(host, port)` | A server the app's author knows, such as the
+organisation's directory at `Exact("ldap.example.com", 636)`.
+| `AnyHostOn(port)` | Any server on one port, when the user names the
+server and the protocol fixes the port, such as an LDAP browser with
+`AnyHostOn(636)`.
+| `AnyEndpoint` | Anything the machine can reach, for a general network
+tool.
+|===
+
+`host` is a DNS name, an IPv4 address, an IPv6 address (`"::1"` or
+`"[::1]"`) or `"localhost"`. Case and a trailing dot do not matter, and
+`localhost` means only itself and connects to the loopback addresses
+without a lookup. A connect is checked against the name as the task wrote
+it, before any lookup or socket: granting `ldap.example.com` does not
+grant the addresses it resolves to, and granting an address does not
+grant a name.
+
+A wildcard is a large grant. With `AnyHostOn` or `AnyEndpoint`, any code
+in the app, its dependencies included, can reach any host the machine
+can, and the target may come from data the app does not trust.
+`AnyHostOn(443)` lets code speak HTTPS by hand, so the exact origins of
+`Win.Features.http` then limit only that feature, not the app.
+
+The host checks the list when the app starts. More than 64 endpoints, a
+malformed host, a port of 0, or the same endpoint listed twice in any
+spelling stops the app with a message naming the entry. Keep the list in
+the source, as for HTTP origins (<<grants-and-variants>>).
 
 [#grants-and-variants]
 === Keep grants in the source
@@ -751,6 +790,88 @@ process was sent away or its input is closed, `WrongContext`, or
 In a spec, no program runs unless the spec's `setup` has
 `(live-effects cmd)`. Without it, a run answers `Unavailable` until
 process fixtures are connected.
+
+[#tcp]
+== Open TCP connections
+
+A worker task opens a connection with `Win.Tcp`, to an endpoint the app
+granted (<<tcp-endpoints>>). Lead with `connect_tls!`: the connection is
+encrypted and verified from the first byte.
+
+[source,roc]
+----
+native = Win.Features.use([Win.Features.workers, Win.Features.tcp({ endpoints: [Exact("ldap.example.com", 636)] })])
+
+who : Worker.Task({}, Str, Str)
+who = Worker.task({
+	name: "example/who",
+	run!: |{}| {
+		connection = Win.Tcp.connect_tls!({ host: "ldap.example.com", port: 636 }) ? |problem| Str.inspect(problem)
+		connection.write!(bind_request) ? |problem| Str.inspect(problem)
+		reply = connection.read!(4096) ? |problem| Str.inspect(problem)
+		Ok(describe(reply))
+	},
+})
+----
+
+`ConnectProps` takes the `host` and `port` and, optionally,
+`connect_timeout` (default `Ms(5_000)`, covering the lookup, every
+address tried and the handshake), `io_timeout` (default `Ms(30_000)` for
+each read or write, or `Unlimited`) and `extra_roots`. `connect!` opens a
+plain connection; `start_tls!` upgrades it after the protocol's own
+negotiation, such as LDAP's or SMTP's StartTLS, and refuses with
+`UnreadPlaintext` when bytes arrived before the upgrade and were not
+read, since they would be taken as protected.
+
+A `Connection` reads with `read!(max)`, which answers at most `max` bytes
+and never none, and writes with `write!`, which sends every byte. `chunks`
+and `lines` read lazily as streams that end when the peer ends cleanly.
+`Stream.map` takes an effectful function, so pass a lambda, as in
+`connection.lines().map(|line| parse(line))`, not the named pure
+function. One read is bound to 1 MiB and answers `TooLarge` past it.
+`Truncated` means a TLS peer ended the stream without `close_notify`, so
+what arrived may be cut short; treat it as an error, not an end.
+
+TLS uses TLS 1.2 or 1.3 through SChannel. The host checks the
+certificate chain against the Windows certificate store and the name the
+task connected to, on a separate thread while the job waits; there is no
+switch that turns the check off. `extra_roots: Pem(bytes)` adds trusted
+roots, such as an organisation's private CA built into the app
+(<<build-values>>), for this connection and a later `start_tls!` on it.
+It adds trust and removes no check, and nothing is added to a Windows
+certificate store. Building a chain may fetch intermediate certificates
+and revocation data from the hosts the certificates name, which the
+grant does not list.
+
+Every call waits without holding a worker thread, so thousands of
+connections can wait at once. Outside a worker task every call answers
+`WrongContext` and does nothing. A task that has used a connection has
+acted on the outside world, so the host never runs it again from the
+start; stopped for memory, it answers `Lost(Interrupted)`.
+
+=== Reuse a connection
+
+A `Connection` is a host-owned handle and can be sent on the worker wire.
+Open it in one task and return it in the answer, keep it in the page's
+state, and send it with the next request; that task carries on
+mid-conversation, TLS session included, and can return it again. It
+moves with each send: the sender's copy answers `Closed` afterwards.
+Dropping the last copy closes it, sending a TLS `close_notify` first.
+
+The handle carries the authority to talk to its endpoint, which was
+checked when it was opened. Hand a connection only to code you would let
+talk to that server.
+
+The host does not pool connections. It cannot know what a protocol has
+bound to one, such as a login, a selected mailbox or an open
+transaction, so it cannot tell which can be shared. A pool is a list of
+connections in the app's state, taken out with a request and put back
+from its answer.
+
+In a spec, TCP is simulated: no real socket opens unless the spec names
+`tcp` in `live-effects`, and a granted endpoint answers
+`Unavailable(160)`. The grant is checked first, so a denied endpoint
+still answers `NotPermitted`.
 
 [#declare-packaged-assets]
 == Declare packaged assets
