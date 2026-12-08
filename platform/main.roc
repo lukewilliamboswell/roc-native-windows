@@ -36,6 +36,7 @@ platform ""
 		"roc_task_open": Hosted.open!,
 		"roc_task_read": Hosted.read!,
 		"roc_task_size": Hosted.size!,
+		"roc_wait_sleep": WaitHost.sleep!,
 		"roc_windows_register_clipboard": FeatureHost.clipboard!,
 		"roc_windows_register_direct3d": FeatureHost.direct3d!,
 		"roc_windows_register_files": FeatureHost.files!,
@@ -64,6 +65,7 @@ import Layout
 import ProgramCore
 import System
 import Ui
+import WaitHost
 import Win
 import Wire
 import Worker

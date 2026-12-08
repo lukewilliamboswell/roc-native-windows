@@ -43,6 +43,14 @@ longer a function of its input alone.
 the clocks read the spec's virtual time, and a `job-inputs` fixture pins
 both. A job that draws past its fixture fails the spec.
 
+== Worker tasks can sleep
+
+* `System.sleep!(ms)` in a worker task waits at least `ms` milliseconds
+without holding its worker thread: other jobs run on that thread while
+it sleeps. A worker preparation and the page get `WrongContext`. A job
+that has slept is never re-run from the start; stopped for memory, it
+answers `Lost(Interrupted)`.
+
 == Simulated connections and processes in specs
 
 * Specs accept `(tcp-fixture "host" PORT "path")`,

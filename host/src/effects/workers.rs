@@ -2525,6 +2525,10 @@ mod tests {
         }
         // A job's clocks and random bytes: a task only (N5).
         super::super::job_input::tests::answers_in(context);
+        // Sleeping: a task only. A task's sleep is the waiting tests'.
+        if !Effect::Wait.permits(context) {
+            super::super::waits::tests::refused_in(context);
+        }
         let mut installed = false;
         let code = register(Feature::Taskbar, || installed = true);
         if Effect::Registration.permits(context) {

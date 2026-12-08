@@ -6,7 +6,7 @@ import pf.Ui
 import pf.Win
 import pf.Worker
 
-main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration()])
+main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration()])
 
 native = Win.Features.use([Win.Features.workers])
 
@@ -33,6 +33,25 @@ draw = Worker.task({
 	},
 })
 
+## A job that sleeps, and one that answers at once: with one worker
+## thread, the second answers while the first sleeps.
+nap : Worker.Task({}, Str, Worker.Never)
+nap = Worker.task({
+	name: "roc-native-windows.test/native-input/nap",
+	run!: |{}| Ok(
+		match System.sleep!(3000) {
+			Ok({}) => "Slept"
+			Err(problem) => Str.inspect(problem)
+		},
+	),
+})
+
+count : Worker.Task({}, Str, Worker.Never)
+count = Worker.task({
+	name: "roc-native-windows.test/native-input/count",
+	run!: |{}| Ok("Counted"),
+})
+
 hex : List(U8) -> Str
 hex = |bytes| {
 	digits = "0123456789abcdef".to_utf8()
@@ -49,6 +68,8 @@ store = Engine.store(
 		row: Engine.cell(1.U64),
 		uncaptured: Engine.cell(Bool.True),
 		drawing: Engine.cell(Bool.False),
+		napping: Engine.cell(Bool.False),
+		counting: Engine.cell(Bool.False),
 	}.Engine.Cells,
 )
 
@@ -76,6 +97,18 @@ view = || {
 					draw,
 					cells.drawing.signal().map(|on| if (on) Run({}) else Skip),
 					|remote| Ui.text(remote.map(|r| r.answered() ?? "")),
+				),
+				Ui.button("Nap", { on_press: Engine.handle(|_| [cells.napping.set(Bool.True)]) }),
+				Worker.resource_when(
+					nap,
+					cells.napping.signal().map(|on| if (on) Run({}) else Skip),
+					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not slept")),
+				),
+				Ui.button("Count", { on_press: Engine.handle(|_| [cells.counting.set(Bool.True)]) }),
+				Worker.resource_when(
+					count,
+					cells.counting.signal().map(|on| if (on) Run({}) else Skip),
+					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not counted")),
 				),
 				Ui.button("Open modal", { on_press: Engine.handle(|_| [cells.open.set(Bool.True)]) }),
 				Engine.each(cells.row.signal().map(|row| [row]), U64.to_str, |_| pointer_view()),

@@ -492,6 +492,14 @@ differently. In a spec each job draws from its own deterministic stream
 and reads the spec's virtual time; see "Pin a job's random bytes and
 clock" in the spec runner guide.
 
+A worker task can also wait: `System.sleep!(ms)` answers `Ok({})` after
+at least `ms` milliseconds. While it sleeps the job holds no worker
+thread, so other jobs run on that thread. A preparation and the page get
+`WrongContext` at once. A job that has slept has waited on the outside
+world, so the host never runs it again from the start; if it must stop
+the job for memory, the job answers `Lost(Interrupted)`. In a spec the
+sleep takes real time and the virtual clocks do not move.
+
 These services read the clock, language and format preferences, and OS
 entropy for the current app. They need no external-resource grant and
 give the app no ability to change settings or query machine or account

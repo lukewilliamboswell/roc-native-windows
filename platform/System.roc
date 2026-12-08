@@ -2,6 +2,7 @@ import engine.EngineHost
 import Engine
 import JobInputHost
 import ServiceWire
+import WaitHost
 
 ## Native Windows clocks, regional presentation, secure entropy, and machine identity.
 System := [].{
@@ -123,6 +124,17 @@ System := [].{
 	random_bytes! : U64 => Try(List(U8), JobRandomFailure)
 	random_bytes! = |count| job_random(JobInputHost.random!(count))
 
+	## In a worker task, wait at least `ms` milliseconds (at most about 49.7
+	## days). While it waits the job holds no worker thread, so other jobs
+	## run. A worker preparation and the page get `WrongContext` at once.
+	##
+	## Sleeping is an effect that waits on the outside world: a job that has
+	## slept is never run again from the start, and if the host must stop it
+	## for memory it answers `Lost(Interrupted)` (see `Worker`). In a spec the
+	## sleep takes real time; the spec's virtual clocks do not move.
+	sleep! : U64 => Try({}, [WrongContext])
+	sleep! = |ms| job_slept(WaitHost.sleep!(ms))
+
 	## In a worker task, read the wall clock in signed Unix milliseconds.
 	now_ms! : () => Try(I64, JobFailure)
 	now_ms! = || job_now(JobInputHost.now!())
@@ -182,6 +194,13 @@ job_failure = |answer, what| match answer {
 	[code] if code >= 160 and code <= 175 => Unavailable
 	[254] => WrongContext
 	_ => crash "contract: ${what} received an unrelated answer"
+}
+
+job_slept : List(U8) -> Try({}, [WrongContext])
+job_slept = |answer| match answer {
+	[] => Ok({})
+	[254] => Err(WrongContext)
+	_ => crash "contract: System.sleep! received an unrelated answer"
 }
 
 job_random : List(U8) -> Try(List(U8), System.JobRandomFailure)
@@ -296,7 +315,9 @@ expect {
 	random = [job_random([0, 1, 2]), job_random([0]), job_random([108]), job_random([109]), job_random([163]), job_random([254])]
 	now = [job_now(ServiceWire.put_i64([0], -5)), job_now([109]), job_now([254])]
 	mono = [job_monotonic(ServiceWire.put_u64([0], 42)), job_monotonic([109]), job_monotonic([254])]
+	slept = [job_slept([]), job_slept([254])]
 	random == [Ok([1, 2]), Ok([]), Err(TooLarge), Err(Unavailable), Err(Unavailable), Err(WrongContext)]
+		and slept == [Ok({}), Err(WrongContext)]
 		and now == [Ok(-5), Err(Unavailable), Err(WrongContext)]
 		and mono == [Ok(System.Mark.(42)), Err(Unavailable), Err(WrongContext)]
 }

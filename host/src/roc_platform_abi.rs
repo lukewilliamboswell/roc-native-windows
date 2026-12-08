@@ -1384,6 +1384,15 @@ pub struct HostedSizeArgs {
     pub arg0: u64,
 }
 
+/// Arguments for WaitHost.sleep!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WaitHostSleepArgs {
+    pub arg0: u64,
+}
+
 /// Arguments for FeatureHost.http!
 /// Roc signature: List(U8) => U8
 /// Refcounted fields are owned by the hosted function.
@@ -1413,7 +1422,7 @@ impl AnonStruct7a0276c81cf30b48 {
     /// `self` must own one live Roc reference for each refcounted field.
     pub unsafe fn decref(self, roc_host: &RocHost) {
         let value = self;
-        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type11), roc_host); }
+        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type14), roc_host); }
         unsafe { value.out.decref(roc_host); }
     }
 
@@ -1493,7 +1502,7 @@ impl AnonStructF29a1b847614096c {
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type19(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type22(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
@@ -1504,11 +1513,11 @@ pub unsafe fn decref_list_of_box_of_type19(value: RocList<*mut u64>, roc_host: &
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type24(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type27(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
-unsafe extern "C" fn decref_box_payload_type11(data_ptr: *mut c_void, roc_host: *mut RocHost) {
+unsafe extern "C" fn decref_box_payload_type14(data_ptr: *mut c_void, roc_host: *mut RocHost) {
     if data_ptr.is_null() || roc_host.is_null() {
         return;
     }
@@ -1636,6 +1645,11 @@ unsafe extern "C" {
     /// Hosted symbol for Hosted.size!
     /// Roc signature: U64 => U64
     pub fn roc_task_size(arg0: u64) -> u64;
+
+    /// Hosted symbol for WaitHost.sleep!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_wait_sleep(arg0: u64) -> RocListWith<u8, false>;
 
     /// Hosted symbol for FeatureHost.clipboard!
     /// Roc signature: {} => U8

@@ -57,10 +57,19 @@ pub enum Effect {
     /// `roc_job_random_*` (N5): a task only. A preparation's state must be a
     /// function of its input, which a clock or random bytes would break.
     JobInput,
+    /// A waiting effect, `roc_wait_*` (`System.sleep!`): a task only. A
+    /// preparation may be cached and re-run, and its answer must depend on
+    /// its input alone, so it may not wait on the outside world.
+    Wait,
 }
 
 impl Effect {
-    pub const ALL: [Self; 3] = [Self::Registration, Self::JobFile, Self::JobInput];
+    pub const ALL: [Self; 4] = [
+        Self::Registration,
+        Self::JobFile,
+        Self::JobInput,
+        Self::Wait,
+    ];
 
     /// Whether code running in `context` may call this effect.
     pub const fn permits(self, context: Context) -> bool {
@@ -68,7 +77,7 @@ impl Effect {
             (self, context),
             (Self::Registration, Context::Startup)
                 | (Self::JobFile, Context::Preparation | Context::Task)
-                | (Self::JobInput, Context::Task)
+                | (Self::JobInput | Self::Wait, Context::Task)
         )
     }
 
@@ -91,6 +100,7 @@ impl fmt::Display for Effect {
             Self::Registration => "a feature registration",
             Self::JobFile => "a job file effect",
             Self::JobInput => "a job clock or random effect",
+            Self::Wait => "a waiting effect",
         })
     }
 }
@@ -141,6 +151,7 @@ mod tests {
             [Context::Preparation, Context::Task]
         );
         assert_eq!(permitted(Effect::JobInput), [Context::Task]);
+        assert_eq!(permitted(Effect::Wait), [Context::Task]);
         for effect in Effect::ALL {
             assert!(!effect.permits(Context::Elsewhere));
         }
