@@ -1306,8 +1306,8 @@ mod tests {
         let tag = r.u16().unwrap();
         assert_eq!(r.u32().unwrap(), 0);
         let len = r.u32().unwrap() as usize;
-        assert_eq!(len, 37);
-        let body = r.raw(37).unwrap();
+        assert_eq!(len, 41);
+        let body = r.raw(41).unwrap();
         assert!(r.done());
         let cap = Capacity {
             budget: u64::from_le_bytes(body[0..8].try_into().unwrap()),
@@ -1317,7 +1317,7 @@ mod tests {
             waiting_cpu: u32::from_le_bytes(body[28..32].try_into().unwrap()),
             waiting_memory: u32::from_le_bytes(body[32..36].try_into().unwrap()),
             low_memory: body[36] != 0,
-            waiting_io: 0,
+            waiting_io: u32::from_le_bytes(body[37..41].try_into().unwrap()),
         };
         (ends, tag, cap)
     }

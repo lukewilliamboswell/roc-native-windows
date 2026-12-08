@@ -283,8 +283,10 @@ Worker := [].{
 	##   (`committed <= reserved` always).
 	## - Every job the host knows is counted exactly once: `running` (admitted
 	##   and on a worker thread now), `waiting_cpu` (queued for a slot, or
-	##   admitted and paused for a time slice), or `waiting_memory` (queued for
-	##   memory, or admitted and parked at the memory gate).
+	##   admitted and paused for a time slice), `waiting_memory` (queued for
+	##   memory, or admitted and parked at the memory gate), or `waiting_io`
+	##   (waiting on the outside world, or woken and awaiting a slot; such a
+	##   job holds no worker thread).
 	## - `low_memory` reflects the OS low-memory resource notification.
 	Capacity : {
 		budget : U64,
@@ -294,6 +296,7 @@ Worker := [].{
 		waiting_cpu : U32,
 		waiting_memory : U32,
 		low_memory : Bool,
+		waiting_io : U32,
 	}
 
 	## Subscribe to worker pool [Capacity] snapshots. Delivers once immediately,
@@ -687,8 +690,8 @@ read_capacity_outcome = |outcome| match outcome {
 
 decode_capacity : List(U8) -> Try(Worker.Capacity, Str)
 decode_capacity = |payload| {
-	if payload.len() != 37 {
-		return Err("worker capacity payload must be 37 bytes")
+	if payload.len() != 41 {
+		return Err("worker capacity payload must be 41 bytes")
 	}
 	budget = ServiceWire.get_u64(payload, 0)?
 	reserved = ServiceWire.get_u64(payload, 8)?
@@ -700,7 +703,8 @@ decode_capacity = |payload| {
 	if flag > 1 {
 		return Err("invalid low_memory flag in worker capacity payload")
 	}
-	Ok({ budget, reserved, committed, running, waiting_cpu, waiting_memory, low_memory: flag == 1 })
+	waiting_io = ServiceWire.get_u32(payload, 37)?
+	Ok({ budget, reserved, committed, running, waiting_cpu, waiting_memory, low_memory: flag == 1, waiting_io })
 }
 
 ## The two request forms expose the same engine request through ask and request.
@@ -794,7 +798,7 @@ expect {
 	task.ask(1).sent() == task.request(1) and prepared.ask({ init: "x", input: 2 }).sent() == prepared.request({ init: "x", input: 2 })
 }
 
-## Worker.capacity decodes 37-byte snapshots, handles Refused, and rejects malformed bytes.
+## Worker.capacity decodes 41-byte snapshots, handles Refused, and rejects malformed bytes.
 expect {
 	payload = ServiceWire.put_u32(
 		ServiceWire.put_u32(
@@ -811,12 +815,14 @@ expect {
 			2,
 		),
 		1,
-	).append(1)
+	)
+		.append(1)
+		.concat(ServiceWire.put_u32([], 5))
 	ok = read_capacity_outcome(Answered({ tag: WorkerRuntime.capacity_answer, payload, handles: [] }))
 	refused = read_capacity_outcome(Refused)
 	short = decode_capacity(payload.drop_last(1)).is_err()
-	bad_flag = decode_capacity(payload.drop_last(1).append(2)).is_err()
-	ok == Ok({ budget: 1073741824, reserved: 134217728, committed: 67108864, running: 3, waiting_cpu: 2, waiting_memory: 1, low_memory: True })
+	bad_flag = decode_capacity(payload.take_first(36).append(2).concat(payload.drop_first(37))).is_err()
+	ok == Ok({ budget: 1073741824, reserved: 134217728, committed: 67108864, running: 3, waiting_cpu: 2, waiting_memory: 1, low_memory: True, waiting_io: 5 })
 		and refused == Err(Refused)
 		and short
 		and bad_flag

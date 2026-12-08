@@ -438,9 +438,9 @@ pub struct Capacity {
 }
 
 impl Capacity {
-    /// Encode as the 37-byte little-endian payload expected by `Worker.capacity`.
-    pub fn encode(self) -> [u8; 37] {
-        let mut out = [0u8; 37];
+    /// Encode as the 41-byte little-endian payload expected by `Worker.capacity`.
+    pub fn encode(self) -> [u8; 41] {
+        let mut out = [0u8; 41];
         out[0..8].copy_from_slice(&self.budget.to_le_bytes());
         out[8..16].copy_from_slice(&self.reserved.to_le_bytes());
         out[16..24].copy_from_slice(&self.committed.to_le_bytes());
@@ -448,6 +448,7 @@ impl Capacity {
         out[28..32].copy_from_slice(&self.waiting_cpu.to_le_bytes());
         out[32..36].copy_from_slice(&self.waiting_memory.to_le_bytes());
         out[36] = u8::from(self.low_memory);
+        out[37..41].copy_from_slice(&self.waiting_io.to_le_bytes());
         out
     }
 }
