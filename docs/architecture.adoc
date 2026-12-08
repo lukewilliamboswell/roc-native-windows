@@ -124,8 +124,9 @@ cancelled HTTP request closes its WinHTTP request handle, so its thread
 stops instead of waiting out the timeout.
 
 Worker jobs are admitted by the host's scheduler instead: about one and
-a half per worker thread at once, while memory allows, with up to
-10,000 more queued or waiting on the outside world.
+a half per worker thread at once, while memory allows. Up to 10,000 more
+may queue, holding at most 256 MiB of input between them, and up to
+10,000 may wait on the outside world (<<effects-that-wait>>).
 
 A raster update keeps the current picture until the replacement is
 ready, and a shader keeps its last frame while a new texture renders.
@@ -168,6 +169,170 @@ for the rest of the session.
 
 Save As shows its picker on the UI thread and copies the file on a
 worker. A failed copy shows its error once the copy ends.
+
+[#effects-that-wait]
+== Effects that wait
+
+Some effects take time because they wait on the outside world: a timer,
+a socket, another program. A worker task calls them, and its job parks
+until the answer comes. Today they are `System.sleep!`, every `Win.Tcp`
+call and every `Win.Cmd` call. A streaming task waits the same way when
+the page falls behind, and so does an open at a handle cap. The rules
+below hold for all of them. Each names the code that enforces it.
+
+=== Waiting belongs to workers
+
+The UI thread has no blocking form of any effect. A page turn asks for
+work and gets the answer in a later turn. A waiting effect called from a
+page turn or a worker preparation does nothing and answers
+`WrongContext` (254). `host_policy::context` says which context may call
+which effect: `Effect::Wait` (`sleep!` and every `Cmd` call) and
+`Effect::Tcp` admit a worker task only. A preparation may not wait
+either, because its state must depend on its input alone. See
+xref:apps.adoc#tcp[Open TCP connections] and
+xref:apps.adoc#run-programs[Run other programs].
+
+=== A waiting job is cheap
+
+A job that waits holds no worker thread and no admission slot. Its
+arena returns its free pages, then its fiber parks. A small waiter costs
+about 40 KiB, measured from 100 to 10,000 waiters at once
+(`docs/internal/w-bench-results.md`). Thousands of waiting jobs are
+ordinary. Up to 10,000 jobs may wait apart from a slot; past that, a job
+waits in its slot, and nothing fails. Waiting jobs together hold at most
+half the worker memory budget, so a fresh job always fits beside them.
+A waiting job is never stopped for memory.
+
+Enforced by the wait primitive, `host_reactor::wait` (`WaitPrimitive`,
+`Waker`), and its latch, `host_reactor::latch`. The reactor thread in
+`host/src/effects/reactor.rs` waits on one I/O completion port, with the
+earliest entry of `host_reactor::deadline` as its timeout. The park is
+in `host/src/effects/preempt.rs`. Admission, the waiting and ready sets
+and re-admission are in `host-scheduler` (`DEFAULT_WAITING_CAP`). Each live
+job takes a 4 MiB segment of one arena region
+(`host/src/effects/arena.rs`), and the region's 64 GiB floor holds
+16,384 of them, more than the admitted and waiting jobs together.
+
+=== What a job opens belongs to the host
+
+A connection or a process is a host-owned resource in a typed heap. Roc
+holds a box with a token in it; the host keeps the socket or process
+handle. When the last copy of the box is dropped, Roc's reference
+counting tells the host, and the reaper thread destroys the resource.
+Destruction never blocks: a destructor asks Windows to cancel and close,
+and an operation in flight keeps its own reference on its buffers until
+its completion arrives. A stopped job leaves nothing behind: the reaper
+retires every handle on the attempt's ledger, releases its arena and
+deletes its fiber.
+
+Enforced by `host-handles` (slots, tokens, `ledger::OwnerLedger`,
+`slot::Destroy`, the retire stack) and its shell,
+`host/src/effects/handles.rs`, with the `roc_dealloc` hook in
+`host/src/abi.rs`. The reaper thread is in `preempt.rs`. An operation's
+reference is `host_reactor::ops`.
+
+=== A handle sent between page and job moves
+
+A connection or a process moves when a request or an answer carries it.
+The receiver gets a fresh slot on the same resource, and the sender's
+token is dead: a later call on it answers `Closed`. Two holders never use
+one connection at once. A file is different: sending one copies access,
+and the sender keeps its own. One message carries at most 64 handles. A
+connection or process cannot be sent to a preparation, whose state
+outlives the request.
+
+Enforced by `host_handles::slot::Sharing` (`Exclusive` and `Shared`) and
+the transfer in `host_handles::table`, and by the crossing in
+`host/src/effects/workers.rs` (`MAX_MESSAGE_HANDLES`). The Roc side is
+`platform/HandleWire.roc`.
+
+=== External effects happen at most once
+
+A job that has waited on the outside world may have acted there, so the
+host never runs it again from the start. Registering any wait marks the
+run, and so do a streaming task's first update and starting a program.
+If the host must stop a marked job for memory, the job answers
+`Lost(Interrupted)`, and the host stops unmarked jobs first. A job that
+only reads a clock or random bytes is not marked: run again, it reads
+afresh.
+
+Enforced by `preempt::wait_register`, which marks the run, and by
+`host-scheduler`, which never requeues a marked job
+(`EvictOutcome::Interrupted`). The contract is in `platform/Worker.roc`.
+
+=== The host knows where a call comes from
+
+App code runs in the startup pass, a page turn, a worker preparation or
+a worker task (<<call-context>>). Every hosted function checks the
+context before it does anything else. A call out of context answers the
+shared `WrongContext` (254), whatever the feature.
+
+Enforced by `host_policy::context::Effect::permits` and its shell,
+`host/src/context.rs`, which knows the context of the running code.
+
+=== Authority is granted at registration and checked first
+
+A feature's authority comes from its registration in `native`, such as
+`Win.Features.tcp({ endpoints })`. The startup pass checks every grant
+and seals the table, and nothing extends it later (<<native-linking>>).
+Each call checks the grant in the host before it looks up a name, opens
+a socket, starts a process, takes a slot or plays a spec fixture. A
+denied call answers `NotPermitted` (253) and touches nothing.
+
+A feature the app does not register costs nothing and is not linked.
+Its hosted functions are bound in a module of their own (`TcpHost.roc`,
+`CmdHost.roc`, `StreamHost.roc`, `JobInputHost.roc`) that only its API
+module imports. `check_linked_features!` in `scripts/build.roc` checks
+that an optimised app without `Tcp` imports neither `secur32` nor
+`crypt32`, and that one without `Cmd` contains no `CreateProcessW`,
+`CreateJobObjectW` or `CreateNamedPipeW`.
+
+Enforced by `host_policy::grants` and its shell, `host/src/grants.rs`
+(a write-once table). TCP's policy is `host_policy::tcp`. The order of
+the checks is in `host/src/effects/tcp/mod.rs` and
+`host/src/effects/cmd.rs`. A simulated connection or process in
+`host-spec-io` takes an `Admitted` or `CmdAdmitted` proof that only the
+host's policy check makes, so a fixture cannot grant.
+
+=== Some features cannot be confined
+
+`Win.Features.cmd` carries no list. With it, the app and every package
+it depends on can run any program, with any arguments, as the user. The
+author owns what the app runs. The platform promises three things only:
+an app without the registration cannot start a process and does not link
+the code that could; arguments reach the program exactly as written; and
+every program the app started ends when the app does. See
+<<security-cmd>>.
+
+=== Outcomes are typed, and specs simulate them
+
+Every answer is a code byte and a payload, from the feature's range in
+`docs/internal/allocations.adoc`. The feature's Roc module decodes it at
+the door into a typed error (`Tcp.roc`, `Cmd.roc`, `System.roc`), with an
+`expect` for each code. App code matches on the tag and never reads a
+message.
+
+A spec replaces the outside world after the policy check. A process
+fixture plays a program, and `job-inputs` pins a job's random bytes and
+clock. The simulators are in `host-spec-io`. A simulated process is a
+`host_cmd::Pipes` fed from the fixture, so the pipe stall is decided by
+the code that decides it for real; a simulated connection is likewise a
+`host_net::conn::Connection`. A spec opens no socket and starts no
+program unless it names `tcp` or `cmd` in `live-effects`. Today a
+simulated `Win.Tcp` does not play connection fixtures yet: a granted
+connect answers `Unavailable(160)`. See
+xref:spec-runner.adoc#simulate-connections-and-processes[Simulate
+connections and processes].
+
+=== Not everything that takes time is a job effect
+
+When the host can run a whole exchange itself and no app code acts
+between its steps, a service request from the page is still right. HTTP
+is one: the page asks, the host runs the request on its effect pool,
+follows same-origin redirects and answers with the response. Regional
+settings and timestamp formatting are others. Make an effect a job
+effect when app code must act between steps, as a protocol over TCP
+does, or when the app holds the resource across calls.
 
 [#native-linking]
 == Link native features at startup
@@ -261,13 +426,15 @@ extends it afterwards: launch flags, environment variables, the package
 manifest and mutable files beside the executable carry no policy in a
 distributed app.
 
+[#call-context]
 === Know where each effect may be called
 
 App code runs in one of four places: the startup pass, a page turn, a
 worker preparation and a worker task. Each effect permits a fixed set of
 them. A registration belongs to the startup pass alone, the job file
-effects to a preparation or a task, and a job's clocks and random bytes
-to a task alone, since a preparation's state must depend on its input.
+effects to a preparation or a task, and a job's clocks and random bytes,
+`System.sleep!`, `Win.Tcp` and `Win.Cmd` to a task alone, since a
+preparation's state must depend on its input.
 Called anywhere else, an effect does nothing and answers the same typed
 error, `WrongContext`, with the same code across the platform.
 
