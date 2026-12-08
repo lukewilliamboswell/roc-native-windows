@@ -859,6 +859,7 @@ spec_parse = |path, source| {
 			for line in setup {
 				$compiled = $compiled.append(spec_setup(line)?)
 			}
+			spec_check_setup($compiled)?
 			for line in steps {
 				$compiled = $compiled.append(spec_step(line)?)
 			}
@@ -988,7 +989,26 @@ spec_setup = |expr| {
 	at = spec_position(expr)
 	(op, fields) = match expr {
 		Form([Word("live-effects", _)], _) => Ok(("setup-live-effects", []))
-		Form([Word("live-effects", _), Word(scope, _)], _) if ["http", "time", "entropy"].contains(scope) => Ok(("setup-live-effects", [scope]))
+		Form([Word("live-effects", _), Word(scope, _)], _) if ["http", "time", "entropy", "tcp", "cmd"].contains(scope) => Ok(("setup-live-effects", [scope]))
+		Form([Word("tcp-fixture", _), Quoted(host, host_pos), port, Quoted(path, path_pos)], _) => {
+			if (host.is_empty() or host.contains(" ")) return Err(spec_error(host_pos, "Expected a host name without spaces in quotes"))
+			number = spec_number(port, "TCP port", 1, 65535)?
+			fixture = spec_fixture_path(path, path_pos)?
+			Ok(("setup-tcp-fixture", [host, number, fixture]))
+		}
+		Form([Word("process-fixture", _), program, Quoted(path, path_pos)], _) => {
+			(kind, name) = match program {
+				Quoted(text, _) if !text.is_empty() => Ok(("named", text))
+				Form([Word("asset", _), Quoted(alias, _)], _) if !alias.is_empty() => Ok(("asset", alias))
+				_ => Err(spec_error(spec_position(program), "Expected a program name in quotes or (asset \"alias\")"))
+			}?
+			fixture = spec_fixture_path(path, path_pos)?
+			Ok(("setup-process-fixture", [kind, name, fixture]))
+		}
+		Form([Word("job-inputs", _), Quoted(path, path_pos)], _) => {
+			fixture = spec_fixture_path(path, path_pos)?
+			Ok(("setup-job-inputs", [fixture]))
+		}
 		Form([Word("window-size", _), width, height], _) => {
 			w = spec_number(width, "window width", 1, 3840)?
 			h = spec_number(height, "window height", 1, 2160)?
@@ -1376,6 +1396,42 @@ spec_native_surface = |expr, expected| {
 	} else {
 		Err(spec_error(spec_position(expr), if (expected.is_empty()) "Expected a window or dialog locator" else "Expected a ${expected} locator"))
 	}
+}
+
+# A fixture path is relative to the app and stays inside it, as the host
+# requires when it reads the file.
+spec_fixture_path : Str, SpecPos -> Try(Str, SpecIssue)
+spec_fixture_path = |path, pos| {
+	parts = path.replace_each("\\", "/").split_on("/")
+	absolute = path.starts_with("/") or path.starts_with("\\") or path.contains(":")
+	if path.is_empty() or absolute or parts.any(|part| part == "..") {
+		Err(spec_error(pos, "Expected a fixture path relative to the app, in quotes"))
+	} else {
+		Ok(path)
+	}
+}
+
+# Setup forms that only make sense once per target, or not beside each
+# other: a target is scripted once, and a live effect has no fixtures.
+spec_check_setup : List(SpecStep) -> Try({}, SpecIssue)
+spec_check_setup = |setup| {
+	live = setup.keep_if(|step| step.op == "setup-live-effects").fold([], |scopes, step| scopes.concat(step.fields))
+	var $seen = []
+	for step in setup {
+		(effect, target) = match step.op {
+			"setup-tcp-fixture" => ("tcp", step.fields.take_first(2))
+			"setup-process-fixture" => ("cmd", step.fields.take_first(2))
+			"setup-job-inputs" => ("job-inputs", [])
+			_ => ("", [])
+		}
+		key = [effect].concat(target)
+		if !effect.is_empty() {
+			if ($seen.contains(key)) return Err(spec_error(step.pos, "This target already has a fixture in this setup"))
+			if (live.contains(effect)) return Err(spec_error(step.pos, "A spec with (live-effects ${effect}) uses the real effect, so it cannot also script a fixture for it"))
+			$seen = $seen.append(key)
+		}
+	}
+	Ok({})
 }
 
 spec_screenshot_name : Str, SpecPos -> Try(Str, SpecIssue)
@@ -2448,6 +2504,65 @@ expect {
 			("fail-http", ["network", "Connection refused"]),
 		],
 	})
+}
+
+expect {
+	source =
+		\\(test "bind"
+		\\  (setup
+		\\    (tcp-fixture "ldap.test" 389 "tests/fixtures/bind.tcp")
+		\\    (process-fixture "git" "tests/fixtures/git-status.run")
+		\\    (process-fixture (asset "tool") "tests/fixtures/tool.run")
+		\\    (job-inputs "tests/fixtures/ntlm.inputs")
+		\\    (live-effects http))
+		\\  (steps (await-work)))
+		\\
+	spec_parse("io.scm", source).map_ok(|scenario| scenario.steps.map(|step| (step.op, step.fields))) == Ok([
+		("setup-tcp-fixture", ["ldap.test", "389", "tests/fixtures/bind.tcp"]),
+		("setup-process-fixture", ["named", "git", "tests/fixtures/git-status.run"]),
+		("setup-process-fixture", ["asset", "tool", "tests/fixtures/tool.run"]),
+		("setup-job-inputs", ["tests/fixtures/ntlm.inputs"]),
+		("setup-live-effects", ["http"]),
+		("await-work", []),
+	])
+}
+
+expect spec_parse("live.scm", "(test \"a\" (setup (live-effects tcp) (live-effects cmd)) (steps (await-work)))").map_ok(|scenario| scenario.steps.map(|step| (step.op, step.fields))) ==
+	Ok([("setup-live-effects", ["tcp"]), ("setup-live-effects", ["cmd"]), ("await-work", [])])
+
+# The same endpoint on another port, or the same name as a path and as an
+# asset, are different targets.
+expect spec_parse("targets.scm", "(test \"a\" (setup (tcp-fixture \"h\" 1 \"a.tcp\") (tcp-fixture \"h\" 2 \"a.tcp\") (process-fixture \"t\" \"t.run\") (process-fixture (asset \"t\") \"t.run\")) (steps (await-work)))").is_ok()
+
+expect spec_parse("twice.scm", "(test \"a\"\n  (setup\n    (tcp-fixture \"h\" 1 \"a.tcp\")\n    (tcp-fixture \"h\" 1 \"b.tcp\"))\n  (steps (await-work)))") ==
+	Err({ pos: { line: 4, column: 5 }, message: "This target already has a fixture in this setup" })
+
+expect spec_parse("live.scm", "(test \"a\" (setup (live-effects cmd) (process-fixture \"git\" \"git.run\")) (steps (await-work)))") ==
+	Err({ pos: { line: 1, column: 37 }, message: "A spec with (live-effects cmd) uses the real effect, so it cannot also script a fixture for it" })
+
+expect spec_parse("live.scm", "(test \"a\" (setup (tcp-fixture \"h\" 1 \"a.tcp\") (live-effects tcp)) (steps (await-work)))").is_err()
+
+expect spec_parse("path.scm", "(test \"a\" (setup (job-inputs \"../secrets.inputs\")) (steps (await-work)))") ==
+	Err({ pos: { line: 1, column: 30 }, message: "Expected a fixture path relative to the app, in quotes" })
+
+expect {
+	invalid = [
+		"(test \"a\" (setup (live-effects udp)) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"\" 389 \"a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"a host\" 389 \"a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 0 \"a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 65536 \"a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 389)) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 389 \"C:/fixtures/a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 389 \"/fixtures/a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (process-fixture \"\" \"t.run\")) (steps (await-work)))",
+		"(test \"a\" (setup (process-fixture (asset \"\") \"t.run\")) (steps (await-work)))",
+		"(test \"a\" (setup (process-fixture (path \"t\") \"t.run\")) (steps (await-work)))",
+		"(test \"a\" (setup (process-fixture \"t\" \"\")) (steps (await-work)))",
+		"(test \"a\" (setup (job-inputs \"a.inputs\") (job-inputs \"b.inputs\")) (steps (await-work)))",
+		"(test \"a\" (setup (job-inputs \"fixtures\\\\..\\\\a.inputs\")) (steps (await-work)))",
+	]
+	invalid.all(|source| spec_parse("invalid.scm", source).is_err())
 }
 
 expect {

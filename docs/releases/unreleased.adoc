@@ -15,6 +15,17 @@ update it to 0.9.0 when updating the platform.
 On Windows a primary chord requires Ctrl. A key event's `heard` field is the
 declared primary chord, not the Ctrl chord it matched.
 
+== Simulated connections and processes in specs
+
+* Specs accept `(tcp-fixture "host" PORT "path")`,
+`(process-fixture "name" "path")`, `(process-fixture (asset "alias") "path")`
+and `(job-inputs "path")` in `setup`, and `(live-effects tcp)` and
+`(live-effects cmd)`. The runner checks them and their fixtures now; they
+take effect once the `Tcp` and `Cmd` modules land. A spec opens no real
+socket and starts no real process unless it names `tcp` or `cmd` in
+`live-effects`. See "Simulate connections and processes" in the spec
+runner guide for the fixture format.
+
 == Build variants
 
 * Build values in at compile time with a file import and a top-level

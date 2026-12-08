@@ -313,6 +313,7 @@ dependencies = [
  "gif",
  "host-net",
  "host-policy",
+ "host-spec-io",
  "proptest",
  "windows",
  "windows-core 0.62.2",

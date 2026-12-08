@@ -273,6 +273,164 @@ injects a CNG failure. The other failure modes are `unavailable` and
 retired a request. Cancelled requests cannot receive fixture bytes.
 The native caps on timestamps and entropy also apply under simulation.
 
+[#simulate-connections-and-processes]
+== Simulate connections and processes
+
+NOTE: The runner reads and checks these setup forms and their fixtures
+today. They take effect once the `Tcp` and `Cmd` modules land.
+
+A spec opens no real socket and starts no real process. A worker job's
+`Tcp` connections and `Cmd` processes are served from fixtures you
+name in `setup`. Unlike HTTP, time and entropy, they stay simulated in
+a `demo` and under a bare `(live-effects)`.
+
+[source,scheme]
+----
+(test "bind and list"
+  (setup
+    (tcp-fixture "ldap.test" 389 "tests/fixtures/bind.tcp")
+    (process-fixture "git" "tests/fixtures/git-status.run")
+    (process-fixture (asset "tool") "tests/fixtures/tool.run")
+    (job-inputs "tests/fixtures/ntlm.inputs"))
+  (steps
+    (click (button "Connect"))
+    (await-work)
+    (expect-visible (text "Bound as admin"))))
+----
+
+`tcp-fixture` serves an endpoint, by the host and port the app connects
+to. `process-fixture` serves a program, by the name the app passes to
+`Cmd.new`, or by `(asset "alias")` for `Cmd.asset`. Each target takes one
+fixture, which can serve several connections or runs in order. Fixture
+paths are relative to the app.
+
+The app's grants still apply first. A spec that scripts an endpoint the
+app was not granted still gets `NotPermitted`, because a fixture cannot
+grant anything. A granted endpoint or program with no fixture fails
+with `Unavailable(160)`, and one asked for more connections or runs than
+its fixture holds fails with `Unavailable(161)`. Nothing real is opened.
+
+Use `(live-effects tcp)` or `(live-effects cmd)` to use real sockets or
+processes, for example against a loopback test server. A spec that makes
+an effect live cannot also script a fixture for it.
+
+=== Write a connection fixture
+
+A fixture is UTF-8 text, one fact per line. Lines starting with `#` are
+comments. Write bytes as `text "..."` with `\r`, `\n`, `\t`, `\\`, `\"`
+and `\xHH` escapes, or as `hex` digit pairs.
+
+[source,text]
+----
+roc-spec-io 1 tcp
+
+connection
+send text "EHLO app\r\n"
+wait 250
+recv text "250-mail.test\r\n250 STARTTLS\r\n"
+send text "STARTTLS\r\n"
+recv text "220 go ahead\r\n"
+starttls ok
+send hex 0001 0203
+recv hex 0405
+end clean
+
+connection
+connect refused after 30
+----
+
+Each `connection` block serves the next connect, in order. `send` is what
+the client must write next, and `recv` is what the server delivers. The
+transcript is plaintext: on a TLS connection it holds what passed inside
+TLS. The client's bytes are compared as one stream, however the app splits
+its writes. The first byte that differs fails the spec, naming the
+fixture, the connection, the byte offset and the fixture line.
+
+The server delivers each `recv` once the client has written everything
+before it. `wait 250` pauses the server for 250 ms of virtual time,
+counted from the client's request, not from when the app reads. Use
+`advance-time` to move past it. A frame is split only when the app reads
+fewer bytes than it holds.
+
+Optional facts at the start of a connection:
+
+* `connect ok`, `refused`, `unreachable`, `name-not-found`, `timed-out` or
+`unavailable CODE`. Add `after MS` to delay the answer. A `timed-out`
+connect is never answered, so the app's `connect_timeout` decides.
+* `tls OUTCOME` for a connection opened with `connect_tls!`. The outcome
+is `ok`, `unknown-issuer`, `expired`, `name-mismatch` or
+`handshake-failed STATUS`. A connection fixture opened the other way fails
+the spec.
+
+`starttls OUTCOME` marks where the app calls `start_tls!`. The client may
+not write past it before upgrading. The StartTLS guard applies as for a
+real connection: unread plaintext refuses the upgrade. `end clean`,
+`end reset` or, for TLS, `end truncated` closes the server's side. A
+truncated end is one without `close_notify`, and reads report `Truncated`.
+
+=== Write a process fixture
+
+[source,text]
+----
+roc-spec-io 1 process
+
+process
+arg text "status"
+arg text "--short"
+stdout text " M src/main.roc\n"
+wait 100
+stderr text "warning: slow disk\n"
+exit 0
+
+process
+start not-found
+----
+
+Each `process` block serves the next launch, in order. With `arg` lines
+the app must pass exactly those arguments. `no-args` requires none, and
+with neither, any arguments are accepted. `start` may be `not-found`,
+`too-many` or `unavailable CODE`.
+
+`stdout` and `stderr` write output, and `wait` pauses the child in
+virtual time. `stdin` is input the child reads, compared byte for byte
+with what the app writes, and `stdin-closed` waits for `close_input!`. A
+run that lists neither discards any input. `exit` ends the run. Without
+it, the child runs until it is killed.
+
+Output goes through the same bounded buffers and `stderr` setting as a
+real child. A child that writes more error output than the buffer holds
+to an app reading only stdout stalls in the spec as it would for real.
+
+=== Pin a job's random bytes and clock
+
+A worker job's `System.random_bytes!`, `System.now_ms!` and
+`System.monotonic_ms!` are deterministic in a spec. Random bytes come
+from a fixed generator, separate for each job. The first worker job the
+spec starts is job 1. The clocks read the spec's virtual time. To replay
+a recorded exchange that depends on them, such as an NTLM authenticate
+message, pin them with a `job-inputs` fixture:
+
+[source,text]
+----
+roc-spec-io 1 job-inputs
+
+job 1
+random hex 8f2a11d04c3be790
+now 1733650000000
+----
+
+A listed job draws exactly these bytes. Drawing more fails the spec with
+`Unavailable(163)`. Its clock readings take the `now` and `monotonic`
+lines in order, then virtual time.
+
+=== Record a fixture
+
+A future recorder will run a spec live and write these fixtures. It will
+record only loopback endpoints unless you name another host. Record
+against the test containers, and keep only their seeded test accounts in
+a fixture. A fixture holds everything that crossed the wire, passwords
+included.
+
 [#expect-work]
 == Assert native work
 

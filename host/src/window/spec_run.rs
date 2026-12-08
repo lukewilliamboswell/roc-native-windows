@@ -39,7 +39,8 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
     let workspace = plan_path
         .parent()
         .ok_or("spec plan needs a parent directory")?;
-    let (options, size) = read_setup(&plan, workspace, &output)?;
+    let (options, size, io) = read_setup(&plan, workspace, &output)?;
+    crate::spec::io::install(io)?;
     let failure_picture =
         std::env::var("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT").is_ok_and(|value| value == "1");
     let recording = std::env::var("ROC_WINDOWS_SPEC_RECORD").unwrap_or_default();
@@ -141,8 +142,9 @@ fn read_setup(
     plan: &Plan<'_>,
     workspace: &Path,
     output: &Path,
-) -> Result<(SpecOptions, (i32, i32))> {
+) -> Result<(SpecOptions, (i32, i32), crate::spec::io::SpecIo)> {
     let demo = plan.mode == Mode::Demo;
+    let mut io = crate::spec::io::SpecIo::default();
     let mut options = SpecOptions {
         storage: workspace.join("storage"),
         output: output.to_owned(),
@@ -163,6 +165,12 @@ fn read_setup(
         .take_while(|step| step.command.starts_with("setup-"))
     {
         let parse = |problem| step.problem(problem);
+        if io
+            .setup(step.command, &step.args, read_io_fixture)
+            .map_err(parse)?
+        {
+            continue;
+        }
         match (step.command, step.args.as_slice()) {
             ("setup-initial-time", [value]) => {
                 options.initial_time = number(value).map_err(parse)?
@@ -211,7 +219,7 @@ fn read_setup(
             _ => return Err(step.problem("unknown setup or invalid arguments")),
         }
     }
-    Ok((options, size))
+    Ok((options, size, io))
 }
 
 /// A new WS_VSCROLL window shows its scrollbar until a range is set. Give
@@ -1636,6 +1644,22 @@ fn read_regional_fixture(path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// A `tcp`, `process` or `job-inputs` fixture, as UTF-8 text.
+fn read_io_fixture(path: &str) -> Result<String> {
+    use std::io::Read;
+    let limit = host_spec_io::fixture::MAX_FIXTURE_BYTES as u64;
+    let file = std::fs::File::open(fixture_path(path)?)
+        .map_err(|error| format!("cannot read fixture {path}: {error}"))?;
+    let mut text = String::new();
+    file.take(limit + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("cannot read fixture {path}: {error}"))?;
+    if text.len() as u64 > limit {
+        return Err(format!("fixture {path} exceeds 4 MiB"));
+    }
+    Ok(text)
+}
+
 fn number<T: FromStr>(value: &str) -> Result<T> {
     value
         .parse()
@@ -1738,7 +1762,7 @@ mod tests {
         .join("\0");
         plan_text.push('\0');
         let plan = Plan::read(&plan_text).unwrap();
-        let (options, _) = read_setup(&plan, Path::new("."), Path::new(".")).unwrap();
+        let (options, _, _) = read_setup(&plan, Path::new("."), Path::new(".")).unwrap();
         assert_eq!(options.machine_id.as_deref(), Some("spec-machine-b"));
 
         let mut empty_text = [

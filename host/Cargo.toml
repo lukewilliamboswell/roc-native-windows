@@ -25,6 +25,7 @@ crate-type = ["staticlib", "rlib"]
 gif = "=0.14.2"
 host-net = { path = "crates/host-net" }
 host-policy = { path = "crates/host-policy" }
+host-spec-io = { path = "crates/host-spec-io" }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.62.2"
