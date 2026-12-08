@@ -114,11 +114,18 @@ turn, running effect, timer, queued storage write, image or shader job
 keeps it running or starts it again. Effect threads post a wake-up when
 they finish.
 
-Effects run on their own threads, at most 32 admitted at once. More wait
-in a queue, and only a full queue of 1024 refuses one. Specs use the same
-policy, with the pool size from `setup-worker-pool`. Cancelling an effect
-frees its slot at once. A cancelled HTTP request closes its WinHTTP
-request handle, so its thread stops instead of waiting out the timeout.
+Effects other than worker jobs run on their own threads, admitted one
+fewer than the machine's cores at once (at least 1, at most 32). More
+wait in a queue, and only a full queue of 1024 refuses one. Specs use
+the same policy, with the admitted count from `setup-worker-pool`.
+Cancelling an effect frees its admission at once; its thread counts
+toward a limit of 128 until the native call it is in returns. A
+cancelled HTTP request closes its WinHTTP request handle, so its thread
+stops instead of waiting out the timeout.
+
+Worker jobs are admitted by the host's scheduler instead: about one and
+a half per worker thread at once, while memory allows, with up to
+10,000 more queued or waiting on the outside world.
 
 A raster update keeps the current picture until the replacement is
 ready, and a shader keeps its last frame while a new texture renders.
