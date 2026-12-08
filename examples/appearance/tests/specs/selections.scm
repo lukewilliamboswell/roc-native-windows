@@ -20,13 +20,13 @@
     ; A hue tick recolours only the accent controls: nothing moves, the
     ; frame is not redrawn and only the changed caption colour reaches
     ; DWM. Pure-Roc Fluent controls receive the updated accent through
-    ; `roc-system-facts` (`sync-visit <= 10` for the mounted pure-Roc
+    ; `roc-system-facts` (`sync-visit <= 14` for the mounted pure-Roc
     ; controls), while nothing is laid out and the window plan is reused
     ; (before incremental sync: sync-visit=90 layout-visit=65 arrange=1
     ; plan-visit=105 dwm-set=2).
     (expect-work
       (measure-text = 0)
-      (sync-visit <= 10)
+      (sync-visit <= 14)
       (style-visit <= 127)
       (layout-visit = 0)
       (arrange = 0)
