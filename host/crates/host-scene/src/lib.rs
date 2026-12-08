@@ -4,8 +4,10 @@
 //! Zero `windows` or `windows-sys` dependencies: runs identically on every host OS.
 
 pub mod attrs;
+pub mod geometry;
 pub mod render;
 pub mod scene;
+pub mod spatial;
 pub mod text_edit;
 pub mod transition;
 pub mod types;
@@ -16,11 +18,13 @@ pub use attrs::{
     parse_shadows, parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling,
     parse_transform, resolve_font_stack,
 };
+pub use geometry::{GeometryError, PreparedFeature, PreparedGeometry, PreparedLod};
 pub use render::{
     DamageRender, FULL_FRAME_DAMAGE_RATIO, PixelRect, RenderedFrame, SceneRenderer,
     flip_upload_rects,
 };
 pub use scene::{Scene, SceneNode};
+pub use spatial::{PackedRTree, SpatialIndex, UniformGridIndex};
 pub use text_edit::{
     DEFAULT_PASSWORD_MASK, DefaultWordBreaker, TextEditState, WordBreaker, clamp_char_boundary,
     utf16_units_to_utf8_byte,
