@@ -2325,6 +2325,28 @@ pub(crate) unsafe fn try_worker_roc_dealloc(ptr: *mut c_void) -> bool {
     true
 }
 
+/// Run `f`, a free that is not an arena free, so that no clock preemption,
+/// fiber switch or abandon lands inside it (owner decision N-W2): on a
+/// worker job's fiber `f` runs inside the host-call depth guard, as arena
+/// frees do, and a pending stop or yield runs at the outermost tail after
+/// `f` has returned. Anywhere else (the engine thread, a worker thread's
+/// scheduler fiber) it is the identity.
+///
+/// This is the body of `host_handles::guard::DeallocGuard::without_switch`
+/// for the host crate. What runs inside must not allocate from the job's
+/// arena, take a lock, block, or switch fibers.
+#[inline]
+pub(crate) fn without_switch<R>(f: impl FnOnce() -> R) -> R {
+    let run_ptr = ACTIVE_JOB.get();
+    if run_ptr.is_null() {
+        return f();
+    }
+    // SAFETY: `run_ptr` is the active job's `RunPart` on this worker fiber.
+    let slot = unsafe { (*run_ptr).worker_slot };
+    debug_assert_eq!(slot, current_slot());
+    host_call_on_slot::<false, _>(slot, run_ptr, f)
+}
+
 /// The guard around a handle slot's free (`host_handles::guard`): on a
 /// worker fiber it runs inside the host-call depth guard, as arena frees
 /// do, without the purge check (a handle free decommits nothing), so no
@@ -2334,13 +2356,7 @@ pub(crate) struct FiberDeallocGuard;
 
 impl host_handles::guard::DeallocGuard for FiberDeallocGuard {
     fn without_switch<R>(&self, f: impl FnOnce() -> R) -> R {
-        let run_ptr = ACTIVE_JOB.get();
-        if run_ptr.is_null() {
-            return f();
-        }
-        // SAFETY: `run_ptr` is the active job's `RunPart` on this worker fiber.
-        let slot = unsafe { (*run_ptr).worker_slot };
-        host_call_on_slot::<false, _>(slot, run_ptr, f)
+        without_switch(f)
     }
 }
 
@@ -4891,5 +4907,34 @@ mod tests {
         let stats = job.wait_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(stats.outcome, Some(JobOutcome::Ok));
         assert!(charged_after_purge.load(Ordering::Acquire) < (1 << 20));
+    }
+
+    #[test]
+    fn without_switch_raises_the_depth_guard_only_on_a_job_fiber() {
+        // Off a job fiber it is the identity.
+        assert_eq!(without_switch(|| 7), 7);
+
+        let pool = test_pool(1, Some(PreemptTier::Tier1ApcContext));
+        let gate = Arc::new(BudgetGate::new(None));
+        let depths = Arc::new(Mutex::new(Vec::new()));
+        let depths_t = Arc::clone(&depths);
+        let job = pool.submit(
+            (),
+            FnBody(move || {
+                enter_roc();
+                let slot = current_slot();
+                let outside = CONTROL_BLOCKS[slot].depth.load(Ordering::SeqCst);
+                let inside = without_switch(|| CONTROL_BLOCKS[slot].depth.load(Ordering::SeqCst));
+                let after = CONTROL_BLOCKS[slot].depth.load(Ordering::SeqCst);
+                depths_t.lock().unwrap().extend([outside, inside, after]);
+            }),
+            None,
+            gate as Arc<dyn GateHook>,
+        );
+        let stats = job.wait_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(stats.outcome, Some(JobOutcome::Ok));
+        // Roc code runs at depth 0; the guarded free at depth 1; the tail
+        // lowers it again.
+        assert_eq!(*depths.lock().unwrap(), vec![0, 1, 0]);
     }
 }

@@ -555,8 +555,10 @@ unsafe extern "C" fn roc_dealloc(ptr: *mut c_void, _alignment: usize) {
     if unsafe { preempt::try_worker_roc_dealloc(ptr) } {
         return;
     }
+    // On a worker fiber the fallback runs inside the depth guard too, so no
+    // preemption or abandon lands in the middle of a release (N-W2).
     // SAFETY: Roc passes a previously allocated address at refcount zero.
-    unsafe { release(ptr, true) }
+    preempt::without_switch(|| unsafe { release(ptr, true) })
 }
 
 /// Free a Roc allocation, noting it for the observatory when `note`.
