@@ -98,6 +98,10 @@ check! = |roc| {
 	step!("cargo", ["fmt", "--manifest-path", "host/Cargo.toml", "--all", "--check"])?
 	step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"])?
 	step!("cargo", ["test", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace"])?
+	# `loom` checks the handle heap's lock-free protocols in well under a
+	# minute, so it joins the gate (docs/contributing.adoc, "Host crates").
+	loom_args = ["test", "--manifest-path", "host/Cargo.toml", "--locked", "--release", "--target-dir", "host/target/loom", "-p", "host-handles", "--test", "loom"]
+	run!(command("cargo", loom_args).env("RUSTFLAGS", OsStr.from_str("--cfg loom")), "loom: host-handles")?
 	step!("cargo", ["fmt", "--manifest-path", "packaging/Cargo.toml", "--check"])?
 	step!("cargo", ["clippy", "--manifest-path", "packaging/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings"])?
 	step!("cargo", ["test", "--manifest-path", "packaging/Cargo.toml", "--locked"])?
