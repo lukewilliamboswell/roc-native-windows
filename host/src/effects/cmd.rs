@@ -33,6 +33,7 @@ use host_cmd::{Consumer, Stream};
 use host_handles::token::Token;
 use host_policy::context::{Effect, WrongContext};
 use host_policy::grants::Feature;
+use host_spec_io::fixture::StartOutcome;
 use process::Child;
 use std::ptr::null_mut;
 
@@ -235,9 +236,28 @@ fn simulated() -> bool {
 /// process simulator plays it. Admission has passed.
 fn start(admitted: &Admitted, request: Request, consumer: Consumer) -> Result<Child, Failure> {
     if simulated() {
+        // `record-fixtures`: a program the spec names runs for real, and
+        // what it does is written as its fixture.
+        if let Some(log) = simulated::recorder_for(&request)? {
+            return launch::launch(request, consumer, Some(log.clone()))
+                .map(Child::Real)
+                .map_err(|refused| {
+                    let start = match (refused.code, refused.detail) {
+                        (NOT_FOUND, _) => Some(StartOutcome::NotFound),
+                        (UNAVAILABLE, detail) => {
+                            Some(StartOutcome::Unavailable(detail.unwrap_or(0)))
+                        }
+                        _ => None,
+                    };
+                    if let Some(start) = start {
+                        log.lock().unwrap_or_else(|p| p.into_inner()).failed(start);
+                    }
+                    Failure::from(refused)
+                });
+        }
         return simulated::launch(admitted, &request, consumer);
     }
-    Ok(Child::Real(launch::launch(request, consumer)?))
+    Ok(Child::Real(launch::launch(request, consumer, None)?))
 }
 
 /// The checks for a call on a process the job already holds: only the

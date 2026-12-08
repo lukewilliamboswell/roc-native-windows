@@ -127,6 +127,17 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         }
     }
     crate::spec::io::check_failure()?;
+    if crate::spec::io::recording_requested() {
+        let out = capture.output.join("fixtures");
+        let (written, unused) = crate::spec::io::with(|io| io.write_recordings(&out))
+            .unwrap_or(Ok(Default::default()))?;
+        for path in written {
+            println!("recorded {path}");
+        }
+        for path in unused {
+            println!("not run {path}");
+        }
+    }
     capture.finish(started.elapsed())?;
     println!("PASS {}", plan.name);
     println!("{PROTOCOL} done");
@@ -146,7 +157,7 @@ fn read_setup(
     output: &Path,
 ) -> Result<(SpecOptions, (i32, i32), crate::spec::io::SpecIo)> {
     let demo = plan.mode == Mode::Demo;
-    let mut io = crate::spec::io::SpecIo::default();
+    let mut io = crate::spec::io::SpecIo::new(crate::spec::io::recording_requested());
     let mut options = SpecOptions {
         storage: workspace.join("storage"),
         output: output.to_owned(),

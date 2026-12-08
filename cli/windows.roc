@@ -52,7 +52,7 @@ DevOptions : { config : Str, observe : Str, target : Str }
 
 RecordFormat : [Gif, Png]
 
-Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(DevOptions), Test(TestOptions), Record(Str, RecordFormat, Str), Fuzz(Bool), Package(PackageOptions)]
+Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(DevOptions), Test(TestOptions), Record(Str, RecordFormat, Str), RecordFixtures(Str, Str), Fuzz(Bool), Package(PackageOptions)]
 
 ScaffoldFile : { path : Str, bytes : List(U8) }
 
@@ -107,6 +107,7 @@ parser =
 					dev_command,
 					test_command,
 					record_command,
+					record_fixtures_command,
 					fuzz_command,
 					package_command,
 					SubCmd.empty({ name: "help", description: "Show this help.", value: Help }),
@@ -238,6 +239,16 @@ record_command =
 		{ name: "record", description: "Record a demo spec on Windows.", mapper: |{ path, format, target }| Record(path, format, target) },
 	)
 
+record_fixtures_command : SubCmd.SubcommandParserConfig(Command)
+record_fixtures_command =
+	SubCmd.finish(
+		{
+			target: target_option,
+			path: Param.str({ name: "file", help: "A .scm test or demo whose process-fixture forms name the programs to record.", default: NoDefault }),
+		}.Cli,
+		{ name: "record-fixtures", description: "Run a spec's named programs for real on Windows and write what they did as its process fixtures.", mapper: |{ path, target }| RecordFixtures(path, target) },
+	)
+
 fuzz_command : SubCmd.SubcommandParserConfig(Command)
 fuzz_command =
 	SubCmd.finish(
@@ -344,6 +355,7 @@ execute! = |command|
 		Dev(options) => dev!(options)
 		Test(options) => test!(options)
 		Record(path, format, target) => record!(path, format, target)
+		RecordFixtures(path, target) => record_fixtures!(path, target)
 		Fuzz(check) => fuzz!(check)
 		Package(options) => package!(options)
 	}
@@ -683,7 +695,7 @@ test! = |options| {
 	program = spec_executable!(target, options.optimization, variant)?
 	var $failed = 0.U64
 	for scenario in tests {
-		match run_scenario!(program, scenario, "", options.failure_screenshot, options.observe) {
+		match run_scenario!(program, scenario, "", options.failure_screenshot, options.observe, Bool.False) {
 			Ok(output) => {
 				Stdout.line!("PASS ${scenario.path}")?
 				if !output.is_empty() {
@@ -729,9 +741,46 @@ record! = |path, format, requested| {
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
 	program = spec_executable!(target, Dev, choose_variant!("", Bool.False)?)?
-	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, Bool.False) ? |detail| SpecProblem(path, detail)
+	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, Bool.False, Bool.False) ? |detail| SpecProblem(path, detail)
 	Stdout.line!("Recorded ${scenario.name} in ${output}.")
 }
+
+## Runs a test or demo spec with each program its `process-fixture` forms
+## name started for real, and writes what each did to its fixture path.
+## Programs it does not name stay simulated. Fixtures are written only when
+## the whole spec passes; a named program the run never started keeps its
+## old fixture.
+record_fixtures! : Str, Str => Try({}, _)
+record_fixtures! = |path, requested| {
+	scenario = read_scenario!(path)?
+	fixtures = recorded_fixture_paths(scenario)
+	if (fixtures.is_empty()) return Err(SpecProblem(path, "record-fixtures needs a (process-fixture ...) in the spec's setup"))
+	own = windows_target!()
+	if (own.is_empty()) return Err(RecordRequiresWindows)
+	target = if (requested.is_empty()) own else requested
+	program = spec_executable!(target, Dev, choose_variant!("", Bool.False)?)?
+	output = run_scenario!(program, scenario, "", Bool.False, Bool.False, Bool.True) ? |detail| SpecProblem(path, detail)
+	for fixture in fixtures {
+		recorded = Path.utf8(output).join("fixtures").join(fixture)
+		if Path.is_file!(recorded) ?? Bool.False {
+			destination = Path.utf8(fixture)
+			parent = Path.parent(destination) ?? Path.utf8(".")
+			Path.create_all!(parent)?
+			_ = Path.copy!(recorded, destination)?
+			Stdout.line!("Recorded ${fixture}")?
+		} else {
+			Stdout.line!("Not run, kept ${fixture}")?
+		}
+	}
+	Ok({})
+}
+
+## The fixture paths a spec's `process-fixture` forms name.
+recorded_fixture_paths : Scenario -> List(Str)
+recorded_fixture_paths = |scenario|
+	scenario.steps
+		.keep_if(|step| step.op == "setup-process-fixture")
+		.keep_oks(|step| step.fields.last())
 
 spec_executable! : Str, Optimization, Variant => Try(Path.Path, _)
 spec_executable! = |target, optimization, variant| {
@@ -750,8 +799,8 @@ scenario_filename = |path| path.replace_each("\\", "/").split_on("/").last() ?? 
 
 ## With `observe`, the run records to observatory.db in its artifact
 ## directory; see docs/observatory.adoc.
-run_scenario! : Path.Path, Scenario, Str, Bool, Bool => Try(Str, Str)
-run_scenario! = |program, scenario, record_format, failure_screenshot, observe| {
+run_scenario! : Path.Path, Scenario, Str, Bool, Bool, Bool => Try(Str, Str)
+run_scenario! = |program, scenario, record_format, failure_screenshot, observe, record_fixtures| {
 	ensure_dir!("build/specs") ? |issue| "Could not prepare build/specs: ${Str.inspect(issue)}"
 	name = scenario_filename(scenario.path)
 	stem = name.drop_suffix(".scm")
@@ -766,6 +815,7 @@ run_scenario! = |program, scenario, record_format, failure_screenshot, observe| 
 		.env("ROC_WINDOWS_SPEC_FILE", OsStr.from_str(scenario.path))
 		.env("ROC_WINDOWS_SPEC_RECORD", OsStr.from_str(record_format))
 		.env("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT", OsStr.from_str(if (failure_screenshot) "1" else ""))
+		.env("ROC_WINDOWS_SPEC_RECORD_FIXTURES", OsStr.from_str(if (record_fixtures) "1" else ""))
 	# Without `observe`, clear any inherited ROC_HOST_OBSERVE so a test run
 	# never records into the default observatory under %LOCALAPPDATA%.
 	recorded =
@@ -2612,6 +2662,12 @@ expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "
 expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record("tests/specs/demo.scm", Png, ""))
 expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
 expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record("tests/specs/demo.scm", Gif, "arm64mingw"))
+expect parse_text(["record-fixtures", "tests/specs/tool.scm"]) == Ok(RecordFixtures("tests/specs/tool.scm", ""))
+expect parse_text(["record-fixtures", "--target", "arm64mingw", "tests/specs/tool.scm"]) == Ok(RecordFixtures("tests/specs/tool.scm", "arm64mingw"))
+expect
+	spec_parse("tool.scm", "(test \"a\" (setup (process-fixture \"git\" \"tests/fixtures/git.run\") (process-fixture (asset \"tool\") \"tests/fixtures/tool.run\")) (steps (await-work)))")
+		.map_ok(recorded_fixture_paths)
+		== Ok(["tests/fixtures/git.run", "tests/fixtures/tool.run"])
 expect parse_text(["help"]) == Ok(Help)
 expect parse_text([]) == Ok(Help)
 expect {

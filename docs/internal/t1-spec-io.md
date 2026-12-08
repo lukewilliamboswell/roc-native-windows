@@ -112,3 +112,14 @@ byte once the recorder writes the recorded job's draws as `job-inputs`.
 - Builders (`ConnectionRecorder`, `RunRecorder`, `JobInputs::record_*`)
   merge consecutive client writes, keep server segmentation, and write no
   real-time `wait`.
+- **Process recorder (T2, built).** `record-fixtures <spec>` sets
+  `ROC_WINDOWS_SPEC_RECORD_FIXTURES=1`. `SpecIo::setup` then registers
+  each `process-fixture` program for recording without reading its file,
+  and `cmd::start` launches those programs for real with a
+  `spec::io::RunLog` hooked into the shell's `Shared`: reads as their
+  completions land, writes, `close_input`, the exit bridge, and a kill
+  (killed or still running → no `exit`). A start failure is recorded
+  with `RunRecorder::failed`. `spec_run` writes the fixtures under
+  `ROC_WINDOWS_SPEC_OUT/fixtures/` after a passing run; the CLI copies
+  them to the app's paths. Other programs stay simulated (160). The
+  job-input and connection recorders are not built.

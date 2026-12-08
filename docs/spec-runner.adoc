@@ -460,7 +460,33 @@ order, then virtual time.
 
 === Record a fixture
 
-A future recorder will run a spec live and write these fixtures. It will
+`record-fixtures` runs a test or demo spec on Windows with the programs
+its `process-fixture` forms name started for real, and writes what each
+did to that form's fixture path:
+
+[source,powershell]
+----
+roc windows.roc -- record-fixtures tests/specs/cmd-tool.scm
+roc windows.roc -- record-fixtures --target arm64mingw tests/specs/cmd-tool.scm
+----
+
+Only the named programs run. Any other program the app starts stays
+simulated and, with no fixture, answers `Unavailable(160)`. The spec's
+steps and assertions run as in `test`, against the real output, and the
+fixtures are written only if the whole spec passes. A named program the
+run never started keeps its fixture, and the command says so.
+
+A recorded fixture has one `process` block for each time the program
+started, in order: its arguments (`arg asset` and `arg file` for packaged
+and picked files), the input the job wrote, each stream's output as it
+was read, and its exit code. A program that failed to start records
+`start not-found` or `start unavailable CODE`. A program the app killed,
+or that was still running at the end, records no `exit`, so a replay
+runs until it is killed. The time between output is not recorded: add
+`wait` lines by hand to pace a replay. Comments are not kept, so add
+them again after recording over a commented fixture.
+
+A recorder for connection fixtures will follow the `Tcp` module. It will
 record only loopback endpoints unless you name another host. Record
 against the test containers, and keep only their seeded test accounts in
 a fixture. A fixture holds everything that crossed the wire, passwords

@@ -223,9 +223,15 @@ impl From<u8> for Refused {
 
 /// Start `request`, with output collected (`output!`) or streamed
 /// (`spawn!`). Consumes the request: nothing of it outlives the call.
-pub(crate) fn launch(request: Request, consumer: Consumer) -> Result<Arc<Shared>, Refused> {
+/// With `record`, what the child does is written to that log as it runs
+/// (`record-fixtures`).
+pub(crate) fn launch(
+    request: Request,
+    consumer: Consumer,
+    record: Option<Arc<Mutex<crate::spec::io::RunLog>>>,
+) -> Result<Arc<Shared>, Refused> {
     let launched = start(request, consumer)?;
-    Shared::start(launched).map_err(|error| Refused {
+    Shared::start(launched, record).map_err(|error| Refused {
         code: UNAVAILABLE,
         detail: Some(error),
     })

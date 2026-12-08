@@ -1033,3 +1033,100 @@ fn a_simulated_child_moves_between_jobs() {
     });
     assert_eq!(answers.lock().unwrap().as_slice(), [("two".to_owned(), 5)]);
 }
+
+/// `record-fixtures`: a program the spec names runs for real, and what it
+/// did (its arguments, the input the job wrote, its output and exit code)
+/// is written as a process fixture that replays it. A named program that
+/// is missing records a failure to start, and a program the spec does not
+/// name stays simulated and is never run.
+#[test]
+fn the_recorder_writes_what_a_real_program_did() {
+    let program = fixture("read-stdin");
+    let mut io = crate::spec::io::SpecIo::new(true);
+    io.setup(
+        "setup-process-fixture",
+        &["named", &program, "fixtures/read.run"],
+        |path| Err(format!("a recording reads no fixture, not {path}")),
+    )
+    .unwrap();
+    io.setup(
+        "setup-process-fixture",
+        &["named", "no-such-program-here.exe", "fixtures/missing.run"],
+        |path| Err(format!("a recording reads no fixture, not {path}")),
+    )
+    .unwrap();
+    let io = Arc::new(Mutex::new(io));
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = answers.clone();
+    let request = command(&program, &["4"]);
+    Jobs::new(1).run_simulated(true, &io, move || {
+        let token = spawn(&request).expect("spawned");
+        assert!(take(roc_cmd_write(token, list(b"hello"))).is_empty());
+        take(roc_cmd_close_input(token));
+        let out = read_all(token, 0);
+        let err = read_all(token, 1);
+        let exit = wait(token);
+        let missing = spawn(&command("no-such-program-here.exe", &[])).err();
+        let unnamed = spawn(&command("cmd.exe", &[])).err();
+        seen.lock()
+            .unwrap()
+            .push((out, err, exit, missing, unnamed));
+    });
+    let answers = answers.lock().unwrap();
+    let (out, err, exit, missing, unnamed) = &answers[0];
+    assert_eq!(
+        (out.as_slice(), err.as_slice(), *exit),
+        (&b"hello"[..], &b"read 5 bytes\n"[..], 4)
+    );
+    assert_eq!(missing, &Some(vec![NOT_FOUND]));
+    assert_eq!(unnamed, &Some(vec![host_spec_io::codes::NO_FIXTURE]));
+
+    let out_dir = scratch_file("recorded");
+    let (mut written, unused) = io.lock().unwrap().write_recordings(&out_dir).unwrap();
+    written.sort();
+    assert_eq!(written, ["fixtures/missing.run", "fixtures/read.run"]);
+    assert!(unused.is_empty());
+    let text = std::fs::read_to_string(out_dir.join("fixtures/read.run")).unwrap();
+    // A real child's two streams arrive in whatever order their reads
+    // complete, so each stream is compared on its own.
+    use host_spec_io::fixture::{ArgsRule, ProcEvent as Event};
+    let recorded = host_spec_io::fixture::ProcessFixture::parse(&text).unwrap();
+    let [run] = recorded.runs.as_slice() else {
+        panic!("one run: {text}")
+    };
+    assert_eq!(run.args, ArgsRule::Exactly(vec!["4".into()]), "{text}");
+    let (mut stdin, mut stdout, mut stderr, mut closed, mut exit) =
+        (Vec::new(), Vec::new(), Vec::new(), false, None);
+    for line in &run.events {
+        match &line.event {
+            Event::Stdin(bytes) => stdin.extend_from_slice(bytes),
+            Event::Stdout(bytes) => stdout.extend_from_slice(bytes),
+            Event::Stderr(bytes) => stderr.extend_from_slice(bytes),
+            Event::StdinClosed => closed = true,
+            Event::Exit(code) => exit = Some(*code),
+            other => panic!("unexpected {other:?} in {text}"),
+        }
+    }
+    assert_eq!(
+        (
+            stdin.as_slice(),
+            stdout.as_slice(),
+            stderr.as_slice(),
+            closed,
+            exit
+        ),
+        (
+            &b"hello"[..],
+            &b"hello"[..],
+            &b"read 5 bytes\n"[..],
+            true,
+            Some(4)
+        ),
+        "{text}"
+    );
+    let missing = std::fs::read_to_string(out_dir.join("fixtures/missing.run")).unwrap();
+    assert!(
+        missing.contains("process\nstart not-found\nno-args\n"),
+        "{missing}"
+    );
+}

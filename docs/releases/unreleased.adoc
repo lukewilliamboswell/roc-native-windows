@@ -137,6 +137,10 @@ answers `Unavailable(160)`. Connection fixtures take effect once the
 * A process fixture names an `arg_asset` argument as `arg asset "alias"`
 and an `arg_file` argument as `arg file "name"`, since their real paths
 differ between machines.
+* `roc windows.roc -- record-fixtures <spec>` runs a spec with the
+programs its `process-fixture` forms name started for real, and writes
+what each did as its fixture once the spec passes. See "Record a
+fixture" in the spec runner guide.
 
 == Build variants
 

@@ -28,6 +28,7 @@ use crate::effects::handles::{heap, memory};
 use crate::effects::preempt::{self, GateHook};
 use crate::effects::reactor::{IoOp, IoTarget, reactor};
 use crate::effects::workers::with_job_run;
+use crate::spec::io::RunLog;
 use host_cmd::{Pipes, Stream, Taken};
 use host_handles::slot::{Destroy, KindSpec, Sharing};
 use host_handles::table::KindTable;
@@ -165,6 +166,8 @@ pub(crate) struct Shared {
     /// The thread-pool wait of the exit bridge, until the exit is seen.
     exit_wait: AtomicIsize,
     state: Mutex<State>,
+    /// `record-fixtures`: where what the child does is written.
+    record: Option<Arc<Mutex<RunLog>>>,
 }
 
 impl Shared {
@@ -175,12 +178,16 @@ impl Shared {
     /// Start the host's side of a child `launch` started: post the first
     /// reads and the exit bridge. The pipes are already associated with the
     /// reactor.
-    pub(crate) fn start(launched: Launched) -> Result<Arc<Self>, u32> {
+    pub(crate) fn start(
+        launched: Launched,
+        record: Option<Arc<Mutex<RunLog>>>,
+    ) -> Result<Arc<Self>, u32> {
         let shared = Arc::new(Shared {
             process: launched.process,
             job: launched.job,
             stdout: launched.stdout,
             stderr: launched.stderr,
+            record,
             exit_wait: AtomicIsize::new(0),
             state: Mutex::new(State {
                 pipes: launched.pipes,
@@ -264,8 +271,16 @@ impl Shared {
 
     /// Ask the child and its descendants to end. Never blocks.
     pub(crate) fn kill(&self) {
+        self.log(RunLog::killed);
         // SAFETY: `job` is our open job object.
         unsafe { TerminateJobObject(self.job.as_raw_handle(), KILLED_EXIT_CODE) };
+    }
+
+    /// Write to the recorder's log, when `record-fixtures` runs this child.
+    fn log(&self, f: impl FnOnce(&mut RunLog)) {
+        if let Some(record) = &self.record {
+            f(&mut record.lock().unwrap_or_else(PoisonError::into_inner));
+        }
     }
 
     /// The destructor: end the tree, close the child's input, and cut short
@@ -289,6 +304,7 @@ impl Shared {
             return Err(CLOSED);
         };
         let handle = stdin.as_raw_handle();
+        self.log(|log| log.stdin(&bytes));
         state.writing = Writing::Pending;
         if let Err(error) = self.post_write(handle, bytes) {
             state.writing = Writing::Idle;
@@ -319,6 +335,9 @@ impl Shared {
     /// Close our end of the child's input: the child reads the end of it.
     pub(crate) fn close_input(&self) {
         let stdin = self.lock().stdin.take();
+        if stdin.is_some() {
+            self.log(RunLog::stdin_closed);
+        }
         drop(stdin);
     }
 }
@@ -370,6 +389,10 @@ impl IoTarget for Shared {
                 match outcome {
                     Ok(n) => {
                         let got = &op.buffer[..n.min(op.buffer.len())];
+                        self.log(|log| match stream {
+                            Stream::Stdout => log.stdout(got),
+                            Stream::Stderr => log.stderr(got),
+                        });
                         let _ = state.pipes.on_read(stream, got);
                     }
                     Err(error) => read_failed(&mut state.pipes, stream, error),
@@ -403,6 +426,9 @@ impl IoTarget for Shared {
                 // exited.
                 let ok = unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) };
                 state.exit = Some(if ok != 0 { code } else { KILLED_EXIT_CODE });
+                if let Some(code) = state.exit {
+                    self.log(|log| log.exited(code));
+                }
                 let wait: PTP_WAIT = self.exit_wait.swap(0, Ordering::AcqRel);
                 if wait != 0 {
                     // SAFETY: Frees the wait once its callback (which posted

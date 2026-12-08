@@ -20,16 +20,29 @@
 //! and under a bare `(live-effects)`; only `(live-effects tcp)` and
 //! `(live-effects cmd)` make them real.
 //!
+//! **Recording** (`record-fixtures`, `ROC_WINDOWS_SPEC_RECORD_FIXTURES=1`).
+//! Each `process-fixture` names a program to run live instead: the `Cmd`
+//! shell starts the real program and fills a [`RunLog`] as it runs, and
+//! [`SpecIo::write_recordings`] writes the runs as fixtures at the end of a
+//! passing run. Only the programs the spec names run; any other stays
+//! simulated and, having no fixture, answers 160. Real time is not
+//! recorded as `wait` (`host_spec_io::record`).
+//!
 //! T2 also passes endpoint names through the TCP policy's canonical form
 //! (case, trailing dot) when it binds a fixture and when it connects, so
 //! the two agree; until then names are kept as the spec writes them.
 
 use crate::Result;
-use host_spec_io::fixture::{JobInputs, ProcessFixture, TcpFixture};
+use host_spec_io::fixture::{
+    JobInputs, ProcessFixture, RunScript, SimArg, StartOutcome, TcpFixture,
+};
 use host_spec_io::inputs::Inputs;
 use host_spec_io::net::Network;
 use host_spec_io::process::{Program, Programs};
-use std::sync::{Mutex, OnceLock};
+use host_spec_io::record::RunRecorder;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// What a spec scripted for its connections, processes and job inputs.
 #[derive(Debug, Default)]
@@ -41,9 +54,149 @@ pub(crate) struct SpecIo {
     pub(crate) inputs: Inputs,
     scripted_tcp: bool,
     scripted_cmd: bool,
+    /// `record-fixtures`: each `process-fixture` names a program to run
+    /// live and record, by the path its fixture is written to.
+    recording: Option<BTreeMap<Program, Recorded>>,
+}
+
+/// A program the recorder runs live, and the runs it saw.
+#[derive(Debug)]
+struct Recorded {
+    path: String,
+    runs: Vec<Arc<Mutex<RunLog>>>,
+}
+
+/// What one recorded run did, as the shell saw it: its output as each read
+/// completed, the input the job wrote, and how it ended.
+#[derive(Debug)]
+pub(crate) struct RunLog {
+    args: Vec<SimArg>,
+    recorder: Option<RunRecorder>,
+    failed: Option<StartOutcome>,
+    exit: Option<i32>,
+    killed: bool,
+}
+
+impl RunLog {
+    pub(crate) fn stdout(&mut self, bytes: &[u8]) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.stdout(bytes);
+        }
+    }
+
+    pub(crate) fn stderr(&mut self, bytes: &[u8]) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.stderr(bytes);
+        }
+    }
+
+    pub(crate) fn stdin(&mut self, bytes: &[u8]) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.stdin(bytes);
+        }
+    }
+
+    pub(crate) fn stdin_closed(&mut self) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.stdin_closed();
+        }
+    }
+
+    /// The child exited by itself with this code.
+    pub(crate) fn exited(&mut self, code: u32) {
+        self.exit.get_or_insert(code as i32);
+    }
+
+    /// The app ended the child (`kill!`, a stop, the last reference): a
+    /// replay runs until it is killed.
+    pub(crate) fn killed(&mut self) {
+        if self.exit.is_none() {
+            self.killed = true;
+        }
+    }
+
+    /// The launch failed to start, as a fixture can say.
+    pub(crate) fn failed(&mut self, start: StartOutcome) {
+        self.failed = Some(start);
+    }
+
+    fn script(&mut self) -> RunScript {
+        if let Some(start) = self.failed {
+            return RunRecorder::failed(&self.args, start);
+        }
+        let recorder = self
+            .recorder
+            .take()
+            .unwrap_or_else(|| RunRecorder::new(&self.args));
+        match (self.exit, self.killed) {
+            (Some(code), false) => recorder.exit(code),
+            _ => recorder.unfinished(),
+        }
+    }
+}
+
+/// What `ROC_WINDOWS_SPEC_RECORD_FIXTURES=1` asks of a spec run: record
+/// the programs its `process-fixture` forms name instead of replaying them.
+pub(crate) fn recording_requested() -> bool {
+    std::env::var("ROC_WINDOWS_SPEC_RECORD_FIXTURES").is_ok_and(|value| value == "1")
 }
 
 impl SpecIo {
+    /// A spec's simulation, recording its process fixtures if `record`.
+    pub(crate) fn new(record: bool) -> Self {
+        SpecIo {
+            recording: record.then(BTreeMap::new),
+            ..SpecIo::default()
+        }
+    }
+
+    /// If the recorder runs `program`, the log of its next run, which the
+    /// shell fills as the live child runs.
+    pub(crate) fn record(
+        &mut self,
+        program: &Program,
+        args: &[SimArg],
+    ) -> Option<Arc<Mutex<RunLog>>> {
+        let recorded = self.recording.as_mut()?.get_mut(program)?;
+        let log = Arc::new(Mutex::new(RunLog {
+            args: args.to_vec(),
+            recorder: Some(RunRecorder::new(args)),
+            failed: None,
+            exit: None,
+            killed: false,
+        }));
+        recorded.runs.push(log.clone());
+        Some(log)
+    }
+
+    /// Writes each recorded program's runs as a process fixture under
+    /// `out`, at the path the spec named. Answers the paths written and
+    /// those of programs that never ran.
+    pub(crate) fn write_recordings(&self, out: &Path) -> Result<(Vec<String>, Vec<String>)> {
+        let (mut written, mut unused) = (Vec::new(), Vec::new());
+        for recorded in self.recording.iter().flat_map(BTreeMap::values) {
+            if recorded.runs.is_empty() {
+                unused.push(recorded.path.clone());
+                continue;
+            }
+            let fixture = ProcessFixture {
+                runs: recorded
+                    .runs
+                    .iter()
+                    .map(|log| log.lock().unwrap_or_else(|p| p.into_inner()).script())
+                    .collect(),
+            };
+            let target = out.join(&recorded.path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&target, fixture.to_text())
+                .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+            written.push(recorded.path.clone());
+        }
+        Ok((written, unused))
+    }
     /// Applies one setup step if it is one of these. `read` reads a fixture
     /// by its path relative to the app. Returns whether the step was one.
     pub(crate) fn setup(
@@ -74,6 +227,18 @@ impl SpecIo {
                     "asset" => Program::Asset((*name).into()),
                     _ => return Err("process-fixture names a program or an asset".into()),
                 };
+                if let Some(recording) = &mut self.recording {
+                    // The fixture is what this run writes, so it is not read.
+                    if recording.contains_key(&program) {
+                        return Err(format!("{program} already has a fixture"));
+                    }
+                    let recorded = Recorded {
+                        path: (*path).into(),
+                        runs: Vec::new(),
+                    };
+                    recording.insert(program, recorded);
+                    return Ok(true);
+                }
                 let fixture =
                     ProcessFixture::parse(&read(path)?).map_err(|e| format!("{path}: {e}"))?;
                 self.programs

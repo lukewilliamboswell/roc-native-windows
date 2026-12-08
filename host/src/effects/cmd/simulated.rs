@@ -140,6 +140,15 @@ fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
     Ok((program, args))
 }
 
+/// With `record-fixtures`, the log of the run to record if the spec names
+/// the request's program: the shell then starts it for real.
+pub(super) fn recorder_for(
+    request: &Request,
+) -> Result<Option<Arc<Mutex<crate::spec::io::RunLog>>>, Failure> {
+    let (program, args) = check(request)?;
+    Ok(super::with_spec_io(|io| io.record(&program, &args)).flatten())
+}
+
 /// Start the next scripted run of the request's program.
 pub(super) fn launch(
     admitted: &Admitted,
