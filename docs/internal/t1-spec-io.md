@@ -1,0 +1,91 @@
+# T1: simulated connections and processes in specs
+
+Status: built in the Stage 2 T1 shard, 2026-12-08. Code:
+`host/crates/host-spec-io` (the pure core), `host/src/spec/io.rs` (the
+carry path), `cli/windows.roc` (`spec_setup`, `spec_check_setup`). User
+docs: `docs/spec-runner.adoc#simulate-connections-and-processes`. T2 wires
+this into the TCP and `Cmd` hosted functions after N and P land, and adds
+the recorder.
+
+## Spec forms and plan steps
+
+| Form | Plan step |
+|---|---|
+| `(tcp-fixture "host" PORT "path")` | `setup-tcp-fixture host port path` |
+| `(process-fixture "name" "path")` | `setup-process-fixture named name path` |
+| `(process-fixture (asset "alias") "path")` | `setup-process-fixture asset alias path` |
+| `(job-inputs "path")` | `setup-job-inputs path` |
+| `(live-effects tcp)`, `(live-effects cmd)` | `setup-live-effects tcp`, `... cmd` |
+
+The CLI rejects a second fixture for one target, a second `job-inputs`, a
+fixture beside `live-effects` for the same effect, and absolute or `..`
+paths. The host reads and parses every fixture in `read_setup`, before the
+app mounts, so a bad fixture fails the spec at setup with
+`path: line N: ...`, and installs the result process-wide
+(`spec::io::install`); `spec::io::with` is the T2 hook. A bare
+`(live-effects)` and a `demo` leave TCP and `Cmd` simulated: by default a
+spec opens no socket and starts no process.
+
+## What N and P call (T2)
+
+Order in every hosted function: caller context (G6), then the grant
+check, then, if the effect is not live in spec mode, the simulation.
+
+- **N.** The TCP policy's admitted endpoint implements
+  `host_spec_io::net::Admitted` (name in canonical form). `Network::connect`
+  returns `Opening::At { at, outcome }` (park until virtual `at`) or
+  `Opening::Silent` (the `connect_timeout` budget decides in virtual time).
+  `SimConnection::{read, read_line, write, start_tls, close}` answer
+  `Answer::{Ready, Failed(IoFailure), Pending(Until), Mismatch}`; park on
+  `Until::Time(t)` until virtual `t` or `io_timeout`, whichever first, and
+  on the other `Until`s until `io_timeout`. A `SimConnection` is the
+  connection resource's payload in H's heap, so it moves like a real one.
+  T2 canonicalises the spec's host names with N's function when binding.
+- **P.** The `Cmd` grant check implements
+  `host_spec_io::process::CmdAdmitted`. `Programs::launch` takes the
+  program as the app named it (`Program::Named` / `Program::Asset`), the
+  arguments, the `stderr` setting and `Consumer::Stream` (`spawn!`) or
+  `Consumer::Collect` (`output!`). `SimProcess::{read, write, close_input,
+  wait, kill, output}` answer `ProcAnswer`. `start too-many` maps to
+  `TooManyProcesses` with the host's limit.
+- **Codes.** T's job-effect answers: 160 no fixture, 161 fixture
+  exhausted, 162 mismatch, 163 job inputs exhausted. N's and P's Roc
+  decoders read 160–175 as `Unavailable(code)`. `SimFailure::fails_spec`
+  says which also fail the spec (162, 163); the runner reports the
+  mismatch text, which names the fixture, connection or run, byte offset
+  and fixture line.
+- The simulator drives `host_net::conn::Connection` and `host_cmd::Pipes`
+  themselves, so a change to those cores changes the simulation with them.
+
+## Job-side random and clocks (N5)
+
+The UI side's simulated entropy is a held request answered by a
+`(random-bytes N fixture)` step. A job's `random_bytes!` is synchronous,
+so it cannot use that model without a step per draw. In spec mode N5
+must instead:
+
+- keep a job ordinal: the worker request's issue order, which the spec's
+  UI turns fix (re-runs of the same request keep it);
+- answer `random_bytes!` from `spec::io::with(|io| io.inputs.for_job(n))`,
+  one `Draws` per attempt, after the 65,536-byte cap;
+- answer `now_ms!` and `monotonic_ms!` through `Draws::now` and
+  `Draws::monotonic`, passing the existing virtual clocks
+  (`Simulated::now`, `Simulated::mono`), which are what the UI side's
+  `System` asks read.
+
+The virtual clocks change only at a step, so a job's reading is fixed by
+the steps before it. That plus the per-job random stream makes an NTLM
+authenticate message (client challenge and session key from random bytes,
+timestamp from the clock or the server's `MsvAvTimestamp`) replay byte for
+byte once the recorder writes the recorded job's draws as `job-inputs`.
+
+## Recorder rules (T2 enforces)
+
+- `record::may_record(host, allow)`: loopback only (`localhost`,
+  `127.0.0.0/8`, `::1`) unless the person names the host.
+- A recorded fixture may hold only the test containers' seeded accounts.
+  Code cannot tell a seeded password from a real one; the recorder's docs
+  say so.
+- Builders (`ConnectionRecorder`, `RunRecorder`, `JobInputs::record_*`)
+  merge consecutive client writes, keep server segmentation, and write no
+  real-time `wait`.
