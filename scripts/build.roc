@@ -224,7 +224,7 @@ check_glue! = |roc| {
 	step!("roc-stable", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
 }
 
-pure_crates = ["host-cmd", "host-handles", "host-net", "host-policy", "host-reactor", "host-scheduler", "host-spec-io"]
+pure_crates = ["host-a11y", "host-cmd", "host-handles", "host-net", "host-policy", "host-reactor", "host-scene", "host-scheduler", "host-spec-io"]
 
 # Pure workspace cores must never depend on `windows` or `windows-sys`
 # (directly or transitively) so they stay testable on every host OS.

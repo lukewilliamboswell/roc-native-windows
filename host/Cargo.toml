@@ -17,17 +17,25 @@ resolver = "3"
 [workspace.dependencies]
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 loom = "=0.7.3"
+kurbo = "=0.13.1"
+peniko = "=0.6.1"
+taffy = "=0.16.1"
+vello_cpu = "=0.4.0"
+parley = { version = "=0.13.0", default-features = false, features = ["std"] }
+accesskit = "=0.25.2"
 
 [lib]
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 gif = "=0.14.2"
+host-a11y = { path = "crates/host-a11y" }
 host-cmd = { path = "crates/host-cmd" }
 host-handles = { path = "crates/host-handles" }
 host-net = { path = "crates/host-net" }
 host-policy = { path = "crates/host-policy" }
 host-reactor = { path = "crates/host-reactor" }
+host-scene = { path = "crates/host-scene" }
 host-scheduler = { path = "crates/host-scheduler" }
 host-spec-io = { path = "crates/host-spec-io" }
 
@@ -96,6 +104,9 @@ host-scheduler = { path = "crates/host-scheduler", features = ["test-support"] }
 
 [profile.release]
 panic = "abort"
+
+[profile.release.package.vello_cpu]
+opt-level = 3
 
 # Strict lint profile for the pure workspace crates (`host/crates/*`), which
 # opt in via `[lints] workspace = true`. Every lint here catches real bugs,

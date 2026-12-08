@@ -1,0 +1,30 @@
+//! Pure retained scene engine for composable UI primitives (`prim-box`,
+//! `prim-text`, `prim-shape`, `prim-scroll`, `prim-text-edit`).
+//!
+//! Zero `windows` or `windows-sys` dependencies: runs identically on every host OS.
+
+pub mod attrs;
+pub mod render;
+pub mod scene;
+pub mod text_edit;
+pub mod transition;
+pub mod types;
+
+pub use attrs::{
+    DEFAULT_FONT_FAMILY, InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps,
+    TextEditProps, TextProps, parse_color, resolve_font_stack,
+};
+pub use render::{RenderedFrame, SceneRenderer};
+pub use scene::{Scene, SceneNode};
+pub use text_edit::{
+    DEFAULT_PASSWORD_MASK, DefaultWordBreaker, TextEditState, WordBreaker, clamp_char_boundary,
+    utf16_units_to_utf8_byte,
+};
+pub use transition::{
+    ActiveTransition, AnimValue, Easing, NodeTransitions, TransitionProp, TransitionSpec,
+};
+pub use types::{
+    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, CapturePolicy, ColorBrush, CursorKind,
+    DamageTracker, EdgeWidths, InputMode, Key, LayoutDir, Modifiers, NodeId, NodeKind,
+    PointerButton, SceneEvent, ScrollAxis, ShapeBar, ShapeKind, TextAlign, TextWrap,
+};

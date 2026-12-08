@@ -1,0 +1,2457 @@
+//! Retained scene tree, `taffy` + `parley` layout, `kurbo` hit-testing,
+//! focus & Tab traversal, pointer capture & move coalescing, transitions,
+//! IME routing, and damage tracking.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use kurbo::{Point, Rect, RoundedRect, Shape};
+use parley::{
+    Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Layout, LayoutContext,
+    StyleProperty,
+};
+use peniko::Color;
+use taffy::prelude::{AvailableSpace, Size, TaffyTree};
+
+use crate::attrs::{
+    InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
+    apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges, parse_f32,
+    parse_inset, parse_justify, parse_length_pct_auto, parse_shape_bars, parse_transitions,
+    resolve_font_stack,
+};
+use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
+use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
+use crate::types::{
+    A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, InputMode, Key,
+    LayoutDir, Modifiers, NodeId, NodeKind, PointerButton, SceneEvent, ScrollAxis, ShapeKind,
+    TextAlign, TextWrap,
+};
+
+/// One retained node in a `Scene`.
+pub struct SceneNode {
+    pub id: NodeId,
+    pub kind: NodeKind,
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    pub layout_props: LayoutProps,
+    pub paint_props: PaintProps,
+    pub text_props: TextProps,
+    pub text_content: String,
+    pub shape_props: ShapeProps,
+    pub scroll_props: ScrollProps,
+    pub text_edit_props: TextEditProps,
+    pub input_props: InputProps,
+    pub a11y: A11yProps,
+    pub transitions: NodeTransitions,
+    pub text_edit: Option<TextEditState>,
+    /// Current scroll offset (only meaningful for `NodeKind::Scroll`).
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    /// Content dimensions inside a `NodeKind::Scroll` viewport.
+    pub content_w: f32,
+    pub content_h: f32,
+    /// Layout rect relative to parent in logical DIPs.
+    pub local_rect: Rect,
+    /// Resolved absolute rect in viewport logical DIPs (including ancestor scroll offsets).
+    pub abs_rect: Rect,
+    /// Cached Parley layout for `NodeKind::Text`.
+    pub(crate) cached_text_layout: Option<Layout<ColorBrush>>,
+}
+
+impl SceneNode {
+    fn new(id: NodeId, kind: NodeKind) -> Self {
+        let text_edit_props = TextEditProps::default();
+        let text_edit = (kind == NodeKind::TextEdit).then(|| TextEditState::new(&text_edit_props));
+        Self {
+            id,
+            kind,
+            parent: None,
+            children: Vec::new(),
+            layout_props: LayoutProps::default(),
+            paint_props: PaintProps::default(),
+            text_props: TextProps::default(),
+            text_content: String::new(),
+            shape_props: ShapeProps::default(),
+            scroll_props: ScrollProps::default(),
+            text_edit_props,
+            input_props: InputProps::default(),
+            a11y: A11yProps::default(),
+            transitions: NodeTransitions::default(),
+            text_edit,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            content_w: 0.0,
+            content_h: 0.0,
+            local_rect: Rect::ZERO,
+            abs_rect: Rect::ZERO,
+            cached_text_layout: None,
+        }
+    }
+
+    /// Effective fill color (including any active `fill` transition).
+    #[must_use]
+    pub fn effective_fill(&self) -> Option<Color> {
+        if let Some(AnimValue::Color(c)) = self.transitions.current_value(TransitionProp::Fill) {
+            return Some(c);
+        }
+        self.paint_props.fill
+    }
+
+    /// Effective border color (including any active `border-color` transition).
+    #[must_use]
+    pub fn effective_border_color(&self) -> Option<Color> {
+        if let Some(AnimValue::Color(c)) =
+            self.transitions.current_value(TransitionProp::BorderColor)
+        {
+            return Some(c);
+        }
+        self.paint_props.border_color
+    }
+
+    /// Effective text color (including any active `color` transition).
+    #[must_use]
+    pub fn effective_text_color(&self) -> Color {
+        if let Some(AnimValue::Color(c)) = self.transitions.current_value(TransitionProp::Color) {
+            return c;
+        }
+        self.text_props.color
+    }
+
+    /// Effective opacity clamped to `0.0..=1.0` (including active transition).
+    #[must_use]
+    pub fn effective_opacity(&self) -> f32 {
+        if let Some(AnimValue::Scalar(v)) = self.transitions.current_value(TransitionProp::Opacity)
+        {
+            return v.clamp(0.0, 1.0);
+        }
+        self.paint_props.opacity.clamp(0.0, 1.0)
+    }
+
+    /// Effective scale factor (including active transition).
+    #[must_use]
+    pub fn effective_scale(&self) -> f32 {
+        if let Some(AnimValue::Scalar(v)) = self.transitions.current_value(TransitionProp::Scale) {
+            return v.max(0.001);
+        }
+        self.paint_props.scale.max(0.001)
+    }
+
+    /// Effective corner radius (including active transition).
+    #[must_use]
+    pub fn effective_radius(&self) -> f32 {
+        if let Some(AnimValue::Scalar(v)) = self.transitions.current_value(TransitionProp::Radius) {
+            return v.max(0.0);
+        }
+        self.paint_props.radius.max(0.0)
+    }
+
+    /// Effective border widths (including active transition).
+    #[must_use]
+    pub fn effective_border_width(&self) -> EdgeWidths {
+        if let Some(AnimValue::Edges(e)) =
+            self.transitions.current_value(TransitionProp::BorderWidth)
+        {
+            return e;
+        }
+        self.paint_props.border_width
+    }
+
+    /// Whether this node is enabled for interactive input.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        if self.a11y.disabled {
+            return false;
+        }
+        if self.kind == NodeKind::TextEdit && !self.text_edit_props.enabled {
+            return false;
+        }
+        true
+    }
+
+    /// Whether this node can currently hold keyboard focus.
+    #[must_use]
+    pub fn is_focus_eligible(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        self.input_props.focusable || self.kind == NodeKind::TextEdit
+    }
+
+    /// Compute the visual damage bounds of this node (inflated for scale/stroke).
+    #[must_use]
+    pub fn damage_bounds(&self) -> Rect {
+        let mut r = self.abs_rect;
+        let scale = self.effective_scale();
+        if scale > 1.0 {
+            let cx = (r.x0 + r.x1) * 0.5;
+            let cy = (r.y0 + r.y1) * 0.5;
+            let hw = r.width() * 0.5 * f64::from(scale);
+            let hh = r.height() * 0.5 * f64::from(scale);
+            r = Rect::new(cx - hw, cy - hh, cx + hw, cy + hh);
+        }
+        let pad = f64::from(
+            self.effective_border_width()
+                .max_side()
+                .max(self.shape_props.stroke_width),
+        ) + 2.0;
+        r.inflate(pad, pad)
+    }
+}
+
+/// Pending coalesced `PointerMove` packet (`LatestMove` policy).
+#[derive(Clone, Debug)]
+struct PendingMove {
+    node: NodeId,
+    x_frac: f32,
+    y_frac: f32,
+    x_dip: f32,
+    y_dip: f32,
+    button: PointerButton,
+}
+
+/// Pure retained UI scene graph with layout, hit-testing, input routing,
+/// transitions, text editing, and CPU rasterization.
+pub struct Scene {
+    pub(crate) nodes: HashMap<NodeId, SceneNode>,
+    pub(crate) root: Option<NodeId>,
+    pub(crate) font_cx: FontContext,
+    pub(crate) layout_cx: LayoutContext<ColorBrush>,
+    word_breaker: Box<dyn WordBreaker>,
+    focused: Option<NodeId>,
+    hovered: Option<NodeId>,
+    captured: Option<NodeId>,
+    pressed: Option<NodeId>,
+    ime_node: Option<NodeId>,
+    window_active: bool,
+    modal_blocked: bool,
+    events: Vec<SceneEvent>,
+    pending_move: Option<PendingMove>,
+    layout_dirty: bool,
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+    now_ms: u64,
+    damage: DamageTracker,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Scene {
+    /// Create a new empty `Scene` with an empty `FontContext` and `DefaultWordBreaker`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_font_context(FontContext::new())
+    }
+
+    /// Create a new empty `Scene` using a caller-supplied `FontContext`
+    /// (e.g. a system-populated DirectWrite collection from Phase 2 host code).
+    #[must_use]
+    pub fn with_font_context(font_cx: FontContext) -> Self {
+        Self {
+            nodes: HashMap::new(),
+            root: None,
+            font_cx,
+            layout_cx: LayoutContext::new(),
+            word_breaker: Box::new(DefaultWordBreaker),
+            focused: None,
+            hovered: None,
+            captured: None,
+            pressed: None,
+            ime_node: None,
+            window_active: true,
+            modal_blocked: false,
+            events: Vec::new(),
+            pending_move: None,
+            layout_dirty: true,
+            viewport_w: 0.0,
+            viewport_h: 0.0,
+            scale: 1.0,
+            now_ms: 0,
+            damage: DamageTracker::default(),
+        }
+    }
+
+    /// Register raw TTF/OTF font bytes into the scene's `FontContext`.
+    pub fn register_font_data(&mut self, data: Vec<u8>) {
+        self.font_cx
+            .collection
+            .register_fonts(parley::fontique::Blob::new(Arc::new(data)), None);
+        self.layout_dirty = true;
+        self.damage.mark_full();
+    }
+
+    /// Access the scene's `FontContext` mutably (for font registration or `host-a11y`).
+    pub fn font_context_mut(&mut self) -> &mut FontContext {
+        &mut self.font_cx
+    }
+
+    /// Access both `FontContext` and `LayoutContext` together (used by `host-a11y`).
+    pub fn text_contexts_mut(&mut self) -> (&mut FontContext, &mut LayoutContext<ColorBrush>) {
+        (&mut self.font_cx, &mut self.layout_cx)
+    }
+
+    /// Install a custom `WordBreaker` (e.g. Windows `icu.dll` in Phase 2).
+    pub fn set_word_breaker(&mut self, breaker: Box<dyn WordBreaker>) {
+        self.word_breaker = breaker;
+    }
+
+    /// Update the scene clock in milliseconds (used as start timestamp for transitions).
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    /// Return the current scene timestamp in milliseconds.
+    #[must_use]
+    pub const fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Return the current root `NodeId`, if any.
+    #[must_use]
+    pub const fn root(&self) -> Option<NodeId> {
+        self.root
+    }
+
+    /// Look up a retained node by `NodeId`.
+    #[must_use]
+    pub fn node(&self, id: NodeId) -> Option<&SceneNode> {
+        self.nodes.get(&id)
+    }
+
+    /// Look up a retained node mutably by `NodeId`.
+    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut SceneNode> {
+        self.nodes.get_mut(&id)
+    }
+
+    /// Number of retained nodes currently in the scene.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Current viewport size `(width, height)` in logical DIPs.
+    #[must_use]
+    pub const fn viewport(&self) -> (f32, f32) {
+        (self.viewport_w, self.viewport_h)
+    }
+
+    /// Current DPI scale factor.
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Currently focused node, if any.
+    #[must_use]
+    pub const fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    /// Currently hovered node, if any.
+    #[must_use]
+    pub const fn hovered(&self) -> Option<NodeId> {
+        self.hovered
+    }
+
+    /// Node currently holding pointer capture, if any.
+    #[must_use]
+    pub const fn captured(&self) -> Option<NodeId> {
+        self.captured
+    }
+
+    /// Cursor icon hint for the currently captured or hovered node.
+    #[must_use]
+    pub fn cursor(&self) -> CursorKind {
+        let mut cursor_node = self.captured.or(self.hovered);
+        while let Some(id) = cursor_node {
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            if node.paint_props.cursor != CursorKind::Default {
+                return node.paint_props.cursor;
+            }
+            if node.kind == NodeKind::TextEdit && node.is_enabled() {
+                return CursorKind::Text;
+            }
+            cursor_node = node.parent;
+        }
+        CursorKind::Default
+    }
+
+    /// Access the current damage tracker.
+    #[must_use]
+    pub const fn damage(&self) -> &DamageTracker {
+        &self.damage
+    }
+
+    /// Clear recorded damage after presenting a frame.
+    pub fn clear_damage(&mut self) {
+        self.damage.clear();
+    }
+
+    /// True if any node currently has an active property transition.
+    #[must_use]
+    pub fn has_active_transitions(&self) -> bool {
+        self.nodes.values().any(|n| n.transitions.has_active())
+    }
+
+    /// Set whether the host top-level window is active.
+    /// Deactivation cancels any active pointer capture (`models/scene_input.qnt`).
+    pub fn set_window_active(&mut self, active: bool) {
+        self.window_active = active;
+        if !active {
+            self.cancel_capture();
+        }
+    }
+
+    /// Set whether a modal dialog currently blocks input to this scene.
+    /// Opening a modal cancels any active pointer capture (`models/scene_input.qnt`).
+    pub fn set_modal_blocked(&mut self, blocked: bool) {
+        self.modal_blocked = blocked;
+        if blocked {
+            self.cancel_capture();
+        }
+    }
+
+    /// True if the scene currently accepts pointer/key input.
+    #[must_use]
+    pub const fn input_open(&self) -> bool {
+        self.window_active && !self.modal_blocked
+    }
+
+    // -------------------------------------------------------------------------
+    // Retained Tree Mutations
+    // -------------------------------------------------------------------------
+
+    /// Create (or replace) a node with the given `NodeId` and `NodeKind`.
+    pub fn create_node(&mut self, id: NodeId, kind: NodeKind) {
+        if self.nodes.contains_key(&id) {
+            self.remove_node(id);
+        }
+        self.nodes.insert(id, SceneNode::new(id, kind));
+        if self.root.is_none() {
+            self.root = Some(id);
+        }
+        self.layout_dirty = true;
+        self.damage.mark_full();
+    }
+
+    /// Set the root node of the scene tree.
+    pub fn set_root(&mut self, root: Option<NodeId>) {
+        self.root = root.filter(|id| self.nodes.contains_key(id));
+        self.reconcile_input_state();
+        self.layout_dirty = true;
+        self.damage.mark_full();
+    }
+
+    /// Remove a node (and detach it from its parent/children).
+    ///
+    /// Automatically cancels pointer capture, clears hover/focus/IME state if
+    /// affected, and marks damaged regions.
+    pub fn remove_node(&mut self, id: NodeId) {
+        let Some(removed) = self.nodes.remove(&id) else {
+            return;
+        };
+        self.damage.mark_rect(removed.damage_bounds());
+
+        // Detach from parent.
+        if let Some(parent_id) = removed.parent
+            && let Some(parent) = self.nodes.get_mut(&parent_id)
+        {
+            parent.children.retain(|&c| c != id);
+        }
+        // Orphan children cleanly.
+        for child_id in removed.children {
+            if let Some(child) = self.nodes.get_mut(&child_id)
+                && child.parent == Some(id)
+            {
+                child.parent = None;
+            }
+        }
+        if self.root == Some(id) {
+            self.root = None;
+        }
+        if self.captured == Some(id) {
+            self.flush_pending_move();
+            self.captured = None;
+            self.pressed = None;
+            self.events.push(SceneEvent::PointerCancel { node: id });
+        }
+        if self.pressed == Some(id) {
+            self.pressed = None;
+        }
+        if self.hovered == Some(id) {
+            self.hovered = None;
+            self.events.push(SceneEvent::HoverChange {
+                node: id,
+                hovered: false,
+            });
+        }
+        if self.focused == Some(id) {
+            self.focused = None;
+            self.events.push(SceneEvent::FocusChange {
+                node: id,
+                focused: false,
+            });
+        }
+        if self.ime_node == Some(id) {
+            self.ime_node = None;
+        }
+        if self.pending_move.as_ref().is_some_and(|m| m.node == id) {
+            self.pending_move = None;
+        }
+        self.layout_dirty = true;
+        self.damage.mark_full();
+    }
+
+    /// Replace the ordered child list of `parent`.
+    pub fn set_children(&mut self, parent: NodeId, children: &[NodeId]) {
+        if !self.nodes.contains_key(&parent) {
+            return;
+        }
+        let old_children = self
+            .nodes
+            .get(&parent)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
+
+        for old_child in old_children {
+            if let Some(child) = self.nodes.get_mut(&old_child)
+                && child.parent == Some(parent)
+            {
+                child.parent = None;
+            }
+        }
+
+        // Deduplicate, skip missing nodes and direct self-cycles.
+        let mut seen = HashSet::with_capacity(children.len());
+        let mut new_children = Vec::with_capacity(children.len());
+        for &child_id in children {
+            if child_id == parent
+                || !self.nodes.contains_key(&child_id)
+                || !seen.insert(child_id)
+                || self.is_ancestor_of(child_id, parent)
+            {
+                continue;
+            }
+            // Detach from any previous parent.
+            if let Some(prev_parent) = self.nodes.get(&child_id).and_then(|c| c.parent)
+                && prev_parent != parent
+                && let Some(pp) = self.nodes.get_mut(&prev_parent)
+            {
+                pp.children.retain(|&c| c != child_id);
+            }
+            if let Some(child) = self.nodes.get_mut(&child_id) {
+                child.parent = Some(parent);
+            }
+            new_children.push(child_id);
+        }
+
+        if let Some(p) = self.nodes.get_mut(&parent) {
+            p.children = new_children;
+        }
+        self.reconcile_input_state();
+        self.layout_dirty = true;
+        self.damage.mark_full();
+    }
+
+    /// Set text content on a `prim-text` node, or sync controlled value on a
+    /// `prim-text-edit` node (respecting the IME composing guard).
+    pub fn set_text(&mut self, id: NodeId, text: &str) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        match node.kind {
+            NodeKind::Text => {
+                if node.text_content != text {
+                    node.text_content = text.to_owned();
+                    node.cached_text_layout = None;
+                    let bounds = node.damage_bounds();
+                    self.layout_dirty = true;
+                    self.damage.mark_rect(bounds);
+                }
+            }
+            NodeKind::TextEdit => {
+                node.text_edit_props.value = text.to_owned();
+                if let Some(edit) = node.text_edit.as_mut()
+                    && edit.sync_controlled_value(text, &mut self.font_cx, &mut self.layout_cx)
+                {
+                    let bounds = node.damage_bounds();
+                    self.damage.mark_rect(bounds);
+                }
+            }
+            _ => {
+                node.text_content = text.to_owned();
+            }
+        }
+    }
+
+    /// Set a wire attribute on node `id`.
+    ///
+    /// Handles all layout, paint, text, shape, scroll, text-edit, input,
+    /// transition, and `a11y-*` attributes from the shared wire contract.
+    pub fn set_attr(&mut self, id: NodeId, key: &str, value: &str) {
+        let now_ms = self.now_ms;
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        let old_bounds = node.damage_bounds();
+        let mut layout_changed = false;
+        let mut visual_changed = false;
+        let mut input_policy_changed = false;
+
+        if apply_a11y_attr(&mut node.a11y, key, value) {
+            if key == "a11y-disabled" {
+                input_policy_changed = true;
+            }
+            // A11y metadata does not alter geometry, only semantic tree.
+            if input_policy_changed {
+                self.reconcile_input_state();
+            }
+            return;
+        }
+
+        match key {
+            // --- Layout attrs ---
+            "layout-dir" => {
+                let dir = match value.trim() {
+                    "row" => LayoutDir::Row,
+                    "stack" => LayoutDir::Stack,
+                    _ => LayoutDir::Column,
+                };
+                if node.layout_props.dir != dir {
+                    node.layout_props.dir = dir;
+                    layout_changed = true;
+                }
+            }
+            "layout-gap" => {
+                if let Some(gap) = parse_f32(value) {
+                    let gap = gap.max(0.0);
+                    if (node.layout_props.gap - gap).abs() > f32::EPSILON {
+                        node.layout_props.gap = gap;
+                        layout_changed = true;
+                    }
+                }
+            }
+            "layout-pad" => {
+                if let Some(pad) = parse_edges(value)
+                    && node.layout_props.pad != pad
+                {
+                    node.layout_props.pad = pad;
+                    layout_changed = true;
+                }
+            }
+            "layout-align" => {
+                let align = parse_align(value);
+                if node.layout_props.align != align {
+                    node.layout_props.align = align;
+                    layout_changed = true;
+                }
+            }
+            "layout-justify" => {
+                let justify = parse_justify(value);
+                if node.layout_props.justify != justify {
+                    node.layout_props.justify = justify;
+                    layout_changed = true;
+                }
+            }
+            "layout-grow" => {
+                if let Some(grow) = parse_f32(value) {
+                    let grow = grow.max(0.0);
+                    if (node.layout_props.grow - grow).abs() > f32::EPSILON {
+                        node.layout_props.grow = grow;
+                        layout_changed = true;
+                    }
+                }
+            }
+            "layout-shrink" => {
+                if let Some(shrink) = parse_f32(value) {
+                    let shrink = shrink.max(0.0);
+                    if (node.layout_props.shrink - shrink).abs() > f32::EPSILON {
+                        node.layout_props.shrink = shrink;
+                        layout_changed = true;
+                    }
+                }
+            }
+            "layout-w" => {
+                if let Some(dim) = parse_dimension(value)
+                    && node.layout_props.width != dim
+                {
+                    node.layout_props.width = dim;
+                    layout_changed = true;
+                }
+            }
+            "layout-h" => {
+                if let Some(dim) = parse_dimension(value)
+                    && node.layout_props.height != dim
+                {
+                    node.layout_props.height = dim;
+                    layout_changed = true;
+                }
+            }
+            "layout-min-w" => {
+                if let Some(dim) = parse_length_pct_auto(value)
+                    && node.layout_props.min_width != dim
+                {
+                    node.layout_props.min_width = dim;
+                    layout_changed = true;
+                }
+            }
+            "layout-min-h" => {
+                if let Some(dim) = parse_length_pct_auto(value)
+                    && node.layout_props.min_height != dim
+                {
+                    node.layout_props.min_height = dim;
+                    layout_changed = true;
+                }
+            }
+            "layout-max-w" => {
+                if let Some(dim) = parse_length_pct_auto(value)
+                    && node.layout_props.max_width != dim
+                {
+                    node.layout_props.max_width = dim;
+                    layout_changed = true;
+                }
+            }
+            "layout-max-h" => {
+                if let Some(dim) = parse_length_pct_auto(value)
+                    && node.layout_props.max_height != dim
+                {
+                    node.layout_props.max_height = dim;
+                    layout_changed = true;
+                }
+            }
+            "layout-pos" => {
+                let pos = match value.trim() {
+                    "absolute" => taffy::style::Position::Absolute,
+                    _ => taffy::style::Position::Relative,
+                };
+                if node.layout_props.pos != pos {
+                    node.layout_props.pos = pos;
+                    layout_changed = true;
+                }
+            }
+            "layout-inset" => {
+                if let Some(inset) = parse_inset(value)
+                    && node.layout_props.inset != inset
+                {
+                    node.layout_props.inset = inset;
+                    layout_changed = true;
+                }
+            }
+
+            // --- Paint attrs ---
+            "fill" => {
+                let next = parse_color(value);
+                if node.paint_props.fill != next {
+                    let prev = node.effective_fill().unwrap_or(Color::TRANSPARENT);
+                    node.paint_props.fill = next;
+                    if let Some(target) = next {
+                        node.transitions.start_or_retarget(
+                            TransitionProp::Fill,
+                            AnimValue::Color(prev),
+                            AnimValue::Color(target),
+                            now_ms,
+                        );
+                    } else {
+                        node.transitions
+                            .active
+                            .retain(|a| a.prop != TransitionProp::Fill);
+                    }
+                    visual_changed = true;
+                }
+            }
+            "border-color" => {
+                let next = parse_color(value);
+                if node.paint_props.border_color != next {
+                    let prev = node.effective_border_color().unwrap_or(Color::TRANSPARENT);
+                    node.paint_props.border_color = next;
+                    if let Some(target) = next {
+                        node.transitions.start_or_retarget(
+                            TransitionProp::BorderColor,
+                            AnimValue::Color(prev),
+                            AnimValue::Color(target),
+                            now_ms,
+                        );
+                    } else {
+                        node.transitions
+                            .active
+                            .retain(|a| a.prop != TransitionProp::BorderColor);
+                    }
+                    visual_changed = true;
+                }
+            }
+            "border-width" => {
+                if let Some(bw) = parse_edges(value)
+                    && node.paint_props.border_width != bw
+                {
+                    let prev = node.effective_border_width();
+                    node.paint_props.border_width = bw;
+                    node.transitions.start_or_retarget(
+                        TransitionProp::BorderWidth,
+                        AnimValue::Edges(prev),
+                        AnimValue::Edges(bw),
+                        now_ms,
+                    );
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "radius" => {
+                if let Some(r) = parse_f32(value) {
+                    let r = r.max(0.0);
+                    if (node.paint_props.radius - r).abs() > f32::EPSILON {
+                        let prev = node.effective_radius();
+                        node.paint_props.radius = r;
+                        node.transitions.start_or_retarget(
+                            TransitionProp::Radius,
+                            AnimValue::Scalar(prev),
+                            AnimValue::Scalar(r),
+                            now_ms,
+                        );
+                        visual_changed = true;
+                    }
+                }
+            }
+            "opacity" => {
+                if let Some(op) = parse_f32(value) {
+                    let op = op.clamp(0.0, 1.0);
+                    if (node.paint_props.opacity - op).abs() > f32::EPSILON {
+                        let prev = node.effective_opacity();
+                        node.paint_props.opacity = op;
+                        node.transitions.start_or_retarget(
+                            TransitionProp::Opacity,
+                            AnimValue::Scalar(prev),
+                            AnimValue::Scalar(op),
+                            now_ms,
+                        );
+                        visual_changed = true;
+                    }
+                }
+            }
+            "scale" => {
+                if let Some(sc) = parse_f32(value) {
+                    let sc = sc.max(0.001);
+                    if (node.paint_props.scale - sc).abs() > f32::EPSILON {
+                        let prev = node.effective_scale();
+                        node.paint_props.scale = sc;
+                        node.transitions.start_or_retarget(
+                            TransitionProp::Scale,
+                            AnimValue::Scalar(prev),
+                            AnimValue::Scalar(sc),
+                            now_ms,
+                        );
+                        visual_changed = true;
+                    }
+                }
+            }
+            "clip" => {
+                if let Some(clip) = parse_bool(value)
+                    && node.paint_props.clip != clip
+                {
+                    node.paint_props.clip = clip;
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "cursor" => {
+                node.paint_props.cursor = match value.trim() {
+                    "pointer" => CursorKind::Pointer,
+                    "text" => CursorKind::Text,
+                    "ew-resize" => CursorKind::EwResize,
+                    "ns-resize" => CursorKind::NsResize,
+                    _ => CursorKind::Default,
+                };
+            }
+            "transition" => {
+                node.transitions.specs = parse_transitions(value);
+            }
+
+            // --- Text & shared text-edit font/color attrs ---
+            "font-family" => {
+                let family = if value.trim().is_empty() {
+                    crate::attrs::DEFAULT_FONT_FAMILY.to_owned()
+                } else {
+                    value.trim().to_owned()
+                };
+                if node.text_props.font_family != family {
+                    node.text_props.font_family.clone_from(&family);
+                    node.cached_text_layout = None;
+                    layout_changed = true;
+                }
+                if node.text_edit_props.font_family != family {
+                    node.text_edit_props.font_family = family;
+                    if let Some(edit) = node.text_edit.as_mut() {
+                        edit.apply_props(
+                            &node.text_edit_props,
+                            &mut self.font_cx,
+                            &mut self.layout_cx,
+                        );
+                    }
+                    layout_changed = true;
+                }
+            }
+            "font-size" => {
+                if let Some(sz) = parse_f32(value) {
+                    let sz = sz.max(1.0);
+                    if (node.text_props.font_size - sz).abs() > f32::EPSILON {
+                        node.text_props.font_size = sz;
+                        node.cached_text_layout = None;
+                        layout_changed = true;
+                    }
+                    if (node.text_edit_props.font_size - sz).abs() > f32::EPSILON {
+                        node.text_edit_props.font_size = sz;
+                        if let Some(edit) = node.text_edit.as_mut() {
+                            edit.apply_props(
+                                &node.text_edit_props,
+                                &mut self.font_cx,
+                                &mut self.layout_cx,
+                            );
+                        }
+                        layout_changed = true;
+                    }
+                }
+            }
+            "font-weight" => {
+                if let Ok(w) = value.trim().parse::<u16>() {
+                    let w = w.clamp(1, 1000);
+                    if node.text_props.font_weight != w {
+                        node.text_props.font_weight = w;
+                        node.cached_text_layout = None;
+                        layout_changed = true;
+                    }
+                }
+            }
+            "color" => {
+                if let Some(c) = parse_color(value) {
+                    if node.text_props.color != c {
+                        let prev = node.effective_text_color();
+                        node.text_props.color = c;
+                        node.transitions.start_or_retarget(
+                            TransitionProp::Color,
+                            AnimValue::Color(prev),
+                            AnimValue::Color(c),
+                            now_ms,
+                        );
+                        node.cached_text_layout = None;
+                        visual_changed = true;
+                    }
+                    if node.text_edit_props.color != c {
+                        node.text_edit_props.color = c;
+                        if let Some(edit) = node.text_edit.as_mut() {
+                            edit.apply_props(
+                                &node.text_edit_props,
+                                &mut self.font_cx,
+                                &mut self.layout_cx,
+                            );
+                        }
+                        visual_changed = true;
+                    }
+                }
+            }
+            "text-align" => {
+                let align = match value.trim() {
+                    "center" => TextAlign::Center,
+                    "end" => TextAlign::End,
+                    _ => TextAlign::Start,
+                };
+                if node.text_props.align != align {
+                    node.text_props.align = align;
+                    node.cached_text_layout = None;
+                    visual_changed = true;
+                }
+            }
+            "text-wrap" => {
+                let wrap = match value.trim() {
+                    "nowrap" => TextWrap::Nowrap,
+                    "ellipsis" => TextWrap::Ellipsis,
+                    _ => TextWrap::Wrap,
+                };
+                if node.text_props.wrap != wrap {
+                    node.text_props.wrap = wrap;
+                    node.cached_text_layout = None;
+                    layout_changed = true;
+                }
+            }
+
+            // --- Shape attrs ---
+            "shape-kind" => {
+                let kind = match value.trim() {
+                    "bars" => ShapeKind::Bars,
+                    "circle" => ShapeKind::Circle,
+                    _ => ShapeKind::Path,
+                };
+                if node.shape_props.kind != kind {
+                    node.shape_props.kind = kind;
+                    visual_changed = true;
+                }
+            }
+            "shape-path" => {
+                if node.shape_props.path != value {
+                    node.shape_props.path = value.to_owned();
+                    visual_changed = true;
+                }
+            }
+            "shape-bars" => {
+                let bars = parse_shape_bars(value);
+                if node.shape_props.bars != bars {
+                    node.shape_props.bars = bars;
+                    visual_changed = true;
+                }
+            }
+            "stroke-color" => {
+                let next = parse_color(value);
+                if node.shape_props.stroke_color != next {
+                    node.shape_props.stroke_color = next;
+                    visual_changed = true;
+                }
+            }
+            "stroke-width" => {
+                if let Some(sw) = parse_f32(value) {
+                    let sw = sw.max(0.0);
+                    if (node.shape_props.stroke_width - sw).abs() > f32::EPSILON {
+                        node.shape_props.stroke_width = sw;
+                        visual_changed = true;
+                    }
+                }
+            }
+
+            // --- Scroll attrs ---
+            "scroll-axis" => {
+                let axis = match value.trim() {
+                    "x" => ScrollAxis::X,
+                    "both" => ScrollAxis::Both,
+                    _ => ScrollAxis::Y,
+                };
+                if node.scroll_props.axis != axis {
+                    node.scroll_props.axis = axis;
+                    layout_changed = true;
+                }
+            }
+
+            // --- Text-edit attrs ---
+            "value" => {
+                node.text_edit_props.value = value.to_owned();
+                if let Some(edit) = node.text_edit.as_mut()
+                    && edit.sync_controlled_value(value, &mut self.font_cx, &mut self.layout_cx)
+                {
+                    visual_changed = true;
+                }
+            }
+            "placeholder" => {
+                if node.text_edit_props.placeholder != value {
+                    node.text_edit_props.placeholder = value.to_owned();
+                    visual_changed = true;
+                }
+            }
+            "input-mode" => {
+                let mode = match value.trim() {
+                    "password" => InputMode::Password,
+                    _ => InputMode::Plain,
+                };
+                if node.text_edit_props.input_mode != mode {
+                    node.text_edit_props.input_mode = mode;
+                    if let Some(edit) = node.text_edit.as_mut() {
+                        edit.apply_props(
+                            &node.text_edit_props,
+                            &mut self.font_cx,
+                            &mut self.layout_cx,
+                        );
+                    }
+                    visual_changed = true;
+                }
+            }
+            "multiline" => {
+                if let Some(m) = parse_bool(value)
+                    && node.text_edit_props.multiline != m
+                {
+                    node.text_edit_props.multiline = m;
+                    if let Some(edit) = node.text_edit.as_mut() {
+                        edit.apply_props(
+                            &node.text_edit_props,
+                            &mut self.font_cx,
+                            &mut self.layout_cx,
+                        );
+                    }
+                    layout_changed = true;
+                }
+            }
+            "enabled" => {
+                if let Some(e) = parse_bool(value)
+                    && node.text_edit_props.enabled != e
+                {
+                    node.text_edit_props.enabled = e;
+                    if let Some(edit) = node.text_edit.as_mut() {
+                        edit.apply_props(
+                            &node.text_edit_props,
+                            &mut self.font_cx,
+                            &mut self.layout_cx,
+                        );
+                    }
+                    input_policy_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "placeholder-color" => {
+                if let Some(c) = parse_color(value) {
+                    node.text_edit_props.placeholder_color = c;
+                    visual_changed = true;
+                }
+            }
+            "selection-color" => {
+                if let Some(c) = parse_color(value) {
+                    node.text_edit_props.selection_color = c;
+                    visual_changed = true;
+                }
+            }
+            "caret-color" => {
+                if let Some(c) = parse_color(value) {
+                    node.text_edit_props.caret_color = c;
+                    visual_changed = true;
+                }
+            }
+
+            // --- Input attrs ---
+            "focusable" => {
+                if let Some(f) = parse_bool(value)
+                    && node.input_props.focusable != f
+                {
+                    node.input_props.focusable = f;
+                    input_policy_changed = true;
+                }
+            }
+            "capture-pointer" => {
+                let policy = match value.trim() {
+                    "on-press" => CapturePolicy::OnPress,
+                    _ => CapturePolicy::None,
+                };
+                if node.input_props.capture_pointer != policy {
+                    node.input_props.capture_pointer = policy;
+                    input_policy_changed = true;
+                }
+            }
+
+            _ => {}
+        }
+
+        let new_bounds = node.damage_bounds();
+        if layout_changed {
+            self.layout_dirty = true;
+            self.damage.mark_full();
+        } else if visual_changed {
+            self.damage.mark_rect(old_bounds);
+            self.damage.mark_rect(new_bounds);
+        }
+        if input_policy_changed {
+            self.reconcile_input_state();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Layout Engine (`taffy` + `parley`)
+    // -------------------------------------------------------------------------
+
+    /// Compute `taffy` layout and update `local_rect` / `abs_rect` for all
+    /// reachable nodes under `root`.
+    pub fn layout(&mut self, viewport_w: f32, viewport_h: f32, scale: f32) {
+        let scale = scale.max(0.25);
+        let viewport_changed = (self.viewport_w - viewport_w).abs() > f32::EPSILON
+            || (self.viewport_h - viewport_h).abs() > f32::EPSILON
+            || (self.scale - scale).abs() > f32::EPSILON;
+
+        if !self.layout_dirty && !viewport_changed {
+            return;
+        }
+        self.viewport_w = viewport_w;
+        self.viewport_h = viewport_h;
+        self.scale = scale;
+        self.layout_dirty = false;
+        if viewport_changed {
+            self.damage.mark_full();
+        }
+
+        let Some(root_id) = self.root else {
+            return;
+        };
+        if !self.nodes.contains_key(&root_id) {
+            return;
+        }
+
+        let mut taffy: TaffyTree<Option<NodeId>> = TaffyTree::new();
+        let mut id_map: HashMap<NodeId, taffy::NodeId> = HashMap::new();
+        let root_taffy = self.build_taffy_subtree(&mut taffy, &mut id_map, root_id, false, false);
+
+        // Ensure root fills viewport when its width/height are auto.
+        let has_fonts = self.font_cx.collection.family_names().next().is_some();
+        let font_cx = &mut self.font_cx;
+        let layout_cx = &mut self.layout_cx;
+        let nodes = &self.nodes;
+
+        let _ = taffy.compute_layout_with_measure(
+            root_taffy,
+            Size {
+                width: AvailableSpace::Definite(viewport_w.max(0.0)),
+                height: AvailableSpace::Definite(viewport_h.max(0.0)),
+            },
+            |inputs, _taffy_id, node_ctx, _style| {
+                let Some(scene_id) = node_ctx.and_then(|opt| *opt) else {
+                    return taffy::LayoutOutput::from_outer_size(Size::ZERO);
+                };
+                let Some(node) = nodes.get(&scene_id) else {
+                    return taffy::LayoutOutput::from_outer_size(Size::ZERO);
+                };
+                let size = match node.kind {
+                    NodeKind::Text => measure_text_node(
+                        node,
+                        inputs.known_dimensions,
+                        inputs.available_space,
+                        has_fonts,
+                        font_cx,
+                        layout_cx,
+                    ),
+                    NodeKind::TextEdit => measure_text_edit_node(
+                        node,
+                        inputs.known_dimensions,
+                        inputs.available_space,
+                    ),
+                    _ => Size {
+                        width: inputs.known_dimensions.width.unwrap_or(0.0),
+                        height: inputs.known_dimensions.height.unwrap_or(0.0),
+                    },
+                };
+                taffy::LayoutOutput::from_outer_size(size)
+            },
+        );
+
+        self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0);
+        self.refresh_text_caches(root_id);
+    }
+
+    fn build_taffy_subtree(
+        &self,
+        taffy: &mut TaffyTree<Option<NodeId>>,
+        id_map: &mut HashMap<NodeId, taffy::NodeId>,
+        node_id: NodeId,
+        parent_is_stack: bool,
+        parent_is_scroll: bool,
+    ) -> taffy::NodeId {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return taffy
+                .new_leaf_with_context(taffy::Style::default(), None)
+                .expect("taffy leaf");
+        };
+        let is_stack = node.layout_props.dir == LayoutDir::Stack;
+        let is_scroll = node.kind == NodeKind::Scroll;
+        let clip_overflow = node.paint_props.clip || is_scroll;
+        let mut style = node.layout_props.to_taffy_style(
+            parent_is_stack,
+            node.paint_props.border_width,
+            clip_overflow,
+        );
+        // Direct children of a scroll container must keep their natural size along
+        // the scroll axis instead of being shrunk to fit the viewport.
+        if parent_is_scroll {
+            style.flex_shrink = 0.0;
+        }
+        if is_scroll {
+            style.overflow = match node.scroll_props.axis {
+                ScrollAxis::Y => taffy::Point {
+                    x: taffy::Overflow::Hidden,
+                    y: taffy::Overflow::Scroll,
+                },
+                ScrollAxis::X => taffy::Point {
+                    x: taffy::Overflow::Scroll,
+                    y: taffy::Overflow::Hidden,
+                },
+                ScrollAxis::Both => taffy::Point {
+                    x: taffy::Overflow::Scroll,
+                    y: taffy::Overflow::Scroll,
+                },
+            };
+        }
+
+        if node.children.is_empty()
+            || matches!(
+                node.kind,
+                NodeKind::Text | NodeKind::TextEdit | NodeKind::Shape
+            )
+        {
+            let tid = taffy
+                .new_leaf_with_context(style, Some(node_id))
+                .expect("taffy leaf");
+            id_map.insert(node_id, tid);
+            tid
+        } else {
+            let child_tids: Vec<taffy::NodeId> = node
+                .children
+                .iter()
+                .map(|&cid| self.build_taffy_subtree(taffy, id_map, cid, is_stack, is_scroll))
+                .collect();
+            let tid = taffy
+                .new_with_children(style, &child_tids)
+                .expect("taffy container");
+            id_map.insert(node_id, tid);
+            tid
+        }
+    }
+
+    fn apply_taffy_layout(
+        &mut self,
+        taffy: &TaffyTree<Option<NodeId>>,
+        id_map: &HashMap<NodeId, taffy::NodeId>,
+        node_id: NodeId,
+        origin_x: f64,
+        origin_y: f64,
+    ) {
+        let Some(&tid) = id_map.get(&node_id) else {
+            return;
+        };
+        let Ok(l) = taffy.layout(tid) else {
+            return;
+        };
+
+        let local = Rect::new(
+            f64::from(l.location.x),
+            f64::from(l.location.y),
+            f64::from(l.location.x + l.size.width),
+            f64::from(l.location.y + l.size.height),
+        );
+        let abs = Rect::new(
+            origin_x + local.x0,
+            origin_y + local.y0,
+            origin_x + local.x1,
+            origin_y + local.y1,
+        );
+
+        let (kind, children, scroll_x, scroll_y) = {
+            let Some(node) = self.nodes.get_mut(&node_id) else {
+                return;
+            };
+            node.local_rect = local;
+            node.abs_rect = abs;
+            (
+                node.kind,
+                node.children.clone(),
+                node.scroll_x,
+                node.scroll_y,
+            )
+        };
+
+        if kind == NodeKind::Scroll {
+            // Measure natural content bounds from immediate children before clamping scroll.
+            let mut max_right = 0.0_f32;
+            let mut max_bottom = 0.0_f32;
+            for &cid in &children {
+                if let Some(&ctid) = id_map.get(&cid)
+                    && let Ok(cl) = taffy.layout(ctid)
+                {
+                    max_right = max_right.max(cl.location.x + cl.size.width);
+                    max_bottom = max_bottom.max(cl.location.y + cl.size.height);
+                }
+            }
+            let view_w = abs.width() as f32;
+            let view_h = abs.height() as f32;
+            let content_w = max_right.max(view_w);
+            let content_h = max_bottom.max(view_h);
+            let (clamped_x, clamped_y) = {
+                let node = self.nodes.get_mut(&node_id).expect("scroll node exists");
+                node.content_w = content_w;
+                node.content_h = content_h;
+                let max_x = (content_w - view_w).max(0.0);
+                let max_y = (content_h - view_h).max(0.0);
+                node.scroll_x = scroll_x.clamp(0.0, max_x);
+                node.scroll_y = scroll_y.clamp(0.0, max_y);
+                (node.scroll_x, node.scroll_y)
+            };
+
+            let child_ox = abs.x0 - f64::from(clamped_x);
+            let child_oy = abs.y0 - f64::from(clamped_y);
+            for cid in children {
+                self.apply_taffy_layout(taffy, id_map, cid, child_ox, child_oy);
+            }
+        } else {
+            for cid in children {
+                self.apply_taffy_layout(taffy, id_map, cid, abs.x0, abs.y0);
+            }
+        }
+    }
+
+    fn refresh_text_caches(&mut self, node_id: NodeId) {
+        let Some((kind, children, width, text_props, text_content)) =
+            self.nodes.get(&node_id).map(|n| {
+                (
+                    n.kind,
+                    n.children.clone(),
+                    n.abs_rect.width() as f32,
+                    n.text_props.clone(),
+                    n.text_content.clone(),
+                )
+            })
+        else {
+            return;
+        };
+
+        match kind {
+            NodeKind::Text => {
+                let color = self
+                    .nodes
+                    .get(&node_id)
+                    .map_or(text_props.color, SceneNode::effective_text_color);
+                let max_advance = match text_props.wrap {
+                    TextWrap::Wrap => (width > 0.0).then_some(width),
+                    TextWrap::Nowrap | TextWrap::Ellipsis => None,
+                };
+                let layout = build_parley_text_layout(
+                    &mut self.font_cx,
+                    &mut self.layout_cx,
+                    &text_content,
+                    &text_props,
+                    color,
+                    max_advance,
+                    1.0,
+                );
+                if let Some(node) = self.nodes.get_mut(&node_id) {
+                    node.cached_text_layout = Some(layout);
+                }
+            }
+            NodeKind::TextEdit => {
+                let pad_h = self
+                    .nodes
+                    .get(&node_id)
+                    .map_or(0.0, |n| n.layout_props.pad.left + n.layout_props.pad.right);
+                let inner_w = (width - pad_h).max(1.0);
+                if let Some(node) = self.nodes.get_mut(&node_id)
+                    && let Some(edit) = node.text_edit.as_mut()
+                {
+                    edit.set_layout_metrics(
+                        Some(inner_w),
+                        1.0,
+                        &mut self.font_cx,
+                        &mut self.layout_cx,
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        for cid in children {
+            self.refresh_text_caches(cid);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Hit Testing (`kurbo`)
+    // -------------------------------------------------------------------------
+
+    /// Hit-test a logical DIP point `(x_dip, y_dip)` against the committed tree.
+    ///
+    /// Returns the front-most (deepest, last-child) node containing the point,
+    /// respecting `clip`, `prim-scroll` viewport clipping, `scale`, `radius`,
+    /// and `ShapeKind::Circle`.
+    #[must_use]
+    pub fn hit_test(&self, x_dip: f32, y_dip: f32) -> Option<NodeId> {
+        let root = self.root?;
+        let pt = Point::new(f64::from(x_dip), f64::from(y_dip));
+        self.hit_test_node(root, pt)
+    }
+
+    fn hit_test_node(&self, node_id: NodeId, pt: Point) -> Option<NodeId> {
+        let node = self.nodes.get(&node_id)?;
+        let local_pt = unscale_point(pt, node.abs_rect, node.effective_scale());
+        let inside_box = point_in_node_bounds(node, local_pt);
+        let clips = node.paint_props.clip || node.kind == NodeKind::Scroll;
+        if clips && !inside_box {
+            return None;
+        }
+        // Children are painted in order, so reverse order is front-to-back.
+        for &child_id in node.children.iter().rev() {
+            if let Some(hit) = self.hit_test_node(child_id, local_pt) {
+                return Some(hit);
+            }
+        }
+        inside_box.then_some(node_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Focus & Tab Traversal
+    // -------------------------------------------------------------------------
+
+    /// Set keyboard focus to `target` (or clear focus if `None`).
+    ///
+    /// Returns `true` if focus was accepted (or cleared). Rejects non-live or
+    /// non-focus-eligible targets.
+    pub fn set_focus(&mut self, target: Option<NodeId>) -> bool {
+        if let Some(id) = target {
+            let eligible = self.is_live_in_tree(id)
+                && self
+                    .nodes
+                    .get(&id)
+                    .is_some_and(SceneNode::is_focus_eligible);
+            if !eligible {
+                return false;
+            }
+        }
+        if self.focused == target {
+            return true;
+        }
+        if let Some(old) = self.focused {
+            if let Some(old_node) = self.nodes.get(&old) {
+                self.damage.mark_rect(old_node.damage_bounds());
+            }
+            self.events.push(SceneEvent::FocusChange {
+                node: old,
+                focused: false,
+            });
+        }
+        self.focused = target;
+        if let Some(new) = target {
+            if let Some(new_node) = self.nodes.get(&new) {
+                self.damage.mark_rect(new_node.damage_bounds());
+            }
+            self.events.push(SceneEvent::FocusChange {
+                node: new,
+                focused: true,
+            });
+        }
+        true
+    }
+
+    /// Collect all live focus-eligible nodes in pre-order DFS traversal order.
+    #[must_use]
+    pub fn focusable_order(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        if let Some(root) = self.root {
+            self.collect_focusable(root, &mut out);
+        }
+        out
+    }
+
+    fn collect_focusable(&self, node_id: NodeId, out: &mut Vec<NodeId>) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        if node.is_focus_eligible() {
+            out.push(node_id);
+        }
+        for &cid in &node.children {
+            self.collect_focusable(cid, out);
+        }
+    }
+
+    /// Advance focus to the next focusable node (`Tab`).
+    pub fn focus_next(&mut self) -> Option<NodeId> {
+        let order = self.focusable_order();
+        if order.is_empty() {
+            self.set_focus(None);
+            return None;
+        }
+        let next = match self
+            .focused
+            .and_then(|f| order.iter().position(|&id| id == f))
+        {
+            Some(idx) => order[(idx + 1) % order.len()],
+            None => order[0],
+        };
+        self.set_focus(Some(next));
+        Some(next)
+    }
+
+    /// Move focus to the previous focusable node (`Shift+Tab`).
+    pub fn focus_prev(&mut self) -> Option<NodeId> {
+        let order = self.focusable_order();
+        if order.is_empty() {
+            self.set_focus(None);
+            return None;
+        }
+        let prev = match self
+            .focused
+            .and_then(|f| order.iter().position(|&id| id == f))
+        {
+            Some(idx) => order[(idx + order.len() - 1) % order.len()],
+            None => order[order.len() - 1],
+        };
+        self.set_focus(Some(prev));
+        Some(prev)
+    }
+
+    // -------------------------------------------------------------------------
+    // Pointer Input, Capture & LatestMove Coalescing
+    // -------------------------------------------------------------------------
+
+    /// Dispatch a pointer press at logical DIP coordinates `(x_dip, y_dip)`.
+    pub fn pointer_down(&mut self, x_dip: f32, y_dip: f32, button: PointerButton) {
+        if !self.input_open() {
+            return;
+        }
+        // Gesture boundary: flush any pending coalesced move first.
+        self.flush_pending_move();
+        // Cancel any prior active capture cleanly before starting a new press.
+        if self.captured.is_some() {
+            self.cancel_capture();
+        }
+
+        let Some(hit) = self.hit_test(x_dip, y_dip) else {
+            self.pressed = None;
+            return;
+        };
+
+        // Focus nearest focus-eligible ancestor on primary press.
+        if button == PointerButton::Primary
+            && let Some(focus_target) = self.find_ancestor(hit, SceneNode::is_focus_eligible)
+        {
+            self.set_focus(Some(focus_target));
+            if let Some(node) = self.nodes.get_mut(&focus_target)
+                && node.kind == NodeKind::TextEdit
+            {
+                let local_x = x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left;
+                let local_y = y_dip - node.abs_rect.y0 as f32 - node.layout_props.pad.top;
+                if let Some(edit) = node.text_edit.as_mut() {
+                    edit.move_to_point(
+                        local_x,
+                        local_y,
+                        false,
+                        &mut self.font_cx,
+                        &mut self.layout_cx,
+                    );
+                }
+                let bounds = node.damage_bounds();
+                self.damage.mark_rect(bounds);
+            }
+        }
+
+        // Acquire capture on nearest enabled ancestor with `CapturePolicy::OnPress`.
+        let capture_target = if button == PointerButton::Primary {
+            self.find_ancestor(hit, |n| {
+                n.is_enabled() && n.input_props.capture_pointer == CapturePolicy::OnPress
+            })
+        } else {
+            None
+        };
+
+        let target = capture_target.unwrap_or(hit);
+        if !self.nodes.get(&target).is_some_and(SceneNode::is_enabled) {
+            self.pressed = None;
+            return;
+        }
+
+        if let Some(cap) = capture_target {
+            self.captured = Some(cap);
+        }
+        if button == PointerButton::Primary {
+            self.pressed = Some(target);
+        }
+
+        let (x_frac, y_frac) = self.normalized_coords(target, x_dip, y_dip);
+        self.events.push(SceneEvent::PointerDown {
+            node: target,
+            x_frac,
+            y_frac,
+            x_dip,
+            y_dip,
+            button,
+        });
+    }
+
+    /// Dispatch a pointer move at logical DIP coordinates `(x_dip, y_dip)`.
+    ///
+    /// Consecutive moves for the same target coalesce via `LatestMove` until
+    /// `drain_events` or a non-move gesture boundary flushes them.
+    pub fn pointer_move(&mut self, x_dip: f32, y_dip: f32, button: PointerButton) {
+        if !self.input_open() {
+            return;
+        }
+        let hit = self.hit_test(x_dip, y_dip);
+        self.update_hover(hit);
+
+        let target = if let Some(cap) = self.captured {
+            if self.is_capture_eligible(cap) {
+                Some(cap)
+            } else {
+                self.cancel_capture();
+                hit
+            }
+        } else {
+            hit
+        };
+
+        let Some(target) = target else {
+            return;
+        };
+        if !self.nodes.get(&target).is_some_and(SceneNode::is_enabled) {
+            return;
+        }
+
+        // Drag-select inside a focused text-edit while primary button is down.
+        if button == PointerButton::Primary
+            && self.focused == Some(target)
+            && let Some(node) = self.nodes.get_mut(&target)
+            && node.kind == NodeKind::TextEdit
+        {
+            let local_x = x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left;
+            let local_y = y_dip - node.abs_rect.y0 as f32 - node.layout_props.pad.top;
+            if let Some(edit) = node.text_edit.as_mut() {
+                edit.move_to_point(
+                    local_x,
+                    local_y,
+                    true,
+                    &mut self.font_cx,
+                    &mut self.layout_cx,
+                );
+            }
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+        }
+
+        let (x_frac, y_frac) = self.normalized_coords(target, x_dip, y_dip);
+        if let Some(existing) = self.pending_move.as_ref()
+            && existing.node != target
+        {
+            self.flush_pending_move();
+        }
+        self.pending_move = Some(PendingMove {
+            node: target,
+            x_frac,
+            y_frac,
+            x_dip,
+            y_dip,
+            button,
+        });
+    }
+
+    /// Dispatch a pointer release at logical DIP coordinates `(x_dip, y_dip)`.
+    pub fn pointer_up(&mut self, x_dip: f32, y_dip: f32, button: PointerButton) {
+        if !self.input_open() {
+            return;
+        }
+        // Flush any coalesced move BEFORE terminal PointerUp so order is strictly preserved.
+        self.flush_pending_move();
+
+        let hit = self.hit_test(x_dip, y_dip);
+        let was_captured = self.captured.take();
+        let was_pressed = self.pressed.take();
+
+        let target = was_captured.or(hit);
+        if let Some(target) = target
+            && self.is_live_in_tree(target)
+            && self.nodes.get(&target).is_some_and(SceneNode::is_enabled)
+        {
+            let (x_frac, y_frac) = self.normalized_coords(target, x_dip, y_dip);
+            self.events.push(SceneEvent::PointerUp {
+                node: target,
+                x_frac,
+                y_frac,
+                x_dip,
+                y_dip,
+                button,
+            });
+
+            if button == PointerButton::Primary
+                && let (Some(pressed_id), Some(hit_id)) = (was_pressed, hit)
+            {
+                let same_or_child = pressed_id == hit_id || self.is_ancestor_of(pressed_id, hit_id);
+                if same_or_child
+                    && self.is_live_in_tree(pressed_id)
+                    && self
+                        .nodes
+                        .get(&pressed_id)
+                        .is_some_and(SceneNode::is_enabled)
+                {
+                    self.events.push(SceneEvent::Click { node: pressed_id });
+                }
+            }
+        }
+    }
+
+    /// Cancel any active pointer capture (e.g. `WM_CAPTURECHANGED`, deactivation,
+    /// modal open, or node removal/disable).
+    ///
+    /// Emits `SceneEvent::PointerCancel` at most once per captured press.
+    pub fn cancel_capture(&mut self) {
+        self.flush_pending_move();
+        self.pressed = None;
+        if let Some(cap) = self.captured.take() {
+            self.events.push(SceneEvent::PointerCancel { node: cap });
+        }
+    }
+
+    /// Clear hover when the pointer leaves the window client area.
+    pub fn pointer_leave(&mut self) {
+        self.update_hover(None);
+    }
+
+    // -------------------------------------------------------------------------
+    // Keyboard, Text, IME & Scroll Input
+    // -------------------------------------------------------------------------
+
+    /// Dispatch a key press.
+    pub fn key_down(&mut self, key: Key, mods: Modifiers) {
+        if !self.input_open() {
+            return;
+        }
+        if key == Key::Tab && !mods.ctrl && !mods.alt {
+            if mods.shift {
+                self.focus_prev();
+            } else {
+                self.focus_next();
+            }
+            return;
+        }
+
+        let Some(focused) = self.focused else {
+            return;
+        };
+        if !self.is_live_in_tree(focused)
+            || !self
+                .nodes
+                .get(&focused)
+                .is_some_and(SceneNode::is_focus_eligible)
+        {
+            self.reconcile_input_state();
+            return;
+        }
+
+        let mut text_changed: Option<String> = None;
+        if let Some(node) = self.nodes.get_mut(&focused)
+            && node.kind == NodeKind::TextEdit
+        {
+            let bounds = node.damage_bounds();
+            let mut touched = false;
+            if let Some(edit) = node.text_edit.as_mut() {
+                match &key {
+                    Key::Backspace => {
+                        if edit.backspace(&mut self.font_cx, &mut self.layout_cx) {
+                            text_changed = Some(edit.committed_text());
+                            touched = true;
+                        }
+                    }
+                    Key::Delete => {
+                        if edit.delete(&mut self.font_cx, &mut self.layout_cx) {
+                            text_changed = Some(edit.committed_text());
+                            touched = true;
+                        }
+                    }
+                    Key::ArrowLeft => {
+                        if mods.ctrl {
+                            edit.move_word_left(
+                                mods.shift,
+                                self.word_breaker.as_ref(),
+                                &mut self.font_cx,
+                                &mut self.layout_cx,
+                            );
+                        } else {
+                            edit.move_left(mods.shift, &mut self.font_cx, &mut self.layout_cx);
+                        }
+                        touched = true;
+                    }
+                    Key::ArrowRight => {
+                        if mods.ctrl {
+                            edit.move_word_right(
+                                mods.shift,
+                                self.word_breaker.as_ref(),
+                                &mut self.font_cx,
+                                &mut self.layout_cx,
+                            );
+                        } else {
+                            edit.move_right(mods.shift, &mut self.font_cx, &mut self.layout_cx);
+                        }
+                        touched = true;
+                    }
+                    Key::ArrowUp => {
+                        edit.move_up(mods.shift, &mut self.font_cx, &mut self.layout_cx);
+                        touched = true;
+                    }
+                    Key::ArrowDown => {
+                        edit.move_down(mods.shift, &mut self.font_cx, &mut self.layout_cx);
+                        touched = true;
+                    }
+                    Key::Home => {
+                        edit.move_home(mods.shift, &mut self.font_cx, &mut self.layout_cx);
+                        touched = true;
+                    }
+                    Key::End => {
+                        edit.move_end(mods.shift, &mut self.font_cx, &mut self.layout_cx);
+                        touched = true;
+                    }
+                    Key::Enter if edit.is_multiline() => {
+                        if edit.insert_str("\n", &mut self.font_cx, &mut self.layout_cx) {
+                            text_changed = Some(edit.committed_text());
+                            touched = true;
+                        }
+                    }
+                    Key::Character(ch) if mods.ctrl && ch.eq_ignore_ascii_case("a") => {
+                        edit.select_all(&mut self.font_cx, &mut self.layout_cx);
+                        touched = true;
+                    }
+                    _ => {}
+                }
+            }
+            if touched {
+                self.damage.mark_rect(bounds);
+            }
+        }
+
+        if let Some(text) = text_changed {
+            self.events.push(SceneEvent::TextInput {
+                node: focused,
+                text,
+            });
+        }
+        self.events.push(SceneEvent::KeyDown {
+            node: focused,
+            key,
+            mods,
+        });
+    }
+
+    /// Dispatch committed character/text input (e.g. `WM_CHAR`) to the focused text edit.
+    pub fn text_input(&mut self, text: &str) {
+        if !self.input_open() || text.is_empty() {
+            return;
+        }
+        let Some(focused) = self.focused else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(&focused) else {
+            return;
+        };
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+            return;
+        }
+        if let Some(edit) = node.text_edit.as_mut()
+            && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
+        {
+            let committed = edit.committed_text();
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+            self.events.push(SceneEvent::TextInput {
+                node: focused,
+                text: committed,
+            });
+        }
+    }
+
+    /// Begin an IME composition session on the currently focused `prim-text-edit`.
+    pub fn ime_start_composition(&mut self) {
+        let Some(focused) = self.focused else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(&focused) else {
+            return;
+        };
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+            return;
+        }
+        if let Some(edit) = node.text_edit.as_mut() {
+            edit.ime_start_composition();
+            if edit.is_composing() {
+                self.ime_node = Some(focused);
+            }
+        }
+    }
+
+    /// Update IME preedit text (`GCS_COMPSTR`) on the active IME `prim-text-edit`.
+    pub fn ime_preedit(&mut self, preedit: &str, cursor_bytes: Option<(usize, usize)>) {
+        let Some(target) = self.ime_node.or(self.focused) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(&target) else {
+            return;
+        };
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+            return;
+        }
+        if let Some(edit) = node.text_edit.as_mut() {
+            edit.ime_preedit(
+                preedit,
+                cursor_bytes,
+                &mut self.font_cx,
+                &mut self.layout_cx,
+            );
+            self.ime_node = Some(target);
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+        }
+    }
+
+    /// Commit IME result text (`GCS_RESULTSTR`) on the active IME `prim-text-edit`.
+    pub fn ime_commit(&mut self, result: &str) {
+        let Some(target) = self.ime_node.or(self.focused) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(&target) else {
+            return;
+        };
+        if node.kind != NodeKind::TextEdit || !node.is_enabled() {
+            return;
+        }
+        if let Some(edit) = node.text_edit.as_mut() {
+            let committed = edit.ime_commit(result, &mut self.font_cx, &mut self.layout_cx);
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+            self.events.push(SceneEvent::TextInput {
+                node: target,
+                text: committed,
+            });
+        }
+    }
+
+    /// End the IME composition session (`WM_IME_ENDCOMPOSITION`) and settle any
+    /// deferred controlled `value` sync.
+    pub fn ime_end_composition(&mut self) {
+        let Some(target) = self.ime_node.take().or(self.focused) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(&target) else {
+            return;
+        };
+        if let Some(edit) = node.text_edit.as_mut() {
+            let changed = edit.ime_end_composition(&mut self.font_cx, &mut self.layout_cx);
+            if changed {
+                let bounds = node.damage_bounds();
+                self.damage.mark_rect(bounds);
+            }
+        }
+    }
+
+    /// Dispatch a wheel / trackpad scroll delta at logical DIP point `(x_dip, y_dip)`.
+    pub fn scroll(&mut self, x_dip: f32, y_dip: f32, delta_x: f32, delta_y: f32) {
+        if !self.input_open() {
+            return;
+        }
+        let Some(hit) = self.hit_test(x_dip, y_dip) else {
+            return;
+        };
+        let Some(scroll_id) = self.find_ancestor(hit, |n| n.kind == NodeKind::Scroll) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(&scroll_id) else {
+            return;
+        };
+        let view_w = node.abs_rect.width() as f32;
+        let view_h = node.abs_rect.height() as f32;
+        let max_x = (node.content_w - view_w).max(0.0);
+        let max_y = (node.content_h - view_h).max(0.0);
+
+        let next_x = match node.scroll_props.axis {
+            ScrollAxis::X | ScrollAxis::Both => (node.scroll_x + delta_x).clamp(0.0, max_x),
+            ScrollAxis::Y => node.scroll_x,
+        };
+        let next_y = match node.scroll_props.axis {
+            ScrollAxis::Y | ScrollAxis::Both => (node.scroll_y + delta_y).clamp(0.0, max_y),
+            ScrollAxis::X => node.scroll_y,
+        };
+
+        if (next_x - node.scroll_x).abs() <= f32::EPSILON
+            && (next_y - node.scroll_y).abs() <= f32::EPSILON
+        {
+            return;
+        }
+        let dx = next_x - node.scroll_x;
+        let dy = next_y - node.scroll_y;
+        node.scroll_x = next_x;
+        node.scroll_y = next_y;
+        let content_w = node.content_w;
+        let content_h = node.content_h;
+        let bounds = node.damage_bounds();
+        let children = node.children.clone();
+
+        for cid in children {
+            self.offset_subtree_rects(cid, -f64::from(dx), -f64::from(dy));
+        }
+        self.damage.mark_rect(bounds);
+        self.events.push(SceneEvent::Scroll {
+            node: scroll_id,
+            x: next_x,
+            y: next_y,
+            view_w,
+            view_h,
+            content_w,
+            content_h,
+        });
+    }
+
+    /// Enqueue an accessibility action event (called after `host-a11y` translates
+    /// an `accesskit::ActionRequest`).
+    pub fn push_a11y_action(&mut self, node: NodeId, payload: String) {
+        if self.is_live_in_tree(node) {
+            self.events.push(SceneEvent::A11yAction { node, payload });
+        }
+    }
+
+    /// Push a `SceneEvent` directly (e.g. synthetic click from accessibility action).
+    pub fn push_event(&mut self, event: SceneEvent) {
+        self.events.push(event);
+    }
+
+    /// Drain all emitted events in order (flushing any coalesced `LatestMove`).
+    pub fn drain_events(&mut self) -> Vec<SceneEvent> {
+        self.flush_pending_move();
+        std::mem::take(&mut self.events)
+    }
+
+    // -------------------------------------------------------------------------
+    // Property Transitions
+    // -------------------------------------------------------------------------
+
+    /// Advance all active property transitions to `now_ms`.
+    ///
+    /// Marks every changed node's bounds in the damage tracker. Returns `true`
+    /// while at least one transition remains in flight (signaling the host to
+    /// schedule another animation tick).
+    pub fn step_transitions(&mut self, now_ms: u64) -> bool {
+        self.now_ms = now_ms;
+        let mut any_active = false;
+        let mut damaged_rects = Vec::new();
+        let mut refresh_text_ids = Vec::new();
+
+        for node in self.nodes.values_mut() {
+            if !node.transitions.has_active() {
+                continue;
+            }
+            let prev_bounds = node.damage_bounds();
+            let had_color = node
+                .transitions
+                .current_value(TransitionProp::Color)
+                .is_some();
+            let (changed, still_active) = node.transitions.step(now_ms);
+            if still_active {
+                any_active = true;
+            }
+            if changed {
+                damaged_rects.push(prev_bounds);
+                damaged_rects.push(node.damage_bounds());
+                if had_color && node.kind == NodeKind::Text {
+                    refresh_text_ids.push(node.id);
+                }
+            }
+        }
+
+        for r in damaged_rects {
+            self.damage.mark_rect(r);
+        }
+        for id in refresh_text_ids {
+            self.refresh_text_caches(id);
+        }
+        any_active
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Helpers
+    // -------------------------------------------------------------------------
+
+    fn flush_pending_move(&mut self) {
+        if let Some(m) = self.pending_move.take()
+            && self.is_live_in_tree(m.node)
+            && self.nodes.get(&m.node).is_some_and(SceneNode::is_enabled)
+        {
+            self.events.push(SceneEvent::PointerMove {
+                node: m.node,
+                x_frac: m.x_frac,
+                y_frac: m.y_frac,
+                x_dip: m.x_dip,
+                y_dip: m.y_dip,
+                button: m.button,
+            });
+        }
+    }
+
+    fn update_hover(&mut self, next: Option<NodeId>) {
+        if self.hovered == next {
+            return;
+        }
+        if let Some(old) = self.hovered {
+            self.events.push(SceneEvent::HoverChange {
+                node: old,
+                hovered: false,
+            });
+        }
+        self.hovered = next;
+        if let Some(new) = next {
+            self.events.push(SceneEvent::HoverChange {
+                node: new,
+                hovered: true,
+            });
+        }
+    }
+
+    fn reconcile_input_state(&mut self) {
+        if let Some(cap) = self.captured
+            && !self.is_capture_eligible(cap)
+        {
+            self.cancel_capture();
+        }
+        if let Some(f) = self.focused {
+            let valid = self.is_live_in_tree(f)
+                && self.nodes.get(&f).is_some_and(SceneNode::is_focus_eligible);
+            if !valid {
+                self.focused = None;
+                self.events.push(SceneEvent::FocusChange {
+                    node: f,
+                    focused: false,
+                });
+            }
+        }
+        if let Some(h) = self.hovered
+            && !self.is_live_in_tree(h)
+        {
+            self.hovered = None;
+            self.events.push(SceneEvent::HoverChange {
+                node: h,
+                hovered: false,
+            });
+        }
+        if let Some(ime) = self.ime_node {
+            let valid = self.is_live_in_tree(ime)
+                && self
+                    .nodes
+                    .get(&ime)
+                    .is_some_and(|n| n.kind == NodeKind::TextEdit && n.is_enabled());
+            if !valid {
+                self.ime_node = None;
+            }
+        }
+    }
+
+    fn is_capture_eligible(&self, id: NodeId) -> bool {
+        self.input_open()
+            && self.is_live_in_tree(id)
+            && self.nodes.get(&id).is_some_and(|n| {
+                n.is_enabled() && n.input_props.capture_pointer == CapturePolicy::OnPress
+            })
+    }
+
+    /// True if `id` is reachable from `self.root` (or IS `self.root`).
+    #[must_use]
+    pub fn is_live_in_tree(&self, id: NodeId) -> bool {
+        let Some(root) = self.root else {
+            return false;
+        };
+        let mut cur = Some(id);
+        let mut depth = 0usize;
+        while let Some(nid) = cur {
+            if nid == root {
+                return self.nodes.contains_key(&root);
+            }
+            depth += 1;
+            if depth > self.nodes.len() {
+                return false;
+            }
+            cur = self.nodes.get(&nid).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    fn is_ancestor_of(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut cur = self.nodes.get(&node).and_then(|n| n.parent);
+        let mut depth = 0usize;
+        while let Some(nid) = cur {
+            if nid == ancestor {
+                return true;
+            }
+            depth += 1;
+            if depth > self.nodes.len() {
+                return false;
+            }
+            cur = self.nodes.get(&nid).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    fn find_ancestor(&self, start: NodeId, pred: impl Fn(&SceneNode) -> bool) -> Option<NodeId> {
+        let mut cur = Some(start);
+        let mut depth = 0usize;
+        while let Some(nid) = cur {
+            let node = self.nodes.get(&nid)?;
+            if pred(node) {
+                return Some(nid);
+            }
+            depth += 1;
+            if depth > self.nodes.len() {
+                return None;
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
+    fn normalized_coords(&self, node_id: NodeId, x_dip: f32, y_dip: f32) -> (f32, f32) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return (0.0, 0.0);
+        };
+        let w = node.abs_rect.width() as f32;
+        let h = node.abs_rect.height() as f32;
+        let xf = if w > 0.0 {
+            ((x_dip - node.abs_rect.x0 as f32) / w).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let yf = if h > 0.0 {
+            ((y_dip - node.abs_rect.y0 as f32) / h).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (xf, yf)
+    }
+
+    fn offset_subtree_rects(&mut self, node_id: NodeId, dx: f64, dy: f64) {
+        let children = {
+            let Some(node) = self.nodes.get_mut(&node_id) else {
+                return;
+            };
+            node.abs_rect = Rect::new(
+                node.abs_rect.x0 + dx,
+                node.abs_rect.y0 + dy,
+                node.abs_rect.x1 + dx,
+                node.abs_rect.y1 + dy,
+            );
+            node.children.clone()
+        };
+        for cid in children {
+            self.offset_subtree_rects(cid, dx, dy);
+        }
+    }
+}
+
+fn unscale_point(pt: Point, rect: Rect, scale: f32) -> Point {
+    if (scale - 1.0).abs() <= f32::EPSILON {
+        return pt;
+    }
+    let cx = (rect.x0 + rect.x1) * 0.5;
+    let cy = (rect.y0 + rect.y1) * 0.5;
+    let inv = 1.0 / f64::from(scale.max(0.001));
+    Point::new(cx + (pt.x - cx) * inv, cy + (pt.y - cy) * inv)
+}
+
+fn point_in_node_bounds(node: &SceneNode, pt: Point) -> bool {
+    let rect = node.abs_rect;
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return false;
+    }
+    if node.kind == NodeKind::Shape && node.shape_props.kind == ShapeKind::Circle {
+        let cx = (rect.x0 + rect.x1) * 0.5;
+        let cy = (rect.y0 + rect.y1) * 0.5;
+        let r = rect.width().min(rect.height()) * 0.5;
+        let dx = pt.x - cx;
+        let dy = pt.y - cy;
+        return dx * dx + dy * dy <= r * r;
+    }
+    let radius = f64::from(node.effective_radius());
+    if radius > 0.0 {
+        let max_r = (rect.width().min(rect.height()) * 0.5).max(0.0);
+        let rr = RoundedRect::from_rect(rect, radius.min(max_r));
+        rr.winding(pt) != 0
+    } else {
+        rect.contains(pt)
+    }
+}
+
+fn measure_text_node(
+    node: &SceneNode,
+    known_dims: Size<Option<f32>>,
+    avail_space: Size<AvailableSpace>,
+    has_fonts: bool,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+) -> Size<f32> {
+    let max_advance = match node.text_props.wrap {
+        TextWrap::Wrap => known_dims.width.or(match avail_space.width {
+            AvailableSpace::Definite(w) => Some(w.max(0.0)),
+            AvailableSpace::MinContent => Some(0.0),
+            AvailableSpace::MaxContent => None,
+        }),
+        TextWrap::Nowrap | TextWrap::Ellipsis => None,
+    };
+
+    let layout = build_parley_text_layout(
+        font_cx,
+        layout_cx,
+        &node.text_content,
+        &node.text_props,
+        node.effective_text_color(),
+        max_advance,
+        1.0,
+    );
+
+    let mut w = layout.width().ceil();
+    let mut h = layout.height().ceil();
+
+    // Deterministic fallback when no fonts are registered in `FontContext`
+    // (e.g. headless pure-crate tests without OS font discovery).
+    if !has_fonts && !node.text_content.is_empty() && (w <= 0.0 || h <= 0.0) {
+        let chars = node.text_content.chars().count() as f32;
+        let est_w = (chars * node.text_props.font_size * 0.55).ceil();
+        let line_h = (node.text_props.font_size * 1.3).ceil();
+        match max_advance {
+            Some(max_w) if max_w > 0.0 && est_w > max_w => {
+                let lines = (est_w / max_w).ceil().max(1.0);
+                w = max_w;
+                h = lines * line_h;
+            }
+            _ => {
+                w = est_w;
+                h = line_h;
+            }
+        }
+    }
+
+    Size {
+        width: known_dims.width.unwrap_or(w),
+        height: known_dims
+            .height
+            .unwrap_or(h.max(node.text_props.font_size)),
+    }
+}
+
+fn measure_text_edit_node(
+    node: &SceneNode,
+    known_dims: Size<Option<f32>>,
+    avail_space: Size<AvailableSpace>,
+) -> Size<f32> {
+    let default_w = match avail_space.width {
+        AvailableSpace::Definite(w) => w.max(0.0),
+        _ => 180.0,
+    };
+    let line_h = (node.text_edit_props.font_size * 1.4).ceil();
+    let pad_v = node.layout_props.pad.top + node.layout_props.pad.bottom;
+    let default_h = if node.text_edit_props.multiline {
+        (line_h * 3.0) + pad_v
+    } else {
+        line_h + pad_v
+    };
+    Size {
+        width: known_dims.width.unwrap_or(default_w),
+        height: known_dims.height.unwrap_or(default_h),
+    }
+}
+
+pub(crate) fn build_parley_text_layout(
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+    text: &str,
+    props: &TextProps,
+    color: Color,
+    max_advance: Option<f32>,
+    scale: f32,
+) -> Layout<ColorBrush> {
+    let stack = resolve_font_stack(&props.font_family, props.font_size);
+    let mut builder = layout_cx.ranged_builder(font_cx, text, scale, true);
+    builder.push_default(StyleProperty::FontFamily(FontFamily::from(stack.as_str())));
+    builder.push_default(StyleProperty::FontSize(props.font_size.max(1.0)));
+    builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+        props.font_weight,
+    ))));
+    builder.push_default(StyleProperty::Brush(ColorBrush(color)));
+    let mut layout = builder.build(text);
+    let alignment = match props.align {
+        TextAlign::Start => Alignment::Start,
+        TextAlign::Center => Alignment::Center,
+        TextAlign::End => Alignment::End,
+    };
+    layout.set_alignment(alignment, AlignmentOptions::default());
+    layout.break_all_lines(max_advance);
+    layout
+}

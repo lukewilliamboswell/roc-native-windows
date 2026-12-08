@@ -1,0 +1,465 @@
+//! Core value types, wire enums, events, and damage tracking for `host-scene`.
+
+use kurbo::Rect;
+use peniko::Color;
+
+/// Stable node identifier within a `Scene`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(pub u64);
+
+impl NodeId {
+    /// Returns the raw numeric identifier.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Minimal Parley brush wrapping `peniko::Color`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorBrush(pub Color);
+
+impl Default for ColorBrush {
+    fn default() -> Self {
+        Self(Color::from_rgba8(255, 255, 255, 255))
+    }
+}
+
+/// Composable UI primitive element kinds matching `platform/Primitive.roc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeKind {
+    /// `prim-box`
+    Box,
+    /// `prim-text`
+    Text,
+    /// `prim-shape`
+    Shape,
+    /// `prim-scroll`
+    Scroll,
+    /// `prim-text-edit`
+    TextEdit,
+}
+
+impl NodeKind {
+    /// Parse a wire element tag name into a `NodeKind`.
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "prim-box" => Some(Self::Box),
+            "prim-text" => Some(Self::Text),
+            "prim-shape" => Some(Self::Shape),
+            "prim-scroll" => Some(Self::Scroll),
+            "prim-text-edit" => Some(Self::TextEdit),
+            _ => None,
+        }
+    }
+
+    /// Return the wire element tag name.
+    #[must_use]
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::Box => "prim-box",
+            Self::Text => "prim-text",
+            Self::Shape => "prim-shape",
+            Self::Scroll => "prim-scroll",
+            Self::TextEdit => "prim-text-edit",
+        }
+    }
+}
+
+/// Mouse/pointer button identifier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerButton {
+    #[default]
+    None,
+    Primary,
+    Secondary,
+    Middle,
+}
+
+/// Keyboard modifier state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+/// Logical key codes handled by `Scene`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    Tab,
+    Enter,
+    Escape,
+    Space,
+    Backspace,
+    Delete,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    ArrowDown,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Character(String),
+    Named(String),
+}
+
+/// Cursor icon hint (`cursor` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CursorKind {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    EwResize,
+    NsResize,
+}
+
+/// Pointer capture policy (`capture-pointer` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CapturePolicy {
+    #[default]
+    None,
+    OnPress,
+}
+
+/// Layout container direction (`layout-dir` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LayoutDir {
+    Row,
+    #[default]
+    Column,
+    Stack,
+}
+
+/// Horizontal alignment for `prim-text` (`text-align` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// Wrapping mode for `prim-text` (`text-wrap` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextWrap {
+    #[default]
+    Wrap,
+    Nowrap,
+    Ellipsis,
+}
+
+/// Vector shape mode for `prim-shape` (`shape-kind` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShapeKind {
+    #[default]
+    Path,
+    Bars,
+    Circle,
+}
+
+/// One normalized bar entry parsed from `shape-bars` (`x,y,w,h,r,#RRGGBBAA`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeBar {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub r: f32,
+    pub color: Color,
+}
+
+/// Scroll axis constraint (`scroll-axis` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollAxis {
+    #[default]
+    Y,
+    X,
+    Both,
+}
+
+/// Input masking mode for `prim-text-edit` (`input-mode` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InputMode {
+    #[default]
+    Plain,
+    Password,
+}
+
+/// Four-sided edge widths in DIPs (`top, right, bottom, left`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EdgeWidths {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl EdgeWidths {
+    /// Uniform edge widths on all four sides.
+    #[must_use]
+    pub const fn uniform(v: f32) -> Self {
+        Self {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
+    }
+
+    /// True when all four sides are zero.
+    #[must_use]
+    pub fn is_zero(self) -> bool {
+        self.top == 0.0 && self.right == 0.0 && self.bottom == 0.0 && self.left == 0.0
+    }
+
+    /// Maximum edge width across all four sides.
+    #[must_use]
+    pub fn max_side(self) -> f32 {
+        self.top.max(self.right).max(self.bottom).max(self.left)
+    }
+
+    /// Linearly interpolate between two `EdgeWidths`.
+    #[must_use]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            top: self.top + (other.top - self.top) * t,
+            right: self.right + (other.right - self.right) * t,
+            bottom: self.bottom + (other.bottom - self.bottom) * t,
+            left: self.left + (other.left - self.left) * t,
+        }
+    }
+}
+
+/// Accessibility role (`a11y-role` wire attr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum A11yRole {
+    Status,
+    Button,
+    Link,
+    Slider,
+    TextInput,
+    Group,
+    Region,
+    Heading,
+    Progress,
+    Disclosure,
+    Generic,
+}
+
+/// Accessibility live-region politeness (`a11y-live` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum A11yLive {
+    #[default]
+    Off,
+    Polite,
+    Assertive,
+}
+
+/// Accessibility checked / toggled state (`a11y-checked` wire attr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum A11yChecked {
+    True,
+    False,
+    Mixed,
+}
+
+/// Supported accessibility action flags (`a11y-actions` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct A11yActions {
+    pub click: bool,
+    pub focus: bool,
+    pub set_value: bool,
+    pub increment: bool,
+    pub decrement: bool,
+}
+
+impl A11yActions {
+    /// True if no explicit actions are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.click && !self.focus && !self.set_value && !self.increment && !self.decrement
+    }
+}
+
+/// Accessibility properties parsed from `a11y-*` wire attributes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct A11yProps {
+    pub id: Option<String>,
+    pub role: Option<A11yRole>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub live: A11yLive,
+    pub disabled: bool,
+    pub expanded: Option<bool>,
+    pub checked: Option<A11yChecked>,
+    pub invalid: bool,
+    pub value_now: Option<f64>,
+    pub value_min: Option<f64>,
+    pub value_max: Option<f64>,
+    pub value_step: Option<f64>,
+    pub value_text: Option<String>,
+    pub labelled_by: Option<String>,
+    pub described_by: Option<String>,
+    pub actions: A11yActions,
+}
+
+/// Events emitted by `Scene` back to the host / Roc application.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneEvent {
+    Click {
+        node: NodeId,
+    },
+    PointerDown {
+        node: NodeId,
+        x_frac: f32,
+        y_frac: f32,
+        x_dip: f32,
+        y_dip: f32,
+        button: PointerButton,
+    },
+    PointerMove {
+        node: NodeId,
+        x_frac: f32,
+        y_frac: f32,
+        x_dip: f32,
+        y_dip: f32,
+        button: PointerButton,
+    },
+    PointerUp {
+        node: NodeId,
+        x_frac: f32,
+        y_frac: f32,
+        x_dip: f32,
+        y_dip: f32,
+        button: PointerButton,
+    },
+    PointerCancel {
+        node: NodeId,
+    },
+    HoverChange {
+        node: NodeId,
+        hovered: bool,
+    },
+    FocusChange {
+        node: NodeId,
+        focused: bool,
+    },
+    KeyDown {
+        node: NodeId,
+        key: Key,
+        mods: Modifiers,
+    },
+    TextInput {
+        node: NodeId,
+        text: String,
+    },
+    Scroll {
+        node: NodeId,
+        x: f32,
+        y: f32,
+        view_w: f32,
+        view_h: f32,
+        content_w: f32,
+        content_h: f32,
+    },
+    A11yAction {
+        node: NodeId,
+        payload: String,
+    },
+}
+
+/// Tracks dirty screen regions (in logical DIPs) since the last rasterization.
+#[derive(Clone, Debug, Default)]
+pub struct DamageTracker {
+    full: bool,
+    rects: Vec<Rect>,
+}
+
+impl DamageTracker {
+    /// Maximum number of individual rects before coalescing into their union.
+    const MAX_RECTS: usize = 16;
+
+    /// Mark the entire viewport as damaged.
+    pub fn mark_full(&mut self) {
+        self.full = true;
+        self.rects.clear();
+    }
+
+    /// Mark a single rectangle as damaged (ignoring empty or non-finite rects).
+    pub fn mark_rect(&mut self, rect: Rect) {
+        if self.full {
+            return;
+        }
+        if !rect.x0.is_finite()
+            || !rect.y0.is_finite()
+            || !rect.x1.is_finite()
+            || !rect.y1.is_finite()
+            || rect.width() <= 0.0
+            || rect.height() <= 0.0
+        {
+            return;
+        }
+        // Merge with an overlapping or touching rect if one exists.
+        for existing in &mut self.rects {
+            if rects_overlap_or_touch(*existing, rect) {
+                *existing = existing.union(rect);
+                return;
+            }
+        }
+        self.rects.push(rect);
+        if self.rects.len() > Self::MAX_RECTS
+            && let Some(union) = self.rects.iter().copied().reduce(|a, b| a.union(b))
+        {
+            self.rects.clear();
+            self.rects.push(union);
+        }
+    }
+
+    /// True if any damage has been recorded.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.full || !self.rects.is_empty()
+    }
+
+    /// True if a full-viewport redraw is required.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Return the current dirty rectangles (empty when `is_full()` or clean).
+    #[must_use]
+    pub fn rects(&self) -> &[Rect] {
+        &self.rects
+    }
+
+    /// Return the bounding union of all damaged rects, or `viewport` if full damage.
+    #[must_use]
+    pub fn bounds(&self, viewport: Rect) -> Option<Rect> {
+        if self.full {
+            Some(viewport)
+        } else {
+            self.rects
+                .iter()
+                .copied()
+                .reduce(|a, b| a.union(b))
+                .map(|r| r.intersect(viewport))
+                .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+        }
+    }
+
+    /// Clear all recorded damage after rendering.
+    pub fn clear(&mut self) {
+        self.full = false;
+        self.rects.clear();
+    }
+}
+
+fn rects_overlap_or_touch(a: Rect, b: Rect) -> bool {
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
