@@ -19,13 +19,13 @@
 //! Nothing owned lives on the fiber across a park: output is kept in the
 //! slot's state until the answer's list is reserved (Rule R3).
 
+use super::launch;
 use super::process::{self, Child, KILLED_EXIT_CODE};
 use super::{
     Admitted, BATCH_FILE, CLOSED, Detail, FILE_ARGUMENT, Failure, INVALID_ARGUMENT,
     INVALID_PROGRAM, INVALID_SETTING, NOT_FOUND, TOO_LARGE, UNAVAILABLE, WRONG_CONTEXT, too_many,
 };
-use crate::effects::waits;
-use crate::effects::workers::with_job_run;
+use crate::effects::{preempt, waits};
 use host_cmd::request::{Arg, Program, Request};
 use host_cmd::{Consumer, ProgramRefusal, Stream};
 use host_net::io::IoFailure;
@@ -76,9 +76,7 @@ fn sim_failure(failure: SimFailure) -> Failure {
 fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
     let program = match &request.program {
         Program::Named(name) => {
-            if name.is_empty() || name.contains('\0') {
-                return Err(INVALID_PROGRAM.into());
-            }
+            launch::check_named_program(name)?;
             SimProgram::Named(name.clone())
         }
         Program::Asset(alias) => {
@@ -98,12 +96,17 @@ fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
                 }
                 SimArg::Asset(alias.clone())
             }
-            Arg::File { token, .. } => {
-                let name = arg
-                    .is_whole_file()
-                    .then(|| with_job_run(|run| run.file_path(*token)))
-                    .flatten()
-                    .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+            Arg::File {
+                token,
+                start,
+                len,
+                size,
+            } => {
+                let path = launch::resolve_whole_file(*token, *start, *len, *size, index)?;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
                     .ok_or(Failure {
                         code: FILE_ARGUMENT,
                         detail: Detail::U32(index as u32),
@@ -130,11 +133,8 @@ fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
             detail: Detail::U32(index as u32),
         });
     }
-    let bad_cwd = request
-        .cwd
-        .as_deref()
-        .is_some_and(|dir| dir.is_empty() || dir.contains('\0'));
-    if bad_cwd || host_cmd::env::block(&[], &request.env).is_err() {
+    launch::validate_cwd(request.cwd.as_deref())?;
+    if host_cmd::env::block(&[], &request.env).is_err() {
         return Err(INVALID_SETTING.into());
     }
     Ok((program, args))
@@ -156,6 +156,9 @@ pub(super) fn launch(
     consumer: Consumer,
 ) -> Result<Child, Failure> {
     let (program, args) = check(request)?;
+    // Request validation passed; mark this attempt non-re-runnable before
+    // launching the simulated child (D7).
+    preempt::mark_active_run();
     let now = super::simulation_now();
     let launched = super::with_spec_io(|io| {
         io.programs.launch(
@@ -179,7 +182,7 @@ pub(super) fn launch(
             }),
         }))),
         Err(LaunchFailure::NotFound) => Err(NOT_FOUND.into()),
-        Err(LaunchFailure::TooMany) => Err(too_many()),
+        Err(LaunchFailure::TooMany) => Err(too_many(process::APP_CAP)),
         Err(LaunchFailure::Unavailable(code)) => Err(Failure {
             code: UNAVAILABLE,
             detail: Detail::U32(code),
@@ -303,12 +306,25 @@ pub(super) fn read(
     }
 }
 
-/// `Process.write!`. The simulator takes input at once and never answers
-/// `Pending` to a write, so `bytes` is never held across a park.
-pub(super) fn write(token: u64, bytes: &[u8]) -> Result<(), Failure> {
-    match settle(token, |state, now| state.process.write(bytes, now))? {
-        Settled::Ready(()) | Settled::End => Ok(()),
-        Settled::Failed(failure) => Err(failure),
+/// `Process.write!`. Drops `bytes` before any park so nothing owned lives on
+/// the fiber stack across `wait_park` (Rule R2).
+pub(super) fn write(token: u64, bytes: Vec<u8>) -> Result<(), Failure> {
+    let answer = {
+        let now = super::simulation_now();
+        let sim = lookup(token)?;
+        let mut state = sim.lock();
+        state.process.write(&bytes, now)
+    };
+    drop(bytes);
+    match answer {
+        ProcAnswer::Ready(()) | ProcAnswer::End => Ok(()),
+        ProcAnswer::Pending(until) => park(until),
+        ProcAnswer::TooLarge { limit } => Err(Failure {
+            code: TOO_LARGE,
+            detail: Detail::U64(limit as u64),
+        }),
+        ProcAnswer::Failed(failure) => Err(io_failure(failure)),
+        ProcAnswer::Mismatch(mismatch) => Err(sim_failure(SimFailure::Mismatch(mismatch))),
     }
 }
 

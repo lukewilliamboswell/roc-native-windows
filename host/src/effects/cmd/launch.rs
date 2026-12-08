@@ -29,25 +29,32 @@ use super::{
     BATCH_FILE, FILE_ARGUMENT, INVALID_ARGUMENT, INVALID_PROGRAM, INVALID_SETTING, NOT_FOUND,
     UNAVAILABLE,
 };
+use crate::effects::preempt;
 use crate::effects::reactor::reactor;
 use crate::effects::workers::with_job_run;
 use host_cmd::request::{Arg, Program, Request};
 use host_cmd::{Consumer, LaunchError, Pipes, ProgramRefusal, QuoteError, StderrTarget};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE,
+    ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
     HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid, GetTokenInformation,
+    InitializeAcl, InitializeSecurityDescriptor, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    SetSecurityDescriptorDacl, TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY,
+    TOKEN_USER, TokenAppContainerSid, TokenRestrictedSids, TokenUser,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+    CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    PIPE_ACCESS_OUTBOUND,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -56,11 +63,12 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
 };
 
 /// A pipe's buffer in the kernel, each way.
@@ -157,14 +165,57 @@ pub(super) fn asset_relative(alias: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Validate a `Program::Named` string before filesystem lookup or fixture
+/// lookup: empty names, NUL bytes, and `"` cannot name a file Windows runs.
+pub(super) fn check_named_program(name: &str) -> Result<(), u8> {
+    if name.is_empty() || name.contains(['\0', '"']) {
+        return Err(INVALID_PROGRAM);
+    }
+    Ok(())
+}
+
+pub(super) fn check_whole_file_bounds(
+    actual_size: u64,
+    start: u64,
+    len: u64,
+    wire_size: u64,
+) -> bool {
+    start == 0 && len == actual_size && wire_size == actual_size
+}
+
+/// Resolve an `Arg::File` to its host path, checking that the argument names
+/// the whole file against the host's authoritative `entry.size` in `JobRun`
+/// rather than trusting the wire-encoded size alone.
+pub(super) fn resolve_whole_file(
+    token: u64,
+    start: u64,
+    len: u64,
+    size: u64,
+    index: usize,
+) -> Result<PathBuf, Refused> {
+    with_job_run(|run| run.file_path_and_size(token))
+        .filter(|(_, actual_size)| check_whole_file_bounds(*actual_size, start, len, size))
+        .map(|(path, _)| path)
+        .ok_or(Refused {
+            code: FILE_ARGUMENT,
+            detail: Some(index as u32),
+        })
+}
+
+/// Validate `cwd` and `env` settings shared by real and simulated launches.
+pub(super) fn validate_cwd(cwd: Option<&str>) -> Result<(), Refused> {
+    if cwd.is_some_and(|dir| dir.is_empty() || dir.contains('\0')) {
+        return Err(INVALID_SETTING.into());
+    }
+    Ok(())
+}
+
 /// The file `CreateProcessW` will run, as a full path.
 fn resolve_program(program: &Program) -> Result<PathBuf, u8> {
     let found = match program {
         Program::Asset(alias) => asset_path(alias).filter(|p| p.is_file()),
         Program::Named(name) => {
-            if name.is_empty() || name.contains('\0') {
-                return Err(INVALID_PROGRAM);
-            }
+            check_named_program(name)?;
             let name = host_cmd::search_name(name);
             if name.contains(['\\', '/', ':']) {
                 Some(PathBuf::from(name)).filter(|p| p.is_file())
@@ -195,11 +246,14 @@ fn resolve_args(args: &[Arg]) -> Result<Vec<String>, Refused> {
                 .filter(|p| p.exists())
                 .and_then(|p| p.to_str().map(str::to_owned))
                 .ok_or(Refused::from(NOT_FOUND))?,
-            Arg::File { token, .. } => arg
-                .is_whole_file()
-                .then(|| with_job_run(|run| run.file_path(*token)))
-                .flatten()
-                .and_then(|p| p.to_str().map(str::to_owned))
+            Arg::File {
+                token,
+                start,
+                len,
+                size,
+            } => resolve_whole_file(*token, *start, *len, *size, index)?
+                .to_str()
+                .map(str::to_owned)
                 .ok_or(Refused {
                     code: FILE_ARGUMENT,
                     detail: Some(index as u32),
@@ -210,6 +264,7 @@ fn resolve_args(args: &[Arg]) -> Result<Vec<String>, Refused> {
 }
 
 /// A launch refusal's code and the index it names, if any.
+#[derive(Debug)]
 pub(crate) struct Refused {
     pub(crate) code: u8,
     pub(crate) detail: Option<u32>,
@@ -262,16 +317,15 @@ fn start(request: Request, consumer: Consumer) -> Result<Launched, Refused> {
                 .map_err(|_| Refused::from(INVALID_SETTING))?,
         )
     };
-    let cwd = match &request.cwd {
-        Some(dir) if dir.contains('\0') || dir.is_empty() => {
-            return Err(INVALID_SETTING.into());
-        }
-        Some(dir) => Some(wide(OsStr::new(dir))),
-        None => None,
-    };
+    validate_cwd(request.cwd.as_deref())?;
+    let cwd = request.cwd.as_deref().map(|dir| wide(OsStr::new(dir)));
     let application = wide(OsStr::new(&program));
     let stderr = request.stderr;
     drop(request);
+
+    // Request validation passed; we are about to allocate OS objects and start
+    // an external process, so mark this attempt non-re-runnable (D7).
+    preempt::mark_active_run();
 
     let app_job = APP_JOB.as_ref().map_err(|&error| Refused {
         code: UNAVAILABLE,
@@ -456,6 +510,128 @@ fn open_client(name: &OsStr, access: u32) -> Result<OwnedHandle, u32> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+/// A self-contained Win32 `SECURITY_DESCRIPTOR` whose DACL grants access only
+/// to the current process's user SID.
+struct UserOnlySd {
+    sd: Box<SECURITY_DESCRIPTOR>,
+    /// Backing storage referenced by `sd`'s DACL pointer; never moved or mutated.
+    _acl: Box<[u32]>,
+}
+
+// SAFETY: Immutable after construction; Win32 reads the security descriptor
+// concurrently across threads.
+unsafe impl Send for UserOnlySd {}
+// SAFETY: as above.
+unsafe impl Sync for UserOnlySd {}
+
+fn query_token_info(
+    token: HANDLE,
+    class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+) -> Result<Vec<usize>, u32> {
+    let mut needed = 0u32;
+    // SAFETY: Querying required buffer size for `class`.
+    unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return Err(last_error());
+    }
+    let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: `buf` is pointer-aligned and at least `needed` bytes.
+    let ok =
+        unsafe { GetTokenInformation(token, class, buf.as_mut_ptr().cast(), needed, &mut needed) };
+    if ok == 0 { Err(last_error()) } else { Ok(buf) }
+}
+
+impl UserOnlySd {
+    fn current_user() -> Result<Self, u32> {
+        let mut raw_token: HANDLE = null_mut();
+        // SAFETY: Queries the current process token for `TokenUser` (and any
+        // restricted / AppContainer SIDs on a sandboxed process token).
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+            return Err(last_error());
+        }
+        // SAFETY: Fresh handle owned by us; closed on drop.
+        let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+
+        let user_buf = query_token_info(token.as_raw_handle(), TokenUser)?;
+        // SAFETY: `GetTokenInformation(TokenUser)` populated a valid `TOKEN_USER`.
+        let user_sid = unsafe { (*(user_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        if user_sid.is_null() {
+            return Err(ERROR_GEN_FAILURE);
+        }
+
+        let mut sids: Vec<PSID> = vec![user_sid];
+        // Under a restricted token or AppContainer, `SeAccessCheck` requires an
+        // ACE matching the token's own restricted / AppContainer SIDs in
+        // addition to `TokenUser`. On a normal user process neither is present,
+        // leaving only the single `TokenUser` ACE.
+        let restricted_buf = query_token_info(token.as_raw_handle(), TokenRestrictedSids).ok();
+        if let Some(buf) = &restricted_buf {
+            // SAFETY: `GetTokenInformation(TokenRestrictedSids)` populated `TOKEN_GROUPS`.
+            let groups = unsafe { &*(buf.as_ptr().cast::<TOKEN_GROUPS>()) };
+            let count = groups.GroupCount as usize;
+            // SAFETY: `Groups` holds `count` contiguous `SID_AND_ATTRIBUTES` entries.
+            let entries = unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), count) };
+            for entry in entries {
+                if !entry.Sid.is_null() {
+                    sids.push(entry.Sid);
+                }
+            }
+        }
+        let appcontainer_buf = query_token_info(token.as_raw_handle(), TokenAppContainerSid).ok();
+        if let Some(buf) = &appcontainer_buf {
+            // SAFETY: `GetTokenInformation(TokenAppContainerSid)` populated `TOKEN_APPCONTAINER_INFORMATION`.
+            let info = unsafe { &*(buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()) };
+            if !info.TokenAppContainer.is_null() {
+                sids.push(info.TokenAppContainer);
+            }
+        }
+
+        let ace_overhead = size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>();
+        let mut acl_bytes = size_of::<ACL>();
+        for &sid in &sids {
+            // SAFETY: Each `sid` came from `GetTokenInformation` and stays alive
+            // in `user_buf` / `restricted_buf` / `appcontainer_buf`.
+            acl_bytes += ace_overhead + unsafe { GetLengthSid(sid) } as usize;
+        }
+        acl_bytes = (acl_bytes + 3) & !3;
+        let mut acl = vec![0u32; acl_bytes / size_of::<u32>()].into_boxed_slice();
+        let acl_ptr: *mut ACL = acl.as_mut_ptr().cast();
+        // SAFETY: `acl` is DWORD-aligned and `acl_bytes` bytes long.
+        if unsafe { InitializeAcl(acl_ptr, acl_bytes as u32, ACL_REVISION) } == 0 {
+            return Err(last_error());
+        }
+        for &sid in &sids {
+            // SAFETY: `acl_ptr` is initialized and sized for all ACEs in `sids`.
+            // Use concrete `FILE_ALL_ACCESS` (not `GENERIC_ALL`): explicit ACEs on
+            // a named pipe's security descriptor are checked directly against
+            // file-specific access masks (`FILE_READ_DATA`, `FILE_WRITE_DATA`, etc.).
+            if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sid) } == 0 {
+                return Err(last_error());
+            }
+        }
+        let mut sd = Box::new(SECURITY_DESCRIPTOR::default());
+        let sd_ptr: *mut c_void = (&raw mut *sd).cast();
+        // SAFETY: Initializing our owned `SECURITY_DESCRIPTOR`.
+        if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+            return Err(last_error());
+        }
+        // SAFETY: `acl` lives inside `UserOnlySd` on the heap for as long as `sd`.
+        if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) } == 0 {
+            return Err(last_error());
+        }
+        Ok(UserOnlySd { sd, _acl: acl })
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        (&raw const *self.sd).cast_mut().cast()
+    }
+}
+
+static PIPE_SD: LazyLock<Result<UserOnlySd, u32>> = LazyLock::new(UserOnlySd::current_user);
+
+/// Maximum attempts to generate a non-colliding CSPRNG pipe name.
+const PIPE_NAME_ATTEMPTS: usize = 8;
+
 /// One pipe between the host and a child: our end overlapped, the
 /// child's synchronous.
 struct Pipe {
@@ -463,7 +639,17 @@ struct Pipe {
     child: OwnedHandle,
 }
 
-static PIPE_SERIAL: AtomicU64 = AtomicU64::new(0);
+fn random_pipe_name() -> Result<String, u32> {
+    let mut entropy = [0u8; 16];
+    if !crate::win32::crypto::random(&mut entropy) {
+        return Err(ERROR_GEN_FAILURE);
+    }
+    Ok(format!(
+        r"\\.\pipe\roc-cmd-{}-{:032x}",
+        std::process::id(),
+        u128::from_ne_bytes(entropy)
+    ))
+}
 
 impl Pipe {
     /// The child writes, we read.
@@ -477,33 +663,55 @@ impl Pipe {
     }
 
     fn new(direction: u32, child_access: u32) -> Result<Self, u32> {
-        let name = format!(
-            r"\\.\pipe\roc-cmd-{}-{}",
-            std::process::id(),
-            PIPE_SERIAL.fetch_add(1, Ordering::Relaxed)
-        );
-        let wide_name = wide(OsStr::new(&name));
-        // SAFETY: A NUL-terminated name. One instance, created first by us
-        // (`FILE_FLAG_FIRST_PIPE_INSTANCE`), local clients only.
-        let ours = unsafe {
-            CreateNamedPipeW(
-                wide_name.as_ptr(),
-                direction | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                PIPE_BUFFER,
-                PIPE_BUFFER,
-                0,
-                null(),
-            )
+        Self::new_with_names(direction, child_access, random_pipe_name)
+    }
+
+    fn new_with_names(
+        direction: u32,
+        child_access: u32,
+        mut next_name: impl FnMut() -> Result<String, u32>,
+    ) -> Result<Self, u32> {
+        let sd = PIPE_SD.as_ref().map_err(|&error| error)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.as_ptr(),
+            bInheritHandle: 0,
         };
-        if ours == INVALID_HANDLE_VALUE {
-            return Err(last_error());
+        for attempt in 0..PIPE_NAME_ATTEMPTS {
+            let name = next_name()?;
+            let wide_name = wide(OsStr::new(&name));
+            // SAFETY: A NUL-terminated name and valid `SECURITY_ATTRIBUTES`
+            // restricting access to the current user SID. One instance, created
+            // first by us (`FILE_FLAG_FIRST_PIPE_INSTANCE`), local clients only.
+            let ours = unsafe {
+                CreateNamedPipeW(
+                    wide_name.as_ptr(),
+                    direction | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    PIPE_BUFFER,
+                    PIPE_BUFFER,
+                    0,
+                    &sa,
+                )
+            };
+            if ours == INVALID_HANDLE_VALUE {
+                let error = last_error();
+                if matches!(
+                    error,
+                    ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY | ERROR_ALREADY_EXISTS
+                ) && attempt + 1 < PIPE_NAME_ATTEMPTS
+                {
+                    continue;
+                }
+                return Err(error);
+            }
+            // SAFETY: A fresh handle we own.
+            let ours = unsafe { OwnedHandle::from_raw_handle(ours) };
+            let child = open_client(OsStr::new(&name), child_access)?;
+            return Ok(Pipe { ours, child });
         }
-        // SAFETY: A fresh handle we own.
-        let ours = unsafe { OwnedHandle::from_raw_handle(ours) };
-        let child = open_client(OsStr::new(&name), child_access)?;
-        Ok(Pipe { ours, child })
+        Err(ERROR_ACCESS_DENIED)
     }
 }
 
@@ -555,5 +763,97 @@ impl Drop for Attributes {
     fn drop(&mut self) {
         // SAFETY: The list was initialised by `new`.
         unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, IsValidSecurityDescriptor};
+
+    #[test]
+    fn pipe_security_descriptor_is_valid_with_explicit_dacl() {
+        let sd = UserOnlySd::current_user().expect("build current-user SD");
+        // SAFETY: `sd.as_ptr()` is a valid initialized `SECURITY_DESCRIPTOR`.
+        assert_ne!(unsafe { IsValidSecurityDescriptor(sd.as_ptr()) }, 0);
+        let mut present = 0i32;
+        let mut dacl: *mut ACL = null_mut();
+        let mut defaulted = 1i32;
+        // SAFETY: Inspecting our own security descriptor's DACL.
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut dacl, &mut defaulted)
+        };
+        assert_ne!(ok, 0);
+        assert_ne!(present, 0, "DACL must be present");
+        assert!(
+            !dacl.is_null(),
+            "DACL must be non-null (not Everyone full access)"
+        );
+        assert_eq!(defaulted, 0, "DACL must be explicitly set");
+        // SAFETY: `dacl` points to our valid ACL.
+        let ace_count = unsafe { (*dacl).AceCount };
+        assert!(
+            ace_count >= 1,
+            "DACL must grant access to at least current user SID"
+        );
+    }
+
+    #[test]
+    fn random_pipe_names_have_128_bit_hex_suffix_and_retry_on_collision() {
+        let a = random_pipe_name().unwrap();
+        let b = random_pipe_name().unwrap();
+        assert_ne!(a, b);
+        let suffix = a.rsplit('-').next().unwrap();
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix.bytes().all(|c| c.is_ascii_hexdigit()));
+
+        // Squat on one pipe name, then verify `Pipe::new_with_names` retries
+        // on `ERROR_ACCESS_DENIED` and succeeds with the next random name.
+        let squatted = random_pipe_name().unwrap();
+        let squatted_wide = wide(OsStr::new(&squatted));
+        // SAFETY: Opening a temporary named pipe instance to force collision.
+        let holder = unsafe {
+            CreateNamedPipeW(
+                squatted_wide.as_ptr(),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                PIPE_BUFFER,
+                PIPE_BUFFER,
+                0,
+                null(),
+            )
+        };
+        assert_ne!(holder, INVALID_HANDLE_VALUE);
+        // SAFETY: Owned handle closed on drop.
+        let _holder = unsafe { OwnedHandle::from_raw_handle(holder) };
+
+        let mut calls = 0usize;
+        let pipe = Pipe::new_with_names(PIPE_ACCESS_INBOUND, GENERIC_WRITE, || {
+            calls += 1;
+            if calls == 1 {
+                Ok(squatted.clone())
+            } else {
+                random_pipe_name()
+            }
+        });
+        assert!(
+            pipe.is_ok(),
+            "pipe creation should retry past collision: {:?}",
+            pipe.err()
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn whole_file_bounds_require_authoritative_size_match() {
+        // Spoofed wire size (5 == 5) on a 10-byte file must be rejected.
+        assert!(!check_whole_file_bounds(10, 0, 5, 5));
+        // Slice of a 10-byte file must be rejected.
+        assert!(!check_whole_file_bounds(10, 1, 9, 10));
+        // Wire size mismatch must be rejected.
+        assert!(!check_whole_file_bounds(10, 0, 10, 5));
+        // Exact whole file matching authoritative entry.size succeeds.
+        assert!(check_whole_file_bounds(10, 0, 10, 10));
     }
 }

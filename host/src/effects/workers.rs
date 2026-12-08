@@ -485,6 +485,15 @@ impl JobRun {
         }
     }
 
+    /// The path and authoritative byte size of a file this attempt holds, for
+    /// `Cmd.arg_file`'s whole-file check.
+    pub(super) fn file_path_and_size(&self, token: u64) -> Option<(std::path::PathBuf, u64)> {
+        match self.handles.get(&token) {
+            Some(Resource::File(entry)) => entry.path.clone().map(|path| (path, entry.size)),
+            _ => None,
+        }
+    }
+
     /// Whether `owner` may use a handle of this attempt: its own, or its
     /// request's.
     pub(super) fn may_use(&self, token: u64, owner: Owner) -> bool {
@@ -496,7 +505,7 @@ impl JobRun {
     /// and files of the handles that retired. Called as each hosted effect
     /// returns: Roc may free a box just before the effect that makes the
     /// handle's last use, so not before it.
-    fn publish(&mut self) {
+    pub(super) fn publish(&mut self) {
         if self.ledger.publish() == 0 {
             return;
         }

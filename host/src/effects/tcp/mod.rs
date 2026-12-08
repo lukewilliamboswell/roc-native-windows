@@ -26,11 +26,12 @@ mod socket;
 mod tests;
 
 use super::preempt::{self, StopCause};
+use super::waits;
 use super::workers::job_effect;
 use crate::abi::{RocBox, RocList, try_box_worker_handle};
 use crate::net::tls::{RootsError, TrustAnchors};
 use crate::observe::EffectEvent;
-use conn::{Failure, Opening, ReadKind};
+use conn::{Failure, MintError, Opening, ReadKind};
 use host_net::budget::IoTimeout;
 use host_net::io::IoFailure;
 use host_net::tls::TlsFailure;
@@ -295,15 +296,26 @@ enum Admission {
     },
 }
 
+enum AdmitError {
+    Failed(Failure),
+    WaitSlot(host_handles::slot::Owner),
+}
+
+impl From<Failure> for AdmitError {
+    fn from(failure: Failure) -> Self {
+        AdmitError::Failed(failure)
+    }
+}
+
 /// Decode, check the context and the policy, then take a slot: a real
 /// connection's, or in a spec that simulates TCP, the simulation's.
-fn admit(request: &[u8]) -> Result<Admission, Failure> {
+fn admit(request: &[u8]) -> Result<Admission, AdmitError> {
     context()?;
     let request = decode(request).ok_or(Failure::ConnectUnavailable(conn_invalid()))?;
     let target = Target::parse(request.host, request.port).ok_or(Failure::NotPermitted)?;
     let policy = policy().ok_or(Failure::NotPermitted)?;
     if !policy.admits(&target) {
-        return Err(Failure::NotPermitted);
+        return Err(AdmitError::Failed(Failure::NotPermitted));
     }
     let text = target.host.text();
     let admitted = Admitted { target, text };
@@ -340,12 +352,23 @@ fn admit(request: &[u8]) -> Result<Admission, Failure> {
         record,
     };
     if simulate {
+        if let Err(err) = conn::check_slot_room() {
+            return Err(match err {
+                MintError::Pending(owner) => AdmitError::WaitSlot(owner),
+                MintError::Full(limit) => {
+                    AdmitError::Failed(Failure::TooManyConnections(u64::from(limit)))
+                }
+            });
+        }
         return Ok(Admission::Simulated {
             decided: simulated::open(&admitted, &opening),
             connect_timeout_ms: opening.connect_timeout_ms,
         });
     }
-    let token = conn::mint(&opening, None)?;
+    let token = conn::mint(&opening, None).map_err(|err| match err {
+        MintError::Pending(owner) => AdmitError::WaitSlot(owner),
+        MintError::Full(limit) => AdmitError::Failed(Failure::TooManyConnections(u64::from(limit))),
+    })?;
     Ok(Admission::Real {
         token: token.0,
         tls: opening.tls,
@@ -360,7 +383,18 @@ const fn conn_invalid() -> u32 {
 }
 
 fn connect(request: &[u8]) -> Result<u64, Failure> {
-    let (token, tls, port, timeout) = match admit(request)? {
+    let admission = loop {
+        match admit(request) {
+            Ok(admission) => break admission,
+            Err(AdmitError::Failed(failure)) => return Err(failure),
+            Err(AdmitError::WaitSlot(owner)) => {
+                // All owned values from `admit` were dropped before parking (Rule R2).
+                waits::wait_for_slot(conn::KIND, || !conn::TABLE.has_room(owner, 1))
+                    .map_err(|_| Failure::WrongContext)?;
+            }
+        }
+    };
+    let (token, tls, port, timeout) = match admission {
         Admission::Real {
             token,
             tls,

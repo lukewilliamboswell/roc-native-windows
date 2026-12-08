@@ -1224,3 +1224,46 @@ fn the_recorder_writes_a_real_connection_that_replays() {
     assert!(replay.lock().unwrap().network.unused().is_empty());
     wait_for_no_connections();
 }
+
+/// At `PER_OWNER_CAP` with a dropped connection box waiting to be published,
+/// `connect!` publishes drops and waits via `waits::wait_for_slot` (H7).
+#[test]
+fn connect_publishes_drops_and_waits_for_reaper_at_per_owner_cap() {
+    let _serial = serial();
+    grant_loopback(SIMULATED);
+    let mut fixture = String::from("roc-spec-io 1 tcp\n");
+    for _ in 0..=conn::PER_OWNER_CAP {
+        fixture.push_str("connection\n");
+    }
+    let mut io = crate::spec::io::SpecIo::default();
+    io.setup(
+        "setup-tcp-fixture",
+        &["127.0.0.1", &SIMULATED.to_string(), "cap.tcp"],
+        |_| Ok(fixture.clone()),
+    )
+    .unwrap();
+    let io = Arc::new(Mutex::new(io));
+    let ok = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&ok);
+    let jobs = Jobs::new(1);
+    let handle = jobs.run_simulated(JobRun::new(), &io, move || {
+        let mut boxes = Vec::with_capacity(conn::PER_OWNER_CAP as usize);
+        for _ in 0..conn::PER_OWNER_CAP {
+            let token = connect(false, "127.0.0.1", SIMULATED, None).expect("connected");
+            boxes.push(roc_tcp_box(token));
+        }
+        // Mark one box dropped (as `roc_dealloc` does): unpublished until the next connect.
+        let dropped = boxes.pop().unwrap();
+        // SAFETY: `dropped` is a live `Box(U64)` slot from `roc_tcp_box`.
+        let dropped_token = host_handles::token::Token(unsafe { *dropped.cast::<u64>() });
+        super::super::handles::heap()
+            .drop_box(dropped_token.kind(), dropped_token.index())
+            .expect("mark box dropped");
+        // Opening one more must publish the drop and wait for the reaper (H7).
+        let replacement = connect(false, "127.0.0.1", SIMULATED, None);
+        flag.store(replacement.is_ok(), Ordering::Release);
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert!(ok.load(Ordering::Acquire));
+    wait_for_no_connections();
+}

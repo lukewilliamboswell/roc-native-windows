@@ -25,16 +25,15 @@ use super::launch::Launched;
 use super::simulated::Sim;
 use super::{CLOSED, UNAVAILABLE, WRONG_CONTEXT};
 use crate::effects::handles::{heap, memory};
-use crate::effects::preempt::{self, GateHook};
-use crate::effects::reactor::{IoOp, IoTarget, reactor};
+use crate::effects::preempt;
+use crate::effects::reactor::{IoOp, IoTarget, Waiter, reactor};
 use crate::effects::workers::with_job_run;
 use crate::spec::io::RunLog;
 use host_cmd::{Pipes, Stream, Taken};
 use host_handles::slot::{Destroy, KindSpec, Sharing};
 use host_handles::table::KindTable;
 use host_handles::token::{Kind, Token};
-use host_reactor::latch::{Fire, Latch};
-use host_reactor::wait::{FireCause, WakeCause};
+use host_reactor::wait::WakeCause;
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::null_mut;
@@ -51,7 +50,7 @@ use windows_sys::Win32::System::Threading::{
     SetThreadpoolWait,
 };
 
-/// The process kind (P's range, `docs/internal/allocations.adoc`).
+/// The process kind (kind 40).
 pub(crate) const KIND: Kind = Kind(40);
 /// Live processes the app may hold at once, process-wide. Past it,
 /// `spawn!` and `output!` answer `TooManyProcesses`.
@@ -99,6 +98,14 @@ pub(crate) enum Child {
     Simulated(Arc<Sim>),
 }
 
+/// Which side owns a process slot, without holding any `Arc` on the fiber stack
+/// across a park (Rule R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildKind {
+    Real,
+    Simulated,
+}
+
 impl Process {
     pub(crate) fn empty() -> Self {
         Process { child: None }
@@ -112,24 +119,6 @@ impl Destroy for Process {
             Some(Child::Real(shared)) => shared.terminate(),
             Some(Child::Simulated(sim)) => sim.kill(),
             None => {}
-        }
-    }
-}
-
-/// A job parked on a process, with what wakes it.
-struct Waiter {
-    latch: Arc<Latch>,
-    seq: u32,
-    job_id: u64,
-    sink: Arc<dyn GateHook>,
-}
-
-impl Waiter {
-    fn wake(self) {
-        if let Fire::Delivered { was_parked: true } =
-            self.latch.fire(self.seq, FireCause::Wake(WakeCause::Ready))
-        {
-            self.sink.woken(self.job_id);
         }
     }
 }
@@ -443,9 +432,30 @@ impl IoTarget for Shared {
         let waiter = state.waiter.take();
         drop(state);
         if let Some(waiter) = waiter {
-            waiter.wake();
+            waiter.fire(WakeCause::Ready);
         }
     }
+}
+
+/// Whether `token` names a real or simulated child held by the running job,
+/// without returning any owned `Arc` that could live across a park (Rule R2).
+pub(crate) fn child_kind(token: u64) -> Result<ChildKind, u8> {
+    let token = Token(token);
+    if token.kind() != KIND {
+        return Err(CLOSED);
+    }
+    with_job_run(|run| {
+        TABLE
+            .with(token, &|owner| run.may_use(token.0, owner), |process| {
+                process.child.as_ref().map(|child| match child {
+                    Child::Real(_) => ChildKind::Real,
+                    Child::Simulated(_) => ChildKind::Simulated,
+                })
+            })
+            .ok()
+            .flatten()
+    })
+    .ok_or(CLOSED)
 }
 
 /// The process `token` names, if the running job holds it. A token of
@@ -490,12 +500,7 @@ pub(crate) fn wait_until(token: u64, ready: impl Fn(&State) -> bool) -> Result<(
         }
         let registration = preempt::wait_register().map_err(|_| WRONG_CONTEXT)?;
         let seq = registration.seq;
-        let waiter = Waiter {
-            latch: registration.latch,
-            seq,
-            job_id: registration.job_id,
-            sink: registration.sink,
-        };
+        let waiter = Waiter::of(registration);
         // A completion between the first check and the registration found
         // no waiter: check again with the waiter in hand.
         let wake_now = match lookup(token) {
@@ -513,7 +518,7 @@ pub(crate) fn wait_until(token: u64, ready: impl Fn(&State) -> bool) -> Result<(
         if let Some(waiter) = wake_now {
             // Fires the registration while it is armed: the park below
             // returns at once.
-            waiter.wake();
+            waiter.fire(WakeCause::Ready);
         }
         let _ = preempt::wait_park(seq);
     }
@@ -584,6 +589,7 @@ pub(crate) enum Collected {
     TooLarge {
         limit: usize,
     },
+    Failed(u32),
 }
 
 /// Wait for the child to exit and both streams to end, then take
@@ -609,7 +615,8 @@ pub(crate) fn collect(token: u64, reserve: impl Fn(usize)) -> Result<Collected, 
         loop {
             match state.pipes.take(stream, usize::MAX) {
                 Taken::Bytes(bytes) => out.extend(bytes),
-                Taken::End | Taken::Failed(_) | Taken::Wait => break,
+                Taken::End | Taken::Wait => break,
+                Taken::Failed(code) => return Ok(Collected::Failed(code)),
                 Taken::TooLarge { limit } => return Ok(Collected::TooLarge { limit }),
             }
         }

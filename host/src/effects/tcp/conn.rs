@@ -424,11 +424,18 @@ pub(crate) struct Opening {
     pub(crate) record: Option<Arc<Mutex<ConnLog>>>,
 }
 
+/// Why minting a connection slot did not succeed immediately.
+pub(crate) enum MintError {
+    /// Genuinely at the cap; `limit` is the cap that refused.
+    Full(u32),
+    /// Retired slots on their way to the reaper will make room (H7); drop any
+    /// owned host state and wait for a slot before retrying.
+    Pending(host_handles::slot::Owner),
+}
+
 /// Take a slot for a new connection, owned by the job's attempt: a real
-/// one, or in a spec, `sim`.
-pub(crate) fn mint(opening: &Opening, sim: Option<Box<SimConnection>>) -> Result<Token, Failure> {
-    #[cfg(test)]
-    super::tests::touched(super::tests::Touch::Slot);
+/// one, or in a spec, `sim`. Publishes pending drops first (H7).
+pub(crate) fn mint(opening: &Opening, sim: Option<Box<SimConnection>>) -> Result<Token, MintError> {
     let transport = if opening.tls {
         Transport::Tls
     } else {
@@ -455,8 +462,74 @@ pub(crate) fn mint(opening: &Opening, sim: Option<Box<SimConnection>>) -> Result
             record: opening.record.clone(),
         }),
     });
-    workers::mint_for_job(&TABLE, ConnRes(conn))
-        .map_err(|Refused::AtCap { limit, .. }| Failure::TooManyConnections(u64::from(limit)))
+    workers::with_job_run(|run| {
+        run.publish();
+        let owner = run.owner();
+        match TABLE.mint(owner, ConnRes(conn)) {
+            Ok(token) => {
+                #[cfg(test)]
+                super::tests::touched(super::tests::Touch::Slot);
+                run.minted(token);
+                Ok(token)
+            }
+            Err(Refused::AtCap { pending: true, .. }) => Err(MintError::Pending(owner)),
+            Err(Refused::AtCap {
+                pending: false,
+                limit,
+                ..
+            }) => Err(MintError::Full(limit)),
+        }
+    })
+}
+
+/// Publish pending drops and check whether a slot is immediately available.
+/// If full, returns `Err(MintError::Pending(owner))` when retired slots will
+/// free room (H7), or `Err(MintError::Full(limit))` when genuinely full.
+pub(crate) fn check_slot_room() -> Result<(), MintError> {
+    let dummy = Arc::new(Conn {
+        recv: Op::new(),
+        send: Op::new(),
+        state: Mutex::new(State {
+            socket: None,
+            conn: Connection::new(Transport::Plain, Inbound::new(READ_LIMIT)),
+            tls: None,
+            host: String::new(),
+            roots: None,
+            io_timeout: IoTimeout::Unlimited,
+            lookup: None,
+            verdict: None,
+            addresses: Vec::new(),
+            early: Vec::new(),
+            early_close_notify: false,
+            boxed: false,
+            answer: Vec::new(),
+            sim: None,
+            record: None,
+        }),
+    });
+    workers::with_job_run(|run| {
+        run.publish();
+        let owner = run.owner();
+        if TABLE.has_room(owner, 1) {
+            return Ok(());
+        }
+        // Probe `TABLE.mint` only when already at cap so we get the exact
+        // `pending` flag and `limit` without taking a slot if full.
+        match TABLE.mint(owner, ConnRes(dummy)) {
+            Ok(token) => {
+                // Room freed concurrently between `has_room` and `mint`: retire
+                // the probe slot immediately so no slot is wasted.
+                handles::heap().retire_owned(token.slot_ref(), owner);
+                Ok(())
+            }
+            Err(Refused::AtCap { pending: true, .. }) => Err(MintError::Pending(owner)),
+            Err(Refused::AtCap {
+                pending: false,
+                limit,
+                ..
+            }) => Err(MintError::Full(limit)),
+        }
+    })
 }
 
 /// The connection's `io_timeout`.
@@ -1600,7 +1673,10 @@ mod unit_tests {
             roots: None,
             record: None,
         };
-        let token = mint(&opening, None).expect("mint conn slot").0;
+        let token = match mint(&opening, None) {
+            Ok(token) => token.0,
+            Err(_) => panic!("mint conn slot"),
+        };
         let addr: SocketAddr = ([127, 0, 0, 1], port).into();
         let budget = ConnectBudget::start(now_ms(), 5_000);
         {

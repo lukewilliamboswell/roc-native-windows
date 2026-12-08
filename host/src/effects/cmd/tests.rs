@@ -3,8 +3,8 @@
 //!
 //! Each job stands in for an app with the grant (`grant_for_test`) unless
 //! the test is about the grant. The tests marked `#[ignore]` are local
-//! only (`docs/internal/p-cmd.md`): one is a helper process another test
-//! starts, and one starts two thousand processes.
+//! only: one is a helper process another test starts, and one starts two
+//! thousand processes.
 
 use super::*;
 use crate::effects::arena::{self, Region};
@@ -1129,4 +1129,315 @@ fn the_recorder_writes_what_a_real_program_did() {
         missing.contains("process\nstart not-found\nno-args\n"),
         "{missing}"
     );
+}
+
+/// Stopping a job while parked in `wait!` (real) or `read!` (simulated) must
+/// not leak `Arc<Shared>` or `Arc<Sim>` on the unwound fiber stack (Rule R2).
+#[test]
+fn stopped_job_parked_in_wait_or_simulated_read_leaks_no_child_arc() {
+    // 1. Real child parked in `roc_cmd_wait`.
+    let jobs = Jobs::new(1);
+    let request = command(&fixture("spawn-child"), &["stay", "60000"]);
+    let weak_real: Arc<Mutex<Option<std::sync::Weak<process::Shared>>>> =
+        Arc::new(Mutex::new(None));
+    let slot_real = weak_real.clone();
+    let handle = jobs.submit(true, move || {
+        let token = spawn(&request).expect("spawned");
+        let shared = process::lookup(token).expect("real child");
+        *slot_real.lock().unwrap() = Some(Arc::downgrade(&shared));
+        drop(shared);
+        let _ = roc_cmd_wait(token);
+        unreachable!("wait returned while cancelled");
+    });
+    let until = Instant::now() + Duration::from_secs(10);
+    while (weak_real.lock().unwrap().is_none()
+        || jobs.pool.job_phase(handle.id()) != Some(JobPhase::Waiting))
+        && Instant::now() < until
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(jobs.pool.job_phase(handle.id()), Some(JobPhase::Waiting));
+    assert!(handle.cancel());
+    let stats = handle
+        .wait_timeout(Duration::from_secs(5))
+        .expect("stopped");
+    assert_eq!(stats.outcome, Some(JobOutcome::Cancelled));
+    handles::reap_retired();
+    let weak = weak_real.lock().unwrap().clone().expect("recorded weak");
+    let until = Instant::now() + Duration::from_secs(5);
+    while weak.strong_count() > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        weak.strong_count(),
+        0,
+        "Arc<Shared> leaked on unwound fiber stack across wait_park"
+    );
+
+    // 2. Simulated child parked in `roc_cmd_read`.
+    let mut io = crate::spec::io::SpecIo::default();
+    io.setup(
+        "setup-process-fixture",
+        &["named", "slow.exe", "slow.run"],
+        |_| Ok("roc-spec-io 1 process\nprocess\nwait 60000\nexit 0\n".into()),
+    )
+    .unwrap();
+    let io = Arc::new(Mutex::new(io));
+    let weak_sim: Arc<Mutex<Option<std::sync::Weak<simulated::Sim>>>> = Arc::new(Mutex::new(None));
+    let slot_sim = weak_sim.clone();
+    let jobs = Jobs::new(1);
+    let io_job = io.clone();
+    let handle = jobs.submit(true, move || {
+        simulate_for_test(Some(io_job.clone()));
+        let token = spawn(&command("slow.exe", &[])).expect("spawned");
+        if let Ok(Child::Simulated(sim)) = process::lookup_child(token) {
+            *slot_sim.lock().unwrap() = Some(Arc::downgrade(&sim));
+        }
+        let _ = roc_cmd_read(token, 0, 64);
+        unreachable!("simulated read returned while cancelled");
+    });
+    let until = Instant::now() + Duration::from_secs(10);
+    while (weak_sim.lock().unwrap().is_none()
+        || jobs.pool.job_phase(handle.id()) != Some(JobPhase::Waiting))
+        && Instant::now() < until
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(jobs.pool.job_phase(handle.id()), Some(JobPhase::Waiting));
+    assert!(handle.cancel());
+    let stats = handle
+        .wait_timeout(Duration::from_secs(5))
+        .expect("stopped");
+    assert_eq!(stats.outcome, Some(JobOutcome::Cancelled));
+    handles::reap_retired();
+    let weak = weak_sim.lock().unwrap().clone().expect("recorded weak");
+    assert_eq!(
+        weak.strong_count(),
+        0,
+        "Arc<Sim> leaked on unwound fiber stack across wait_park"
+    );
+}
+
+/// A `"` in a program name is rejected as `INVALID_PROGRAM` before `is_file()`
+/// (real) or fixture lookup (simulated).
+#[test]
+fn quote_in_program_name_is_invalid_program_real_and_simulated() {
+    let real = Arc::new(Mutex::new(Vec::new()));
+    let seen = real.clone();
+    Jobs::new(1).run(true, move || {
+        seen.lock()
+            .unwrap()
+            .push(output(&command("bad\"tool.exe", &[])));
+        seen.lock()
+            .unwrap()
+            .push(spawn(&command("C:\\dir\\bad\"tool.exe", &[])).unwrap_err());
+    });
+    assert_eq!(
+        *real.lock().unwrap(),
+        vec![vec![INVALID_PROGRAM], vec![INVALID_PROGRAM]]
+    );
+
+    let io = Arc::new(Mutex::new(crate::spec::io::SpecIo::default()));
+    let sim = Arc::new(Mutex::new(Vec::new()));
+    let seen = sim.clone();
+    Jobs::new(1).run_simulated(true, &io, move || {
+        seen.lock()
+            .unwrap()
+            .push(output(&command("bad\"tool.exe", &[])));
+    });
+    assert_eq!(*sim.lock().unwrap(), vec![vec![INVALID_PROGRAM]]);
+}
+
+/// Hitting the per-job cap (`JOB_CAP` = 64) reports 64 in `TooManyProcesses`,
+/// not the global `APP_CAP` (1024).
+#[test]
+fn job_cap_reports_64_not_app_cap() {
+    let echo = fixture("echo-args");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = answers.clone();
+    Jobs::new(1).run(true, move || {
+        let mut boxes = Vec::with_capacity(process::JOB_CAP as usize);
+        for _ in 0..process::JOB_CAP {
+            let slot = roc_cmd_mint();
+            // SAFETY: `roc_cmd_mint` returns a live `Box(U64)`.
+            let token = unsafe { *slot.cast::<u64>() };
+            assert_eq!(Token(token).kind(), process::KIND);
+            boxes.push(slot);
+        }
+        // 65th via `spawn!`:
+        let spawn_err = spawn(&command(&echo, &[])).unwrap_err();
+        // 65th via `output!`:
+        let output_err = output(&command(&echo, &[]));
+        seen.lock().unwrap().extend([spawn_err, output_err]);
+        drop(boxes);
+    });
+    let mut expected = vec![TOO_MANY];
+    expected.extend(u64::from(process::JOB_CAP).to_le_bytes());
+    let answers = answers.lock().unwrap();
+    assert_eq!(answers.as_slice(), [expected.clone(), expected]);
+}
+
+/// `process::collect` propagates pipe failures (`Taken::Failed`) as
+/// `Collected::Failed(code)` instead of silently truncating output.
+#[test]
+fn collect_propagates_pipe_failure_as_unavailable() {
+    let echo = fixture("echo-args");
+    let got = Arc::new(Mutex::new(None));
+    let out = got.clone();
+    Jobs::new(1).run(true, move || {
+        let failed = preempt::host_call(|| {
+            // Launch a real child into a slot, inject a pipe failure on stdout,
+            // and verify `process::collect` returns `Collected::Failed(995)`.
+            let req = command(&echo, &["hi"]);
+            let child = launch::launch(
+                req,
+                Consumer::Collect {
+                    limit: OUTPUT_LIMIT,
+                },
+                None,
+            )
+            .expect("launched");
+            let token = mint_or_wait().expect("minted");
+            assert!(process::fill(token.0, Child::Real(child)).is_ok());
+            // Wait for exit, then inject a failed pipe state before collecting.
+            process::wait(token.0).expect("exited");
+            {
+                let shared = process::lookup(token.0).unwrap();
+                let mut state = shared.lock();
+                state.pipes = host_cmd::Pipes::new(
+                    Consumer::Collect {
+                        limit: OUTPUT_LIMIT,
+                    },
+                    Stderr::Pipe,
+                );
+                let _ = state.pipes.next_read(Stream::Stdout);
+                let _ = state.pipes.on_failed(Stream::Stdout, 995);
+                let _ = state.pipes.next_read(Stream::Stderr);
+                let _ = state.pipes.on_end(Stream::Stderr);
+            }
+            let collected = process::collect(token.0, |_| {});
+            matches!(collected, Ok(process::Collected::Failed(995)))
+        });
+        *out.lock().unwrap() = Some(failed);
+    });
+    assert_eq!(*got.lock().unwrap(), Some(true));
+}
+
+/// Request validation refusals in `spawn!` / `output!` do NOT mark the active
+/// run (D7), while carried `Process` handle operations (`read`, `write`,
+/// `close_input`, `wait`, `kill`) DO mark it.
+#[test]
+fn mark_active_run_skips_failed_validation_and_fires_on_carried_ops() {
+    struct MarkGate {
+        pool: OnceLock<std::sync::Weak<WorkerPool>>,
+        marks: AtomicU32,
+    }
+
+    impl GateHook for MarkGate {
+        fn request(&self, _job_id: u64, bytes: usize) -> GateDecision {
+            GateDecision::Granted(bytes.max(arena::CREDIT_QUANTUM))
+        }
+
+        fn woken(&self, job_id: u64) {
+            if let Some(pool) = self.pool.get().and_then(std::sync::Weak::upgrade) {
+                let _ = pool.resume_waiting(job_id);
+            }
+        }
+
+        fn mark_run(&self, _job_id: u64) {
+            self.marks.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let run_checked = |body: Box<dyn FnMut() + Send>| -> u32 {
+        let region = Region::with_size(64 << 20, false).expect("test region");
+        let pool = Arc::new(WorkerPool::new(WorkerPoolConfig {
+            worker_count: 1,
+            region: Some(region),
+            spec_mode: false,
+            spec_yield_every_tail: false,
+            forced_tier: None,
+            slice_ms: 5,
+        }));
+        let gate = Arc::new(MarkGate {
+            pool: OnceLock::new(),
+            marks: AtomicU32::new(0),
+        });
+        let _ = gate.pool.set(Arc::downgrade(&pool));
+        let mut body = body;
+        let handle = pool.submit(
+            JobRun::new(),
+            FnBody(move || {
+                preempt::enter_roc();
+                grant_for_test(true);
+                body();
+            }),
+            None,
+            gate.clone(),
+        );
+        let stats = handle.wait_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(stats.outcome, Some(JobOutcome::Ok));
+        gate.marks.load(Ordering::Acquire)
+    };
+
+    // Failed request validation in `output!` and `spawn!` must NOT mark the run.
+    let marks = run_checked(Box::new(|| {
+        assert_eq!(output(&command("bad\"name.exe", &[])), [INVALID_PROGRAM]);
+        let mut bad_env = command("nonexistent.exe", &[]);
+        bad_env.env = vec![("=".into(), "v".into())];
+        assert_eq!(spawn(&bad_env).unwrap_err(), [NOT_FOUND]);
+    }));
+    assert_eq!(marks, 0, "validation refusals must not mark active run");
+
+    // Each carried `Process` handle op must mark the run.
+    for op in 0..5 {
+        let marks = run_checked(Box::new(move || match op {
+            0 => {
+                let _ = take(roc_cmd_read(0, 0, 16));
+            }
+            1 => {
+                let _ = take(roc_cmd_write(0, list(b"x")));
+            }
+            2 => {
+                let _ = take(roc_cmd_close_input(0));
+            }
+            3 => {
+                let _ = take(roc_cmd_wait(0));
+            }
+            _ => {
+                let _ = take(roc_cmd_kill(0));
+            }
+        }));
+        assert_eq!(marks, 1, "carried process op {op} must mark active run");
+    }
+}
+
+/// At `JOB_CAP` with a dropped box waiting to be published, `roc_cmd_mint`
+/// publishes pending drops and waits for the reaper to free the slot (H7).
+#[test]
+fn mint_publishes_drops_and_waits_for_reaper_at_job_cap() {
+    let ok = Arc::new(AtomicBool::new(false));
+    let flag = ok.clone();
+    Jobs::new(1).run(true, move || {
+        let mut boxes = Vec::with_capacity(process::JOB_CAP as usize);
+        for _ in 0..process::JOB_CAP {
+            let slot = roc_cmd_mint();
+            let token = unsafe { *slot.cast::<u64>() };
+            assert_eq!(Token(token).kind(), process::KIND);
+            boxes.push(slot);
+        }
+        // Mark one box dropped (as `roc_dealloc` does): unpublished until the next mint.
+        let dropped = boxes.pop().unwrap();
+        // SAFETY: `dropped` is a live `Box(U64)` slot from `roc_cmd_mint`.
+        let dropped_token = Token(unsafe { *dropped.cast::<u64>() });
+        handles::heap()
+            .drop_box(dropped_token.kind(), dropped_token.index())
+            .expect("mark box dropped");
+        // Minting the replacement must publish the drop and wait for the reaper.
+        let replacement = roc_cmd_mint();
+        // SAFETY: `replacement` is a live `Box(U64)`.
+        let token = unsafe { *replacement.cast::<u64>() };
+        flag.store(Token(token).kind() == process::KIND, Ordering::Release);
+    });
+    assert!(ok.load(Ordering::Acquire));
 }

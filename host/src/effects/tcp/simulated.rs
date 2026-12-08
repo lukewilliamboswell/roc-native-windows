@@ -24,7 +24,7 @@
 //! the spec, naming the fixture, the connection, the byte offset and the
 //! fixture line.
 
-use super::conn::{self, E_INVALIDARG, Failure, Opening, ReadKind};
+use super::conn::{self, E_INVALIDARG, Failure, MintError, Opening, ReadKind};
 use crate::effects::preempt;
 use crate::effects::waits;
 use host_net::budget::IoTimeout;
@@ -132,17 +132,25 @@ pub(super) fn open(admitted: &super::Admitted, opening: &Opening) -> Decided {
             at: None,
         },
         SimOpening::At { at, outcome } => {
-            let result = match outcome {
-                Connected::Ok(sim) => conn::mint(opening, Some(sim)).map(|token| token.0),
-                Connected::Failed(failure) => Err(match failure {
-                    ConnectFailure::Refused => Failure::Refused,
-                    ConnectFailure::Unreachable => Failure::Unreachable,
-                    ConnectFailure::NameNotFound => Failure::NameNotFound,
-                    ConnectFailure::Unavailable(code) => Failure::ConnectUnavailable(code),
-                    ConnectFailure::Tls(outcome) => Failure::Tls(failure_of(outcome)),
-                    ConnectFailure::Sim(failure) => sim_failure(failure),
-                }),
-            };
+            let result =
+                match outcome {
+                    Connected::Ok(sim) => conn::mint(opening, Some(sim))
+                        .map(|token| token.0)
+                        .map_err(|err| match err {
+                            MintError::Full(limit) => Failure::TooManyConnections(u64::from(limit)),
+                            MintError::Pending(_) => {
+                                Failure::TooManyConnections(u64::from(conn::PER_OWNER_CAP))
+                            }
+                        }),
+                    Connected::Failed(failure) => Err(match failure {
+                        ConnectFailure::Refused => Failure::Refused,
+                        ConnectFailure::Unreachable => Failure::Unreachable,
+                        ConnectFailure::NameNotFound => Failure::NameNotFound,
+                        ConnectFailure::Unavailable(code) => Failure::ConnectUnavailable(code),
+                        ConnectFailure::Tls(outcome) => Failure::Tls(failure_of(outcome)),
+                        ConnectFailure::Sim(failure) => sim_failure(failure),
+                    }),
+                };
             Decided {
                 result,
                 at: Some(at),
