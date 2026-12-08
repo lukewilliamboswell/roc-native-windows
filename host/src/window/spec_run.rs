@@ -627,12 +627,12 @@ fn perform(
         }
         ("expect-work", triples) => {
             // Let the previous step's work settle before reading it. Images
-            // the step queued count as its work, so wait for them: when the
-            // worker finishes is timing, what it does is not.
+            // and buffers the step queued count as its work, so wait for
+            // them: when the worker finishes is timing, what it does is not.
             pump(windows, capture, started)?;
             let begin = Instant::now();
             while !windows.exited
-                && !with_app(|app| Ok(app.rasters.ready()))?
+                && !with_app(|app| Ok(app.rasters.ready() && app.buffers.ready()))?
                 && begin.elapsed() < WORK_LIMIT
             {
                 settle();

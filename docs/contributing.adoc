@@ -332,6 +332,8 @@ Some counters measure host work beyond Win32 calls:
 |`raster-backlog` |image jobs queued while 64 jobs or 64 MiB were already pending
 |`scene-raster` |pixels the primitive scene rasterized; after the first frame only damaged tiles count
 |`scene-upload` |bytes of scene pixels uploaded to the swap chain or blitted by the GDI fallback
+|`buffer-prepare` |`prim-layer` buffers the buffer worker read and decoded; a buffer shared with identical bytes does not count
+|`geometry-prepare` |the `buffer-prepare` decodes that were slot 0 `RGEO` geometry
 |===
 
 Native tests that need an app use `window::turn_tests`. They build an

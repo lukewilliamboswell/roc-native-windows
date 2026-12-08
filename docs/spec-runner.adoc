@@ -577,11 +577,13 @@ native calls. Use
 `sync-visit`, `style-visit`, `layout-visit` and `arrange` for the host's
 tree walks. Use `tree-scan` and `tree-shift` for the wire tree's own
 child-list searches and moves, `plan-visit` for window plan rebuilds and
-`bridge-visit` for the nodes the raster bridge checks. Use `roc-turn` for
-Roc turns, `command-bytes` for the view command bytes they returned, and
-`raster-queued`, `raster-dropped` and `raster-backlog` for image jobs and
-queue pressure, and `scene-raster` and `scene-upload` for the pixels the
-primitive scene rasterized and the bytes it uploaded. Use
+`bridge-visit` for the nodes the raster and buffer bridges check. Use
+`roc-turn` for Roc turns, `command-bytes` for the view command bytes
+they returned, and `raster-queued`, `raster-dropped` and
+`raster-backlog` for image jobs and queue pressure, and `scene-raster`
+and `scene-upload` for the pixels the primitive scene rasterized and the
+bytes it uploaded. Use `buffer-prepare` and `geometry-prepare` for the
+`prim-layer` buffers and the geometry the buffer worker decoded. Use
 `invalidate-rect` for partial invalidations, and the `list-*`,
 `choice-*`, `tree-*`, `uia-*` and `collection-scan` counters for list
 views, data grids, option lists, tab strips and tree views. The

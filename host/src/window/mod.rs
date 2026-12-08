@@ -1,4 +1,8 @@
 use crate::abi::Engine;
+use crate::buffer_bridge::{
+    Bridge as BufferBridge, Command as BufferCommand, Outcome as BufferOutcome,
+    Update as BufferUpdate,
+};
 use crate::civil::calendar::native::{Action as CalendarAction, Calendar};
 use crate::civil::edit::Commit as CivilCommit;
 use crate::controls::grid::Intent as GridIntent;
@@ -103,6 +107,8 @@ struct App {
     quit_posted: bool,
     effects: Effects,
     rasters: RasterBridge,
+    /// Binary `prim-layer` buffers (service kind 121).
+    buffers: BufferBridge,
     delivered_system_facts: HashMap<Key, (u32, String)>,
     incoming: Receiver<Event>,
     private: VecDeque<Event>,
@@ -166,6 +172,7 @@ impl App {
             quit_posted: false,
             effects,
             rasters: RasterBridge::default(),
+            buffers: BufferBridge::default(),
             delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),
@@ -581,6 +588,10 @@ impl App {
                 self.queue_dialog(dialog)?;
             }
         }
+        let buffers = self.buffers.poll();
+        if !buffers.is_empty() {
+            self.publish_buffers(buffers, &BTreeSet::new())?;
+        }
         let (images, resized) = self.rasters.poll()?;
         // Arrived rasters share the tick's one flush with its turns.
         if self.publish_rasters(images) {
@@ -640,6 +651,7 @@ impl App {
             || !self.pending_edits.is_empty()
             || !self.effects.idle()
             || !self.rasters.ready()
+            || !self.buffers.ready()
             || !crate::shader::ready()
             || self.opportunity.is_some()
             || self.input_pending()
@@ -812,6 +824,10 @@ impl App {
                             self.effects.storage(4, key, None)?;
                         }
                         120 => self.rasters.defer(Attachment::read(&handles, &mut body)?),
+                        121 => {
+                            let command = BufferCommand::read(&handles, &mut body)?;
+                            self.buffers.defer(command);
+                        }
                         _ => return Err(format!("unsupported service command {kind}")),
                     }
                     if !body.done() {
@@ -862,6 +878,9 @@ impl App {
         // one native sync instead of forcing a second one after it.
         let (bindings, images) = self.rasters.sync(&self.tree)?;
         self.publish_rasters(images);
+        // Buffer commands likewise; their outcomes reach the scenes after
+        // the native sync, which creates the layers they attach to.
+        let (buffer_bindings, buffers) = self.buffers.sync(&self.tree)?;
         // The changes of every turn since the last flush, so coalesced
         // turns sync once with their union.
         let changes = self.tree.take_changes();
@@ -870,6 +889,8 @@ impl App {
             .sync_guarded(&self.tree, sync_changes, self.dirty.dirty_map())?;
         self.reconcile_input();
         self.private.extend(bindings);
+        self.private.extend(buffer_bindings);
+        self.publish_buffers(buffers, &changes.changed)?;
         self.queue_system_facts();
         let focus_changed = self.dirty.focus_changed_since(turn_start_focus);
         for (op, id) in references {
@@ -1142,6 +1163,40 @@ impl App {
         changed
     }
 
+    /// Hand buffer outcomes to the scene hosts that hold their layers, and
+    /// queue a `buffer-error` turn for each refusal. Hosts seen for the
+    /// first time, and the layers in `changed`, also get the buffers their
+    /// slots already show, so a layer mounted after its buffers arrived
+    /// shows them (`scene::buffers`).
+    fn publish_buffers(
+        &mut self,
+        updates: Vec<BufferUpdate>,
+        changed: &BTreeSet<Key>,
+    ) -> Result<()> {
+        self.buffers.record(&updates);
+        let mut changes = Vec::new();
+        let mut refused = Vec::new();
+        for (slot, outcome) in updates {
+            match outcome {
+                BufferOutcome::Attach(buffer) => changes.push((slot, Some(buffer))),
+                BufferOutcome::Clear => changes.push((slot, None)),
+                BufferOutcome::Refused(code) => refused.push((slot, code)),
+            }
+        }
+        let rejected = crate::scene::buffers::publish(&changes, self.buffers.attached(), changed);
+        for &(slot, _) in &rejected {
+            // A layer that refuses a buffer keeps its last one.
+            self.buffers.forget(slot);
+        }
+        for ((key, slot), code) in refused.into_iter().chain(rejected) {
+            let event = crate::scene::buffers::refusal(key, slot, code);
+            if let Some(turn) = self.control_turn(event.node, event.event, event.payload)? {
+                self.private.push_back(turn);
+            }
+        }
+        Ok(())
+    }
+
     /// A spec's `await-work`: nothing left to run until another step. Jobs
     /// parked on a simulated process count as settled
     /// (`Effects::work_settled`).
@@ -1151,6 +1206,7 @@ impl App {
             && self.private.is_empty()
             && self.effects.work_settled()
             && self.rasters.ready()
+            && self.buffers.ready()
             && crate::shader::ready()
     }
 
@@ -1550,21 +1606,35 @@ impl App {
         event_name: &str,
         value: String,
     ) -> Result<()> {
-        if let Some((node, listener)) = self.tree.event(key, event_name) {
-            let payload = match listener.kind {
-                1 => value.into_bytes(),
-                5 => vec![u8::from(value == "true")],
-                10 => vec![modifiers(), 0],
-                kind => return Err(format!("unsupported {event_name} listener kind {kind}")),
-            };
-            self.deliver(Event::Turn {
-                node,
-                handler: listener.handler,
-                payload,
-            })?;
+        if let Some(turn) = self.control_turn(key, event_name, value)? {
+            self.deliver(turn)?;
             self.drain_private()?;
         }
         Ok(())
+    }
+
+    /// The turn for control event `event_name` with `value` on `key`, or
+    /// `None` when nothing listens for it.
+    fn control_turn(
+        &self,
+        key: crate::wire::Key,
+        event_name: &str,
+        value: String,
+    ) -> Result<Option<Event>> {
+        let Some((node, listener)) = self.tree.event(key, event_name) else {
+            return Ok(None);
+        };
+        let payload = match listener.kind {
+            1 => value.into_bytes(),
+            5 => vec![u8::from(value == "true")],
+            10 => vec![modifiers(), 0],
+            kind => return Err(format!("unsupported {event_name} listener kind {kind}")),
+        };
+        Ok(Some(Event::Turn {
+            node,
+            handler: listener.handler,
+            payload,
+        }))
     }
 
     fn find_scene_host_copy(
@@ -3668,6 +3738,7 @@ mod turn_tests {
             quit_posted: false,
             effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
             rasters: RasterBridge::default(),
+            buffers: BufferBridge::default(),
             delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),
@@ -4899,6 +4970,7 @@ mod turn_tests {
             quit_posted: false,
             effects: Effects::new(send, Declarations::default()).unwrap(),
             rasters: RasterBridge::default(),
+            buffers: BufferBridge::default(),
             delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),
@@ -6717,5 +6789,97 @@ mod turn_tests {
             vec!["1", "icon", "Warning", "Warning"],
         ))
         .unwrap();
+    }
+
+    /// A service kind 121 command putting `bytes` inline on `slot` of
+    /// `binding`.
+    fn bind_buffer(out: &mut Vec<u8>, binding: u64, slot: u16, bytes: &[u8]) {
+        let mut body = Vec::new();
+        body.extend(binding.to_le_bytes());
+        body.extend(slot.to_le_bytes());
+        body.extend(0u32.to_le_bytes());
+        body.push(1);
+        body.extend((bytes.len() as u32).to_le_bytes());
+        body.extend_from_slice(bytes);
+        out.push(33);
+        out.extend(121u16.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
+    }
+
+    // Service kind 121 end to end: a `prim-layer` in an embedded scene
+    // binds, Roc answers with its geometry and a bad column, the worker
+    // prepares both, the scene host's layer takes the geometry and Roc
+    // hears `buffer-error` for the column. A later bad geometry is
+    // refused and the layer keeps the one it has.
+    #[test]
+    fn a_buffer_command_attaches_to_the_scene_layer_and_reports_refusals() {
+        use crate::buffer_bridge::empty_geometry;
+        use crate::wire_builder::Commands;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (mut app, _send) = scripted_app();
+        let errors = Rc::new(RefCell::new(Vec::<String>::new()));
+        app.script = Some(Box::new({
+            let errors = Rc::clone(&errors);
+            move |event| {
+                let mut out = vec![0];
+                if let Event::Turn {
+                    handler, payload, ..
+                } = event
+                {
+                    let text = String::from_utf8(payload.clone()).unwrap();
+                    if *handler == 950 {
+                        let binding = text.parse::<u64>().unwrap();
+                        bind_buffer(&mut out, binding, 0, &empty_geometry());
+                        bind_buffer(&mut out, binding, 3, &f32::NAN.to_le_bytes());
+                    } else if *handler == 951 {
+                        errors.borrow_mut().push(text);
+                    }
+                }
+                out
+            }
+        }));
+        let mut mount = Commands::new();
+        mount
+            .element(600, 3, 0, "prim-canvas")
+            .element(601, 600, 0, "prim-layer")
+            .listen(601, 950, crate::wire::BUFFER_BIND_EVENT)
+            .listen(601, 951, "buffer-error");
+        let mut batch = vec![0];
+        batch.extend_from_slice(mount.bytes());
+        app.apply(&batch).unwrap();
+        app.drain_private().unwrap();
+        let layer = app.tree.key(601).unwrap();
+
+        let start = crate::work::Work::now();
+        poll_until(&mut app, |app| {
+            app.buffers.ready() && crate::scene::buffers::layer_geometry(layer).is_some()
+        });
+        let work = crate::work::Work::since(start);
+        assert_eq!(work.get(Op::BufferPrepare), 2);
+        assert_eq!(work.get(Op::GeometryPrepare), 1);
+        assert!(app.work_done());
+        app.drain_private().unwrap();
+        assert_eq!(*errors.borrow(), ["3:non-finite"]);
+        let geometry = crate::scene::buffers::layer_geometry(layer).unwrap();
+        assert_eq!(geometry.feature_count(), 0);
+
+        // Bad geometry is refused, and the layer keeps its geometry.
+        let mut update = vec![0];
+        bind_buffer(&mut update, layer as u64, 0, b"RGEO");
+        bind_buffer(&mut update, layer as u64, 15, &[]);
+        app.apply(&update).unwrap();
+        app.drain_private().unwrap();
+        poll_until(&mut app, |app| app.buffers.ready());
+        app.drain_private().unwrap();
+        assert_eq!(
+            *errors.borrow(),
+            ["3:non-finite", "15:unknown-slot", "0:invalid-bytes"]
+        );
+        let kept = crate::scene::buffers::layer_geometry(layer).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&geometry, &kept));
     }
 }

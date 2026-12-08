@@ -100,6 +100,8 @@ ops! {
     RasterBacklog = "raster-backlog",
     SceneRaster = "scene-raster",
     SceneUpload = "scene-upload",
+    BufferPrepare = "buffer-prepare",
+    GeometryPrepare = "geometry-prepare",
 }
 
 const N: usize = Op::ALL.len();
@@ -388,6 +390,7 @@ spans! {
     Ground = "ground",
     SceneRaster = "scene-raster",
     SceneUpload = "scene-upload",
+    BufferPrepare = "buffer-prepare",
 }
 
 const S: usize = Span::ALL.len();
@@ -649,7 +652,7 @@ pub(crate) mod sentry {
 
     /// Counters that are not native work a change causes: polls, reads
     /// of system state, the Roc side of a turn, paints owed to an earlier
-    /// turn and image jobs.
+    /// turn, and image and buffer jobs.
     fn judged(op: Op) -> bool {
         !matches!(
             op,
@@ -663,6 +666,8 @@ pub(crate) mod sentry {
                 | Op::RasterBacklog
                 | Op::SceneRaster
                 | Op::SceneUpload
+                | Op::BufferPrepare
+                | Op::GeometryPrepare
                 | Op::Paint
                 | Op::Erase
                 | Op::NcPaint

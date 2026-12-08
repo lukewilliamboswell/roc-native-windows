@@ -2,6 +2,7 @@
 //! shell wrapping the pure `host-scene` and `host-a11y` crates.
 
 pub(crate) mod a11y;
+pub(crate) mod buffers;
 pub(crate) mod choice;
 pub(crate) mod compositor;
 pub(crate) mod fonts;
